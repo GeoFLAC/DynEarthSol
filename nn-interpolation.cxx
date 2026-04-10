@@ -616,6 +616,10 @@ namespace {
             auto new_p_ref_old = std::make_unique<double_vec>(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *rs.spr_p_ref_old, *new_p_ref_old, e);
 
+            // needed by the heat sources in update_temperature
+            double_vec *new_viscosity = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.viscosity, *new_viscosity, e);
+
             delete var.radiogenic_source;
             var.radiogenic_source = new_radiogenic_source;
 
@@ -660,6 +664,11 @@ namespace {
                 a.stress = std::move(new_avg_stress);
                 a.plastic_strain_rate.swap(new_plastic_rate);
             }
+
+            #pragma acc wait
+
+            delete var.viscosity;
+            var.viscosity = new_viscosity;
         }
 
     }

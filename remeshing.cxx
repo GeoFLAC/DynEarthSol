@@ -7414,14 +7414,65 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             /* Reset coord0 of the bottom nodes */
             const bool reset_bottom_temperature = legacy_bottom_temperature(param);
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+            // Pre-compute x/y-extent of BOUNDZ0 nodes for spatially varying bottom BC
+            double bot_x_min = 0.0, bot_x_max = 1.0, bot_dx = 1.0;
+#ifdef THREED
+            double bot_y_min = 0.0, bot_y_max = 1.0, bot_dy = 1.0;
+#endif
+            if (param.ic.bot_perturb_type != 0) {
+                bot_x_min = bot_x_max = (*var.coord)[(*var.bnodes[iboundz0])[0]][0];
+#ifdef THREED
+                bot_y_min = bot_y_max = (*var.coord)[(*var.bnodes[iboundz0])[0]][1];
+#endif
+                for (int i = 0; i < nbot; ++i) {
+                    int n = (*var.bnodes[iboundz0])[i];
+                    double x = (*var.coord)[n][0];
+                    if (x < bot_x_min) bot_x_min = x;
+                    if (x > bot_x_max) bot_x_max = x;
+#ifdef THREED
+                    double y = (*var.coord)[n][1];
+                    if (y < bot_y_min) bot_y_min = y;
+                    if (y > bot_y_max) bot_y_max = y;
+#endif
+                }
+                bot_dx = bot_x_max - bot_x_min;
+                if (bot_dx <= 0) bot_dx = 1.0;
+#ifdef THREED
+                bot_dy = bot_y_max - bot_y_min;
+                if (bot_dy <= 0) bot_dy = 1.0;
+#endif
+            }
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
+#ifdef THREED
+            #pragma omp parallel for default(none) shared(param, var, nbot, bot_x_min, bot_dx, bot_y_min, bot_dy) \
+                firstprivate(reset_bottom_temperature)
+#else
+            #pragma omp parallel for default(none) shared(param, var, nbot, bot_x_min, bot_dx) \
+                firstprivate(reset_bottom_temperature)
+#endif
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_bottom_temperature)
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
+                if (!reset_bottom_temperature) continue;
+                if (param.ic.bot_perturb_type == 1) {
+                    double target_T = var.bottom_temperature;
+                    double x_norm = ((*var.coord)[n][0] - bot_x_min) / bot_dx;
+                    double z_norm = 0.0;
+                    double dxn = (x_norm - param.ic.bot_gauss_x_center) / param.ic.bot_gauss_x_width;
+                    double dzn = (z_norm - param.ic.bot_gauss_z_center) / param.ic.bot_gauss_z_width;
+                    double exp_arg = dxn*dxn + dzn*dzn;
+#ifdef THREED
+                    double y_norm = ((*var.coord)[n][1] - bot_y_min) / bot_dy;
+                    double dyn = (y_norm - param.ic.bot_gauss_y_center) / param.ic.bot_gauss_y_width;
+                    exp_arg += dyn * dyn;
+#endif
+                    target_T += param.ic.bot_gauss_amplitude * std::exp(-0.5 * exp_arg);
+                    (*var.temperature)[n] = target_T;
+                } else {
+                    (*var.temperature)[n] = var.bottom_temperature;
+                }
             }
         }
 

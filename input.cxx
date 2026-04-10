@@ -928,6 +928,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Surface temperature (in Kelvin)")
         ("bc.mantle_temperature", opt::value<double>(&p.bc.mantle_temperature)->default_value(1600),
          "Mantle temperature (in Kelvin)")
+        ("bc.has_bottom_temperature_bc", opt::value<bool>(&p.bc.has_bottom_temperature_bc)->default_value(false),
+         "Fix bottom boundary temperature to bc.mantle_temperature (Dirichlet thermal BC, independent of vbc_z0)?")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
          "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
          "code becomes 0, and letters must give the normal as f.")
@@ -1411,6 +1413,37 @@ static void declare_parameters(opt::Registry &cfg,
          "Homogeneous absolute Cauchy stress [sxx,szz,sxz] in Pa; compression is "
          "negative. Plane strain initializes syy=(sxx+szz)/2.")
 #endif
+
+        ("ic.bot_perturb_type", opt::value<int>(&p.ic.bot_perturb_type)->default_value(0),
+         "Bottom temperature perturbation type: 0=none, 1=Gaussian, 2=rectangular box, 3=both.\n")
+        ("ic.bot_gauss_amplitude", opt::value<double>(&p.ic.bot_gauss_amplitude)->default_value(0.0),
+         "Gaussian perturbation amplitude (K at peak; default 0.0).\n")
+        ("ic.bot_gauss_x_center", opt::value<double>(&p.ic.bot_gauss_x_center)->default_value(0.5),
+         "Gaussian x center as fraction of domain width [0,1]; default 0.5.\n")
+        ("ic.bot_gauss_x_width", opt::value<double>(&p.ic.bot_gauss_x_width)->default_value(0.1),
+         "Gaussian x sigma as fraction of domain width; default 0.1.\n")
+        ("ic.bot_gauss_y_center", opt::value<double>(&p.ic.bot_gauss_y_center)->default_value(0.5),
+         "Gaussian y center as fraction of domain y-extent [0,1] (3D only); default 0.5.\n")
+        ("ic.bot_gauss_y_width", opt::value<double>(&p.ic.bot_gauss_y_width)->default_value(0.1),
+         "Gaussian y sigma as fraction of domain y-extent (3D only); default 0.1.\n")
+        ("ic.bot_gauss_z_center", opt::value<double>(&p.ic.bot_gauss_z_center)->default_value(0.0),
+         "Gaussian z center as fraction from bottom [0,1]; default 0.0.\n")
+        ("ic.bot_gauss_z_width", opt::value<double>(&p.ic.bot_gauss_z_width)->default_value(0.1),
+         "Gaussian z sigma as fraction of domain depth; default 0.1.\n")
+        ("ic.bot_rect_amplitude", opt::value<double>(&p.ic.bot_rect_amplitude)->default_value(0.0),
+         "Rectangular box perturbation amplitude (K step increase; default 0.0).\n")
+        ("ic.bot_rect_x1", opt::value<double>(&p.ic.bot_rect_x1)->default_value(0.48),
+         "Rectangular box x start as fraction of domain width [0,1]; default 0.48.\n")
+        ("ic.bot_rect_x2", opt::value<double>(&p.ic.bot_rect_x2)->default_value(0.52),
+         "Rectangular box x end as fraction of domain width [0,1]; default 0.52.\n")
+        ("ic.bot_rect_y1", opt::value<double>(&p.ic.bot_rect_y1)->default_value(0.48),
+         "Rectangular box y start as fraction of domain y-extent [0,1] (3D only); default 0.48.\n")
+        ("ic.bot_rect_y2", opt::value<double>(&p.ic.bot_rect_y2)->default_value(0.52),
+         "Rectangular box y end as fraction of domain y-extent [0,1] (3D only); default 0.52.\n")
+        ("ic.bot_rect_z1", opt::value<double>(&p.ic.bot_rect_z1)->default_value(0.0),
+         "Rectangular box z start as fraction from bottom [0,1]; default 0.0.\n")
+        ("ic.bot_rect_z2", opt::value<double>(&p.ic.bot_rect_z2)->default_value(0.5),
+         "Rectangular box z end as fraction from bottom [0,1]; default 0.5.\n")
 
         ;
 

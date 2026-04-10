@@ -345,6 +345,8 @@ enum HydraulicBoundaryType {
 struct BC {
     double surface_temperature;
     double mantle_temperature;
+    bool has_bottom_temperature_bc;
+    bool hold_base_temperature;   // private: the base keeps its initial temperature
     int tbc[nbdrytypes_hydro] = {0, 0, 0, 0, 0, 1};
     double tbc_value[nbdrytypes_hydro] = {
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
@@ -561,6 +563,26 @@ struct IC {
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;
+
+    // Bottom temperature perturbation at initialization
+    // 0 = none (default), 1 = Gaussian, 2 = rectangular box, 3 = both
+    int bot_perturb_type;
+    // Gaussian bottom temperature perturbation parameters (bot_perturb_type == 1 or 3)
+    double bot_gauss_amplitude;     // K at Gaussian peak; default 0.0
+    double bot_gauss_x_center;      // Gaussian x center as fraction of domain width; default 0.5
+    double bot_gauss_x_width;       // Gaussian x sigma as fraction of domain width; default 0.1
+    double bot_gauss_y_center;      // Gaussian y center as fraction of domain width (3D only); default 0.5
+    double bot_gauss_y_width;       // Gaussian y sigma as fraction of domain width (3D only); default 0.1
+    double bot_gauss_z_center;      // Gaussian z center as fraction from bottom; default 0.0
+    double bot_gauss_z_width;       // Gaussian z sigma as fraction of domain depth; default 0.1
+    // Rectangular box bottom temperature perturbation parameters (bot_perturb_type == 2 or 3)
+    double bot_rect_amplitude;      // K step increase inside the box; default 0.0
+    double bot_rect_x1;             // box x start as fraction of domain width [0,1]; default 0.48
+    double bot_rect_x2;             // box x end as fraction of domain width [0,1]; default 0.52
+    double bot_rect_y1;             // box y start as fraction of domain width [0,1] (3D only); default 0.48
+    double bot_rect_y2;             // box y end as fraction of domain width [0,1] (3D only); default 0.52
+    double bot_rect_z1;             // box z start as fraction from bottom [0,1]; default 0.0
+    double bot_rect_z2;             // box z end as fraction from bottom [0,1]; default 0.5
 };
 
 // Transversely isotropic stiffness in Love's (1927) notation, with the symmetry
@@ -1193,7 +1215,7 @@ struct Variables {
     double_vec *hmass = nullptr;
     double_vec *ymass = nullptr; // Young's modulus for nodes
     double_vec *edvoldt = nullptr;
-    double_vec *temperature = nullptr, *plstrain = nullptr, *delta_plstrain = nullptr;
+    double_vec *temperature = nullptr, *temperature_old = nullptr, *plstrain = nullptr, *delta_plstrain = nullptr;
     // R2 baseline (mark_quiet_required): plstrain minus its growth since the last remesh, so a
     // fossil band stays frozen. Includes the prescribed weak zone (init, restart re-seed).
     double_vec *plstrain_remesh = nullptr;

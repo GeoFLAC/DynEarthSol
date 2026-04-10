@@ -39,6 +39,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.mass = new double_vec(n);
     var.tmass = new double_vec(n);
     var.ymass = new double_vec(n);
+    var.temperature_old = new double_vec(n);
     var.edvoldt = new double_vec(e);
 
     allocate_hydraulic_state(var);
@@ -97,14 +98,13 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.radiogenic_source = new double_vec(e, 0);
         var.dyn_fric_coeff = new double_vec(e);
         var.state_variable = new double_vec(e);
+        var.viscosity = new double_vec(e, param.mat.visc_max);
 
     }
 
     var.ntmp = new double_vec(n);
     var.dpressure = new double_vec(e, 0);
     var.ref_pressure_e = new double_vec(e, 0);
-
-    var.viscosity = new double_vec(e,param.mat.visc_max);
 
     var.force = new array_t(n, 0);
     var.force_residual = new array_t(n, 0);
@@ -168,7 +168,9 @@ void reallocate_variables(const Param& param, Variables& var)
     reset_hydraulic_assembly(param, var);
     allocate_source_fields(param, var);
     renew(var.ymass, n);
-  
+
+    renew(var.temperature_old, n);
+
     renew(var.edvoldt, e);
     if (var.pore_recovery) var.pore_recovery->assign(e, 0.0);
 
@@ -521,6 +523,7 @@ static void temperature_step(const Param &param, const Variables &var,
             if (!param.control.has_darcy_heat_advection)
                 get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
+
             for (int i=0; i<NODES_PER_ELEM; ++i) {
                 if (param.control.has_darcy_heat_advection) {
                     double value = -rh;
@@ -576,6 +579,12 @@ static void temperature_step(const Param &param, const Variables &var,
                 double fixed_temperature = 0;
                 if (prescribed_temperature(param, var, n, fixed_temperature))
                     temperature[n] = fixed_temperature;
+                else if (((*var.bcflag)[n] & BOUNDZ0) &&
+                         (param.bc.has_bottom_temperature_bc ||
+                          param.bc.vbc_z0 == 1 || param.bc.vbc_z0 == 3))
+                    temperature[n] = param.bc.has_bottom_temperature_bc
+                                     ? param.bc.mantle_temperature
+                                     : var.bottom_temperature;
                 else {
                     double tdot = 0;
 

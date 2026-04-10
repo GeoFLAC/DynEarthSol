@@ -565,7 +565,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     write_info(var, dt);
 
-    if(dt / YEAR2SEC > 0.001)
+    // if(dt / YEAR2SEC > 0.001)
     {
         std::cout << "  Output # " << frame
               << ", step = " << var.steps
@@ -576,17 +576,17 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         print_time_ns(run_time_ns);
         std::cout << "\n";
     }
-    else
-    {
-        std::cout << "  Output # " << frame
-              << ", step = " << var.steps
-              << ", time = " << std::scientific << std::setprecision(5) << var.time << " sec"
-              << ", vmax = " << var.max_global_vel_mag << " m/s"
-              << ", dt = " << std::scientific << std::setprecision(5) << dt<< " sec"
-              << ", wt = ";
-        print_time_ns(run_time_ns);
-        std::cout << "\n";
-    }
+    // else
+    // {
+    //     std::cout << "  Output # " << frame
+    //           << ", step = " << var.steps
+    //           << ", time = " << std::scientific << std::setprecision(5) << var.time << " sec"
+    //           << ", vmax = " << var.max_global_vel_mag << " m/s"
+    //           << ", dt = " << std::scientific << std::setprecision(5) << dt<< " sec"
+    //           << ", wt = ";
+    //     print_time_ns(run_time_ns);
+    //     std::cout << "\n";
+    // }
 
     frame ++;
     last_frame_step_ = var.steps;

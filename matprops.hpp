@@ -188,6 +188,8 @@ public:
     #pragma acc routine seq
     double rho(int e) const;
     #pragma acc routine seq
+    double alpha(int e) const;   // thermal expansivity [1/K], arithmetic mean across markers
+    #pragma acc routine seq
     double cp(int e) const;
     #pragma acc routine seq
     double specific_heat(int e) const { return arithmetic_property(heat_capacity, e); }
@@ -484,7 +486,7 @@ private:
     double harmonic_property(const double_vec &values, int e,
                              const double_vec *porosity = nullptr) const;
 
-    double_vec rho0, alpha;
+    double_vec rho0, expansivity;
     double_vec bulk_modulus, shear_modulus;
     MaterialAnisotropy *anisotropy = nullptr;  // null without TI rheology or per-material shapes
     double material_weight_sum(int e) const;

@@ -1068,5 +1068,76 @@ void initial_temperature(const Param &param, const Variables &var,
     for (int n : *var.bnodes[iboundz0])
         max_temp = std::max(max_temp, temperature[n]);
     bottom_temperature = max_temp;
+
+    // Apply bottom temperature perturbations (rectangular and/or Gaussian)
+    if (param.ic.bot_perturb_type != 0) {
+        // Compute domain bounds from node coordinates (shared by all perturbation types)
+        double x_min = (*var.coord)[0][0];
+        double x_max = (*var.coord)[0][0];
+        double z_bot = (*var.coord)[0][NDIMS-1];
+        double z_top = (*var.coord)[0][NDIMS-1];
+#ifdef THREED
+        double y_min = (*var.coord)[0][1];
+        double y_max = (*var.coord)[0][1];
+#endif
+        for (int i = 1; i < var.nnode; ++i) {
+            double xi = (*var.coord)[i][0];
+            double zi = (*var.coord)[i][NDIMS-1];
+            if (xi < x_min) x_min = xi;
+            if (xi > x_max) x_max = xi;
+            if (zi < z_bot) z_bot = zi;
+            if (zi > z_top) z_top = zi;
+#ifdef THREED
+            double yi = (*var.coord)[i][1];
+            if (yi < y_min) y_min = yi;
+            if (yi > y_max) y_max = yi;
+#endif
+        }
+        double dx = x_max - x_min;
+        double dz = z_top - z_bot;  // positive; z_bot < z_top (z negative-downward)
+#ifdef THREED
+        double dy = y_max - y_min;
+#endif
+
+        // Gaussian perturbation (type 1 or 3)
+        if (param.ic.bot_perturb_type == 1 || param.ic.bot_perturb_type == 3) {
+            double xc = param.ic.bot_gauss_x_center;
+            double xw = param.ic.bot_gauss_x_width;
+            double zc = param.ic.bot_gauss_z_center;
+            double zw = param.ic.bot_gauss_z_width;
+            for (int n = 0; n < var.nnode; ++n) {
+                double x_norm = ((*var.coord)[n][0] - x_min) / dx;
+                double z_norm = ((*var.coord)[n][NDIMS-1] - z_bot) / dz;
+                double dxn = (x_norm - xc) / xw;
+                double dzn = (z_norm - zc) / zw;
+                double exp_arg = dxn*dxn + dzn*dzn;
+#ifdef THREED
+                double y_norm = ((*var.coord)[n][1] - y_min) / dy;
+                double dyn = (y_norm - param.ic.bot_gauss_y_center) / param.ic.bot_gauss_y_width;
+                exp_arg += dyn * dyn;
+#endif
+                temperature[n] += param.ic.bot_gauss_amplitude * exp(-0.5 * exp_arg);
+            }
+        }
+
+        // Rectangular box perturbation (type 2 or 3)
+        // Mimics FLAC temp_per box: step-function anomaly in ix=[x1,x2], iy=[z1,z2]
+        if (param.ic.bot_perturb_type == 2 || param.ic.bot_perturb_type == 3) {
+            double rx1 = param.ic.bot_rect_x1;
+            double rx2 = param.ic.bot_rect_x2;
+            double rz1 = param.ic.bot_rect_z1;
+            double rz2 = param.ic.bot_rect_z2;
+            for (int n = 0; n < var.nnode; ++n) {
+                double x_norm = ((*var.coord)[n][0] - x_min) / dx;
+                double z_norm = ((*var.coord)[n][NDIMS-1] - z_bot) / dz;
+                bool in_box = (x_norm >= rx1 && x_norm <= rx2 && z_norm >= rz1 && z_norm <= rz2);
+#ifdef THREED
+                double y_norm = ((*var.coord)[n][1] - y_min) / dy;
+                in_box = in_box && (y_norm >= param.ic.bot_rect_y1 && y_norm <= param.ic.bot_rect_y2);
+#endif
+                if (in_box) temperature[n] += param.ic.bot_rect_amplitude;
+            }
+        }
+    }
 }
 

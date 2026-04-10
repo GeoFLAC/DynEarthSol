@@ -722,7 +722,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   pore_strain(var.pore_strain), plastic_porosity(var.plastic_porosity), created_pores(var.created_pores)
 {
     rho0 = p.mat.rho0;
-    alpha = p.mat.alpha;
+    expansivity = p.mat.alpha;
     bulk_modulus = p.mat.bulk_modulus;
     shear_modulus = p.mat.shear_modulus;
     visc_exponent = p.mat.visc_exponent;
@@ -999,7 +999,7 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
 
 MatProps::~MatProps()
 {
-    #pragma acc exit data delete(rho0,alpha,bulk_modulus,shear_modulus,visc_exponent)
+    #pragma acc exit data delete(rho0,expansivity,bulk_modulus,shear_modulus,visc_exponent)
     #pragma acc exit data delete(visc_coefficient,visc_activation_energy,visc_activation_volume)
     #pragma acc exit data delete(heat_capacity,fluid_heat_capacity,therm_cond,pls0,pls1,cohesion0)
     #pragma acc exit data delete(friction_angle0,friction_angle1,dilation_angle0,dilation_angle1)
@@ -2027,11 +2027,17 @@ double MatProps::rho(int e) const
     for (int m=0; m<nmat; m++) {
         // TODO: compressibility
         const double weight = material_weight(e, m);
-        result += rho0[m] * (1 - alpha[m] * TinCelsius) * weight;
+        result += rho0[m] * (1 - expansivity[m] * TinCelsius) * weight;
         n += weight;
     }
     double rho = result / n;
     return rho;
+}
+
+
+double MatProps::alpha(int e) const
+{
+    return arithmetic_mean(expansivity, elemmarkers[e]);
 }
 
 
@@ -2161,7 +2167,7 @@ double MatProps::exchange(int e) const
 
 double MatProps::alpha_solid(int e) const
 {
-    return arithmetic_property(alpha, e);
+    return arithmetic_property(expansivity, e);
 }
 
 double MatProps::alpha_fluid(int e) const

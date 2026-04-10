@@ -2757,6 +2757,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (plane_strain) syy -= thermal;
         }
 
+
         const double pore_start_trace = (plastic_pore_coefficient != 0 || var.pore_plastic_increment)
             ? trace(s) + (plane_strain ? syy : 0) : 0;
 
