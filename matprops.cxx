@@ -232,6 +232,26 @@ double ref_pressure(const Param& param, double z)
         p = get_prem_pressure(depth);
     else if (param.control.ref_pressure_option == 2)
         p = get_prem_pressure_modified(depth);
+    else if (param.control.ref_pressure_option == 3) {
+        // Depth-integrated lithostatic pressure using a linear temperature profile.
+        // Accounts for T-dependent density: rho(T) = rho0*(1 - alpha*(T - celsius0))
+        // T(depth) = T_top + (T_bot - T_top)*depth/zlength  [linear geotherm]
+        // p(depth) = rho0*g * integral_0^depth [1 - alpha*(T(z) - celsius0)] dz
+        //          = rho0*g*depth * [1 - alpha*(T_top - celsius0)
+        //                              - alpha*(T_bot - T_top)*depth/(2*zlength)]
+        if (depth <= 0) {
+            p = 0;
+        } else {
+            const double celsius0 = 273.0;
+            double alpha_ref = param.mat.alpha[param.mat.mattype_ref];
+            double rho0_ref  = param.mat.rho0[param.mat.mattype_ref];
+            double T_top     = param.bc.surface_temperature;
+            double T_bot     = param.bc.mantle_temperature;
+            p = rho0_ref * param.control.gravity * depth
+                * (1.0 - alpha_ref * (T_top - celsius0)
+                       - alpha_ref * (T_bot - T_top) * depth / (2.0 * param.mesh.zlength));
+        }
+    }
     return p;
 }
 

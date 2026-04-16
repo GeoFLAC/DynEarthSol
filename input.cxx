@@ -710,6 +710,8 @@ static void declare_parameters(opt::Registry &cfg,
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
          "1: computing reference pressure from the PREM model.\n"
          "2: computing reference pressure from the PREM model, modified for continent.\n"
+         "3: depth-integrated lithostatic pressure using linear thermal gradient between\n"
+         "   surface_temperature and mantle_temperature.\n"
          "Options 1 and 2 need mesh.zlength, and the depth of the mesh, <= 2891 km, the depth of the last row of the PREM table.\n"
          "Any other value is rejected at startup.\n"
          "The initial stress, the derived \"reference pressure\" and the stress remap at remeshing\n"
@@ -3032,8 +3034,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
-        if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {
-            die_error(EXIT_CONFIG_VALUE, "control.ref_pressure_option must be 0, 1, or 2 (got ",
+        if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 3) {
+            die_error(EXIT_CONFIG_VALUE, "control.ref_pressure_option must be 0, 1, 2, or 3 (got ",
                       p.control.ref_pressure_option, ").");
         }
         if (p.control.iterative_return_mapping_option != 0 &&
