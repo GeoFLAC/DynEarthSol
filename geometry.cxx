@@ -1873,6 +1873,14 @@ double compute_dt(const Param& param, Variables& var)
             minh = 2 * (*var.volume)[e] / maxl;
         }
 #endif
+
+        // dt_maxwell.
+        // For Maxwell-type rheologies with shearm < 1e11 Pa, use the same
+        // visc_cut-reduced effective shear modulus as maxwell() in rheology.cxx,
+        // so that tmp = rmu_eff*dt/(2*visc_min) remains bounded by fracm/2 = 0.25.
+        double shearm = var.mat->shearm(e);
+        bool is_viscoelastic = (param.mat.rheol_type & MatProps::rh_viscous) &&
+                               (param.mat.rheol_type & MatProps::rh_elastic);
 #ifndef ACC
         const double ti_modulus = uses_ti ? var.mat->ti_stiffness_bound(e) : 0;
         if (uses_ti) {
@@ -1883,8 +1891,15 @@ double compute_dt(const Param& param, Variables& var)
             }
         } else
 #endif
-            dt_maxwell = std::min(dt_maxwell,
-                                  0.5 * var.mat->visc_min / (1e-40 + var.mat->shearm(e)));
+        if (is_viscoelastic && shearm < 1e11) {
+            double v_min = var.mat->visc_min;
+            double rmu   = (v_min < var.mat->visc_cut)
+                           ? shearm * (v_min / var.mat->visc_cut)
+                           : shearm;
+            dt_maxwell = std::min(dt_maxwell, 0.5 * v_min / (1e-40 + rmu));
+        } else {
+            dt_maxwell = std::min(dt_maxwell, 0.5 * var.mat->visc_min / (1e-40 + shearm));
+        }
         if (rsf_dtheta_max > 0) {
             const double rate =
                 2.0 * minh * current_strain_rate_invariant(var, e);

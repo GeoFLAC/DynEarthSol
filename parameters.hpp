@@ -354,7 +354,6 @@ struct BC {
     bool tbc_adiabatic[nbdrytypes_hydro] = {};
     bool has_nondefault_temperature_boundary = false;
 
-
     double winkler_delta_rho;
     bool has_winkler_foundation;
 
@@ -639,6 +638,7 @@ struct Mat {
     bool is_plane_strain;
     double visc_min;
     double visc_max;
+    double visc_cut;    // private: under it the Maxwell shear modulus scales with viscosity; 0 = off
     double tension_max;
     double therm_diff_max;
 
@@ -661,6 +661,8 @@ struct Mat {
     double_vec visc_coefficient;
     double_vec visc_activation_energy;
     double_vec visc_activation_volume;
+
+    double_vec visc_fixed;           // fixed viscosity (0 = use rheology calculation)
 
     double_vec heat_capacity;
     double_vec therm_cond;
@@ -1156,7 +1158,6 @@ struct Variables {
     segflag_t *segflag = nullptr;
     regattr_t *regattr = nullptr;
     regular_t *cell = nullptr;
-
 
     uint_vec *bcflag = nullptr;
     int_vec *bnodes[nbdrytypes] = {};

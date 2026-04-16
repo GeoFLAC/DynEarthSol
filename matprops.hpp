@@ -434,6 +434,10 @@ public:
     const bool is_plane_strain;
     const double visc_min;
     const double visc_max;
+    // mat.visc_cut; 0 = off. Under it the Maxwell
+    // update and dt_maxwell both use rmu_eff = shearm * (viscosity / visc_cut). At dt = dt_maxwell,
+    // tmp = rmu_eff*dt/(2*eta) = 0.25*max(1, visc_min/visc_cut) for any eta below the cut.
+    const double visc_cut;
     const double tension_max;
     const double therm_diff_max;
 
@@ -525,6 +529,7 @@ private:
     // detect that it moved. A version counter bumped by each mutation site would go
     // stale the first time one is added.
     int_vec cache_markers;
+    double_vec visc_fixed;           // fixed viscosity (0 = use rheology calculation)
     // A single constituent needs no averaging in the transport substeps.
     int_vec sole_material;
     double_vec cache_fractions;

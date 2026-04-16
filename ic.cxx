@@ -853,8 +853,6 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
     }
 }
 
-
-
 void initial_temperature(const Param &param, const Variables &var,
                          double_vec &temperature, double_vec &radiogenic_source,
                          double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, int_vec2D& markers_in_elem)

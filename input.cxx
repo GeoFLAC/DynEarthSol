@@ -1529,6 +1529,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Max. value of viscosity (in Pa.s); not below mat.min_viscosity")
         ("mat.min_viscosity", opt::value<double>(&p.mat.visc_min)->default_value(1e18),
          "Min. value of viscosity (in Pa.s); not above mat.max_viscosity")
+        ("mat.visc_cut", opt::value<double>(&p.mat.visc_cut)->default_value(0),
+         "Viscosity [Pa s] under which the Maxwell update and dt_maxwell use the shear "
+         "modulus G*viscosity/visc_cut. With visc_cut >= mat.min_viscosity, "
+         "dt*G_eff/(2*viscosity) stays <= 0.25 below mat.min_viscosity too (melt weakening, "
+         "control.compaction_weakened_viscosity_floor); with a smaller visc_cut it is 0.25*min_viscosity/visc_cut there. 0 = off.\n"
+         "Migration (DEV, 2026-12-15): the branch applied it at 1e15 in every run; master has no cut. "
+         "Set 1e15 to keep that behaviour.")
         ("mat.max_tension", opt::value<double>(&p.mat.tension_max)->default_value(1e9),
          "Max. value of tensile stress (in Pa)")
         ("mat.max_thermal_diffusivity", opt::value<double>(&p.mat.therm_diff_max)->default_value(5e-6),
@@ -1737,6 +1744,8 @@ static void declare_parameters(opt::Registry &cfg,
          "(alpha - phi0)/K_s*p + phi*S + phi0/K_f*S*p plus the fixed-stress terms. Option 1 needs "
          "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
          "shrinks by the smallest ratio of that storage, with the fixed-stress term, to the saturated one.")
+        ("mat.visc_fixed", opt::list()->default_value("[0]"),
+         "Fixed viscosity for each material (Pa·s). Use 0 to use the normal rheology calculation.")
         // for rate-and-state friction
         ("mat.direct_a", opt::list()->default_value("[0.020]"),
          "rate-and-state friction parameter a '[d0, d1, d2, ...]' (-)")
@@ -2607,6 +2616,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         die(EXIT_CONFIG_VALUE);
     }
 
+    if ( ! (std::isfinite(p.mat.visc_cut) && p.mat.visc_cut >= 0) )
+        die_error(EXIT_CONFIG_VALUE, "mat.visc_cut (", p.mat.visc_cut, ") must be finite and >= 0 (0 = off).");
     // The viscosity limits are the two ends of a clamp; the test also stops a NaN.
     if ( ! (p.mat.visc_min <= p.mat.visc_max) ) {
         die_error(EXIT_CONFIG_VALUE, "mat.min_viscosity (", p.mat.visc_min,
@@ -3534,6 +3545,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.visc_activation_energy", p.mat.visc_activation_energy, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.visc_activation_volume", p.mat.visc_activation_volume, p.mat.nmat, nmat_key, true);
 
+
         get_numbers(vm, "mat.heat_capacity", p.mat.heat_capacity, p.mat.nmat, nmat_key, true);
         const auto valid_adiabat = [&](int material) {
             return p.mat.heat_capacity[material] > 0 && std::isfinite(p.mat.heat_capacity[material]) &&
@@ -3647,6 +3659,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.visc_fixed", p.mat.visc_fixed, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
         if (vm.count("mat.critical_porosity") && !vm.defaulted("mat.critical_state_porosity"))

@@ -669,6 +669,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
   visc_max(p.mat.visc_max),
+  visc_cut(p.mat.visc_cut),
   tension_max(p.mat.tension_max),
   therm_diff_max(p.mat.therm_diff_max),
   coord(*var.coord),
@@ -693,6 +694,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     visc_coefficient = p.mat.visc_coefficient;
     visc_activation_energy = p.mat.visc_activation_energy;
     visc_activation_volume = p.mat.visc_activation_volume;
+    visc_fixed         = p.mat.visc_fixed;
     heat_capacity = p.mat.heat_capacity;
     fluid_heat_capacity = p.mat.fluid_heat_capacity;
     therm_cond = p.mat.therm_cond;
@@ -1392,10 +1394,12 @@ MatProps::CreepState MatProps::creep_state(int e) const
 
 double MatProps::material_visc(int m, CreepState state) const
 {
-    // Viscosity law from Chen and Morgan (1990, JGR).
-    return 0.25 * pow_safe(log_table, state.rate, visc_pow_edot[m]) * visc_coef_term[m]
+    // A fixed viscosity, else the Chen and Morgan (1990, JGR) power law.
+    if (static_cast<double>(visc_fixed[m]) > 0.0) return visc_fixed[m];
+    const double T = state.temperature, edot = state.rate;
+    return 0.25 * pow_safe(log_table, edot, visc_pow_edot[m]) * visc_coef_term[m]
          * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * state.pressure)
-         / (visc_nR[m] * state.temperature)) * 1e6;
+         / (visc_nR[m] * T)) * 1e6;
 }
 
 double MatProps::visc(int e) const

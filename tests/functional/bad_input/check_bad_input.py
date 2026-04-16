@@ -282,8 +282,12 @@ def chain(*edits):
     return edit
 
 
+def section_lines(section: str, *lines: str):
+    return replace(f"[{section}]\n", f"[{section}]\n" + "".join(line + "\n" for line in lines))
+
+
 def mat_lines(*lines: str):
-    return replace("[mat]\n", "[mat]\n" + "".join(line + "\n" for line in lines))
+    return section_lines("mat", *lines)
 
 
 # Love's A, C, L, N, F in Pa with positive elastic energy.

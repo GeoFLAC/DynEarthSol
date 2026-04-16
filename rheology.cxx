@@ -632,11 +632,23 @@ static void elastic_effective(double bulkm, double shearm, const double* de, T s
 
 #pragma acc routine seq
 template <typename T>
-static void maxwell(double bulkm, double shearm, double viscosity, double dt,
+static void maxwell(double bulkm, double shearm, double viscosity, double visc_cut, double dt,
                     const double* de, T s, double* syy = nullptr, double dpp = 0)
 {
-    // non-dimensional parameter: dt/ relaxation time
-    double tmp = 0.5 * dt * shearm / viscosity;
+    // When viscosity < visc_cut (mat.visc_cut; 0 = off), reduce the
+    // effective shear modulus so that the Maxwell relaxation time used here is consistent
+    // with the dt_maxwell calculated in compute_dt() (geometry.cxx).
+    // With rmu_eff = shearm * (viscosity / visc_cut):
+    //   tmp = rmu_eff * dt / (2 * viscosity) = shearm * dt / (2 * visc_cut)
+    // which is independent of viscosity, and equals fracm/2 = 0.25 at dt = dt_maxwell.
+    double rmu_eff = (viscosity < visc_cut)
+                     ? shearm * (viscosity / visc_cut)
+                     : shearm;
+
+    // non-dimensional stability parameter: dt / Maxwell relaxation time
+    // Stability requires tmp < 0.5
+    double tmp = 0.5 * dt * rmu_eff / viscosity;
+
     double f1 = 1 - tmp;
     double f2 = 1 / (1  + tmp);
 
@@ -648,13 +660,13 @@ static void maxwell(double bulkm, double shearm, double viscosity, double dt,
     double s0 = mean_normal_stress(s, syy);
 
     if (syy)
-        *syy = ((*syy - s0)*f1 - 2*shearm*dev)*f2 + s0 + bulkm*dv;
+        *syy = ((*syy - s0)*f1 - 2*rmu_eff*dev)*f2 + s0 + bulkm*dv;
 
-    // convert back to total stress
+    // convert back to total stress (using rmu_eff for deviatoric increments)
     for (int i=0; i<NDIMS; ++i)
-        s[i] = ((s[i] - s0) * f1 + 2 * shearm * (de[i] - dev)) * f2 + s0 + bulkm * dv;
+        s[i] = ((s[i] - s0) * f1 + 2 * rmu_eff * (de[i] - dev)) * f2 + s0 + bulkm * dv;
     for (int i=NDIMS; i<NSTR; ++i)
-        s[i] = (s[i] * f1 + 2 * shearm * de[i]) * f2;
+        s[i] = (s[i] * f1 + 2 * rmu_eff * de[i]) * f2;
     if (dpp != 0) {
         for (int i=0; i<NDIMS; ++i) s[i] += dpp;
         if (syy) *syy += dpp;
@@ -2846,7 +2858,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_maxwell:
             {
                 viscosity[e] = var.mat->visc(e);
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, s,
+                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, s,
                         plane_strain ? &syy : nullptr, dpp);
             }
             break;
@@ -2875,7 +2887,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, sv,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
@@ -2954,7 +2966,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, sv,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
