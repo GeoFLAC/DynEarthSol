@@ -41,6 +41,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.ymass = new double_vec(n);
     var.temperature_old = new double_vec(n);
     var.edvoldt = new double_vec(e);
+    var.deform_type = new int_vec(e, -1);
 
     allocate_hydraulic_state(var);
     if (param.control.fluid_mass_option == 1) {
@@ -200,6 +201,8 @@ void reallocate_variables(const Param& param, Variables& var)
     // It also binds strain_rate, recreated above. remesh() freed it (null) when the old
     // mesh was moved out.
     renew(var.mat, param, var);
+
+    renew(var.deform_type, e, -1);
 
 }
 

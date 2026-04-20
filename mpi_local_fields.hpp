@@ -18,6 +18,8 @@
 // One contiguous row per simplex in local corner order.
 #define MPI_ELEMENT_CORNERS(F) F(created_pores)
 #define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate) F(slip_eigenstrain)
+// Integer element fields: Fields packs doubles, so full() gathers these through a double copy.
+#define MPI_ELEMENT_INT_VECTORS(F) F(deform_type)
 // Copied at partitioning; kernels leave these tables unchanged, and root sends the rows
 // again when its phase changes or surface deposition change them.
 #define MPI_IMMUTABLE_ELEMENT_TABLES(F) F(material_fractions)

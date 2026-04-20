@@ -1350,6 +1350,9 @@ struct Variables {
 #endif
     }
 
+    int_vec *deform_type = nullptr; // per element: 0 elastic, 1 viscous, 2 shear failure, 3 tensile failure
+                          // (set in update_stress; -1 after remesh)
+
     double_vec *log_table = nullptr; // for log(x) lookup table
     double_vec *tan_table = nullptr; // for tan(x) lookup table
     double_vec *sin_table = nullptr; // for sin(x) lookup table

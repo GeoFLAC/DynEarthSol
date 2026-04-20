@@ -481,6 +481,7 @@ def process_single_frame(args):
         convert_field(des, frame, 'density', fvtu)
         convert_field(des, frame, 'material', fvtu)
         convert_field(des, frame, 'viscosity', fvtu)
+        convert_field(des, frame, 'deformation type', fvtu)
         convert_optional_fields(des, frame, OPTIONAL_ELEM_FIELDS, fvtu)
         
         # element number for debugging

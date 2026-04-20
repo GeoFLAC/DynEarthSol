@@ -515,6 +515,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     write_derived_fields(bin, param_, var, use_held ? held_.strain_rate : *var.strain_rate,
                          use_held ? held_.stress : *var.stress, use_held);
 
+    bin.write_cell_array(*var.deform_type, "deformation type");
+
     bin.write_point_vec_array(*var.force, "force");
     if (param_.control.has_PT && var.PT_force_residual_valid)
         bin.write_point_vec_array(*var.force_residual, "PT residual force");

@@ -292,6 +292,7 @@ void local_archive(MpiState& state, Variables& var) {
     MPI_NODE_ARRAYS(ARCHIVE)
     MPI_ELEMENT_VECTORS(ARCHIVE)
     MPI_ELEMENT_ARRAYS(ARCHIVE)
+    MPI_ELEMENT_INT_VECTORS(ARCHIVE)
     MPI_ELEMENT_CORNERS(ARCHIVE)
     MPI_IMMUTABLE_ELEMENT_TABLES(ARCHIVE)
     ARCHIVE(connectivity)
@@ -320,6 +321,7 @@ void release(Variables& var) {
     MPI_NODE_ARRAYS(RELEASE)
     MPI_ELEMENT_VECTORS(RELEASE)
     MPI_ELEMENT_ARRAYS(RELEASE)
+    MPI_ELEMENT_INT_VECTORS(RELEASE)
     MPI_ELEMENT_CORNERS(RELEASE)
     MPI_IMMUTABLE_ELEMENT_TABLES(RELEASE)
     RELEASE(connectivity)
@@ -426,6 +428,7 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
 #define SELECT_ELEMENTS(x) select(global.x, var.x, partition.elements);
     MPI_ELEMENT_VECTORS(SELECT_ELEMENTS)
     MPI_ELEMENT_ARRAYS(SELECT_ELEMENTS)
+    MPI_ELEMENT_INT_VECTORS(SELECT_ELEMENTS)
     if (global.created_pores) {
         if (!var.created_pores) var.created_pores = new double_vec;
         var.created_pores->resize(std::size_t(var.nelem)*NODES_PER_ELEM);
@@ -937,6 +940,19 @@ struct MpiSimulation::Impl {
         }
     }
 
+    // The integer element fields, through a double copy of each (exact for these small values).
+    void gather_int_elements() {
+#define GATHER_INT(x) { \
+            double_vec from(local.x->begin(), local.x->end()), to; \
+            Fields local_fields, root_fields; \
+            local_fields.add(&from); \
+            if (rank == 0) { to.resize(master->x->size()); root_fields.add(&to); } \
+            gather_rows(false, local_fields, root_fields); \
+            if (rank == 0) std::copy(to.begin(), to.end(), master->x->begin()); }
+        MPI_ELEMENT_INT_VECTORS(GATHER_INT)
+#undef GATHER_INT
+    }
+
     void full() {
         if (root_version == version) return;
         Fields root_node_fields, root_element_fields;
@@ -946,6 +962,7 @@ struct MpiSimulation::Impl {
         }
         gather_rows(true, node_fields(local), root_node_fields);
         gather_rows(false, element_fields(local), root_element_fields);
+        gather_int_elements();
         if (surface_on_ranks) collect_surface();
         if (rank == 0) {
             if (master->fluid_balance && local.fluid_balance) *master->fluid_balance = *local.fluid_balance;

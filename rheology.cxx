@@ -2110,7 +2110,8 @@ static bool law_return(const double trial[3], double a1, double a2, StrengthCurv
             failure_mode = -rejection;
             return false;
         }
-        failure_mode = 30;
+        const Strength end = strength_at(curve, depls);
+        failure_mode = (p[nd-1] >= end.ten_max - return_tolerance(p, end.amc, nd)) ? 31 : 30;
     }
     if (curve.law.mat->has_dilation_limit() &&
         (curve.law.strength.anpsi > 1 || (!curve.law.start_angles && strength_at(curve,depls).anpsi > 1))) {
@@ -2123,6 +2124,15 @@ static bool law_return(const double trial[3], double a1, double a2, StrengthCurv
     return true;
 }
 
+
+// deform_type of a plastic trial: 0 no failure, 2 shear failure, 3 tensile failure (the tension cutoff, alone or with
+// shear). elasto_plastic gives 1 for the tensile closed form; both returns give 31 for a whole-law return that ends
+// on the tensile cap and 10 or 30 for a shear return. A rejected return (< 0) stores no plastic state.
+#pragma acc routine seq
+static int plastic_deform_type(int failure_mode)
+{
+    return (failure_mode == 1 || failure_mode == 31) ? 3 : (failure_mode > 0) ? 2 : 0;
+}
 
 #pragma acc routine seq
 template <typename T>
@@ -2140,6 +2150,7 @@ static void elasto_plastic(double bulkm, double shearm,
      *   1: tensile failure
      *  10: shear failure
      *  30: return for the whole strength law (see consistent_return)
+     *  31: as 30, ending on the tensile cap
      */
     const double amc = law.strength.amc, anphi = law.strength.anphi;
     const double anpsi = law.strength.anpsi, ten_max = law.strength.ten_max;
@@ -2324,6 +2335,7 @@ static void elasto_plastic2d(double bulkm, double shearm,
      *  30: return for the whole strength law from the uncut trial
      *      (see consistent_return): tension, tension-shear corners and
      *      shear returns the closed form does not cover
+     *  31: as 30, ending on the tensile cap
      */
     const double amc = law.strength.amc, anphi = law.strength.anphi;
     const double anpsi = law.strength.anpsi, ten_max = law.strength.ten_max;
@@ -2846,6 +2858,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     else
                         elastic(bulkm, shearm, de, s);
                 }
+                (*var.deform_type)[e] = 0;
             }
             break;
         case MatProps::rh_viscous:
@@ -2854,6 +2867,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
                         plane_strain ? &syy : nullptr, pore_pressure_shift);
+                (*var.deform_type)[e] = 1;
             }
             break;
         case MatProps::rh_maxwell:
@@ -2861,6 +2875,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 viscosity[e] = var.mat->visc(e);
                 maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, s,
                         plane_strain ? &syy : nullptr, dpp);
+                (*var.deform_type)[e] = 1;
             }
             break;
         case MatProps::rh_ep:
@@ -2877,6 +2892,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
+                (*var.deform_type)[e] = plastic_deform_type(failure_mode);
             }
             break;
         case MatProps::rh_evp:
@@ -2914,6 +2930,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
                     if (plane_strain) syy = svyy;
+                    (*var.deform_type)[e] = viscosity[e] / shearm > var.dt ? 0 : 1; // elastic or viscous
                 }
                 else {
                     #pragma acc loop seq
@@ -2923,6 +2940,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     plstrain[e] += depls;
                     delta_plstrain[e] = depls;
                     if (plane_strain) syy = spyy;
+                    (*var.deform_type)[e] = plastic_deform_type(failure_mode);
                 }
             }
             break;
@@ -2932,7 +2950,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
                 // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
-                
+
 #ifdef THREED
                 select_slip_rate3(
                     param.control.rsf_slip_rate_projection_option,
@@ -2956,6 +2974,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
                 store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
+                (*var.deform_type)[e] = plastic_deform_type(failure_mode);
             }
             break;
         case MatProps::rh_evp_rsf: // rate-and-state frition model
@@ -2973,7 +2992,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
                 // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
-                
+
 #ifdef THREED
                 select_slip_rate3(
                     param.control.rsf_slip_rate_projection_option,
@@ -3007,6 +3026,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
                     if (plane_strain) syy = svyy;
+                    (*var.deform_type)[e] = 1;
                 }
                 else {
                     #pragma acc loop seq
@@ -3017,6 +3037,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     delta_plstrain[e] = depls;
                     store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
                     if (plane_strain) syy = spyy;
+                    (*var.deform_type)[e] = plastic_deform_type(failure_mode);
                 }
             }
             break;

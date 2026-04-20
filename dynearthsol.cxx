@@ -1024,6 +1024,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     bin.read_array(*var.viscosity, "viscosity");
     bin.read_array(*var.force, "force");
     bin.read_array(*var.delta_plstrain, "plastic strain increment");
+    // Set by update_stress: the frame written before a remesh on the restart step shows it.
+    bin.read_array(*var.deform_type, "deformation type");
     // The restarted frames of this step write the averaged fields the frame holds.
     var.output->read_averages(bin, var);
     var.output->resume_at(var.steps);
