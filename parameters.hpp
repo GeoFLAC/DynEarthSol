@@ -237,6 +237,8 @@ struct Control {
     double gravity;
     double characteristic_speed;
     double inertial_scaling;
+    double strain_inert;  // strain-based inertial scaling: strain tolerance per step; 0 = disabled
+    double xReyn;         // Reynolds limiter coefficient; 0 = disabled
     double dt_fraction;
     double fixed_dt;
     double damping_factor;

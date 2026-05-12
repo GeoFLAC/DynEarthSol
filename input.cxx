@@ -659,6 +659,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Fixed dt size (in seconds). If 0, dt sized will be determined dynamically.\n")
         ("control.inertial_scaling", opt::value<double>(&p.control.inertial_scaling)->default_value(1e5),
          "Scaling factor for inertial (a large number)")
+        ("control.strain_inert", opt::value<double>(&p.control.strain_inert)->default_value(0),
+         "Strain tolerance per step of the strain-based inertial scaling. When > 0, overrides inertial_scaling:\n"
+         "  dt_elastic = 0.5 * minl * strain_inert / vbc  (vbc fallback: 0.03 mm/yr = 1e-12 m/s when vbc=0).\n"
+         "  pseudo_speed = vbc / strain_inert.\n")
+        ("control.xReyn", opt::value<double>(&p.control.xReyn)->default_value(0),
+         "Reynolds limiter. When > 0, caps rho_inert so Re <= xReyn:\n"
+         "  rho_inert2 = xReyn * visc_min / (vel_max * zlength); use min(rho_inert, rho_inert2).\n")
 
         ("control.damping_option", opt::value<int>(&p.control.damping_option)->default_value(1),
          "How to damp the elastic wave?\n"

@@ -2047,20 +2047,39 @@ double compute_dt(const Param& param, Variables& var)
             dt_hydro_wave = std::max(dt_hydro_wave, hydro_wave_floor);
     }
 
-    if(param.control.use_global_velocity_scaling)
+    // Calculate dt_advection and dt_elastic
+    if (param.control.use_global_velocity_scaling)
     {
         dt_advection = 0.5 * minl / global_max_vem;
         dt_elastic = (param.control.is_quasi_static) ?
-        0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
-        0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
-        dt_elastic = std::max(dt_elastic, global_dt_min);
+            0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
+            0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
+        dt_elastic = std::max(dt_elastic, global_dt_min); // Ensure dt_elastic is not smaller than global_dt_min
     }
     else
     {
         dt_advection = 0.5 * minl / max_vbc_val;
         dt_elastic = (param.control.is_quasi_static) ?
-        0.5 * minl / (max_vbc_val * param.control.inertial_scaling) :
-        0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
+            ((param.control.strain_inert > 0) ?
+                0.5 * minl * param.control.strain_inert / global_max_vem :
+                0.5 * minl / (max_vbc_val * param.control.inertial_scaling)) :
+            0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
+    }
+
+    // Reynolds limiter — reduce dt if pseudo rho_inert implies Re > xReyn
+    if (param.control.xReyn > 0) {
+        int mref = param.mat.mattype_ref;
+        double pwave_ref = param.mat.bulk_modulus[mref] + 4.0/3.0 * param.mat.shear_modulus[mref];
+        double pseudo_sp = (param.control.strain_inert > 0) ?
+            max_vbc_val / param.control.strain_inert :
+            max_vbc_val * param.control.inertial_scaling;
+        double rho_inert  = pwave_ref / (pseudo_sp * pseudo_sp);
+        double rho_inert2 = param.control.xReyn * var.mat->visc_min
+                            / (global_max_vem * param.mesh.zlength);
+        if (rho_inert2 > 0 && rho_inert > rho_inert2) {
+            double vel_sound2 = std::sqrt(pwave_ref / rho_inert2);
+            dt_elastic = std::min(dt_elastic, 0.5 * minl / vel_sound2);
+        }
     }
 
 #ifndef ACC
@@ -2109,7 +2128,10 @@ void compute_mass(const Param &param, const Variables &var,
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    const double pseudo_speed = max_vbc_val * param.control.inertial_scaling; // for non-ATP using max velocity on boundary
+    // Derive pseudo_speed from vbc and strain tolerance
+    const double pseudo_speed = param.control.strain_inert > 0 ?
+        var.max_global_vel_mag / param.control.strain_inert :
+        max_vbc_val * param.control.inertial_scaling;
     const double pseudo_speed_ATP = var.max_global_vel_mag * param.control.inertial_scaling; // for ATP using global max velocity
 
     const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
@@ -2141,6 +2163,16 @@ void compute_mass(const Param &param, const Variables &var,
                                std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
                     : pseudo_speed;
                 rho = bulk / (speed * speed);
+                if (!param.control.use_global_velocity_scaling && param.control.strain_inert > 0) {
+                    // Use the P-wave modulus (K + 4G/3) for inertial density
+                    rho = (bulk + 4.0/3.0 * shear) / (pseudo_speed * pseudo_speed);
+                    // Cap rho_inert so Re <= xReyn
+                    if (param.control.xReyn > 0) {
+                        double rho2 = param.control.xReyn * var.mat->visc_min
+                                    / (var.max_global_vel_mag * param.mesh.zlength);
+                        if (rho2 > 0) rho = std::min(rho, rho2);
+                    }
+                }
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.
                 rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
