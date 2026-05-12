@@ -252,6 +252,21 @@ double ref_pressure(const Param& param, double z)
                        - alpha_ref * (T_bot - T_top) * depth / (2.0 * param.mesh.zlength));
         }
     }
+    else if (param.control.ref_pressure_option == 4) {
+        // Two-layer RTI benchmark: correct layered hydrostatic pressure.
+        // Upper half (depth <= zlength/2): density rho0[0].
+        // Lower half (depth >  zlength/2): density rho0[1].
+        // Each layer is in exact force balance with this profile, so only
+        // the sinusoidal interface perturbation drives flow.
+        double d1 = param.mesh.zlength * 0.5;
+        double rho1 = param.mat.rho0[0];
+        double rho2 = (param.mat.nmat >= 2) ? param.mat.rho0[1] : rho1;
+        if (depth <= d1)
+            p = rho1 * param.control.gravity * depth;
+        else
+            p = rho1 * param.control.gravity * d1
+              + rho2 * param.control.gravity * (depth - d1);
+    }
     return p;
 }
 
