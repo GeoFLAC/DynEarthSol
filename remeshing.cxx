@@ -1154,6 +1154,28 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
      * volume ratio itself (~NDIMS times too aggressive).
      * old_coord / old_connectivity must be the PRE-remesh mesh: *var.coord and *var.connectivity
      * are empty (moved out) here, so never read them (nor pass them to side_inflow_state).
+     *
+     * refinement_factor is CURRENTLY only 1 + coeff*plstrain (coeff =
+     * mmg_metric_refine_coeff): the plastic-strain trigger is the sole ACTIVE term. Two
+     * further research triggers -- spatial log10-viscosity variation and horizontal
+     * temperature anomalies gated by convective velocity -- are DISABLED (the Pass-1/2/3
+     * code below is commented out), so the mesh does NOT refine on viscosity or thermal
+     * anomalies. The rationale and weight tuning below describe that disabled path.
+     *
+     * Physical rationale
+     * ------------------
+     * The background geotherm creates a large ∂T/∂z everywhere; including it
+     * would over-refine the whole domain.  Only the HORIZONTAL gradient ∇ₕT
+     * (2D: |∂T/∂x|; 3D: |(∂T/∂x, ∂T/∂y)|) captures the lateral thermal
+     * anomaly at plume edges.  A velocity-magnitude gate M(|v̄|) limits
+     * horizontal-gradient refinement to cells with significant convective motion
+     * (upwelling stems AND spreading plume heads), leaving stagnant zones coarse.
+     *
+     * Weight tuning for a 10 km convecting layer (ΔT≈100 K, Δlog10μ≈11):
+     *   coeff       [1]      plstrain ∈ [0,1]  (mmg_metric_refine_coeff, default 5)
+     *   w_T         [m/K]    |∇ₕT| ≈ 0.01 K/m at plume    → 100  (disabled)
+     *   w_mu        [m]      |∇log10μ| ≈ 1e-3 /m           → 1000 (disabled)
+     *   v_threshold [m/s]    |v̄| gate; 1e-11 ≈ any motion   → 1e-11 (disabled)
      */
     // Not const-qualified on purpose: a const scalar is predetermined-shared in OpenMP and
     // may not appear in a shared() clause on some toolchains -- a plain local sidesteps that.
@@ -1162,10 +1184,93 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
     // Do not inflate interior targets by exp(-div u * tau): no measurable effect (the top elements
     // keep it, below).
 
-    // plastic-strain-reduced element volumes, aggregated to nodes below
+    // --- Pass 1 (only active pass): per-element plastic-strain volume-reduction factor into etmp[] ---
+    // Reuse metric (= *var.ntmp, size nnode) as scratch; zero it first. It is filled
+    // later by the maintain-size aggregation below (NOT with log10-viscosity).
+    std::fill_n(metric.begin(), var.nnode, 0.0);
+
+    // etmp[e] = vol[e] / (1 + coeff*plstrain[e])  (plastic-strain-reduced element volume, aggregated to nodes)
     #pragma omp parallel for default(none) shared(var, etmp, coeff)
     for (int e = 0; e < var.nelem; e++)
         etmp[e] = (*var.volume)[e] / (1.0 + coeff * (*var.plstrain)[e]);
+//         etmp[e] = std::log10(std::max(1.0, (*var.viscosity)[e])) * (*var.volume)[e];
+
+//     // Nodal sum: metric[n] = Σ_e log10(visc[e]) * vol[e], then normalize
+//     #pragma omp parallel for default(none) shared(var, metric, etmp)
+//     for (int n = 0; n < var.nnode; n++) {
+//         const int nsup = var.support.size(n);
+//         const int* sup = var.support.patch(n);
+//         for (int i = 0; i < nsup; ++i)
+//             metric[n] += etmp[sup[i]];
+//         metric[n] /= (*var.volume_n)[n];
+//     }
+
+//     // --- Pass 2: compute per-element refinement factor using the old connectivity, store in etmp[] ---
+//     #pragma omp parallel for default(none) shared(var, etmp, metric, old_coord, old_connectivity) \
+//         firstprivate(coeff, w_T, w_mu, v_threshold)
+//     for (int e = 0; e < var.nelem; e++) {
+//         // Horizontal T gradient only — ∂T/∂z excluded to suppress background geotherm.
+//         double dTdx = 0;
+// #ifdef THREED
+//         double dTdy = 0;
+// #endif
+//         // Full log10(μ) gradient (viscosity varies both horizontally and vertically).
+//         double dLdx = 0, dLdz = 0;
+// #ifdef THREED
+//         double dLdy = 0;
+// #endif
+//         double vmag_sum = 0;
+
+// #ifdef THREED
+//         double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+//         get_local_shape_fn(old_coord.view_const(old_connectivity[e]), (*var.volume)[e], shpdx, shpdy, shpdz);
+// #else
+//         double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+//         get_local_shape_fn(old_coord.view_const(old_connectivity[e]), (*var.volume)[e], shpdx, shpdz);
+// #endif
+
+//         for (int i = 0; i < NODES_PER_ELEM; i++) {
+//             const int    n  = old_connectivity[e][i];
+//             const double T  = (*var.temperature)[n];
+//             const double lm = metric[n];            // nodal log10(μ) from Pass 1
+//             dTdx += T  * shpdx[i];       // horizontal x-component only
+//             dLdx += lm * shpdx[i];
+//             dLdz += lm * shpdz[i];
+// #ifdef THREED
+//             dTdy += T  * shpdy[i];       // horizontal y-component (3D)
+//             dLdy += lm * shpdy[i];
+// #endif
+//             // Velocity magnitude at this node: captures rising stem AND spreading head.
+//             double v2 = 0;
+//             for (int d = 0; d < NDIMS; d++) {
+//                 const double vd = (*var.vel)[n][d];
+//                 v2 += vd * vd;
+//             }
+//             vmag_sum += std::sqrt(v2);
+//         }
+
+//         // Active-flow mask: refine horizontal T gradient wherever convection is present.
+//         const double vmag_mean = vmag_sum / NODES_PER_ELEM;
+//         const double plume_mask = (vmag_mean > v_threshold) ? 1.0 : 0.0;
+
+// #ifdef THREED
+//         const double grad_hT_mag = std::sqrt(dTdx*dTdx + dTdy*dTdy);  // 3D horizontal plane
+//         const double grad_lm_mag = std::sqrt(dLdx*dLdx + dLdy*dLdy + dLdz*dLdz);
+// #else
+//         const double grad_hT_mag = std::abs(dTdx);                      // 2D: |∂T/∂x|
+//         const double grad_lm_mag = std::sqrt(dLdx*dLdx + dLdz*dLdz);
+// #endif
+
+//         const double refinement_factor = 1.0
+//             + coeff * (*var.plstrain)[e]
+//             + w_T  * grad_hT_mag * plume_mask
+//             + w_mu * grad_lm_mag;
+
+//         etmp[e] = (*var.volume)[e] / refinement_factor;
+//     }
+
+//     // --- Pass 3: aggregate etmp[] to nodal metric (maintain-size aggregation below) ---
+//     std::fill_n(metric.begin(), var.nnode, 0.0);
 
     // SURFACE-MOTION ANTICIPATION: inflate each shrinking top element's target volume by its volume
     // loss expected over one remesh interval, so it is rebuilt with room to be crushed.

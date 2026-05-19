@@ -502,6 +502,7 @@ struct IC {
     int num_mattype_layers;
     int_vec layer_mattypes;
     double_vec mattype_layer_depths;
+    bool has_initial_remeshing;
 
     int weakzone_option;
     bool is_restarting_weakzone;

@@ -1233,6 +1233,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Material type of each material layer '[d0, d1, d2, ...]', each in [0, mat.num_materials-1]")
         ("ic.mattype_layer_depths", opt::list()->default_value("[0.5]"),
          "Depths of the interfaces of each material layer '[d0, d1, d2, ...]', d0<=d1<=d2..., (in unit of zlength)")
+        ("ic.has_initial_remeshing", opt::value<bool>(&p.ic.has_initial_remeshing)->default_value(false),
+         "Perform remeshing at the beginning (var.steps == param.mesh.quality_check_step_interval) "
+         "of the simulation to optimize irregular mesh (meshing_elem_shape == 0)?")
+
+         // weak zone
 
         ("ic.weakzone_option", opt::value<int>(&p.ic.weakzone_option)->default_value(1),
          "How to set the initial weak zone?\n"
@@ -3251,6 +3256,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.ic.temperature_option == 104 && p.bc.mantle_temperature < p.bc.surface_temperature)
             die(EXIT_CONFIG_VALUE, "ic.temperature_option = 104 requires bc.mantle_temperature >= "
                                    "bc.surface_temperature (equal is legal: an isothermal box).");
+
+        if (p.ic.has_initial_remeshing && p.mesh.meshing_elem_shape > 0) {
+            die_error(EXIT_CONFIG_VALUE, "ic.has_initial_remeshing for inital mesh optimization is not for "
+                      "regular mesh (meshing_elem_shape > 0).");
+        }
         // A restart takes its temperatures from the checkpoint and reads none of the files.
         if (p.ic.temperature_option == 90 && ! p.sim.is_restarting)
             die(EXIT_CONFIG_VALUE, "ic.temperature_option 90 is retired: use 91, whose "

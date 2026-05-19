@@ -1383,6 +1383,11 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
             if (param.sim.has_output_during_remeshing) {
                 var.output->write_exact(var, checkpoint_after_remesh);
             }
+        } else if (param.ic.has_initial_remeshing &&
+            var.steps == param.mesh.quality_check_step_interval)
+        {
+            printf("Optimizing mesh based on initial variables...\n");
+            remesh(param, var, 0);
         }
     }
     return min_quality;
