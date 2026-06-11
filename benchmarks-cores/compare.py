@@ -133,9 +133,9 @@ def show_msg(kind, max, sigma):
         return 0, 0
 
 
-def reldiff_and_show_msg(oldf, newf, kind):
+def reldiff_and_show_msg(oldf, newf, kind, size_width):
     if oldf.size != newf.size:
-        print('  %s:\t\t%-.d -> %-d (size mismatch)'%(kind, oldf.size, newf.size))
+        print('  %s:\t\t%*d -> %*d (size mismatch)'%(kind, size_width, oldf.size, size_width, newf.size))
         return 1, 1
     else:
         max, sigma = reldiff(oldf, newf)
@@ -150,6 +150,9 @@ def compare(old, new):
     Caller uses these to distinguish: bit-exact / round-off / seriously wrong.
     """
     n_fail = n_nonzero = 0
+    # marker counts are always >= node/element counts, so size their width first
+    size_width = max(len(str(old.m_x.size)), len(str(new.m_x.size)))
+    print('  %-12s\t\t %s  %s' % ('Field', 'max diff', 'stddev'))
     for a, b, kind in [
             (old.T,      new.T,      'Temperature'),
             (old.x,      new.x,      'X coordinate'),
@@ -170,7 +173,7 @@ def compare(old, new):
             (old.m_z,    new.m_z,    'Marker Z'),
             (old.m_mat,  new.m_mat,  'Marker Mat'),
             (old.m_time, new.m_time, 'Marker Time')]:
-        f, nz = reldiff_and_show_msg(a, b, kind)
+        f, nz = reldiff_and_show_msg(a, b, kind, size_width)
         n_fail += f; n_nonzero += nz
     return n_fail, n_nonzero
 
