@@ -261,7 +261,7 @@ double evaluate_mechanical_trial(const Param& param, Variables& var,
 {
     mpi_sync(var, *var.vel, MpiEntity::Node);
     w.start.restore(var);
-    update_strain_rate(var, *var.strain_rate);
+    update_strain_rate(param, var, *var.strain_rate);
     compute_dvoldt(var, *var.ntmp, *var.etmp);
     mpi_sync(var, *var.ntmp, MpiEntity::Node);
     compute_edvoldt(var, *var.ntmp, *var.edvoldt);
@@ -422,7 +422,7 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial, HydraulicSte
                 // The correction velocity is numerical. Initial output and
                 // physical transport must see rates from the restored velocity.
                 mpi_sync(var, *var.vel, MpiEntity::Node);
-                update_strain_rate(var, *var.strain_rate);
+                update_strain_rate(param, var, *var.strain_rate);
                 compute_dvoldt(var, *var.ntmp, *var.etmp);
                 mpi_sync(var, *var.ntmp, MpiEntity::Node);
                 compute_edvoldt(var, *var.ntmp, *var.edvoldt);
@@ -489,7 +489,7 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial, HydraulicSte
     for (int n=0; n<nn; ++n)
         for (int d=0; d<NDIMS; ++d) (*var.vel)[n][d] = w.old_velocity[n][d];
     mpi_sync(var, *var.vel, MpiEntity::Node);
-    update_strain_rate(var, *var.strain_rate);
+    update_strain_rate(param, var, *var.strain_rate);
     compute_dvoldt(var, *var.ntmp, *var.etmp);
     mpi_sync(var, *var.ntmp, MpiEntity::Node);
     compute_edvoldt(var, *var.ntmp, *var.edvoldt);
@@ -526,7 +526,7 @@ PTResult run_initial_equilibrium_pt(const Param& param, Variables& var)
     // update_stress uses initial_equilibrium to leave pending pressure alone.
     initial.mat.rheol_type &= ~MatProps::rh_viscous;
     if (initial.mat.rheol_type & MatProps::rh_rsf) {
-        update_strain_rate(var, *var.strain_rate);
+        update_strain_rate(param, var, *var.strain_rate);
         #pragma acc wait
         refresh_rsf_friction(initial, var, *var.dyn_fric_coeff, *var.state_variable);
         #pragma acc wait

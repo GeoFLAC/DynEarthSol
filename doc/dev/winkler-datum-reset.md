@@ -79,7 +79,7 @@ at the remesh, the base relaxes a little every step.
 4. Bookkeeping per touched element:
    - `vol_ref`, `volume`, `volume_old` are multiplied by `ratio`. So `dv = volume/volume_old − 1`
      and the NMD drift `ln(V/V_ref)` do not see the move, and `volume` stays the true geometry.
-   - Under compaction flow `melt_fraction /= ratio` (φ·V kept, like every mesh move).
+   - Under compaction flow `porosity /= ratio` (φ·V kept, like every mesh move).
    - Stress and pf shift by the reference-pressure change of the centroid move:
      `dp = ref_pressure(z_c) − ref_pressure(z_c − dz_c)`; `stress[i] −= dp` on the normal
      components (and `stressyy`), `fluid_pressure += dp`. This is the re-centring that the remesh

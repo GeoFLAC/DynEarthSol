@@ -160,6 +160,10 @@ public:
     const DiffusionShape permeability_shape, conductivity_shape;
     const bool has_conductivity_shape;
     const int permeability_evolution_option;
+    // Laws 1 and 2 only; law 3 (compaction flow) keeps the fixed hydraulic_perm here.
+    #pragma acc routine seq
+    bool hydraulic_permeability_evolves() const
+    { return permeability_evolution_option == 1 || permeability_evolution_option == 2; }
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
     double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
 
@@ -560,6 +564,12 @@ private:
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;
     std::vector<VanGenuchtenIntegral> retention_integrals;
+
+    bool compaction_flow;
+    bool melt_porosity;   // Param::porosity_is_melt(): var.porosity is the melt fraction
+    double porosity_weakening;
+    double melt_rho;
+    double melt_visc;   // compaction-flow pore-fluid viscosity: suspension floor for visc() melt-weakening
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

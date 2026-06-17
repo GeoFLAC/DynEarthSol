@@ -521,7 +521,7 @@ inline double element_relative_permeability(const MatProps &mat, int e, const La
         return laws(n, 0, mat.saturation_law(0), nullptr);
     double kr = 0, se = 0, s = 0, pores = 0;
     // Sums of w_m/(k_m*kr_m) and w_m/k_m over the present permeable materials.
-    const double pore = mat.nmat > 1 && mat.permeability_evolution_option ? mat.transport_porosity(e) : 0;
+    const double pore = mat.nmat > 1 && mat.hydraulic_permeability_evolves() ? mat.transport_porosity(e) : 0;
     double resistance = 0, saturated_resistance = 0;
     for (int m = 0; m < mat.nmat; ++m) {
         const double amount = mat.material_weight(e, m);

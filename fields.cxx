@@ -68,18 +68,28 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
                     [](double h) { return h > 0; }))
         var.matrix_pressure = new double_vec(e, 0);
     if (param.control.has_thermal_pressurization ||
-        (param.control.porosity_evolution_option && param.control.fluid_mass_option == 0 &&
+        (param.control.hydraulic_porosity_evolves() && param.control.fluid_mass_option == 0 &&
          has_temperature_transport(param)))
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
     }
-    if (param.control.porosity_evolution_option)
+    // Compaction-flow compaction flow (control.porosity_evolution_option = 3): element-centered pore
+    // pressure. Allocated unconditionally (like ppressure); only used/initialized when
+    // the flag is on, so flag-off runs are unaffected.
+    var.fluid_pressure = new double_vec(e, 0.0);
+    var.darcy_flux = new array_t(e, 0.0);   // element-centered flux vector, recomputed each step
+    var.darcy_vel  = new array_t(n, 0.0);   // nodal Darcy velocity
+    var.phi_n      = new double_vec(n, 0.0); // nodal porosity (projected porosity)
+    var.vel_s      = new array_t(n, 0.0);     // nodal solid velocity
+    var.zeta       = new double_vec(e, 0.0); // compaction viscosity
+    var.pf_target  = new double_vec(e, 0.0); // target pore pressure
+    if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
         var.plastic_porosity = new double_vec(e,0);
-    if (param.control.porosity_evolution_option &&
+    if (param.control.hydraulic_porosity_evolves() &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {
         var.created_pores = new double_vec(e*NODES_PER_ELEM,0);
         var.pore_fill = new double_vec(n,0);
@@ -108,6 +118,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.dyn_fric_coeff = new double_vec(e);
         var.state_variable = new double_vec(e);
         var.viscosity = new double_vec(e, param.mat.visc_max);
+
+        var.compaction = new double_vec(e, 0.0); // compaction pressure P_c (Maxwell-relaxed)
+        var.divq       = new double_vec(e, 0.0); // div(Darcy flux) for compaction flow
 
     }
 
@@ -171,8 +184,8 @@ void reallocate_variables(const Param& param, Variables& var)
 
     renew(var.volume_n, n);
 
-    // ContentRemap::transfer sizes and fills a porosity that is in use.
-    if (!param.has_porosity()) var.porosity->assign(e, 0.0);
+    // ContentRemap::transfer sizes and fills a hydraulic porosity; the element remap, a melt fraction.
+    if (!param.has_porosity() && !param.porosity_is_melt()) var.porosity->assign(e, 0.0);
 
     renew(var.coord_e, e, 0);
 
@@ -214,6 +227,21 @@ void reallocate_variables(const Param& param, Variables& var)
 
     // var.vol_drift is NOT reallocated here: NN-remapped by nn_interpolate_elem_fields
     // (its only resize). Re-adding a reset here releases the held penalty stress.
+    delete var.fluid_pressure;
+    var.fluid_pressure = new double_vec(var.nelem);
+
+    delete var.darcy_flux;
+    var.darcy_flux = new array_t(var.nelem, 0.0);
+
+    delete var.darcy_vel;
+    var.darcy_vel = new array_t(var.nnode, 0.0);
+
+    renew(var.phi_n, var.nnode, 0.0);
+
+    renew(var.zeta, var.nelem, 0.0);
+
+    renew(var.pf_target, var.nelem, 0.0);
+
     // In every run, not only under hydraulic diffusion: an element field must match the current mesh.
     renew(var.old_mean_stress, var.nelem);
 
@@ -492,6 +520,9 @@ static void temperature_step(const Param &param, const Variables &var,
                                  "Fluid injected at a temperature reaches a fixed-temperature node.");
     }
     PROFILE_RANGE(__FUNCTION__);
+    // Snapshot pre-diffusion temperature for the thermal-stress step.
+    // Kept outside the inner OpenMP region so the copy is unambiguous
+    // w.r.t. the diffusion RHS.
 #ifndef ACC
     #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
 #endif
@@ -762,7 +793,7 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
     report.omitted_energy += omitted_energy;
 }
 
-void update_strain_rate(const Variables& var, tensor_t& strain_rate)
+void update_strain_rate(const Param& param, const Variables& var, tensor_t& strain_rate)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::StrainRate, var, 0.0)) return;
@@ -772,8 +803,11 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
 
     PROFILE_RANGE(__FUNCTION__);
 
+    array_t* vel = param.control.is_compaction_flow()
+        ? var.vel_s : var.vel;
+
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, strain_rate) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for default(none) shared(var, vel, strain_rate) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
@@ -786,7 +820,7 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
 #endif
         TensorAccessor s = strain_rate[e];
         
-        ConstArrayIndirectAccessor v = var.vel->view_const((*var.connectivity)[e]);
+        ConstArrayIndirectAccessor v = vel->view_const((*var.connectivity)[e]);
 
         // XX component
         int n = 0;
@@ -1069,6 +1103,10 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             double vol = (*var.volume)[e];
             ElemCacheAccessor tr = tmp_result[e];
 
+            // Compaction flow: porosity is the evolving porosity used for the mixture stress below.
+            const bool cflow = param.control.is_compaction_flow();
+            const double phi_e = cflow ? (*var.porosity)[e] : var.mat->phi(e);
+
             double buoy = 0;
             if (param.control.gravity != 0) {
                 // Unsaturated pores carry only S of their water weight.
@@ -1078,9 +1116,18 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 
-            // the stress the force sees: the stored stress plus force-only terms
+
+            // Effective MIXTURE stress for the compaction-flow solid momentum (DES stress tension-positive,
+            // fluid_pressure compression-positive): sigma_mix = (1-phi)*sigma - phi*Pf*I. The -phi*Pf term
+            // on the normal components is how the pore fluid pushes back on the matrix. Without the
+            // flag, sm == s so the momentum balance is unchanged.
             double sm[NSTR];
             for (int k = 0; k < NSTR; ++k) sm[k] = s[k];
+            if (cflow) {
+                const double Pf = (*var.fluid_pressure)[e];
+                for (int k = 0; k < NSTR; ++k) sm[k] = (1.0 - phi_e) * s[k];
+                for (int k = 0; k < NDIMS; ++k) sm[k] -= phi_e * Pf;
+            }
 
             // NMD sub-patch stabilization (doc/dev/nmd-subpatch-stabilization.md):
             // elastic penalty sigma = modulus * vol_drift on the volumetric strain the
@@ -1250,7 +1297,7 @@ void update_velocity(const Variables& var, array_t& vel)
 
 }
 
-void update_coordinate(const Variables& var, array_t& coord)
+void update_coordinate(const Param& param, const Variables& var, array_t& coord)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Coordinate, var, 0.0)) return;
@@ -1264,13 +1311,16 @@ void update_coordinate(const Variables& var, array_t& coord)
 
     // for gpu parallelization dt and bound need to be sent to 
 
+    array_t* vel = param.control.is_compaction_flow()
+        ? var.vel_s : var.vel;
+
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int i=mpi_nb; i<mpi_ne; ++i) {
         for (int j=0 ; j<NDIMS; ++j){
-            (*var.coord)[i][j] += (*var.vel)[i][j] * var.dt;
+            (*var.coord)[i][j] += (*vel)[i][j] * var.dt;
         }
         
     }

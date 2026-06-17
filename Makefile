@@ -648,6 +648,7 @@ SRCS =	\
 	remeshing.cxx \
 	rheology.cxx \
 	runtime_info.cxx \
+	compaction_flow.cxx \
 	utils.cxx \
 	markerset.cxx \
 	knn.cxx \
@@ -699,6 +700,7 @@ INCS =	\
 	rheology.hpp \
 	runtime_info.hpp \
 	sortindex.hpp \
+	compaction_flow.hpp \
 	unsaturated.hpp \
 	utils.hpp
 

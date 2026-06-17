@@ -2821,6 +2821,39 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // mesh by the nearest-neighbour remap at each remesh, growing a spurious nonzero halo
         // that diffuses out of the yielding zones. Resetting to 0 makes it a true per-step rate.
         delta_plstrain[e] = 0.;
+        double dv_fluid = 0.0;
+        if (param.control.is_compaction_flow() && !(*var.is_top_elem)[e]) {
+            // Apply the eigenstrain ONLY on the real-step pass. update_stress runs every PT
+            // iteration; the normal elastic dv = volume/volume_old-1 = 0 during PT (mesh frozen) so it
+            // does not accumulate -- a nonzero dv_fluid every iteration would over-accumulate ~PT_max_iter
+            // times and blow up. So advance the eigenstrain once per real step (like the mesh volume change).
+            dv_fluid = -(*var.divq)[e] * var.dt;
+            const double dvf_max = 1.0e-3;   // clamp boundary div(q) spikes
+            if (dv_fluid >  dvf_max) dv_fluid =  dvf_max;
+            if (dv_fluid < -dvf_max) dv_fluid = -dvf_max;
+            #pragma acc loop seq
+            for (int i = 0; i < NDIMS; ++i) de[i] -= dv_fluid / NDIMS;
+        }
+
+        // Compaction-flow effective-stress coupling for plastic failure: shift the solid stress to the
+        // effective stress sigma' = sigma + Pf (DES tension-positive; Pf = fluid_pressure compression-pos)
+        // for the WHOLE rheology update, then revert to total below. The yield/return-mapping then
+        // sees sigma', so pore pressure reduces the effective confinement and promotes failure
+        // (Terzaghi). The shift is isotropic, so it is exactly neutral for the elastic/viscous parts
+        // (cancels) and leaves var.stress as the TOTAL stress (needed by update_force's mixture
+        // stress). Mutually exclusive with the Biot has_hydraulic_diffusion effective-stress path.
+        // Only for plastic rheologies (rh_ep/rh_evp): they use the incremental elastic()/maxwell()
+        // paths for which the isotropic shift is exactly neutral. Pure rh_viscous overwrites s, and
+        // has no yield, so it is excluded.
+        const bool cf_eff_stress = param.control.is_compaction_flow()
+                                  && (param.mat.rheol_type & MatProps::rh_plastic);
+        double pf_eff = 0.0;
+        if (cf_eff_stress) {
+            pf_eff = var.mat->failure_pressure_coeff(e) * (*var.fluid_pressure)[e];
+            #pragma acc loop seq
+            for (int i = 0; i < NDIMS; ++i) s[i] += pf_eff;
+            if (var.mat->is_plane_strain) syy += pf_eff;
+        }
         if (var.pore_plastic_increment) (*var.pore_plastic_increment)[e] = 0;
 
 #ifndef ACC
@@ -3046,6 +3079,16 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 //            std::exit(1);
             break;
         }
+
+        // Revert the compaction-flow effective-stress shift: sigma = sigma' - Pf, so var.stress is again
+        // on the intrinsic-solid convention (the yield above used the effective stress).
+        if (cf_eff_stress) {
+            #pragma acc loop seq
+            for (int i = 0; i < NDIMS; ++i) s[i] -= pf_eff;
+            if (var.mat->is_plane_strain) syy -= pf_eff;
+        }
+
+
         const bool yielded = delta_plstrain[e] > 0;
         if (yielded && (plastic_pore_coefficient != 0 || var.pore_plastic_increment)) {
             const int dim = plane_strain ? 3 : NDIMS;

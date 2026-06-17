@@ -16,11 +16,13 @@
 #include "utils.hpp"
 #include "geometry.hpp"
 #include "remesh-scratch.hpp"
+#include "ic.hpp"
 #include "fields.hpp"
 #include "hydraulics.hpp"
 #include "bc.hpp"
 #include "mesh.hpp"
 #include "output.hpp"
+#include "compaction_flow.hpp"
 
 #pragma acc routine seq
 static inline double current_strain_rate_invariant(
@@ -671,8 +673,8 @@ static double spr_volume_weighted_avg_strided(const int npatch, const int* patch
     return (sum_w > 0.0) ? sum_ws / sum_w : 0.0;
 }
 
-// # of max spr fields, 4 for 2D, 6 for 3D
-#define MAX_SPR_FIELDS (NDIMS*2)
+// # of max spr fields, 5 for 2D, 7 for 3D
+#define MAX_SPR_FIELDS (NDIMS*2+1)
 
 // Compute SPR nodal values
 static void spr_fused_fields(const Variables &var, 
@@ -1642,6 +1644,13 @@ void center_stress_to_ref(const Param &param, const Variables &var,
 
         // The new topo table can change the reference even at untouched elements.
         (*spr_p_ref_old)[e] = reference;
+
+        // fluid_pressure is stored compression-POSITIVE (pf > 0 at depth),
+        // the OPPOSITE sign convention to the stress above. To center it to a small
+        // residual before SPR we therefore SUBTRACT the reference lithostat p_ref = ref_pressure(z)
+        // (the stress path adds p_ref because stress is compression-negative). Restored in spr_node_to_elem.
+        if (param.control.is_compaction_flow())
+            (*var.fluid_pressure)[e] -= reference;
     }
 
     #pragma acc wait
@@ -1651,7 +1660,7 @@ void center_stress_to_ref(const Param &param, const Variables &var,
 
 void spr_elem_to_node(const Param &param, const Variables &var,
                       const tensor_t &stress, const double_vec *stressyy,
-                      tensor_t *stress_n, double_vec *stressyy_n)
+                      tensor_t *stress_n, double_vec *stressyy_n, double_vec *pf_n)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
@@ -1686,6 +1695,10 @@ void spr_elem_to_node(const Param &param, const Variables &var,
     if (stressyy)
         add_field_ptr(stressyy->data(), stressyy_n->data());
 
+    // pf_n: the fluid pressure rides along; null for a stress without one (the averaged stress).
+    if (param.control.is_compaction_flow() && pf_n)
+        add_field_ptr(var.fluid_pressure->data(), pf_n->data());
+
     // Compute SPR-recovered nodal stresses from element-centroid stresses on the old mesh.
     // Uses Zienkiewicz-Zhu superconvergent patch recovery with linear polynomial basis [1, x, y].
     // call the fused SPR kernel for all registered fields
@@ -1698,7 +1711,8 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 static void spr_node_to_elem(const Param &param, const Variables &var,
                              const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress_n, const double_vec *stressyy_n,
-                             const double_vec *pore_excess, tensor_t *stress, double_vec *stressyy)
+                             const double_vec *pore_excess, tensor_t *stress, double_vec *stressyy,
+                             double_vec *fluid_pressure)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Use the new-mesh surface table shared with restore_stress_from_ref().
@@ -1713,9 +1727,11 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
                          ? param.bc.sea_water_density * param.control.gravity : 0.0;
     const double_vec *spr_blend_weight = rs.spr_blend_weight.get();
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
+    // fluid_pressure null: no fluid pressure.
+    const bool pin_pf = param.control.is_compaction_flow() && fluid_pressure;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, surface, stress_n) \
-            firstprivate(sea_level, rho_w_g)
+            firstprivate(sea_level, rho_w_g, pin_pf)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i = 0; i < var.surfinfo.ntop; ++i) {
@@ -1732,6 +1748,8 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
 #ifdef THREED
         (*stress_n)[n][5] = 0.0;
 #endif
+        if (pin_pf)
+            (*var.pf_n)[n] = -p_ref_node;
     }
 
     // Snapshot the NN-remapped stress before the SPR average overwrites it. On
@@ -1848,12 +1866,18 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
     // Drain the async loop above: it reads stress_nn and stressyy_nn, which return frees.
     #pragma acc wait
 
+    // SPR-recovered nodal pf back onto elements, before this function returns.
+    if (pin_pf)
+        average_nodal_to_elem(static_cast<const double*>(var.pf_n->data()), *var.connectivity,
+                                var.nelem, fluid_pressure->data());
+
 }
 
 
 void restore_stress_from_ref(const Param &param, const Variables &var,
                              const SurfaceReference &surface, const RemeshScratch &rs,
-                             tensor_t *stress, double_vec *stressyy, bool averaged)
+                             tensor_t *stress, double_vec *stressyy, double_vec *fluid_pressure,
+                             bool averaged)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Restore total stress using the reference loads of the receiving elements.
@@ -1862,12 +1886,12 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
     tensor_t *stress_n = averaged ? rs.avg_stress_n.get() : rs.stress_n.get();
     if (stress_n)
         spr_node_to_elem(param, var, surface, rs, stress_n, rs.stressyy_n.get(),
-                         pore_excess, stress, stressyy);
+                         pore_excess, stress, stressyy, fluid_pressure);
 
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
     const double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, surface, \
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, fluid_pressure, surface, \
             remesh_is_changed, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
@@ -1892,6 +1916,11 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 
         if (stressyy)
             (*stressyy)[e] -= p_ref;
+
+        // Restore the reference lithostat p_ref = ref_pressure(z) for the compression-positive pf
+        // at the NEW element depth (mirror of the SUBTRACT in spr_elem_to_node).
+        if (param.control.is_compaction_flow() && fluid_pressure)
+            (*fluid_pressure)[e] += p_ref;
     }
 
     #pragma acc wait
@@ -2017,6 +2046,7 @@ double compute_dt(const Param& param, Variables& var)
     double hydro_wave_floor = std::numeric_limits<double>::max();
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
+    double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
     double minl = std::numeric_limits<double>::max();
     // rheology_type = viscous: its stress 2*eta*edot has no elastic bound, so the pseudo-mass
     // Courant dt does not cover it -- dt_viscous does, from these two element minima.
@@ -2045,12 +2075,12 @@ double compute_dt(const Param& param, Variables& var)
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2175,6 +2205,25 @@ double compute_dt(const Param& param, Variables& var)
             visc_mod_h2 = std::min(visc_mod_h2,
                                    (var.mat->bulkm(e) + shear_share * var.mat->shearm(e)) * h2_eta);
             visc_h2 = std::min(visc_h2, h2_eta);
+        }
+
+        // Compute dt_cf: explicit stability limit for the compaction flow (McKenzie) pore-pressure
+        // diffusion in evolve_pore_pressure (dPf/dt = -div(q)/S_f + ...). That term is a diffusion
+        // with hydraulic diffusivity D_h = (k/eta_f)/S_f, k = perm0*(phi-phi_c)^n_perm,
+        // S_f = phi*beta_f + (1-phi)*beta_s. Forward-Euler is stable only for dt <= 0.5*h^2/D_h.
+        // Without this the stiff-rock Maxwell dt overshoots D_h by ~100x and pf (hence the Darcy
+        // velocity) blows up. Only k>0 elements (phi above the percolation threshold) constrain dt.
+        if (param.control.is_compaction_flow()) {
+            const double phi_c = 0.00;   // percolation threshold (must match compute_darcy_flux)
+            double phi = (*var.porosity)[e];
+            double eff_phi = phi - phi_c;
+            if (eff_phi > 0.0) {
+                const double k    = cf_perm0(param) * std::pow(eff_phi, cf_n_perm(param));
+                const double S_f  = phi * cf_beta_f(param) + (1.0 - phi) * param.mat.solid_compressibility;
+                const double D_h  = (k / cf_eta_f(param)) / S_f;
+                if (D_h > 0.0)
+                    dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
+            }
         }
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
@@ -2382,20 +2431,20 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_global = hydro_diffusivity > 0
         ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection,
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf,
                           dt_viscous}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_global << " " << dt_advection << " " << dt_elastic
+                  << dt_hydro_global << " " << dt_cf << " " << dt_advection << " " << dt_elastic
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_global << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_advection << " " << dt_elastic
                       << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);

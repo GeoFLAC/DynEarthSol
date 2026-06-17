@@ -228,7 +228,9 @@ def calculate_derived_data(des, frame):
     # Element-based
     # Strain Rate: the averaged one, as for the stress below
     strain_rate = des.read_field(frame, averaged_name(des, frame, 'strain-rate'))
+    srI = first_invariant(strain_rate)
     srII = second_invariant(strain_rate)
+    cell_data['strain-rate I'] = (srI, 1)
     cell_data['strain-rate II log10'] = (np.log10(srII+1e-45), 1)
 
     # Strain
@@ -244,6 +246,12 @@ def calculate_derived_data(des, frame):
     tII = second_invariant(stress)
     cell_data['stress I'] = (tI, 1)
     cell_data['stress II'] = (tII, 1)
+    
+    try:   # control.porosity_evolution_option = 3 only
+        s_eff = -tI - des.read_field(frame, 'fluid pressure')
+        cell_data['effective stress'] = (s_eff, 1)
+    except KeyError:
+        pass
 
     # Principal Stress
     if output_principle_stress:

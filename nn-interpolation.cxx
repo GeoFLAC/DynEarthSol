@@ -621,6 +621,17 @@ namespace {
             double_vec *new_viscosity = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.viscosity, *new_viscosity, e);
 
+            // A melt fraction only: ContentRemap::transfer projects a hydraulic porosity.
+            double_vec *new_porosity = nullptr;
+            if (rs.remap_porosity) {
+                new_porosity = new double_vec(e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.porosity, *new_porosity, e);
+            }
+            double_vec *new_compaction = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.compaction, *new_compaction, e);
+            double_vec *new_divq = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.divq, *new_divq, e);
+
             // NMD sub-patch drift: DERIVED from vol_ref every step, so this remap only re-sizes
             // it (the post-remesh frame shows the averaged value). UNCONDITIONAL: the only resize.
             double_vec *new_vol_drift = new double_vec(e);
@@ -686,6 +697,15 @@ namespace {
 
             delete var.viscosity;
             var.viscosity = new_viscosity;
+
+            if (new_porosity) {
+                delete var.porosity;
+                var.porosity = new_porosity;
+            }
+            delete var.compaction;
+            var.compaction = new_compaction;
+            delete var.divq;
+            var.divq = new_divq;
         }
 
     }

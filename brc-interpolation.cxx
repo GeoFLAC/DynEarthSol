@@ -635,4 +635,21 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         rs.avg_stress_n = std::move(new_avg_stress_n);
     }
 
+    if (param.control.is_compaction_flow()) {
+        double_vec *new_pf_n = new double_vec(n);
+        interpolate_field(brc, el, old_connectivity,
+                          *var.pf_n, *new_pf_n, n);
+
+        array_t *new_vel_s = new array_t(n);
+        interpolate_field(brc, el, old_connectivity, *var.vel_s, *new_vel_s, n);
+
+        #pragma acc wait
+
+        delete var.pf_n;
+        var.pf_n = new_pf_n;
+
+        delete var.vel_s;
+        var.vel_s = new_vel_s;
+    }
+
 }

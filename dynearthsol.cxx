@@ -37,6 +37,7 @@
 #include "pseudo_transient.hpp"
 #include "remeshing.hpp"
 #include "rheology.hpp"
+#include "compaction_flow.hpp"
 #include "runtime_info.hpp"
 #include "utils.hpp"
 #include "gospl_driver/gospl-driver.hpp"
@@ -178,7 +179,11 @@ void init(const Param& param, Variables& var)
     // Must precede apply_vbcs: it is the only writer of edge_vec/edge_slot, which
     // apply_vbcs reads for any node on two boundaries at once.
     create_boundary_normals(param, var, *var.bnormals, var.edge_vec, var.edge_slot);
-    apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
+    if (param.control.is_compaction_flow()) {
+        apply_vbcs(param, var, *var.vel_s);
+        adjust_mixture_velocity(var, *var.vel);
+    } else
+        apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
     validate_temperature_bcs(param, var, var.temperature);
@@ -197,6 +202,8 @@ void init(const Param& param, Variables& var)
         if (param.control.gravity != 0)
             var.side_reference = new SurfaceReference(std::move(surface));
     }
+    // Optional Gaussian melt-fraction blob (circle/sphere) IC; self-gated on porosity_blob_amplitude.
+    initial_porosity_blob(param, var, *var.porosity);
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     if (param.control.has_hydraulic_diffusion) {
@@ -214,6 +221,8 @@ void init(const Param& param, Variables& var)
             }
         }
     }
+    if(param.control.is_compaction_flow())
+        initial_compaction_flow_state(param, var, *var.fluid_pressure);
     if (var.matrix_pressure)
         for (int e = 0; e < var.nelem; ++e) {
             double p = 0;
@@ -533,7 +542,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
-    if (param.has_porosity() && !param.control.porosity_evolution_option && bin.has_array("porosity")) {
+    if (param.has_porosity() && !param.control.hydraulic_porosity_evolves() && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),
@@ -947,6 +956,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.initial_equilibrium_done = var.steps > 0;
             }
         }
+        if (param.porosity_is_melt()) bin.read_array(*var.porosity, "melt fraction");
         // The previous step's volume, for the volumetric strain rate; a top element's also
         // holds its growth by the surface move.
         bin.read_array(*var.volume_old, "volume_old");
@@ -996,6 +1006,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Invalid surface speed in checkpoint.");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
+
+        if (param.control.is_compaction_flow()) {
+            // pf elem is written gated on porosity_evolution_option = 3 (Output::_write) -- reading it
+            // ungated broke every non-compaction-flow restart from frames written by this branch.
+            bin.read_array(*var.fluid_pressure, "fluid pressure");
+            bin.read_array(*var.compaction, "compaction pressure");
+            bin.read_array(*var.divq, "divq");
+        }
     }
 
     // Restored side-wall columns and wall shifts (remeshing_option 13, SideProfile); no record = no
@@ -1149,7 +1167,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // next step starts from the remapped velocity, which no boundary condition has touched yet:
     // unchanged conditions leave it, and the frame after a remesh always holds the record.
     bool velocity_boundary_changed = false;
-    if (!param.control.has_PT) {
+    // With compaction flow the conditions hold the solid velocity; they apply everywhere.
+    if (param.control.is_compaction_flow()) {
+        if (var.checkpoint_stage != checkpoint_after_remesh)
+            apply_vbcs(param, var, *var.vel_s);
+    }
+    else if (!param.control.has_PT) {
         int version = 0;
         if (bin.has_array("boundary condition controls version"))
             bin.read_scalar(version, "boundary condition controls version");
@@ -1206,7 +1229,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         if (param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_total_strain_rate) {
-            update_strain_rate(var, *var.strain_rate);
+            update_strain_rate(param, var, *var.strain_rate);
             #pragma acc wait
         }
         refresh_rsf_friction(param, var, *var.dyn_fric_coeff, *var.state_variable);
@@ -1311,7 +1334,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     PROFILE_RANGE(__FUNCTION__);
 
     var.motion_dt = var.dt;
-    update_coordinate(var, *var.coord);
+    update_coordinate(param, var, *var.coord);
 
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
     double top_before[NSIDEWALL] = {};
@@ -1385,7 +1408,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
     const int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
 
     for (int n=0; n<iso_steps; n++) {
-        update_strain_rate(var, *var.strain_rate);
+        update_strain_rate(param, var, *var.strain_rate);
         compute_dvoldt(var, *var.ntmp, *var.etmp);
         compute_edvoldt(var, *var.ntmp, *var.edvoldt);
         update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
@@ -1814,7 +1837,7 @@ int main(int argc, const char* argv[])
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var, &hydraulic_step));
         } else {
-            update_strain_rate(var, *var.strain_rate);
+            update_strain_rate(param, var, *var.strain_rate);
             // On the first step after a remesh, the strain rate from the freshly
             // interpolated velocity can be noisy; smooth it once before it feeds the stress.
             if (var.just_remeshed) {
@@ -1843,10 +1866,27 @@ int main(int argc, const char* argv[])
                 NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                            param.mat.is_plane_strain ? var.stressyy : nullptr);
 
+            // Compaction flow (McKenzie compaction) flow, Step 2: compute the buoyancy-driven Darcy
+            // segregation flux from fluid_pressure. Runs after update_stress; read-only w.r.t. the
+            // mechanical solver (no momentum coupling yet). Mutually exclusive with the Biot
+            // has_hydraulic_diffusion path.
+            if (param.control.is_compaction_flow()) {
+                compute_darcy_flux(param, var, *var.fluid_pressure, *var.porosity,
+                                   *var.darcy_flux, *var.darcy_vel);
+                compute_compaction(param, var, *var.porosity, *var.stress, *var.edvoldt,
+                                   *var.zeta, *var.compaction, *var.pf_target);
+                evolve_pore_pressure(param, var, *var.fluid_pressure, *var.stress, *var.darcy_flux,
+                                     *var.porosity, *var.zeta, *var.pf_target);
+            }
+
             if (!current_pressure || param.control.has_moving_mesh) {
                 update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
                 update_velocity(var, *var.vel);
                 apply_platen_velocity(param, var, *var.vel);
+
+                if (param.control.is_compaction_flow())
+                    compute_solid_velocity(param, var, *var.vel_s);
+
                 var.l2_residual = calculate_residual_force(var, *var.force_residual);
             }
         }
@@ -1854,6 +1894,12 @@ int main(int argc, const char* argv[])
         // One physical commit, after acceptance; PT trials never deposit energy.
         accumulate_shear_heat(var, heat_report);
         if (!heat_report.reported) heat_report.warn(var.steps);
+
+        // Porosity (solid mass conservation): phi += dt*(1-phi)*div(v_s). Advanced ONCE per real
+        // step AFTER the PT loop, so it uses the CONVERGED solid-velocity divergence (prototype:
+        // porosity updates only on the non-pseudo step). pf above is already consistent with it.
+        if (param.control.is_compaction_flow())
+            update_porosity(param, var, *var.porosity, *var.edvoldt);
 
         if (param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param) && !finite_density)
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
@@ -1893,7 +1939,12 @@ int main(int argc, const char* argv[])
         var.last_step_dt = var.dt;   // the frame's plastic strain rate divides by it
         const bool update_inertia = param.control.use_global_velocity_scaling ||
             (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
-        if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+        if (param.control.is_compaction_flow()) {
+            apply_vbcs(param, var, *var.vel_s);
+            adjust_mixture_velocity(var, *var.vel);
+        } else if (!param.control.has_PT) {
+            apply_vbcs(param, var, *var.vel);
+        }
         // After the boundary conditions, so the mean relaxes toward the velocity the step keeps.
         update_highpass_mean(var);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;

@@ -226,11 +226,12 @@ void smooth_strain_rate(const Variables &var, tensor_t &strain_rate,
 // stressyy, stressyy_n: the out-of-plane stress in plane strain, else null.
 void spr_elem_to_node(const Param& param, const Variables& var,
                       const tensor_t& stress, const double_vec* stressyy,
-                      tensor_t* stress_n, double_vec* stressyy_n);
+                      tensor_t* stress_n, double_vec* stressyy_n, double_vec* pf_n);
 
 void restore_stress_from_ref(const Param& param, const Variables& var,
                              const SurfaceReference& surface, const RemeshScratch& rs,
-                             tensor_t* stress, double_vec* stressyy, bool averaged = false);
+                             tensor_t* stress, double_vec* stressyy, double_vec* fluid_pressure,
+                             bool averaged = false);
 
 constexpr int dt_controls_version = 2;
 constexpr int dt_controls_v1_size = 11;

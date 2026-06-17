@@ -3262,6 +3262,9 @@ void create_top_elems(Variables& var)
         var.top_elems->assign(telems.begin(), telems.end());
     else
         var.top_elems = new int_vec(telems.begin(), telems.end());
+    var.is_top_elem = new bool_vec(var.nelem, false);
+    for (int i=0; i<var.ntop_elems; i++)
+        (*var.is_top_elem)[(*var.top_elems)[i]] = true;
 }
 
 

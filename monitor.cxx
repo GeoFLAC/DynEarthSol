@@ -774,7 +774,7 @@ const InfoFieldSpec kInfoFields[] = {
 };
 const std::size_t kNumInfoFields = std::size(kInfoFields);
 
-// One field's rendered text. The widest today is 24 chars ("dt_compaction = 1.65119e-01 yr");
+// One field's rendered text. The widest today is 24 chars ("dt_cf = 1.65119e-01 yr");
 // 96 leaves room for a long name plus a %.5e value and a unit, and emit_field dies rather
 // than truncate if a future field outgrows it. The line itself is a std::string, so there
 // is no whole-line bound to keep in step with the catalog.

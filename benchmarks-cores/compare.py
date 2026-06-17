@@ -81,6 +81,22 @@ def read_data(des, frame):
     stuff.vz = np.array(velocity[:,-1])
     stuff.pls = des.read_field(frame,'plastic strain')
 
+    try:
+        darcy_vel = des.read_field(frame, 'darcy vel')
+        stuff.vd_x = np.array(darcy_vel[:,0])
+        stuff.vd_z = np.array(darcy_vel[:,-1])
+        vel_s = des.read_field(frame, 'velocity solid')
+        stuff.vs_x = np.array(vel_s[:,0])
+        stuff.vs_z = np.array(vel_s[:,-1])
+        stuff.pf = des.read_field(frame, 'fluid pressure')
+    except KeyError:
+        # No compaction flow fields; fill with zeros for comparison
+        stuff.vd_x = np.zeros_like(stuff.vx)
+        stuff.vd_z = np.zeros_like(stuff.vz)
+        stuff.vs_x = np.zeros_like(stuff.vx)
+        stuff.vs_z = np.zeros_like(stuff.vz)
+        stuff.pf = np.zeros_like(stuff.pls)
+
     # NMD sub-patch drift (control.nmd_stab_modulus): flag-gated, and INDEPENDENT of
     # compaction flow, so it is read outside the block above. It is now carried across a
     # remesh, i.e. cross-remesh/cross-restart state -- without it a change confined to the
@@ -178,6 +194,10 @@ def compare(old, new):
             (old.c0z,    new.c0z,    'Z coord0'),
             (old.vx,     new.vx,     'X velocity'),
             (old.vz,     new.vz,     'Z velocity'),
+            (old.vd_x,   new.vd_x,   'X Darcy vel'),
+            (old.vd_z,   new.vd_z,   'Z Darcy vel'),
+            (old.vs_x,   new.vs_x,   'X solid vel'),
+            (old.vs_z,   new.vs_z,   'Z solid vel'),
             (old.pls,    new.pls,    'Pl. strain'),
             (old.tI,     new.tI,     'Stress I'),
             (old.tII,    new.tII,    'Stress II'),
@@ -185,6 +205,7 @@ def compare(old, new):
             (old.sII,    new.sII,    'Strain II'),
             (old.srI,    new.srI,    'S. rate I'),
             (old.srII,   new.srII,   'S. rate II'),
+            (old.pf,     new.pf,     'P.Fluid elem'),
             (old.vdrift, new.vdrift, 'NMDvol drift'),
             (old.phi_base, new.phi_base, 'phi baseline'),
             (old.visc,   new.visc,   'Viscosity'),

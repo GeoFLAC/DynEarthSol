@@ -14,6 +14,7 @@
 #include "gwb.hpp"
 #include "ic.hpp"
 #include "utils.hpp"
+#include "compaction_flow.hpp"
 
 namespace {
 
@@ -488,6 +489,86 @@ void initial_stress_state_1d_load(const Param &param, const Variables &var,
     compensation_pressure = ref_pressure(param, -param.mesh.zlength);
 }
 
+void initial_compaction_flow_state(const Param &param, const Variables &var,
+                             double_vec &fluid_pressure)
+{
+    // Compaction flow (McKenzie compaction) flow IC, Step 1: element-centered pore pressure set to
+    // the hydrostatic profile evaluated at each element centroid, so the segregation flux
+    // (added later) starts ~0. Stored compression-positive: Pf = -rho_f * g * z, with z up
+    // (z < 0 at depth). Mirrors initial_hydrostatic_state but on elements instead of nodes.
+    if (param.control.gravity == 0)
+        return;
+
+    const double rho_fluid = cf_rho_f(param); // fluid density [kg/m^3]
+    const double gravity = param.control.gravity;
+    const CfDatum datum = cf_datum_setup(param, var);
+
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
+        double zc = 0.0;
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            zc += coord[i][NDIMS - 1];
+        zc /= NODES_PER_ELEM;
+
+        fluid_pressure[e] = cf_pf_datum(datum, zc);
+    }
+}
+
+void initial_porosity_blob(const Param &param, const Variables &var,
+                       double_vec &porosity)
+{
+    // Initial melt-fraction (porosity) blob: a Gaussian circle (2D) / sphere (3D), using the full
+    // NDIMS radial distance to the center so it is isotropic. Element-centered, like initial_weak_zone.
+    //   phi(e) = background + amplitude * exp(-r^2 / (2*sigma^2)),   r = |x_centroid - center|
+    // Center and radius are given as fractions of the domain bounding box, so the defaults give a
+    // domain-centered blob that scales with any mesh. Gated by the has_porosity_blob switch.
+    if (!param.ic.has_porosity_blob)
+        return;
+
+    // Domain bounding box from the mesh, to map the fractional center/radius to absolute meters.
+    double lo[NDIMS], hi[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) { lo[d] = 1e300; hi[d] = -1e300; }
+    for (int n = 0; n < var.nnode; ++n) {
+        ConstArrayAccessor x = (*var.coord)[n];
+        for (int d = 0; d < NDIMS; ++d) {
+            if (x[d] < lo[d]) lo[d] = x[d];
+            if (x[d] > hi[d]) hi[d] = x[d];
+        }
+    }
+    const double height = hi[NDIMS-1] - lo[NDIMS-1];
+
+    double c[NDIMS];
+    c[0] = lo[0] + param.ic.porosity_blob_x_center * (hi[0] - lo[0]);
+#ifdef THREED
+    c[1] = lo[1] + param.ic.porosity_blob_y_center * (hi[1] - lo[1]);
+#endif
+    c[NDIMS-1] = lo[NDIMS-1] + param.ic.porosity_blob_z_center * height;
+
+    const double amp    = param.ic.porosity_blob_amplitude;
+    const double bg     = param.ic.porosity_blob_background;
+    const double sigma  = param.ic.porosity_blob_radius * height;
+    const double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
+        double center[NDIMS] = {0};
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            for (int d = 0; d < NDIMS; ++d)
+                center[d] += coord[i][d];
+        for (int d = 0; d < NDIMS; ++d)
+            center[d] /= NODES_PER_ELEM;
+
+        double r2 = 0.0;
+        for (int d = 0; d < NDIMS; ++d)
+            r2 += (center[d] - c[d]) * (center[d] - c[d]);
+
+        double phi = bg + amp * std::exp(-r2 * inv2s2);
+        if (phi < 0.0) phi = 0.0;
+        if (phi > 1.0) phi = 1.0;
+        porosity[e] = phi;
+    }
+}
+
 // The weak zone on any mesh: sets plstrain of the elements whose centroid lies in the zone and leaves
 // the others untouched.
 void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
@@ -853,6 +934,8 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
     }
 }
 
+
+
 void initial_temperature(const Param &param, const Variables &var,
                          double_vec &temperature, double_vec &radiogenic_source,
                          double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, int_vec2D& markers_in_elem)
@@ -1105,6 +1188,9 @@ void initial_temperature(const Param &param, const Variables &var,
     // Remeshing options 1 and 13 reset the rebuilt bottom nodes to this value, so take it
     // from the bottom nodes only: a hotter interior must not heat the bottom.
     double max_temp = 0.0;
+    if (param.bc.has_bottom_temperature_bc)
+        for (int n : *var.bnodes[iboundz0])
+            temperature[n] = param.bc.mantle_temperature;
     for (int n : *var.bnodes[iboundz0])
         max_temp = std::max(max_temp, temperature[n]);
     bottom_temperature = max_temp;

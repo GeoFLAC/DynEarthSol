@@ -17,6 +17,8 @@ struct SplitParents {
 // What one remesh() passes between its steps and nothing outside it reads. remesh() owns it,
 // so all of it is freed when the remesh returns.
 struct RemeshScratch {
+    // The element remap carries var.porosity: a melt fraction (Param::porosity_is_melt()).
+    bool remap_porosity = false;
     // The stress-remap transients, on the heap: OpenACC kernels read and write them through
     // pointers, which reach managed memory but not the host stack. stress_n and spr_blend_weight
     // double as the switch for the SPR recovery: remesh() leaves them null when the rheology has

@@ -1356,7 +1356,7 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.ppressure->data(), 1}, {var.dppressure->data(), 1}});
             break;
         case MpiOp::StrainRate:
-            update_strain_rate(var, *var.strain_rate);
+            update_strain_rate(param, var, *var.strain_rate);
             break;
         case MpiOp::Dvoldt:
             compute_dvoldt(var, *var.ntmp, *var.etmp);
@@ -1396,7 +1396,7 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::Coordinate:
-            update_coordinate(var, *var.coord);
+            update_coordinate(param, var, *var.coord);
             exchange(MpiEntity::Node, {{var.coord->data(), NDIMS}});
             break;
         case MpiOp::Rotation:

@@ -410,7 +410,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(relperm, "relative permeability");
         bin.write_cell_array(density, "bulk density");
     }
-    if (var.pore_strain || var.mat->permeability_evolution_option) {
+    if ((var.pore_strain || var.mat->permeability_evolution_option) &&
+        !param_.control.is_compaction_flow()) {
         double_vec phi(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
             phi[e] = var.mat->phi(e);
@@ -445,6 +446,16 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_point_array(*var.pending_temperature,"pending temperature increment");
     }
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
+    if (param_.porosity_is_melt()) bin.write_cell_array(*var.porosity, "melt fraction");
+    if (param_.control.is_compaction_flow()) {
+        bin.write_cell_array(*var.fluid_pressure, "fluid pressure");
+        bin.write_point_vec_array(*var.vel_s, "velocity solid");
+        bin.write_point_vec_array(*var.darcy_vel, "darcy vel");
+        bin.write_cell_array(*var.darcy_flux, "darcy flux");
+        bin.write_cell_array(*var.zeta, "compaction viscosity");
+        bin.write_cell_array(*var.compaction, "compaction pressure");
+        bin.write_cell_array(*var.pf_target, "fluid pressure target");
+    }
     if (var.shear_heating_rate) {
         bin.write_cell_array(*var.shear_heating_rate, "shear heating");
         bin.write_cell_array(*var.pending_shear_heat, "pending shear heat");
@@ -993,6 +1004,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     }
     if (param_.mat.is_plane_strain)
         bin.write_cell_array(*var.stressyy, "stressyy");
+    if (param_.control.is_compaction_flow()) {
+        bin.write_cell_array(*var.divq, "divq");
+    }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged
     // binning the continuous run had at this step, instead of a fresher rebuild

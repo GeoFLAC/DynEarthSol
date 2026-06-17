@@ -236,6 +236,17 @@ struct Mesh {
     double vt_size;
 };
 
+// control.porosity_evolution_option. Compaction flow (compaction-flow melt transport): element pore
+// pressure var.fluid_pressure, the Darcy segregation flux (compute_darcy_flux) and the mixture stress
+// (1-phi)*sigma - phi*Pf plus the compaction resistance in update_force. It excludes the Biot
+// has_hydraulic_diffusion path.
+enum PorosityEvolutionOption {
+    porosity_evolution_fixed = 0,
+    porosity_evolution_biot = 1,
+    porosity_evolution_plastic = 2,
+    porosity_evolution_compaction_flow = 3
+};
+
 struct Control {
     double gravity;
     double characteristic_speed;
@@ -302,10 +313,31 @@ struct Control {
     bool has_hydraulic_diffusion;
     int fluid_mass_option = 0;
     int porosity_evolution_option = 0;
+    // Compaction flow (porosity_evolution_option = 3); callable on the device.
+    #pragma acc routine seq
+    bool is_compaction_flow() const
+    {
+        return porosity_evolution_option == porosity_evolution_compaction_flow;
+    }
+    // The hydraulic porosity evolves (options 1 and 2); option 3, compaction flow, keeps its melt
+    // fraction in var.porosity and none of the hydraulic pore state.
+    bool hydraulic_porosity_evolves() const
+    {
+        return porosity_evolution_option == porosity_evolution_biot ||
+               porosity_evolution_option == porosity_evolution_plastic;
+    }
     int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;
+
+
+    // Compaction flow (McKenzie compaction) flow: introduces the element-centered pore-pressure
+    // field var.fluid_pressure (hydrostatic IC), the buoyancy-driven Darcy segregation flux
+    // (compute_darcy_flux), and the mixture-stress momentum coupling
+    // sigma_mix = (1-phi)*sigma - phi*Pf plus compaction resistance in update_force. Default
+    // off → no effect on existing runs. Mutually exclusive with the Biot
+    // has_hydraulic_diffusion path.
 
     bool has_PT;
     bool PT_use_running_scale;
@@ -321,6 +353,9 @@ struct Control {
     int mass_scaling_reference_speed;
     int rsf_slip_rate_projection_option;
     double rsf_dtheta_max;
+
+    // compaction flow (porosity_evolution_option = 3)
+    double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*|P_s|
 
 };
 
@@ -613,6 +648,19 @@ struct IC {
     double bot_rect_y2;             // box y end as fraction of domain width [0,1] (3D only); default 0.52
     double bot_rect_z1;             // box z start as fraction from bottom [0,1]; default 0.0
     double bot_rect_z2;             // box z end as fraction from bottom [0,1]; default 0.5
+
+    // Initial melt-fraction (porosity) blob: a Gaussian circle (2D) / sphere (3D),
+    //   phi = background + amplitude*exp(-r^2/(2*sigma^2)),   r = full NDIMS distance to center.
+    // Center and radius are fractions of the domain bounding box (computed from the mesh), so the
+    // default values give a domain-centered blob that scales with any mesh. Overwrites the
+    // melt-model phi where applied; intended to seed compaction-flow tests.
+    bool has_porosity_blob;         // master switch; default false
+    double porosity_blob_amplitude; // peak porosity at the center; default 0.1
+    double porosity_blob_background; // uniform background porosity; default 0
+    double porosity_blob_x_center;  // center x as fraction of domain width [0,1]; default 0.5
+    double porosity_blob_y_center;  // center y as fraction of domain width [0,1] (3D); default 0.5
+    double porosity_blob_z_center;  // center z as fraction from the bottom [0,1]; default 0.5
+    double porosity_blob_radius;    // Gaussian sigma as fraction of the vertical extent; default 0.15
 };
 
 // Transversely isotropic stiffness in Love's (1927) notation, with the symmetry
@@ -735,17 +783,23 @@ struct Mat {
     double_vec duvaut_lions_time;
 
     // hydraulic parameters
-    int permeability_evolution_option;
-    double_vec permeability_exponent, permeability_reference_porosity;
+    int permeability_evolution_option;  // 0 fixed, 1 Kozeny-Carman, 2 power law; 3 compaction-flow k = hydraulic_perm*max(phi - phi_c, 0)^n
+    // The hydraulic permeability follows the porosity (laws 1 and 2); law 3 is compaction flow's own.
+    bool hydraulic_permeability_evolves() const
+    { return permeability_evolution_option == 1 || permeability_evolution_option == 2; }
+    double_vec permeability_exponent;   // n of the permeability law
+    double_vec permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
-    double_vec fluid_rho0;  // pore fluid density
-    double_vec fluid_heat_capacity;
+    // MatProps reads entry 0 of these two in every run (melt_rho, cf_cp_f); the initializers are
+    // the input defaults, for a Param built without validate_parameters (the unit tests).
+    double_vec fluid_rho0 = {1000.0};  // pore fluid density
+    double_vec fluid_heat_capacity = {4180.0};
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus
-    double_vec fluid_visc;  // pore fluid dynamic viscosity
+    double_vec fluid_visc = {1.002e-3};  // pore fluid dynamic viscosity; MatProps reads entry 0 (melt_visc)
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
     // Inverse solid grain bulk modulus, in 1/Pa: one per material with hydraulic
@@ -760,6 +814,18 @@ struct Mat {
     // Fluid storage of partly saturated pores: 0 keeps the saturated
     // phi0/K_f, 1 (experimental) weights it by the saturation S.
     int pore_saturation_storage_option = 0;
+
+    double n_melt;                  // melt-fraction exponent (1 = closed-form)
+    // Two-regime melt rheology (PDF §4) + effective density (PDF §5)
+    double porosity_weakening;      // melt-weakening coefficient (framework branch)
+
+    // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3).
+    // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
+    double compaction_viscosity_ratio; // bulk/shear viscosity ratio; zeta = r_zeta*eta_s*phi^-m_visc
+    double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
+    double solid_compressibility;              // solid-grain compressibility beta_s = 1/K_s [1/Pa]
+    double porosity_min;            // porosity lower clamp for the evolution update
+    double porosity_max;            // porosity upper clamp for the evolution update
 
     // rate-and-state friction parameters
     double_vec direct_a;
@@ -930,12 +996,19 @@ struct Param {
     Debug debug;
     Source source;
 
-    // var.porosity carries a pore fraction: hydraulics reads it, or a material starts with one.
-    // Otherwise it stays zero, and frames, the remesh projection and the MPI exchange skip it.
+    // var.porosity carries the hydraulic pore fraction: hydraulics reads it, or a material starts
+    // with one. Then the frame field, the remesh projection and the MPI exchange handle it.
     bool has_porosity() const
     {
         return control.has_hydraulic_diffusion ||
                std::any_of(ic.porosity.begin(), ic.porosity.end(), [](double phi) { return phi != 0; });
+    }
+    // var.porosity is the melt fraction: compaction flow evolves it, or a melt blob stays frozen in
+    // without compaction flow. Its owner is then the compaction-flow code (start state, remap,
+    // frame fields); input.cxx stops a run that asks for both uses of the array.
+    bool porosity_is_melt() const
+    {
+        return control.is_compaction_flow() || ic.has_porosity_blob;
     }
 };
 
@@ -1265,6 +1338,7 @@ struct Variables {
     int_vec *datum_base_node = nullptr;   // per node: the base (BOUNDZ0) node nearest in the horizontal -- the
                                 //   column it belongs to for bc.datum_relax_steps (mesh.cxx
                                 //   create_datum_columns, rebuilt at init/restart/remesh)
+    bool_vec *is_top_elem = nullptr;
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()
@@ -1303,6 +1377,36 @@ struct Variables {
     // init_elem_size_n must rescale it, as restore_side_fields does.
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
+    // Porosity (per element): porosity = phi in [0,1].
+
+    // Compaction flow (McKenzie compaction) flow, control.porosity_evolution_option = 3.
+    // Element-centered pore pressure [Pa], stored compression-positive (= -rho_f*g*z at IC).
+    // Staggered with the nodal velocity, matching the prototype grid; this is the state field
+    // the segregation/momentum coupling will evolve in later steps.
+    double_vec *fluid_pressure = nullptr;
+    double_vec *pf_n = nullptr;
+    // Element-centered Darcy segregation flux VECTOR q [m/s] (NDIMS components; recomputed each
+    // step from fluid_pressure in compaction_flow.cxx:compute_darcy_flux). q = -(k/eta_f) grad(P_f + rho_f g z),
+    // so it is driven by both the lateral and vertical pore-pressure gradient and buoyancy.
+    array_t *darcy_flux = nullptr;
+    // Nodal Darcy (segregation) velocity VECTOR v_d = q / phi [m/s]: the intrinsic
+    // pore-fluid velocity relative to the solid (prototype vel_d). Recomputed each step.
+    array_t *darcy_vel = nullptr;
+    // Nodal porosity (prototype phin): porosity projected to nodes (volume-weighted), needed
+    // for the nodal solid/mixture velocity split vs = vel - phi_n*v_d. Recomputed each step.
+    double_vec *phi_n = nullptr;
+    // Element divergence of the Darcy flux, div(q) [1/s]: the melt-migration volume source. Stored
+    // by evolve_pore_pressure (frozen during PT, like the flux); drives both the pf diffusion and the
+    // solid-stress melt-migration forcing str_phi = -dt*div(q)/S_f applied in update_force.
+    double_vec *divq = nullptr;
+    // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
+    //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
+    //   compaction  = compaction pressure P_c [Pa]; Maxwell-relaxed toward -zeta*edvoldt with bulk
+    //                 modulus K (tau_b = zeta/K) so it can be added to the solid mean stress stably
+    //   pf_target   = target pore pressure the relaxation drives P_f toward = P_s - P_c [Pa]
+    double_vec *zeta = nullptr;
+    double_vec *compaction = nullptr;
+    double_vec *pf_target = nullptr;
     // Reference pressure at each element centroid (update_ref_pressure_e) on the mesh of the last
     // init, remesh or frame write; restart() recomputes it on the frame's mesh, so a restart holds
     // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
@@ -1315,7 +1419,7 @@ struct Variables {
     SurfaceReference *side_reference = nullptr;
 
     // For hydraulic processes
-    double_vec *porosity = nullptr; // pore volume fraction in each element; zero unless Param::has_porosity()
+    double_vec *porosity = nullptr; // pore volume fraction in each element; Param::has_porosity() and porosity_is_melt() name its use
     double_vec *ppressure = nullptr; // pore pressure
     double_vec *dppressure = nullptr; // delta pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
@@ -1360,6 +1464,7 @@ struct Variables {
 #endif
 
     array_t *vel = nullptr, *force = nullptr, *coord0 = nullptr;
+    array_t *vel_s = nullptr;
     array_t *vel_highpass_mean = nullptr;  // running mean of vel for control.has_highpass_damping; null when off
     bool vel_highpass_mean_from_chkpt = false;  // restored at a restart: do not reset it to vel
     double highpass_rate = 0, highpass_averaging_time = 0;  // values in use (given or derived)

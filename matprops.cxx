@@ -6,6 +6,7 @@
 #include "constants.hpp"
 #include "utils.hpp"
 #include "matprops.hpp"
+#include "compaction_flow.hpp"
 
 
 namespace {
@@ -774,6 +775,11 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     fluid_bulk_modulus = p.mat.fluid_bulk_modulus;
     fluid_visc = p.mat.fluid_visc;
     biot_coeff = p.mat.biot_coeff;
+    compaction_flow = p.control.is_compaction_flow();
+    melt_porosity = p.porosity_is_melt();
+    porosity_weakening = p.mat.porosity_weakening;
+    melt_visc      = cf_eta_f(p);
+    melt_rho = cf_rho_f(p);
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
     grain_compressibility = p.mat.grain_compressibility;
     // Finite-density transport requires one common fluid. Keep uniform
@@ -1451,6 +1457,27 @@ double MatProps::visc(int e) const
     // applying min & max limits
     visc = std::clamp(visc, visc_min, visc_max);
 
+    // Compaction flow (McKenzie) melt-weakening: the pore melt weakens the SOLID MATRIX shear viscosity via
+    // the framework exp(-alpha_phi*phi) law. porosity here is the melt fraction phi (compaction_flow.cxx).
+    // IMPORTANT: do NOT collapse the matrix shear viscosity toward the pore-fluid viscosity eta_f.
+    // In McKenzie compaction-flow the matrix and melt have SEPARATE viscosities -- eta_f (mat.fluid_visc) governs the
+    // Darcy segregation (compute_darcy_flux) and is already used there; the connected solid matrix
+    // does NOT itself become the melt. Flooring the matrix shear at eta_f (=O(10) Pa.s) drives the
+    // high-phi surface elements to NEAR-FLUID values when a porosity wave arrives, which the Lagrangian
+    // solid solver cannot sustain through remeshing -> velocity NaN at the next remesh -> total blow-up.
+    // So weaken the matrix but FLOOR at a solver-stable mechanical viscosity (compaction_weakened_viscosity_floor), well
+    // above melt_visc. The compaction viscosity zeta and pf relaxation inherit this floor too, which
+    // also keeps tau = S_f*zeta from collapsing below dt.
+    if (compaction_flow) {
+        double phi = (*porosity)[e];
+        if (phi > 0.0) {
+            // framework weakening only (no suspension collapse to fluid)
+            visc = visc * std::exp(-porosity_weakening * phi);
+            const double mech_floor = 1.0e17;   // matrix shear floor (>> melt_visc); tau_Maxwell >> dt
+            visc = std::min(std::max(visc, mech_floor), visc_max);
+        }
+    }
+
     return visc;
 }
 
@@ -2023,7 +2050,16 @@ double MatProps::rho(int e) const
         result += rho0[m] * (1 - expansivity[m] * TinCelsius) * weight;
         n += weight;
     }
-    double rho = result / n;
+    double rho = result / n;   // solid density with thermal expansion
+    if (compaction_flow) {
+        // Generic compaction flow (McKenzie) mixture density: the melt (fluid) fraction phi displaces
+        // solid matrix, so rho_mix = (1-phi)*rho_solid + phi*rho_fluid, with the constant fluid
+        // density melt_rho (same value the Darcy buoyancy in compute_darcy_flux uses).
+        double phi = (*porosity)[e];
+        if (phi < 0.0) phi = 0.0;
+        if (phi > 1.0) phi = 1.0;
+        rho = (1.0 - phi) * rho + phi * melt_rho;
+    }
     return rho;
 }
 
@@ -2077,6 +2113,7 @@ double MatProps::created_porosity(int e) const
 
 double MatProps::existing_porosity(int e) const
 {
+    if (melt_porosity) return 0;   // the array holds the melt fraction, not a hydraulic porosity
     if (!pore_strain) return (*porosity)[e];
     if (!frames.empty()) return host_state(e,strain_at(e)).phi;
     const double ref = phi0(e);
@@ -2102,7 +2139,7 @@ double MatProps::phi0(int e) const
 double MatProps::material_permeability(int m, double pore) const
 {
     const double k = hydraulic_perm[m];
-    if (!permeability_evolution_option || !k) return k;
+    if (!hydraulic_permeability_evolves() || !k) return k;
     const double ref = permeability_reference_porosity.empty() ? porosity0[m] : permeability_reference_porosity[m];
     return permeability_evolution_option == 1 ? kozeny_carman(k,ref,pore) :
            k * std::pow(pore/ref,permeability_exponent[m]);
@@ -2111,7 +2148,7 @@ double MatProps::material_permeability(int m, double pore) const
 double MatProps::perm(int e) const
 {
     if (has_opening_material && phi(e) == 0) return 0;
-    if (!permeability_evolution_option) return harmonic_property(hydraulic_perm,e);
+    if (!hydraulic_permeability_evolves()) return harmonic_property(hydraulic_perm,e);
     const double pore = transport_porosity(e);
     if (pore == 0) return 0;
     // The transport porosity belongs to the element. Average resistance

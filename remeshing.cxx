@@ -34,6 +34,7 @@
 #include "remesh-scratch.hpp"
 #include "output.hpp"
 #include "rheology.hpp"
+#include "compaction_flow.hpp"
 
 #ifdef THREED
 #include "mmg/mmg3d/libmmg3d.h"
@@ -7506,6 +7507,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     rs.averages = averages;
     if (averages && spr_stress)
         rs.avg_stress_n = std::make_unique<tensor_t>(var.nnode);
+    if (param.control.is_compaction_flow())
+        var.pf_n = new double_vec(var.nnode);
 
     {
         SurfaceReference surface_old;
@@ -7518,10 +7521,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (spr_stress) {
             spr_elem_to_node(param, var, *var.stress,
                              param.mat.is_plane_strain ? var.stressyy : nullptr,
-                             rs.stress_n.get(), rs.stressyy_n.get());
+                             rs.stress_n.get(), rs.stressyy_n.get(), var.pf_n);
             if (averages)
                 spr_elem_to_node(param, var, averages->stress, nullptr, rs.avg_stress_n.get(),
-                                 nullptr);
+                                 nullptr, nullptr);
         }
     }
 
@@ -7695,6 +7698,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
 
             // interpolating fields defined on elements
+            rs.remap_porosity = param.porosity_is_melt();
             nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
 
             Barycentric_transformation bary_surface(old.coord, old.connectivity_surface, old_surface_area, true);
@@ -7877,6 +7881,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     create_boundary_nodes(var);
     validate_stress_remap_boundaries(param, var);
 
+    delete var.is_top_elem;
     create_top_elems(var);
     delete var.datum_base_node;
     create_datum_columns(param, var);
@@ -7888,9 +7893,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         SurfaceReference surface_new;
         surface_new.build(param, var);   // new mesh: create_boundary_nodes already ran
         double_vec *stressyy = param.mat.is_plane_strain ? var.stressyy : nullptr;
-        restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy);
+        restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy, var.fluid_pressure);
         if (averages)
-            restore_stress_from_ref(param, var, surface_new, rs, &averages->stress, nullptr, true);
+            restore_stress_from_ref(param, var, surface_new, rs, &averages->stress, nullptr, nullptr, true);
         update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
     }
 
@@ -7902,6 +7907,37 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (n_yield > 0)
             std::cout << "    Yield return after remap: " << n_yield << " of " << var.nelem
                       << " elements sat outside their yield surface\n";
+    }
+    if (param.control.is_compaction_flow()) {
+        delete var.pf_n;
+        // Re-impose the same compaction-flow boundary conditions a normal step applies, on the freshly
+        // interpolated/SPR-rebuilt fields -- the new-mesh fields are otherwise consumed by the next
+        // step's update_stress / update_strain_rate (top of the loop) before any compaction-flow routine would
+        // restore them, and with has_PT = no that pre-step solve is the only one.
+
+        // (1) Top pf Dirichlet: SPR rebuilds fluid_pressure but does not re-pin the surface to hydrostatic
+        // (apply_pf_top_bc runs at the end of evolve_pore_pressure every step).
+        apply_pf_top_bc(param, var, *var.fluid_pressure);
+
+        // (2) Top-surface cleanup: div(q) and compaction are interpolated across the remesh
+        // (nn_interpolate_elem_fields), so reset the top-row values to the "surface carries no
+        // compaction source" convention. This is defensive cleanup, NOT re-imposition of a
+        // per-step zeroing -- there is no per-step top-row divq zeroing (that approach was
+        // abandoned: it broke sum(div(q)*vol)=0 and leaked melt; see the compute_divq history
+        // note in compaction_flow.cxx). The interpolated top-row divq cannot inflate the surface: the
+        // first post-remesh update_stress skips the melt eigenstrain dv_fluid = -divq*dt on
+        // top-row elements (!is_top_elem, rheology.cxx), and compute_divq recomputes divq
+        // before evolve_pore_pressure reads it for the pf update.
+        #pragma omp parallel for default(none) shared(var)
+        for (int ti = 0; ti < var.ntop_elems; ++ti) {
+            (*var.divq)[(*var.top_elems)[ti]] = 0.0;
+            (*var.compaction)[(*var.top_elems)[ti]] = 0.0;
+        }
+        // (3) Solid-velocity BC: every step ends with apply_vbcs(vel_s). The next step's
+        // update_strain_rate reads the interpolated vel_s at the top of the loop, before any vbcs, so
+        // re-apply it here. (vel is left as interpolated; adjust_mixture_velocity is a reconstruction,
+        // not a BC, and needs phi_n/darcy_vel, which are zeroed here and rebuilt next step.)
+        apply_vbcs(param, var, *var.vel_s);
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
@@ -8005,7 +8041,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
                 if (!reset_bottom_temperature) continue;
-                if (param.ic.bot_perturb_type == 1) {
+                if (param.ic.bot_perturb_type == 1 || param.ic.bot_perturb_type == 3) {
                     double target_T = var.bottom_temperature;
                     double x_norm = ((*var.coord)[n][0] - bot_x_min) / bot_dx;
                     double z_norm = 0.0;
@@ -8106,7 +8142,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     if (param.sim.has_output_during_remeshing) {
         // re-computed only when outputting right after remeshing
-        update_strain_rate(var, *var.strain_rate);
+        update_strain_rate(param, var, *var.strain_rate);
         smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
     }
 
