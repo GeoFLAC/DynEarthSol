@@ -324,6 +324,58 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 }
 
 
+void smooth_strain_rate(const Variables &var, tensor_t& strain_rate,
+                        double_vec &ntmp, double_vec &etmp)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::SmoothStrainRate, var, 0.0)) return;
+#endif
+    const int mpi_ee = mpi_element_end(var), mpi_ne = mpi_node_end(var);
+    PROFILE_RANGE(__FUNCTION__);
+    // Apply the NMD smoothing operator (see smooth_elem_field) to each strain-rate
+    // component independently. Called on the step right after a remesh, where the
+    // velocity interpolated onto the new mesh can leave a noisy element strain rate.
+    for (int d = 0; d < NSTR; ++d) {
+        // Volume-weighted lump of the component from the elements onto the nodes.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, strain_rate, etmp, d) firstprivate(mpi_ee)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+        for (int e = 0; e < mpi_ee; ++e)
+            etmp[e] = strain_rate[e][d] * (*var.volume)[e];
+        mpi_sync(var, etmp, MpiEntity::Element);
+
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, ntmp, etmp) firstprivate(mpi_ne)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ne)
+        for (int n = 0; n < mpi_ne; ++n) {
+            ntmp[n] = 0.0;
+            const int nsup = var.support.size(n);
+            const int* sup = var.support.patch(n);
+            for (int i = 0; i < nsup; ++i)
+                ntmp[n] += etmp[sup[i]];
+            ntmp[n] /= (*var.volume_n)[n];
+        }
+        mpi_sync(var, ntmp, MpiEntity::Node);
+
+        // Average the nodal values back onto the elements, in place.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, strain_rate, ntmp, d) firstprivate(mpi_ee)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+        for (int e = 0; e < mpi_ee; ++e) {
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            double s = 0.0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                s += ntmp[conn[i]];
+            strain_rate[e][d] = s / NODES_PER_ELEM;
+        }
+    }
+    mpi_sync(var, strain_rate, MpiEntity::Element);
+}
+
+
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
                 double_vec *stressyy)
 {

@@ -7637,6 +7637,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // the following variables need to be re-computed only when we are
         // outputing right after remeshing
         update_strain_rate(var, *var.strain_rate);
+        smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
     }
 
@@ -7675,4 +7676,5 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     build_serpentinization_grid(param, var);
 
     var.nremesh += 1;
+    var.just_remeshed = true;
 }

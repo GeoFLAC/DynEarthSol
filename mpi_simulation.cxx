@@ -543,6 +543,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Dvoldt);
         OP_NAME(Edvoldt);
         OP_NAME(Nmd);
+        OP_NAME(SmoothStrainRate);
         OP_NAME(Mass);
         OP_NAME(MassFixedHydraulics);
         OP_NAME(TimeStep);
@@ -1349,6 +1350,9 @@ struct MpiSimulation::Impl {
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure, *var.viscosity, *var.strain,
                           *var.plstrain, *var.delta_plstrain, *var.strain_rate, *var.ppressure, *var.dppressure,
                           *var.vel, *var.dyn_fric_coeff, *var.state_variable);
+            break;
+        case MpiOp::SmoothStrainRate:
+            smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
             break;
         case MpiOp::Nmd:
             NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);

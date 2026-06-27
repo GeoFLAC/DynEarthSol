@@ -50,6 +50,7 @@ void init_var(const Param& param, Variables& var)
     var.steps = 0;
     var.nremesh = 0;
     var.nremesh_prior = 0;
+    var.just_remeshed = false;
     var.noutput = 0;
     var.nphasechange = 0;
     var.nsurface = 0;
@@ -416,6 +417,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     check_restart_revision(param, filename_save, bin.restart_revision());
     std::cout << "  Reading " << filename_save << "...\n";
 
+    // A restart begins as after a regular step: the one-shot post-remesh strain-rate
+    // smoothing stays off. The checkpoint stage below turns it on for a frame written after a remesh.
+    var.just_remeshed = false;
+
     // The step and the mesh sizes come from the frame, which holds them as every frame of
     // this layout and every frame that utils/convert_checkpoint.py writes do. .info is not read.
     for (const char *name : {"steps", "nnode", "nelem", "nseg"})
@@ -573,6 +578,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             if (stage < checkpoint_regular || stage > checkpoint_after_remesh)
                 die(EXIT_IO_RESTART, "Unknown \"checkpoint stage\" in checkpoint.");
             var.checkpoint_stage = static_cast<CheckpointStage>(stage);
+            // A continuous run smooths the strain rate on the step after a remesh.
+            var.just_remeshed = (var.checkpoint_stage == checkpoint_after_remesh);
         }
         if (param.control.has_PT && param.control.PT_use_running_scale) {
             const int fields = bin.has_array("PT initial residual maximum") +
@@ -1708,6 +1715,12 @@ int main(int argc, const char* argv[])
             require_pt_convergence(param, var, run_physical_step_pt(param, var, &hydraulic_step));
         } else {
             update_strain_rate(var, *var.strain_rate);
+            // On the first step after a remesh, the strain rate from the freshly
+            // interpolated velocity can be noisy; smooth it once before it feeds the stress.
+            if (var.just_remeshed) {
+                smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
+                var.just_remeshed = false;
+            }
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
             if (hydraulic_strain_form(param)) {

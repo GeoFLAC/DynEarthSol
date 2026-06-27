@@ -1165,6 +1165,7 @@ struct Variables {
     int nremesh;        // this run's remeshes, which the time summary and the manifest count
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
                         // remesh #N continues across a restart
+    bool just_remeshed;
     int noutput;
     int nphasechange;
     int nsurface;

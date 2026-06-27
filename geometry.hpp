@@ -205,6 +205,11 @@ void compute_spr_blend_weight(const Param& param, const Variables& var, RemeshSc
 void center_stress_to_ref(const Param& param, const Variables& var,
                           const SurfaceReference& surface, RemeshScratch& rs);
 
+// Smooth a tensor strain-rate field with the same NMD operator as smooth_elem_field,
+// applied per component. Used on the step right after a remesh (var.just_remeshed).
+void smooth_strain_rate(const Variables &var, tensor_t &strain_rate,
+                        double_vec &ntmp, double_vec &etmp);
+
 // stressyy, stressyy_n: the out-of-plane stress in plane strain, else null.
 void spr_elem_to_node(const Param& param, const Variables& var,
                       const tensor_t& stress, const double_vec* stressyy,
