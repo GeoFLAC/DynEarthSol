@@ -161,7 +161,7 @@ dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat
 capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
 stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
-time, thermal diffusion, the hydraulic limits below (with compaction flow, 0.9 of the limit in section 2.6),
+time, thermal diffusion, the hydraulic limits below (with compaction flow, $0.9m$ times the limit in section 2.6),
 the change of the
 rate-and-state state variable per step when `control.rsf_dtheta_max` is set, and Darcy heat
 advection. Without global velocity scaling or `control.characteristic_speed`, $V$ in these
@@ -209,7 +209,7 @@ With hydraulic diffusivity bound $D_e$ in element $e$,
   `control.fixed_dt = 0`.
 
 If all $D_e$ vanish, diffusion imposes no limit. Values above one require
-hydraulic diffusion and `control.fixed_dt = 0`.
+hydraulic diffusion or compaction flow, and `control.fixed_dt = 0`.
 
 **Choosing the next interval.** After the pressure correction and velocity constraints,
 `prepare_next_coupled_step()` chooses the next finite-density step and rebuilds the
@@ -495,8 +495,8 @@ not see a pressure that alternates between elements, so each element also exchan
 corners with the parts of these corners. At an open top (type 2) the surface nodes hold the potential of the surface,
 except where fluid would come in: these are closed. A node with hardly any outflow can switch from step to step. This
 amplifies round-off, so runs of two compilers, or of CPU and GPU, then agree only to about 1e-4 of the pressure.
-Builds with `nofma=1` give the same bits on both ([cpu-gpu-comparison.md](cpu-gpu-comparison.md)). The step of
-`advance_compaction_flow()` is explicit, so the time step is at most
+Builds with `nofma=1` give the same bits on both ([cpu-gpu-comparison.md](cpu-gpu-comparison.md)).
+`advance_compaction_flow()` takes explicit substeps of at most
 
 $$
 \Delta t_f = \min_e \frac{\phi_e\beta_f}{2\max_{n\in e}\left\langle k/(\mu_f h^2)\right\rangle_n} ,

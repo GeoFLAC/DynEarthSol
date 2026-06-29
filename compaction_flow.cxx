@@ -157,9 +157,9 @@ void set_flow_weights(const Variables &var)
     }
 }
 
-// The reference pressure on the mesh, the material and what passes the sides of prescribed flux. The reference
-// leaves the relief of the surface out, as only its gradient matters. duration: of the step, which ends at the
-// time of the run.
+// What stays the same during the substeps: the mesh, the reference pressure on it, the material, the strain rate
+// and what passes the sides of prescribed flux. The reference leaves the relief of the surface out, as only its
+// gradient matters. duration: of the step, which ends at the time of the run.
 void start_flow(const Param &param, const Variables &var, double duration)
 {
     const double viscosity = param.mat.fluid_visc;
@@ -389,9 +389,14 @@ void advance_compaction_flow(const Param &param, const Variables &var)
     MARK_CALL(var);
     PROFILE_RANGE(__FUNCTION__);
 
+    const int nsub = explicit_substeps(var.dt, compaction_flow_step_limit(param, var),
+                                       "Compaction flow needs too many substeps: reduce control.fixed_dt.");
     start_flow(param, var, var.dt);
-    update_flow(var);
-    update_fluid_pressure(var, var.dt);
+    for (int i = 0; i < nsub; ++i) {
+        update_flow(var);
+        update_fluid_pressure(var, var.dt / nsub);
+    }
+    #pragma acc wait
 
     // The solid takes up no fluid, so its volume strain is the change of the pores.
 #ifndef ACC

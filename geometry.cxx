@@ -2298,9 +2298,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     if (hydro_bound > 0 && param.control.hydraulic_dt_multiplier != 0)
         dt_hydro_global = subcycled ? 0.5 * param.control.hydraulic_dt_multiplier / hydro_bound
                                     : 0.5 * minl * minl / hydro_bound * param.control.hydraulic_dt_multiplier;
-    // Below the limit, which can fall until the next choice of dt.
+    // Below the limit, as each step finds its own: a mesh that moves until the next choice of dt then
+    // seldom costs one more substep.
     if (param.control.is_compaction_flow())
-        dt_hydro_global = 0.9 * compaction_flow_step_limit(param, var);
+        dt_hydro_global = 0.9 * param.control.hydraulic_dt_multiplier * compaction_flow_step_limit(param, var);
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
                           dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
                 param.control.dt_fraction;

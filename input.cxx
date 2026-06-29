@@ -871,8 +871,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability, 3 compaction flow. "
          "Model 3 gives each element a fluid pressure (output field 'fluid pressure') beside its porosity, "
          "from the start that ic.porosity_option and ic.pore_pressure_option set. The fluid flows by Darcy's law "
-         "with the permeability of model 3 (mat.permeability_evolution_option) through the sides that bc.hbc_* open. "
-         "The volume strain of the solid opens and closes the pores. "
+         "with the permeability of model 3 (mat.permeability_evolution_option) through the sides that bc.hbc_* open, "
+         "in substeps (control.hydraulic_dt_multiplier). The volume strain of the solid opens and closes the pores. "
          "Known limits: the fluid does not load the solid. Below a porosity of 0.001 an element stores fluid as at "
          "0.001, so the strain of rock almost without pores gives it a pressure without a physical meaning, which the "
          "elements around it feel. It requires mat.biot_coeff = 1 "
@@ -890,7 +890,8 @@ static void declare_parameters(opt::Registry &cfg,
          "on each connected remeshing patch.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier)->default_value(1),
          "Omitted or 1 keeps the global hydraulic diffusion limit. Values above 1 multiply it, or the elementwise "
-         "limit with control.has_local_time_stepping; they require hydraulic diffusion and fixed_dt=0. Set this "
+         "limit with control.has_local_time_stepping; they require hydraulic diffusion or compaction flow, and "
+         "fixed_dt=0. Set this "
          "to 0 for automatic hydraulic timing. That requires local stepping, finite-density explicit hydraulic "
          "coupling and fixed_dt=0. Negative values are rejected. "
          "The pressure solver uses its assembled diffusion limit to choose its substep count. "
@@ -3938,8 +3939,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.hydraulic_dt_multiplier == 0 && !automatic_hydraulic_timing_supported(p))
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier = 0 requires control.has_local_time_stepping=yes, "
                 "control.fluid_mass_option=1, explicit hydraulic coupling, and control.fixed_dt=0.");
-        if (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion)
-            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires hydraulic diffusion.");
+        if (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion && !p.control.is_compaction_flow())
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires hydraulic diffusion or compaction flow.");
         if (p.control.hydraulic_dt_multiplier > 1 && p.control.fixed_dt != 0.0)
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires control.fixed_dt=0.");
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
