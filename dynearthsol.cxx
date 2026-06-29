@@ -2,6 +2,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -72,9 +73,14 @@ void init_var(const Param& param, Variables& var)
     // them explicitly for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
+    var.dt_cf = std::numeric_limits<double>::max();   // set by compute_dt when compaction-flow is on
     var.mass_vel_mag = 0.0;   // set at every compute_mass call site (see parameters.hpp)
     var.dt_elastic_ref = 0.0;   // control.dt_collapse_factor: unchecked until an interval closes
     var.dt_elastic_win_min = std::numeric_limits<double>::max();
+    // Background McKenzie compaction length delta_c (at phi0); depends only on param, so set it once
+    // here (runs before both init() and restart()). Sizes the near-surface phi relaxation band (5*delta_c).
+    var.delta_c_bg = param.control.is_compaction_flow()
+        ? background_compaction_length(param) : 0.0;
 
     for (int i=0;i<nbdrytypes;++i)
         var.bfacets[i] = new int_pair_vec;
@@ -1764,6 +1770,8 @@ int main(int argc, const char* argv[])
     HydraulicStep hydraulic_step;
     const bool finite_density = param.control.fluid_mass_option == 1;
 
+    int cf_nsub = 1;   // compaction-flow subcycle count this step (control.compaction_substep_max > 1)
+
     std::cout << "Starting simulation...\n";
     std::cout << "  Showing model progress every "
               << param.sim.info_display_step_interval
@@ -1872,13 +1880,71 @@ int main(int argc, const char* argv[])
             // segregation flux from fluid_pressure. Runs after update_stress; read-only w.r.t. the
             // mechanical solver (no momentum coupling yet). Mutually exclusive with the Biot
             // has_hydraulic_diffusion path.
+            // Porosity (conservative melt transport, stiff-matrix limit): phi += -dt*div(q), i.e.
+            // Dphi/Dt = -div(q) from the smoothed, surface-conservative Darcy segregation-flux
+            // divergence (var.divq). Advanced ONCE per real step AFTER the PT loop, so div(q) is
+            // consistent with the CONVERGED pf/compaction state (prototype: porosity updates only on
+            // the non-pseudo step). pf above is already consistent with it. The older (1-phi)*div(v_s)
+            // solid-dilation form was dropped as non-conservative (it leaked melt).
+            // When the compaction-flow block subcycled (cf_nsub > 1), phi already advanced inside the subcycle
+            // loop together with pf -- skip the post-PT slot to avoid a double update.
+            //
+            // SUBCYCLING (control.compaction_substep_max != 1): the explicit pf update is CFL-limited at
+            // dt_cf = 0.5*h^2/D_h, often far below the Maxwell dt -- clamping the GLOBAL dt to it
+            // (legacy, compaction_substep_max = 1) runs the whole mechanical solver at the Darcy step.
+            // Instead, operator-split: freeze the solid state (stress -> P_s, edvoldt, viscosity,
+            // mesh) and advance the cheap compaction-flow system (Darcy flux -> compaction -> div(q) -> pf ->
+            // porosity) nsub times at dt/nsub <= dt_cf. The count AUTO-adapts each step to the
+            // ratio of the mechanical dt to the pf CFL, nsub = ceil(dt/(0.9*dt_cf)); with
+            // compaction_substep_max = 0 (auto, default) it is uncapped and compute_dt drops dt_cf from
+            // the global min entirely, with compaction_substep_max > 1 both nsub and the dt relaxation are
+            // capped at that value. pf and phi advance TOGETHER inside the subcycle (required for
+            // porosity-wave propagation), so the porosity update moves here from its post-PT-loop
+            // slot -- legal because compaction-flow and has_PT are mutually exclusive (input.cxx).
+            // The solid melt eigenstrain dv_fluid = -divq*dt (rheology.cxx) consumes the subcycle
+            // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change.
+            cf_nsub = 1;
             if (param.control.is_compaction_flow()) {
-                compute_darcy_flux(param, var, *var.fluid_pressure, *var.porosity,
-                                   *var.darcy_flux, *var.darcy_vel);
-                compute_compaction(param, var, *var.porosity, *var.stress, *var.edvoldt,
-                                   *var.zeta, *var.compaction, *var.pf_target);
-                evolve_pore_pressure(param, var, *var.fluid_pressure, *var.stress, *var.darcy_flux,
-                                     *var.porosity, *var.zeta, *var.pf_target);
+                if (param.control.compaction_substep_max != 1 && var.dt_cf > 0.0 &&
+                    var.dt_cf < std::numeric_limits<double>::max()) {
+                    cf_nsub = (int) std::ceil(var.dt / (0.9 * var.dt_cf));
+                    if (cf_nsub < 1) cf_nsub = 1;
+                    if (param.control.compaction_substep_max > 1 && cf_nsub > param.control.compaction_substep_max)
+                        cf_nsub = param.control.compaction_substep_max;
+                }
+                if (cf_nsub == 1) {
+                    // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
+                    compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
+                    compute_compaction(param, var, *var.porosity, *var.stress, *var.edvoldt,
+                                       *var.zeta, *var.compaction, *var.pf_target);
+                    compute_divq(param, var, *var.divq);
+                    evolve_pore_pressure(param, var, *var.fluid_pressure);
+                    update_porosity(param, var, *var.porosity, *var.edvoldt);
+                } else {
+                    const double dt_full = var.dt;
+                    var.dt = dt_full / cf_nsub;   // every compaction-flow kernel reads var.dt internally
+                    double_vec& divq_avg = *var.divq_avg;
+                    divq_avg.assign(var.nelem, 0.0);
+                    for (int s = 0; s < cf_nsub; ++s) {
+                        compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
+                        compute_compaction(param, var, *var.porosity, *var.stress, *var.edvoldt,
+                                           *var.zeta, *var.compaction, *var.pf_target);
+                        compute_divq(param, var, *var.divq);
+                        evolve_pore_pressure(param, var, *var.fluid_pressure);
+                        // Transport stages only; the rate-based regularization (band relax, phi
+                        // hyperdiffusion) is dt-scaled and applied once below with the full dt.
+                        update_porosity(param, var, *var.porosity, *var.edvoldt, PHI_TRANSPORT);
+                        #pragma omp parallel for default(none) shared(var, divq_avg)
+                        for (int e = 0; e < var.nelem; ++e)
+                            divq_avg[e] += (*var.divq)[e];
+                    }
+                    var.dt = dt_full;
+                    update_porosity(param, var, *var.porosity, *var.edvoldt, PHI_REGULARIZE);
+                    const double inv_nsub = 1.0 / cf_nsub;
+                    #pragma omp parallel for default(none) shared(var, divq_avg, inv_nsub)
+                    for (int e = 0; e < var.nelem; ++e)
+                        (*var.divq)[e] = divq_avg[e] * inv_nsub;
+                }
             }
 
             if (!current_pressure || param.control.has_moving_mesh) {
@@ -1896,12 +1962,6 @@ int main(int argc, const char* argv[])
         // One physical commit, after acceptance; PT trials never deposit energy.
         accumulate_shear_heat(var, heat_report);
         if (!heat_report.reported) heat_report.warn(var.steps);
-
-        // Porosity (solid mass conservation): phi += dt*(1-phi)*div(v_s). Advanced ONCE per real
-        // step AFTER the PT loop, so it uses the CONVERGED solid-velocity divergence (prototype:
-        // porosity updates only on the non-pseudo step). pf above is already consistent with it.
-        if (param.control.is_compaction_flow())
-            update_porosity(param, var, *var.porosity, *var.edvoldt);
 
         if (param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param) && !finite_density)
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);

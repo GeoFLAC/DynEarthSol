@@ -7926,7 +7926,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // (3) Solid-velocity BC: every step ends with apply_vbcs(vel_s). The next step's
         // update_strain_rate reads the interpolated vel_s at the top of the loop, before any vbcs, so
         // re-apply it here. (vel is left as interpolated; adjust_mixture_velocity is a reconstruction,
-        // not a BC, and needs phi_n/darcy_vel, which are zeroed here and rebuilt next step.)
+        // not a BC, and needs phi_n/vel_d, which are zeroed here and rebuilt next step.)
         apply_vbcs(param, var, *var.vel_s);
     }
 

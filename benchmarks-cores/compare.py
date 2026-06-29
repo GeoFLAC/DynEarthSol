@@ -82,9 +82,9 @@ def read_data(des, frame):
     stuff.pls = des.read_field(frame,'plastic strain')
 
     try:
-        darcy_vel = des.read_field(frame, 'darcy vel')
-        stuff.vd_x = np.array(darcy_vel[:,0])
-        stuff.vd_z = np.array(darcy_vel[:,-1])
+        vel_d = des.read_field(frame, 'velocity segregation')
+        stuff.vd_x = np.array(vel_d[:,0])
+        stuff.vd_z = np.array(vel_d[:,-1])
         vel_s = des.read_field(frame, 'velocity solid')
         stuff.vs_x = np.array(vel_s[:,0])
         stuff.vs_z = np.array(vel_s[:,-1])

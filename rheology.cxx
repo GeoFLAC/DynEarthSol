@@ -633,8 +633,15 @@ static void elastic_effective(double bulkm, double shearm, const double* de, T s
 #pragma acc routine seq
 template <typename T>
 static void maxwell(double bulkm, double shearm, double viscosity, double visc_cut, double dt,
-                    const double* de, T s, double* syy = nullptr, double dpp = 0)
+                    const double* de, T s, double* syy = nullptr, double dpp = 0,
+                    double bulk_relax = 0.0, double pref_mean = 0.0)
 {
+    // bulk_relax / pref_mean implement an optional BULK-MAXWELL volumetric law (compaction-flow compaction):
+    // the mean stress deviation from the reference (pref_mean = -P_ref) relaxes toward the viscous
+    // compaction value with bulk_relax = K*dt/zeta (tau_b = zeta/K). bulk_relax=0 (default) recovers
+    // the pure-elastic mean increment s0 + bulkm*dv (pref_mean then cancels), so non-compaction-flow calls
+    // are unchanged. Lets the matrix compact viscously while keeping the elastic K so it still resists
+    // pore-pressure on fast timescales (limits over-pressure, unlike bulkm=0).
     // When viscosity < visc_cut (mat.visc_cut; 0 = off), reduce the
     // effective shear modulus so that the Maxwell relaxation time used here is consistent
     // with the dt_maxwell calculated in compute_dt() (geometry.cxx).
@@ -662,9 +669,13 @@ static void maxwell(double bulkm, double shearm, double viscosity, double visc_c
     if (syy)
         *syy = ((*syy - s0)*f1 - 2*rmu_eff*dev)*f2 + s0 + bulkm*dv;
 
+    // New mean stress. bulk_relax=0: pure elastic s0 + bulkm*dv. bulk_relax>0: bulk-Maxwell --
+    // relax the deviation (s0 - pref_mean) toward the viscous value, leak rate bulk_relax.
+    double s_mean = (s0 - pref_mean + bulkm * dv) / (1.0 + bulk_relax) + pref_mean;
+
     // convert back to total stress (using rmu_eff for deviatoric increments)
     for (int i=0; i<NDIMS; ++i)
-        s[i] = ((s[i] - s0) * f1 + 2 * rmu_eff * (de[i] - dev)) * f2 + s0 + bulkm * dv;
+        s[i] = ((s[i] - s0) * f1 + 2 * rmu_eff * (de[i] - dev)) * f2 + s_mean;
     for (int i=NDIMS; i<NSTR; ++i)
         s[i] = (s[i] * f1 + 2 * rmu_eff * de[i]) * f2;
     if (dpp != 0) {
@@ -2792,12 +2803,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             continuum_rate = 2.0 * width * second_invariant(edot);
         }
 
-        // update strain with strain rate
-        #pragma acc loop seq
-        for (int i=0; i<NSTR; ++i) {
-            es[i] += edot[i] * strain_dt;
-        }
-
         // modified strain increment
         double de[NSTR];
         #pragma acc loop seq
@@ -2833,6 +2838,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (dv_fluid < -dvf_max) dv_fluid = -dvf_max;
             #pragma acc loop seq
             for (int i = 0; i < NDIMS; ++i) de[i] -= dv_fluid / NDIMS;
+        }
+
+        // update strain with strain increment (before the slip: the strain is total)
+        #pragma acc loop seq
+        for (int i=0; i<NSTR; ++i) {
+            es[i] += de[i];
         }
 
         // Compaction-flow effective-stress coupling for plastic failure: shift the solid stress to the
@@ -2906,6 +2917,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_maxwell:
             {
                 viscosity[e] = var.mat->visc(e);
+                // Compaction flow: the volumetric response here is the full elastic K*dv (no bulkm=0
+                // suppression and no sigma_c=zeta*div(v_s) term in the momentum balance -- neither
+                // exists). The McKenzie compaction physics is carried through the PORE PRESSURE:
+                // compute_compaction (compaction_flow.cxx) sets pf_target = P_s - P_c with the compaction
+                // pressure P_c, evolve_pore_pressure relaxes fluid_pressure toward it, and pf couples back to
+                // the solid via the dv_fluid eigenstrain (above) and the effective-stress shift. NOTE:
+                // a true viscous bulk relaxation here (maxwell bulk_relax arg) was tried and removed --
+                // it destabilizes the porosity field (compaction localization runaway).
                 maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, s,
                         plane_strain ? &syy : nullptr, dpp);
                 (*var.deform_type)[e] = 1;

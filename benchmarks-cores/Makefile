@@ -122,17 +122,18 @@ endif
 
 ORIG = orig-${CASE}
 CURR = ~/data/jobs/${CASE}
+DIR = model-${CASE}-${MODELNAME}-${NUM}
 
 all: cmp
 
 test:
 ifeq ($(INDIR), 1)
-	@echo "Test in directory: model-${CASE}-${MODELNAME} ..."
-	mkdir -p model-${CASE}-${MODELNAME}
-	cp $(CURDIR)/${EXE} model-${CASE}-${MODELNAME}/
-	cp $(CURDIR)/${CASE} model-${CASE}-${MODELNAME}/
-	@if [ -f "$(CURDIR)/../snapshot.diff" ]; then cp "$(CURDIR)/../snapshot.diff" model-${CASE}-${MODELNAME}/; fi
-	cd model-${CASE}-${MODELNAME} && \
+	@echo "Test in directory: ${DIR} ..."
+	mkdir -p ${DIR}
+	cp $(CURDIR)/${EXE} ${DIR}/
+	cp $(CURDIR)/${CASE} ${DIR}/
+	@if [ -f "$(CURDIR)/../snapshot.diff" ]; then cp "$(CURDIR)/../snapshot.diff" ${DIR}/; fi
+	cd ${DIR} && \
 	rm -f ${MODELNAME}.* && \
 	OMP_NUM_THREADS=${OMP} ${TFLAG} ${DEBUGFLAG} ./$(notdir ${EXE}) $(notdir ${CASE})
 else

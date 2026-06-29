@@ -38,6 +38,10 @@ OUTSIDE = {
     "vel_highpass_mean": "high-pass damping refused under MPI",
     # Compaction flow, thermal stress and the datum reset have no MPI kernels;
     # check_mpi_support (input.cxx) rejects them, so their fields stay on rank zero.
+    "compaction": "compaction flow", "darcy_flux": "compaction flow", "divq": "compaction flow",
+    "divq_avg": "compaction flow", "fluid_pressure": "compaction flow", "pf_n": "compaction flow",
+    "pf_target": "compaction flow", "phi_coeff": "compaction flow", "phi_n": "compaction flow",
+    "vel_d": "compaction flow", "vel_s": "compaction flow", "zeta": "compaction flow",
     "temperature_old": "thermal stress",
     "datum_base_node": "datum reset",
 }

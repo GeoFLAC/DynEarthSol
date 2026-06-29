@@ -6,6 +6,7 @@
 #include "constants.hpp"
 #include "utils.hpp"
 #include "matprops.hpp"
+#include "hydraulics.hpp"
 #include "compaction_flow.hpp"
 
 
@@ -777,8 +778,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     biot_coeff = p.mat.biot_coeff;
     compaction_flow = p.control.is_compaction_flow();
     melt_porosity = p.porosity_is_melt();
+    has_hydraulic_diffusion = p.control.has_hydraulic_diffusion;
     porosity_weakening = p.mat.porosity_weakening;
-    melt_visc      = cf_eta_f(p);
     melt_rho = cf_rho_f(p);
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
     grain_compressibility = p.mat.grain_compressibility;
@@ -1465,10 +1466,12 @@ double MatProps::visc(int e) const
     // does NOT itself become the melt. Flooring the matrix shear at eta_f (=O(10) Pa.s) drives the
     // high-phi surface elements to NEAR-FLUID values when a porosity wave arrives, which the Lagrangian
     // solid solver cannot sustain through remeshing -> velocity NaN at the next remesh -> total blow-up.
-    // So weaken the matrix but FLOOR at a solver-stable mechanical viscosity (compaction_weakened_viscosity_floor), well
-    // above melt_visc. The compaction viscosity zeta and pf relaxation inherit this floor too, which
-    // also keeps tau = S_f*zeta from collapsing below dt.
-    if (compaction_flow) {
+    // So weaken the matrix but FLOOR at a solver-stable mechanical viscosity (the hardcoded
+    // mech_floor = 1e17 Pa.s below), well above melt_visc. The compaction viscosity zeta and pf
+    // relaxation inherit this floor too, which also keeps tau = S_f*zeta from collapsing below dt.
+    // Same gate as rho(): the matrix weakening follows the melt mode, not the Darcy flag,
+    // so a frozen-in blob (compaction-flow off) keeps the same matrix rheology as the segregating run.
+    if (melt_porosity) {
         double phi = (*porosity)[e];
         if (phi > 0.0) {
             // framework weakening only (no suspension collapse to fluid)
@@ -2051,16 +2054,29 @@ double MatProps::rho(int e) const
         n += weight;
     }
     double rho = result / n;   // solid density with thermal expansion
-    if (compaction_flow) {
+    if (melt_porosity) {
         // Generic compaction flow (McKenzie) mixture density: the melt (fluid) fraction phi displaces
         // solid matrix, so rho_mix = (1-phi)*rho_solid + phi*rho_fluid, with the constant fluid
         // density melt_rho (same value the Darcy buoyancy in compute_darcy_flux uses).
+        // NOT gated on compaction_flow alone: a seeded melt blob (ic.has_porosity_blob) must stay
+        // buoyant when the Darcy machinery is off -- that is the frozen-in (zero-permeability)
+        // limit, the natural single-phase control run for the segregation experiments. Gated on
+        // the flag, the blob would be MASSLESS with compaction-flow off (uniform isothermal density -> no flow
+        // at all). phi == 0 gives rho unchanged, so melt-free runs are bit-identical either way.
         double phi = (*porosity)[e];
         if (phi < 0.0) phi = 0.0;
         if (phi > 1.0) phi = 1.0;
         rho = (1.0 - phi) * rho + phi * melt_rho;
     }
     return rho;
+}
+
+
+// Effective density for the force/mass/BC balance: see the declaration (matprops.hpp).
+double MatProps::rho_eff(int e) const
+{
+    if (compaction_flow || !has_hydraulic_diffusion) return rho(e);
+    return hydraulic_bulk_density(*this, e);
 }
 
 

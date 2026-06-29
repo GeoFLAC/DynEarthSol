@@ -450,8 +450,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (param_.control.is_compaction_flow()) {
         bin.write_cell_array(*var.fluid_pressure, "fluid pressure");
         bin.write_point_vec_array(*var.vel_s, "velocity solid");
-        bin.write_point_vec_array(*var.darcy_vel, "darcy vel");
-        bin.write_cell_array(*var.darcy_flux, "darcy flux");
+        bin.write_point_vec_array(*var.vel_d, "velocity segregation");
+        bin.write_point_vec_array(*var.darcy_flux, "darcy flux");
         bin.write_cell_array(*var.zeta, "compaction viscosity");
         bin.write_cell_array(*var.compaction, "compaction pressure");
         bin.write_cell_array(*var.pf_target, "fluid pressure target");

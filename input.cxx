@@ -17,8 +17,8 @@
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "bc.hpp"
-#include "fields.hpp"
 #include "compaction_flow.hpp"
+#include "fields.hpp"
 
 
 static void declare_point_source(opt::Registry &cfg, const char *section,
@@ -969,11 +969,28 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
-
         ("control.compaction_pc_limit_ratio", opt::value<double>(&p.control.compaction_pc_limit_ratio)->default_value(1.0),
-         "Compaction-flow compaction-pressure limit: |P_c| is capped at compaction_pc_limit_ratio*|P_s|. Bounds the "
-         "stiff zeta*edvoldt amplification of localized strain rate (e.g. plastic strain-softening) "
-         "that otherwise drives a runaway pore-pressure spike. Default 1.\n");
+         "Compaction-flow compaction-pressure limit: |P_c| is capped at compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor). "
+         "Bounds the stiff zeta*edvoldt amplification of localized strain rate (e.g. plastic strain-softening) "
+         "that otherwise drives a runaway pore-pressure spike. Default 1.\n")
+        ("control.compaction_pc_limit_floor", opt::value<double>(&p.control.compaction_pc_limit_floor)->default_value(0.0),
+         "Compaction-flow floor [Pa] on |P_s| in the P_c clamp, |P_c| <= compaction_pc_limit_ratio*max(|P_s|, "
+         "compaction_pc_limit_floor), so the viscous compaction resistance survives at the free surface (P_s "
+         "-> 0), where the volumetric checkerboard grows. Set ~zeta*div(v_s). Default 0 (off).\n")
+        ("control.compaction_substep_max", opt::value<int>(&p.control.compaction_substep_max)->default_value(0),
+         "Compaction flow SUBCYCLING: pore-pressure/porosity subcycles per mechanical step. "
+         "0 (default) = AUTO: the pf-diffusion CFL (dt_compaction) never clamps the GLOBAL dt -- the global "
+         "dt is set by the other limiters (Maxwell/elastic/advection/diffusion) and the compaction-flow system "
+         "subcycles nsub = ceil(dt/(0.9*dt_compaction)) times, i.e. the count adapts each step to the ratio "
+         "of the mechanical dt to the pf CFL. The total number of pf substeps over a run is fixed by "
+         "dt_compaction alone, so auto costs no more compaction-flow work than any cap -- it only removes redundant "
+         "mechanical steps. "
+         "1 = legacy behavior, dt_compaction clamps the global dt (no subcycling). "
+         ">1 = auto with a CAP: the global dt may grow only up to compaction_substep_max*dt_compaction and "
+         "nsub <= compaction_substep_max; use to dial back if a config destabilizes at the larger "
+         "mechanical dt. During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
+         "frozen (operator splitting; valid when dt_compaction << the solid timescale) and the solid melt "
+         "eigenstrain uses the subcycle-time-averaged div(q).\n");
 
     const char *thermal_boundary_help = "Thermal boundary: 0 insulated, 1 fixed temperature.";
     const char *thermal_value_help = "Fixed boundary temperature in K; defaults to surface_temperature (mantle_temperature at z0). "
@@ -1275,7 +1292,15 @@ static void declare_parameters(opt::Registry &cfg,
          "Thickness of the bottom shear zone for ndims = 2 and bc.vbc_x0 = 3 or an x0 normal held by "
          "letters, in m: the x0 wall velocity tapers linearly to 0 from this height above the bottom "
          "down to the bottom. 0 disables it.")
-        ;
+
+        ("bc.fix_bottom_porosity", opt::value<bool>(&p.bc.fix_bottom_porosity)->default_value(false),
+         "Compaction-flow fixed-porosity RESERVOIR base: if true, (a) pin the bottom-boundary (BOUNDZ0) elements' "
+         "phi to the background phi0 every step, (b) open the base Darcy BC to a one-way INFLOW valve "
+         "(upward q admitted -- the reservoir feeds the column at the ~q0 rate the local Darcy law carries "
+         "with the pinned phi0 row; downward leakage still clamped to zero), and (c) if porosity_background_relax > 0, "
+         "additionally relax phi toward phi0 within 5*delta_c of the base (bounded reservoir SOURCE). "
+         "The pin alone is NOT a reservoir: with a strict no-flux base the background segregation drains a "
+         "~10*delta_c depletion layer upward from the base. false = sealed no-flux base. Default false.\n");
 
     cfg.add_options()
         ("ic.mattype_option", opt::value<int>(&p.ic.mattype_option)->default_value(0),
@@ -1547,9 +1572,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.bot_rect_z2", opt::value<double>(&p.ic.bot_rect_z2)->default_value(0.5),
          "Rectangular box z end as fraction from bottom [0,1]; default 0.5.\n")
 
-        // Initial melt-fraction (porosity) Gaussian blob: circle (2D) / sphere (3D).
+        // Initial melt-fraction (porosity) blob: circle (2D) / sphere (3D).
         ("ic.has_porosity_blob", opt::value<bool>(&p.ic.has_porosity_blob)->default_value(false),
-         "Enable the initial melt-fraction (porosity) Gaussian blob. The default parameters give a "
+         "Enable the initial porosity blob (default profile: finite-amplitude magma "
+         "solitary wave; set ic.porosity_blob_gaussian = yes for a Gaussian). The default parameters give a "
          "domain-centered circle (2D) / sphere (3D); overwrites the melt-model phi where applied.\n")
         ("ic.porosity_blob_amplitude", opt::value<double>(&p.ic.porosity_blob_amplitude)->default_value(0.1),
          "Melt blob: peak melt fraction at the center. phi = background + amplitude*exp(-r^2/(2*sigma^2)).\n")
@@ -1562,7 +1588,21 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.porosity_blob_z_center", opt::value<double>(&p.ic.porosity_blob_z_center)->default_value(0.5),
          "Porosity blob: center z as a fraction from the bottom [0,1]; default 0.5 (mid-depth).\n")
         ("ic.porosity_blob_radius", opt::value<double>(&p.ic.porosity_blob_radius)->default_value(0.15),
-         "Melt blob: Gaussian sigma as a fraction of the vertical extent; default 0.15.\n")
+         "Porosity blob: Gaussian sigma as a fraction of the vertical extent (used only when "
+         "porosity_blob_gaussian = true; the solitary-wave profile sets its own width).\n")
+        ("ic.porosity_blob_eta_s", opt::value<double>(&p.ic.porosity_blob_eta_s)->default_value(0.0),
+         "Porosity blob: background matrix (solid) viscosity used for the solitary-wave compaction length "
+         "delta_c = sqrt(zeta*k/eta_f). <=0 falls back to mat.min_viscosity, which is correct only for "
+         "an isoviscous run; for a variable-viscosity run set this to the actual background viscosity "
+         "at the blob.\n")
+        ("ic.porosity_blob_1d_column", opt::value<bool>(&p.ic.porosity_blob_1d_column)->default_value(false),
+         "Porosity blob shape: false (default) => localized radial blob (circle in 2D / sphere in 3D); "
+         "true => horizontally-uniform 1-D column (vertical distance only) for a strict 1-D solitary-"
+         "wave transport test.\n")
+        ("ic.porosity_blob_gaussian", opt::value<bool>(&p.ic.porosity_blob_gaussian)->default_value(false),
+         "Melt blob profile: false (default) => finite-amplitude magma solitary-wave profile (width "
+         "set by the compaction length); true => legacy Gaussian phi = background + amplitude*"
+         "exp(-r^2/(2*sigma^2)) with sigma = porosity_blob_radius*vertical_extent.\n")
 
         ;
 
@@ -1916,13 +1956,33 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction-flow bulk/shear viscosity ratio; compaction viscosity zeta = r_zeta*eta*phi^-m_visc.\n")
         ("mat.compaction_viscosity_exponent", opt::value<double>(&p.mat.compaction_viscosity_exponent)->default_value(0.0),
          "Compaction-flow compaction-viscosity porosity exponent m in zeta = r_zeta*eta*phi^-m_visc.\n")
-        ("mat.solid_compressibility", opt::value<double>(&p.mat.solid_compressibility)->default_value(1e-14),
-         "Compaction-flow solid-grain compressibility beta_s = 1/K_s [1/Pa] in the storage S_f. "
-         "Default 1e-14 (K_s=1e14).\n")
         ("mat.porosity_min", opt::value<double>(&p.mat.porosity_min)->default_value(0.0),
          "Compaction-flow porosity lower clamp in the porosity-evolution update. Default 0.\n")
         ("mat.porosity_max", opt::value<double>(&p.mat.porosity_max)->default_value(1.0),
          "Compaction-flow porosity upper clamp in the porosity-evolution update. Default 1.\n")
+        ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(3.17e-10),
+         "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
+         "(porosity_blob_background) within 5*delta_c of the free surface (delta_c = the background compaction "
+         "length, computed at init): dphi/dt = -rate*taper^2*(phi - phi0), taper = (1 - depth/(5*delta_c)). "
+         "The per-step change scales with dt (per-step fraction = dt*rate*taper^2, clamped to 1), so the "
+         "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
+         "discontinuity); relaxes the near-surface boundary layer toward the reference porosity. 0 = off. "
+         "Default 3.17e-10 (~1/(100 yr)).\n")
+        ("control.compaction_coeff_smooth", opt::value<bool>(&p.control.compaction_coeff_smooth)->default_value(false),
+         "Compaction flow: evaluate the phi-dependent flux coefficients k(phi)=perm0*(phi-phi_c)^n/eta_f and "
+         "S_f(phi)=phi*beta_f+(1-phi)/K from a GLOBAL NMD-smoothed copy of phi, not the raw element field. "
+         "This removes the grid-scale (checkerboard) GENERATOR -- raw phi in k,S_f re-injects the Nyquist "
+         "mode every step -- without smoothing (diffusing) the transported/conserved porosity itself. "
+         "Edge-free (global), so it cannot relocate the oscillation. Default false.\n")
+        ("mat.porosity_hyperdiffusion", opt::value<double>(&p.mat.porosity_hyperdiffusion)->default_value(1e-12),
+         "Compaction flow GLOBAL real Laplacian diffusion RATE [1/s] on phi among elements: dphi/dt = "
+         "kappa*(S-I)phi, i.e. phi += kappa*dt*(S(phi)-phi), where S is one NMD (element-node-element, "
+         "volume-weighted) pass and (S-I) is the discrete Laplacian coupling node-sharing neighbors. A "
+         "genuine conservative diffusion; the per-step change scales with dt (per-step weight = kappa*dt, "
+         "clamped to 1), so the diffusion timescale ~1/kappa is dt-INDEPENDENT. Applied everywhere except the "
+         "pinned top row, with an exact volume-weighted melt-conservation correction. 2nd-order (less "
+         "scale-selective than a biharmonic), so keep kappa small to avoid smoothing the ~3-cell wave. "
+         "0 = off. Default 1e-12 (~1/(30 kyr), gentle).\n")
 
         ("mat.visc_fixed", opt::list()->default_value("[0]"),
          "Fixed viscosity for each material (Pa·s). Use 0 to use the normal rheology calculation.")
@@ -3366,14 +3426,33 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires positive mat.hydraulic_perm, "
                           "mat.fluid_visc and mat.compaction_viscosity_ratio.");
             }
-            const double eta_s = p.mat.visc_min;
-            const double zeta  = p.mat.compaction_viscosity_ratio * eta_s * std::pow(phi0, -p.mat.compaction_viscosity_exponent);
+            if ( p.control.compaction_substep_max < 0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_substep_max must be >= 0 (0 = auto, 1 = legacy, >1 = "
+                          "capped); got ", p.control.compaction_substep_max, ".");
+            }
+            std::vector<double> eta_s_local;
+            get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);
+            const int mref = (p.mat.mattype_ref >= 0 && p.mat.mattype_ref < p.mat.nmat)
+                           ? p.mat.mattype_ref : 0;
+            // Melt weakening (MatProps::visc, framework branch): with compaction flow the matrix
+            // viscosity carries exp(-porosity_weakening*phi), and zeta inherits it -- the run's
+            // ACTUAL background compaction length is weakened by exp(-aphi0/2) relative to the
+            // unweakened eta_s value.
+            const double aphi0 = p.mat.porosity_weakening * phi0;
+            const double eta_s = eta_s_local[mref] * std::exp(-aphi0);
+            // Total (dynamic) compaction resistance zeta + C*eta: the momentum solver adds the
+            // deviatoric viscous stress C = 2*(NDIMS-1)/NDIMS to 1-D compaction (see the
+            // ic.cxx melt-blob seeder / cf_magmon_speed for the derivation).
+            const double C_dev = 2.0 * (NDIMS - 1.0) / NDIMS;
+            const double rz_m  = p.mat.compaction_viscosity_ratio * std::pow(phi0, -p.mat.compaction_viscosity_exponent);
+            const double zeta  = (rz_m + C_dev) * eta_s;
             const double perm  = cf_perm0(p)  * std::pow(phi0,  cf_n_perm(p));
             const double delta_c = std::sqrt(zeta * perm / cf_eta_f(p));
             const double cells_per_delta = delta_c / p.mesh.resolution;
             const double min_cells_per_delta = 3.0;
             std::cout << "  Compaction-flow compaction length delta_c = " << delta_c << " m ("
-                      << cells_per_delta << " cells at resolution " << p.mesh.resolution << " m).\n";
+                      << cells_per_delta << " cells at resolution " << p.mesh.resolution
+                      << " m; melt-weakened eta_bg = " << eta_s << " Pa.s).\n";
             if ( cells_per_delta < min_cells_per_delta ) {
                 std::cerr << "Warning: compaction-flow compaction length delta_c = " << delta_c << " m is only "
                           << cells_per_delta << " cells wide (< " << min_cells_per_delta << "); the porosity "
@@ -3390,19 +3469,40 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // until the mat block below, so read the reference material's solid density locally.
             std::vector<double> rho0_local;
             get_numbers(vm, "mat.rho0", rho0_local, p.mat.nmat, "mat.num_materials", true);
-            const int mref = (p.mat.mattype_ref >= 0 && p.mat.mattype_ref < p.mat.nmat)
-                           ? p.mat.mattype_ref : 0;
             const double rho_s    = rho0_local[mref];
             const double rho_f    = cf_rho_f(p);
-            const double delta_rho = rho_s - rho_f;
+            // Effective density contrast: the background pf attractor is the ref_pressure lithostat
+            // (compute_compaction / compute_darcy_flux centering), so its gradient drives the
+            // segregation, not the raw rho0. With ref_pressure_option 3 it carries the thermal
+            // expansion rho0*(1 - alpha*(T-273K)), here at the mid-column geotherm temperature (on
+            // a hot column e.g. 471 vs 600 kg/m^3 at 1573 K, alpha = 3e-5).
+            double delta_rho = rho_s - rho_f;
+            if ( p.control.ref_pressure_option == 3 ) {
+                std::vector<double> alpha_local;
+                get_numbers(vm, "mat.alpha", alpha_local, p.mat.nmat, "mat.num_materials", true);
+                const double T_mid = 0.5 * (p.bc.surface_temperature + p.bc.mantle_temperature);
+                delta_rho = rho_s * (1.0 - alpha_local[mref] * (T_mid - 273.0)) - rho_f;
+            }
             const double q0 = (perm / cf_eta_f(p)) * delta_rho * p.control.gravity;
             const double w0 = q0 / phi0;
             std::cout << "  Compaction-flow segregation velocity w0 = " << w0 << " m/s ("
                       << w0 * (365.25 * 24 * 3600 * 1e3) << " km/myr), Darcy flux q0 = " << q0 << " m/s"
-                      << ", delta_rho = " << delta_rho << " kg/m^3.\n";
+                      << ", effective delta_rho = " << delta_rho << " kg/m^3.\n";
             if ( w0 != 0.0 )
                 std::cout << "  Compaction-flow compaction time delta_c/w0 = "
                           << std::abs(delta_c / w0) / (365.25 * 24 * 3600) << " yr.\n";
+            // Seeded solitary wave: print the theoretical phase speed (the zeta~-weighted
+            // eigenvalue, = 2A+1 only for n=3 with constant zeta) so measured wave speeds are
+            // compared against the RIGHT target.
+            if ( p.ic.has_porosity_blob && p.ic.porosity_blob_amplitude > 0.0 && w0 != 0.0 ) {
+                const double A = 1.0 + p.ic.porosity_blob_amplitude / phi0;
+                const double c = cf_magmon_speed(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, aphi0,
+                                                  rz_m / (rz_m + C_dev));
+                std::cout << "  Compaction-flow solitary wave: A = " << A << ", c = " << c
+                          << " (2A+1 = " << 2.0 * A + 1.0 << " unweakened), predicted speed c*w0 = "
+                          << c * w0 << " m/s (" << c * w0 * (365.25 * 24 * 3600 * 1e3)
+                          << " km/myr).\n";
+            }
         }
     }
 
@@ -3760,8 +3860,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         if (p.ic.weakzone_option == 936 && p.ic.gwb_fault_is_gaussian && p.ic.weakzone_standard_deviation <= 0)
             die(EXIT_CONFIG_VALUE, "ic.gwb_fault_is_gaussian needs ic.weakzone_standard_deviation > 0.");
-
-        if (p.mat.nmat == 1 && p.control.ref_pressure_option != 0) {
+        // Option 3 (depth-integrated lithostat with thermal expansion) needs only the reference
+        // material's rho0/alpha and the geotherm, so it is valid for one material, and it is
+        // required for a thermally-expanded column: option 0 would make the IC lithostat
+        // inconsistent with rho(e) and dilate the free surface. Only PREM (1, 2) and the
+        // two-layer RTI profile (4) are excluded.
+        if (p.mat.nmat == 1 && p.control.ref_pressure_option != 0
+                            && p.control.ref_pressure_option != 3) {
             p.control.ref_pressure_option = 0;
             std::cerr << "Warning: mat.num_materials is 1, using simplest control.ref_pressure_option.\n";
         }

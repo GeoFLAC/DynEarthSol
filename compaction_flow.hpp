@@ -1,7 +1,23 @@
 #ifndef DYNEARTHSOL3D_COMPACTION_FLOW_HPP
 #define DYNEARTHSOL3D_COMPACTION_FLOW_HPP
 
-#include "parameters.hpp"
+#include <cmath>
+
+// ---- compaction-flow constitutive closures (single source) --------------------------------------------
+// Phi-EXPLICIT compaction flow (McKenzie) closure kernels, in the melting.hpp free-function style.
+// They take phi as an argument (not an element index) because the call sites choose WHICH phi
+// to evaluate: the raw transported porosity (compute_dt, compute_compaction) or the
+// NMD-smoothed phi_coeff (compute_darcy_flux, evolve_pore_pressure with compaction_coeff_smooth), and
+// two callers (input.cxx validation, background_compaction_length) run where only Param exists.
+// Element-indexed EFFECTIVE properties (mixture rho, melt-weakened visc) live in MatProps.
+
+// Percolation threshold phi_c for the permeability law (single definition; was duplicated in
+// compute_darcy_flux and compute_dt with "must match" comments).
+constexpr double CF_PHI_PERCOLATION = 0.0;
+// Porosity floor for phi^-m_visc and q/phi divisions.
+// In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
+// ?:): gcc does not predetermine a constexpr global there.
+constexpr double CF_PHI_EPS = 1.0e-8;
 
 // The compaction-flow fluid: master's per-material lists, one value for all materials under compaction flow
 // (validate_parameters checks it), so each reader takes entry 0 and keeps its scalar
@@ -17,6 +33,74 @@ inline double cf_perm0(const Param& p)  { return p.mat.hydraulic_perm[0]; }
 #pragma acc routine seq
 inline double cf_n_perm(const Param& p) { return p.mat.permeability_exponent[0]; }
 
+// Permeability k(phi) = perm0 * max(phi - phi_c, 0)^n_perm. Cubic fast path: n_perm = 3 is the
+// standard (and hot) case; pow with a double exponent is ~20x the cost of two multiplies and
+// this runs per element per (sub)step. Returns 0 at/below the percolation threshold.
+#pragma acc routine seq
+inline double cf_permeability(double phi, double perm0, double n_perm)
+{
+    double eff_phi = phi - CF_PHI_PERCOLATION;
+    if (eff_phi <= 0.0) return 0.0;
+    const double kphi = (n_perm == 3.0) ? eff_phi * eff_phi * eff_phi
+                                        : std::pow(eff_phi, n_perm);
+    return perm0 * kphi;
+}
+
+// Fluid storage S_f(phi) = phi*beta_f + (1-phi)/K_s (K_s = solid bulk modulus, MatProps::bulkm).
+#pragma acc routine seq
+inline double cf_storage(double phi, double beta_f, double bulkm_e)
+{
+    return phi * beta_f + (1.0 - phi) / bulkm_e;
+}
+
+// Compaction (bulk) viscosity zeta = r_zeta * eta_s * max(phi, CF_PHI_EPS)^-m_visc, with the
+// m_visc = 0 (porosity-independent) fast path skipping the per-element pow entirely.
+#pragma acc routine seq
+inline double cf_compaction_viscosity(double phi, double eta_s, double r_zeta, double m_visc)
+{
+    if (m_visc == 0.0) return r_zeta * eta_s;
+    const double phi_safe = (phi > CF_PHI_EPS) ? phi : CF_PHI_EPS;
+    return r_zeta * eta_s * std::pow(phi_safe, -m_visc);
+}
+
+// Magma solitary-wave (magmon) phase-speed EIGENVALUE, in units of the background separation
+// velocity w0 = q0/phi0 (q0 = k(phi0)*delta_rho_eff*g/eta_f). For the 1-D compaction equation
+//   phi~_t + (phi~^n)_z = [phi~^n (zeta~(phi~) phi~_t)_z]_z     (phi~ = phi/phi0, z in delta_c)
+// a traveling wave connecting the background phi~=1 to the peak A exists only at
+//   c = int_1^A zeta~(s)(1 - s^-n) ds  /  int_1^A zeta~(s)(s-1) s^-n ds ,
+// where zeta~(f) = zeta(phi0*f)/zeta(phi0) is the NORMALIZED compaction-viscosity profile.
+// The TOTAL compaction resistance in DES is zeta_dyn(phi) = eta(phi)*(r_zeta*phi^-m_visc + C),
+// where C = 2*(NDIMS-1)/NDIMS is the deviatoric viscous contribution the momentum solver adds
+// to 1-D compaction (the classic "zeta + 4/3 eta"; C = 1 in 2-D from the NDIMS-trace
+// deviator convention -- true plane strain would give 4/3) and the
+// melt-weakened matrix viscosity is eta(phi) = eta_s*exp(-porosity_weakening*phi) (MatProps::visc,
+// framework branch). Normalized:
+//   zeta~(f) = exp(-aphi0*(f-1)) * (rz_frac*f^-m_visc + 1 - rz_frac),
+//   aphi0 = porosity_weakening*phi0,  rz_frac = r_zeta*phi0^-m / (r_zeta*phi0^-m + C).
+// For m_visc = 0 and aphi0 = 0 this reduces to the classic c = 2A+1 (n = 3), for ANY rz_frac.
+// NOTE the melt weakening SLOWS the wave: e.g. n=3, A=3, aphi0=0.75 gives c = 6.05 vs the
+// unweakened 7. Composite-Simpson quadrature; shared by the ic.cxx magmon seeder and the
+// input.cxx diagnostics so the printed theoretical speed matches what is actually seeded.
+inline double cf_magmon_speed(double A, double n_perm, double m_visc, double aphi0,
+                               double rz_frac = 1.0)
+{
+    if (A <= 1.0 + 1.0e-12) return n_perm;   // infinitesimal-amplitude kinematic-wave limit
+    const int NQ = 2000;
+    const double hq = (A - 1.0) / NQ;
+    double I1 = 0.0, I2 = 0.0;
+    for (int i = 0; i <= NQ; ++i) {
+        const double s = 1.0 + i * hq;
+        const double w = (i == 0 || i == NQ) ? 1.0 : (i % 2 ? 4.0 : 2.0);
+        const double sn = std::pow(s, -n_perm);
+        const double zt = (rz_frac * std::pow(s, -m_visc) + 1.0 - rz_frac)
+                        * std::exp(-aphi0 * (s - 1.0));
+        I1 += w * zt * (s - 1.0) * sn;
+        I2 += w * zt * (1.0 - sn);
+    }
+    return I2 / I1;
+}
+// --------------------------------------------------------------------------------------------
+
 // Compaction flow (McKenzie compaction) flow.
 //
 // Step 2: the Darcy segregation flux only. Given the element-centered pore pressure
@@ -31,30 +115,37 @@ inline double cf_n_perm(const Param& p) { return p.mat.permeability_exponent[0];
 // k(phi) = hydraulic_perm * phi^permeability_exponent (prototype get_permeability). q is a VECTOR (NDIMS
 // components) driven by both the lateral and vertical pore-pressure gradient plus buoyancy;
 // the full nodal vector is stored in darcy_flux. The Darcy (segregation) velocity
-// darcy_vel = q / phi (intrinsic pore-fluid velocity, prototype vel_d) is also produced.
+// vel_d = q / phi (intrinsic pore-fluid velocity, prototype vel_d) is also produced.
 //
-// No porosity evolution, pore-pressure relaxation, mixture-stress coupling or velocity split
-// yet — those are later steps. This routine is read-only w.r.t. the mechanical solver, so the
-// momentum balance is unchanged (flag-off and flag-on mechanics are identical).
+// compute_darcy_flux itself is read-only w.r.t. the mechanical solver (it writes only the
+// diagnostic segregation fields darcy_flux/vel_d). But the compaction flow-flow flag as a whole DOES
+// change the momentum balance: with porosity_evolution_option = 3 enabled, update_force (fields.cxx)
+// assembles the effective mixture stress sm = (1-phi)*sigma - phi*Pf*I plus the (1-phi)*
+// compaction-resistance term, and the solver advances the solid velocity vel_s (see
+// compute_solid_velocity / adjust_mixture_velocity). The porosity evolution, pore-pressure
+// relaxation, mixture-stress coupling and velocity split once deferred to "later steps" are now
+// all implemented (evolve_pore_pressure, update_porosity, compute_solid_velocity,
+// adjust_mixture_velocity below). Flag-off and flag-on mechanics are therefore NOT identical.
 void compute_darcy_flux(const Param& param, const Variables& var,
-                        const double_vec& fluid_pressure, const double_vec& porosity,
-                        array_t& darcy_flux, array_t& darcy_vel);
-
-// Per element: the compaction viscosity zeta, the compaction pressure P_c and the pf
-// attractor pf_target = P_s - P_c.
+                        array_t& darcy_flux, array_t& vel_d, elem_cache& vd_elem);
 void compute_compaction(const Param& param, const Variables& var,
                         const double_vec& porosity, const tensor_t& stress,
                         const double_vec& edvoldt,
                         double_vec& zeta, double_vec& compaction, double_vec& pf_target);
+// P_c (var.compaction) is NOT read-only w.r.t. the mechanical solver: update_force (fields.cxx)
+// feeds it into the solid momentum balance as sm += (1-phi)*(-P_c). Pf_target is consumed by the
+// (already-implemented) pore-pressure relaxation term (Pf_target - P_f)/tau in evolve_pore_pressure.
 
-// Pore-pressure evolution (prototype PORE PRESSURE EVOLUTION block): explicit forward-Euler step
+void compute_divq(const Param& param, const Variables& var, double_vec& divq);
+
+// Pore-pressure evolution (prototype PORE PRESSURE EVOLUTION block): semi-implicit (IMEX) step for
 //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau,   S_f = phi*beta_f + (1-phi)*beta_s,  tau = S_f*zeta
+// The diffusion term -div(q)/S_f is explicit (CFL-bounded by dt_cf); the relaxation term is treated
+// implicitly (backward Euler, unconditionally stable): P_f^new = [P_f + dt*(-div(q)/S_f) +
+// (dt/tau)*Pf_target] / (1 + dt/tau).
 // where div(q) is the FEM divergence of the element Darcy flux (projected to nodes, then
 // differentiated). Updates fluid_pressure in place. Run after compute_darcy_flux + compute_compaction.
-void evolve_pore_pressure(const Param& param, const Variables& var,
-                          double_vec& fluid_pressure, tensor_t& stress, const array_t& darcy_flux,
-                          const double_vec& porosity, const double_vec& zeta,
-                          const double_vec& pf_target);
+void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure);
 
 // Porosity (conservative MELT transport, stiff-matrix / magma-dynamics limit):
 //   Dphi/Dt = -div(q)   (+ Gamma/rho_s once melt production is added)
@@ -64,12 +155,29 @@ void evolve_pore_pressure(const Param& param, const Variables& var,
 // evolve_pore_pressure) this conserves total melt exactly. The solid-dilation form (1-phi)*div(v_s)
 // and the naive flux form -phi*div(v_s)-div(q) both leaked, because their div(v_s) weighting is not
 // cancelled by an (absent) advective volume change. Must run AFTER evolve_pore_pressure (needs the
-// current, surface-conservative div(q)). The edvoldt argument is now unused. Run once per real step.
+// current, surface-conservative div(q)). The solid dilation div(v_s) (formerly passed as edvoldt)
+// is no longer consumed and was removed from the signature (commit acc8fc0). Run once per real step
+// (or once per compaction-flow subcycle when control.compaction_substep_max > 1, see dynearthsol.cxx).
+//
+// Stage selection (compaction-flow subcycling): PHI_TRANSPORT = the CFL-coupled melt transport (stage 1
+// divq update + surface drain, stage 2 bottom reservoir pin) that must advance with pf every
+// subcycle; PHI_REGULARIZE = the rate-based, dt-scaled corrections (stage 3 boundary-band
+// relaxation, stage 4 global phi diffusion) whose per-step effect scales with dt, so the
+// subcycled caller applies them ONCE per mechanical step with the full dt instead of nsub times
+// with dt/nsub (equivalent to O(dt^2), and saves ~5 parallel regions per subcycle). PHI_ALL = legacy.
+enum PhiUpdateStages { PHI_TRANSPORT = 1, PHI_REGULARIZE = 2, PHI_ALL = 3 };
 void update_porosity(const Param& param, const Variables& var,
-                     double_vec& porosity, const double_vec& edvoldt);
+                     double_vec& porosity, const double_vec& edvoldt,
+                     int stages = PHI_ALL);
 
 void compute_solid_velocity(const Param& param, const Variables& var, array_t& vel_s);
 void adjust_mixture_velocity(const Variables& var, array_t& vel);
+
+// Background McKenzie compaction length delta_c = sqrt(zeta*k/eta_f), evaluated at the background
+// porosity phi0 = ic.porosity_blob_background (zeta = r_zeta*eta_s*phi0^-m_visc, k = perm0*phi0^n_perm,
+// eta_s = visc_fixed[mattype_ref], falling back to visc_min if that is <=0). Same value DES reports at
+// startup. Computed once and stored in var.delta_c_bg (init/restart); sets the near-surface relaxation band.
+double background_compaction_length(const Param& param);
 
 // The FLUID REFERENCE column (compression-positive pf) at height z. Every site that needs the
 // hydrostatic pore pressure calls this one function, so the sites stay bit-equal. Build the
@@ -79,6 +187,7 @@ struct CfDatum {
 };
 CfDatum cf_datum_setup(const Param& param, const Variables& var);
 
+#pragma acc routine seq
 inline double cf_pf_datum(const CfDatum& d, double z)
 {
     return -d.rho_f_g * z;
@@ -88,14 +197,8 @@ inline double cf_pf_datum(const CfDatum& d, double z)
 // re-applied wherever the fields are rebuilt -- notably AFTER REMESHING, which reconstructs fluid_pressure
 // via SPR and zeroes the nodal segregation fields without re-imposing these conditions.
 //
-// apply_darcy_noflux_bc: zero the boundary-normal component of a NODAL segregation field (Darcy
-//   velocity darcy_vel or the projected flux q_n). Side walls + base are strict no-flux (q.n = 0);
-//   the top free surface is a one-way drainage valve (upward outflow allowed, downward inflow
-//   clamped). Called at the end of compute_darcy_flux and inside evolve_pore_pressure.
-//
 // apply_pf_top_bc: Dirichlet pore pressure on the TOP-surface elements only, pinned to the
 //   hydrostatic reference pf = -rho_f*g*z_c. The interior / side walls / base are left unpinned (the
 //   no-flux BC keeps them hydrostatic with zero flux). Called at the end of evolve_pore_pressure.
-void apply_darcy_noflux_bc(const Variables& var, array_t& vec_n);
 void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure);
 #endif

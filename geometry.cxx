@@ -2215,13 +2215,11 @@ double compute_dt(const Param& param, Variables& var)
         // Without this the stiff-rock Maxwell dt overshoots D_h by ~100x and pf (hence the Darcy
         // velocity) blows up. Only k>0 elements (phi above the percolation threshold) constrain dt.
         if (param.control.is_compaction_flow()) {
-            const double phi_c = 0.00;   // percolation threshold (must match compute_darcy_flux)
-            double phi = (*var.porosity)[e];
-            double eff_phi = phi - phi_c;
-            if (eff_phi > 0.0) {
-                const double k    = cf_perm0(param) * std::pow(eff_phi, cf_n_perm(param));
-                const double S_f  = phi * cf_beta_f(param) + (1.0 - phi) * param.mat.solid_compressibility;
-                const double D_h  = (k / cf_eta_f(param)) / S_f;
+            const double phi = (*var.porosity)[e];
+            const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param));
+            if (k > 0.0) {
+                const double S_f = cf_storage(phi, cf_beta_f(param), var.mat->bulkm(e));
+                const double D_h = (k / cf_eta_f(param)) / S_f;
                 if (D_h > 0.0)
                     dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
             }
@@ -2411,6 +2409,21 @@ double compute_dt(const Param& param, Variables& var)
         var.dt_elastic_win_min = std::min(var.dt_elastic_win_min, dt_elastic);
     }
 
+    // Combine dt calculations and incorporate the hydraulic limits + dt_cf.
+    // compaction-flow subcycling (control.compaction_substep_max): the pf/porosity system subcycles at dt/nsub inside one
+    // mechanical step (dynearthsol.cxx), so the pf CFL need not clamp the GLOBAL dt.
+    //   0 (AUTO, default): dt_cf drops out of the global min entirely -- dt is set by the other
+    //     limiters and the subcycle count adapts each step to the ratio nsub = ceil(dt/(0.9*dt_cf)).
+    //   1 (legacy): dt_cf clamps the global dt, no subcycling.
+    //   >1 (capped auto): dt may grow only up to compaction_substep_max*dt_cf, keeping
+    //     nsub <= compaction_substep_max with each substep <= dt_cf.
+    // The raw per-substep limit is kept in var.dt_cf to size the subcycle count.
+    var.dt_cf = dt_cf;
+    double dt_cf_eff = dt_cf;
+    if (param.control.compaction_substep_max == 0)
+        dt_cf_eff = std::numeric_limits<double>::max();
+    else if (param.control.compaction_substep_max > 1 && dt_cf < std::numeric_limits<double>::max())
+        dt_cf_eff = dt_cf * param.control.compaction_substep_max;
     // dt_viscous: the explicit limit of 2*eta*edot on the pseudo-mass (rho as compute_mass builds it,
     // h = MIN ALTITUDE). It gives amplify*dt*lambda = (lambda*h^2/nu) / (2*NDIMS); lambda*h^2/nu measured
     // 2.6-7.8 on DES meshes when the limit was written (the cases were not recorded), so at the top of that
@@ -2432,7 +2445,7 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_global = hydro_diffusivity > 0
         ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf,
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff,
                           dt_viscous}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
@@ -2524,7 +2537,7 @@ void compute_mass(const Param &param, const Variables &var,
                 rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
                                                       : hydraulic_bulk_density(*var.mat, e);
             } else {
-                rho = var.mat->rho(e);
+                rho = var.mat->rho_eff(e);  // true (effective) density for dynamic sim
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;

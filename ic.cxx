@@ -18,6 +18,17 @@
 
 namespace {
 
+    // First integral of the 1-D magma solitary-wave ODE in normalized variables
+    // phi~ = phi/phi0, xi = distance/delta_c: with g = zeta~(phi~) * phi~' (zeta~ = the
+    // normalized compaction-viscosity profile, see cf_magmon_speed in compaction_flow.hpp),
+    //   g' = (phi~-1)/phi~^n - (1 - phi~^-n)/c.
+    // For constant zeta~ = 1 this is the familiar phi~'' = accel form.
+    static double magma_accel(double phi, double n_perm, double c)
+    {
+        const double pn = std::pow(phi, -n_perm);
+        return (phi - 1.0) * pn - (1.0 - pn) / c;
+    }
+
     class Zone
     {
     public:
@@ -517,11 +528,16 @@ void initial_compaction_flow_state(const Param &param, const Variables &var,
 void initial_porosity_blob(const Param &param, const Variables &var,
                        double_vec &porosity)
 {
-    // Initial melt-fraction (porosity) blob: a Gaussian circle (2D) / sphere (3D), using the full
-    // NDIMS radial distance to the center so it is isotropic. Element-centered, like initial_weak_zone.
-    //   phi(e) = background + amplitude * exp(-r^2 / (2*sigma^2)),   r = |x_centroid - center|
-    // Center and radius are given as fractions of the domain bounding box, so the defaults give a
-    // domain-centered blob that scales with any mesh. Gated by the has_porosity_blob switch.
+    // Initial melt-fraction (porosity) blob seeded as a magma solitary wave (magmon).
+    // For finite amplitude the primary path integrates the finite-amplitude 1D traveling-wave
+    // ODE (for permeability exponent n) with RK4 into a normalized half-profile table and
+    // samples it per element (radial distance, or vertical distance for a 1-D column).
+    // The width-corrected sech^2 form  phi(e) = background + amplitude * sech^2(r / sigma),
+    // r = |x_centroid - center|, is only the small-amplitude (A->1) limit and is used as a
+    // fallback when the amplitude is negligible; a legacy Gaussian option also exists.
+    // Note: sech^2 is NOT the exact solitary-wave solution, only its small-amplitude
+    // asymptote (and ~sqrt(2) too narrow at finite amplitude).
+    // Center and radius are given as fractions of the domain bounding box.
     if (!param.ic.has_porosity_blob)
         return;
 
@@ -545,9 +561,115 @@ void initial_porosity_blob(const Param &param, const Variables &var,
     c[NDIMS-1] = lo[NDIMS-1] + param.ic.porosity_blob_z_center * height;
 
     const double amp    = param.ic.porosity_blob_amplitude;
-    const double bg     = param.ic.porosity_blob_background;
-    const double sigma  = param.ic.porosity_blob_radius * height;
-    const double inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    const double phi0   = param.ic.porosity_blob_background;
+    if (phi0 <= 1.0e-10) {
+        die_error(EXIT_CONFIG_VALUE, "porosity_blob_background must be > 1e-10 to build a solitary-wave seed.");
+    }
+
+    // Compaction length delta_c at the background state (McKenzie/Spiegelman):
+    //   delta_c = sqrt(zeta * k / eta_f),  k = perm0*phi0^n,  zeta = r_zeta*eta(phi0)*phi0^-m.
+    // eta_s is the UNWEAKENED background matrix viscosity. visc_min is correct for the
+    // isoviscous solitary-wave benchmark (min == max); for a variable-viscosity run set
+    // ic.porosity_blob_eta_s to the local matrix viscosity at the blob (the solver uses
+    // (*var.viscosity)[e] in compaction_flow.cxx).
+    // MELT WEAKENING: with compaction flow the solver's matrix viscosity carries the framework
+    // weakening eta(phi) = eta_s*exp(-porosity_weakening*phi) (MatProps::visc, framework branch). zeta inherits
+    // it, so the TRUE background compaction length uses eta(phi0) = eta_s*exp(-aphi0), and the
+    // phi-dependence enters the traveling-wave problem through zeta~(f) (see cf_magmon_speed):
+    // the wave is NARROWER than the constant-zeta magmon and the eigenvalue speed is LOWER than
+    // 2A+1 (c = 6.05 vs 7 at the default alpha = 25 with phi0 = 0.03, A = 3).
+    const double n_perm  = cf_n_perm(param);
+    const double m_visc  = param.mat.compaction_viscosity_exponent;
+    const double aphi0   = param.mat.porosity_weakening * phi0;
+    const double eta_s   = (param.ic.porosity_blob_eta_s > 0.0)
+                         ? param.ic.porosity_blob_eta_s : param.mat.visc_min;
+    const double eta_bg  = eta_s * std::exp(-aphi0);
+    const double perm    = cf_perm0(param) * std::pow(phi0, n_perm);
+    // DEVIATORIC compaction resistance: DES's momentum balance resists 1-D (uniaxial)
+    // compaction with the deviatoric viscous stress IN ADDITION to the compaction pressure
+    // P_c = -zeta*div(v_s): sigma'_zz = 2*eta*(dv/dz - div(v)/NDIMS) = C*eta*div(v) with
+    // C = 2*(NDIMS-1)/NDIMS (1 in 2-D plane strain, 4/3 in 3-D) -- the classic
+    // "zeta + 4/3 eta" effective compaction viscosity. The wave WIDTH scales with the total
+    // resistance, so ignoring C seeds a wave sqrt((r_zeta+C)/r_zeta) too narrow, which then
+    // slowly broadens and runs well below the eigenvalue speed for many compaction times
+    // (verified: r_zeta=1 seeds without C started ~35% slow and crept upward; the
+    // C-corrected width matches the emergent steady wave). The deviatoric term shares the
+    // melt-weakening exp(-alpha*phi) but NOT the phi^-m of the r_zeta part, so it also enters
+    // the zeta~(f) weighting below.
+    const double C_dev   = 2.0 * (NDIMS - 1.0) / NDIMS;
+    const double rz_m    = param.mat.compaction_viscosity_ratio * std::pow(phi0, -m_visc);
+    const double zeta    = (rz_m + C_dev) * eta_bg;
+    const double delta_c = std::sqrt(zeta * perm / cf_eta_f(param));
+
+    // Finite-amplitude magma solitary wave. The traveling-wave shape phi~(xi) (phi~ = phi/phi0,
+    // xi = distance/delta_c) of  phi_t + (phi^n)_z = [phi^n (phi^-m phi_t)_z]_z  with m = 0 obeys
+    //   phi~'' = (phi~ - 1)/phi~^n - (1 - phi~^-n)/c ,  phi~(0)=A, phi~'(0)=0, phi~(inf)=1,
+    // with amplitude A = phi_peak/phi0 = 1 + amp/phi0 and phase speed (eigenvalue)
+    //   c = [ int_1^A (1 - s^-n) ds ] / [ int_1^A (s-1) s^-n ds ]   (= 2A+1 exactly for n=3).
+    // This is the shape that translates STEADILY without dispersive shedding. The sech^2 is
+    // only its small-amplitude (A->1) limit (and ~sqrt(2) too narrow at finite A). We integrate
+    // the ODE once with RK4 (shooting from the peak) into a normalized half-profile table, then
+    // sample it per element. The variable compaction viscosity (m_visc and/or melt weakening)
+    // enters through zeta~(f) in both the eigenvalue and the shape ODE (see cf_magmon_speed).
+    // Falls back to the (width-corrected) sech^2 only when the amplitude is negligible.
+    const double A = 1.0 + amp / phi0;
+
+    // Legacy Gaussian profile: phi = phi0 + amp*exp(-r^2/(2*sigma^2)), sigma = porosity_blob_radius*height.
+    const bool   use_gaussian = param.ic.porosity_blob_gaussian;
+    const double sigma_gauss  = param.ic.porosity_blob_radius * height;
+
+    double_vec xi_tab, phi_tab;   // normalized half-profile (xi >= 0), uniform spacing dxi
+    const double dxi = 0.01;      // table step in compaction lengths
+    bool use_table = false;
+    if (!use_gaussian && A > 1.0 + 1.0e-6) {
+        // Phase speed c: the zeta~-weighted eigenvalue (compaction_flow.hpp). For m_visc = 0 and no
+        // melt weakening this is the classic 2A+1 (n = 3).
+        const double rz_frac = rz_m / (rz_m + C_dev);
+        const double c = cf_magmon_speed(A, n_perm, m_visc, aphi0, rz_frac);
+
+        // Integrate the first-integral system  phi~' = g / zeta~(phi~),  g' = accel(phi~)
+        // (g = zeta~*phi~', accel(p) = (p-1)/p^n - (1-p^-n)/c) outward from the peak
+        // (xi=0, phi~=A, g=0) with RK4 until the saddle at phi~=1 is approached.
+        // zeta~(f) = (rz_frac*f^-m_visc + 1-rz_frac) * exp(-aphi0*(f-1)) (see cf_magmon_speed);
+        // constant zeta~ = 1 recovers the plain phi~'' = accel(phi~) scheme.
+        auto zeta_t = [m_visc, aphi0, rz_frac](double p) {
+            return (rz_frac * std::pow(p, -m_visc) + 1.0 - rz_frac)
+                 * std::exp(-aphi0 * (p - 1.0));
+        };
+        const int    maxstep = 40000;     // xi up to 400*delta_c (tail decays exponentially)
+        const double tail    = 1.0e-6;    // stop when phi~ - 1 < tail
+        double xi = 0.0, phi = A, g = 0.0;   // g = zeta~(phi~) * phi~'
+        xi_tab.push_back(0.0);  phi_tab.push_back(A);
+        for (int step = 0; step < maxstep; ++step) {
+            const double k1p = g / zeta_t(phi);
+            const double k1v = magma_accel(phi, n_perm, c);
+            const double k2p = (g + 0.5*dxi*k1v) / zeta_t(phi + 0.5*dxi*k1p);
+            const double k2v = magma_accel(phi + 0.5*dxi*k1p, n_perm, c);
+            const double k3p = (g + 0.5*dxi*k2v) / zeta_t(phi + 0.5*dxi*k2p);
+            const double k3v = magma_accel(phi + 0.5*dxi*k2p, n_perm, c);
+            const double k4p = (g +     dxi*k3v) / zeta_t(phi +     dxi*k3p);
+            const double k4v = magma_accel(phi +     dxi*k3p, n_perm, c);
+            phi += dxi/6.0 * (k1p + 2*k2p + 2*k3p + k4p);
+            g   += dxi/6.0 * (k1v + 2*k2v + 2*k3v + k4v);
+            xi  += dxi;
+            if (phi < 1.0) phi = 1.0;
+            xi_tab.push_back(xi);  phi_tab.push_back(phi);
+            if (phi - 1.0 < tail) break;
+        }
+        use_table = true;
+    }
+
+    // Width-corrected sech^2 fallback (small-amplitude A->1 limit; the shape factor is
+    // m-independent). Reached only when the amplitude is negligible (A <= 1+1e-6) and the
+    // Gaussian option is off; finite-amplitude cases with any m_visc go through the RK4
+    // table above. sigma_fb still inherits m_visc through delta_c (via zeta), but the sqrt
+    // shape-factor depends only on n and amp_ratio:
+    //   sigma = delta_c * sqrt(12 / ((n-1) * amp_ratio)),  amp_ratio = amp/phi0.
+    const double amp_ratio = amp / phi0;
+    const double sigma_fb  = (n_perm > 1.0 && amp_ratio > 1.0e-12)
+                           ? delta_c * std::sqrt(12.0 / ((n_perm - 1.0) * amp_ratio))
+                           : delta_c;
+    const double xi_max = use_table ? xi_tab.back() : 0.0;
 
     for (int e = 0; e < var.nelem; ++e) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
@@ -558,11 +680,39 @@ void initial_porosity_blob(const Param &param, const Variables &var,
         for (int d = 0; d < NDIMS; ++d)
             center[d] /= NODES_PER_ELEM;
 
-        double r2 = 0.0;
-        for (int d = 0; d < NDIMS; ++d)
-            r2 += (center[d] - c[d]) * (center[d] - c[d]);
+        // Distance from the wave center carrying the 1-D solitary-wave profile. Two shapes:
+        //   porosity_blob_1d_column = false (default): full radial distance => localized blob
+        //                         (circle in 2D / sphere in 3D), the standard radial-wave guess.
+        //   porosity_blob_1d_column = true:  vertical distance only => horizontally-uniform 1-D column
+        //                         (strict 1-D solitary-wave transport test).
+        double r;
+        if (param.ic.porosity_blob_1d_column) {
+            r = std::fabs(center[NDIMS-1] - c[NDIMS-1]);
+        } else {
+            double r2 = 0.0;
+            for (int d = 0; d < NDIMS; ++d)
+                r2 += (center[d] - c[d]) * (center[d] - c[d]);
+            r = std::sqrt(r2);
+        }
 
-        double phi = bg + amp * std::exp(-r2 * inv2s2);
+        double phi;
+        if (use_gaussian) {
+            phi = phi0 + amp * std::exp(-(r * r) / (2.0 * sigma_gauss * sigma_gauss));
+        } else if (use_table) {
+            const double xi = r / delta_c;
+            if (xi >= xi_max) {
+                phi = phi0;                       // flat background beyond the table
+            } else {
+                int j = (int)(xi / dxi);
+                if (j > (int)phi_tab.size() - 2) j = (int)phi_tab.size() - 2;
+                const double t = (xi - j * dxi) / dxi;
+                phi = phi0 * (phi_tab[j] * (1.0 - t) + phi_tab[j+1] * t);
+            }
+        } else {
+            const double ch = std::cosh(r / sigma_fb);
+            phi = phi0 + amp / (ch * ch);
+        }
+
         if (phi < 0.0) phi = 0.0;
         if (phi > 1.0) phi = 1.0;
         porosity[e] = phi;

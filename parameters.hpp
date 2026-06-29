@@ -354,9 +354,21 @@ struct Control {
     int rsf_slip_rate_projection_option;
     double rsf_dtheta_max;
 
-    // compaction flow (porosity_evolution_option = 3)
-    double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*|P_s|
-
+                                      // resistance survives at the free surface where P_s->0 (0 = off)
+    double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor)
+    double compaction_pc_limit_floor; // floor [Pa] on |P_s| in the P_c clamp (0 = off)
+    int    compaction_substep_max;  // pore-pressure/porosity subcycles per mechanical step.
+                                    // 0 = UNCAPPED auto: dt_cf never clamps the global dt; the count adapts
+                                    //   each step to the ratio nsub = ceil(dt/(0.9*dt_cf)). PROVEN DETONATOR
+                                    //   at extreme ratios (r50b 2026-07-29: ~42k substeps/step -> NaN step 10).
+                                    // 1 = legacy: the explicit pf-diffusion CFL (dt_cf) clamps the GLOBAL dt.
+                                    // >1 = capped auto: dt may grow only up to compaction_substep_max*dt_cf and
+                                    //   nsub <= compaction_substep_max. DEFAULT 2000 since 2026-07-29 (was 0).
+                                    // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
+                                    // (default 1; guarded by compaction_pt_tol when > 1)
+    bool   compaction_coeff_smooth;        // smooth the phi-dependent flux coefficients k(phi), S_f(phi) with a
+                                    // global NMD-smoothed phi (kills the checkerboard GENERATOR without
+                                    // touching the transported/conserved porosity). false = off.
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -529,6 +541,11 @@ struct BC {
     double vbc_component_values[nbdrytypes][NDIMS];
 
     SideBC side[nbdrytypes];  // filled from the codes above by validate_parameters()
+
+    // compaction flow (porosity_evolution_option = 3)
+    bool   fix_bottom_porosity;     // fixed-porosity reservoir base: pin BOUNDZ0 elements' phi to phi0 AND
+                                    // relax phi toward phi0 within 10*delta_c of the base (rate porosity_background_relax)
+                                    // so the upward-segregating melt is replenished (near-base not depleted). off=false.
 };
 
 // Each side's name and input fields, in side order: x0, x1, y0, y1, z0, z1, then n0 to n3.
@@ -660,7 +677,13 @@ struct IC {
     double porosity_blob_x_center;  // center x as fraction of domain width [0,1]; default 0.5
     double porosity_blob_y_center;  // center y as fraction of domain width [0,1] (3D); default 0.5
     double porosity_blob_z_center;  // center z as fraction from the bottom [0,1]; default 0.5
-    double porosity_blob_radius;    // Gaussian sigma as fraction of the vertical extent; default 0.15
+    double porosity_blob_radius;    // Gaussian sigma as fraction of the vertical extent (Gaussian mode)
+    double porosity_blob_eta_s;     // background matrix viscosity for the soliton compaction length;
+                                    // <=0 => use mat.visc_min (correct only for isoviscous runs)
+    bool porosity_blob_1d_column;   // true => horizontally-uniform 1-D column (vertical distance);
+                                    // false (default) => localized radial blob (circle/sphere)
+    bool porosity_blob_gaussian;    // true => legacy Gaussian profile (sigma = porosity_blob_radius*height);
+                                    // false (default) => finite-amplitude magma solitary-wave profile
 };
 
 // Transversely isotropic stiffness in Love's (1927) notation, with the symmetry
@@ -799,7 +822,7 @@ struct Mat {
     double_vec fluid_heat_capacity = {4180.0};
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus
-    double_vec fluid_visc = {1.002e-3};  // pore fluid dynamic viscosity; MatProps reads entry 0 (melt_visc)
+    double_vec fluid_visc;  // pore fluid dynamic viscosity
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
     // Inverse solid grain bulk modulus, in 1/Pa: one per material with hydraulic
@@ -823,9 +846,15 @@ struct Mat {
     // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
     double compaction_viscosity_ratio; // bulk/shear viscosity ratio; zeta = r_zeta*eta_s*phi^-m_visc
     double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
-    double solid_compressibility;              // solid-grain compressibility beta_s = 1/K_s [1/Pa]
     double porosity_min;            // porosity lower clamp for the evolution update
     double porosity_max;            // porosity upper clamp for the evolution update
+    double porosity_background_relax;        // relaxation RATE [1/s] pulling near-surface phi toward the background
+                                    // phi0 within 10*delta_c_bg of the surface: dphi/dt=-rate*taper^2*(phi-phi0),
+                                    // so the per-step change scales with dt (dt-independent timescale). 0 = off.
+    double porosity_hyperdiffusion;       // GLOBAL real Laplacian diffusion RATE [1/s] on phi among elements:
+                                    // dphi/dt = kappa*(S-I)phi (S = one NMD pass); phi += kappa*dt*(S(phi)-phi),
+                                    // conservative, per-step change scales with dt (dt-independent timescale
+                                    // ~1/kappa). 2nd-order (less selective than biharmonic) -- keep small. 0=off.
 
     // rate-and-state friction parameters
     double_vec direct_a;
@@ -1262,6 +1291,8 @@ struct Variables {
     double dt;
     double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
     double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
+    double dt_cf;       // explicit pf-diffusion CFL limit from compute_dt (compaction flow); sizes the
+                         // compaction-flow subcycle count when control.compaction_substep_max > 1
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;
@@ -1303,6 +1334,8 @@ struct Variables {
     double global_dt_min;
     double compensation_pressure;
     double bottom_temperature;
+    double delta_c_bg;   // background McKenzie compaction length [m] (compaction flow); set at init/restart,
+                         // sizes the near-surface phi relaxation band (10*delta_c_bg)
 
     // These 5 arrays are allocated by external library
     array_t *coord = nullptr;
@@ -1378,27 +1411,32 @@ struct Variables {
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
     // Porosity (per element): porosity = phi in [0,1].
+    // Derived: globally NMD-smoothed copy of porosity, used ONLY to evaluate the phi-dependent
+    // flux coefficients k(phi) and S_f(phi) when compaction_coeff_smooth is on. Recomputed each step from
+    // porosity; never fed back into the transported field, so melt conservation is untouched.
+    double_vec *phi_coeff = nullptr;
 
     // Compaction flow (McKenzie compaction) flow, control.porosity_evolution_option = 3.
     // Element-centered pore pressure [Pa], stored compression-positive (= -rho_f*g*z at IC).
-    // Staggered with the nodal velocity, matching the prototype grid; this is the state field
-    // the segregation/momentum coupling will evolve in later steps.
+    // Staggered with the nodal velocity, matching the prototype grid; evolved in place each
+    // step by evolve_pore_pressure (compaction_flow.cxx) as part of the segregation/compaction coupling.
     double_vec *fluid_pressure = nullptr;
     double_vec *pf_n = nullptr;
-    // Element-centered Darcy segregation flux VECTOR q [m/s] (NDIMS components; recomputed each
-    // step from fluid_pressure in compaction_flow.cxx:compute_darcy_flux). q = -(k/eta_f) grad(P_f + rho_f g z),
-    // so it is driven by both the lateral and vertical pore-pressure gradient and buoyancy.
+    // Nodal Darcy flux q = -(k/eta_f) grad(P_f + rho_f g z) [m/s], NDIMS components: q_e from
+    // compute_darcy_flux, volume-weighted to the nodes with the no-flux/base-inflow BC folded in.
     array_t *darcy_flux = nullptr;
-    // Nodal Darcy (segregation) velocity VECTOR v_d = q / phi [m/s]: the intrinsic
-    // pore-fluid velocity relative to the solid (prototype vel_d). Recomputed each step.
-    array_t *darcy_vel = nullptr;
-    // Nodal porosity (prototype phin): porosity projected to nodes (volume-weighted), needed
-    // for the nodal solid/mixture velocity split vs = vel - phi_n*v_d. Recomputed each step.
+    // Nodal segregation velocity v_d = q / phi [m/s], the pore fluid relative to the solid.
+    array_t *vel_d = nullptr;
+    // Nodal porosity (volume-weighted porosity) for the split v_s = vel - phi_n*v_d.
     double_vec *phi_n = nullptr;
-    // Element divergence of the Darcy flux, div(q) [1/s]: the melt-migration volume source. Stored
-    // by evolve_pore_pressure (frozen during PT, like the flux); drives both the pf diffusion and the
-    // solid-stress melt-migration forcing str_phi = -dt*div(q)/S_f applied in update_force.
+    // Element div(q) [1/s], the melt-migration volume source: compute_divq (NMD-smoothed,
+    // frozen during PT); read by evolve_pore_pressure (-div(q)/S_f) and update_stress
+    // (dv_fluid = -div(q)*dt).
     double_vec *divq = nullptr;
+    // Scratch accumulator for the subcycle-time-averaged div(q) (control.compaction_substep_max > 1): the
+    // solid eigenstrain dv_fluid = -divq*dt (rheology.cxx) must see the AVERAGE over the pf/porosity
+    // substeps so divq*dt equals the accumulated subcycle volume change. Not carried across remesh.
+    double_vec *divq_avg = nullptr;
     // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
     //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
     //   compaction  = compaction pressure P_c [Pa]; Maxwell-relaxed toward -zeta*edvoldt with bulk

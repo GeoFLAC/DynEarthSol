@@ -191,6 +191,11 @@ public:
 
     #pragma acc routine seq
     double rho(int e) const;
+    // Effective density for the force/mass/BC balance, the single source for update_force, the
+    // Winkler BC, compute_mass and the IC: rho(e) (already the mixture when melt is present); with
+    // has_hydraulic_diffusion and without compaction flow, the saturated hydraulic_bulk_density.
+    #pragma acc routine seq
+    double rho_eff(int e) const;
     #pragma acc routine seq
     double alpha(int e) const;   // thermal expansivity [1/K], arithmetic mean across markers
     #pragma acc routine seq
@@ -567,9 +572,9 @@ private:
 
     bool compaction_flow;
     bool melt_porosity;   // Param::porosity_is_melt(): var.porosity is the melt fraction
+    bool has_hydraulic_diffusion;   // rho_eff() is the saturated hydraulic_bulk_density
     double porosity_weakening;
     double melt_rho;
-    double melt_visc;   // compaction-flow pore-fluid viscosity: suspension floor for visc() melt-weakening
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;
