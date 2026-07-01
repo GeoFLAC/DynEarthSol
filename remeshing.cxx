@@ -7451,6 +7451,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // memory for new fields
     reallocate_variables(param, var);
 
+    // element centroids on the new mesh; post-remesh consumers (apply_pf_top_bc below,
+    // monitor rebinding, spr_node_to_elem) read var.coord_e before the next step refreshes it.
+    update_elem_centroid(var, *var.coord_e);
+
     // updating other arrays
     for (int i=0; i<nbdrytypes; ++i)
         var.bnodes[i]->clear();

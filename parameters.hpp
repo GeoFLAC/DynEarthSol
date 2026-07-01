@@ -1231,6 +1231,11 @@ struct Variables {
     double_vec *ctmp = nullptr; // temporary array for contact elements
 
     double_vec *volume = nullptr, *volume_old = nullptr, *volume_n = nullptr;
+    // Element centroid coordinates (nelem x NDIMS). Updated ONCE per time step by
+    // update_elem_centroid() at the very beginning of the main loop (and after remeshing),
+    // so any function in the loop can read it instead of averaging nodal coords itself.
+    // Valid until the mesh moves (update_mesh at the end of the step).
+    array_t *coord_e = nullptr;
     double_vec *mass = nullptr, *tmass = nullptr;
     double_vec *hmass = nullptr;
     double_vec *ymass = nullptr; // Young's modulus for nodes

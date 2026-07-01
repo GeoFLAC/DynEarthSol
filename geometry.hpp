@@ -80,6 +80,11 @@ int covering_donor(const std::vector<CellOverlap> &overlaps, double volume);
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value);
 
+// Element centroids (arithmetic mean of the vertex coordinates) into var.coord_e.
+// Called once at the very beginning of every time step (and after remeshing) so
+// loop functions can read the shared field instead of recomputing it.
+void update_elem_centroid(const Variables &var, array_t &coord_e);
+
 void compute_dvoldt(const Variables &var, double_vec &dvoldt,
                     double_vec &etmp);
 

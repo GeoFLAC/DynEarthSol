@@ -17,7 +17,7 @@
  F(matrix_pressure) F(plastic_porosity) F(plastic_pore_content) F(pending_plastic_pore_content)
 // One contiguous row per simplex in local corner order.
 #define MPI_ELEMENT_CORNERS(F) F(created_pores)
-#define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate) F(slip_eigenstrain)
+#define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate) F(slip_eigenstrain) F(coord_e)
 // Integer element fields: Fields packs doubles, so full() gathers these through a double copy.
 #define MPI_ELEMENT_INT_VECTORS(F) F(deform_type)
 // Copied at partitioning; kernels leave these tables unchanged, and root sends the rows

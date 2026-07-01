@@ -166,6 +166,8 @@ void init(const Param& param, Variables& var)
             (*var.coord0)[i][d] = (*var.coord)[i][d];
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    // consumers in init: initial_compaction_flow_state
+    update_elem_centroid(var, *var.coord_e);
 
     #pragma acc wait
 
@@ -1031,6 +1033,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_elem_centroid(var, *var.coord_e);
     // Source placement and the legacy inventory check read volumes on the host.
     const bool check_inventory = var.fluid_split && !bin.has_array("pore closure version") &&
                                  bin.has_array("fluid mass");
@@ -1700,6 +1703,16 @@ int main(int argc, const char* argv[])
         const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
+        // Pick up what the previous step's phase changes and remeshing moved.
+#ifdef USEMPI
+        if (!var.mpi || !var.mpi->distributed())
+#endif
+            var.mat->refresh_elem_cache();
+        // Refresh the shared element centroids ONCE at the very beginning of the step
+        // (the mesh only moves in update_mesh at the end of the step), so every loop
+        // function can read var.coord_e instead of averaging nodal coords itself.
+        update_elem_centroid(var, *var.coord_e);
+
         if (has_temperature_transport(param) && !finite_density)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
         hydraulic_step.begin(param,var);

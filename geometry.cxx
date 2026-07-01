@@ -241,6 +241,34 @@ void update_element_volumes(Variables &var)
     compute_volume(*var.coord, *var.connectivity, *var.volume, mpi_element_end(var));
 }
 
+void update_elem_centroid(const Variables &var, array_t &coord_e)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Centroid, var, 0.0)) return;
+#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+
+    const double inv_n = 1.0 / NODES_PER_ELEM;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, coord_e, inv_n)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e=0; e<var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        ArrayAccessor c = coord_e[e];
+        for (int d=0; d<NDIMS; ++d)
+            c[d] = 0.0;
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            ConstArrayAccessor x = (*var.coord)[conn[i]];
+            for (int d=0; d<NDIMS; ++d)
+                c[d] += x[d];
+        }
+        for (int d=0; d<NDIMS; ++d)
+            c[d] *= inv_n;
+    }
+}
+
+
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 {
 #ifdef USEMPI

@@ -546,6 +546,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Dvoldt);
         OP_NAME(Edvoldt);
         OP_NAME(Nmd);
+        OP_NAME(Centroid);
         OP_NAME(SmoothStrainRate);
         OP_NAME(Mass);
         OP_NAME(MassFixedHydraulics);
@@ -1370,6 +1371,10 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::SmoothStrainRate:
             smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
+            break;
+        case MpiOp::Centroid:
+            // Every local element, ghosts included: their nodes are all local.
+            update_elem_centroid(var, *var.coord_e);
             break;
         case MpiOp::Nmd:
             NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);

@@ -35,6 +35,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
 
     var.volume = new double_vec(e);
     var.volume_n = new double_vec(n);
+    // element centroids, refreshed by update_elem_centroid() at the top of every step
+    var.coord_e = new array_t(e, 0);
 
     var.mass = new double_vec(n);
     var.tmass = new double_vec(n);
@@ -162,6 +164,8 @@ void reallocate_variables(const Param& param, Variables& var)
     }
 
     renew(var.volume_n, n);
+
+    renew(var.coord_e, e, 0);
 
     renew(var.mass, n);
     renew(var.tmass, n);
