@@ -507,11 +507,23 @@ void initial_compaction_flow_state(const Param &param, const Variables &var,
     // the hydrostatic profile evaluated at each element centroid, so the segregation flux
     // (added later) starts ~0. Stored compression-positive: Pf = -rho_f * g * z, with z up
     // (z < 0 at depth). Mirrors initial_hydrostatic_state but on elements instead of nodes.
-    if (param.control.gravity == 0)
-        return;
-
-    const double rho_fluid = cf_rho_f(param); // fluid density [kg/m^3]
-    const double gravity = param.control.gravity;
+    //
+    // ic.pore_pressure_option = 3: start pf at the REFERENCE LITHOSTAT instead -- the McKenzie
+    // background attractor (pf_target = P_s with P_c ~ 0), and the REQUIRED IC for
+    // incremental rheologies with the bulk-Maxwell volumetric relaxation (rheology.cxx
+    // rh_maxwell): there the solid mean stress relaxes toward -pf on tau_b = zeta/K (~years),
+    // so a hydrostatic pf IC drags the whole column's mean stress from the seeded lithostat
+    // toward the hydrostat before pf can rise -- gravity then dynamically compacts the column
+    // and expels melt. With pf = lithostat both
+    // relaxations start AT their fixed point and only the seeded blob perturbs it; the
+    // background Darcy flux is the standard q0 (grad psi = -(rho_s_eff - rho_f) g) from t=0.
+    // NOTE: no gravity==0 early-return (unlike initial_stress_state) -- at g = 0 both
+    // reference profiles are 0 and only the offset applies; an early return would drop
+    // ic.pore_pressure_offset in weightless benchmark boxes.
+    const bool lith = param.ic.pore_pressure_option == 3;
+    // Uniform pf offset (ic.pore_pressure_offset): with the top-row Dirichlet pin re-imposed from
+    // step 1, this is a STEP boundary condition -- the pf-diffusion erfc benchmark (T1.5).
+    const double dp = param.ic.pore_pressure_offset;
     const CfDatum datum = cf_datum_setup(param, var);
 
     for (int e = 0; e < var.nelem; ++e) {
@@ -521,7 +533,7 @@ void initial_compaction_flow_state(const Param &param, const Variables &var,
             zc += coord[i][NDIMS - 1];
         zc /= NODES_PER_ELEM;
 
-        fluid_pressure[e] = cf_pf_datum(datum, zc);
+        fluid_pressure[e] = (lith ? ref_pressure(param, zc) : cf_pf_datum(datum, zc)) + dp;
     }
 }
 

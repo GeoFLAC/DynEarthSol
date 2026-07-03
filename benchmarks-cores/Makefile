@@ -61,7 +61,7 @@ NSYS := 0
 VTK := 0
 NDIMS := 3
 INDIR := 0
-PYTHON := python3
+PYTHON := python
 EXE := ../dynearthsol$(NDIMS)d
 NUM := 0
 DATE := $(shell date +%Y-%m-%d)
@@ -219,6 +219,13 @@ cf-t0-run:
 	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny.cfg
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
+
+# Stage-1 regression: the maxwell De->0 gate run (full 50 kyr, ~4 min) against its pinned
+# snapshot (81.38 +/- 0.46 km/Myr vs viscous 81.23 +/- 0.27, commit bcaef7f). Run cf-t0
+# AND cf-t1 before any commit touching the rheology branches or the P_s coupling.
+cf-t1:
+	${MAKE} cmp CASE=test-cf-maxwell.cfg FRAME=100
+	@echo "=== cf-t1 (maxwell De->0) PASSED ==="
 
 store:
 	rm -rf ${ORIG}

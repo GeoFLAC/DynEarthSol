@@ -148,6 +148,15 @@ static void declare_parameters(opt::Registry &cfg,
         ("sim.is_restarting", opt::value<bool>(&p.sim.is_restarting)->default_value(false),
          "Restart from a frame?")
 
+        ("sim.has_compaction_probe", opt::value<bool>(&p.sim.has_compaction_probe)->default_value(false),
+         "Compaction-flow per-step probe log: append one CSV line per mechanical step to "
+         "<modelname>.probe for the element whose centroid is nearest (sim.compaction_probe_x * "
+         "xlength, -sim.compaction_probe_z * zlength), to resolve compaction-flow transients the frame cadence "
+         "undersamples (e.g. tau_b = zeta/K, benchmark T1.4). For short benchmark runs.\n")
+        ("sim.compaction_probe_x", opt::value<double>(&p.sim.compaction_probe_x)->default_value(0.5),
+         "Probe x position as a fraction of xlength [0,1]; default 0.5.\n")
+        ("sim.compaction_probe_z", opt::value<double>(&p.sim.compaction_probe_z)->default_value(0.5),
+         "Probe depth as a fraction of zlength [0,1] (0 = surface); default 0.5.\n")
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
          "Output the markers in every frame? With no, no frame holds them, so the run cannot "
          "restart.")
@@ -1517,7 +1526,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Legacy alias for ic.undrained_uniaxial_load.")
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
          "Initial pressure: 0 hydrostatic plus the undrained response to ic.undrained_uniaxial_load, "
-         "1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
+         "1 linear over the mesh x extent between prescribed face pressures, 2 uniform, "
+         "3 lithostatic (compaction flow only, which reads 0 or 3: the element fluid pressure "
+         "starts at the reference lithostat instead of the fluid column; required with the "
+         "bulk-Maxwell volumetric relaxation, whose solid mean stress relaxes toward -pf on "
+         "tau_b = zeta/K, so a hydrostatic start compacts the column).")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
          "Uniform initial pressure in Pa for pore_pressure_option=2.")
         ("ic.porosity_option", opt::value<int>()->default_value(0),
@@ -1585,6 +1598,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Melt blob: peak melt fraction at the center. phi = background + amplitude*exp(-r^2/(2*sigma^2)).\n")
         ("ic.porosity_blob_background", opt::value<double>(&p.ic.porosity_blob_background)->default_value(0.0),
          "Melt blob: uniform background melt fraction added everywhere; default 0.\n")
+        ("ic.pore_pressure_offset", opt::value<double>(&p.ic.pore_pressure_offset)->default_value(0.0),
+         "Compaction-flow fluid-pressure IC: uniform offset [Pa] added everywhere. With the top-row "
+         "Dirichlet pin (re-imposed from step 1) this creates a STEP boundary condition -- the "
+         "pf-diffusion erfc benchmark (T1.5). Default 0.\n")
         ("ic.porosity_blob_x_center", opt::value<double>(&p.ic.porosity_blob_x_center)->default_value(0.5),
          "Porosity blob: center x as a fraction of domain width [0,1]; default 0.5 (center).\n")
         ("ic.porosity_blob_y_center", opt::value<double>(&p.ic.porosity_blob_y_center)->default_value(0.5),
@@ -1979,6 +1996,12 @@ static void declare_parameters(opt::Registry &cfg,
          "instead of accumulating; melt LEAVING a top element (div(q) > 0) is untouched. A genuine sink "
          "(intended non-conservation, logged by the melt budget). 1 = full extraction (default), 0 = off "
          "(melt piles up against the lid).\n")
+        ("control.compaction_divq_smooth", opt::value<bool>(&p.control.compaction_divq_smooth)->default_value(true),
+         "Compaction flow: NMD-smooth div(q) (the pf/eigenstrain source) each pass. Default yes -- required "
+         "for wave/free-surface runs (kills the volumetric checkerboard the raw element gradient "
+         "carries). COSTS accuracy: smearing the per-step increment adds numerical diffusion "
+         "D_num ~ c*h^2/dt (a fixed ~O(30%) of D_h at the CFL-0.5 pf step; measured +8% L2 vs the erf "
+         "solution). Set no for quiet-column analytic diffusion benchmarks (T1.5).\n")
         ("control.compaction_coeff_smooth", opt::value<bool>(&p.control.compaction_coeff_smooth)->default_value(false),
          "Compaction flow: evaluate the phi-dependent flux coefficients k(phi)=perm0*(phi-phi_c)^n/eta_f and "
          "S_f(phi)=phi*beta_f+(1-phi)/K from a GLOBAL NMD-smoothed copy of phi, not the raw element field. "
@@ -3983,9 +4006,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "fluid_source.num_wells must be >= 0.");
         }
         {
-            if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 2 ||
+            if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 3 ||
                 !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
                 die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
+            const bool cflow = p.control.is_compaction_flow();
+            if (cflow != (p.ic.pore_pressure_option == 3) && p.ic.pore_pressure_option != 0)
+                die_error(EXIT_CONFIG_VALUE, "ic.pore_pressure_option = 3 (lithostatic) is the compaction-flow "
+                          "start, and compaction flow reads only 0 or 3; got ", p.ic.pore_pressure_option, ".");
+            if (!cflow && p.ic.pore_pressure_offset != 0.0)
+                die(EXIT_CONFIG_VALUE, "ic.pore_pressure_offset applies to compaction flow only "
+                    "(control.porosity_evolution_option = 3).");
             if (p.ic.pore_pressure_option == 1 &&
                 (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
                  p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))

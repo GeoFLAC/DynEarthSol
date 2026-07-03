@@ -1,4 +1,7 @@
 #include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <limits>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -310,7 +313,7 @@ void compute_compaction(const Param& param, const Variables& var,
     const double dt       = var.dt;
     // Pure-viscous rheology: its mean stress is the elastic penalty K*tr(es), whose grid-scale noise
     // is K-amplified -- use the K-free reference lithostat for the fluid coupling (see below).
-    const bool ps_from_ref = (param.mat.rheol_type == MatProps::rh_viscous);
+    const bool ps_from_ref = cf_ps_from_ref(param.mat.rheol_type);
 
     #pragma omp parallel for default(none) \
         shared(param, var, porosity, stress, edvoldt, zeta, compaction, pf_target, \
@@ -419,7 +422,12 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // mode and, once the porosity wave reaches the free surface (P_s->0, no confinement), detonates the
     // surface effective stress. Smoothing only removes high-wavenumber content, so it cannot violate
     // the dt_cf diffusion CFL. It does NOT touch porosity (porosity), only the divergence source.
-    smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
+    // ACCURACY COST (control.compaction_divq_smooth, default on): smearing the per-step increment adds numerical
+    // diffusion D_num ~ c*h^2/dt_sub, a fixed fraction of D_h at the pf CFL -- measured +8% L2 against
+    // the erf solution on the T1.5 diffusion column. Keep ON for wave/surface runs; OFF for quiet
+    // analytic diffusion tests.
+    if (param.control.compaction_divq_smooth)
+        smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
 
     // Top-surface handling history: zeroing top-row div(q) here (to protect the unconfined surface
     // solid from the eigenstrain) breaks sum(div(q)*vol)=0 and leaks melt; a volume-weighted
@@ -441,8 +449,8 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // Use the coefficient-smoothed phi for S_f(phi) (see compute_darcy_flux): the raw-phi S_f is part of
     // the checkerboard generator. var.phi_coeff was computed this step in compute_darcy_flux.
     const bool coeff_smooth = param.control.compaction_coeff_smooth;
-    // K-free P_s basis for the pure-viscous rheology (see compute_compaction).
-    const bool ps_from_ref = (param.mat.rheol_type == MatProps::rh_viscous);
+    // K-free P_s basis (see compute_compaction; single rule in compaction_flow.hpp:cf_ps_from_ref).
+    const bool ps_from_ref = cf_ps_from_ref(param.mat.rheol_type);
     // Hydrofracture is TENSILE FAILURE, so the pf cap below only applies when the rheology has a
     // plastic (brittle) component. Pure viscous / maxwell matrices have no failure mode -- their
     // overpressure regulator is the compaction response (P_c), which must stay unclipped: the cap
@@ -719,6 +727,50 @@ void update_porosity(const Param& param, const Variables& var,
                 if (!(*var.is_top_elem)[e]) porosity[e] += shift;
         }
     }
+}
+
+
+// Per-step probe-element CSV logger (sim.has_compaction_probe): one line per mechanical step to
+// <modelname>.probe for the element whose centroid is nearest (sim.compaction_probe_x, sim.compaction_probe_z),
+// re-found each step (correct across remeshing). It resolves fast compaction-flow transients the frame cadence
+// undersamples (the P_c relaxation tau_b = zeta/K). No restart truncation: for short runs.
+void write_cf_probe(const Param& param, const Variables& var)
+{
+    // target coordinates from fractional domain position (x measured from x=0, z from the top)
+    const double xt = param.sim.compaction_probe_x * param.mesh.xlength;
+    const double zt = -param.sim.compaction_probe_z * param.mesh.zlength;
+
+    int best = 0;
+    double best_d2 = std::numeric_limits<double>::max();
+    for (int e = 0; e < var.nelem; ++e) {
+        const double dx = (*var.coord_e)[e][0] - xt;
+        const double dz = (*var.coord_e)[e][NDIMS-1] - zt;
+        const double d2 = dx*dx + dz*dz;
+        if (d2 < best_d2) { best_d2 = d2; best = e; }
+    }
+    const int e = best;
+
+    const std::string filename(param.sim.modelname + ".probe");
+    std::FILE* f;
+    if (var.steps <= 1) {
+        f = std::fopen(filename.c_str(), "w");
+        if (f)
+            std::fputs("# step\ttime[s]\tdt[s]\telem\tx[m]\tz[m]\tphi\tpf[Pa]\tpf_target[Pa]"
+                       "\tP_c[Pa]\tzeta[Pa.s]\tbulkm[Pa]\tedvoldt[1/s]\tP_s_ref[Pa]\n", f);
+    }
+    else
+        f = std::fopen(filename.c_str(), "a");
+    if (f == nullptr) {
+        die_error(EXIT_IO_OPEN, "cannot open file '", filename, "' for writing");
+    }
+    std::fprintf(f, "%d\t%.10e\t%.6e\t%d\t%.2f\t%.2f\t%.8e\t%.8e\t%.8e\t%.8e\t%.6e\t%.6e"
+                    "\t%.8e\t%.8e\n",
+                 var.steps, var.time, var.dt, e,
+                 (*var.coord_e)[e][0], (*var.coord_e)[e][NDIMS-1],
+                 (*var.porosity)[e], (*var.fluid_pressure)[e], (*var.pf_target)[e],
+                 (*var.compaction)[e], (*var.zeta)[e], var.mat->bulkm(e),
+                 (*var.edvoldt)[e], ref_pressure(param, (*var.coord_e)[e][NDIMS-1]));
+    std::fclose(f);
 }
 
 

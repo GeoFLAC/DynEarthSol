@@ -13,6 +13,7 @@
 #include "matprops.hpp"
 #include "hydraulics.hpp"
 #include "rheology.hpp"
+#include "compaction_flow.hpp"
 #include "utils.hpp"
 
 #ifdef THREED
@@ -2917,14 +2918,22 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_maxwell:
             {
                 viscosity[e] = var.mat->visc(e);
-                // Compaction flow: the volumetric response here is the full elastic K*dv (no bulkm=0
-                // suppression and no sigma_c=zeta*div(v_s) term in the momentum balance -- neither
-                // exists). The McKenzie compaction physics is carried through the PORE PRESSURE:
-                // compute_compaction (compaction_flow.cxx) sets pf_target = P_s - P_c with the compaction
-                // pressure P_c, evolve_pore_pressure relaxes fluid_pressure toward it, and pf couples back to
-                // the solid via the dv_fluid eigenstrain (above) and the effective-stress shift. NOTE:
-                // a true viscous bulk relaxation here (maxwell bulk_relax arg) was tried and removed --
-                // it destabilizes the porosity field (compaction localization runaway).
+                // Compaction flow: the solid volumetric response stays PURELY ELASTIC and the fluid
+                // coupling takes P_s from the analytic ref_pressure lithostat instead of this
+                // stress's trace (compaction_flow.hpp:cf_ps_from_ref) -- the validated viscous-branch
+                // scheme. The elastic mean stress is a PERMANENT memory (the dv_fluid
+                // eigenstrain writes K*dv imprints at every wave passage, standing ~1.5 MPa P_s
+                // holes; diagnosed 2026-07-03: corr(phi',P_s') = -0.72 at the lens), but with
+                // ps_from_ref the pore fluid never reads it, so the melt-trap loop is cut and
+                // the imprints stay mechanically inert (mesh-scale, self-equilibrated).
+                // DO NOT activate the maxwell() bulk_relax hook to erase the memory instead:
+                // both attractors FAIL EMPIRICALLY (2026-07-03) -- pref_mean = -pf with the
+                // hydrostatic pf IC lets the column's mean stress relax off the lithostat and
+                // gravity compacts it (6% melt expulsion by 2 kyr); with the lithostatic pf IC
+                // the P_s<->pf pair loses its external anchor (pf_target -> pf - P_c is
+                // self-referential) and the magmon STALLS (V = -7.6 km/Myr, budget drift +4.5%).
+                // pf seeing genuine dynamic mean stress (topographic loading) needs the
+                // Biot storage coupling (alpha*dP_s/dt): control.compaction_fixed_stress.
                 maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, s,
                         plane_strain ? &syy : nullptr, dpp);
                 (*var.deform_type)[e] = 1;

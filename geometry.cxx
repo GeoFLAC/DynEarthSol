@@ -2048,6 +2048,7 @@ double compute_dt(const Param& param, Variables& var)
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
+    double dt_cf_pe = std::numeric_limits<double>::max(); // compaction-flow poroelastic-coupling limit
     double minl = std::numeric_limits<double>::max();
     // rheology_type = viscous: its stress 2*eta*edot has no elastic bound, so the pseudo-mass
     // Courant dt does not cover it -- dt_viscous does, from these two element minima.
@@ -2076,12 +2077,12 @@ double compute_dt(const Param& param, Variables& var)
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2222,6 +2223,37 @@ double compute_dt(const Param& param, Variables& var)
                 const double D_h = (k / cf_eta_f(param)) / S_f;
                 if (D_h > 0.0)
                     dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
+
+                // Poroelastic-coupling stability limit (INCREMENTAL rheologies only; the pure
+                // viscous branch takes P_s from ref_pressure, so its stress never feeds pf).
+                // The operator-split closes a once-per-MECHANICAL-step feedback loop:
+                //   div(q) --(eigenstrain dv_fluid = -divq*dt, x K in the stress update)-->
+                //   mean stress --(P_s -> pf_target, implicit relax r/(1+r))--> pf
+                //   --(Darcy, ~k/(eta_f h^2) per Pa)--> div(q).
+                // Per-step gain g = [K*k/(eta_f h^2)] * dt * min(1, dt/tau), tau = S_f*zeta.
+                // With g > 1 the loop doubles-or-worse each step regardless of the pf-diffusion
+                // CFL or subcycling (the eigenstrain is applied once per mechanical step) --
+                // observed as ~50x/step divq growth on the maxwell De->0 cfg with the viscous-
+                // penalty K = 1e13. Enforce g <= CF_PE_GAIN by clamping the GLOBAL dt (this
+                // limit is NOT subcyclable, unlike dt_cf).
+                // The loop only closes when the fluid coupling READS the element stress; the
+                // cf_ps_from_ref rheologies (viscous, maxwell) take P_s from the analytic
+                // lithostat, which cuts the loop -- no clamp needed there.
+                if (!cf_ps_from_ref(param.mat.rheol_type)) {
+                    constexpr double CF_PE_GAIN = 0.25;   // safety factor on the loop gain
+                    const double zeta = cf_compaction_viscosity(phi, (*var.viscosity)[e],
+                                                                 param.mat.compaction_viscosity_ratio,
+                                                                 param.mat.compaction_viscosity_exponent);
+                    const double tau = S_f * zeta;
+                    const double A = var.mat->bulkm(e) * k
+                                   / (cf_eta_f(param) * minh * minh);
+                    if (A > 0.0) {
+                        const double dt_pe = (A * tau >= CF_PE_GAIN)
+                                           ? std::sqrt(CF_PE_GAIN * tau / A)  // dt <= tau branch
+                                           : CF_PE_GAIN / A;                  // dt >  tau branch
+                        dt_cf_pe = std::min(dt_cf_pe, dt_pe);
+                    }
+                }
             }
         }
         minl = std::min(minl, minh);
@@ -2424,6 +2456,9 @@ double compute_dt(const Param& param, Variables& var)
         dt_cf_eff = std::numeric_limits<double>::max();
     else if (param.control.compaction_substep_max > 1 && dt_cf < std::numeric_limits<double>::max())
         dt_cf_eff = dt_cf * param.control.compaction_substep_max;
+    // dt_cf_pe (poroelastic-coupling gain limit) always clamps the GLOBAL dt: the
+    // divq->eigenstrain->stress->pf loop closes once per mechanical step, so subcycling the
+    // pf diffusion cannot relax it.
     // dt_viscous: the explicit limit of 2*eta*edot on the pseudo-mass (rho as compute_mass builds it,
     // h = MIN ALTITUDE). It gives amplify*dt*lambda = (lambda*h^2/nu) / (2*NDIMS); lambda*h^2/nu measured
     // 2.6-7.8 on DES meshes when the limit was written (the cases were not recorded), so at the top of that
@@ -2445,20 +2480,20 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_global = hydro_diffusivity > 0
         ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff,
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff, dt_cf_pe,
                           dt_viscous}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_global << " " << dt_cf << " " << dt_advection << " " << dt_elastic
+                  << dt_hydro_global << " " << dt_cf << " " << dt_cf_pe << " " << dt_advection << " " << dt_elastic
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_cf_pe << " " << dt_advection << " " << dt_elastic
                       << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);

@@ -14,6 +14,35 @@
 // Percolation threshold phi_c for the permeability law (single definition; was duplicated in
 // compute_darcy_flux and compute_dt with "must match" comments).
 constexpr double CF_PHI_PERCOLATION = 0.0;
+
+// Which rheologies take the solid pressure P_s for the FLUID coupling (pf_target, P_c clamp,
+// hydrofracture cap threshold) from the analytic ref_pressure LITHOSTAT instead of
+// -tr(sigma)/NDIMS. SINGLE RULE shared by compute_compaction, evolve_pore_pressure, and the
+// dt_cf_pe gate in compute_dt (three sites that must not drift).
+//
+// CURRENT RULE: ALL rheologies -- the fluid reads the ref lithostat until the Biot storage
+// coupling (alpha*dP_s/dt) lands. Why, per rheology:
+//  - rh_viscous: the element mean stress is the elastic penalty K*tr(es) -- K-amplified grid
+//    noise (see compute_compaction).
+//  - rh_maxwell (and the maxwell sub-branch of rh_evp): the incremental mean stress is a
+//    PERMANENT elastic memory; reading it closes two loops (fast: divq -> eigenstrain*K ->
+//    P_s -> pf -> divq, bounded only by dt_cf_pe at heavy dt cost; slow: wave-passage
+//    imprints -> standing P_s holes -> melt traps). Relaxing the memory instead (maxwell
+//    bulk_relax) removes the pf ANCHOR and stalls the magmon (2026-07-03: both attractors
+//    failed). Diagnosed & gated: De->0 recovery passed at 0.18% with the ref anchor.
+//  - rh_ep / rh_evp (+_rsf, Stage 2): the effective-stress YIELD shift (sigma' = sigma + pf,
+//    rheology.cxx) and the fault-valve path (shear-band edvoldt -> P_c -> pf_target) are
+//    INDEPENDENT of the P_s source and stay fully active -- the pf-into-yield physics does
+//    not require the fluid to read the stress trace. What IS lost (for all rheologies) is
+//    pf responding to genuine dynamic mean-stress changes (topographic growth, surface
+//    loading): that is the deferred Biot-alpha storage coupling, to be introduced as a
+//    proper undrained term rather than through this attractor (which the maxwell campaign
+//    showed is anchor-critical).
+inline bool cf_ps_from_ref(int rheol_type)
+{
+    (void)rheol_type;
+    return true;
+}
 // Porosity floor for phi^-m_visc and q/phi divisions.
 // In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
 // ?:): gcc does not predetermine a constexpr global there.
@@ -201,4 +230,13 @@ inline double cf_pf_datum(const CfDatum& d, double z)
 //   hydrostatic reference pf = -rho_f*g*z_c. The interior / side walls / base are left unpinned (the
 //   no-flux BC keeps them hydrostatic with zero flux). Called at the end of evolve_pore_pressure.
 void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure);
+
+// Per-STEP probe-element CSV logger (sim.has_compaction_probe): appends one line per mechanical step
+// for the element whose centroid is nearest to the fractional domain position
+// (sim.compaction_probe_x, sim.compaction_probe_z) to <modelname>.probe. The output-frame cadence
+// undersamples fast compaction-flow transients (e.g. the P_c relaxation tau_b = zeta/K, benchmark T1.4);
+// this logger resolves them. The element is re-found each step by centroid scan (cheap on the
+// tiny dedicated benchmark meshes, and stays correct across remeshing). No restart
+// truncation logic -- intended for short single-shot benchmark runs.
+void write_cf_probe(const Param& param, const Variables& var);
 #endif

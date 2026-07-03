@@ -364,7 +364,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
     const Param& param = param_;
     const double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
     const double bound_eps = 1e-12;
-    const bool ps_from_ref = (param.mat.rheol_type == MatProps::rh_viscous);
+    // SINGLE RULE from compaction_flow.hpp -- this writer re-derives the kernel's clamp/cap
+    // criteria and must never drift from it (it did once: rh_evp audit counted 0 cap
+    // engagements while the kernel was clipping, 2026-07-03).
+    const bool ps_from_ref = cf_ps_from_ref(param.mat.rheol_type);
     const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
 

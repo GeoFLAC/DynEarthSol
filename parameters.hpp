@@ -177,6 +177,10 @@ struct Sim {
     double earthquake_start_factor;
     double earthquake_end_factor;
 
+    bool has_compaction_probe;      // per-step CSV log <modelname>.probe of the compaction-flow state at one
+    double compaction_probe_x;      // element: the centroid nearest (compaction_probe_x * xlength,
+    double compaction_probe_z;      // -compaction_probe_z * zlength)
+
     std::string modelname;
     std::string restarting_from_modelname;
 };
@@ -366,6 +370,12 @@ struct Control {
                                     // 1 = legacy (dt_cf clamps the global dt), > 1 = capped auto
                                     // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
                                     // (default 1; guarded by compaction_pt_tol when > 1)
+    bool   compaction_divq_smooth;         // NMD-smooth div(q) (the pf/eigenstrain source) each pass. Default
+                                    // true (required for the wave benchmarks: kills the volumetric
+                                    // checkerboard). COSTS accuracy: smearing the per-step increment adds
+                                    // numerical diffusion D_num ~ c*h^2/dt -- a fixed ~O(30%) of D_h at
+                                    // the CFL-0.5 pf step (T1.5 measured +8% L2 vs erf). Disable for
+                                    // quiet-column analytic diffusion tests.
     bool   compaction_coeff_smooth;        // smooth the phi-dependent flux coefficients k(phi), S_f(phi) with a
                                     // global NMD-smoothed phi (kills the checkerboard GENERATOR without
                                     // touching the transported/conserved porosity). false = off.
@@ -688,6 +698,9 @@ struct IC {
                                     // false (default) => localized radial blob (circle/sphere)
     bool porosity_blob_gaussian;    // true => legacy Gaussian profile (sigma = porosity_blob_radius*height);
                                     // false (default) => finite-amplitude magma solitary-wave profile
+    double pore_pressure_offset;    // uniform offset [Pa] added to the pf IC everywhere; with the top-row
+                                    // Dirichlet pin this creates a STEP boundary condition for the pf
+                                    // diffusion benchmark (T1.5, erfc solution). default 0.
 };
 
 // Transversely isotropic stiffness in Love's (1927) notation, with the symmetry

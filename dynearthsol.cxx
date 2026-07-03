@@ -1965,6 +1965,8 @@ int main(int argc, const char* argv[])
                         (*var.divq)[e] = divq_avg[e] * inv_nsub;
                 }
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
+                if (param.sim.has_compaction_probe)
+                    write_cf_probe(param, var);
             }
 
             if (!current_pressure || param.control.has_moving_mesh) {
