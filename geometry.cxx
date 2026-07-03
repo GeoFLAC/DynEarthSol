@@ -2236,10 +2236,10 @@ double compute_dt(const Param& param, Variables& var)
                 // observed as ~50x/step divq growth on the maxwell De->0 cfg with the viscous-
                 // penalty K = 1e13. Enforce g <= CF_PE_GAIN by clamping the GLOBAL dt (this
                 // limit is NOT subcyclable, unlike dt_cf).
-                // The loop only closes when the fluid coupling READS the element stress; the
-                // cf_ps_from_ref rheologies (viscous, maxwell) take P_s from the analytic
-                // lithostat, which cuts the loop -- no clamp needed there.
-                if (!cf_ps_from_ref(param.mat.rheol_type)) {
+                // The loop only closes when the fluid coupling READS the element stress; with
+                // control.compaction_ps_from_ref = true (default) P_s comes from the analytic lithostat, which
+                // cuts the loop -- so this clamp is only armed when the flag is false.
+                if (!param.control.compaction_ps_from_ref) {
                     constexpr double CF_PE_GAIN = 0.25;   // safety factor on the loop gain
                     const double zeta = cf_compaction_viscosity(phi, (*var.viscosity)[e],
                                                                  param.mat.compaction_viscosity_ratio,

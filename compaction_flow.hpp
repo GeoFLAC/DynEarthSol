@@ -15,17 +15,16 @@
 // compute_darcy_flux and compute_dt with "must match" comments).
 constexpr double CF_PHI_PERCOLATION = 0.0;
 
-// Which rheologies take the solid pressure P_s for the FLUID coupling (pf_target, P_c clamp,
-// hydrofracture cap threshold) from the analytic ref_pressure LITHOSTAT instead of
-// -tr(sigma)/NDIMS. SINGLE RULE shared by compute_compaction, evolve_pore_pressure, and the
-// dt_cf_pe gate in compute_dt (three sites that must not drift).
-//
-// CURRENT RULE: ALL rheologies -- the fluid reads the ref lithostat until the Biot storage
-// coupling (alpha*dP_s/dt) lands. Why, per rheology:
+// Source of the solid pressure P_s that the FLUID coupling reads (pf_target, P_c clamp,
+// hydrofracture cap threshold): the analytic ref_pressure LITHOSTAT vs -tr(sigma)/NDIMS.
+// Selected at RUNTIME by the boolean param.control.compaction_ps_from_ref (default true), read directly at
+// the three consumer sites (compute_compaction, evolve_pore_pressure) plus the dt_cf_pe gate in
+// compute_dt and the write_cf_budget diagnostic -- these must stay consistent (all read the same
+// flag). Why the DEFAULT (true, the ref lithostat) is right for every rheology:
 //  - rh_viscous: the element mean stress is the elastic penalty K*tr(es) -- K-amplified grid
 //    noise (see compute_compaction).
 //  - rh_maxwell (and the maxwell sub-branch of rh_evp): the incremental mean stress is a
-//    PERMANENT elastic memory; reading it closes two loops (fast: divq -> eigenstrain*K ->
+//    PERMANENT elastic memory; reading it (false) closes two loops (fast: divq -> eigenstrain*K ->
 //    P_s -> pf -> divq, bounded only by dt_cf_pe at heavy dt cost; slow: wave-passage
 //    imprints -> standing P_s holes -> melt traps). Relaxing the memory instead (maxwell
 //    bulk_relax) removes the pf ANCHOR and stalls the magmon (2026-07-03: both attractors
@@ -33,16 +32,12 @@ constexpr double CF_PHI_PERCOLATION = 0.0;
 //  - rh_ep / rh_evp (+_rsf, Stage 2): the effective-stress YIELD shift (sigma' = sigma + pf,
 //    rheology.cxx) and the fault-valve path (shear-band edvoldt -> P_c -> pf_target) are
 //    INDEPENDENT of the P_s source and stay fully active -- the pf-into-yield physics does
-//    not require the fluid to read the stress trace. What IS lost (for all rheologies) is
-//    pf responding to genuine dynamic mean-stress changes (topographic growth, surface
-//    loading): that is the deferred Biot-alpha storage coupling, to be introduced as a
+//    not require the fluid to read the stress trace. What IS lost (for all rheologies with
+//    the default) is pf responding to genuine dynamic mean-stress changes (topographic growth,
+//    surface loading): that is the deferred Biot-alpha storage coupling, to be introduced as a
 //    proper undrained term rather than through this attractor (which the maxwell campaign
-//    showed is anchor-critical).
-inline bool cf_ps_from_ref(int rheol_type)
-{
-    (void)rheol_type;
-    return true;
-}
+//    showed is anchor-critical). Set compaction_ps_from_ref = false only to deliberately study the
+//    stress-trace coupling (expect a large dt penalty via dt_cf_pe unless compaction_viscosity_ratio is large).
 // Porosity floor for phi^-m_visc and q/phi divisions.
 // In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
 // ?:): gcc does not predetermine a constexpr global there.
@@ -157,13 +152,11 @@ inline double cf_magmon_speed(double A, double n_perm, double m_visc, double aph
 // adjust_mixture_velocity below). Flag-off and flag-on mechanics are therefore NOT identical.
 void compute_darcy_flux(const Param& param, const Variables& var,
                         array_t& darcy_flux, array_t& vel_d, elem_cache& vd_elem);
+// Per element: the compaction viscosity zeta, the Maxwell-relaxed compaction pressure P_c (which
+// update_force reads outside the pair) and the attractor pf_target = P_s - P_c, P_s the
+// reference lithostat off the pair.
 void compute_compaction(const Param& param, const Variables& var,
-                        const double_vec& porosity, const tensor_t& stress,
-                        const double_vec& edvoldt,
                         double_vec& zeta, double_vec& compaction, double_vec& pf_target);
-// P_c (var.compaction) is NOT read-only w.r.t. the mechanical solver: update_force (fields.cxx)
-// feeds it into the solid momentum balance as sm += (1-phi)*(-P_c). Pf_target is consumed by the
-// (already-implemented) pore-pressure relaxation term (Pf_target - P_f)/tau in evolve_pore_pressure.
 
 void compute_divq(const Param& param, const Variables& var, double_vec& divq);
 
@@ -195,8 +188,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
 // subcycled caller applies them ONCE per mechanical step with the full dt instead of nsub times
 // with dt/nsub (equivalent to O(dt^2), and saves ~5 parallel regions per subcycle). PHI_ALL = legacy.
 enum PhiUpdateStages { PHI_TRANSPORT = 1, PHI_REGULARIZE = 2, PHI_ALL = 3 };
-void update_porosity(const Param& param, const Variables& var,
-                     double_vec& porosity, const double_vec& edvoldt,
+void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
                      int stages = PHI_ALL);
 
 void compute_solid_velocity(const Param& param, const Variables& var, array_t& vel_s);
@@ -209,17 +201,17 @@ void adjust_mixture_velocity(const Variables& var, array_t& vel);
 double background_compaction_length(const Param& param);
 
 // The FLUID REFERENCE column (compression-positive pf) at height z. Every site that needs the
-// hydrostatic pore pressure calls this one function, so the sites stay bit-equal. Build the
-// struct once per caller with cf_datum_setup.
+// hydrostatic pore pressure calls this one function, so the sites stay bit-equal. Hung from the
+// surface elev. Build the struct once per caller with cf_datum_setup.
 struct CfDatum {
     double rho_f_g = 0.0;    // rho_f * gravity
 };
 CfDatum cf_datum_setup(const Param& param, const Variables& var);
 
 #pragma acc routine seq
-inline double cf_pf_datum(const CfDatum& d, double z)
+inline double cf_pf_datum(const CfDatum& d, double z, double elev)
 {
-    return -d.rho_f_g * z;
+    return -d.rho_f_g * (z - elev);
 }
 
 // Compaction-flow boundary conditions, factored out (like apply_vbcs / apply_stress_bcs) so they can be

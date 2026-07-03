@@ -37,6 +37,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.volume_n = new double_vec(n);
     // element centroids, refreshed by update_elem_centroid() at the top of every step
     var.coord_e = new array_t(e, 0);
+    // the per-step surface reference of the compaction-flow kernels (parameters.hpp)
+    var.surf_ref = new SurfaceReference();
 
     var.mass = new double_vec(n);
     var.tmass = new double_vec(n);

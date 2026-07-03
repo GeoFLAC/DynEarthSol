@@ -69,10 +69,17 @@ CfDatum cf_datum_setup(const Param& param, const Variables& var)
 void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure)
 {
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
-    #pragma omp parallel for default(none) shared(var, fluid_pressure, datum)
+    // has_topo_ref_pressure: hydrostatic head below the CURRENT surface, not the fixed datum
+    // (a raised surface element otherwise gets pinned to a NEGATIVE head). LOCAL build --
+    // this runs per compaction-flow subcycle AND post-remesh (stale var.surf_topo there) -- and
+    // elev_only: a fluid-column head never needs the topo_ref_attenuation table (building
+    // it here would redo the heavy per-step work every subcycle for nothing).
+    SurfaceTopo topo;
+    topo.build(param, var, /*elev_only=*/true);
+    #pragma omp parallel for default(none) shared(var, fluid_pressure, datum, topo)
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
-        fluid_pressure[e] = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1]);
+        fluid_pressure[e] = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]));
     }
 }
 
@@ -104,7 +111,7 @@ double background_compaction_length(const Param& param)
 //       (ref_pressure_e = the analytic lithostat evaluated at topo.zeff(centroid)), so only the
 //       small residual passes through the non-consistent lumped projection,
 //   (1b) project the residual to nodes (lumped support average) and add the analytic reference
-//        psi_ref = ref_pressure(topo.zeff) + rho_f g z back EXACTLY at each node,
+//        psi_ref = var.surf_ref->pressure(node) + rho_f g z back EXACTLY at each node,
 //   (2) per element, grad(psi) from the linear shape functions of psi_n -> element flux VECTOR q_e,
 //   (3) project q_e (volume-weighted) to the NODAL darcy_flux, where div(q) is read, plus vel_d =
 //       q/phi (the intrinsic pore-fluid velocity) and phi_n.
@@ -153,21 +160,32 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // supersedes) and the SPR pressure-centering in remeshing.
     // FUSED with the flux coefficient k(phi)/eta_f (independent element-wise work; one parallel
     // region instead of two -- the compaction-flow pass is subcycled, so per-region overhead is hot).
+    // has_topo_ref_pressure: the centering lithostat (and the attractor it matches, see
+    // compute_compaction) is evaluated below the CURRENT surface via topo.zeff -- columnar
+    // z - z_surf(x), or kernel-attenuated with topo_ref_attenuation (SOLID reference: must
+    // stay exactly consistent with compute_compaction's P_s or the attractor's div(q) is
+    // nonzero). The rho_f g z head term stays at the ABSOLUTE z -- it is the true
+    // gravitational head, and only its gradient matters. A laterally varying z_surf(x) then
+    // puts the (supported part of the) topographic load gradient into grad(psi): Darcy flow
+    // is driven from under highs toward lows (physical). sref = var.surf_ref, built once
+    // per step in the compaction-flow block (this kernel is subcycled).
+    const SurfaceReference& sref = *var.surf_ref;
     double_vec psi_e(var.nelem, 0.0);
     #pragma omp parallel for default(none) \
         shared(param, var, psi_e, g, rho_f, perm0, n_perm, eta_f, coeff_smooth)
     for (int e = 0; e < var.nelem; ++e) {
-        const double zc = (*var.coord_e)[e][NDIMS-1];
-        // residual = psi_e - psi_ref(zc) = (pf + rho_f g zc) - (ref_pressure(zc) + rho_f g zc):
+        // residual = psi_e - psi_ref = (pf + rho_f g z) - (ref_pressure(z) + rho_f g z):
         // the rho_f g z parts cancel EXACTLY -- both belong to the analytic part added back in (1b).
-        psi_e[e] = (*var.fluid_pressure)[e] - ref_pressure(param, zc);
+        // var.ref_pressure_e[e] = ref_pressure(topo.zeff(centroid)), prebuilt at the top of the step
+        // (bit-identical to the per-element call it replaces; the node add-back below still uses topo).
+        psi_e[e] = (*var.fluid_pressure)[e] - (*var.ref_pressure_e)[e];
     }
 
     // (1b) project the psi RESIDUAL to nodes (lumped average over the element support), then add the
     // analytic psi_ref back AT the node coordinate -- exact for the (linear) reference, so only the
     // small residual passes through the non-consistent lumped projection (see (1a)).
     double_vec psi_n(var.nnode, 0.0);
-    #pragma omp parallel for default(none) shared(param, var, psi_e, psi_n, rho_f, g)
+    #pragma omp parallel for default(none) shared(param, var, psi_e, psi_n, rho_f, g, sref)
     for (int n = 0; n < var.nnode; ++n) {
         double s = 0.0; int cnt = 0;
         const int nsup = var.support.size(n);
@@ -177,7 +195,11 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             ++cnt;
         }
         const double zn = (*var.coord)[n][NDIMS-1];
-        psi_n[n] = ((cnt > 0) ? s / cnt : 0.0) + ref_pressure(param, zn) + rho_f * g * zn;
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
+        psi_n[n] = ((cnt > 0) ? s / cnt : 0.0)
+                 + sref.pressure(param, c)
+                 + rho_f * g * zn;
     }
 
     array_t q_e(var.nelem, 0.0);
@@ -297,49 +319,57 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             vd_node[d] = vd_sum[d] / (*var.volume_n)[n];
         (*var.phi_n)[n] = phi_sum / (*var.volume_n)[n];
         darcy_flux_bc_node((*var.bcflag)[n], base_inflow, vd_node);
+// Per element: the compaction (bulk) viscosity zeta = r_zeta*eta*phi^-m_visc, the compaction
+// pressure P_c (relaxed toward -zeta*edvoldt) and the pf attractor pf_target = P_s - P_c
+// (compression-positive; the 1-D prototype's Pf_target = szz - zeta*edot_zz with edot_zz =
+// -edvoldt). P_c feeds the momentum balance (update_force: sm += (1-phi)*(-P_c)).
     }
 }
 
+// Per element: the compaction (bulk) viscosity zeta = r_zeta*eta*phi^-m_visc, the compaction
+// pressure P_c (relaxed toward -zeta*edvoldt) and the pf attractor pf_target = P_s - P_c
+// (compression-positive; the 1-D prototype's Pf_target = szz - zeta*edot_zz with edot_zz =
+// -edvoldt). P_c feeds the momentum balance (update_force: sm += (1-phi)*(-P_c)).
 void compute_compaction(const Param& param, const Variables& var,
-                        const double_vec& porosity, const tensor_t& stress,
-                        const double_vec& edvoldt,
                         double_vec& zeta, double_vec& compaction, double_vec& pf_target)
 {
     PROFILE_RANGE(__FUNCTION__);
-    const double r_zeta   = param.mat.compaction_viscosity_ratio;
-    const double m_visc   = param.mat.compaction_viscosity_exponent;
-    const double pc_ratio = param.control.compaction_pc_limit_ratio; // |P_c| limit as a multiple of max(|P_s|,pc_floor)
-    const double pc_floor = param.control.compaction_pc_limit_floor; // floor on |P_s| so P_c survives where P_s->0
-    const double dt       = var.dt;
-    // Pure-viscous rheology: its mean stress is the elastic penalty K*tr(es), whose grid-scale noise
-    // is K-amplified -- use the K-free reference lithostat for the fluid coupling (see below).
-    const bool ps_from_ref = cf_ps_from_ref(param.mat.rheol_type);
+    double r_zeta   = param.mat.compaction_viscosity_ratio;
+    double m_visc   = param.mat.compaction_viscosity_exponent;
+    double pc_ratio = param.control.compaction_pc_limit_ratio; // |P_c| limit as a multiple of max(|P_s|,pc_floor)
+    double pc_floor = param.control.compaction_pc_limit_floor; // floor on |P_s| so P_c survives where P_s->0
+    double dt       = var.dt;
+    // P_s source of the FLUID coupling (pf_target, the P_c clamp, the hydrofracture cap):
+    // the pair owns the trace; the relaxation path reads the K-free lithostat, the equilibrium intrinsic
+    // P_s under a hydrostatic pf. The element mean stress is unusable there: viscous, K-amplified
+    // penalty noise (below); maxwell, a PERMANENT elastic memory that closes two loops (fast:
+    // divq -> eigenstrain*K -> P_s -> pf; slow: wave imprints -> standing P_s holes -> melt traps).
+    // The effective-stress yield shift and the fault-valve path (edvoldt -> P_c) do not need the
+    // trace. For pf to follow dynamic mean-stress changes (topography), use the pair.
+    // DEV(tried, 2026-07-03): relaxing the maxwell memory instead (bulk_relax) removed the pf
+    //   anchor and stalled the magmon (doc/dev/compaction-flow.md, maxwell-trace-anchor).
+    bool ps_from_ref = param.control.compaction_ps_from_ref;
+    // The reference lithostat P_s (hence the attractor pf_target) carries the CURRENT
+    // depth-attenuated topographic load. Read from var.ref_pressure_e (update_ref_pressure_e,
+    // prebuilt at the top of the step), so no per-element SurfaceTopo lookup is needed here.
 
     #pragma omp parallel for default(none) \
-        shared(param, var, porosity, stress, edvoldt, zeta, compaction, pf_target, \
+        shared(param, var, zeta, compaction, pf_target, \
                r_zeta, m_visc, pc_ratio, pc_floor, dt, ps_from_ref)
     for (int e = 0; e < var.nelem; ++e) {
         // compaction (bulk) viscosity zeta = r_zeta * eta * phi^-m_visc
-        const double zeta_e = cf_compaction_viscosity(porosity[e], (*var.viscosity)[e],
+        const double zeta_e = cf_compaction_viscosity((*var.porosity)[e], (*var.viscosity)[e],
                                                        r_zeta, m_visc);
 
-        // Solid pressure for the FLUID coupling (pf_target, the P_c clamp).
-        // PURE-VISCOUS rheology (ps_from_ref): use the REFERENCE lithostatic pressure at the
-        // element's current depth (compression-positive), NOT the raw -trace(stress)/NDIMS. There the
-        // element mean stress is the elastic penalty K*tr(es), so its grid-scale noise is
-        // K-AMPLIFIED: toward the incompressible-viscous limit (bulk_modulus >~ 1e13) the
-        // free-surface stress ripple reaches ~1e8 Pa -- feeding that into pf_target/the hydrofracture
-        // cap drives spurious Darcy fluxes and a growing surface phi oscillation, and NO amount of
-        // smoothing can push K*(grid strain noise) below the ~1e5 Pa the fluid system can feel.
-        // ref_pressure(z) is the K-free, noise-free lithostat (and what the 1-D prototype's P_s is);
-        // evaluated at the CURRENT centroid it still tracks topography to first order. The compaction
-        // dynamics keep their full stress coupling through edvoldt/P_c.
-        // INCREMENTAL rheologies (maxwell/EVP): keep the stress trace -- their state is the
-        // NMD-smoothed stress itself (no K-amplified un-smoothed accumulator) and it may carry
-        // genuine dynamic pressure (topographic/tidal loading) the fluid should see.
-        const double P_s = ps_from_ref
-                         ? ref_pressure(param, (*var.coord_e)[e][NDIMS-1])
-                         : -trace(stress[e]) / NDIMS;
+        // Solid pressure for the FLUID coupling. ps_from_ref: the REFERENCE lithostat at the
+        // current centroid (it tracks topography to first order), NOT -trace(stress)/NDIMS: a
+        // viscous element's mean stress is the penalty K*tr(es), whose grid-scale noise toward the
+        // incompressible limit (bulk_modulus >~ 1e13) reaches ~1e8 Pa at the free surface, far
+        // above the ~1e5 Pa the fluid feels, and no smoothing removes it. The compaction dynamics
+        // keep their full stress coupling through edvoldt/P_c. The pair reads the trace.
+        double P_s = ps_from_ref
+                   ? (*var.ref_pressure_e)[e]
+                   : -trace((*var.stress)[e]) / NDIMS;
 
         // Compaction pressure P_c, MAXWELL-relaxed toward -zeta*edvoldt with bulk modulus K
         // (relaxation time tau_b = zeta/K), so the per-step momentum response is ~K*dt (stable) while
@@ -347,21 +377,16 @@ void compute_compaction(const Param& param, const Variables& var,
         // each PT iteration with the current edvoldt (iterative coupling, like pf).
         const double K_b   = var.mat->bulkm(e);
         const double Pc_old = (*var.compaction)[e];
-        double P_c = (Pc_old - K_b * dt * edvoldt[e]) / (1.0 + K_b * dt / zeta_e);
+        double P_c = (Pc_old - K_b * dt * (*var.edvoldt)[e]) / (1.0 + K_b * dt / zeta_e);
 
-        // Compaction-pressure clamp: |P_c| <= pc_ratio * |P_s|. Physically the matrix cannot sustain a
-        // compaction over-pressure larger than (a multiple of) the local solid pressure -- and the FREE
-        // SURFACE is the critical case: there P_s -> 0, so without this clamp the stiff-K_b accumulation
-        // P_c = Pc_old - K_b*dt*edvoldt is free to checkerboard up to +-GPa on the surface elements
-        // (K_b=50e9 amplifies the volumetric-strain-rate hourglass mode). That garbage propagates into
-        // pf_target = P_s - P_c and, once the porosity wave reaches the surface, detonates it. Clamping
-        // P_c to the local |P_s| forces the surface compaction pressure to ~0, killing the instability.
-        // (compaction_pc_limit_ratio was already a documented input but had never been applied here.)
-        // FLOOR (compaction_pc_limit_floor): clamping to |P_s| alone also removes the VISCOUS compaction resistance
-        // sigma_c = -P_c (now in update_force's momentum balance) exactly at the free surface, where the
-        // volumetric checkerboard grows. Flooring |P_s| at pc_floor (~ the viscous scale zeta*div(v_s))
-        // lets P_c -- hence the damping -- survive at the surface while still bounding the stiff-K
-        // accumulation. pc_floor=0 reproduces the original |P_c|<=pc_ratio*|P_s| behavior.
+        // Compaction-pressure clamp: |P_c| <= pc_ratio * |P_s|. The matrix cannot sustain a
+        // compaction over-pressure larger than (a multiple of) the local solid pressure. At the
+        // FREE SURFACE P_s -> 0, and without the clamp the stiff-K_b accumulation checkerboards to
+        // +-GPa (K_b amplifies the volumetric hourglass mode), which pf_target = P_s - P_c carries
+        // into a detonation once the porosity wave arrives.
+        // FLOOR (compaction_pc_limit_floor ~ the viscous scale zeta*div(v_s)): the clamp alone also removes the
+        // viscous compaction resistance sigma_c = -P_c (update_force) exactly at the surface, where
+        // the checkerboard grows; the floor keeps that damping. pc_floor = 0: the plain clamp.
         const double Pc_limit = pc_ratio * std::max(std::abs(P_s), pc_floor);
         if (P_c >  Pc_limit) P_c =  Pc_limit;
         if (P_c < -Pc_limit) P_c = -Pc_limit;
@@ -449,8 +474,8 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // Use the coefficient-smoothed phi for S_f(phi) (see compute_darcy_flux): the raw-phi S_f is part of
     // the checkerboard generator. var.phi_coeff was computed this step in compute_darcy_flux.
     const bool coeff_smooth = param.control.compaction_coeff_smooth;
-    // K-free P_s basis (see compute_compaction; single rule in compaction_flow.hpp:cf_ps_from_ref).
-    const bool ps_from_ref = cf_ps_from_ref(param.mat.rheol_type);
+    // K-free P_s basis (see compute_compaction; runtime-selected by control.compaction_ps_from_ref).
+    const bool ps_from_ref = param.control.compaction_ps_from_ref;
     // Hydrofracture is TENSILE FAILURE, so the pf cap below only applies when the rheology has a
     // plastic (brittle) component. Pure viscous / maxwell matrices have no failure mode -- their
     // overpressure regulator is the compaction response (P_c), which must stay unclipped: the cap
@@ -458,11 +483,17 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // the zero-margin cap sat on the McKenzie background attractor pf = lithostat), while the runaway
     // it guards against (pf -> tensile plastic yield -> plastic strain blow-up) needs plasticity.
     const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
+    // has_topo_ref_pressure: cap references below the CURRENT surface (see compute_compaction)
+    // -- a fixed-datum cap under uplifted topography clips too early, under subsided topography
+    // too late. P_s is a SOLID reference (zeff: attenuated with topo_ref_attenuation); pf_hyd
+    // is a FLUID-COLUMN head (elev: always columnar -- a fluid column does not attenuate).
+    const SurfaceTopo& topo = var.surf_ref->rock;
 
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
     #pragma omp parallel for default(none) \
-        shared(param, var, fluid_pressure, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, has_plastic)
+        shared(param, var, fluid_pressure, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
+               has_plastic, topo)
     for (int e = 0; e < var.nelem; ++e) {
         double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
         // if (phi < 0.0) phi = 0.0;
@@ -516,10 +547,11 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
         //     there). Tune the margin through the material inputs (cohesion0/friction_angle0 or
         //     mat.max_tension), not a separate compaction-flow knob.
         if (has_plastic) {
+            const double zc = (*var.coord_e)[e][NDIMS-1];
             const double P_s = ps_from_ref
-                             ? ref_pressure(param, (*var.coord_e)[e][NDIMS-1])
+                             ? (*var.ref_pressure_e)[e]   // = ref_pressure(topo.zeff(centroid)), prebuilt
                              : -trace((*var.stress)[e]) / NDIMS;
-            const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1]);
+            const double pf_hyd = cf_pf_datum(datum, zc, topo.elev((*var.coord_e)[e]));   // the top-pin value
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
             if (fluid_pressure[e] > pf_cap) fluid_pressure[e] = pf_cap;
@@ -567,16 +599,22 @@ static double mesh_extreme_z(const Variables& var, bool top)
 // it. The no-flux Darcy base is kept (opening it to the nodal flux is numerically unstable --
 // corner blow-up); this is a bounded volumetric source, not a flux BC.
 static void relax_phi_band(const Variables& var, double_vec& porosity,
-                           double phi_bg, double bg_relax, double band, bool from_surface)
+                           double phi_bg, double bg_relax, double band, bool from_surface,
+                           const SurfaceTopo& topo)
 {
     const double z_ref = mesh_extreme_z(var, from_surface);
     double removed = 0.0;   // budget: net melt removed by this (non-conserving) relaxation
     #pragma omp parallel for default(none) \
-        shared(var, porosity, phi_bg, bg_relax, band, from_surface, z_ref) \
+        shared(var, porosity, phi_bg, bg_relax, band, from_surface, z_ref, topo) \
         reduction(+:removed)
     for (int e = 0; e < var.nelem; ++e) {
         const double zc = (*var.coord_e)[e][NDIMS-1];
-        const double dist = from_surface ? (z_ref - zc) : (zc - z_ref);
+        // has_topo_ref_pressure: the SURFACE band follows the local surface z_surf(x), not the
+        // global max z (which under-reaches everywhere except the highest point once topography
+        // grows). The BASE band keeps the global min (bottom boundary, normally flat).
+        const double dist = from_surface
+                          ? ((topo.on ? topo.elev((*var.coord_e)[e]) : z_ref) - zc)
+                          : (zc - z_ref);
         if (dist >= band) continue;                 // outside the band: left untouched
         const double taper = 1.0 - dist / band;     // 1 at the boundary -> 0 at the band edge
         double frac = var.dt * bg_relax * taper * taper;
@@ -588,11 +626,12 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
     (*var.cf_budget)[LED_BANDRELAX] += removed;
 }
 
-// Advance the element melt fraction phi by one time step. Runs ONCE per real step AFTER the PT
-// loop (see the caller in dynearthsol.cxx). edvoldt (solid div(v_s)) is no longer used by the
-// porosity update but kept in the signature for callers.
-void update_porosity(const Param& param, const Variables& var,
-                     double_vec& porosity, const double_vec& edvoldt,
+// Advance the element melt fraction phi. Called after the PT loop (see the caller in
+// dynearthsol.cxx): once per step in the single-pass path, and under compaction-flow subcycling the
+// PHI_TRANSPORT pass runs once per subcycle while PHI_REGULARIZE runs once per mechanical step.
+// The old solid-dilation form (1-phi)*edvoldt is retained only as the commented-out reference on
+// the phi line below (edvoldt is no longer a parameter of this function).
+void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
                      int stages)
 {
     PROFILE_RANGE(__FUNCTION__);
@@ -684,9 +723,10 @@ void update_porosity(const Param& param, const Variables& var,
     // STAGE 3 -- boundary-band relaxation toward phi0 (see relax_phi_band above):
     // surface drain always; base reservoir source only with the fixed-porosity base.
     if (bg_relax > 0.0 && band > 0.0) {
-        relax_phi_band(var, porosity, phi_bg, bg_relax, band, true);       // surface drain
+        const SurfaceTopo& topo = var.surf_ref->rock;   // per-step instance (geometric elev only)
+        relax_phi_band(var, porosity, phi_bg, bg_relax, band, true, topo);       // surface drain
         if (fix_bottom)
-            relax_phi_band(var, porosity, phi_bg, bg_relax, band, false);  // base reservoir
+            relax_phi_band(var, porosity, phi_bg, bg_relax, band, false, topo);  // base reservoir
     }
 
     // STAGE 4 -- GLOBAL phi DIFFUSION (porosity_hyperdiffusion [1/s]): a REAL Laplacian diffusion of phi
@@ -739,6 +779,8 @@ void write_cf_probe(const Param& param, const Variables& var)
     // target coordinates from fractional domain position (x measured from x=0, z from the top)
     const double xt = param.sim.compaction_probe_x * param.mesh.xlength;
     const double zt = -param.sim.compaction_probe_z * param.mesh.zlength;
+    // P_s_ref column: var.ref_pressure_e (= ref_pressure(topo.zeff(centroid)), prebuilt at the top
+    // of the step) is consistent with the kernel's has_topo_ref_pressure rule.
 
     int best = 0;
     double best_d2 = std::numeric_limits<double>::max();
@@ -769,7 +811,8 @@ void write_cf_probe(const Param& param, const Variables& var)
                  (*var.coord_e)[e][0], (*var.coord_e)[e][NDIMS-1],
                  (*var.porosity)[e], (*var.fluid_pressure)[e], (*var.pf_target)[e],
                  (*var.compaction)[e], (*var.zeta)[e], var.mat->bulkm(e),
-                 (*var.edvoldt)[e], ref_pressure(param, (*var.coord_e)[e][NDIMS-1]));
+                 (*var.edvoldt)[e],
+                 (*var.ref_pressure_e)[e]);
     std::fclose(f);
 }
 

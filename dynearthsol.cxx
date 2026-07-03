@@ -1825,6 +1825,13 @@ int main(int argc, const char* argv[])
         // (the mesh only moves in update_mesh at the end of the step), so every loop
         // function can read var.coord_e instead of averaging nodal coords itself.
         update_elem_centroid(var, *var.coord_e);
+        // The surface reference and reference pressure at the fresh centroids: only the compaction flow
+        // kernels read them during a step. The mesh does not move within the step, so one
+        // build serves this refresh and the subcycled compaction-flow kernels below.
+        if (param.control.is_compaction_flow()) {
+            var.surf_ref->build(param, var);
+            update_ref_pressure_e(param, var, *var.surf_ref, *var.ref_pressure_e);
+        }
 
         if (has_temperature_transport(param) && !finite_density)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
@@ -1934,11 +1941,10 @@ int main(int argc, const char* argv[])
                 if (cf_nsub == 1) {
                     // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
                     compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
-                    compute_compaction(param, var, *var.porosity, *var.stress, *var.edvoldt,
-                                       *var.zeta, *var.compaction, *var.pf_target);
+                    compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
                     compute_divq(param, var, *var.divq);
                     evolve_pore_pressure(param, var, *var.fluid_pressure);
-                    update_porosity(param, var, *var.porosity, *var.edvoldt);
+                    update_porosity(param, var, *var.porosity);
                 } else {
                     const double dt_full = var.dt;
                     var.dt = dt_full / cf_nsub;   // every compaction-flow kernel reads var.dt internally
@@ -1946,19 +1952,18 @@ int main(int argc, const char* argv[])
                     divq_avg.assign(var.nelem, 0.0);
                     for (int s = 0; s < cf_nsub; ++s) {
                         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
-                        compute_compaction(param, var, *var.porosity, *var.stress, *var.edvoldt,
-                                           *var.zeta, *var.compaction, *var.pf_target);
+                        compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
                         compute_divq(param, var, *var.divq);
                         evolve_pore_pressure(param, var, *var.fluid_pressure);
                         // Transport stages only; the rate-based regularization (band relax, phi
                         // hyperdiffusion) is dt-scaled and applied once below with the full dt.
-                        update_porosity(param, var, *var.porosity, *var.edvoldt, PHI_TRANSPORT);
+                        update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
                         #pragma omp parallel for default(none) shared(var, divq_avg)
                         for (int e = 0; e < var.nelem; ++e)
                             divq_avg[e] += (*var.divq)[e];
                     }
                     var.dt = dt_full;
-                    update_porosity(param, var, *var.porosity, *var.edvoldt, PHI_REGULARIZE);
+                    update_porosity(param, var, *var.porosity, PHI_REGULARIZE);
                     const double inv_nsub = 1.0 / cf_nsub;
                     #pragma omp parallel for default(none) shared(var, divq_avg, inv_nsub)
                     for (int e = 0; e < var.nelem; ++e)
@@ -1974,8 +1979,35 @@ int main(int argc, const char* argv[])
                 update_velocity(var, *var.vel);
                 apply_platen_velocity(param, var, *var.vel);
 
-                if (param.control.is_compaction_flow())
-                    compute_solid_velocity(param, var, *var.vel_s);
+            // debug.dt: per-step vmax / max nodal acceleration and their nodes -- traces where and
+            // how fast an instability grows (used to isolate the 3-D NMD_stress viscous write-back
+            // blow-up, 2026-07-03).
+            if (param.debug.dt) {
+                double vmax2 = 0; int nmax = -1;
+                for (int n=0; n<var.nnode; ++n) {
+                    double v2 = 0;
+                    for (int d=0; d<NDIMS; ++d) v2 += (*var.vel)[n][d]*(*var.vel)[n][d];
+                    if (v2 > vmax2) { vmax2 = v2; nmax = n; }
+                }
+                double fmax2 = 0; int nfmax = -1;
+                for (int n=0; n<var.nnode; ++n) {
+                    double f2 = 0;
+                    for (int d=0; d<NDIMS; ++d) f2 += (*var.force)[n][d]*(*var.force)[n][d];
+                    double fm = f2 / ((*var.mass)[n]*(*var.mass)[n]);
+                    if (fm > fmax2) { fmax2 = fm; nfmax = n; }
+                }
+                char buf[512];
+                snprintf(buf, sizeof(buf), "DIAG step %d dt %.4e vmax %.4e @node %d (%.1f,%.1f,%.1f)"
+                         " maxF/m %.4e @node %d mass %.4e\n",
+                         var.steps, var.dt, std::sqrt(vmax2), nmax,
+                         (*var.coord)[nmax][0], (*var.coord)[nmax][1],
+                         (NDIMS==3) ? (*var.coord)[nmax][NDIMS-1] : 0.0,
+                         std::sqrt(fmax2), nfmax, (*var.mass)[nfmax]);
+                std::cout << buf;
+            }
+
+            if (param.control.is_compaction_flow())
+                compute_solid_velocity(param, var, *var.vel_s);
 
                 var.l2_residual = calculate_residual_force(var, *var.force_residual);
             }

@@ -1981,6 +1981,16 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction-flow porosity lower clamp in the porosity-evolution update. Default 0.\n")
         ("mat.porosity_max", opt::value<double>(&p.mat.porosity_max)->default_value(1.0),
          "Compaction-flow porosity upper clamp in the porosity-evolution update. Default 1.\n")
+        ("control.compaction_ps_from_ref", opt::value<bool>(&p.control.compaction_ps_from_ref)->default_value(true),
+         "Compaction flow: source of the solid pressure P_s that the FLUID coupling reads (pf_target baseline, "
+         "the P_c compaction-pressure clamp, and the plastic hydrofracture cap). true (default): P_s = the "
+         "K-free analytic reference lithostat (var.ref_pressure_e = ref_pressure(topo.zeff(centroid))) -- "
+         "noise-free and, for every rheology, severs the divq->eigenstrain->stress->pf->divq feedback loop. "
+         "false: P_s = the live element stress trace -trace(stress)/NDIMS, which re-arms that loop (and the "
+         "dt_cf_pe global-dt clamp in compute_dt); for viscous it injects K-amplified grid noise and for "
+         "maxwell/EVP the permanent elastic-memory imprints -- both cost a large dt penalty (measured 24-59x "
+         "at compaction_viscosity_ratio=1, vanishing by compaction_viscosity_ratio~1e3). Keep true unless deliberately studying the stress-"
+         "trace coupling. See the rationale block in twophase.hpp.\n")
         ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(3.17e-10),
          "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
          "(porosity_blob_background) within 5*delta_c of the free surface (delta_c = the background compaction "
@@ -2002,12 +2012,14 @@ static void declare_parameters(opt::Registry &cfg,
          "carries). COSTS accuracy: smearing the per-step increment adds numerical diffusion "
          "D_num ~ c*h^2/dt (a fixed ~O(30%) of D_h at the CFL-0.5 pf step; measured +8% L2 vs the erf "
          "solution). Set no for quiet-column analytic diffusion benchmarks (T1.5).\n")
-        ("control.compaction_coeff_smooth", opt::value<bool>(&p.control.compaction_coeff_smooth)->default_value(false),
-         "Compaction flow: evaluate the phi-dependent flux coefficients k(phi)=perm0*(phi-phi_c)^n/eta_f and "
+        ("control.compaction_coeff_smooth", opt::value<bool>(&p.control.compaction_coeff_smooth)->default_value(true),
+         "Compaction flow: evaluate the phi-dependent flux coefficients k(phi)=perm0*(phi-phi_c)^n and "
          "S_f(phi)=phi*beta_f+(1-phi)/K from a GLOBAL NMD-smoothed copy of phi, not the raw element field. "
          "This removes the grid-scale (checkerboard) GENERATOR -- raw phi in k,S_f re-injects the Nyquist "
          "mode every step -- without smoothing (diffusing) the transported/conserved porosity itself. "
-         "Edge-free (global), so it cannot relocate the oscillation. Default false.\n")
+         "Edge-free (global), so it cannot relocate the oscillation. No-op for uniform phi (analytic "
+         "gates unaffected); costs one NMD pass per compaction-flow subcycle (~10% wall on subcycled runs). "
+         "Default yes; set no to run the raw-coefficient scheme (e.g. the pinned T0 tiny gate).\n")
         ("mat.porosity_hyperdiffusion", opt::value<double>(&p.mat.porosity_hyperdiffusion)->default_value(1e-12),
          "Compaction flow GLOBAL real Laplacian diffusion RATE [1/s] on phi among elements: dphi/dt = "
          "kappa*(S-I)phi, i.e. phi += kappa*dt*(S(phi)-phi), where S is one NMD (element-node-element, "

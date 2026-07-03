@@ -7,6 +7,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "fields.hpp"
+#include "geometry.hpp"
 #include "matprops.hpp"
 #include "markerset.hpp"
 
@@ -522,18 +523,23 @@ void initial_compaction_flow_state(const Param &param, const Variables &var,
     // ic.pore_pressure_offset in weightless benchmark boxes.
     const bool lith = param.ic.pore_pressure_option == 3;
     // Uniform pf offset (ic.pore_pressure_offset): with the top-row Dirichlet pin re-imposed from
-    // step 1, this is a STEP boundary condition -- the pf-diffusion erfc benchmark (T1.5).
+    // step 1, this is a STEP boundary condition -- the pf-diffusion erfc benchmark.
     const double dp = param.ic.pore_pressure_offset;
+    // Both reference profiles below the INITIAL surface (see initial_stress_state), so pf
+    // starts ON the topography-corrected attractor. The hydrostatic pf IC uses the
+    // surface-relative datum apply_pf_top_bc pins from step 1, or a non-flat initial mesh starts
+    // with a rho_f*g*dz top-row discontinuity. elev() is all it reads.
+    SurfaceTopo topo;
+    topo.build(param, var);
     const CfDatum datum = cf_datum_setup(param, var);
 
     for (int e = 0; e < var.nelem; ++e) {
-        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
-        double zc = 0.0;
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            zc += coord[i][NDIMS - 1];
-        zc /= NODES_PER_ELEM;
-
-        fluid_pressure[e] = (lith ? ref_pressure(param, zc) : cf_pf_datum(datum, zc)) + dp;
+        // lithostatic IC = the SOLID attractor -- read the prebuilt var.ref_pressure_e
+        // (update_ref_pressure_e, the same single source as initial_stress_state);
+        // hydrostatic IC = a FLUID column (elev: always columnar), still built from topo here.
+        const bool fluid = !lith;
+        fluid_pressure[e] = (fluid ? cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]))
+                            : (*var.ref_pressure_e)[e]) + dp;
     }
 }
 

@@ -370,6 +370,11 @@ struct Control {
                                     // 1 = legacy (dt_cf clamps the global dt), > 1 = capped auto
                                     // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
                                     // (default 1; guarded by compaction_pt_tol when > 1)
+    bool   compaction_ps_from_ref;         // source of the solid pressure P_s the FLUID coupling reads (pf_target,
+                                    // P_c clamp, hydrofracture cap): true = the K-free analytic reference
+                                    // lithostat var.ref_pressure_e (default); false = the live element stress
+                                    // trace -trace(stress)/NDIMS. false arms the dt_cf_pe poroelastic-
+                                    // coupling clamp in compute_dt. See the rationale block in compaction_flow.hpp.
     bool   compaction_divq_smooth;         // NMD-smooth div(q) (the pf/eigenstrain source) each pass. Default
                                     // true (required for the wave benchmarks: kills the volumetric
                                     // checkerboard). COSTS accuracy: smearing the per-step increment adds
@@ -378,7 +383,7 @@ struct Control {
                                     // quiet-column analytic diffusion tests.
     bool   compaction_coeff_smooth;        // smooth the phi-dependent flux coefficients k(phi), S_f(phi) with a
                                     // global NMD-smoothed phi (kills the checkerboard GENERATOR without
-                                    // touching the transported/conserved porosity). false = off.
+                                    // touching the transported/conserved porosity).
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -1317,6 +1322,9 @@ struct Variables {
                          // compaction-flow subcycle count when control.compaction_substep_max > 1
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
+    SurfaceReference *surf_ref = nullptr;   // the reference below the current surface, built at init,
+                              // restart and the top of each compaction-flow step; shared by update_ref_pressure_e
+                              // and the compaction-flow kernels, which read its rock surface. Not checkpointed
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;

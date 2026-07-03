@@ -364,12 +364,15 @@ void Output::write_cf_budget(const Variables& var, double dt)
     const Param& param = param_;
     const double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
     const double bound_eps = 1e-12;
-    // SINGLE RULE from compaction_flow.hpp -- this writer re-derives the kernel's clamp/cap
-    // criteria and must never drift from it (it did once: rh_evp audit counted 0 cap
-    // engagements while the kernel was clipping, 2026-07-03).
-    const bool ps_from_ref = cf_ps_from_ref(param.mat.rheol_type);
+    // This writer re-derives the kernel's clamp/cap criteria and must never drift from it (it did
+    // once: rh_evp audit counted 0 cap engagements while the kernel was clipping, 2026-07-03), so it
+    // reads the SAME control.compaction_ps_from_ref flag the kernel uses to pick P_s.
+    const bool ps_from_ref = param.control.compaction_ps_from_ref;
     const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
+    // The kernel's references below the current surface, the water above it included.
+    SurfaceReference sref;
+    sref.build(param, var);
 
     double melt_total = 0.0;
     double phi_min = 1.0, phi_max = 0.0;
@@ -394,14 +397,17 @@ void Output::write_cf_budget(const Variables& var, double dt)
         if (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps) ++n_phi_bound;
 
         // Re-derive the clamp/cap references exactly as the kernel does (compute_compaction /
-        // evolve_pore_pressure), so "saturated" means "the limiter is binding right now".
-        const double zc = (*var.coord_e)[e][NDIMS-1];
-        const double P_s = ps_from_ref ? ref_pressure(param, zc)
+        // evolve_pore_pressure), so "saturated" means "the limiter is binding right now":
+        // P_s via zeff (solid, attenuated with topo_ref_attenuation), pf_hyd via elev (fluid
+        // column, always columnar).
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord_e)[e][d];
+        const double P_s = ps_from_ref ? sref.pressure(param, c)
                                        : -trace((*var.stress)[e]) / NDIMS;
 
         if (has_plastic) {
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
-            const double pf_hyd = cf_pf_datum(datum, zc);
+            const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], sref.rock.elev((*var.coord_e)[e]));
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
             if (pf >= pf_cap - 1e-3 * std::max(std::abs(pf_cap), 1.0)) ++n_hf_cap;
         }
