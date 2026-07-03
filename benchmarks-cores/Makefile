@@ -10,10 +10,12 @@
 #
 # Key variables (override on the command line)
 # --------------------------------------------
-#   CASE    Config file to use          (default: test-3d-equ-tiny.cfg)
+#   CASE    Config file to use          (default: test-cf-visco.cfg)
 #   FRAME   Output frame to compare     (default: 4)
-#   OMP     OMP_NUM_THREADS             (default: 1)
-#   NDIMS   2 or 3 — picks dynearthsol2d / dynearthsol3d  (default: 3)
+#   OMP     OMP_NUM_THREADS             (default: 6; stored references record the
+#           thread count -- regenerate references at the SAME count you compare with)
+#   NDIMS   2 or 3 — picks dynearthsol2d / dynearthsol3d  (default: 2)
+#   PYTHON  Python interpreter for compare.py / 2vtk.py    (default: python3)
 #   ACC     1 = GPU build via OpenACC   (default: 0)
 #   DEBUG   1 = run under valgrind/CUDA memcheck            (default: 0)
 #   NSYS    1 = profile with nsys                           (default: 0)
@@ -34,6 +36,9 @@
 #                     (rev, vs-HEAD, state_time, threads, end_time); PIN=<substring> filters.
 #                     Read it BEFORE re-pinning a drifted case: a pin from a commit that is
 #                     not in HEAD's history is what a drift has to be classified against.
+#   cf-t0            Compaction flow T0 regression gate: flag-off bit-identity, compaction flow
+#                     snapshot, background-flux invariant, restart determinism.
+#                     Run before every commit touching compaction_flow/rheology/fields.
 #   job               Run in the background; copy config with a timestamped name.
 #   cmpjob            Compare orig-job/ against ~/data/jobs/<CASE>/ (Form 2 compare).
 #   vtk               Convert current output to VTK via 2vtk.py.
@@ -56,6 +61,7 @@ NSYS := 0
 VTK := 0
 NDIMS := 3
 INDIR := 0
+PYTHON := python3
 EXE := ../dynearthsol$(NDIMS)d
 NUM := 0
 DATE := $(shell date +%Y-%m-%d)
@@ -165,7 +171,7 @@ cmp: detect-orig
 	${RUN_TEST}
 	${NSYSSUM} > /dev/null
 	${VTKFLAG}
-	python ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
+	${PYTHON} ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
 	cp ${MODELNAME}.info ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.info
 	-cp ${MODELNAME}.manifest ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.manifest
 
@@ -173,7 +179,7 @@ restart: detect-orig
 	${RESTART_TEST}
 	${NSYSSUM} > /dev/null
 	${VTKFLAG}
-	python ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
+	${PYTHON} ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
 	cp ${MODELNAME}.info ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.info
 	-cp ${MODELNAME}.manifest ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.manifest
 
@@ -194,6 +200,26 @@ fresh-restart-cmp:
 	${MAKE} CASE=${FRC_CASE}
 	rm -f ${FRC_CASE}
 
+# Compaction flow T0 regression gate (run before every commit touching compaction_flow/rheology/fields):
+#   1. flag-off bit-identity      (non-compaction-flow cfg must be untouched by compaction flow-gated code)
+#   2. Compaction-flow snapshot regression    (validated viscous solitary-wave family, tiny)
+#   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits)
+#   4. restart determinism        (fresh -> checkpoint -> restart -> bit-identical)
+# Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
+# a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
+cf-t0:
+	${MAKE} cf-t0-run NDIMS=2
+
+cf-t0-run:
+	${MAKE} cmp CASE=test-rect-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-visco-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-noflow.cfg FRAME=2
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-noflow-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_noflow_check.py
+	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny.cfg
+	${MAKE} cf-skem
+	@echo "=== cf-t0 gate PASSED ==="
+
 store:
 	rm -rf ${ORIG}
 	mkdir -p ${ORIG}
@@ -206,9 +232,9 @@ setjob:
 	ln -s ~/data/jobs/${CASE} orig-job
 
 cmpjob:
-	python ./compare.py orig-job/${MODELNAME} ${CURR}/${MODELNAME} ${FRAME}
+	${PYTHON} ./compare.py orig-job/${MODELNAME} ${CURR}/${MODELNAME} ${FRAME}
 
 vtk:
-	python ../2vtk.py -m  ${MODELNAME}
+	${PYTHON} ../2vtk.py -m  ${MODELNAME}
 
-.PHONY: all set cmp store pins test job fresh-restart-cmp
+.PHONY: all set cmp store pins test job fresh-restart-cmp cf-t0 cf-skem

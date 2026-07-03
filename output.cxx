@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>   // For realpath, std::free
 #include <iostream>
+#include <limits>
 #include <random>    // For std::random_device
 
 #include "constants.hpp"
@@ -13,6 +14,7 @@
 #include "geometry.hpp"
 #include "markerset.hpp"
 #include "matprops.hpp"
+#include "compaction_flow.hpp"
 #include "hydraulics.hpp"
 #include "output.hpp"
 #include "prescribed_slip.hpp"
@@ -316,6 +318,168 @@ std::uint64_t new_frame_id()
 } // anonymous namespace
 
 
+// One row of the .compaction log and the '#' header that names its columns. Both grow one column at a
+// time, so a column's name, number format and value cannot come apart.
+struct CfRow {
+    std::string header{"#"}, line;
+};
+
+static void cf_name(CfRow& row, const char* name)
+{
+    row.header += row.line.empty() ? ' ' : '\t';
+    row.header += name;
+    if (!row.line.empty()) row.line += '\t';
+}
+
+static void cf_int(CfRow& row, const char* name, int width, long long value)
+{
+    cf_name(row, name);
+    char text[32];
+    std::snprintf(text, sizeof(text), "%*lld", width, value);
+    row.line += text;
+}
+
+static void cf_real(CfRow& row, const char* name, int width, int precision, double value)
+{
+    cf_name(row, name);
+    char text[32];
+    std::snprintf(text, sizeof(text), "%*.*e", width, precision, value);
+    row.line += text;
+}
+
+// Compaction-flow budget/diagnostics: one line per output frame -> modelname.compaction.
+// Columns: frame, step, time, dt, nsub, melt_total (sum phi*vol), melt_drained (cumulative
+// surface-erupted melt volume; var.cf_budget[0]), melt_bandrelax, melt_clamped, melt_pinned,
+// melt_outflux (cumulative melt volume removed by boundary-band relaxation, porosity clamps,
+// bottom-phi pin, and net transport outflux respectively; var.cf_budget[1..4]), phi_min/max,
+// pf_min/max [Pa], |P_c|_max [Pa], |div q|_max [1/s],
+// |v_d|_max [m/s], then LIMITER-SATURATION counts (elements currently AT each limiter):
+// n_phi_bound (phi at porosity_min/max), n_dvf_sat (|div(q)*dt| >= compaction_eigenstrain_max, the eigenstrain-
+// clamp threshold; counted over ALL elements, whereas the clamp itself is applied off the top row),
+// n_pc_sat (|P_c| at the compaction_pc_limit_ratio clamp), n_hf_cap (pf at the hydrofracture cap;
+// plastic rheologies only). Saturated limiters = stabilizers overriding physics; the counts are
+// the health metric every rheology-extension run is judged by.
+void Output::write_cf_budget(const Variables& var, double dt)
+{
+    const Param& param = param_;
+    const double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
+    const double bound_eps = 1e-12;
+    const bool ps_from_ref = (param.mat.rheol_type == MatProps::rh_viscous);
+    const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
+    CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
+
+    double melt_total = 0.0;
+    double phi_min = 1.0, phi_max = 0.0;
+    double pf_min = std::numeric_limits<double>::max(), pf_max = -pf_min;
+    double pc_absmax = 0.0, divq_absmax = 0.0;
+    long n_phi_bound = 0, n_dvf_sat = 0, n_pc_sat = 0, n_hf_cap = 0;
+    for (int e = 0; e < var.nelem; ++e) {
+        const double phi = (*var.porosity)[e];
+        const double pf = (*var.fluid_pressure)[e];
+        const double pc = (*var.compaction)[e];
+        const double divq = (*var.divq)[e];
+        const double vol = (*var.volume)[e];
+
+        melt_total += phi * vol;
+        if (phi < phi_min) phi_min = phi;
+        if (phi > phi_max) phi_max = phi;
+        if (pf < pf_min) pf_min = pf;
+        if (pf > pf_max) pf_max = pf;
+        if (std::abs(pc) > pc_absmax) pc_absmax = std::abs(pc);
+        if (std::abs(divq) > divq_absmax) divq_absmax = std::abs(divq);
+
+        if (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps) ++n_phi_bound;
+
+        // Re-derive the clamp/cap references exactly as the kernel does (compute_compaction /
+        // evolve_pore_pressure), so "saturated" means "the limiter is binding right now".
+        const double zc = (*var.coord_e)[e][NDIMS-1];
+        const double P_s = ps_from_ref ? ref_pressure(param, zc)
+                                       : -trace((*var.stress)[e]) / NDIMS;
+
+        if (has_plastic) {
+            const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
+            const double pf_hyd = cf_pf_datum(datum, zc);
+            const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
+            if (pf >= pf_cap - 1e-3 * std::max(std::abs(pf_cap), 1.0)) ++n_hf_cap;
+        }
+    }
+
+    double vd_max2 = 0.0;
+    #pragma omp parallel for default(none) shared(var) reduction(max:vd_max2)
+    for (int n = 0; n < var.nnode; ++n) {
+        double m2 = 0.0;
+        for (int d = 0; d < NDIMS; ++d)
+            m2 += (*var.vel_d)[n][d] * (*var.vel_d)[n][d];
+        if (m2 > vd_max2) vd_max2 = m2;
+    }
+
+    CfRow row;
+    cf_int(row, "frame", 6, frame);
+    cf_int(row, "step", 10, var.steps);
+    cf_real(row, "time[s]", 12, 6, var.time);
+    cf_real(row, "dt[s]", 12, 4, dt);
+    cf_int(row, "nsub", 6, var.cf_nsub);
+    cf_real(row, "melt_total", 14, 8, melt_total);
+    cf_real(row, "melt_drained", 14, 8, (*var.cf_budget)[LED_DRAINED]);
+    cf_real(row, "melt_bandrelax", 14, 8, (*var.cf_budget)[LED_BANDRELAX]);
+    cf_real(row, "led_clamped", 14, 8, (*var.cf_budget)[LED_CLAMPED]);
+    cf_real(row, "led_pinned_base", 14, 8, (*var.cf_budget)[LED_PINNED]);
+    cf_real(row, "led_outflux", 14, 8, (*var.cf_budget)[LED_OUTFLUX]);
+    cf_real(row, "st_phi_min", 10, 4, phi_min);
+    cf_real(row, "st_phi_max", 10, 4, phi_max);
+    cf_real(row, "st_pf_min[Pa]", 12, 4, pf_min);
+    cf_real(row, "st_pf_max[Pa]", 12, 4, pf_max);
+    cf_real(row, "st_pc_absmax[Pa]", 10, 4, pc_absmax);
+    cf_real(row, "st_divq_absmax[1/s]", 10, 4, divq_absmax);
+    cf_real(row, "st_vd_absmax[m/s]", 10, 4, std::sqrt(vd_max2));
+    cf_int(row, "lim_phi_bound", 8, n_phi_bound);
+    cf_int(row, "lim_dvf_sat", 8, n_dvf_sat);
+    cf_int(row, "lim_pc_sat", 8, n_pc_sat);
+    cf_int(row, "lim_hf_cap", 8, n_hf_cap);
+    row.header += '\n';
+    row.line += '\n';
+
+    std::string filename(modelname + ".compaction");
+
+    // Same-name-restart backup/truncation, mirroring write_info.
+    if (may_overwrite_ && frame == start_frame_) {
+        std::vector<std::string> kept_lines;
+        if (std::FILE *r = std::fopen(filename.c_str(), "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), r)) {
+                int f_col;
+                if (line[0] == '#' || (std::sscanf(line, "%d", &f_col) == 1 && f_col < start_frame_))
+                    kept_lines.push_back(line);
+            }
+            std::fclose(r);
+        }
+        rename_to_old_backup(filename.c_str());
+        if (std::FILE *w = std::fopen(filename.c_str(), "w")) {
+            for (const auto& line : kept_lines)
+                std::fputs(line.c_str(), w);
+            std::fclose(w);
+        }
+    }
+
+    std::FILE* f;
+    if (frame == 0) {
+        f = std::fopen(filename.c_str(), "w");
+        if (f)
+            std::fputs(row.header.c_str(), f);
+    }
+    else
+        f = std::fopen(filename.c_str(), "a");
+
+    if (f == nullptr) {
+        die_error(EXIT_IO_OPEN, "cannot open file '", filename, "' for writing");
+    }
+    if (std::fputs(row.line.c_str(), f) == EOF) {
+        die_error(EXIT_IO_RW, "failed writing to file '", filename, "'");
+    }
+    std::fclose(f);
+}
+
+
 std::string frame_filename(const std::string& modelname, const char *kind, int frame)
 {
     char number[16];  // "-2147483648" is 11 characters
@@ -591,6 +755,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     }
 
     write_info(var, dt);
+    if (param_.control.is_compaction_flow())
+        write_cf_budget(var, dt);
 
     // if(dt / YEAR2SEC > 0.001)
     {
@@ -1006,6 +1172,25 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_cell_array(*var.stressyy, "stressyy");
     if (param_.control.is_compaction_flow()) {
         bin.write_cell_array(*var.divq, "divq");
+        // dt_cf: LAGGED state like dt itself -- compute_dt runs only every
+        // slow_updates_interval steps in the main loop (remeshing also refreshes it via its
+        // unconditional compute_dt call), while the mesh advances every step, so at an arbitrary
+        // checkpoint step the value in use generally came from an older mesh configuration and
+        // cannot be exactly recomputed at restart. It sizes the compaction-flow subcycle count; restoring it inexactly
+        // changes the first restarted step's subcycling (caught by fresh-restart-cmp).
+        bin.write_scalar(var.dt_cf, "dt_compaction");
+        // Nodal porosity: ONE-STEP-LAGGED state -- the bottom-reservoir Darcy influx
+        // (compute_darcy_flux) consumes phi_n BEFORE the same pass recomputes it, and the
+        // projection source (porosity) has already been advanced by update_porosity,
+        // so phi_n cannot be exactly reconstructed from the save file. Checkpointed for
+        // bit-deterministic restart.
+        bin.write_point_array(*var.phi_n, "phi_n");
+        // Cumulative budget accumulators: true scalars.
+        bin.write_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");
+        bin.write_scalar((*var.cf_budget)[LED_BANDRELAX], "compaction_fluid_bandrelax");
+        bin.write_scalar((*var.cf_budget)[LED_CLAMPED], "compaction_fluid_clamped");
+        bin.write_scalar((*var.cf_budget)[LED_PINNED], "compaction_fluid_pinned");
+        bin.write_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

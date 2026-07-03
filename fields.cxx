@@ -13,7 +13,6 @@
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
-#include "compaction_flow.hpp"
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -89,6 +88,10 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.phi_coeff = new double_vec(e, 0.0);   // smoothed-phi for flux coefficients (compaction_coeff_smooth)
     // Scratch for the compaction-flow subcycle-averaged div(q) (control.compaction_substep_max > 1); contents live only
     var.divq_avg = new double_vec(e, 0.0);
+    // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
+    // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
+    var.cf_budget = new double_vec(5, 0.0);
+    var.cf_nsub = 1;
     if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
@@ -1136,14 +1139,9 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 const double Pf = (*var.fluid_pressure)[e];
                 for (int k = 0; k < NSTR; ++k) sm[k] = (1.0 - phi_e) * s[k];
                 for (int k = 0; k < NDIMS; ++k) sm[k] -= phi_e * Pf;
-                // (1) Melt-migration DRIVE (prototype str_phi): the diverging Darcy flux perturbs the
-                // solid mean stress, str_phi = -dt*div(q)/S_f (the same source that diffuses P_f, with
-                // the 1/S_f amplifier). This is what pushes the matrix to compact where melt leaves /
-                // dilate where it accumulates -- without it the matrix just sits in lithostatic balance.
-                // const double S_f = phi_e * cf_beta_f(param) + (1.0 - phi_e) / var.mat->bulkm(e);
-                // const double str_phi = -var.dt * (*var.divq)[e] / S_f;
-                // for (int k = 0; k < NDIMS; ++k) sm[k] += str_phi;
-                // (2) Compaction (bulk-viscous) RESISTANCE: sigma_c = zeta*div(v_s) = -P_c
+                // The melt-migration drive is the dv_fluid eigenstrain in update_stress, applied to
+                // the strain increment, not a term of this assembled stress.
+                // Compaction (bulk-viscous) RESISTANCE: sigma_c = zeta*div(v_s) = -P_c
                 // (var.compaction = P_c, Maxwell-relaxed for stability), added to the solid normal
                 // stress so the volumetric response is viscous (not frozen by the stiff elastic K).
                 // Without it the matrix volumetric law is the stiff elastic penalty K*trace(es); NMD_stress

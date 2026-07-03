@@ -355,15 +355,15 @@ struct Control {
     double rsf_dtheta_max;
 
                                       // resistance survives at the free surface where P_s->0 (0 = off)
+    double compaction_eigenstrain_max; // clamp on the per-step melt-migration eigenstrain |dv_fluid| =
+                                       // |div(q)*dt| in update_stress (bounds boundary div(q) spikes)
+                                       // DEV(open, 2026-07-03): its interaction with plasticity is
+                                       //   unverified (commit "feat: .compaction budget log, cf-t0 gate,
+                                       //   validated cfgs and fixes").
     double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor)
     double compaction_pc_limit_floor; // floor [Pa] on |P_s| in the P_c clamp (0 = off)
-    int    compaction_substep_max;  // pore-pressure/porosity subcycles per mechanical step.
-                                    // 0 = UNCAPPED auto: dt_cf never clamps the global dt; the count adapts
-                                    //   each step to the ratio nsub = ceil(dt/(0.9*dt_cf)). PROVEN DETONATOR
-                                    //   at extreme ratios (r50b 2026-07-29: ~42k substeps/step -> NaN step 10).
-                                    // 1 = legacy: the explicit pf-diffusion CFL (dt_cf) clamps the GLOBAL dt.
-                                    // >1 = capped auto: dt may grow only up to compaction_substep_max*dt_cf and
-                                    //   nsub <= compaction_substep_max. DEFAULT 2000 since 2026-07-29 (was 0).
+    int    compaction_substep_max;  // pf/porosity subcycles per mechanical step: 0 = uncapped auto,
+                                    // 1 = legacy (dt_cf clamps the global dt), > 1 = capped auto
                                     // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
                                     // (default 1; guarded by compaction_pt_tol when > 1)
     bool   compaction_coeff_smooth;        // smooth the phi-dependent flux coefficients k(phi), S_f(phi) with a
@@ -546,6 +546,10 @@ struct BC {
     bool   fix_bottom_porosity;     // fixed-porosity reservoir base: pin BOUNDZ0 elements' phi to phi0 AND
                                     // relax phi toward phi0 within 10*delta_c of the base (rate porosity_background_relax)
                                     // so the upward-segregating melt is replenished (near-base not depleted). off=false.
+    double surface_drain_efficiency;           // free-surface melt-extraction (eruption) efficiency [0..1]: the fraction
+                                    // of net melt INFLOW (div(q) < 0) into a top-row element that is removed
+                                    // through the surface instead of accumulating (one-way drain; outflow
+                                    // untouched). 1 = full extraction (default), 0 = no drain (pile-up).
 };
 
 // Each side's name and input fields, in side order: x0, x1, y0, y1, z0, z1, then n0 to n3.
@@ -888,6 +892,11 @@ struct Debug {
 enum RSFSlipRateProjectionOption {
     rsf_slip_rate_projection_maximum_shear = 0,
     rsf_slip_rate_projection_total_strain_rate = 1
+};
+
+// Slots of Variables::cf_budget; each is one ledger column of the .compaction log.
+enum CfLedger {
+    LED_DRAINED, LED_BANDRELAX, LED_CLAMPED, LED_PINNED, LED_OUTFLUX, N_CF_LEDGER
 };
 
 enum MassScalingReferenceSpeed {
@@ -1293,6 +1302,8 @@ struct Variables {
     double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
     double dt_cf;       // explicit pf-diffusion CFL limit from compute_dt (compaction flow); sizes the
                          // compaction-flow subcycle count when control.compaction_substep_max > 1
+    int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
+                         // the main loop, written to modelname.compaction)
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;
@@ -1437,6 +1448,19 @@ struct Variables {
     // solid eigenstrain dv_fluid = -divq*dt (rheology.cxx) must see the AVERAGE over the pf/porosity
     // substeps so divq*dt equals the accumulated subcycle volume change. Not carried across remesh.
     double_vec *divq_avg = nullptr;
+    // compaction-flow budget accumulators (length 5, checkpointed): CUMULATIVE melt volume [m^NDIMS] REMOVED
+    // from the domain by each non-conserving mechanism (signed; negative = melt ADDED):
+    //   [0] free-surface eruption drain (bc.surface_drain_efficiency)
+    //   [1] boundary-band relaxation toward phi0 (porosity_background_relax, surface + base bands)
+    //   [2] porosity clamps at porosity_min/max (transport stage)
+    //   [3] bottom-reservoir phi pin (fix_bottom_porosity; negative when the reservoir feeds melt)
+    //   [4] net transport outflux dt*sum(divq*vol): melt leaving through the domain boundary --
+    //       dominated by the top one-way Darcy valve passing the background segregation flux
+    //       (~w0*phi0 per unit width from t=0); also carries the imposed reservoir base influx
+    //       (negative contribution) and any residual div(q)-smoothing non-conservation.
+    // Closure: melt_total(t) + sum(budget) = melt_total(0) + residual, residual ~ remesh remap
+    // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
+    double_vec *cf_budget = nullptr;
     // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
     //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
     //   compaction  = compaction pressure P_c [Pa]; Maxwell-relaxed toward -zeta*edvoldt with bulk

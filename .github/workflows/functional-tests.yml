@@ -181,6 +181,17 @@ jobs:
         python3 run_benchmark.py --exe ../../dynearthsol2d
         --workdir "$RUNNER_TEMP/duvaut-lions-simple-shear"
 
+    - name: test 2d compaction-flow restart determinism
+      working-directory: ./benchmarks-cores
+      run: make fresh-restart-cmp NDIMS=2 OMP=2 CASE=../tests/functional/2d-cf-tiny.cfg && rm -rf functional-test.*
+
+    - name: test 2d compaction-flow background-flux invariant
+      working-directory: ./benchmarks-cores
+      run: |
+        make test NDIMS=2 OMP=2 CASE=compaction-flow-tests/test-cf-noflow.cfg
+        cd .. && DES_MODEL_PATH=benchmarks-cores/cf-noflow-test DES_JSON=1 \
+          python benchmarks-cores/compaction-flow-tests/cf_noflow_check.py
+
     # High-pass damping keeps its mean velocity, rate and averaging time in each checkpoint and
     # interpolates the mean velocity
     # through remeshing. A restart from every frame, frame 0 and the frames around each remesh

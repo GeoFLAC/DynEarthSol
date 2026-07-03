@@ -1019,6 +1019,25 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.fluid_pressure, "fluid pressure");
             bin.read_array(*var.compaction, "compaction pressure");
             bin.read_array(*var.divq, "divq");
+            // dt_cf: lagged state like dt (compute_dt runs only every slow_updates_interval
+            // steps and remeshing does not refresh it) -- must be restored, not recomputed,
+            // for bit-deterministic restart.
+            bin.read_scalar(var.dt_cf, "dt_compaction");
+            // Segregation state consumed by the first restarted step BEFORE it is recomputed:
+            // vel_s feeds update_strain_rate / update_coordinate (the solid-velocity split --
+            // leaving it zero freezes the mesh and zeroes the strain rate for one step), and
+            // phi_n feeds the bottom-reservoir Darcy influx. vel_d/darcy_flux complete the
+            // split state so the re-emitted restart frame matches the original.
+            bin.read_array(*var.vel_s, "velocity solid");
+            bin.read_array(*var.vel_d, "velocity segregation");
+            bin.read_array(*var.darcy_flux, "darcy flux");
+            bin.read_array(*var.phi_n, "phi_n");
+            // Cumulative compaction-flow budget accumulators (see parameters.hpp).
+            bin.read_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");
+            bin.read_scalar((*var.cf_budget)[LED_BANDRELAX], "compaction_fluid_bandrelax");
+            bin.read_scalar((*var.cf_budget)[LED_CLAMPED], "compaction_fluid_clamped");
+            bin.read_scalar((*var.cf_budget)[LED_PINNED], "compaction_fluid_pinned");
+            bin.read_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
         }
     }
 
@@ -1945,6 +1964,7 @@ int main(int argc, const char* argv[])
                     for (int e = 0; e < var.nelem; ++e)
                         (*var.divq)[e] = divq_avg[e] * inv_nsub;
                 }
+                var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
             }
 
             if (!current_pressure || param.control.has_moving_mesh) {

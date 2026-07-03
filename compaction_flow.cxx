@@ -421,38 +421,11 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // the dt_cf diffusion CFL. It does NOT touch porosity (porosity), only the divergence source.
     smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
 
-    // Top surface: the top-row solid must NOT receive the melt-migration eigenstrain dv_fluid =
-    // -div(q)*dt (rheology.cxx). A nonzero div(q) at the free top expands the solid (positive
-    // volumetric eigenstrain) with no confining stress to resist it, so the surface row inflates step
-    // after step and detonates the surface stress. The previous fix simply zeroed div(q) on the top
-    // row, but that DESTROYS melt: with the no-flux Darcy BC div(q) integrates to ~0 over the domain
-    // (a pure redistribution of solid volume change), so dropping the top elements' melt-accumulating
-    // share breaks sum(div(q)*vol)=0 and leaks a spurious net volume source -- the dominant melt-
-    // conservation sink. Instead REDISTRIBUTE the removed divergence over the interior elements
-    // (volume-weighted), preserving sum(div(q)*vol) exactly: the surface melt is pushed back into the
-    // column rather than vanishing, conserving melt while keeping the quiet (zero-eigenstrain) top.
-    // double_vec is_top(var.nelem, 0.0);
-    // #pragma omp parallel for default(none) shared(var, is_top)
-    // for (int i = 0; i < var.ntop_elems; ++i)
-    //     is_top[(*var.top_elems)[i]] = 1.0;
-
-    // double divq_removed = 0.0, vol_top = 0.0, vol_all = 0.0;
-    // #pragma omp parallel for default(none) shared(var, is_top) \
-    //     reduction(+:divq_removed, vol_top, vol_all)
-    // for (int e = 0; e < var.nelem; ++e) {
-    //     const double vol = (*var.volume)[e];
-    //     vol_all += vol;
-    //     if (is_top[e] > 0.0) {
-    //         divq_removed += (*var.divq)[e] * vol;
-    //         vol_top += vol;
-    //         (*var.divq)[e] = 0.0;
-    //     }
-    // }
-    // const double vol_int  = vol_all - vol_top;
-    // const double divq_corr = (vol_int > 0.0) ? divq_removed / vol_int : 0.0;
-    // #pragma omp parallel for default(none) shared(var, is_top, divq_corr)
-    // for (int e = 0; e < var.nelem; ++e)
-    //     if (is_top[e] == 0.0) (*var.divq)[e] += divq_corr;
+    // Top-surface handling history: zeroing top-row div(q) here (to protect the unconfined surface
+    // solid from the eigenstrain) breaks sum(div(q)*vol)=0 and leaks melt; a volume-weighted
+    // redistribution of the removed divergence conserved melt but was superseded by the current
+    // design -- rheology.cxx skips the eigenstrain on the top row and update_porosity STAGE 1b
+    // extracts the arriving melt through the surface (bc.surface_drain_efficiency).
 }
 
 
@@ -589,8 +562,10 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
                            double phi_bg, double bg_relax, double band, bool from_surface)
 {
     const double z_ref = mesh_extreme_z(var, from_surface);
+    double removed = 0.0;   // budget: net melt removed by this (non-conserving) relaxation
     #pragma omp parallel for default(none) \
-        shared(var, porosity, phi_bg, bg_relax, band, from_surface, z_ref)
+        shared(var, porosity, phi_bg, bg_relax, band, from_surface, z_ref) \
+        reduction(+:removed)
     for (int e = 0; e < var.nelem; ++e) {
         const double zc = (*var.coord_e)[e][NDIMS-1];
         const double dist = from_surface ? (z_ref - zc) : (zc - z_ref);
@@ -598,8 +573,11 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
         const double taper = 1.0 - dist / band;     // 1 at the boundary -> 0 at the band edge
         double frac = var.dt * bg_relax * taper * taper;
         if (frac > 1.0) frac = 1.0;
-        porosity[e] -= frac * (porosity[e] - phi_bg);
+        const double dphi = frac * (porosity[e] - phi_bg);
+        removed += dphi * (*var.volume)[e];
+        porosity[e] -= dphi;
     }
+    (*var.cf_budget)[LED_BANDRELAX] += removed;
 }
 
 // Advance the element melt fraction phi by one time step. Runs ONCE per real step AFTER the PT
@@ -617,7 +595,7 @@ void update_porosity(const Param& param, const Variables& var,
     const double bg_relax   = param.mat.porosity_background_relax;
     const double band       = 5.0 * var.delta_c_bg;   // relaxation band = 5 compaction lengths
     const double kappa      = param.mat.porosity_hyperdiffusion;
-    const double drain      = 1.0;  // free-surface extraction efficiency [0..1]
+    const double drain      = param.bc.surface_drain_efficiency;   // free-surface extraction efficiency [0..1]
 
     // STAGE 1 -- conservative melt transport in the stiff-matrix limit:
     //     Dphi/Dt = -div(q)          (standard magma-dynamics porosity-wave form)
@@ -643,28 +621,48 @@ void update_porosity(const Param& param, const Variables& var,
     // the melt eigenstrain (the extracted melt must not expand the surface solid). The extraction is
     // a genuine sink: total melt decreases by the erupted amount (intended non-conservation).
     if (stages & PHI_TRANSPORT) {
-        #pragma omp parallel for default(none) shared(var, porosity, phi_min, phi_max, drain)
+        double drained = 0.0;   // melt volume erupted through the surface drain this (sub)step
+        double clamped = 0.0;   // net melt removed by the phi bounds (negative = created at phi_min)
+        double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
+        #pragma omp parallel for default(none) shared(var, porosity, phi_min, phi_max, drain) \
+            reduction(+:drained, clamped, outflux)
         for (int e = 0; e < var.nelem; ++e) {
             double dphi = -var.dt * (*var.divq)[e];
-            if (dphi > 0.0 && (*var.is_top_elem)[e]) dphi *= 1.0 - drain;
+            outflux -= dphi * (*var.volume)[e];
+            if (dphi > 0.0 && (*var.is_top_elem)[e]) {
+                drained += dphi * drain * (*var.volume)[e];
+                dphi *= 1.0 - drain;
+            }
             double phi = porosity[e] + dphi;
             // double phi = porosity[e] + var.dt * (1.0 - porosity[e]) * (*var.edvoldt)[e];
-            if (phi < phi_min) phi = phi_min;
-            if (phi > phi_max) phi = phi_max;
+            if (phi < phi_min) { clamped -= (phi_min - phi) * (*var.volume)[e]; phi = phi_min; }
+            if (phi > phi_max) { clamped += (phi - phi_max) * (*var.volume)[e]; phi = phi_max; }
             porosity[e] = phi;
         }
+        // Cumulative budget (modelname.compaction); var.dt is the SUB-step dt when subcycled, so the
+        // accumulation integrates correctly across subcycles.
+        (*var.cf_budget)[LED_DRAINED] += drained;
+        (*var.cf_budget)[LED_CLAMPED] += clamped;
+        (*var.cf_budget)[LED_OUTFLUX] += outflux;
 
         // STAGE 2 -- Dirichlet BOTTOM porosity BC (fix_bottom_porosity): hold the bottom-boundary
         // elements at the background phi0 (a fixed-porosity reservoir/inflow condition), so melt
         // entering from below does not accumulate/deplete at the base. Overwrites whatever STAGE 1
         // transported there.
         if (fix_bottom) {
-            #pragma omp parallel for default(none) shared(var, porosity, phi_bg)
+            double pinned = 0.0;   // budget: net melt removed by the pin (negative = reservoir feed)
+            #pragma omp parallel for default(none) shared(var, porosity, phi_bg) \
+                reduction(+:pinned)
             for (int e = 0; e < var.nelem; ++e) {
                 ConstConnAccessor conn = (*var.connectivity)[e];
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
-                    if ((*var.bcflag)[conn[i]] & BOUNDZ0) { porosity[e] = phi_bg; break; }
+                    if ((*var.bcflag)[conn[i]] & BOUNDZ0) {
+                        pinned += (porosity[e] - phi_bg) * (*var.volume)[e];
+                        porosity[e] = phi_bg;
+                        break;
+                    }
             }
+            (*var.cf_budget)[LED_PINNED] += pinned;
         }
     }
 

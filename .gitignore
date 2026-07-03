@@ -31,6 +31,7 @@ test
 *.nsys-rep
 *.log
 *.tsm
+*.compaction
 external
 
 # GoSPL / HDF5 output

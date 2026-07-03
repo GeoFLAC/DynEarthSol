@@ -2833,7 +2833,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             // does not accumulate -- a nonzero dv_fluid every iteration would over-accumulate ~PT_max_iter
             // times and blow up. So advance the eigenstrain once per real step (like the mesh volume change).
             dv_fluid = -(*var.divq)[e] * var.dt;
-            const double dvf_max = 1.0e-3;   // clamp boundary div(q) spikes
+            const double dvf_max = param.control.compaction_eigenstrain_max; // clamp boundary div(q) spikes
             if (dv_fluid >  dvf_max) dv_fluid =  dvf_max;
             if (dv_fluid < -dvf_max) dv_fluid = -dvf_max;
             #pragma acc loop seq

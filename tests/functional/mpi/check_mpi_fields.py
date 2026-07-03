@@ -41,7 +41,8 @@ OUTSIDE = {
     "compaction": "compaction flow", "darcy_flux": "compaction flow", "divq": "compaction flow",
     "divq_avg": "compaction flow", "fluid_pressure": "compaction flow", "pf_n": "compaction flow",
     "pf_target": "compaction flow", "phi_coeff": "compaction flow", "phi_n": "compaction flow",
-    "vel_d": "compaction flow", "vel_s": "compaction flow", "zeta": "compaction flow",
+    "cf_budget": "compaction flow", "vel_d": "compaction flow", "vel_s": "compaction flow",
+    "zeta": "compaction flow",
     "temperature_old": "thermal stress",
     "datum_base_node": "datum reset",
 }

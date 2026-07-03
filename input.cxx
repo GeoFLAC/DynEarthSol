@@ -977,6 +977,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction-flow floor [Pa] on |P_s| in the P_c clamp, |P_c| <= compaction_pc_limit_ratio*max(|P_s|, "
          "compaction_pc_limit_floor), so the viscous compaction resistance survives at the free surface (P_s "
          "-> 0), where the volumetric checkerboard grows. Set ~zeta*div(v_s). Default 0 (off).\n")
+        ("control.compaction_eigenstrain_max", opt::value<double>(&p.control.compaction_eigenstrain_max)->default_value(1.0e-3),
+         "Compaction-flow clamp on the per-step melt-migration eigenstrain |dv_fluid| = |div(q)*dt| applied to "
+         "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
+         "a runaway volumetric strain. Default 1e-3.\n")
         ("control.compaction_substep_max", opt::value<int>(&p.control.compaction_substep_max)->default_value(0),
          "Compaction flow SUBCYCLING: pore-pressure/porosity subcycles per mechanical step. "
          "0 (default) = AUTO: the pf-diffusion CFL (dt_compaction) never clamps the GLOBAL dt -- the global "
@@ -1968,6 +1972,13 @@ static void declare_parameters(opt::Registry &cfg,
          "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
          "discontinuity); relaxes the near-surface boundary layer toward the reference porosity. 0 = off. "
          "Default 3.17e-10 (~1/(100 yr)).\n")
+        ("bc.surface_drain_efficiency", opt::value<double>(&p.bc.surface_drain_efficiency)->default_value(1.0),
+         "Compaction-flow free-surface melt-extraction (eruption) efficiency [0..1]. The top-row elements are a "
+         "ONE-WAY drain: the fraction surface_drain_efficiency of any net melt INFLOW (div(q) < 0 -- converging flux "
+         "with nowhere to go, the surface is the domain lid) is extracted through the surface (erupted) "
+         "instead of accumulating; melt LEAVING a top element (div(q) > 0) is untouched. A genuine sink "
+         "(intended non-conservation, logged by the melt budget). 1 = full extraction (default), 0 = off "
+         "(melt piles up against the lid).\n")
         ("control.compaction_coeff_smooth", opt::value<bool>(&p.control.compaction_coeff_smooth)->default_value(false),
          "Compaction flow: evaluate the phi-dependent flux coefficients k(phi)=perm0*(phi-phi_c)^n/eta_f and "
          "S_f(phi)=phi*beta_f+(1-phi)/K from a GLOBAL NMD-smoothed copy of phi, not the raw element field. "
@@ -3406,6 +3417,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             std::cerr << "Error: control.porosity_evolution_option = 3 and control.has_PT cannot be both true.\n";
             die(EXIT_CONFIG_VALUE);
         }
+        if ( p.control.is_compaction_flow() &&
+             p.control.has_hydraulic_diffusion ) {
+            // Two pore-pressure systems: compaction-flow evolves fluid_pressure, the Biot path the nodal ppressure
+            // that feeds elastic_effective(). Both would double-count pore pressure in the stress
+            // update.
+            die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 and control.has_hydraulic_diffusion "
+                      "cannot be both true (independent pore-pressure systems; pf would be double-counted "
+                      "in the stress update).");
+        }
         if ( p.control.is_compaction_flow() ) {
             // McKenzie compaction length: delta_c = sqrt(zeta * k / eta_f), where the bulk
             // (compaction) viscosity zeta = r_zeta * eta_s * phi^-m_visc and the permeability
@@ -3426,9 +3446,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires positive mat.hydraulic_perm, "
                           "mat.fluid_visc and mat.compaction_viscosity_ratio.");
             }
+            if ( p.control.compaction_eigenstrain_max <= 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_eigenstrain_max must be > 0 (per-step eigenstrain clamp); "
+                          "got ", p.control.compaction_eigenstrain_max, ".");
+            }
             if ( p.control.compaction_substep_max < 0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_substep_max must be >= 0 (0 = auto, 1 = legacy, >1 = "
                           "capped); got ", p.control.compaction_substep_max, ".");
+            }
+            if ( p.bc.surface_drain_efficiency < 0.0 || p.bc.surface_drain_efficiency > 1.0 ) {
+                std::cerr << "Error: bc.surface_drain_efficiency must be in [0, 1] (fraction of net melt "
+                          << "inflow extracted through the free surface); got "
+                          << p.bc.surface_drain_efficiency << ".\n";
+                die(EXIT_CONFIG_VALUE);
             }
             std::vector<double> eta_s_local;
             get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);
@@ -3697,6 +3727,30 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE,
                 "control.mass_scaling_reference_speed=bulk requires "
                 "control.use_global_velocity_scaling=true.");
+        }
+
+        // Rheology-aware compaction-flow notices (rheol_type is only assigned just above).
+        if (p.control.is_compaction_flow()) {
+            if (p.mat.rheol_type & MatProps::rh_plastic) {
+                // The hydrofracture pf cap margin is ten_max = min(max_tension,
+                // cohesion/tan(friction)) (MatProps::plastic_props, used in evolve_pore_pressure).
+                // Zero cohesion puts the one-sided cap on the McKenzie attractor pf = lithostat:
+                // the noise-rectification regime.
+                std::vector<double> coh0;
+                get_numbers(vm, "mat.cohesion0", coh0, p.mat.nmat, "mat.num_materials", true);
+                double coh_min = coh0.empty() ? 0.0 : *std::min_element(coh0.begin(), coh0.end());
+                if (coh_min <= 0.0)
+                    std::cerr << "Warning: porosity_evolution_option = 3 with a plastic rheology and "
+                              << "min(mat.cohesion0) <= 0: the hydrofracture cap margin ten_max "
+                              << "collapses to ~0, parking the pf cap on the lithostat attractor "
+                              << "(known noise-rectification artifact). Set a finite cohesion0 / "
+                              << "max_tension.\n";
+            }
+            else if (p.mat.rheol_type == MatProps::rh_viscous) {
+                std::cout << "  Compaction-flow note: pure viscous rheology -- the effective-stress "
+                          << "shift and the hydrofracture pf cap are INACTIVE by design (no "
+                          << "yield); overpressure is regulated by the compaction response.\n";
+            }
         }
 
 #ifdef THREED

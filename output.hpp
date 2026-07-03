@@ -57,6 +57,9 @@ private:
     int held_step_;
 
     void write_info(const Variables& var, double dt);
+    // Compaction-flow budget/diagnostics line per frame -> modelname.compaction: total melt, the melt ledger,
+    // phi/pf extrema, limiter-saturation counts (doc/dev/compaction-flow-log.md). Compaction-flow runs only.
+    void write_cf_budget(const Variables& var, double dt);
     // is_checkpoint: the frame holds the arrays a restart needs; false only for the frame
     // written at a fatal error.
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
