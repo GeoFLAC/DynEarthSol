@@ -404,7 +404,7 @@ void initial_stress_state(const Param &param, const Variables &var,
         }
 
 
-        old_mean_stress[e] = trace(stress[e])/NDIMS; 
+        old_mean_stress[e] = trace(stress[e])/NDIMS;
         if (param.mat.is_plane_strain)
             stressyy[e] = -p;
     }

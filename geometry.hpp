@@ -140,9 +140,9 @@ struct SurfaceTopo {
     #pragma acc routine seq
     double elev(const double* p) const;             // z_surf at p; 0.0 when !on
     #pragma acc routine seq
-    double zeff(const double* p) const;             // reference-depth coordinate
+    double zeff(const double* p) const;             // reference-depth coord, SOLID references
     #pragma acc routine seq
-    double heff_at(const double* p, double d) const;  // attenuation-table lookup
+    double heff_at(const double* p, double d) const;  // attenuation-table lookup (internals)
     double elev(ConstArrayAccessor p) const;
     double zeff(ConstArrayAccessor p) const;
     double heff_at(ConstArrayAccessor p, double d) const;
