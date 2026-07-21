@@ -119,7 +119,8 @@ OPTIONAL_ELEM_FIELDS = ('porosity', 'permeability', 'matrix pressure', 'pore sat
 # The vectors of a frame, by name: VTK draws only a 3-component array as vectors, and a 2D
 # tensor also has 3 components.
 VECTORS = ('coordinate', 'velocity', 'velocity averaged', 'displacement', 'total displacement',
-           'force', 'PT residual force', 's1', 's3', 'heat flux', 'darcy flux')
+           'force', 'PT residual force', 's1', 's3', 'heat flux', 'darcy flux', 'velocity solid',
+           'velocity segregation')
 
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.
@@ -389,6 +390,12 @@ def process_single_frame(args):
             # Absent from older, unsolved and post-remesh frames. The parent
             # reports this once across all workers and selected frame ranges.
             pt_residual_missing = True
+        try:   # control.porosity_evolution_option = 3 only
+            convert_field(des, frame, 'velocity solid', fvtu)
+            convert_field(des, frame, 'darcy flux', fvtu)
+            convert_field(des, frame, 'velocity segregation', fvtu)
+        except KeyError:
+            pass
         
         # Calculate derived data, with the fields DES wrote into the frame
         point_data, cell_data = derived_data(des, frame)
@@ -491,6 +498,11 @@ def process_single_frame(args):
         convert_field(des, frame, 'viscosity', fvtu)
         convert_field(des, frame, 'deformation type', fvtu)
         convert_optional_fields(des, frame, OPTIONAL_ELEM_FIELDS, fvtu)
+        try:   # control.porosity_evolution_option = 3 only
+            convert_field(des, frame, 'compaction pressure', fvtu)
+        except KeyError:
+            pass
+        convert_field(des, frame, 'melt fraction', fvtu)
         
         # element number for debugging
         vtk_dataarray(fvtu, np.arange(nelem, dtype=np.int32), 'elem number')
