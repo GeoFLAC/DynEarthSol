@@ -7520,6 +7520,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    var.mass_vel_mag = var.max_global_vel_mag;   // record the cache this mass was built from
 
     if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
 

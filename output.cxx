@@ -808,6 +808,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.last_step_dt, "last step dt");
     bin.write_cell_array(*var.delta_plstrain, "plastic strain increment");
     bin.write_scalar(var.max_global_vel_mag, "max_global_vel_mag");
+    // The velocity cache the CURRENT mass arrays were built from (lags max_global_vel_mag
+    // by up to slow_updates_interval steps -- restart rebuilds the mass from this).
+    bin.write_scalar(var.mass_vel_mag, "mass_vel_mag");
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");

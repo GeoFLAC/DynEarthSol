@@ -70,6 +70,7 @@ void init_var(const Param& param, Variables& var)
     // them explicitly for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
+    var.mass_vel_mag = 0.0;   // set at every compute_mass call site (see parameters.hpp)
 
     for (int i=0;i<nbdrytypes;++i)
         var.bfacets[i] = new int_pair_vec;
@@ -78,7 +79,7 @@ void init_var(const Param& param, Variables& var)
     var.bnormals = new array_t(nbdrytypes);
 
     if (param.control.characteristic_speed == 0)
-        var.max_vbc_val = find_max_vbc(param.bc);
+        var.max_vbc_val = find_max_vbc(param.bc, param.control.vbc_fallback);
         // todo max_vbc_val change with boundary period.
     else
         var.max_vbc_val = param.control.characteristic_speed;
@@ -232,6 +233,7 @@ void init(const Param& param, Variables& var)
     var.dt = compute_dt(param, var);
     var.last_step_dt = var.dt;
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    var.mass_vel_mag = var.max_global_vel_mag;   // record the cache this mass was built from
 
     // After compute_mass: it fills var.volume_n, which this divides by.
     initialize_elem_size_n(var, *var.init_elem_size_n);
@@ -1188,17 +1190,31 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     const bool wave_limit_changed = saved_drained_limit != hydraulic_uses_drained_wave_limit(param);
 
     // Build the mass with the same velocity scale used to select the next interval.
-    if (dt_controls_changed || velocity_boundary_changed || hydraulic_order_changed || wave_limit_changed ||
-        (param.control.use_global_velocity_scaling && !param.control.has_PT)) {
+    const bool dt_rebuilt = dt_controls_changed || velocity_boundary_changed || hydraulic_order_changed ||
+        wave_limit_changed ||
+        (param.control.use_global_velocity_scaling && !param.control.has_PT);
+    if (dt_rebuilt) {
         var.dt = compute_dt(param, var);
     }
     else if (!has_saved_speed && param.control.fixed_dt == 0) {
         // The saved interval may have been selected with a different velocity scale.
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
-                 *var.hmass, *var.ymass, *var.tmp_result);
-    clear_inactive_pressure_nodes(var);
+    // A kept interval keeps the mass of the checkpointed step. That LIVE mass was built from an
+    // OLDER velocity cache than the checkpointed max_global_vel_mag (update_mesh rebuilds mass
+    // BEFORE compute_dt's every-slow_updates_interval refresh in the same step). Rebuild from the
+    // recorded mass_vel_mag, or fresh and restarted runs diverge whenever vmax evolves across that
+    // phase gap. A checkpoint without the scalar falls back to the cache.
+    {
+        const double vel_cache = var.max_global_vel_mag;
+        if (!dt_rebuilt && bin.has_array("mass_vel_mag"))
+            bin.read_scalar(var.max_global_vel_mag, "mass_vel_mag");
+        compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
+                     *var.hmass, *var.ymass, *var.tmp_result);
+        clear_inactive_pressure_nodes(var);
+        var.mass_vel_mag = var.max_global_vel_mag;
+        var.max_global_vel_mag = vel_cache;
+    }
 
     if (param.monitor.enabled) {
         // A changed point set relocates the configured points.
@@ -1283,6 +1299,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
         if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                      *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+        var.mass_vel_mag = var.max_global_vel_mag;   // the cache this mass was built from
     }
 
     #pragma acc wait
@@ -1774,6 +1791,7 @@ int main(int argc, const char* argv[])
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
                          *var.mass, *var.tmass, *var.hmass, *var.ymass,
                          *var.tmp_result, phase_change_step || var.pore_strain);
+            var.mass_vel_mag = var.max_global_vel_mag;
             dt_chosen = true;
         }
         else if (!finite_density && (phase_change_step || var.pore_strain)) {

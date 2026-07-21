@@ -661,11 +661,21 @@ static void declare_parameters(opt::Registry &cfg,
          "Scaling factor for inertial (a large number)")
         ("control.strain_inert", opt::value<double>(&p.control.strain_inert)->default_value(0),
          "Strain tolerance per step of the strain-based inertial scaling. When > 0, overrides inertial_scaling:\n"
-         "  dt_elastic = 0.5 * minl * strain_inert / vbc  (vbc fallback: 0.03 mm/yr = 1e-12 m/s when vbc=0).\n"
+         "  dt_elastic = 0.5 * minl * strain_inert / vbc  (vbc floored by vbc_fallback when zero).\n"
          "  pseudo_speed = vbc / strain_inert.\n")
         ("control.xReyn", opt::value<double>(&p.control.xReyn)->default_value(0),
          "Reynolds limiter. When > 0, caps rho_inert so Re <= xReyn:\n"
          "  rho_inert2 = xReyn * visc_min / (vel_max * zlength); use min(rho_inert, rho_inert2).\n")
+        ("control.vbc_fallback", opt::value<double>(&p.control.vbc_fallback)->default_value(1e-12),
+         "Floor on the max velocity-BC magnitude in m/s (default 1e-12 = ~0.03 mm/yr).\n"
+         "Keeps the pseudo-inertial mass bounded when all velocity BCs are zero\n"
+         "(buoyancy-driven runs); must be > 0.\n")
+        ("control.strain_inert_vbc_fallback", opt::value<double>(&p.control.strain_inert_vbc_fallback)->default_value(0),
+         "Floor [m/s] on the velocity that sets the strain_inert pseudo speed;\n"
+         "0 = off. It keeps rho_inert = pwave/pseudo_speed^2 bounded when the true\n"
+         "velocity is tiny, so convection can start. Only with strain_inert > 0; must exceed\n"
+         "control.vbc_fallback. dt_elastic uses the same floored velocity; dt_advection and the\n"
+         "xReyn cap keep the true one.\n")
 
         ("control.damping_option", opt::value<int>(&p.control.damping_option)->default_value(1),
          "How to damp the elastic wave?\n"
@@ -3109,6 +3119,30 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.control.rsf_dtheta_max >= 2) {
             die(EXIT_CONFIG_VALUE,
                 "control.rsf_dtheta_max must be finite and in [0, 2).");
+        }
+        if ( p.control.vbc_fallback <= 0 ) {
+            die_error(EXIT_CONFIG_VALUE, "control.vbc_fallback must be > 0 (it floors max_vbc_val, which "
+                      "divides dt and the pseudo mass).");
+        }
+        if ( p.control.strain_inert_vbc_fallback < 0 ) {
+            die_error(EXIT_CONFIG_VALUE, "control.strain_inert_vbc_fallback must be >= 0 (0 = disabled).");
+        }
+        if ( p.control.strain_inert_vbc_fallback > 0 && p.control.strain_inert_vbc_fallback <= p.control.vbc_fallback ) {
+            die_error(EXIT_CONFIG_VALUE, "control.strain_inert_vbc_fallback must exceed "
+                      "control.vbc_fallback (a floor at or below the general velocity floor has no effect).");
+        }
+        if ( p.control.strain_inert_vbc_fallback > 0 && p.control.strain_inert <= 0 ) {
+            std::cerr << "Warning: control.strain_inert_vbc_fallback is ignored when "
+                      << "control.strain_inert == 0 (it scopes to the strain_inert mass scaling).\n";
+        }
+        if ( p.control.strain_inert < 0 || p.control.xReyn < 0 ) {
+            die_error(EXIT_CONFIG_VALUE, "control.strain_inert and control.xReyn must be >= 0 (0 = "
+                      "disabled).");
+        }
+        if ( p.control.strain_inert > 0 && p.control.use_global_velocity_scaling ) {
+            std::cerr << "Warning: control.strain_inert is ignored when "
+                      << "control.use_global_velocity_scaling is on -- the global-velocity "
+                      << "path uses inertial_scaling only (see MassScaling in geometry.hpp).\n";
         }
 
     }

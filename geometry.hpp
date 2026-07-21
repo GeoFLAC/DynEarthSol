@@ -221,6 +221,37 @@ double_vec dt_controls(const Param& param);
 double compute_dt(const Param& param, Variables& var);
 
 
+// Pseudo-inertial mass scaling for the quasi-static (dynamic-relaxation) solver.
+// Single source of truth for the pseudo speeds and the xReyn Reynolds cap that
+// compute_dt() and compute_mass() must agree on: dt_elastic is derived from the
+// same pseudo wave speed that defines the inertial density, or the CFL breaks.
+//
+// Two velocity scales feed the formulas:
+//  - vel_bc: caller's boundary-velocity scale. The consumers historically differ
+//    here — compute_dt folds in the surface-process velocity, compute_mass
+//    receives var.max_vbc_val — so it is passed in per caller.
+//  - vel_global: var.max_global_vel_mag — max nodal velocity magnitude, floored
+//    by control.vbc_fallback (see find_max_vbc). Must be up to date when called.
+//
+// Pure function of scalars (no Variables) so the CFL invariant is unit-testable:
+// see tests.cxx:test_mass_scaling().
+//
+struct MassScaling {
+    double speed_mass;  // pseudo speed defining rho_inert in compute_mass and
+                        //   in compute_dt's Reynolds check:
+                        //   max_global_vel_mag/strain_inert (strain_inert path)
+                        //   or vel_bc*inertial_scaling (legacy path). On the
+                        //   strain_inert path the velocity is floored at
+                        //   control.strain_inert_vbc_fallback when it is > 0.
+    double speed_atp;   // max_global_vel_mag*inertial_scaling
+                        //   (use_global_velocity_scaling path)
+    double rho_cap;     // Reynolds cap on rho_inert so that pseudo
+                        //   Re = rho*v*L/visc_min <= xReyn; 0 = disabled
+};
+
+MassScaling compute_mass_scaling(const Param& param, double visc_min,
+                                 double vel_bc, double vel_global);
+
 void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
                   double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,

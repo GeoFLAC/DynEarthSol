@@ -1,10 +1,13 @@
 #include <algorithm>
+#include <cmath>
+#include <iostream>
 
 #include "constants.hpp"
 #include "parameters.hpp"
 
 #include "array2d.hpp"
 #include "barycentric-fn.hpp"
+#include "geometry.hpp"
 #include "sortindex.hpp"
 #include "utils.hpp"
 
@@ -223,6 +226,76 @@ void test_principal_stresses2()
     std::cout << "\n";
 }
 
+int test_mass_scaling()
+{
+    // CFL invariant of the pseudo-mass scaling (MassScaling in geometry.hpp):
+    // dt_elastic must equal the Courant dt of the pseudo wave speed implied by
+    // the density compute_mass assembles, including when the xReyn cap binds.
+    // Returns the number of failed checks (0 = all pass).
+    Param param;
+    param.control.inertial_scaling = 1e5;
+    param.mesh.zlength = 10e3;
+
+    const double visc_min = 1e17;
+    const double vel_bc = 1e-9, vel_global = 3e-9;
+    const double bulkm = 50e9, shearm = 30e9;
+    const double pwave = bulkm + 4.0/3.0 * shearm;
+    const double minl = 500.0;
+
+    int failed = 0;
+    auto check = [&failed](bool ok, const char *what) {
+        std::cout << (ok ? "  PASS  " : "  FAIL  ") << what << '\n';
+        if (!ok) ++failed;
+    };
+
+    // legacy path: vbc-based speed, cap disabled
+    param.control.strain_inert = 0;
+    param.control.xReyn = 0;
+    MassScaling s = compute_mass_scaling(param, visc_min, vel_bc, vel_global);
+    check(s.speed_mass == vel_bc * param.control.inertial_scaling,
+          "legacy: speed_mass = vel_bc * inertial_scaling");
+    check(s.speed_atp == vel_global * param.control.inertial_scaling,
+          "speed_atp = vel_global * inertial_scaling");
+    check(s.rho_cap == 0.0, "rho_cap = 0 when xReyn = 0");
+
+    // strain_inert path: velocity-adaptive speed
+    param.control.strain_inert = 1e-4;
+    param.control.xReyn = 0.01;
+    s = compute_mass_scaling(param, visc_min, vel_bc, vel_global);
+    check(s.speed_mass == vel_global / param.control.strain_inert,
+          "strain_inert: speed_mass = vel_global / strain_inert");
+    check(s.rho_cap == param.control.xReyn * visc_min
+                       / (vel_global * param.mesh.zlength),
+          "rho_cap = xReyn * visc_min / (vel_global * zlength)");
+
+    // CFL consistency, cap binding (xReyn = 1e-3) and not binding (xReyn = 1),
+    // emulating both consumers of MassScaling:
+    for (double xReyn : {1e-3, 1.0}) {
+        param.control.xReyn = xReyn;
+        s = compute_mass_scaling(param, visc_min, vel_bc, vel_global);
+
+        // compute_mass: rho = min(pwave/speed^2, rho_cap)
+        double rho = pwave / (s.speed_mass * s.speed_mass);
+        if (s.rho_cap > 0) rho = std::min(rho, s.rho_cap);
+
+        // compute_dt: Courant dt of speed_mass, reduced when the cap binds
+        double dt = 0.5 * minl / s.speed_mass;
+        if (s.rho_cap > 0 && pwave / (s.speed_mass * s.speed_mass) > s.rho_cap)
+            dt = std::min(dt, 0.5 * minl / std::sqrt(pwave / s.rho_cap));
+
+        // invariant: dt is the Courant dt of the assembled density
+        double dt_required = 0.5 * minl / std::sqrt(pwave / rho);
+        bool binds = s.rho_cap < pwave / (s.speed_mass * s.speed_mass);
+        check(std::fabs(dt - dt_required) <= 1e-14 * dt_required,
+              binds ? "CFL invariant with rho_cap binding"
+                    : "CFL invariant with rho_cap not binding");
+    }
+
+    std::cout << "test_mass_scaling: " << failed << " failure(s)\n";
+    return failed;
+}
+
+
 // Compile with:
 //    g++ -std=c++17 tests.cxx 3x3-C/lib3x3.a
 //
@@ -232,4 +305,5 @@ void test_principal_stresses2()
 //     // test_sortindex();
 //     // test_principal_stresses3();
 //     // test_principal_stresses2();
+//     // test_mass_scaling();
 // }

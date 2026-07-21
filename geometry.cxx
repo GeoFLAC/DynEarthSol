@@ -1742,6 +1742,39 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
+MassScaling compute_mass_scaling(const Param& param, double visc_min,
+                                 double vel_bc, double vel_global)
+{
+    // See the struct comment in geometry.hpp for the two velocity scales.
+    // Pure function of scalars so tests.cxx:test_mass_scaling() can exercise
+    // it without constructing Variables/MatProps.
+    MassScaling scaling;
+    // control.strain_inert_vbc_fallback (when > 0) floors the velocity of the strain_inert
+    // pseudo speed: at a tiny true velocity (the first buoyancy
+    // step) rho_inert = pwave/pseudo_speed^2 would explode and freeze the convection
+    // bootstrap. rho_cap stays on the true velocity; dt_advection and
+    // speed_atp keep the true velocity too.
+    double vel_mass = vel_global;
+    if (param.control.strain_inert > 0 && param.control.strain_inert_vbc_fallback > 0)
+        vel_mass = std::max(vel_global, param.control.strain_inert_vbc_fallback);
+    if (param.control.strain_inert > 0) {
+        // strain-based scaling: pseudo speed from strain tolerance per step
+        scaling.speed_mass = vel_mass / param.control.strain_inert;
+    }
+    else {
+        scaling.speed_mass = vel_bc * param.control.inertial_scaling;
+    }
+    scaling.speed_atp = vel_global * param.control.inertial_scaling;
+    // Reynolds limiter: densities above this cap imply pseudo Re > xReyn,
+    // i.e. fictitious inertia no longer negligible vs viscous forces.
+    scaling.rho_cap = (param.control.xReyn > 0) ?
+        param.control.xReyn * visc_min
+            / (vel_global * param.mesh.zlength) :
+        0.0;
+    return scaling;
+}
+
+
 double compute_dt(const Param& param, Variables& var)
 {
     const bool fixed_step = param.control.fixed_dt != 0;
@@ -2047,12 +2080,23 @@ double compute_dt(const Param& param, Variables& var)
             dt_hydro_wave = std::max(dt_hydro_wave, hydro_wave_floor);
     }
 
+    // max_vbc_val here includes the surface-process velocity (see above),
+    // unlike the one compute_mass receives — see MassScaling in geometry.hpp.
+    const MassScaling scaling = compute_mass_scaling(param, var.mat->visc_min,
+                                                     max_vbc_val, var.max_global_vel_mag);
+
+    // dt_elastic on the strain_inert path uses the velocity compute_mass_scaling floors (the
+    // MassScaling CFL invariant); dt_advection keeps the true velocity.
+    double vem_mass = global_max_vem;
+    if (param.control.strain_inert > 0 && param.control.strain_inert_vbc_fallback > 0)
+        vem_mass = std::max(vem_mass, param.control.strain_inert_vbc_fallback);
+
     // Calculate dt_advection and dt_elastic
     if (param.control.use_global_velocity_scaling)
     {
         dt_advection = 0.5 * minl / global_max_vem;
         dt_elastic = (param.control.is_quasi_static) ?
-            0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
+            0.5 * minl / scaling.speed_atp :
             0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
         dt_elastic = std::max(dt_elastic, global_dt_min); // Ensure dt_elastic is not smaller than global_dt_min
     }
@@ -2061,23 +2105,22 @@ double compute_dt(const Param& param, Variables& var)
         dt_advection = 0.5 * minl / max_vbc_val;
         dt_elastic = (param.control.is_quasi_static) ?
             ((param.control.strain_inert > 0) ?
-                0.5 * minl * param.control.strain_inert / global_max_vem :
-                0.5 * minl / (max_vbc_val * param.control.inertial_scaling)) :
+                0.5 * minl * param.control.strain_inert / vem_mass :
+                0.5 * minl / scaling.speed_mass) :
             0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
     }
 
-    // Reynolds limiter — reduce dt if pseudo rho_inert implies Re > xReyn
-    if (param.control.xReyn > 0) {
+    // Reynolds limiter — mirrors the min(rho, rho_cap) that
+    // compute_mass applies, using the same pseudo speed: when the cap binds,
+    // the mass is lighter than speed_mass implies, so dt must honor the
+    // correspondingly faster pseudo wave speed. (dt uses the mattype_ref
+    // moduli as a global bound; the mass uses per-element moduli.)
+    if (scaling.rho_cap > 0) {
         int mref = param.mat.mattype_ref;
         double pwave_ref = param.mat.bulk_modulus[mref] + 4.0/3.0 * param.mat.shear_modulus[mref];
-        double pseudo_sp = (param.control.strain_inert > 0) ?
-            max_vbc_val / param.control.strain_inert :
-            max_vbc_val * param.control.inertial_scaling;
-        double rho_inert  = pwave_ref / (pseudo_sp * pseudo_sp);
-        double rho_inert2 = param.control.xReyn * var.mat->visc_min
-                            / (global_max_vem * param.mesh.zlength);
-        if (rho_inert2 > 0 && rho_inert > rho_inert2) {
-            double vel_sound2 = std::sqrt(pwave_ref / rho_inert2);
+        double rho_inert  = pwave_ref / (scaling.speed_mass * scaling.speed_mass);
+        if (rho_inert > scaling.rho_cap) {
+            double vel_sound2 = std::sqrt(pwave_ref / scaling.rho_cap);
             dt_elastic = std::min(dt_elastic, 0.5 * minl / vel_sound2);
         }
     }
@@ -2128,11 +2171,19 @@ void compute_mass(const Param &param, const Variables &var,
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Derive pseudo_speed from vbc and strain tolerance
-    const double pseudo_speed = param.control.strain_inert > 0 ?
-        var.max_global_vel_mag / param.control.strain_inert :
-        max_vbc_val * param.control.inertial_scaling;
-    const double pseudo_speed_ATP = var.max_global_vel_mag * param.control.inertial_scaling; // for ATP using global max velocity
+    // volume_n is (node-averaged volume * NODES_PER_ELEM)
+    // volume_n.assign(volume_n.size(), 0);
+    // mass.assign(mass.size(), 0);
+    // tmass.assign(tmass.size(), 0);
+
+    // Shared pseudo-mass scaling policy (see MassScaling in geometry.hpp).
+    // max_vbc_val here is the caller's var.max_vbc_val, without the
+    // surface-process term compute_dt folds into its own scale.
+    const MassScaling scaling = compute_mass_scaling(param, var.mat->visc_min,
+                                                     max_vbc_val, var.max_global_vel_mag);
+    const double pseudo_speed = scaling.speed_mass;
+    const double pseudo_speed_ATP = scaling.speed_atp; // for ATP using global max velocity
+    const double rho_cap = scaling.rho_cap;
 
     const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
     if (hydraulic) var.mat->hydro_step_limit = 0;
@@ -2141,7 +2192,7 @@ void compute_mass(const Param &param, const Variables &var,
 
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, rho_cap, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
     #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
@@ -2158,20 +2209,17 @@ void compute_mass(const Param &param, const Variables &var,
             double rho;
 
             if (param.control.is_quasi_static) {
-                const double speed = param.control.use_global_velocity_scaling
-                    ? std::min(pseudo_speed_ATP,
-                               std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
-                    : pseudo_speed;
-                rho = bulk / (speed * speed);
-                if (!param.control.use_global_velocity_scaling && param.control.strain_inert > 0) {
-                    // Use the P-wave modulus (K + 4G/3) for inertial density
-                    rho = (bulk + 4.0/3.0 * shear) / (pseudo_speed * pseudo_speed);
-                    // Cap rho_inert so Re <= xReyn
-                    if (param.control.xReyn > 0) {
-                        double rho2 = param.control.xReyn * var.mat->visc_min
-                                    / (var.max_global_vel_mag * param.mesh.zlength);
-                        if (rho2 > 0) rho = std::min(rho, rho2);
-                    }
+                if (param.control.use_global_velocity_scaling) {
+                    const double speed = std::min(pseudo_speed_ATP,
+                                                  std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)));
+                    rho = bulk / (speed * speed);
+                } else {
+                    // strain-based scaling (strain_inert > 0): the P-wave modulus K + 4G/3
+                    const double modulus = param.control.strain_inert > 0
+                        ? bulk + 4.0/3.0 * shear : bulk;
+                    rho = modulus / (pseudo_speed * pseudo_speed);
+                    // Reynolds limiter: cap rho_inert so Re <= xReyn (shared with compute_dt)
+                    if (rho_cap > 0) rho = std::min(rho, rho_cap);
                 }
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.

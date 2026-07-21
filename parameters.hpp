@@ -239,6 +239,13 @@ struct Control {
     double inertial_scaling;
     double strain_inert;  // strain-based inertial scaling: strain tolerance per step; 0 = disabled
     double xReyn;         // Reynolds limiter coefficient; 0 = disabled
+    double vbc_fallback;  // floor [m/s] on max_vbc_val; keeps the pseudo mass
+                          //   bounded when all velocity BCs are zero
+    double strain_inert_vbc_fallback;  // per-step FLOOR [m/s] on the velocity that
+                          //   sets the strain_inert pseudo speed; 0 = disabled.
+                          //   Keeps rho_inert from exploding (freezing the
+                          //   convection bootstrap) when the true velocity is tiny.
+                          //   Scoped to strain_inert; distinct from vbc_fallback
     double dt_fraction;
     double fixed_dt;
     double damping_factor;
@@ -1170,6 +1177,17 @@ struct Variables {
 
     double max_vbc_val;
     double max_global_vel_mag;
+    double mass_vel_mag;    // the max_global_vel_mag value the CURRENT mass arrays were built
+                            // from. The live mass LAGS the velocity cache: update_mesh rebuilds
+                            // mass BEFORE the every-slow_updates_interval compute_dt refreshes
+                            // max_global_vel_mag in the same step, so at a checkpoint the mass
+                            // in use was built from a cache value up to 10 steps older than the
+                            // checkpointed max_global_vel_mag. Recorded at every compute_mass
+                            // call site and checkpointed so restart() can rebuild the mass
+                            // BIT-EXACTLY (rebuilding from the fresh cache made fresh-vs-restart
+                            // diverge whenever vmax was evolving across the phase gap -- found
+                            // 2026-07-28 on the yp_pair EVP benchmarks; quiescent windows and
+                            // near-floor vmax masked it everywhere else).
     double global_dt_min;
     double compensation_pressure;
     double bottom_temperature;

@@ -3,7 +3,7 @@
 
 bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
-double find_max_vbc(const BC &bc);
+double find_max_vbc(const BC &bc, double vbc_fallback);
 void create_boundary_normals(const Param &param, const Variables &var, array_t &bnormals,
                              double_vec& edge_vec, int* edge_slot);
 void create_boundary_edges(const Param &param, const Variables &var, double_vec& edge_vec,

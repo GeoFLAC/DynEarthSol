@@ -260,9 +260,9 @@ void convert_bc_codes(Param &p)
 }
 
 
-double find_max_vbc(const BC &bc)
+double find_max_vbc(const BC &bc, double vbc_fallback)
 {
-    double max_vbc_val = 1e-12; // equal to 0.03 mm/yr
+    double max_vbc_val = vbc_fallback;
     for (int i=0; i<nbdrytypes; ++i)
         max_vbc_val = std::max(max_vbc_val, bc.side[i].max_speed);
     return max_vbc_val;
