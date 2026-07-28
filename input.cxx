@@ -987,6 +987,10 @@ static void declare_parameters(opt::Registry &cfg,
          "tau_b = (1-phi)*zeta/K and the matrix truly compacts; the pf_target attractor is replaced by "
          "the pair's own P_e -> 0 equilibrium. Requires compaction_pt_sweeps >= 2 and rheology_type = maxwell; "
          "mutually exclusive with compaction_fixed_stress / compaction_undrained. Default false (off, bit-exact).\n")
+        ("control.compaction_dphi_frac", opt::value<double>(&p.control.compaction_dphi_frac)->default_value(0.0),
+         "Porosity-rate adaptive dt (YPW-code rule): cap the per-(sub)step porosity change at "
+         "frac*phi0 by folding dt <= frac*phi0/|div q| into the subcyclable dt_compaction. Prerequisite "
+         "for decompaction_weakening (recommended 0.05). 0 (default) = off, bit-exact.\n")
         ("control.compaction_pt_sweeps", opt::value<int>(&p.control.compaction_pt_sweeps)->default_value(1),
          "Damped fixed-point (pseudo-transient) sweeps of the coupled {darcy flux -> compaction -> "
          "div q -> pf} sequence per compaction flow (sub)step, iterating from the frozen substep-start pf/P_c so "
@@ -2019,6 +2023,42 @@ static void declare_parameters(opt::Registry &cfg,
          "unconditionally contractive fixed-stress scheme (Kim et al. 2011; Mikelic-Wheeler 2013). "
          "Contraction window c >= 0.5; physical choice c = 1 (recommended). Default 0 (off, "
          "bit-exact).\n")
+        ("mat.has_bulk_yield", opt::value<bool>(&p.mat.has_bulk_yield)->default_value(false),
+         "Bulk yield / viscoplastic compaction cap on the Y&P pair (Keller, May & Kaus 2013, "
+         "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham-overstress backward "
+         "Euler: when the pair's trial P_e leaves [tau_II - sigma_T, Y_c], only the excess over "
+         "the yield stress P_y drives the volumetric flow and the conjugate fluid exchange "
+         "(P_e = (X + r_b*P_y)/(1+r_b), dP_f += s_c*(P_e - P_y); equilibrium P_e -> P_y on the "
+         "physical tau_b). sigma_T = the element tensile strength ten_max from plastic_props "
+         "(the SAME threshold as tensile plastic yield); Y_c = pore_collapse_yield. The tensile "
+         "branch is Keller's dyking criterion = the mass-consistent hydrofracture; it supersedes "
+         "the legacy pf cap on pair elements. Requires compaction_yp_pair and rheology_type = "
+         "elasto-visco-plastic. Default false (off, bit-exact).\n")
+        ("mat.pore_collapse_yield", opt::value<double>(&p.mat.pore_collapse_yield)->default_value(0.0),
+         "Compression-side bulk yield Y_c [Pa] (pore-collapse cap) for has_bulk_yield: P_e above "
+         "Y_c is clipped and routed to plastic compaction (porosity destroyed). 0 (default) = no "
+         "compression cap (tensile/dyking branch only).\n")
+        ("mat.decompaction_weakening", opt::value<double>(&p.mat.decompaction_weakening)->default_value(1.0),
+         "Decompaction weakening factor R (Rass et al. 2019 Eq. 8; Stage C2 of "
+         "doc/dev/compaction-flow-yp-pair.md): the pair's compaction viscosity collapses by 1/R where "
+         "the matrix decompacts, zeta_eff = zeta*[1 + (1/2)(1/R-1)(1 + tanh(-P_e/lam))], solved "
+         "per element inside every sweep. Channels live on delta_c/sqrt(R): keep >= 8 elements "
+         "per local delta_c (watch res_dc_h_min in the .compaction log). Requires compaction_yp_pair and "
+         "compaction_dphi_frac > 0. 1 (default) = off.\n")
+        ("mat.decompaction_weakening_width", opt::value<double>(&p.mat.decompaction_weakening_width)->default_value(0.03),
+         "Regularization width of the zeta_eff sigmoid as a FRACTION of p* = "
+         "(rho_s - rho_f)*g*delta_c (Rass reference 0.01; use >= ~0.03 at marginal resolution). "
+         "The smooth tanh switch IS the regularization -- never a Heaviside. Default 0.03.\n")
+        ("mat.dilatancy_porosity_coeff", opt::value<double>(&p.mat.dilatancy_porosity_coeff)->default_value(0.0),
+         "Plastic dilatancy porosity source D (Hegyi et al. 2026 Eq. 4; Stage C3 of "
+         "doc/dev/compaction-flow-yp-pair.md): shear-yielding elements create pore space at "
+         "dphi/dt = 2*D_eff*(delta_plstrain/dt)*(1-phi), D_eff = D*max(0, 1 - phi/"
+         "dilatancy_porosity_limit), with the mandatory conjugate pf suction distributed across "
+         "the pf substeps and budget attribution (melt_plastic). Typical D ~ 0.01. Requires "
+         "compaction flow + a plastic rheology. 0 (default) = off, bit-exact.\n")
+        ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
+         "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
+         "0.25-0.35). Default 0.30.\n")
         ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
          "Undrained split of the compaction-flow coupling (Stage-2 stabilization, the explicit-FLAC "
          "architecture): pf co-updates with the mechanical volumetric strain once per step "
@@ -2027,14 +2067,18 @@ static void declare_parameters(opt::Registry &cfg,
          "against the stiffened volumetric response (Kim et al. 2011 B-stable; FLAC's apparent-"
          "modulus rule). Alternative canonical split to compaction_fixed_stress -- mutually exclusive. "
          "Default false (off, bit-exact).\n")
-        ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(3.17e-10),
+        ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(0.0),
          "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
          "(porosity_blob_background) within 5*delta_c of the free surface (delta_c = the background compaction "
          "length, computed at init): dphi/dt = -rate*taper^2*(phi - phi0), taper = (1 - depth/(5*delta_c)). "
          "The per-step change scales with dt (per-step fraction = dt*rate*taper^2, clamped to 1), so the "
          "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
-         "discontinuity); relaxes the near-surface boundary layer toward the reference porosity. 0 = off. "
-         "Default 3.17e-10 (~1/(100 yr)).\n")
+         "discontinuity). WARNING -- this is a NON-CONSERVATIVE melt sink, not physics (2026-07-29 audit, "
+         "doc/dev/compaction-flow-yp-pair.md): at chimney parameters a 3.17e-11 rate removed ~58% of the melt "
+         "anomaly (10x the genuine eruption drain) because the 5*delta_c band spans the channel-forming "
+         "region and 1/rate is comparable to the compaction time. Default 0 (OFF). Opt in only as a "
+         "background-noise cleaner on quiet runs (keep 1/rate >> delta_c/w0; was 3.17e-10 before "
+         "2026-07-29 -- the pinned regression cfgs set that value explicitly).\n")
         ("bc.surface_drain_efficiency", opt::value<double>(&p.bc.surface_drain_efficiency)->default_value(1.0),
          "Compaction-flow free-surface melt-extraction (eruption) efficiency [0..1]. The top-row elements are a "
          "ONE-WAY drain: the fraction surface_drain_efficiency of any net melt INFLOW (div(q) < 0 -- converging flux "
@@ -3566,6 +3610,74 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair is mutually exclusive with "
                               "control.compaction_fixed_stress and control.compaction_undrained (v1; composability deferred "
                               "until the pair is validated).");
+                }
+            }
+            if ( p.mat.has_bulk_yield ) {
+                if ( !p.control.compaction_yp_pair ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.has_bulk_yield requires control.compaction_yp_pair (the clamp "
+                              "projects the pair's closed-form P_e; there is no P_e state to clamp on the "
+                              "legacy pf_target path).");
+                }
+                // NOTE: p.mat.rheol_type is parsed AFTER validate_parameters -- check the string.
+                if ( vm.str("mat.rheology_type") != "elasto-visco-plastic" ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.has_bulk_yield requires rheology_type = "
+                              "elasto-visco-plastic (sigma_T comes from the plastic tensile strength "
+                              "ten_max; bulk yield without shear plasticity is inconsistent).");
+                }
+                if ( p.mat.pore_collapse_yield < 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.pore_collapse_yield must be >= 0 (0 = no compression "
+                              "cap); got ", p.mat.pore_collapse_yield, ".");
+                }
+            }
+            if ( p.mat.decompaction_weakening < 1.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening must be >= 1 (1 = off; the weakening "
+                          "factor R); got ", p.mat.decompaction_weakening, ".");
+            }
+            if ( p.mat.decompaction_weakening > 1.0 ) {
+                if ( !p.control.compaction_yp_pair ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening requires control.compaction_yp_pair "
+                              "(zeta_eff acts on the pair's effective pressure; there is no P_e state on "
+                              "the legacy path).");
+                }
+                if ( p.control.compaction_dphi_frac <= 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening requires the porosity-rate "
+                              "adaptive dt, control.compaction_dphi_frac > 0 (recommended 0.05) -- channelized div q "
+                              "outruns the fixed pf CFL.");
+                }
+                if ( p.mat.decompaction_weakening_width <= 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening_width must be > 0 (the tanh width "
+                              "IS the regularization); got ", p.mat.decompaction_weakening_width, ".");
+                }
+            }
+            if ( p.control.compaction_dphi_frac < 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_dphi_frac must be >= 0 (0 = off); got ",
+                          p.control.compaction_dphi_frac, ".");
+            }
+            if ( p.mat.dilatancy_porosity_coeff < 0.0 || p.mat.dilatancy_porosity_coeff > 0.1 ) {
+                std::cerr << "Error: mat.dilatancy_porosity_coeff must be in [0, 0.1] (0 = off; "
+                          << "physical D ~ 0.01, Hegyi D_cr ~ 0.012); got "
+                          << p.mat.dilatancy_porosity_coeff << ".\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+            if ( p.mat.dilatancy_porosity_coeff > 0.0 ) {
+                std::cerr << "WARNING: mat.dilatancy_porosity_coeff is EXPERIMENTAL: under persistent "
+                          << "yielding (e.g. the effective-stress shift on pf-pinned surface "
+                          << "rows at cohesion <~ 150 kPa) the source detonates with growth "
+                          << "time ~ 1/D (verified stable 50 kyr only at D = 1e-4 on the "
+                          << "smoke cfg; see parameters.hpp). Monitor melt_plastic and "
+                          << "vmax.\n";
+                // NOTE: p.mat.rheol_type is parsed AFTER validate_parameters -- check the string.
+                const std::string rt = vm.str("mat.rheology_type");
+                if ( rt != "elasto-visco-plastic" && rt != "elasto-plastic" ) {
+                    std::cerr << "Error: mat.dilatancy_porosity_coeff requires a plastic rheology "
+                              << "(elasto-visco-plastic or elasto-plastic) -- the source reads "
+                              << "the shear plastic strain increment.\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                if ( p.mat.dilatancy_porosity_limit <= 0.0 || p.mat.dilatancy_porosity_limit > 1.0 ) {
+                    std::cerr << "Error: mat.dilatancy_porosity_limit must be in (0, 1]; got "
+                              << p.mat.dilatancy_porosity_limit << ".\n";
+                    die(EXIT_CONFIG_VALUE);
                 }
             }
             if ( p.control.compaction_undrained && p.control.compaction_fixed_stress > 0.0 ) {

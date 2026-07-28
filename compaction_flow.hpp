@@ -88,6 +88,16 @@ inline double cf_compaction_viscosity(double phi, double eta_s, double r_zeta, d
     return r_zeta * eta_s * std::pow(phi_safe, -m_visc);
 }
 
+// Decompaction-weakening sigmoid g = zeta_eff/zeta in [1/R, 1] (Rass, Duretz & Podladchikov
+// 2019, GJI 218:1591, Eq. 8; mat.decompaction_weakening): the compaction viscosity drops by 1/R where
+// the matrix DECOMPACTS (P_e < -lam), smoothly: the tanh width lam is the regularization, never a
+// Heaviside. The pair kernel (evolve_pore_pressure) and the .compaction writer both call it.
+#pragma acc routine seq
+inline double cf_decomp_g(double P_e, double invR, double lam)
+{
+    return 1.0 + 0.5 * (invR - 1.0) * (1.0 + std::tanh(-P_e / lam));
+}
+
 // Magma solitary-wave (magmon) phase-speed EIGENVALUE, in units of the background separation
 // velocity w0 = q0/phi0 (q0 = k(phi0)*delta_rho_eff*g/eta_f). For the 1-D compaction equation
 //   phi~_t + (phi~^n)_z = [phi~^n (zeta~(phi~) phi~_t)_z]_z     (phi~ = phi/phi0, z in delta_c)
@@ -184,8 +194,10 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
 // differentiated). Updates fluid_pressure in place. Run after compute_darcy_flux + compute_compaction.
 // pf_base (optional): advance FROM this frozen state instead of fluid_pressure itself -- the PT-sweep
 // hook (cf_coupled_sweeps), so repeated calls refine the same time step. nullptr = legacy.
-void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                          const double_vec* pf_base = nullptr);
+// Returns the number of elements clamped by the bulk yield surface (mat.has_bulk_yield;
+// 0 when the flag is off) -- the main loop stores it in var.cf_nyield for modelname.compaction.
+int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                         const double_vec* pf_base = nullptr);
 
 // One coupled compaction flow (sub)step {darcy flux -> compaction -> div q -> pf}, refined by damped
 // fixed-point sweeps when control.compaction_pt_sweeps > 1 (omega = control.compaction_pt_relax) -- the damped
@@ -197,8 +209,15 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
 // Stage-3 prerequisite (doc/dev/compaction-flow-yp-pair.md): the viscoelastic
 // effective-pressure pair is supercritical as a one-pass IMEX and needs the converged coupling.
 // The caller advances porosity once afterwards, with the converged div q. sweeps = 1 is
-// bit-exact legacy behavior.
-void cf_coupled_sweeps(const Param& param, const Variables& var);
+// bit-exact legacy behavior. Returns the LAST pf pass's bulk-yield clamp count (see
+// evolve_pore_pressure).
+int cf_coupled_sweeps(const Param& param, const Variables& var);
+
+// Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills
+// var.cf_dphi_pl_rate from this step's delta_plstrain. Call ONCE per mechanical step at
+// the top of the compaction-flow block (with the mechanical dt, before any subcycle division); no-op
+// when the flag is off. update_porosity and evolve_pore_pressure consume the rate.
+void compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate);
 
 // Porosity (conservative MELT transport, stiff-matrix / magma-dynamics limit):
 //   Dphi/Dt = -div(q)   (+ Gamma/rho_s once melt production is added)

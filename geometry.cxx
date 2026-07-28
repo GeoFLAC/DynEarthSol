@@ -2230,6 +2230,24 @@ double compute_dt(const Param& param, Variables& var)
                 if (D_h > 0.0)
                     dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
 
+                // Porosity-rate limit (control.compaction_dphi_frac > 0; Stage C2 prerequisite, the
+                // YPW-code rule dt = frac*phi0/max|dphi/dt| with Dphi/Dt = -div q here).
+                // Folded into dt_cf, NOT the global dt: the porosity transport runs once per
+                // pf subcycle, so the auto subcycle count enforces the per-substep cap. div q
+                // is the previous compaction-flow pass's value (compute_dt runs before the compaction-flow block) --
+                // a one-step lag, same as every other state this limiter reads.
+                if (param.control.compaction_dphi_frac > 0.0) {
+                    // C3 v3: the dilatancy demand rate is a porosity rate too -- same YPW
+                    // cap, so the per-substep in-pair increment K*B/(1+r_b) stays a small
+                    // fraction of the pair scale. One-step lag (last step's yield), like
+                    // divq; identically zero when dilatancy_porosity_coeff = 0 (bit-exact off).
+                    const double adphi = std::fabs((*var.divq)[e])
+                                       + (*var.cf_dphi_pl_rate)[e];
+                    if (adphi > 0.0)
+                        dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
+                                          * param.ic.porosity_blob_background / adphi);
+                }
+
                 // Poroelastic-coupling stability limit (INCREMENTAL rheologies only; the pure
                 // viscous branch takes P_s from ref_pressure, so its stress never feeds pf).
                 // The operator-split closes a once-per-MECHANICAL-step feedback loop:

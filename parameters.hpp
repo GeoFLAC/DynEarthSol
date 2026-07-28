@@ -371,6 +371,8 @@ struct Control {
     double compaction_pt_relax;     // damping factor omega in (0, 1] for the sweep iterate:
                                     // pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}). Default 0.7.
     bool   compaction_yp_pair;      // Yarushina-Podladchikov visco-elastic effective-pressure PAIR
+    double compaction_dphi_frac;    // porosity-rate cap dt_cf <= frac*phi0/|div q| (YPW-code
+                                    // rule; subcycled, so not the mechanical dt); 0 = off
     double compaction_eigenstrain_max; // clamp on the per-step melt-migration eigenstrain |dv_fluid| =
                                        // |div(q)*dt| in update_stress (bounds boundary div(q) spikes)
                                        // DEV(open, 2026-07-03): its interaction with plasticity is
@@ -916,6 +918,104 @@ struct Mat {
     double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
     double porosity_min;            // porosity lower clamp for the evolution update
     double porosity_max;            // porosity upper clamp for the evolution update
+    bool   has_bulk_yield;          // BULK YIELD / viscoplastic compaction cap on the Y&P pair
+                                    // (Keller, May & Kaus 2013, GJI 195:1406, Eqs. 37-43; Stage C1 of
+                                    // doc/dev/compaction-flow-yp-pair.md), implemented as the Bingham-
+                                    // OVERSTRESS backward Euler: when the pair's trial P_e leaves
+                                    // [tau_II - sigma_T, Y_c], only the EXCESS over the yield stress
+                                    // P_y drives the volumetric viscous flow and the conjugate fluid
+                                    // exchange --
+                                    //   P_e = (X + r_b*P_y)/(1 + r_b),  dP_f += s_c*(P_e - P_y)
+                                    // (equilibrium moves from P_e -> 0 to P_e -> P_y on the physical
+                                    // tau_b; continuous at the yield surface; both conjugate terms
+                                    // switch together). sigma_T = the element tensile strength
+                                    // ten_max from MatProps::plastic_props (plastic-strain-weakened,
+                                    // the SAME threshold as tensile plastic yield); Y_c =
+                                    // pore_collapse_yield. The tensile branch is Keller's dyking
+                                    // criterion = the mass-consistent hydrofracture: pf rises toward
+                                    // P_t - P_y and the fracture porosity arrives via div q
+                                    // (conserved transport). Supersedes the legacy pf cap on pair
+                                    // elements (it would re-clip pf after the P_t writeback and
+                                    // desynchronize the pair). NEGATIVE RESULT (2026-07-28, do not
+                                    // retry): hard-projecting P_e and dumping the residual into
+                                    // porosity + an in-step pf suction -dphi_pl/S_f detonates in
+                                    // ~500 yr -- the 1/S_f storage amplifier turns the routed
+                                    // residual into a supercritical grid-scale pf/P_t shock (loop
+                                    // gain (1+r_b)(1-phi)/(S_f*K) ~ 50). Requires compaction_yp_pair +
+                                    // rheology elasto-visco-plastic. default false (off, bit-exact).
+    double pore_collapse_yield;     // compression-side bulk yield Y_c [Pa] (pore collapse) for
+                                    // has_bulk_yield: P_e above Y_c is clipped and routed to plastic
+                                    // COMPACTION (porosity destroyed). 0 (default) = no compression
+                                    // cap (tensile/dyking branch only).
+    double decompaction_weakening;  // DECOMPACTION WEAKENING factor R (Rass, Duretz & Podladchikov
+                                    // 2019, GJI 218:1591, Eq. 8; Stage C2 of
+                                    // doc/dev/compaction-flow-yp-pair.md) -- the channeling driver:
+                                    //   zeta_eff = zeta * [1 + (1/2)(1/R - 1)(1 + tanh(-P_e/lam))]
+                                    // the pair's compaction viscosity collapses by 1/R where the
+                                    // matrix DECOMPACTS (P_e < -lam), asymmetric to compaction.
+                                    // zeta_eff(P_e) makes the pair's closed form a scalar nonlinear
+                                    // equation per element -- solved EXACTLY (bracketed Newton,
+                                    // unique root: the sigmoid keeps f' >= 1) inside every sweep;
+                                    // NEVER lagged one sweep behind (lag gain ~ ln(R)/2 gives a
+                                    // bounded pf 2-cycle for R > ~40 -- PRD stability analysis).
+                                    // RESOLUTION LAW: channels live on delta_eff = delta_c/sqrt(R);
+                                    // >= 8 elements per local delta_c required or channels are
+                                    // mesh-pinned (R_max = (delta_c/(4h))^2; watch the dc_h_min
+                                    // column in modelname.compaction). Requires compaction_yp_pair and the
+                                    // compaction_dphi_frac adaptive dt. 1 (default) = off, bit-exact.
+    double decompaction_weakening_width; // regularization width lam of the zeta_eff sigmoid, as a
+                                         // FRACTION of p* = (rho_s - rho_f)*g*delta_c_bg (Rass reference
+                                         // value 0.01; >= ~0.03 at marginal resolution -- the smooth
+                                         // switch IS the regularization, never a Heaviside).
+                                         // Default 0.03.
+    double dilatancy_porosity_coeff;         // PLASTIC DILATANCY porosity source D (Hegyi et al. 2026,
+                                    // Seismica 5(1), Eq. 4; Stage C3 of the channeling PRD):
+                                    // shear-yielding elements create pore space at
+                                    //   dphi_pl/dt = 2 * D_eff * (delta_plstrain/dt) * (1 - phi),
+                                    //   D_eff = D * max(0, 1 - phi/dilatancy_porosity_limit)
+                                    // (critical-state ramp: dilation dies at the disaggregation
+                                    // porosity). The MANDATORY conjugate pf suction
+                                    // -dphi_pl_rate*dt/S_f is applied inside every pf (sub)step
+                                    // (evolve_pore_pressure) -- omitting it silently creates fluid
+                                    // AND deletes the dilatancy-hardening stabilizer (the same
+                                    // one-sided-bookkeeping pathology class as the C1 negative
+                                    // result; here the source is intrinsically rate-bounded by the
+                                    // plastic strain increment, which is why it is stable where
+                                    // C1's unbounded clip dump was not). Created melt volume is
+                                    // attributed in budget slot 5 (melt_plastic). Note Keller-style
+                                    // TENSILE dilation already emerges from C1's cap through
+                                    // div v_s -- this source is for SHEAR-driven dilation only
+                                    // (reads delta_plstrain, the shear plastic increment).
+                                    // Typical D ~ 0.01 (Hegyi D_cr ~ 0.012). Requires a plastic
+                                    // rheology + compaction flow. 0 (default) = off, bit-exact.
+                                    // *** v3 (2026-07-29): the suction lives INSIDE the pair's
+                                    // implicit 2x2 (pair mode; PRD secs 6.2 + 8). The created
+                                    // pore volume enters the SOLID row as non-elastic dilation
+                                    // (X -> X + K*B*g, B = rate*dt) and the FLUID row as the
+                                    // fill sink (-B*g/S_f), so with alpha = 1:
+                                    //   P_e(g) = P_e0 + K*B*g/(1+r_b)   (elastic push-back)
+                                    //   pf(g)  = C0 - (B/S_f)*g/(1+r_b) (drain-resisted pull)
+                                    // -- the v2 pathology (pf and P_t kicked TOGETHER with P_e
+                                    // untouched = an unresisted per-substep momentum kick,
+                                    // growth time ~ 1/D on persistent-yield cfgs; diagnosed by
+                                    // the 2026-07-29 effective-stress audit, script 42) is
+                                    // structurally removed: P_e responds within the step and
+                                    // the yield sees dilatancy HARDENING. g_fill still ramps to
+                                    // 0 at the fluid hydrostatic head (near-hydrostatic safety
+                                    // floor; closed-form piecewise root, bisected against the
+                                    // exact decomp Newton when composed with C2), phi source
+                                    // and fluid sink share g_fill exactly, top-row elements
+                                    // stay EXCLUDED (their Dirichlet pin erased the v1 suction),
+                                    // and the demand rate now also caps dt through the
+                                    // compaction_dphi_frac limiter (geometry.cxx). Non-pair (legacy)
+                                    // mode keeps the v2 relaxation-factored form. Historical
+                                    // failed forms (do not retry): explicit per-substep suction
+                                    // kick (v1); after-the-fact implicit suction outside the
+                                    // pair (v2 -- momentum-channel runaway, ~1/D); step-start
+                                    // supply gate; friction-0 test cfgs (they disable dilatancy
+                                    // hardening by construction).
+    double dilatancy_porosity_limit;   // critical-state / disaggregation porosity for the D_eff ramp
+                                    // (Keller 2013 disaggregation range 0.25-0.35). Default 0.30.
     double porosity_background_relax;        // relaxation RATE [1/s] pulling near-surface phi toward the background
                                     // phi0 within 10*delta_c_bg of the surface: dphi/dt=-rate*taper^2*(phi-phi0),
                                     // so the per-step change scales with dt (dt-independent timescale). 0 = off.
@@ -960,7 +1060,8 @@ enum RSFSlipRateProjectionOption {
 
 // Slots of Variables::cf_budget; each is one ledger column of the .compaction log.
 enum CfLedger {
-    LED_DRAINED, LED_BANDRELAX, LED_CLAMPED, LED_PINNED, LED_OUTFLUX, N_CF_LEDGER
+    LED_DRAINED, LED_BANDRELAX, LED_CLAMPED, LED_PINNED, LED_OUTFLUX, LED_PLASTIC, LED_VOLADV,
+    N_CF_LEDGER
 };
 
 enum MassScalingReferenceSpeed {
@@ -1368,6 +1469,16 @@ struct Variables {
                          // compaction-flow subcycle count when control.compaction_substep_max > 1
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
+    int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
+                         // (control.compaction_thermal_advection): Pe_h = rho_f*cp_f*|q|*h/k_mix. Beyond
+                         // ~2 the centered Galerkin form is under-diffused. Written to the
+                         // .compaction log as pe_max -- a per-frame health column like n_hf_cap /
+                         // dc_h_min, NOT a stderr flood (a vigorous run can exceed the
+                         // threshold for tens of thousands of consecutive steps). Derived
+                         // fresh every step, so it needs no checkpointing. 0 when the flag
+                         // is off.
+                         // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
+                         // last substep/sweep of the step -- written to modelname.compaction)
     SurfaceReference *surf_ref = nullptr;   // the reference below the current surface, built at init,
                               // restart and the top of each compaction-flow step; shared by update_ref_pressure_e
                               // and the compaction-flow kernels, which read its rock surface. Not checkpointed
@@ -1515,7 +1626,7 @@ struct Variables {
     // solid eigenstrain dv_fluid = -divq*dt (rheology.cxx) must see the AVERAGE over the pf/porosity
     // substeps so divq*dt equals the accumulated subcycle volume change. Not carried across remesh.
     double_vec *divq_avg = nullptr;
-    // compaction-flow budget accumulators (length 5, checkpointed): CUMULATIVE melt volume [m^NDIMS] REMOVED
+    // compaction-flow budget accumulators (length 7, checkpointed): CUMULATIVE melt volume [m^NDIMS] REMOVED
     // from the domain by each non-conserving mechanism (signed; negative = melt ADDED):
     //   [0] free-surface eruption drain (bc.surface_drain_efficiency)
     //   [1] boundary-band relaxation toward phi0 (porosity_background_relax, surface + base bands)
@@ -1525,6 +1636,16 @@ struct Variables {
     //       dominated by the top one-way Darcy valve passing the background segregation flux
     //       (~w0*phi0 per unit width from t=0); also carries the imposed reservoir base influx
     //       (negative contribution) and any residual div(q)-smoothing non-conservation.
+    //   [5] plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3): melt volume
+    //       CREATED by shear-driven plastic dilation, with the REMOVED-sign convention
+    //       (negative = melt added). Always 0 under C1/C2 alone (the bulk-yield overstress
+    //       form is conservative -- fracture porosity arrives via div q, accounted in [4]).
+    //   [6] advective-volume attribution -sum(phi*dvol) (C4 audit, 2026-07-29): the
+    //       sum(phi*vol) change from matrix compaction/dilation that the stiff-matrix
+    //       transport Dphi/Dt = -div(q) drops. ATTRIBUTION ONLY (phi untouched); noise-level
+    //       in quiet runs, but the dominant closure term under vigorous drainage (the R=50
+    //       chimney's -1.8% "drift" was 84% this term -- the matrix compacts by ~the erupted
+    //       melt volume). Positive when compacting (removed-sign convention).
     // Closure: melt_total(t) + sum(budget) = melt_total(0) + residual, residual ~ remesh remap
     // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
     double_vec *cf_budget = nullptr;
@@ -1562,6 +1683,17 @@ struct Variables {
     // each re-sweep restores the stress trace to this value so the pair's implicit exchange
     // refines the same substep instead of compounding (control.compaction_yp_pair && compaction_pt_sweeps > 1).
     double_vec *cf_ptot_start = nullptr;
+    // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3 v2), two fields:
+    //   cf_dphi_pl_rate -- the DEMAND rate [1/s], built once per MECHANICAL step from this
+    //     step's delta_plstrain (compute_dilatancy_source, compaction-flow block top, after update_stress);
+    //   cf_dphi_pl_eff  -- the EFFECTIVE rate = demand * g_fill, written by every pf (sub)step
+    //     from the IMPLICIT self-limiting suction solve (pf = C - A*g_fill(pf), g_fill ramping
+    //     to 0 at the fluid hydrostatic head) and consumed by update_porosity in the SAME
+    //     substep -- the phi source and the pf suction share g_fill exactly.
+    // Both are derived per-step/substep state: recomputed before use on the first restarted
+    // step from restored fields -- never checkpointed, never remesh-interpolated.
+    double_vec *cf_dphi_pl_rate = nullptr;
+    double_vec *cf_dphi_pl_eff = nullptr;
     // The support of a side wall with a free normal (apply_stress_bcs): the reference pressure
     // below the initial surface, built at init when gravity is on and fixed for the run. In the
     // checkpoint, as a restart's mesh no longer holds the initial surface. MPI: rank zero's

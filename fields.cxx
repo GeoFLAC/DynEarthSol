@@ -92,8 +92,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.divq_avg = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
-    var.cf_budget = new double_vec(5, 0.0);
+    var.cf_budget = new double_vec(7, 0.0);
     var.cf_nsub = 1;
+    var.cf_nyield = 0;
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
     // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
     // of every remesh (see remeshing.cxx) and reallocated in reset (below).
@@ -107,6 +108,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_psi_e     = new double_vec(e, 0.0);
     var.cf_q_e       = new array_t(e, 0.0);
     var.cf_ptot_start = new double_vec(e, 0.0);   // Y&P pair: substep-start P_t (sweep restore)
+    var.cf_dphi_pl_rate = new double_vec(e, 0.0); // C3 dilatancy demand rate (per-step derived)
+    var.cf_dphi_pl_eff  = new double_vec(e, 0.0); // C3 effective rate = demand*g_fill (per-substep)
     if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
@@ -288,6 +291,10 @@ void reallocate_variables(const Param& param, Variables& var)
     var.cf_q_e = new array_t(var.nelem, 0.0);
     delete var.cf_ptot_start;
     var.cf_ptot_start = new double_vec(var.nelem, 0.0);
+    delete var.cf_dphi_pl_rate;
+    var.cf_dphi_pl_rate = new double_vec(var.nelem, 0.0);
+    delete var.cf_dphi_pl_eff;
+    var.cf_dphi_pl_eff = new double_vec(var.nelem, 0.0);
 
     // In every run, not only under hydraulic diffusion: an element field must match the current mesh.
     renew(var.old_mean_stress, var.nelem);

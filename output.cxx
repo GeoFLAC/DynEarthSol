@@ -351,14 +351,23 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // Columns: frame, step, time, dt, nsub, melt_total (sum phi*vol), melt_drained (cumulative
 // surface-erupted melt volume; var.cf_budget[0]), melt_bandrelax, melt_clamped, melt_pinned,
 // melt_outflux (cumulative melt volume removed by boundary-band relaxation, porosity clamps,
-// bottom-phi pin, and net transport outflux respectively; var.cf_budget[1..4]), phi_min/max,
+// bottom-phi pin, and net transport outflux respectively; var.cf_budget[1..4]),
+// melt_plastic (cumulative melt CREATED (negative, removed-sign convention) by the plastic
+// dilatancy source under mat.dilatancy_porosity_coeff, Stage C3; var.cf_budget[5]),
+// melt_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
+// matrix compaction/dilation that the stiff-matrix transport drops -- attribution only, no
+// phi change; dominates closure in vigorous-drain regimes; var.cf_budget[6]), phi_min/max,
 // pf_min/max [Pa], |P_c|_max [Pa], |div q|_max [1/s],
 // |v_d|_max [m/s], then LIMITER-SATURATION counts (elements currently AT each limiter):
 // n_phi_bound (phi at porosity_min/max), n_dvf_sat (|div(q)*dt| >= compaction_eigenstrain_max, the eigenstrain-
 // clamp threshold; counted over ALL elements, whereas the clamp itself is applied off the top row),
-// n_pc_sat (|P_c| at the compaction_pc_limit_ratio clamp), n_hf_cap (pf at the hydrofracture cap;
-// plastic rheologies only). Saturated limiters = stabilizers overriding physics; the counts are
-// the health metric every rheology-extension run is judged by.
+// lim_pc_sat (|P_c| at the compaction_pc_limit_ratio clamp), lim_hf_cap (pf at the hydrofracture cap;
+// plastic rheologies only), lim_bulk_yield (elements the bulk yield surface clamped in the last
+// pf update; var.cf_nyield), and res_dc_h_min = min over percolating elements of the LOCAL
+// compaction length over the element size, delta_c(phi, zeta_eff)/h -- the YPW resolution
+// monitor (Stage C2): channels live on delta_c/sqrt(R); below ~8 they are mesh-pinned and
+// the channel geometry means nothing. Saturated limiters = stabilizers overriding physics;
+// the counts are the health metric every rheology-extension run is judged by.
 void Output::write_cf_budget(const Variables& var, double dt)
 {
     const Param& param = param_;
@@ -374,10 +383,23 @@ void Output::write_cf_budget(const Variables& var, double dt)
     SurfaceReference sref;
     sref.build(param, var);
 
+    // Local-compaction-length resolution monitor (see the header comment): needs the same
+    // zeta_eff(P_e) the pair kernel uses, so the sigmoid parameters are rebuilt identically.
+    const double dw_R = param.mat.decompaction_weakening;
+    double dw_lam = 0.0;
+    if (dw_R > 1.0) {
+        const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
+                       ? param.mat.mattype_ref : 0;
+        dw_lam = param.mat.decompaction_weakening_width
+               * (param.mat.rho0[mref] - cf_rho_f(param))
+               * param.control.gravity * var.delta_c_bg;
+    }
+
     double melt_total = 0.0;
     double phi_min = 1.0, phi_max = 0.0;
     double pf_min = std::numeric_limits<double>::max(), pf_max = -pf_min;
     double pc_absmax = 0.0, divq_absmax = 0.0;
+    double dc_h_min = std::numeric_limits<double>::max();
     long n_phi_bound = 0, n_dvf_sat = 0, n_pc_sat = 0, n_hf_cap = 0;
     for (int e = 0; e < var.nelem; ++e) {
         const double phi = (*var.porosity)[e];
@@ -396,6 +418,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
         if (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps) ++n_phi_bound;
 
+
         // Re-derive the clamp/cap references exactly as the kernel does (compute_compaction /
         // evolve_pore_pressure), so "saturated" means "the limiter is binding right now":
         // P_s via zeff (solid, attenuated with topo_ref_attenuation), pf_hyd via elev (fluid
@@ -405,7 +428,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
         double P_s = ps_from_ref ? sref.pressure(param, c)
                                  : -trace((*var.stress)[e]) / NDIMS;
 
-        if (has_plastic) {
+        // has_bulk_yield: the kernel skips the hf cap on pair elements (the pair clamp
+        // supersedes it) -- mirror that here or n_hf_cap over-counts.
+        if (has_plastic && !(param.mat.has_bulk_yield && param.control.compaction_yp_pair
+                             && !(*var.is_top_elem)[e])) {
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
             const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], sref.rock.elev((*var.coord_e)[e]));
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
@@ -422,6 +448,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
         if (m2 > vd_max2) vd_max2 = m2;
     }
 
+    // No percolating element leaves dc_h_min at DBL_MAX -- write 0 (a "no data" sentinel that
+    // cannot be confused with a real resolution ratio).
+    if (dc_h_min == std::numeric_limits<double>::max()) dc_h_min = 0.0;
+
     CfRow row;
     cf_int(row, "frame", 6, frame);
     cf_int(row, "step", 10, var.steps);
@@ -434,6 +464,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "led_clamped", 14, 8, (*var.cf_budget)[LED_CLAMPED]);
     cf_real(row, "led_pinned_base", 14, 8, (*var.cf_budget)[LED_PINNED]);
     cf_real(row, "led_outflux", 14, 8, (*var.cf_budget)[LED_OUTFLUX]);
+    cf_real(row, "melt_plastic", 14, 8, (*var.cf_budget)[LED_PLASTIC]);
+    cf_real(row, "led_voladv", 14, 8, (*var.cf_budget)[LED_VOLADV]);
     cf_real(row, "st_phi_min", 10, 4, phi_min);
     cf_real(row, "st_phi_max", 10, 4, phi_max);
     cf_real(row, "st_pf_min[Pa]", 12, 4, pf_min);
@@ -445,6 +477,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "lim_dvf_sat", 8, n_dvf_sat);
     cf_int(row, "lim_pc_sat", 8, n_pc_sat);
     cf_int(row, "lim_hf_cap", 8, n_hf_cap);
+    cf_int(row, "lim_bulk_yield", 8, var.cf_nyield);
+    cf_real(row, "res_dc_h_min", 10, 4, dc_h_min);
     row.header += '\n';
     row.line += '\n';
 
@@ -1204,6 +1238,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar((*var.cf_budget)[LED_CLAMPED], "compaction_fluid_clamped");
         bin.write_scalar((*var.cf_budget)[LED_PINNED], "compaction_fluid_pinned");
         bin.write_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
+        bin.write_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
+        bin.write_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

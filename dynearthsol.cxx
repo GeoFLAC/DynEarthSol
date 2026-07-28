@@ -78,9 +78,21 @@ void init_var(const Param& param, Variables& var)
     var.dt_elastic_ref = 0.0;   // control.dt_collapse_factor: unchecked until an interval closes
     var.dt_elastic_win_min = std::numeric_limits<double>::max();
     // Background McKenzie compaction length delta_c (at phi0); depends only on param, so set it once
-    // here (runs before both init() and restart()). Sizes the near-surface phi relaxation band (5*delta_c).
+    // here (runs before both init() and restart()). Consumers: cf_delta_c_bg (compaction_flow.cxx).
     var.delta_c_bg = param.control.is_compaction_flow()
         ? background_compaction_length(param) : 0.0;
+    // Bulk-yield guard echo (doc/dev/compaction-flow-yp-pair.md): Lambda_Y compares the
+    // pore-collapse cap to the natural compaction-pressure scale Delta_rho*g*delta_c -- below ~1
+    // the cap clips the background porosity-wave dynamics, not just localized pore collapse.
+    if (param.mat.has_bulk_yield && param.mat.pore_collapse_yield > 0.0 && var.delta_c_bg > 0.0) {
+        const double drho = param.mat.rho0[param.mat.mattype_ref >= 0 ? param.mat.mattype_ref : 0]
+                          - cf_rho_f(param);
+        const double lambda_y = param.mat.pore_collapse_yield
+                              / (drho * param.control.gravity * var.delta_c_bg);
+        std::printf("has_bulk_yield: Lambda_Y = Y_c/(drho*g*delta_c) = %.3g "
+                    "(Y_c = %.3g Pa, delta_c = %.3g m)\n",
+                    lambda_y, param.mat.pore_collapse_yield, var.delta_c_bg);
+    }
 
     for (int i=0;i<nbdrytypes;++i)
         var.bfacets[i] = new int_pair_vec;
@@ -1075,6 +1087,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_scalar((*var.cf_budget)[LED_CLAMPED], "compaction_fluid_clamped");
             bin.read_scalar((*var.cf_budget)[LED_PINNED], "compaction_fluid_pinned");
             bin.read_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
+            // Slot 5: the dilatancy source. Slot 6: the advective-volume attribution.
+            bin.read_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
+            bin.read_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
         }
     }
 
@@ -1977,6 +1992,10 @@ int main(int argc, const char* argv[])
                 // Undrained split (control.compaction_undrained, mutually exclusive with the above): pf
                 // co-updates with the mechanical volumetric strain at the full Biot modulus.
                 apply_undrained_split(param, var, *var.fluid_pressure);
+                // Plastic-dilatancy source rate (mat.dilatancy_porosity_coeff; Stage C3): built once per
+                // mechanical step from this step's delta_plstrain, with the MECHANICAL dt --
+                // must precede the subcycle division below. No-op when the flag is off.
+                compute_dilatancy_source(param, var, *var.cf_dphi_pl_rate);
                 if (param.control.compaction_substep_max != 1 && var.dt_cf > 0.0 &&
                     var.dt_cf < std::numeric_limits<double>::max()) {
                     cf_nsub = (int) std::ceil(var.dt / (0.9 * var.dt_cf));
@@ -1988,7 +2007,7 @@ int main(int argc, const char* argv[])
                     // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
                     // cf_coupled_sweeps = the {flux -> compaction -> divq -> pf} sequence, with
                     // damped fixed-point refinement when control.compaction_pt_sweeps > 1.
-                    cf_coupled_sweeps(param, var);
+                    var.cf_nyield = cf_coupled_sweeps(param, var);
                     update_porosity(param, var, *var.porosity);
                 } else {
                     const double dt_full = var.dt;
@@ -1996,7 +2015,7 @@ int main(int argc, const char* argv[])
                     double_vec& divq_avg = *var.divq_avg;
                     divq_avg.assign(var.nelem, 0.0);
                     for (int s = 0; s < cf_nsub; ++s) {
-                        cf_coupled_sweeps(param, var);
+                        var.cf_nyield = cf_coupled_sweeps(param, var);   // last substep wins
                         // Transport stages only; the rate-based regularization (band relax, phi
                         // hyperdiffusion) is dt-scaled and applied once below with the full dt.
                         update_porosity(param, var, *var.porosity, PHI_TRANSPORT);

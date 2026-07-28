@@ -486,7 +486,7 @@ void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_
 }
 
 
-void cf_coupled_sweeps(const Param& param, const Variables& var)
+int cf_coupled_sweeps(const Param& param, const Variables& var)
 {
     // phi_coeff refresh (compaction_coeff_smooth): phi only changes in update_porosity, i.e. once per
     // (sub)step -- smooth the flux coefficients ONCE here instead of per compute_darcy_flux
@@ -507,11 +507,11 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
         compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
         compute_divq(param, var, *var.divq);
-        evolve_pore_pressure(param, var, *var.fluid_pressure);
-        return;
+        return evolve_pore_pressure(param, var, *var.fluid_pressure);
     }
     PROFILE_RANGE(__FUNCTION__);
     const double omega = param.control.compaction_pt_relax;
+    int ny_clamp = 0;   // bulk-yield clamp count of the LAST sweep (the routed one)
     double_vec& pf       = *var.fluid_pressure;
     double_vec& pf_start = *var.cf_pf_start;
     double_vec& pc_start = *var.cf_pc_start;
@@ -544,13 +544,14 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
         compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
         compute_divq(param, var, *var.divq);
-        evolve_pore_pressure(param, var, pf, &pf_start);
+        ny_clamp = evolve_pore_pressure(param, var, pf, &pf_start);
         // Damped iterate: pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}). (The top-row Dirichlet
         // pin is identical in both terms, so the blend preserves it.)
         #pragma omp parallel for default(none) shared(var, pf, pf_prev, omega)
         for (int e = 0; e < var.nelem; ++e)
             pf[e] = (1.0 - omega) * pf_prev[e] + omega * pf[e];
     }
+    return ny_clamp;
 }
 
 
@@ -615,8 +616,128 @@ void apply_fixed_stress_rate(const Param& param, const Variables& var,
 }
 
 
-void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                          const double_vec* pf_base)
+// Plastic-dilatancy porosity source RATE (mat.dilatancy_porosity_coeff; Stage C3 of
+// doc/dev/compaction-flow-yp-pair.md -- Hegyi et al. 2026, Seismica 5(1), Eq. 4):
+//   rate = 2 * D_eff * (delta_plstrain/dt) * (1 - phi)   [1/s],
+//   D_eff = D * max(0, 1 - phi/phi_lim)                   (critical-state ramp)
+// Built ONCE per mechanical step, after update_stress wrote this step's delta_plstrain and
+// BEFORE the compaction flow (sub)steps consume it: update_porosity integrates rate*dt_sub into phi and
+// evolve_pore_pressure applies the conjugate suction -rate*dt_sub/S_f in the SAME substeps
+// (mass consistency: the created pore volume decompresses the fluid that fills it; the
+// suction is also the stabilizing feedback). The source is intrinsically rate-bounded by
+// the plastic strain increment -- the property that makes it stable where C1's unbounded
+// clip-residual dump was not (see the negative result in the pair kernel below). Guard: the
+// PRD bounds the source's driver at delta_plstrain <~ 1e-5/step; warn beyond it.
+void compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate)
+{
+    const double D = param.mat.dilatancy_porosity_coeff;
+    if (D <= 0.0) return;
+    PROFILE_RANGE(__FUNCTION__);
+    const double phi_lim = param.mat.dilatancy_porosity_limit;
+    const double dt = var.dt;   // the MECHANICAL dt (called before the subcycle divides it)
+    // This builds the UNGATED demand rate; the SUPPLY limit is applied IMPLICITLY inside
+    // the pf update (evolve_pore_pressure): pf = C - A*g_fill(pf) with g_fill ramping to 0
+    // at the fluid hydrostatic head, solved in closed form per element -- the suction can
+    // never pull pf below the head no matter how large the demand, and the phi source uses
+    // the SAME g_fill (var.cf_dphi_pl_eff), so the bookkeeping stays exactly two-sided.
+    // (C3 v2, 2026-07-28: the v1 explicit per-substep kick + step-start gate detonated --
+    // see the negative-result notes in parameters.hpp.)
+    // TOP ROW EXCLUDED (v1 BUG): apply_pf_top_bc re-pins the surface pf after every update,
+    // erasing the suction there while the phi source persisted -- one-sided fluid creation
+    // exactly where the effective-stress shift makes the pinned surface row tensile-yield
+    // every step at low cohesion. Consistent with the pair/eigenstrain/drain top-row rules.
+    double dgamma_max = 0.0;
+    #pragma omp parallel for default(none) \
+        shared(param, var, rate, phi_lim, dt, D) \
+        reduction(max:dgamma_max)
+    for (int e = 0; e < var.nelem; ++e) {
+        if ((*var.is_top_elem)[e]) { rate[e] = 0.0; continue; }
+        const double dgamma = (*var.delta_plstrain)[e];
+        if (dgamma <= 0.0) { rate[e] = 0.0; continue; }
+        const double phi = (*var.porosity)[e];
+        const double ramp = 1.0 - phi / phi_lim;
+        if (ramp <= 0.0) { rate[e] = 0.0; continue; }
+        rate[e] = 2.0 * D * ramp * (dgamma / dt) * (1.0 - phi);
+        if (dgamma > dgamma_max) dgamma_max = dgamma;
+    }
+    if (dgamma_max > 1.0e-5)
+        std::fprintf(stderr, "Warning: cf_dilatancy max delta_plstrain = %.3e > 1e-5 per "
+                     "step -- the dilatancy source outruns the PRD guard; reduce dt.\n",
+                     dgamma_max);
+}
+
+
+// Exact per-element solve of the pair's effective pressure under decompaction weakening
+// (the sigmoid g itself is cf_decomp_g in compaction_flow.hpp, shared with the .compaction writer).
+// (doc/dev/compaction-flow-yp-pair.md). With zeta_eff = zeta*g(P_e) the pair's
+// closed form becomes the scalar equation
+//   f(P) = P + (r0/g(P))*(P - P_y) - X = 0,     r0 = K*dt/((1-phi)*zeta)
+// (P_y = 0 unclamped; the bulk-yield overstress datum when clamped). f is strictly
+// increasing (the logistic bound x*sech^2 <= 0.2785 keeps the g' term subdominant -- PRD
+// well-posedness argument), so the root is unique and bracketed by the two fixed-viscosity
+// solutions (g = 1 and g = 1/R). Bracketed Newton, deterministic strong-zeta seed (NO
+// warm-start state: restart determinism needs no new lagged field). Solved fresh inside
+// every sweep -- the HARD RULE is never to lag g one sweep behind (lag gain ~ ln(R)/2
+// produces a bounded pf 2-cycle for R > ~40; the Rass/YPW codes under-relax within PT
+// loops iterated to tolerance, we run fixed sweeps so the per-element solve must be exact).
+static double decomp_pe_solve(double X, double r0, double P_y, double invR, double lam)
+{
+    const double P_strong = (X + r0 * P_y) / (1.0 + r0);            // g = 1
+    const double P_weak   = (X + (r0/invR) * P_y) / (1.0 + r0/invR); // g = 1/R
+    double lo = std::min(P_strong, P_weak), hi = std::max(P_strong, P_weak);
+    double P = P_strong;
+    const double ftol = 1.0e-12 * (std::fabs(X) + lam);
+    for (int it = 0; it < 40; ++it) {
+        const double t  = std::tanh(-P / lam);
+        const double g  = 1.0 + 0.5 * (invR - 1.0) * (1.0 + t);
+        const double rg = r0 / g;
+        const double f  = P + rg * (P - P_y) - X;
+        if (std::fabs(f) <= ftol) break;
+        if (f > 0.0) hi = P; else lo = P;
+        const double gp = (1.0 - invR) * (1.0 - t * t) / (2.0 * lam);
+        const double fp = 1.0 + rg - (P - P_y) * r0 * gp / (g * g);
+        double Pn = P - f / fp;
+        if (!(Pn > lo && Pn < hi)) Pn = 0.5 * (lo + hi);   // bisection safeguard
+        if (Pn == P) break;
+        P = Pn;
+    }
+    return P;
+}
+
+
+// C3 v3 dilatancy suction composed WITH decompaction weakening: the fill fraction g and
+// the effective pressure couple through zeta_eff(P_e), so the scalar closure
+//   h(g) = g - clip((pf(g) - pf_f)/W, 0, 1)
+// is bisected on g in [0,1]; each probe re-runs the exact decomp Newton at the dilated
+// loading X + K*B*g (never a lagged g_eff -- the C2 hard rule). h is monotone increasing
+// (pf(g) strictly decreasing), so the root is unique. Outputs the consistent (P_e, pf, g).
+static void dilat_pair_solve(double X, double r_b, double P_y, double invR, double lam,
+                             double K_e, double B, double s_c, double dt_divq_Sf,
+                             double pf0, double B_Sf, double pf_f, double W,
+                             double& P_e, double& pf, double& g_fill)
+{
+    double lo = 0.0, hi = 1.0;
+    double g = g_fill;                       // seed from the no-decomp branch estimate
+    for (int it = 0; it < 40; ++it) {
+        P_e = decomp_pe_solve(X + K_e * B * g, r_b, P_y, invR, lam);
+        const double ge = cf_decomp_g(P_e, invR, lam);
+        pf = pf0 + dt_divq_Sf + (s_c / ge) * (P_e - P_y) - B_Sf * g;
+        double gt = (pf - pf_f) / W;         // closure target for this pf
+        if (gt < 0.0) gt = 0.0;
+        if (gt > 1.0) gt = 1.0;
+        const double h = g - gt;
+        if (std::fabs(h) <= 1.0e-12) break;
+        if (h > 0.0) hi = g; else lo = g;
+        const double gn = 0.5 * (lo + hi);
+        if (gn == g) break;
+        g = gn;
+    }
+    g_fill = g;
+}
+
+
+int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                         const double_vec* pf_base)
 {
 #ifdef NPROF
     nvtxRangePush(__FUNCTION__);
@@ -645,12 +766,58 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // too late. P_s is a SOLID reference (zeff: attenuated with topo_ref_attenuation); pf_hyd
     // is a FLUID-COLUMN head (elev: always columnar -- a fluid column does not attenuate).
     const SurfaceTopo& topo = var.surf_ref->rock;
+    // Bulk yield / viscoplastic compaction cap on the pair (mat.has_bulk_yield; Stage C1 of
+    // doc/dev/compaction-flow-yp-pair.md). Guards reported below the loop.
+    const bool bulk_yield = param.mat.has_bulk_yield;
+    const double Y_c = param.mat.pore_collapse_yield; // 0 = no compression cap
+    int    ny_clamp = 0;     // elements on the bulk yield surface this call
+    double deps_max = 0.0;   // max |plastic volumetric strain| routed this call
+    // Decompaction weakening (mat.decompaction_weakening > 1; doc/dev/compaction-flow-yp-pair.md):
+    // zeta_eff = zeta*g(P_e) with the Rass sigmoid, lam = decompaction_weakening_width * p*,
+    // p* = |rho_s - rho_f|*g*delta_c_bg.
+    const bool decomp = param.mat.decompaction_weakening > 1.0;
+    const double dw_invR = 1.0 / param.mat.decompaction_weakening;
+    double dw_lam = 0.0;
+    if (decomp) {
+        const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
+                       ? param.mat.mattype_ref : 0;
+        const double drho = param.mat.rho0[mref] - cf_rho_f(param);
+        dw_lam = param.mat.decompaction_weakening_width
+               * drho * param.control.gravity * var.delta_c_bg;
+    }
+    // Plastic-dilatancy conjugate suction (mat.dilatancy_porosity_coeff; Stage C3 v3, 2026-07-29):
+    // the porosity created by shear dilation decompresses the fluid that fills it. In PAIR
+    // mode the suction is solved INSIDE the 2x2 (the audit re-diagnosis, PRD sec 6.2: the
+    // v2 after-the-fact form moved pf and P_t together, P_e untouched -- a pure per-substep
+    // MOMENTUM kick the pair could not resist, growth time ~ 1/D). v3 puts the created pore
+    // volume where Y&P physics puts it: the SOLID row sees it as non-elastic dilation
+    // (X -> X + K*B*g, B = rate*dt) and the FLUID row carries the fill sink (-B*g/S_f).
+    // With alpha = 1 the algebra stays closed-form in the fill fraction g:
+    //   P_e(g) = P_e0 + K*B*g/(1+r_b)          (elastic push-back: dilation COMPRESSES,
+    //                                            engaging the viscous drain that resupplies)
+    //   pf(g)  = C0  - (B/S_f)*g/(1+r_b)       (the pair resists the pull by (1+r_b))
+    //   g      = clip((pf(g) - pf_hyd)/W, 0, 1) (supply saturation at the fluid head, kept
+    //                                            as the near-hydrostatic safety floor)
+    // pf(g) is strictly decreasing, so the fixed point is unique; without decompaction the
+    // three branches have closed-form roots, composed WITH decompaction the zeta_eff(P_e)
+    // nonlinearity couples to g and the closure is bisected with the exact per-probe Newton
+    // (dilat_pair_solve below). The EFFECTIVE rate rate*g_fill is stored in
+    // var.cf_dphi_pl_eff for update_porosity: the phi source and the fluid sink share
+    // g_fill exactly (two-sided bookkeeping). Re-derived from the frozen pf0 every PT sweep.
+    // The demand rate also caps dt through the compaction_dphi_frac limiter (geometry.cxx), so the
+    // per-substep increment K*B/(1+r_b) stays a small fraction of the pair scale.
+    const bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
+    const double dil_W = std::max(1.0e3,
+        0.03 * ((param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
+                 ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
+                - cf_rho_f(param)) * param.control.gravity * var.delta_c_bg);
 
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
     #pragma omp parallel for default(none) \
         shared(param, var, fluid_pressure, pf_base, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
-               yp_pair, has_plastic, topo)
+               yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, dilat, dil_W) \
+        reduction(+:ny_clamp) reduction(max:deps_max)
     for (int e = 0; e < var.nelem; ++e) {
         double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
         // if (phi < 0.0) phi = 0.0;
@@ -705,8 +872,105 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
             //   P_e  = (P_t0 - K*dvol - pf0) / (1 + r_b)      -- elastic loading, viscously drained
             //   P_f  = [pf0 - dt*divq/S_f] + s_c * P_e         -- diffusion + conjugate exchange
             //   P_t  = P_f + P_e
-            const double P_e = (P_t0 - K_e * dvol - pf0) / (1.0 + r_b);
-            const double pf_new = pf0 + dt * (-divq / S_f) + s_c * P_e;
+            const double X = P_t0 - K_e * dvol - pf0;   // elastic loading of the pair
+            // Decompaction weakening (Stage C2): zeta_eff(P_e) turns the closed form into a
+            // scalar nonlinear equation -- solved exactly per element, fresh EVERY sweep (the
+            // never-sweep-lag hard rule; see decomp_pe_solve). g_eff carries the weakening
+            // into BOTH conjugate terms (r_b and s_c divide by the same g -- mandatory).
+            double P_e, g_eff = 1.0;
+            if (decomp) {
+                P_e = decomp_pe_solve(X, r_b, 0.0, dw_invR, dw_lam);
+                g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
+            } else {
+                P_e = X / (1.0 + r_b);
+            }
+            // Bulk yield (mat.has_bulk_yield): Bingham-OVERSTRESS backward Euler on the pair.
+            // When the trial P_e leaves [tau_II - sigma_T, Y_c], the volumetric viscous flow is
+            // driven by the EXCESS over the yield stress P_y only (Bingham element), so the
+            // solid row's drain term becomes r_b*(P_e - P_y) and the closed form
+            //   P_e = (X + r_b*P_y) / (1 + r_b)        (-> P_y on the physical tau_b = zeta1/K)
+            // with the CONJUGATE fluid exchange s_c*(P_e - P_y) below (both conjugate terms
+            // switch together -- mandatory; equilibrium moves from P_e -> 0 to P_e -> P_y and
+            // the exchange stays bounded by the pair's own timescale). Continuous at the yield
+            // surface (trial = P_y gives P_e = P_y). Tensile branch = Keller's dyking criterion
+            // P_e >= tau_II - sigma_T enforced by collapsing the compaction resistance (Keller,
+            // May & Kaus 2013 Eqs. 37-43) = the mass-consistent hydrofracture: pf rises toward
+            // P_t - P_y and the fracture porosity arrives via div q (conserved transport), NOT
+            // via an explicit dphi dump.
+            // NEGATIVE RESULT (2026-07-28, first C1 attempt -- do NOT retry): hard-projecting
+            // P_e onto yield and routing the clipped residual to porosity with an in-step
+            // conjugate pf suction -dphi_pl/S_f detonates in ~500 yr (NaN, vmax 1e150): the
+            // suction injects the residual at the storage amplifier 1/S_f (~40x here), a
+            // grid-scale pf/P_t shock per substep that the explicit diffusion term turns into
+            // a supercritical 2-cycle (loop gain (1+r_b)(1-phi)/(S_f*K) ~ 50). No published
+            // code dumps the residual into pf; Keller/YPW both modify the VISCOSITY.
+            // Under PT sweeps everything derives from the frozen (pf0, P_t0) state, so
+            // re-sweeping re-solves the SAME step (clamp inside every sweep).
+            double P_y = 0.0;           // exchange datum: 0 = the pair's native attractor
+            if (bulk_yield) {
+                const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
+                const double tau_II = second_invariant(s);   // deviatoric: trace-writeback safe
+                const double pe_lo = tau_II - ten_max;
+                double yield = 0.0;
+                bool clamped = false;
+                if (P_e < pe_lo)               { yield = pe_lo; clamped = true; }
+                else if (Y_c > 0.0 && P_e > Y_c) { yield = Y_c;  clamped = true; }
+                if (clamped) {
+                    // Composed with decompaction weakening: re-solve the overstress return
+                    // with the yield datum under the SAME zeta_eff(P_e) nonlinearity.
+                    if (decomp) {
+                        P_e = decomp_pe_solve(X, r_b, yield, dw_invR, dw_lam);
+                        g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
+                    } else {
+                        P_e = (X + r_b * yield) / (1.0 + r_b);
+                    }
+                    P_y = yield;
+                    ++ny_clamp;
+                    // Viscoplastic volumetric strain increment this substep (guard/diagnostic):
+                    // dt*(P_e - P_y)/((1-phi)*zeta_eff) = (r_b/g_eff)*(P_e - P_y)/K.
+                    const double a = std::abs((r_b / g_eff) * (P_e - P_y) / K_e);
+                    if (a > deps_max) deps_max = a;
+                }
+            }
+            const double s_c_eff = decomp ? s_c / g_eff : s_c;
+            double pf_new = pf0 + dt * (-divq / S_f) + s_c_eff * (P_e - P_y);
+            if (dilat) {
+                // In-pair suction (C3 v3; see the block comment above the loop). The yield
+                // datum P_y stays the one decided on the PRE-dilation trial: the dilation
+                // increment dP_e <= K*B/(1+r_b) per substep is bounded small by the
+                // compaction_dphi_frac dt cap, so a re-clamp within the same substep is not needed.
+                const double B = (*var.cf_dphi_pl_rate)[e] * dt;   // demand pore volume
+                double g_fill = 0.0;
+                if (B > 0.0) {
+                    const double zc_d = (*var.coord_e)[e][NDIMS-1];
+                    const double pf_f = cf_pf_datum(datum, zc_d, topo.elev((*var.coord_e)[e]));
+                    // no-decomp closed form: suction coefficient reduced by the pair drain
+                    const double A1 = (B / S_f) / (1.0 + r_b);
+                    const double C_pf = pf_new;
+                    pf_new = C_pf - A1;                             // g_fill = 1 branch
+                    g_fill = 1.0;
+                    if (pf_new < pf_f + dil_W) {
+                        pf_new = (C_pf + A1 * pf_f / dil_W) / (1.0 + A1 / dil_W);   // ramp
+                        if (pf_new > pf_f) {
+                            g_fill = (pf_new - pf_f) / dil_W;
+                        } else {
+                            pf_new = C_pf;                          // supply cut: no suction
+                            g_fill = 0.0;
+                        }
+                    }
+                    if (!decomp) {
+                        P_e += K_e * B * g_fill / (1.0 + r_b);      // elastic push-back
+                    } else {
+                        // zeta_eff(P_e) couples to g: bisect the exact closure, seeded
+                        // with the linear estimate above (P_e/pf/g_fill all re-solved).
+                        dilat_pair_solve(X, r_b, P_y, dw_invR, dw_lam, K_e, B, s_c,
+                                         dt * (-divq / S_f), pf0, B / S_f, pf_f, dil_W,
+                                         P_e, pf_new, g_fill);
+                        g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
+                    }
+                }
+                (*var.cf_dphi_pl_eff)[e] = (*var.cf_dphi_pl_rate)[e] * g_fill;
+            }
             const double P_t = pf_new + P_e;
             fluid_pressure[e] = pf_new;
             // Write the new total pressure back into the stress diagonals (deviatoric untouched;
@@ -715,6 +979,30 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
             for (int d = 0; d < NDIMS; ++d) s[d] += ds_mean;
         } else {
         fluid_pressure[e] = (pf0 + dt * (-divq / S_f) + r * (*var.pf_target)[e]) / (1.0 + r);
+        if (dilat) {
+            // Implicit self-limiting suction, legacy branch: pf = C' - A'*g_fill(pf) with
+            // the relaxation factored into C' and A' (same closed-form branches).
+            const double A1 = ((*var.cf_dphi_pl_rate)[e] * dt / S_f) / (1.0 + r);
+            double g_fill = 0.0;
+            if (A1 > 0.0) {
+                const double C_pf = fluid_pressure[e];
+                const double zc_d = (*var.coord_e)[e][NDIMS-1];
+                const double pf_f = cf_pf_datum(datum, zc_d, topo.elev((*var.coord_e)[e]));
+                double pfn = C_pf - A1;
+                g_fill = 1.0;
+                if (pfn < pf_f + dil_W) {
+                    pfn = (C_pf + A1 * pf_f / dil_W) / (1.0 + A1 / dil_W);
+                    if (pfn > pf_f) {
+                        g_fill = (pfn - pf_f) / dil_W;
+                    } else {
+                        pfn = C_pf;
+                        g_fill = 0.0;
+                    }
+                }
+                fluid_pressure[e] = pfn;
+            }
+            (*var.cf_dphi_pl_eff)[e] = (*var.cf_dphi_pl_rate)[e] * g_fill;
+        }
         }
 
         // Hydrofracture cap (PLASTIC rheologies only, see has_plastic above): the pore fluid cannot
@@ -747,7 +1035,14 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
         //     compaction-pressure regularization on the wave's upper flank (grid-scale phi noise grows
         //     there). Tune the margin through the material inputs (cohesion0/friction_angle0 or
         //     mat.max_tension), not a separate compaction-flow knob.
-        if (has_plastic) {
+        // has_bulk_yield SUPERSEDES this cap on the elements the pair clamp handled (Stage C1):
+        // the tensile branch of the clamp IS the hydrofracture -- pf relaxes toward
+        // P_t - (tau_II - ten_max) on the pair's own timescale, bound to the LIVE total
+        // pressure, shear-assisted, and mass-consistent (the fracture porosity arrives via
+        // div q). Re-clipping pf here after the P_t writeback would desynchronize the pair
+        // (single-state rule). The cap still owns the top row (pair skips it -> Dirichlet pin
+        // below) and every non-pair configuration.
+        if (has_plastic && !(bulk_yield && yp_pair && !(*var.is_top_elem)[e])) {
             const double zc = (*var.coord_e)[e][NDIMS-1];
             double P_s = ps_from_ref
                        ? (*var.ref_pressure_e)[e]   // = ref_pressure(topo.zeff(centroid)), prebuilt
@@ -759,6 +1054,14 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
         }
     }
 
+    // Bulk-yield guard (PRD C1): the routed plastic volumetric strain must stay a small
+    // per-step increment; beyond 1e-3/step the backward-Euler return is straining faster
+    // than the elastic state can track -- shrink dt (the Delta-phi-rate adaptive dt lands
+    // with Stage C2). Warn loudly, once per offending call.
+    if (bulk_yield && deps_max > 1.0e-3)
+        std::fprintf(stderr, "Warning: has_bulk_yield max |deps_v^pl| = %.3e > 1e-3 per step "
+                     "(%d elements on yield) -- reduce dt.\n", deps_max, ny_clamp);
+
     // Dirichlet pf on the TOP-surface elements (pinned to the hydrostatic reference). Factored into
     // apply_pf_top_bc so it can also be re-imposed after remeshing (which rebuilds fluid_pressure via SPR).
     apply_pf_top_bc(param, var, fluid_pressure, &topo);   // per-step var.surf_topo (fresh here)
@@ -766,6 +1069,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
 #ifdef NPROF
     nvtxRangePop();
 #endif
+    return ny_clamp;
 }
 
 
@@ -869,17 +1173,32 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // the melt eigenstrain (the extracted melt must not expand the surface solid). The extraction is
     // a genuine sink: total melt decreases by the erupted amount (intended non-conservation).
     if (stages & PHI_TRANSPORT) {
+        // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff; Stage C3): integrate the
+        // per-step rate (compute_dilatancy_source) with the CURRENT dt -- the sub-dt when
+        // subcycled, so the full-step increment accumulates across the subcycle in lockstep
+        // with the conjugate pf suction applied in evolve_pore_pressure. Attributed to
+        // budget slot 5 (melt_plastic) with the REMOVED-sign convention (created = negative).
+        const bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
         double drained = 0.0;   // melt volume erupted through the surface drain this (sub)step
         double clamped = 0.0;   // net melt removed by the phi bounds (negative = created at phi_min)
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
-        #pragma omp parallel for default(none) shared(var, porosity, phi_min, phi_max, drain) \
-            reduction(+:drained, clamped, outflux)
+        double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)
+        #pragma omp parallel for default(none) \
+            shared(var, porosity, phi_min, phi_max, drain, dilat) \
+            reduction(+:drained, clamped, outflux, dilated)
         for (int e = 0; e < var.nelem; ++e) {
             double dphi = -var.dt * (*var.divq)[e];
             outflux -= dphi * (*var.volume)[e];
             if (dphi > 0.0 && (*var.is_top_elem)[e]) {
                 drained += dphi * drain * (*var.volume)[e];
                 dphi *= 1.0 - drain;
+            }
+            if (dilat) {
+                // C3 v2: the EFFECTIVE rate (demand * g_fill from the implicit suction solve
+                // in evolve_pore_pressure this substep) -- phi and pf share g_fill exactly.
+                const double dpl = (*var.cf_dphi_pl_eff)[e] * var.dt;
+                dphi += dpl;
+                dilated -= dpl * (*var.volume)[e];
             }
             double phi = porosity[e] + dphi;
             // double phi = porosity[e] + var.dt * (1.0 - porosity[e]) * (*var.edvoldt)[e];
@@ -892,6 +1211,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         (*var.cf_budget)[LED_DRAINED] += drained;
         (*var.cf_budget)[LED_CLAMPED] += clamped;
         (*var.cf_budget)[LED_OUTFLUX] += outflux;
+        (*var.cf_budget)[LED_PLASTIC] += dilated;
 
         // STAGE 2 -- Dirichlet BOTTOM porosity BC (fix_bottom_porosity): hold the bottom-boundary
         // elements at the background phi0 (a fixed-porosity reservoir/inflow condition), so melt
@@ -919,6 +1239,24 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // instead of every subcycle -- equivalent to O(dt^2) and saves the parallel regions.
     if (!(stages & PHI_REGULARIZE)) {
         return;
+    }
+
+    // STAGE 2b -- advective-volume ATTRIBUTION (diagnostic only, once per mechanical step):
+    // melt_total = sum(phi*vol) also changes by sum(phi*dvol) when the matrix compacts or
+    // dilates -- the term the stiff-matrix transport Dphi/Dt = -div(q) deliberately drops
+    // (STAGE 1 header). In quiet runs it is hourglass noise, but under vigorous drainage the
+    // matrix compacts by ~the erupted melt volume and the closure ledger drifts by
+    // ~phi*dV/M0 (measured -1.8% on the R=50 chimney, 84% of it this term -- C4 audit,
+    // 2026-07-29). Attribute it to budget slot 6 with the REMOVED-sign convention so the
+    // closure gate stays meaningful in vigorous regimes. Bookkeeping only -- phi is NOT
+    // modified. Note remesh steps rebuild volume/volume_old, so the tick across a remesh is
+    // meaningless there (remap already breaks exact closure across remeshes).
+    {
+        double voladv = 0.0;
+        #pragma omp parallel for default(none) shared(var, porosity) reduction(+:voladv)
+        for (int e = 0; e < var.nelem; ++e)
+            voladv -= porosity[e] * ((*var.volume)[e] - (*var.volume_old)[e]);
+        (*var.cf_budget)[LED_VOLADV] += voladv;
     }
 
     // STAGE 3 -- boundary-band relaxation toward phi0 (see relax_phi_band above):
