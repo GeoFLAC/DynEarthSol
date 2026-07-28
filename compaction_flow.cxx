@@ -66,16 +66,22 @@ CfDatum cf_datum_setup(const Param& param, const Variables& var)
 // pf makes a spurious normal gradient and boundary flux, while the no-flux BC (q.n = 0) gives
 // d(psi)/dn = 0, so the wall pf follows the interior (the prototype's q_bot = 0). Called at the
 // end of evolve_pore_pressure and after remeshing (SPR rebuild).
-void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure)
+void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                     const SurfaceTopo* topo_cached)
 {
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
     // has_topo_ref_pressure: hydrostatic head below the CURRENT surface, not the fixed datum
-    // (a raised surface element otherwise gets pinned to a NEGATIVE head). LOCAL build --
-    // this runs per compaction-flow subcycle AND post-remesh (stale var.surf_topo there) -- and
-    // elev_only: a fluid-column head never needs the topo_ref_attenuation table (building
-    // it here would redo the heavy per-step work every subcycle for nothing).
-    SurfaceTopo topo;
-    topo.build(param, var, /*elev_only=*/true);
+    // (a raised surface element otherwise gets pinned to a NEGATIVE head). Inside the compaction flow
+    // block the caller passes the per-step var.surf_topo (mesh frozen within subcycles);
+    // the post-remesh call passes nullptr (var.surf_topo is stale there) and a LOCAL
+    // elev_only build is done instead -- a fluid-column head never needs the
+    // topo_ref_attenuation table.
+    SurfaceTopo topo_local;
+    if (!topo_cached) {
+        topo_local.build(param, var, /*elev_only=*/true);
+        topo_cached = &topo_local;
+    }
+    const SurfaceTopo& topo = *topo_cached;
     #pragma omp parallel for default(none) shared(var, fluid_pressure, datum, topo)
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
@@ -139,11 +145,9 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // transported/conserved porosity untouched (no wave diffusion, no melt-budget drift). var.phi_coeff
     // is recomputed here and reused by evolve_pore_pressure for S_f(phi) this step.
     // (Runs FIRST so the fused psi/perm loop below can read phi_coeff.)
+    // phi_coeff is refreshed ONCE per (sub)step by cf_coupled_sweeps (phi only changes in
+    // update_porosity, so re-smoothing it per sweep was pure waste under compaction_pt_sweeps > 1).
     const bool coeff_smooth = param.control.compaction_coeff_smooth;
-    if (coeff_smooth) {
-        *var.phi_coeff = *var.porosity;
-        smooth_elem_field(var, *var.phi_coeff, *var.ntmp, *var.etmp);   // global (unrestricted) NMD pass
-    }
 
     // (1a) flux potential on elements psi_e = fluid_pressure + rho_f g z_centroid, CENTERED on the
     // analytic lithostatic reference ref_pressure(z): psi_e' = psi_e - psi_ref(z_c) with
@@ -169,8 +173,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // puts the (supported part of the) topographic load gradient into grad(psi): Darcy flow
     // is driven from under highs toward lows (physical). sref = var.surf_ref, built once
     // per step in the compaction-flow block (this kernel is subcycled).
-    const SurfaceReference& sref = *var.surf_ref;
-    double_vec psi_e(var.nelem, 0.0);
+    double_vec& psi_e = *var.cf_psi_e;   // per-chain scratch (fully overwritten below)
     #pragma omp parallel for default(none) \
         shared(param, var, psi_e, g, rho_f, perm0, n_perm, eta_f, coeff_smooth)
     for (int e = 0; e < var.nelem; ++e) {
@@ -184,8 +187,11 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // (1b) project the psi RESIDUAL to nodes (lumped average over the element support), then add the
     // analytic psi_ref back AT the node coordinate -- exact for the (linear) reference, so only the
     // small residual passes through the non-consistent lumped projection (see (1a)).
-    double_vec psi_n(var.nnode, 0.0);
-    #pragma omp parallel for default(none) shared(param, var, psi_e, psi_n, rho_f, g, sref)
+    double_vec& psi_n = *var.cf_psi_n;   // per-chain scratch (fully overwritten below)
+    // psi_ref_n = ref_pressure(topo.zeff(node)) + rho_f g z_n is FROZEN within the step (mesh
+    // and topo do not move inside the subcycles) -- read the per-step cache built by
+    // build_cf_psi_ref instead of re-evaluating zeff + ref_pressure per node per chain.
+    #pragma omp parallel for default(none) shared(var, psi_e, psi_n, rho_f, g)
     for (int n = 0; n < var.nnode; ++n) {
         double s = 0.0; int cnt = 0;
         const int nsup = var.support.size(n);
@@ -195,14 +201,14 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             ++cnt;
         }
         const double zn = (*var.coord)[n][NDIMS-1];
-        double c[NDIMS];
-        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
+        // Addition order fixed for bit-exactness: the cached ref_pressure part, then the live
+        // rho_f g z head.
         psi_n[n] = ((cnt > 0) ? s / cnt : 0.0)
-                 + sref.pressure(param, c)
+                 + (*var.cf_psi_ref_n)[n]
                  + rho_f * g * zn;
     }
 
-    array_t q_e(var.nelem, 0.0);
+    array_t& q_e = *var.cf_q_e;          // per-chain scratch (fully overwritten below)
     // (2) element Darcy flux VECTOR q = -(k/eta_f) grad(psi). The full gradient is taken, so q
     // responds to both the lateral (q_x, q_y) and vertical (q_z) pore-pressure gradient + buoyancy.
     // The Darcy (segregation) velocity v_d = q / phi (prototype vel_d) is formed in the same loop.
@@ -462,7 +468,155 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
 }
 
 
-void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure)
+void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_ref_n)
+{
+    // Per-STEP cache of the analytic nodal reference used by the Darcy projection:
+    //   psi_ref_n = var.surf_ref->pressure(node), the same SurfaceReference::pressure as
+    //   update_ref_pressure_e (the water load included), so the element and nodal centerings of
+    //   compute_darcy_flux match; compute_darcy_flux adds rho_f*g*z_n live.
+    // The mesh and var.surf_ref are frozen within the compaction-flow subcycles. Called once per mechanical
+    // step, right after var.surf_ref->build.
+    const SurfaceReference& sref = *var.surf_ref;
+    #pragma omp parallel for default(none) shared(param, var, psi_ref_n, sref)
+    for (int n = 0; n < var.nnode; ++n) {
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
+        psi_ref_n[n] = sref.pressure(param, c);
+    }
+}
+
+
+void cf_coupled_sweeps(const Param& param, const Variables& var)
+{
+    // phi_coeff refresh (compaction_coeff_smooth): phi only changes in update_porosity, i.e. once per
+    // (sub)step -- smooth the flux coefficients ONCE here instead of per compute_darcy_flux
+    // call (under compaction_pt_sweeps > 1 the per-call smoothing repeated identical work each sweep).
+    if (param.control.compaction_coeff_smooth) {
+        *var.phi_coeff = *var.porosity;
+        smooth_elem_field(var, *var.phi_coeff, *var.ntmp, *var.etmp);
+    }
+    // One compaction flow (sub)step of the coupled {darcy flux -> compaction -> div q -> pf} sequence,
+    // optionally refined by damped fixed-point sweeps (control.compaction_pt_sweeps > 1; see compaction_flow.hpp).
+    // Each sweep re-evaluates the coupled fields at the latest pf iterate but always advances
+    // pf FROM the frozen substep-start state (evolve_pore_pressure's pf_base), and P_c is
+    // re-relaxed from the frozen substep-start P_c -- so n sweeps converge the same time step
+    // instead of advancing time n times. update_porosity is NOT called here: the caller
+    // advances phi once, with the converged div q.
+    const int nsweeps = param.control.compaction_pt_sweeps;
+    if (nsweeps <= 1) {   // legacy single pass, bit-exact
+        compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
+        compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
+        compute_divq(param, var, *var.divq);
+        evolve_pore_pressure(param, var, *var.fluid_pressure);
+        return;
+    }
+    PROFILE_RANGE(__FUNCTION__);
+    const double omega = param.control.compaction_pt_relax;
+    double_vec& pf       = *var.fluid_pressure;
+    double_vec& pf_start = *var.cf_pf_start;
+    double_vec& pc_start = *var.cf_pc_start;
+    double_vec& pf_prev  = *var.cf_pf_prev;
+    pf_start = pf;                     // frozen substep-start state
+    pc_start = *var.compaction;
+    // Y&P pair: evolve_pore_pressure also advances the stress TRACE; freeze the substep-start
+    // total pressure so each re-sweep refines the same step (restore below).
+    const bool yp_pair = param.control.compaction_yp_pair;
+    if (yp_pair) {
+        double_vec& pt_start = *var.cf_ptot_start;
+        #pragma omp parallel for default(none) shared(var, pt_start)
+        for (int e = 0; e < var.nelem; ++e)
+            pt_start[e] = -trace((*var.stress)[e]) / NDIMS;
+    }
+    for (int k = 0; k < nsweeps; ++k) {
+        if (k > 0) {
+            *var.compaction = pc_start;   // re-relax P_c from the same old value each sweep
+            if (yp_pair) {
+                double_vec& pt_start = *var.cf_ptot_start;
+                #pragma omp parallel for default(none) shared(var, pt_start)
+                for (int e = 0; e < var.nelem; ++e) {
+                    TensorAccessor s = (*var.stress)[e];
+                    const double ds = (-pt_start[e]) - trace(s) / NDIMS;
+                    for (int d = 0; d < NDIMS; ++d) s[d] += ds;
+                }
+            }
+        }
+        pf_prev = pf;                     // iterate k-1, for the damping blend
+        compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
+        compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
+        compute_divq(param, var, *var.divq);
+        evolve_pore_pressure(param, var, pf, &pf_start);
+        // Damped iterate: pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}). (The top-row Dirichlet
+        // pin is identical in both terms, so the blend preserves it.)
+        #pragma omp parallel for default(none) shared(var, pf, pf_prev, omega)
+        for (int e = 0; e < var.nelem; ++e)
+            pf[e] = (1.0 - omega) * pf_prev[e] + omega * pf[e];
+    }
+}
+
+
+void apply_undrained_split(const Param& param, const Variables& var, double_vec& fluid_pressure)
+{
+    // Undrained-split pf co-update (control.compaction_undrained;
+    // doc/dev/compaction-flow-yp-pair.md): once per MECHANICAL step, full dt, above the
+    // compaction-flow subcycle branch:
+    //   dpf = -alpha * M * edvoldt * dt,   M = 1/S_f (Biot modulus),  alpha = 1.
+    // The fluid content is frozen during the mechanics substep, so any mechanical volumetric
+    // strain transfers to pf at the full undrained modulus (squeeze -> pressurize) -- the FLAC
+    // co-update Delta_p = -alpha*M*Delta_eps_v (Itasca FLAC3D theory documentation, fluid-
+    // mechanical interaction), B-stable per Kim, Tchelepi & Juanes (2011, Comput. Methods Appl.
+    // Mech. Eng. 200:2094-2116). The
+    // companion piece is the UNDRAINED pseudo-mass K_u = K + alpha^2*M in compute_mass
+    // (geometry.cxx), which keeps the explicit mechanics CFL-stable against the stiffened
+    // volumetric response. The source is edvoldt = div(v_s) -- the mesh deformation, never the
+    // stress trace -- so the melt eigenstrain's elastic imprints cannot enter pf here.
+    // Excludes apply_fixed_stress_rate (input.cxx). Top row skipped: the Dirichlet pf pin owns it.
+    if (!param.control.compaction_undrained) return;
+    PROFILE_RANGE(__FUNCTION__);
+    const double beta_f = cf_beta_f(param);
+    const bool coeff_smooth = param.control.compaction_coeff_smooth;
+    const double dt = var.dt;
+    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, coeff_smooth, dt)
+    for (int e = 0; e < var.nelem; ++e) {
+        if ((*var.is_top_elem)[e]) continue;
+        const double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
+        const double M_e = 1.0 / cf_storage(phi, beta_f, var.mat->bulkm(e));
+        fluid_pressure[e] += -M_e * (*var.edvoldt)[e] * dt;
+    }
+}
+
+
+void apply_fixed_stress_rate(const Param& param, const Variables& var,
+                             double_vec& fluid_pressure, double_vec& ps_old)
+{
+    // Fixed-stress RATE-form coupling (control.compaction_fixed_stress = c > 0;
+    // doc/dev/compaction-flow-yp-pair.md). Once per MECHANICAL step, full dt:
+    //   dpf = (alpha/(K*S_eff)) * (P_s - ps_old),   S_eff = S_f + c*alpha^2/K,  alpha = 1,
+    // then ps_old := P_s. The fluid sees only the CHANGE of the mean stress -- genuine dynamic
+    // loading (topography, tides, the wave's own pressure) passes through; standing elastic
+    // imprints (dP_s/dt = 0 once formed) are invisible; and with the S_eff stabilization the
+    // split is the unconditionally contractive fixed-stress scheme (lambda = (1-g/2)/(1+g/2)).
+    // Reads the post-NMD stress of THIS step (the compaction-flow block runs after update_stress/NMD).
+    // Top row skipped: the Dirichlet pf pin owns it (consistent with the other kicks).
+    const double c_fs = param.control.compaction_fixed_stress;
+    if (c_fs <= 0.0) return;
+    PROFILE_RANGE(__FUNCTION__);
+    const double beta_f = cf_beta_f(param);
+    const bool coeff_smooth = param.control.compaction_coeff_smooth;
+    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, ps_old, c_fs, beta_f, coeff_smooth)
+    for (int e = 0; e < var.nelem; ++e) {
+        const double P_s = -trace((*var.stress)[e]) / NDIMS;
+        if ((*var.is_top_elem)[e]) { ps_old[e] = P_s; continue; }
+        const double K_e = var.mat->bulkm(e);
+        const double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
+        const double S_eff = cf_storage(phi, beta_f, K_e) + c_fs / K_e;
+        fluid_pressure[e] += (P_s - ps_old[e]) / (K_e * S_eff);
+        ps_old[e] = P_s;
+    }
+}
+
+
+void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                          const double_vec* pf_base)
 {
 #ifdef NPROF
     nvtxRangePush(__FUNCTION__);
@@ -476,6 +630,9 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     const bool coeff_smooth = param.control.compaction_coeff_smooth;
     // K-free P_s basis (see compute_compaction; runtime-selected by control.compaction_ps_from_ref).
     const bool ps_from_ref = param.control.compaction_ps_from_ref;
+    // Y&P pair (control.compaction_yp_pair): the pf update becomes the backward-Euler pair: a closed-form
+    // solid row for P_e, then the fluid row explicit in P_e (doc/dev/compaction-flow-yp-pair.md section 3).
+    const bool yp_pair = param.control.compaction_yp_pair;
     // Hydrofracture is TENSILE FAILURE, so the pf cap below only applies when the rheology has a
     // plastic (brittle) component. Pure viscous / maxwell matrices have no failure mode -- their
     // overpressure regulator is the compaction response (P_c), which must stay unclipped: the cap
@@ -492,15 +649,22 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
     #pragma omp parallel for default(none) \
-        shared(param, var, fluid_pressure, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
-               has_plastic, topo)
+        shared(param, var, fluid_pressure, pf_base, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
+               yp_pair, has_plastic, topo)
     for (int e = 0; e < var.nelem; ++e) {
         double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
         // if (phi < 0.0) phi = 0.0;
         // if (phi > 1.0) phi = 1.0;
 
         const double divq = (*var.divq)[e];   // smoothed melt-migration source (also used by rheology)
-        const double S_f = cf_storage(phi, beta_f, var.mat->bulkm(e));      // fluid storage
+        // Fluid storage; with the fixed-stress split (control.compaction_fixed_stress = c > 0) the mass
+        // balance carries the STABILIZED storage S_eff = S_f + c*alpha^2/K (alpha = 1) -- the
+        // element-local Schur-complement approximation that makes the sequential coupling
+        // contractive (see apply_fixed_stress_rate / the Stage-1 PRD). Both the diffusion term
+        // and the relaxation tau derive from the same storage, so both use S_eff.
+        double S_f = cf_storage(phi, beta_f, var.mat->bulkm(e));
+        if (param.control.compaction_fixed_stress > 0.0)
+            S_f += param.control.compaction_fixed_stress / var.mat->bulkm(e);
         double tau = S_f * (*var.zeta)[e];                               // relaxation time
         if (tau < tau_min) tau = tau_min;
 
@@ -514,7 +678,44 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
         // porosity wave reaches the surface. Implicit relaxation gives P_f^new -> Pf_target as tau->0
         // (instant local equilibration, no overshoot) and the explicit limit as tau->inf.
         const double r = dt / tau;
-        fluid_pressure[e] = (fluid_pressure[e] + dt * (-divq / S_f) + r * (*var.pf_target)[e]) / (1.0 + r);
+        // pf_base (PT sweeps, control.compaction_pt_sweeps > 1): the update always advances FROM the frozen
+        // substep-start pf, so re-sweeping refines the same time step instead of advancing time.
+        const double pf0 = pf_base ? (*pf_base)[e] : fluid_pressure[e];
+        if (yp_pair && !(*var.is_top_elem)[e]) {
+            // Y&P visco-elastic effective-pressure PAIR (control.compaction_yp_pair; PRD section 8):
+            // per-element IMPLICIT 2x2 in (P_t, P_f), compression-positive, alpha = 1:
+            //   P_t = P_t0 - K*dvol + (P_f - pf0) - r_b*(P_t - P_f),  r_b = K*dt/((1-phi)*zeta)
+            //   P_f = pf0 - dt*divq/S_f            + s_c*(P_t - P_f),  s_c = dt/(S_f*(1-phi)*zeta)
+            // Antisymmetric conjugate exchange (energy-decaying); the pair REPLACES the
+            // pf_target attractor (equilibrium is P_e -> 0 with P_t anchored by momentum) and
+            // owns the full volumetric law (update_stress passes dv = 0; the eigenstrain is
+            // retired; update_force drops sigma_c -- the bulk-viscous resistance lives in the
+            // stress trace now). With alpha = 1 the determinant is simply 1 + r_b.
+            // P_t0 is the CURRENT trace: under PT sweeps cf_coupled_sweeps restores the trace
+            // to the substep start before each re-sweep, so this always advances the same step.
+            TensorAccessor s = (*var.stress)[e];
+            const double P_t0  = -trace(s) / NDIMS;
+            const double K_e   = var.mat->bulkm(e);
+            const double zeta1 = (1.0 - phi) * (*var.zeta)[e];
+            const double r_b   = (zeta1 > 0.0) ? K_e * dt / zeta1 : 0.0;
+            const double s_c   = (zeta1 > 0.0) ? dt / (S_f * zeta1) : 0.0;
+            const double dvol  = (*var.edvoldt)[e] * dt;
+            // With alpha = 1 the solid row collapses to a closed form for the EFFECTIVE pressure
+            // (P_t = P_f + P_e drops P_f out of the solid equation entirely):
+            //   P_e  = (P_t0 - K*dvol - pf0) / (1 + r_b)      -- elastic loading, viscously drained
+            //   P_f  = [pf0 - dt*divq/S_f] + s_c * P_e         -- diffusion + conjugate exchange
+            //   P_t  = P_f + P_e
+            const double P_e = (P_t0 - K_e * dvol - pf0) / (1.0 + r_b);
+            const double pf_new = pf0 + dt * (-divq / S_f) + s_c * P_e;
+            const double P_t = pf_new + P_e;
+            fluid_pressure[e] = pf_new;
+            // Write the new total pressure back into the stress diagonals (deviatoric untouched;
+            // plane-strain syy is outside the NDIMS trace convention and stays as-is).
+            const double ds_mean = (-P_t) - trace(s) / NDIMS;
+            for (int d = 0; d < NDIMS; ++d) s[d] += ds_mean;
+        } else {
+        fluid_pressure[e] = (pf0 + dt * (-divq / S_f) + r * (*var.pf_target)[e]) / (1.0 + r);
+        }
 
         // Hydrofracture cap (PLASTIC rheologies only, see has_plastic above): the pore fluid cannot
         // sustainably over-pressure beyond the solid (lithostatic) pressure. Once pf reaches P_s the
@@ -548,9 +749,9 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
         //     mat.max_tension), not a separate compaction-flow knob.
         if (has_plastic) {
             const double zc = (*var.coord_e)[e][NDIMS-1];
-            const double P_s = ps_from_ref
-                             ? (*var.ref_pressure_e)[e]   // = ref_pressure(topo.zeff(centroid)), prebuilt
-                             : -trace((*var.stress)[e]) / NDIMS;
+            double P_s = ps_from_ref
+                       ? (*var.ref_pressure_e)[e]   // = ref_pressure(topo.zeff(centroid)), prebuilt
+                       : -trace((*var.stress)[e]) / NDIMS;
             const double pf_hyd = cf_pf_datum(datum, zc, topo.elev((*var.coord_e)[e]));   // the top-pin value
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
@@ -560,7 +761,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
 
     // Dirichlet pf on the TOP-surface elements (pinned to the hydrostatic reference). Factored into
     // apply_pf_top_bc so it can also be re-imposed after remeshing (which rebuilds fluid_pressure via SPR).
-    apply_pf_top_bc(param, var, fluid_pressure);
+    apply_pf_top_bc(param, var, fluid_pressure, &topo);   // per-step var.surf_topo (fresh here)
 
 #ifdef NPROF
     nvtxRangePop();

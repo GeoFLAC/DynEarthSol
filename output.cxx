@@ -402,8 +402,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
         // column, always columnar).
         double c[NDIMS];
         for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord_e)[e][d];
-        const double P_s = ps_from_ref ? sref.pressure(param, c)
-                                       : -trace((*var.stress)[e]) / NDIMS;
+        double P_s = ps_from_ref ? sref.pressure(param, c)
+                                 : -trace((*var.stress)[e]) / NDIMS;
 
         if (has_plastic) {
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
@@ -628,6 +628,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(*var.zeta, "compaction viscosity");
         bin.write_cell_array(*var.compaction, "compaction pressure");
         bin.write_cell_array(*var.pf_target, "fluid pressure target");
+        // Fixed-stress lagged trace (control.compaction_fixed_stress): lagged state like compaction --
+        // written when the flag is on so restart resumes bit-deterministically.
+        if (param_.control.compaction_fixed_stress > 0.0)
+            bin.write_cell_array(*var.cf_ps_old, "fixed stress ps_old");
     }
     if (var.shear_heating_rate) {
         bin.write_cell_array(*var.shear_heating_rate, "shear heating");

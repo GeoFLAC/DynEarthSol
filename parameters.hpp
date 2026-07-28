@@ -359,6 +359,18 @@ struct Control {
     double rsf_dtheta_max;
 
                                       // resistance survives at the free surface where P_s->0 (0 = off)
+    int    compaction_pt_sweeps;    // damped fixed-point (pseudo-transient) sweeps of the coupled
+                                    // {darcy flux -> compaction -> div q -> pf} sequence per compaction flow
+                                    // (sub)step, iterating FROM the frozen substep-start pf/P_c so the
+                                    // one-pass operator-split lag between the compaction/flux fields
+                                    // and the pf update is closed within the step (Stage-3 prerequisite:
+                                    // the Y&P effective-pressure pair is supercritical as a single-pass
+                                    // IMEX and neutral only when the coupled pf step is converged --
+                                    // see the gain analysis in the trace-stabilization PRD). 1 (default)
+                                    // = the legacy single pass, bit-exact.
+    double compaction_pt_relax;     // damping factor omega in (0, 1] for the sweep iterate:
+                                    // pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}). Default 0.7.
+    bool   compaction_yp_pair;      // Yarushina-Podladchikov visco-elastic effective-pressure PAIR
     double compaction_eigenstrain_max; // clamp on the per-step melt-migration eigenstrain |dv_fluid| =
                                        // |div(q)*dt| in update_stress (bounds boundary div(q) spikes)
                                        // DEV(open, 2026-07-03): its interaction with plasticity is
@@ -384,6 +396,40 @@ struct Control {
     bool   compaction_coeff_smooth;        // smooth the phi-dependent flux coefficients k(phi), S_f(phi) with a
                                     // global NMD-smoothed phi (kills the checkerboard GENERATOR without
                                     // touching the transported/conserved porosity).
+    double compaction_fixed_stress;        // FIXED-STRESS split coupling (Stage-1 of the trace-stabilization
+                                    // PRD, doc/dev/compaction-flow-yp-pair.md). c > 0 turns on
+                                    // (a) the stabilized storage S_eff = S_f + c*alpha^2/K in the pf
+                                    //     mass balance (evolve_pore_pressure diffusion + relaxation tau,
+                                    //     and the dt_cf CFL), and
+                                    // (b) the RATE-form dynamic coupling: once per mechanical step
+                                    //     dpf = (alpha/(K*S_eff)) * (P_s_trace - ps_old)  (alpha = 1),
+                                    //     ps_old = lagged element trace (var.cf_ps_old).
+                                    // The fluid never reads the stress-trace LEVEL (the static datum
+                                    // stays on the ref-state plumbing / pf_target attractor), only its
+                                    // RATE -- standing elastic imprints (dP_s/dt = 0) are invisible, and
+                                    // the split is the unconditionally contractive fixed-stress scheme
+                                    // (Kim, Tchelepi & Juanes 2011, Comput. Methods Appl. Mech. Eng.
+                                    // 200:1591-1606; Mikelic & Wheeler 2013, Comput. Geosci.
+                                    // 17:455-461): lambda =
+                                    // (1-g/2)/(1+g/2) at all q and dt. c is the stabilizer multiplier
+                                    // L = c*alpha^2/K; the contraction window is c >= 0.5, physical
+                                    // choice c = 1 (recommended). 0 (default) = off, bit-exact.
+    bool   compaction_undrained;           // UNDRAINED split (Stage-2 of the trace-stabilization PRD; the
+                                    // explicit-FLAC architecture -- Itasca FLAC3D theory docs,
+                                    // fluid-mechanical interaction; B-stability: Kim, Tchelepi &
+                                    // Juanes 2011, Comput. Methods Appl. Mech. Eng. 200:2094-2116):
+                                    // (a) pf co-updates with the mechanical volumetric strain once per
+                                    //     step, dpf = -alpha*M*edvoldt*dt (M = 1/S_f = Biot modulus,
+                                    //     alpha = 1): squeezing the frame pressurizes the pore fluid
+                                    //     at the full undrained transfer, and
+                                    // (b) the quasi-static pseudo-mass is built from the UNDRAINED
+                                    //     modulus K_u = K + alpha^2*M instead of K (FLAC's apparent-
+                                    //     modulus rule), so the explicit mechanics stays CFL-stable
+                                    //     against the stiffened volumetric response.
+                                    // Alternative canonical split to compaction_fixed_stress (both transfer
+                                    // the mechanical strain into pf -- enabling both double-counts;
+                                    // input.cxx enforces exclusivity). The flow substep keeps the
+                                    // plain storage S_f. default false (off, bit-exact).
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -1495,6 +1541,27 @@ struct Variables {
     // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
     // nothing reads it during a step yet. MPI: rank zero's full mesh only.
     double_vec *ref_pressure_e = nullptr;
+    // Lagged element mean stress P_s = -tr(sigma)/NDIMS for the fixed-stress RATE coupling
+    // (control.compaction_fixed_stress): dpf reads (P_s - ps_old) once per step, then ps_old := P_s.
+    // NOT remesh-interpolated: refilled from the freshly remapped stress at the end of every
+    // remesh (first post-remesh increment = 0 by construction); checkpointed when the flag is
+    // on (restart fallback: refill from the restored stress, zero first increment).
+    double_vec *cf_ps_old = nullptr;
+    // Scratch for the damped PT sweeps (control.compaction_pt_sweeps > 1): frozen substep-start pf and P_c,
+    // and the previous iterate for the damping blend. Contents live only within one substep.
+    double_vec *cf_pf_start = nullptr;
+    double_vec *cf_pc_start = nullptr;
+    double_vec *cf_pf_prev = nullptr;
+    // Per-step cached nodal reference head (build_cf_psi_ref) + per-chain Darcy scratch
+    // hoisted out of compute_darcy_flux (the subcycled/swept path must not allocate).
+    double_vec *cf_psi_ref_n = nullptr;
+    double_vec *cf_psi_n = nullptr;
+    double_vec *cf_psi_e = nullptr;
+    array_t    *cf_q_e = nullptr;
+    // Substep-start total pressure P_t = -tr(sigma)/NDIMS for the Y&P pair under PT sweeps:
+    // each re-sweep restores the stress trace to this value so the pair's implicit exchange
+    // refines the same substep instead of compounding (control.compaction_yp_pair && compaction_pt_sweeps > 1).
+    double_vec *cf_ptot_start = nullptr;
     // The support of a side wall with a free normal (apply_stress_bcs): the reference pressure
     // below the initial surface, built at init when gravity is on and fixed for the run. In the
     // checkpoint, as a restart's mesh no longer holds the initial surface. MPI: rank zero's

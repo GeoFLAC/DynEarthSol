@@ -634,7 +634,7 @@ static void elastic_effective(double bulkm, double shearm, const double* de, T s
 #pragma acc routine seq
 template <typename T>
 static void maxwell(double bulkm, double shearm, double viscosity, double visc_cut, double dt,
-                    const double* de, T s, double* syy = nullptr, double dpp = 0,
+                    double dv, const double* de, T s, double* syy = nullptr, double dpp = 0,
                     double bulk_relax = 0.0, double pref_mean = 0.0)
 {
     // bulk_relax / pref_mean implement an optional BULK-MAXWELL volumetric law (compaction-flow compaction):
@@ -660,11 +660,11 @@ static void maxwell(double bulkm, double shearm, double viscosity, double visc_c
     double f1 = 1 - tmp;
     double f2 = 1 / (1  + tmp);
 
-    // The volume change is the anti-locked trace(de), as in elastic(); in plane strain
-    // eps_yy is zero, so the in-plane trace is the volumetric strain.
-    const double dv = trace(de);
+    // dv: the caller's anti-locked trace(de), as in elastic() (in plane strain eps_yy is zero, so
+    // the in-plane trace is the volumetric strain); 0 under the compaction-flow pair, which owns the
+    // volumetric law.
     const int normal_components = syy ? 3 : NDIMS;
-    double dev = dv / normal_components;
+    double dev = trace(de) / normal_components;   // the deviator takes the full trace(de), not dv
     double s0 = mean_normal_stress(s, syy);
 
     if (syy)
@@ -2828,7 +2828,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // that diffuses out of the yielding zones. Resetting to 0 makes it a true per-step rate.
         delta_plstrain[e] = 0.;
         double dv_fluid = 0.0;
-        if (param.control.is_compaction_flow() && !(*var.is_top_elem)[e]) {
+        // compaction_yp_pair: no melt eigenstrain -- the Y&P pair (evolve_pore_pressure)
+        // owns ALL volumetric fluid<->solid exchange, including the melt volume transfer
+        // (through dP_f and the P_e drain). Subtracting dv_fluid here too would double-count.
+        if (param.control.is_compaction_flow()
+            && !param.control.compaction_yp_pair
+            && !(*var.is_top_elem)[e]) {
             // Apply the eigenstrain ONLY on the real-step pass. update_stress runs every PT
             // iteration; the normal elastic dv = volume/volume_old-1 = 0 during PT (mesh frozen) so it
             // does not accumulate -- a nonzero dv_fluid every iteration would over-accumulate ~PT_max_iter
@@ -2918,23 +2923,28 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_maxwell:
             {
                 viscosity[e] = var.mat->visc(e);
+                double dv = trace(de);   // anti-locked, the fluid eigenstrain already off de
+                // compaction_yp_pair: the pair kernel in evolve_pore_pressure owns the ENTIRE
+                // volumetric law (-K*dvol + alpha*dP_f - drain, the backward-Euler pair with pf); the
+                // maxwell update here evolves only the deviatoric part (dv = 0 keeps the
+                // mean stress untouched by this call). Top row excluded (pair skips it) so
+                // its elastic volumetric response stays intact.
+                if (param.control.compaction_yp_pair && !(*var.is_top_elem)[e])
+                    dv = 0.0;
                 // Compaction flow: the solid volumetric response stays PURELY ELASTIC and (off the
                 // pair) the fluid coupling takes P_s from the analytic
-                // ref_pressure lithostat instead of this stress's trace -- the validated viscous-
-                // branch scheme. The elastic mean stress is a PERMANENT memory (the dv_fluid
-                // eigenstrain writes K*dv imprints at every wave passage, standing ~1.5 MPa P_s
-                // holes; diagnosed 2026-07-03: corr(phi',P_s') = -0.72 at the lens), but with the
-                // default the pore fluid never reads it, so the melt-trap loop is cut and
-                // the imprints stay mechanically inert (mesh-scale, self-equilibrated).
-                // DO NOT activate the maxwell() bulk_relax hook to erase the memory instead:
-                // both attractors FAIL EMPIRICALLY (2026-07-03) -- pref_mean = -pf with the
-                // hydrostatic pf IC lets the column's mean stress relax off the lithostat and
-                // gravity compacts it (6% melt expulsion by 2 kyr); with the lithostatic pf IC
-                // the P_s<->pf pair loses its external anchor (pf_target -> pf - P_c is
-                // self-referential) and the magmon STALLS (V = -7.6 km/Myr, budget drift +4.5%).
+                // ref_pressure lithostat instead of this stress's trace. The elastic mean stress
+                // is a PERMANENT memory (the dv_fluid eigenstrain writes K*dv imprints at every
+                // wave passage, standing P_s holes), but with the default the pore fluid never
+                // reads it, so the melt-trap loop is cut and the imprints stay mechanically inert
+                // (mesh-scale, self-equilibrated).
+                // Do not erase the memory with the maxwell() bulk_relax hook: pref_mean = -pf with
+                // the hydrostatic pf IC lets the column's mean stress relax off the lithostat and
+                // gravity compacts it; with the lithostatic pf IC pf_target -> pf - P_c is
+                // self-referential, without an external anchor (P_s note, compute_compaction).
                 // pf seeing genuine dynamic mean stress (topographic loading) needs the
                 // Biot storage coupling (alpha*dP_s/dt): control.compaction_fixed_stress.
-                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, s,
+                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, dv, de, s,
                         plane_strain ? &syy : nullptr, dpp);
                 (*var.deform_type)[e] = 1;
             }
@@ -2960,12 +2970,24 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             {
                 double depls = 0;
                 viscosity[e] = var.mat->visc(e);
+                double dv = trace(de);   // anti-locked, the fluid eigenstrain already off de
+                // compaction_yp_pair (EVP extension): the pair owns the VISCO-ELASTIC volumetric law --
+                // the maxwell trial's mean is untouched here (dv = 0, as in rh_maxwell) and the
+                // plastic trial's elastic predictor gets the volumetric part of de removed
+                // (deviatoric-invariant), so the mean stress entering YIELD is the P_t the pair
+                // maintains. Plasticity keeps its OWN volumetric physics on top: the return
+                // mapping (dilatancy anpsi, tension cutoff) still writes the trace, and the pair
+                // reads and drains that modified P_t next substep -- the fault-valve loop
+                // (dilation -> P_e < 0 -> pf suction into the band) emerges naturally.
+                const bool yp_e = param.control.compaction_yp_pair && !(*var.is_top_elem)[e];
+                if (yp_e)
+                    dv = 0.0;
                 // stress due to maxwell rheology
                 double sv[NSTR];
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, dv, de, sv,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
@@ -2977,9 +2999,21 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double sp[NSTR], spyy = syy;
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
+                // Volumetric-free strain increment for the plastic trial's elastic predictor
+                // (yp pair): identical deviatoric content, zero trace.
+                double de_p[NSTR];
+                #pragma acc loop seq
+                for (int i=0; i<NSTR; ++i) de_p[i] = de[i];
+                if (yp_e) {
+                    double de_tr = 0.0;
+                    #pragma acc loop seq
+                    for (int i=0; i<NDIMS; ++i) de_tr += de[i];
+                    #pragma acc loop seq
+                    for (int i=0; i<NDIMS; ++i) de_p[i] -= de_tr / NDIMS;
+                }
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
-                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
+                plastic_candidate(plane_strain, w, bulkm, shearm, de_p, depls, sp, spyy,
                                   failure_mode, coupled, dpp, law);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
@@ -3042,12 +3076,13 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             {
                 double depls = 0;
                 viscosity[e] = var.mat->visc(e);
+                double dv = trace(de);   // anti-locked, the fluid eigenstrain already off de
                 // stress due to maxwell rheology
                 double sv[NSTR];
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, dv, de, sv,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 

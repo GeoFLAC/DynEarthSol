@@ -978,6 +978,24 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
+        ("control.compaction_yp_pair", opt::value<bool>(&p.control.compaction_yp_pair)->default_value(false),
+         "Yarushina-Podladchikov visco-elastic effective-pressure PAIR (Stage 3 of the trace-"
+         "stabilization PRD): the volumetric constitutive law becomes the antisymmetric-coupled pair "
+         "dP_t = -K*dvol + dP_f - (K*dt/((1-phi)*zeta))*P_e and dP_f = -dt*divq/S_f + "
+         "(dt/(S_f*(1-phi)*zeta))*P_e, solved as a per-element implicit 2x2 each compaction flow (sub)step sweep, "
+         "writing both pf and the stress trace. Elastic mean-stress fossils then decay on the physical "
+         "tau_b = (1-phi)*zeta/K and the matrix truly compacts; the pf_target attractor is replaced by "
+         "the pair's own P_e -> 0 equilibrium. Requires compaction_pt_sweeps >= 2 and rheology_type = maxwell; "
+         "mutually exclusive with compaction_fixed_stress / compaction_undrained. Default false (off, bit-exact).\n")
+        ("control.compaction_pt_sweeps", opt::value<int>(&p.control.compaction_pt_sweeps)->default_value(1),
+         "Damped fixed-point (pseudo-transient) sweeps of the coupled {darcy flux -> compaction -> "
+         "div q -> pf} sequence per compaction flow (sub)step, iterating from the frozen substep-start pf/P_c so "
+         "the single-pass operator-split lag is closed within the step (prerequisite for the "
+         "viscoelastic effective-pressure pair, Stage 3 of the trace-stabilization PRD). 1 (default) "
+         "= the legacy single pass, bit-exact.\n")
+        ("control.compaction_pt_relax", opt::value<double>(&p.control.compaction_pt_relax)->default_value(0.7),
+         "Damping factor omega in (0, 1] for the PT-sweep iterate: pf^k = (1-omega)*pf^(k-1) + "
+         "omega*F(pf^(k-1)). Default 0.7.\n")
         ("control.compaction_pc_limit_ratio", opt::value<double>(&p.control.compaction_pc_limit_ratio)->default_value(1.0),
          "Compaction-flow compaction-pressure limit: |P_c| is capped at compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor). "
          "Bounds the stiff zeta*edvoldt amplification of localized strain rate (e.g. plastic strain-softening) "
@@ -1991,6 +2009,24 @@ static void declare_parameters(opt::Registry &cfg,
          "maxwell/EVP the permanent elastic-memory imprints -- both cost a large dt penalty (measured 24-59x "
          "at compaction_viscosity_ratio=1, vanishing by compaction_viscosity_ratio~1e3). Keep true unless deliberately studying the stress-"
          "trace coupling. See the rationale block in twophase.hpp.\n")
+        ("control.compaction_fixed_stress", opt::value<double>(&p.control.compaction_fixed_stress)->default_value(0.0),
+         "Fixed-stress split coupling of pf to the solid stress (Stage-1 stabilization, see "
+         "doc/dev/compaction-flow-yp-pair.md). c > 0 enables (a) the stabilized storage "
+         "S_eff = S_f + c*alpha^2/K in the pf mass balance (diffusion, relaxation tau, dt_compaction CFL) and "
+         "(b) the RATE-form dynamic coupling dpf = (alpha/(K*S_eff))*(P_s - ps_old) once per mechanical "
+         "step (alpha = 1). The stress-trace LEVEL is never read (static datum stays on the reference "
+         "state), only its rate -- standing elastic imprints are invisible and the split is the "
+         "unconditionally contractive fixed-stress scheme (Kim et al. 2011; Mikelic-Wheeler 2013). "
+         "Contraction window c >= 0.5; physical choice c = 1 (recommended). Default 0 (off, "
+         "bit-exact).\n")
+        ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
+         "Undrained split of the compaction-flow coupling (Stage-2 stabilization, the explicit-FLAC "
+         "architecture): pf co-updates with the mechanical volumetric strain once per step "
+         "(dpf = -M*edvoldt*dt, M = 1/S_f = Biot modulus) and the quasi-static pseudo-mass uses the "
+         "UNDRAINED modulus K_u = K + M instead of K, keeping the explicit mechanics CFL-stable "
+         "against the stiffened volumetric response (Kim et al. 2011 B-stable; FLAC's apparent-"
+         "modulus rule). Alternative canonical split to compaction_fixed_stress -- mutually exclusive. "
+         "Default false (off, bit-exact).\n")
         ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(3.17e-10),
          "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
          "(porosity_blob_background) within 5*delta_c of the free surface (delta_c = the background compaction "
@@ -3481,10 +3517,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires positive mat.hydraulic_perm, "
                           "mat.fluid_visc and mat.compaction_viscosity_ratio.");
             }
-            if ( p.control.compaction_eigenstrain_max <= 0.0 ) {
-                die_error(EXIT_CONFIG_VALUE, "control.compaction_eigenstrain_max must be > 0 (per-step eigenstrain clamp); "
-                          "got ", p.control.compaction_eigenstrain_max, ".");
-            }
             if ( p.control.compaction_substep_max < 0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_substep_max must be >= 0 (0 = auto, 1 = legacy, >1 = "
                           "capped); got ", p.control.compaction_substep_max, ".");
@@ -3494,6 +3526,52 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "inflow extracted through the free surface); got "
                           << p.bc.surface_drain_efficiency << ".\n";
                 die(EXIT_CONFIG_VALUE);
+            }
+            if ( p.control.compaction_fixed_stress < 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_fixed_stress must be >= 0 (0 = off; contraction "
+                          "window c >= 0.5); got ", p.control.compaction_fixed_stress, ".");
+            }
+            if ( p.control.compaction_fixed_stress > 0.0 && p.control.compaction_fixed_stress < 0.5 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_fixed_stress in (0, 0.5) is below the "
+                          "Mikelic-Wheeler contraction threshold (L >= alpha^2/(2K)); use c >= 0.5 "
+                          "(physical: 1). Got ", p.control.compaction_fixed_stress, ".");
+            }
+            if ( p.control.compaction_eigenstrain_max <= 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_eigenstrain_max must be > 0 (per-step eigenstrain clamp); "
+                          "got ", p.control.compaction_eigenstrain_max, ".");
+            }
+            if ( p.control.compaction_pt_sweeps < 1 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pt_sweeps must be >= 1 (1 = legacy single pass); got ",
+                          p.control.compaction_pt_sweeps, ".");
+            }
+            if ( p.control.compaction_pt_relax <= 0.0 || p.control.compaction_pt_relax > 1.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pt_relax must be in (0, 1]; got ", p.control.compaction_pt_relax,
+                          ".");
+            }
+            if ( p.control.compaction_yp_pair ) {
+                if ( p.control.compaction_pt_sweeps < 2 ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair requires control.compaction_pt_sweeps >= 2 (the "
+                              "one-pass IMEX of the pair is supercritical; 3 recommended); got ",
+                              p.control.compaction_pt_sweeps, ".");
+                }
+                // NOTE: p.mat.rheol_type is parsed from the string AFTER validate_parameters
+                // runs -- check the raw option here.
+                const std::string rheol_str = vm.str("mat.rheology_type");
+                if ( rheol_str != "maxwell" && rheol_str != "elasto-visco-plastic" ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair supports rheology_type = maxwell or "
+                              "elasto-visco-plastic (the pair owns the visco-elastic volumetric law; "
+                              "plasticity keeps its own volumetric physics on top).");
+                }
+                if ( p.control.compaction_fixed_stress > 0.0 || p.control.compaction_undrained ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair is mutually exclusive with "
+                              "control.compaction_fixed_stress and control.compaction_undrained (v1; composability deferred "
+                              "until the pair is validated).");
+                }
+            }
+            if ( p.control.compaction_undrained && p.control.compaction_fixed_stress > 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained and control.compaction_fixed_stress are mutually "
+                          "exclusive (alternative canonical splits of the same coupling; enabling both "
+                          "double-counts the mechanical-strain transfer).");
             }
             std::vector<double> eta_s_local;
             get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);

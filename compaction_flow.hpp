@@ -34,10 +34,11 @@ constexpr double CF_PHI_PERCOLATION = 0.0;
 //    INDEPENDENT of the P_s source and stay fully active -- the pf-into-yield physics does
 //    not require the fluid to read the stress trace. What IS lost (for all rheologies with
 //    the default) is pf responding to genuine dynamic mean-stress changes (topographic growth,
-//    surface loading): that is the deferred Biot-alpha storage coupling, to be introduced as a
-//    proper undrained term rather than through this attractor (which the maxwell campaign
-//    showed is anchor-critical). Set compaction_ps_from_ref = false only to deliberately study the
-//    stress-trace coupling (expect a large dt penalty via dt_cf_pe unless compaction_viscosity_ratio is large).
+//    surface loading): use control.compaction_fixed_stress (the RATE-form fixed-stress coupling below), which
+//    supplies exactly that response without reading the trace LEVEL (the maxwell campaign showed
+//    the level-read is anchor-critical and unstable). Set compaction_ps_from_ref = false only to
+//    deliberately study the raw stress-trace coupling (expect the standing-imprint melt wake,
+//    analysis/examples/37, plus a large dt penalty via dt_cf_pe unless compaction_viscosity_ratio is large).
 // Porosity floor for phi^-m_visc and q/phi divisions.
 // In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
 // ?:): gcc does not predetermine a constexpr global there.
@@ -160,6 +161,20 @@ void compute_compaction(const Param& param, const Variables& var,
 
 void compute_divq(const Param& param, const Variables& var, double_vec& divq);
 
+
+// Fixed-stress RATE-form coupling (control.compaction_fixed_stress; Kim, Tchelepi & Juanes 2011; Mikelic &
+// Wheeler 2013): its S_eff must match evolve_pore_pressure's and the dt_cf CFL's. Call once per
+// mechanical step, full dt, above the compaction-flow subcycle, after update_stress/NMD. ps_old is
+// checkpointed; it refills at init, after a remesh, and on a restart whose frame lacks it.
+void apply_fixed_stress_rate(const Param& param, const Variables& var,
+                             double_vec& fluid_pressure, double_vec& ps_old);
+
+// Undrained-split pf co-update (control.compaction_undrained, exclusive with compaction_fixed_stress):
+// dpf = -M*edvoldt*dt. Call once per mechanical step, full dt, above the compaction-flow subcycle branch.
+void apply_undrained_split(const Param& param, const Variables& var, double_vec& fluid_pressure);
+
+
+
 // Pore-pressure evolution (prototype PORE PRESSURE EVOLUTION block): semi-implicit (IMEX) step for
 //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau,   S_f = phi*beta_f + (1-phi)*beta_s,  tau = S_f*zeta
 // The diffusion term -div(q)/S_f is explicit (CFL-bounded by dt_cf); the relaxation term is treated
@@ -167,7 +182,23 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq);
 // (dt/tau)*Pf_target] / (1 + dt/tau).
 // where div(q) is the FEM divergence of the element Darcy flux (projected to nodes, then
 // differentiated). Updates fluid_pressure in place. Run after compute_darcy_flux + compute_compaction.
-void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure);
+// pf_base (optional): advance FROM this frozen state instead of fluid_pressure itself -- the PT-sweep
+// hook (cf_coupled_sweeps), so repeated calls refine the same time step. nullptr = legacy.
+void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                          const double_vec* pf_base = nullptr);
+
+// One coupled compaction flow (sub)step {darcy flux -> compaction -> div q -> pf}, refined by damped
+// fixed-point sweeps when control.compaction_pt_sweeps > 1 (omega = control.compaction_pt_relax) -- the damped
+// pseudo-transient iteration of Rass, Duretz & Podladchikov (2019, Geophys. J. Int.
+// 218:1591-1616; accelerated variant: Rass et al. 2022, Geosci. Model Dev. 15:5757-5786)
+// specialized to a fixed sweep count: each sweep
+// re-evaluates flux/compaction/divq at the latest pf iterate but advances pf and P_c from the
+// FROZEN substep-start state, closing the single-pass operator-split lag within the step.
+// Stage-3 prerequisite (doc/dev/compaction-flow-yp-pair.md): the viscoelastic
+// effective-pressure pair is supercritical as a one-pass IMEX and needs the converged coupling.
+// The caller advances porosity once afterwards, with the converged div q. sweeps = 1 is
+// bit-exact legacy behavior.
+void cf_coupled_sweeps(const Param& param, const Variables& var);
 
 // Porosity (conservative MELT transport, stiff-matrix / magma-dynamics limit):
 //   Dphi/Dt = -div(q)   (+ Gamma/rho_s once melt production is added)
@@ -221,14 +252,19 @@ inline double cf_pf_datum(const CfDatum& d, double z, double elev)
 // apply_pf_top_bc: Dirichlet pore pressure on the TOP-surface elements only, pinned to the
 //   hydrostatic reference pf = -rho_f*g*z_c. The interior / side walls / base are left unpinned (the
 //   no-flux BC keeps them hydrostatic with zero flux). Called at the end of evolve_pore_pressure.
-void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure);
+// topo_cached: pass the per-step var.surf_topo inside the compaction-flow block (mesh frozen within
+// subcycles); nullptr (post-remesh, stale surf_topo) does a local elev_only build.
+struct SurfaceTopo;
+void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                     const SurfaceTopo* topo_cached = nullptr);
 
-// Per-STEP probe-element CSV logger (sim.has_compaction_probe): appends one line per mechanical step
-// for the element whose centroid is nearest to the fractional domain position
-// (sim.compaction_probe_x, sim.compaction_probe_z) to <modelname>.probe. The output-frame cadence
-// undersamples fast compaction-flow transients (e.g. the P_c relaxation tau_b = zeta/K, benchmark T1.4);
-// this logger resolves them. The element is re-found each step by centroid scan (cheap on the
-// tiny dedicated benchmark meshes, and stays correct across remeshing). No restart
-// truncation logic -- intended for short single-shot benchmark runs.
+// Per-STEP cache of the nodal reference head psi_ref_n = var.surf_ref->pressure(node)
+// (rock and loading water, as ref_pressure_e), consumed by compute_darcy_flux's projection (frozen within the subcycles).
+// Call once per mechanical step, right after var.surf_ref->build.
+void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_ref_n);
+
+// Per-step probe CSV (sim.has_compaction_probe): one line per mechanical step to <modelname>.probe for
+// the element nearest the fractional position (sim.compaction_probe_x, sim.compaction_probe_z), for transients
+// the frame cadence undersamples (e.g. tau_b = zeta/K). No restart truncation: short runs only.
 void write_cf_probe(const Param& param, const Variables& var);
 #endif

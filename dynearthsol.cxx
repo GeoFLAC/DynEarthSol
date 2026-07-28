@@ -227,8 +227,34 @@ void init(const Param& param, Variables& var)
             }
         }
     }
-    if(param.control.is_compaction_flow())
+    if(param.control.is_compaction_flow()) {
         initial_compaction_flow_state(param, var, *var.fluid_pressure);
+        // Fixed-stress rate coupling: seed the lagged trace from the initial (lithostatic)
+        // stress so the first step's rate increment is exactly zero.
+        #pragma omp parallel for default(none) shared(var)
+        for (int e = 0; e < var.nelem; ++e)
+            (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
+        // Sequential-coupling strength diagnostic (Kim, Tchelepi & Juanes 2011, Comput. Methods
+        // Appl. Mech. Eng. 200:2094-2116 drained/undrained & 200:1591-1606 fixed-stress/-strain;
+        // also SPE J. 16:249-262): the drained-type
+        // split (the raw compaction_ps_from_ref = no trace read) is stable only where
+        // tau_c = alpha^2*M/K_constrained <= 1, INDEPENDENT of dt (M = 1/S_f). Printed so the
+        // tau_c > 1 map can be checked against any observed coupling instability.
+        {
+            double tc_min = 1e300, tc_max = 0.0, tc_sum = 0.0; long n_super = 0;
+            for (int e = 0; e < var.nelem; ++e) {
+                const double K_e = var.mat->bulkm(e), G_e = var.mat->shearm(e);
+                const double M = 1.0 / cf_storage((*var.porosity)[e],
+                                                   cf_beta_f(param), K_e);
+                const double tc = M / (K_e + 4.0 * G_e / 3.0);
+                tc_min = std::min(tc_min, tc); tc_max = std::max(tc_max, tc);
+                tc_sum += tc; if (tc > 1.0) ++n_super;
+            }
+            std::printf("compaction-flow coupling strength tau_c = M/(K+4G/3): min %.3f  mean %.3f  "
+                        "max %.3f;  tau_c > 1 (drained-split unstable) in %ld/%d elements\n",
+                        tc_min, tc_sum / var.nelem, tc_max, n_super, var.nelem);
+        }
+    }
     if (var.matrix_pressure)
         for (int e = 0; e < var.nelem; ++e) {
             double p = 0;
@@ -1031,6 +1057,17 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.vel_s, "velocity solid");
             bin.read_array(*var.vel_d, "velocity segregation");
             bin.read_array(*var.darcy_flux, "darcy flux");
+            // Fixed-stress lagged trace: restore for bit-deterministic restart; fallback
+            // (older saves) = refill from the restored stress -> zero first rate increment.
+            if (param.control.compaction_fixed_stress > 0.0) {
+                if (bin.has_array("fixed stress ps_old"))
+                    bin.read_array(*var.cf_ps_old, "fixed stress ps_old");
+                else {
+                    #pragma omp parallel for default(none) shared(var)
+                    for (int e = 0; e < var.nelem; ++e)
+                        (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
+                }
+            }
             bin.read_array(*var.phi_n, "phi_n");
             // Cumulative compaction-flow budget accumulators (see parameters.hpp).
             bin.read_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");
@@ -1931,6 +1968,15 @@ int main(int argc, const char* argv[])
             // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change.
             cf_nsub = 1;
             if (param.control.is_compaction_flow()) {
+                // Per-step nodal reference-head cache for the (subcycled, swept) Darcy projection.
+                build_cf_psi_ref(param, var, *var.cf_psi_ref_n);
+                // Fixed-stress RATE coupling (control.compaction_fixed_stress): reads this step's post-NMD
+                // stress-trace CHANGE into pf with the stabilized storage. Once per mechanical
+                // step, above the subcycle branch. See compaction_flow.hpp / the Stage-1 PRD.
+                apply_fixed_stress_rate(param, var, *var.fluid_pressure, *var.cf_ps_old);
+                // Undrained split (control.compaction_undrained, mutually exclusive with the above): pf
+                // co-updates with the mechanical volumetric strain at the full Biot modulus.
+                apply_undrained_split(param, var, *var.fluid_pressure);
                 if (param.control.compaction_substep_max != 1 && var.dt_cf > 0.0 &&
                     var.dt_cf < std::numeric_limits<double>::max()) {
                     cf_nsub = (int) std::ceil(var.dt / (0.9 * var.dt_cf));
@@ -1940,10 +1986,9 @@ int main(int argc, const char* argv[])
                 }
                 if (cf_nsub == 1) {
                     // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
-                    compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
-                    compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
-                    compute_divq(param, var, *var.divq);
-                    evolve_pore_pressure(param, var, *var.fluid_pressure);
+                    // cf_coupled_sweeps = the {flux -> compaction -> divq -> pf} sequence, with
+                    // damped fixed-point refinement when control.compaction_pt_sweeps > 1.
+                    cf_coupled_sweeps(param, var);
                     update_porosity(param, var, *var.porosity);
                 } else {
                     const double dt_full = var.dt;
@@ -1951,10 +1996,7 @@ int main(int argc, const char* argv[])
                     double_vec& divq_avg = *var.divq_avg;
                     divq_avg.assign(var.nelem, 0.0);
                     for (int s = 0; s < cf_nsub; ++s) {
-                        compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d, *var.tmp_result);
-                        compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
-                        compute_divq(param, var, *var.divq);
-                        evolve_pore_pressure(param, var, *var.fluid_pressure);
+                        cf_coupled_sweeps(param, var);
                         // Transport stages only; the rate-based regularization (band relax, phi
                         // hyperdiffusion) is dt-scaled and applied once below with the full dt.
                         update_porosity(param, var, *var.porosity, PHI_TRANSPORT);

@@ -85,6 +85,7 @@ centroids, below the frame's own surface. The overpressure is `−(stress·I)/ND
 | remesh pf round trip | the same three functions, `fluid_pressure` and `pf_n` | same as the stress, opposite sign (pf is compression-positive) | branch |
 | compaction-flow pf IC | `initial_compaction_flow_state` (ic.cxx) | `ref_pressure_e` (`ic.pore_pressure_option = 3`) or `cf_pf_datum` | branch |
 | Darcy centering | `compute_darcy_flux` (element residual), `build_cf_psi_ref` (nodal add-back) (compaction_flow.cxx) | `ref_pressure_e`; `surf_ref->pressure` at the nodes | branch |
+| attractor P_s | `compute_compaction` (compaction_flow.cxx), off the pair (`ps_from_ref`) | `ref_pressure_e` | branch |
 | pair band datum P_y0 | `evolve_pore_pressure_body` (compaction_flow.cxx) | `(1 − φ)(ref_pressure_e − cf_pf_datum)`, floored at 0 | branch |
 | hf-cap floor, top pin | `evolve_pore_pressure_body`, `apply_pf_top_bc` (compaction_flow.cxx) | `cf_pf_datum` with `surf_ref->rock/water.elev` | branch |
 | compaction-flow budget and probe | `Output::write_cf_budget` (local `SurfaceReference`), `write_cf_probe` (compaction_flow.cxx) | the kernels' twins | branch |

@@ -94,6 +94,19 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
     var.cf_budget = new double_vec(5, 0.0);
     var.cf_nsub = 1;
+    // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
+    // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
+    // of every remesh (see remeshing.cxx) and reallocated in reset (below).
+    var.cf_ps_old = new double_vec(e, 0.0);
+    // PT-sweep scratch (control.compaction_pt_sweeps > 1): frozen substep-start pf/P_c + previous iterate.
+    var.cf_pf_start = new double_vec(e, 0.0);
+    var.cf_pc_start = new double_vec(e, 0.0);
+    var.cf_pf_prev  = new double_vec(e, 0.0);
+    var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache
+    var.cf_psi_n     = new double_vec(n, 0.0);  // per-chain Darcy scratch (see compaction_flow.cxx)
+    var.cf_psi_e     = new double_vec(e, 0.0);
+    var.cf_q_e       = new array_t(e, 0.0);
+    var.cf_ptot_start = new double_vec(e, 0.0);   // Y&P pair: substep-start P_t (sweep restore)
     if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
@@ -253,6 +266,28 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.pf_target, var.nelem, 0.0);
 
     renew(var.divq_avg, e, 0.0);
+
+    // Fixed-stress lagged trace: sized to the new mesh here, REFILLED from the remapped
+    // stress at the end of the remesh flow (remeshing.cxx), so the first post-remesh
+    // rate increment is exactly zero.
+    renew(var.cf_ps_old, var.nelem, 0.0);
+
+    // PT-sweep scratch: contents live only within one substep, plain resize.
+    renew(var.cf_pf_start, var.nelem, 0.0);
+    delete var.cf_pc_start;
+    var.cf_pc_start = new double_vec(var.nelem, 0.0);
+    delete var.cf_pf_prev;
+    var.cf_pf_prev = new double_vec(var.nelem, 0.0);
+    delete var.cf_psi_ref_n;
+    var.cf_psi_ref_n = new double_vec(var.nnode, 0.0);
+    delete var.cf_psi_n;
+    var.cf_psi_n = new double_vec(var.nnode, 0.0);
+    delete var.cf_psi_e;
+    var.cf_psi_e = new double_vec(var.nelem, 0.0);
+    delete var.cf_q_e;
+    var.cf_q_e = new array_t(var.nelem, 0.0);
+    delete var.cf_ptot_start;
+    var.cf_ptot_start = new double_vec(var.nelem, 0.0);
 
     // In every run, not only under hydraulic diffusion: an element field must match the current mesh.
     renew(var.old_mean_stress, var.nelem);
@@ -1153,8 +1188,13 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 // collapses (mesh crash) or phi->NaN. Restoring the viscous zeta*div(v_s) term makes the
                 // volumetric restoring stress proportional to the strain RATE (soft, viscously damped),
                 // which damps that checkerboard at the surface.
-                const double sigma_c = -(*var.compaction)[e];   // = zeta * div(v_s), tension-positive
-                for (int k = 0; k < NDIMS; ++k) sm[k] += (1.0 - phi_e) * sigma_c;
+                // compaction_yp_pair: sigma_c is retired -- the Y&P pair drains the mean stress inside
+                // var.stress itself (the bulk-viscous resistance already reaches the momentum
+                // balance through (1-phi)*sigma above; adding sigma_c would double the damping).
+                if (!param.control.compaction_yp_pair) {
+                    const double sigma_c = -(*var.compaction)[e];   // = zeta * div(v_s), tension-positive
+                    for (int k = 0; k < NDIMS; ++k) sm[k] += (1.0 - phi_e) * sigma_c;
+                }
             }
 
             // NMD sub-patch stabilization (doc/dev/nmd-subpatch-stabilization.md):

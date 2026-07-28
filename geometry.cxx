@@ -2219,7 +2219,13 @@ double compute_dt(const Param& param, Variables& var)
             const double phi = (*var.porosity)[e];
             const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param));
             if (k > 0.0) {
-                const double S_f = cf_storage(phi, cf_beta_f(param), var.mat->bulkm(e));
+                // Fixed-stress split (control.compaction_fixed_stress): the pf mass balance carries the
+                // stabilized storage S_eff = S_f + c/K, so the diffusion CFL uses it too
+                // (D_h drops, dt_cf grows -- fewer subcycles; must stay consistent with
+                // evolve_pore_pressure or the subcycle count under-resolves the true D_h).
+                double S_f = cf_storage(phi, cf_beta_f(param), var.mat->bulkm(e));
+                if (param.control.compaction_fixed_stress > 0.0)
+                    S_f += param.control.compaction_fixed_stress / var.mat->bulkm(e);
                 const double D_h = (k / cf_eta_f(param)) / S_f;
                 if (D_h > 0.0)
                     dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
@@ -2239,7 +2245,9 @@ double compute_dt(const Param& param, Variables& var)
                 // The loop only closes when the fluid coupling READS the element stress; with
                 // control.compaction_ps_from_ref = true (default) P_s comes from the analytic lithostat, which
                 // cuts the loop -- so this clamp is only armed when the flag is false.
-                if (!param.control.compaction_ps_from_ref) {
+                // compaction_yp_pair: the divq->stress->pf exchange is the pair's IMPLICIT 2x2 --
+                // energy-decaying, no per-step gain to gate; the clamp would only throttle dt.
+                if (!param.control.compaction_ps_from_ref && !param.control.compaction_yp_pair) {
                     constexpr double CF_PE_GAIN = 0.25;   // safety factor on the loop gain
                     const double zeta = cf_compaction_viscosity(phi, (*var.viscosity)[e],
                                                                  param.mat.compaction_viscosity_ratio,
@@ -2554,15 +2562,27 @@ void compute_mass(const Param &param, const Variables &var,
             var.mat->elastic_moduli(e,bulk,shear);
             double rho;
 
+            // Undrained split (control.compaction_undrained): the pf co-update stiffens the volumetric
+            // response to the UNDRAINED modulus K_u = K + M (M = 1/S_f, Biot modulus), so the
+            // quasi-static pseudo-mass must be built from K_u (FLAC's apparent-modulus rule,
+            // Itasca FLAC3D theory docs, fluid-mechanical interaction) or
+            // the explicit mechanics loses its CFL margin exactly where the coupling is strong.
+            // Only the inertial pseudo-density below uses K_u; the thermal/hydraulic/Young
+            // masses keep the drained K.
+            double bulkm_u = bulk;
+            if (param.control.is_compaction_flow() && param.control.compaction_undrained)
+                bulkm_u += 1.0 / cf_storage((*var.porosity)[e],
+                                             cf_beta_f(param), bulkm_u);
+
             if (param.control.is_quasi_static) {
                 if (param.control.use_global_velocity_scaling) {
                     const double speed = std::min(pseudo_speed_ATP,
                                                   std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)));
-                    rho = bulk / (speed * speed);
+                    rho = bulkm_u / (speed * speed);
                 } else {
                     // strain-based scaling (strain_inert > 0): the P-wave modulus K + 4G/3
                     const double modulus = param.control.strain_inert > 0
-                        ? bulk + 4.0/3.0 * shear : bulk;
+                        ? bulkm_u + 4.0/3.0 * shear : bulkm_u;
                     rho = modulus / (pseudo_speed * pseudo_speed);
                     // Reynolds limiter: cap rho_inert so Re <= xReyn (shared with compute_dt)
                     if (rho_cap > 0) rho = std::min(rho, rho_cap);
