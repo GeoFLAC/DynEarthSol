@@ -428,8 +428,8 @@ static void declare_parameters(opt::Registry &cfg,
          "markers follow every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
          "each step the temperature that a remesh gives it. Needs mesh.remeshing_option 1 or "
          "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "
-         "elements; not available with hydraulic diffusion, the viscous rheology, an elastic foundation, "
-         "mesh.remesh_bottom_material or MPI.")
+         "elements; not available with hydraulic diffusion, compaction flow, the viscous rheology, an elastic "
+         "foundation, mesh.remesh_bottom_material or MPI.")
 
         ("mesh.conservative_plstrain_remap", opt::value<bool>(&p.mesh.conservative_plstrain_remap)->default_value(false),
          "Experimental overlap-weighted transfer of accumulated plastic strain as a cell average. "
@@ -870,7 +870,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability, 3 compaction flow. "
          "Model 3 gives each element a fluid pressure (output field 'fluid pressure') beside its porosity, "
          "from the start that ic.porosity_option and ic.pore_pressure_option set. Known limit: the fluid "
-         "does not move and does not load the solid. "
+         "does not move and does not load the solid. It requires mat.biot_coeff = 1 "
+         "without mat.bulk_modulus_s, and a rheology without plasticity. It does not support MPI, "
+         "control.has_PT, control.has_hydraulic_diffusion, control.fluid_mass_option = 1, "
+         "control.has_highpass_damping or mesh.force_balanced_stress_remap. "
          "Models 1 and 2 retain elastic water storage, and with them initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
@@ -3040,8 +3043,27 @@ static void read_pore_properties(const opt::Registry &vm, Param &p, const char *
 }
 
 // control.porosity_evolution_option = 3
-static void check_compaction_flow(const Param &p)
+static void check_compaction_flow(const opt::Registry &vm, const Param &p)
 {
+    const struct { bool used; const char *what, *why; } refused[] = {
+        {p.control.has_PT, "control.has_PT", "the fluid moves in the explicit step, which PT replaces"},
+        {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion",
+         "the nodal pore pressure of the Biot model would load the solid a second time"},
+        {p.control.fluid_mass_option != 0, "control.fluid_mass_option = 1", "it is a content of the Biot model"},
+        {p.control.has_highpass_damping, "control.has_highpass_damping",
+         "it would damp the velocity of the mixture, not of the solid"},
+        {p.mesh.force_balanced_stress_remap, "mesh.force_balanced_stress_remap",
+         "its force balance has no fluid pressure"},
+        {(p.mat.rheol_type & MatProps::rh_plastic) != 0, "a plastic mat.rheology_type",
+         "the yield limits would not read the fluid pressure"},
+        {vm.count("mat.bulk_modulus_s") != 0 ||
+             std::any_of(p.mat.biot_coeff.begin(), p.mat.biot_coeff.end(), [](double a) { return a != 1; }),
+         "mat.biot_coeff other than 1 or mat.bulk_modulus_s", "its grains are incompressible"}};
+    for (const auto &option : refused)
+        if (option.used)
+            die_error(EXIT_CONFIG_VALUE, "Compaction flow (control.porosity_evolution_option = 3) does not "
+                      "support ", option.what, ": ", option.why, ".");
+
     for (double value : {p.mat.fluid_rho0, p.mat.fluid_visc, p.mat.fluid_bulk_modulus})
         if (!(value > 0 && std::isfinite(value)))
             die(EXIT_CONFIG_VALUE, "Compaction flow requires positive finite mat.fluid_rho0, mat.fluid_visc and "
@@ -3801,6 +3823,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 // The pore pressure and the pore volume of the rock that enters are not defined, and
                 // HydraulicStep::surface_exchange() would count that rock as sediment.
                 {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion = no"},
+                // Nor are they with compaction flow.
+                {p.control.is_compaction_flow(), "another control.porosity_evolution_option than 3"},
             };
             for (const auto &condition : conditions)
                 if (condition.conflict)
@@ -4413,7 +4437,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         read_pore_properties(vm, p, nmat_key);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
-        if (p.control.is_compaction_flow()) check_compaction_flow(p);
+        if (p.control.is_compaction_flow()) check_compaction_flow(vm, p);
         read_strength_coupling(vm, p, nmat_key);
         resolve_hydraulic_materials(vm, p, nmat_key, has_reference_porosity);
 
