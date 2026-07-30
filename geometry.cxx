@@ -2049,6 +2049,7 @@ double compute_dt(const Param& param, Variables& var)
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
     double dt_cf_pe = std::numeric_limits<double>::max(); // compaction-flow poroelastic-coupling limit
+    double dt_tadv = std::numeric_limits<double>::max();   // compaction-flow thermal-advection Courant (GLOBAL dt)
     double minl = std::numeric_limits<double>::max();
     // rheology_type = viscous: its stress 2*eta*edot has no elastic bound, so the pseudo-mass
     // Courant dt does not cover it -- dt_viscous does, from these two element minima.
@@ -2077,12 +2078,12 @@ double compute_dt(const Param& param, Variables& var)
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2246,6 +2247,30 @@ double compute_dt(const Param& param, Variables& var)
                     if (adphi > 0.0)
                         dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
                                           * param.ic.porosity_blob_background / adphi);
+                }
+
+                // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): Courant
+                // bound on the heat-capacity-weighted melt advection speed
+                //   v_T = (rho_f*cp_f / rho_c_mix) * |q_e|.
+                // Bounds the once-per-MECHANICAL-step temperature update, so it clamps
+                // the GLOBAL dt (non-subcyclable, same class as dt_diffusion). A guard
+                // rail -- non-binding in every current regime (~30 yr vs mechanical
+                // ~0.01 yr at chimney vigor). q_e = nodal-average darcy_flux (lagged one
+                // step, like divq above).
+                if (param.control.compaction_thermal_advection) {
+                    double q2 = 0.0;
+                    #pragma acc loop seq
+                    for (int d = 0; d < NDIMS; ++d) {
+                        double qd = 0.0;
+                        for (int i = 0; i < NODES_PER_ELEM; ++i)
+                            qd += (*var.darcy_flux)[(*var.connectivity)[e][i]][d];
+                        qd /= NODES_PER_ELEM;
+                        q2 += qd * qd;
+                    }
+                    const double v_T = cf_rho_f(param) * cf_cp_f(param)
+                                     * std::sqrt(q2) / var.mat->rhocp_mix(e);
+                    if (v_T > 0.0)
+                        dt_tadv = std::min(dt_tadv, 0.5 * minh / v_T);
                 }
 
                 // Poroelastic-coupling stability limit (INCREMENTAL rheologies only; the pure
@@ -2506,7 +2531,7 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_global = hydro_diffusivity > 0
         ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff, dt_cf_pe,
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff, dt_cf_pe, dt_tadv,
                           dt_viscous}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
@@ -2614,8 +2639,10 @@ void compute_mass(const Param &param, const Variables &var,
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
+            // rhocp_mix == vol_heat_capacity(e) exactly unless compaction_thermal_advection is armed
+            // (then the phi-weighted mixture -- doc/dev/compaction-flow-thermal.md).
             const double tm = has_temperature_transport(param)
-                ? var.mat->vol_heat_capacity(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
+                ? var.mat->rhocp_mix(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
             if (hydraulic) {
                 if (hydraulic_element(*var.mat, e)) {
                     const double storage = hydraulic_storage(param, *var.mat, e);

@@ -138,7 +138,10 @@ struct ShearHeatReport {
 };
 
 void accumulate_shear_heat(const Variables &var, ShearHeatReport &report);
-void update_temperature(const Param &param, const Variables &var,
+// returns the max cell Peclet of the melt-borne-heat term this step (0 when
+// control.compaction_thermal_advection is off) -- the caller stores it in var.cf_pe_max
+// for the .compaction health column.
+double update_temperature(const Param &param, const Variables &var,
     double_vec &temperature, elem_cache& tmp_result);
 // Check shared Dirichlet nodes. Set their temperatures only when a field is supplied.
 void validate_temperature_bcs(const Param &param, const Variables &var, double_vec *temperature = nullptr);

@@ -1886,7 +1886,12 @@ int main(int argc, const char* argv[])
         }
 
         if (has_temperature_transport(param) && !finite_density)
-            update_temperature(param, var, *var.temperature, *var.tmp_result);
+            // RUNNING max since the last output frame (reset by the .compaction writer): an
+            // instantaneous per-frame sample would miss between-frame excursions, and the
+            // startup transient is exactly such an excursion (Pe -> 2163 measured).
+            var.cf_pe_max = std::max(var.cf_pe_max,
+                                      update_temperature(param, var, *var.temperature,
+                                                         *var.tmp_result));
         hydraulic_step.begin(param,var);
         const bool current_pressure = finite_density && !param.control.has_PT;
 

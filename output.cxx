@@ -479,6 +479,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "lim_hf_cap", 8, n_hf_cap);
     cf_int(row, "lim_bulk_yield", 8, var.cf_nyield);
     cf_real(row, "res_dc_h_min", 10, 4, dc_h_min);
+    cf_real(row, "res_pe_fmax", 10, 4, var.cf_pe_max);
     row.header += '\n';
     row.line += '\n';
 
@@ -804,6 +805,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     write_info(var, dt);
     if (param_.control.is_compaction_flow())
         write_cf_budget(var, dt);
+        // pe_max is a max-since-last-frame accumulator (see dynearthsol.cxx); the frame
+        // boundary is here, so clear it now that the value has been recorded.
+        const_cast<Variables&>(var).cf_pe_max = 0.0;
 
     // if(dt / YEAR2SEC > 0.001)
     {

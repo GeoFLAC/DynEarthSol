@@ -814,7 +814,15 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
 
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
-    #pragma omp parallel for default(none) \
+    // schedule(dynamic): per-element cost here varies by an order of magnitude and the
+    // expensive elements are SPATIALLY CLUSTERED (yield/dilation patches), so the default
+    // static split hands one thread a chunk of Newton solves while the others idle at the
+    // closing barrier -- measured as the dominant barrier wait of the whole step. The cheap
+    // path is a closed form; the expensive one is decomp_pe_solve (Newton, <=40 its) plus,
+    // for dilating elements, dilat_pair_solve (bisection that re-runs that Newton per probe)
+    // and plastic_props (tan/sin). Bit-exact: the only reductions are an int count and a max,
+    // both order-independent, and every other write is per-element.
+    #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, dilat, dil_W) \
         reduction(+:ny_clamp) reduction(max:deps_max)

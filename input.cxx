@@ -2052,6 +2052,20 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
          "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
          "0.25-0.35). Default 0.30.\n")
+        ("control.compaction_thermal_advection", opt::value<bool>(&p.control.compaction_thermal_advection)->default_value(false),
+         "Compaction flow MELT-BORNE HEAT TRANSPORT (doc/dev/compaction-flow-thermal.md): add the mesh-frame "
+         "advection source -rho_f*cp_f*(q . grad T) to the energy equation (the melt moves relative to "
+         "the Lagrangian mesh with the Darcy flux q and carries sensible heat the mesh frame does not "
+         "see), switch the thermal mass and conductivity to the phi-weighted mixtures "
+         "rho_c = (1-phi)*rho_s*cp_s + phi*rho_f*cp_f and k = (1-phi)*k_s + phi*k_f, and arm a global-dt "
+         "Courant guard on the effective thermal-advection speed v_T = (rho_f*cp_f/rho_c)*|q| plus a "
+         "cell-Peclet warning (centered scheme; Pe_h = v_T*h/kappa > 2 flags under-diffused advection). "
+         "Single-temperature (local thermal equilibrium); SENSIBLE heat only. "
+         "Requires porosity_evolution_option = 3 and "
+         "has_thermal_diffusion. Default false (off, bit-exact).\n")
+        ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(0.56),
+         "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of compaction_thermal_advection. "
+         "Default 0.56 (liquid water); basaltic melt ~1.5.\n")
         ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
          "Undrained split of the compaction-flow coupling (Stage-2 stabilization, the explicit-FLAC "
          "architecture): pf co-updates with the mechanical volumetric strain once per step "
@@ -3383,6 +3397,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.is_compaction_flow()) {
             one_value("mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus);
             one_value("mat.fluid_visc", p.mat.fluid_visc);
+            one_value("mat.fluid_heat_capacity", p.mat.fluid_heat_capacity);
             one_value("mat.hydraulic_perm", p.mat.hydraulic_perm);
             one_value("mat.permeability_exponent", p.mat.permeability_exponent);
         }
@@ -3697,6 +3712,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 if ( p.mat.dilatancy_porosity_limit <= 0.0 || p.mat.dilatancy_porosity_limit > 1.0 ) {
                     std::cerr << "Error: mat.dilatancy_porosity_limit must be in (0, 1]; got "
                               << p.mat.dilatancy_porosity_limit << ".\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+            }
+            if ( p.control.compaction_thermal_advection ) {
+                if ( !p.control.has_thermal_diffusion ) {
+                    std::cerr << "Error: control.compaction_thermal_advection requires "
+                              << "control.has_thermal_diffusion (the advection source is "
+                              << "assembled inside the temperature update).\n";
+                    std::exit(1);
+                }
+                if ( cf_cp_f(p) <= 0.0 || p.mat.fluid_conductivity <= 0.0 ) {
+                    std::cerr << "Error: mat.fluid_heat_capacity and mat.fluid_conductivity must be > 0; got "
+                              << cf_cp_f(p) << ", " << p.mat.fluid_conductivity << ".\n";
                     die(EXIT_CONFIG_VALUE);
                 }
             }

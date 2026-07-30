@@ -208,6 +208,8 @@ public:
     double vol_heat_capacity(int e) const;
     #pragma acc routine seq
     double k(int e) const;
+    #pragma acc routine seq
+    double rhocp_mix(int e) const;   // mixture volumetric heat capacity [J/m^3/K]
 
     // hydraulic parameter function
     #pragma acc routine seq
@@ -575,6 +577,12 @@ private:
     bool has_hydraulic_diffusion;   // rho_eff() is the saturated hydraulic_bulk_density
     double porosity_weakening;
     double melt_rho;
+
+    // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): phi-weighted mixture
+    // thermal properties. k(e) returns the mixture when armed; rhocp_mix(e) is the mixture
+    // volumetric heat capacity (== rho(e)*cp(e) exactly when off -- bit-exact gating).
+    bool   cf_thermal_adv;
+    double cf_cp_f, fluid_conductivity;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

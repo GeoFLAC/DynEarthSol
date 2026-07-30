@@ -54,6 +54,8 @@ inline double cf_beta_f(const Param& p) { return 1.0 / p.mat.fluid_bulk_modulus[
 #pragma acc routine seq
 inline double cf_eta_f(const Param& p)  { return p.mat.fluid_visc[0]; }
 #pragma acc routine seq
+inline double cf_cp_f(const Param& p)   { return p.mat.fluid_heat_capacity[0]; }
+#pragma acc routine seq
 inline double cf_perm0(const Param& p)  { return p.mat.hydraulic_perm[0]; }
 #pragma acc routine seq
 inline double cf_n_perm(const Param& p) { return p.mat.permeability_exponent[0]; }

@@ -439,6 +439,15 @@ struct Control {
                                     // the mechanical strain into pf -- enabling both double-counts;
                                     // input.cxx enforces exclusivity). The flow substep keeps the
                                     // plain storage S_f. default false (off, bit-exact).
+    bool   compaction_thermal_advection;   // melt-borne heat transport (doc/dev/compaction-flow-thermal.md,
+                                    // Stage 1): adds the mesh-frame advection source
+                                    // -rho_f*cp_f*(q . grad T) to the energy equation
+                                    // (update_temperature), switches tmass and k(e) to the
+                                    // phi-weighted mixture rho*cp and k, and arms the global-dt
+                                    // Courant guard on v_T = (rho_f cp_f/rho_c_mix)|q| plus the
+                                    // cell-Peclet warning (Pe_h > 2). Single-temperature LTE;
+                                    // SENSIBLE heat only.
+                                    // Default false (bit-exact off).
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -1023,6 +1032,8 @@ struct Mat {
                                     // hardening by construction).
     double dilatancy_porosity_limit;   // critical-state / disaggregation porosity for the D_eff ramp
                                     // (Keller 2013 disaggregation range 0.25-0.35). Default 0.30.
+    double fluid_conductivity;      // fluid thermal conductivity [W/m/K] (water 0.56; basaltic
+                                    // melt ~1.5). Mixture k = (1-phi)k_s + phi k_f. Default 0.56.
     double porosity_background_relax;        // relaxation RATE [1/s] pulling near-surface phi toward the background
                                     // phi0 within 10*delta_c_bg of the surface: dphi/dt=-rate*taper^2*(phi-phi0),
                                     // so the per-step change scales with dt (dt-independent timescale). 0 = off.
@@ -1477,6 +1488,7 @@ struct Variables {
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
     int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
+    double cf_pe_max;   // max cell Peclet of the melt-borne-heat advection term this step
                          // (control.compaction_thermal_advection): Pe_h = rho_f*cp_f*|q|*h/k_mix. Beyond
                          // ~2 the centered Galerkin form is under-diffused. Written to the
                          // .compaction log as pe_max -- a per-frame health column like n_hf_cap /

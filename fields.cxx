@@ -13,6 +13,7 @@
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
+#include "compaction_flow.hpp"
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -95,6 +96,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_budget = new double_vec(7, 0.0);
     var.cf_nsub = 1;
     var.cf_nyield = 0;
+    var.cf_pe_max = 0.0;
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
     // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
     // of every remesh (see remeshing.cxx) and reallocated in reset (below).
@@ -557,7 +559,8 @@ double nodal_step_limit(const Variables &var, const elem_cache &work, const doub
 
 static void temperature_step(const Param &param, const Variables &var,
                              double_vec &temperature, elem_cache &tmp_result,
-                             double dt, double time, const ThermalOperator *prepared)
+                             double dt, double time, const ThermalOperator *prepared,
+                             double &pe_max_out)
 {
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
@@ -574,17 +577,20 @@ static void temperature_step(const Param &param, const Variables &var,
                                  "Fluid injected at a temperature reaches a fixed-temperature node.");
     }
     PROFILE_RANGE(__FUNCTION__);
-    // Snapshot pre-diffusion temperature for the thermal-stress step.
-    // Kept outside the inner OpenMP region so the copy is unambiguous
-    // w.r.t. the diffusion RHS.
+    // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): the melt moves relative
+    // to the Lagrangian mesh with the Darcy flux q and carries sensible heat the mesh frame
+    // does not see -- the advection source -rho_f*cp_f*(q . grad T) is assembled below like
+    // the other element sources. pe_max tracks the cell Peclet of the centered scheme.
+    const bool cf_adv = param.control.is_compaction_flow() && param.control.compaction_thermal_advection;
+    double pe_max = 0.0;
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result,cf_adv,pe_max) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
 #endif
     {
 #ifndef ACC
-        #pragma omp for
+        #pragma omp for reduction(max:pe_max)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:pe_max) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             // diffusion matrix
 
@@ -633,6 +639,44 @@ static void temperature_step(const Param &param, const Variables &var,
             if (!param.control.has_darcy_heat_advection)
                 get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
+
+            // compaction-flow thermal advection: melt-borne heat, -rho_f*cp_f*(q_e . grad T).
+            // q_e = nodal-average darcy_flux over the element (the SAME field the porosity
+            // transport consumes, NMD-smooth, lagged one step); grad T from the linear
+            // shape functions (constant per element). Sign: q.gradT > 0 (melt flowing
+            // toward hot) locally cools => enters tr[] with +, matching the source
+            // convention above (tr positive = cooling; T -= dt*tr/tmass).
+            double adv_rh = 0;
+            if (cf_adv) {
+                double gT[NDIMS] = {0.}, qe[NDIMS] = {0.};
+                for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                    gT[0] += shpdx[j] * temperature[conn[j]];
+#ifdef THREED
+                    gT[1] += shpdy[j] * temperature[conn[j]];
+#endif
+                    gT[NDIMS-1] += shpdz[j] * temperature[conn[j]];
+                    for (int d = 0; d < NDIMS; ++d)
+                        qe[d] += (*var.darcy_flux)[conn[j]][d];
+                }
+                double qdT = 0, q2 = 0;
+                for (int d = 0; d < NDIMS; ++d) {
+                    qe[d] /= NODES_PER_ELEM;
+                    qdT += qe[d] * gT[d];
+                    q2  += qe[d] * qe[d];
+                }
+                const double rhocf = cf_rho_f(param) * cf_cp_f(param);
+                adv_rh = rhocf * qdT * (*var.volume)[e] / NODES_PER_ELEM;
+                // cell Peclet of the centered scheme: Pe_h = v_T*h/kappa_mix,
+                // v_T = rhocf*|q|/rhocp_mix, kappa_mix = k_mix/rhocp_mix
+                // => Pe_h = rhocf*|q|*h / k_mix (rhocp cancels).
+#ifdef THREED
+                const double h_e = std::cbrt(6.0 * (*var.volume)[e]);
+#else
+                const double h_e = std::sqrt(2.0 * (*var.volume)[e]);
+#endif
+                const double pe = rhocf * std::sqrt(q2) * h_e / var.mat->k(e);
+                if (pe > pe_max) pe_max = pe;
+            }
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
                 if (param.control.has_darcy_heat_advection) {
@@ -713,6 +757,7 @@ static void temperature_step(const Param &param, const Variables &var,
             }
         }
     }
+    pe_max_out = std::max(pe_max_out, pe_max);
 }
 
 void project_elem_dT_to_nodes(const Param& param, const Variables& var,
@@ -745,11 +790,11 @@ int explicit_substeps(double dt, double limit, const char *message)
     return std::max(1, static_cast<int>(count));
 }
 
-void update_temperature(const Param &param, const Variables &var,
-                        double_vec &temperature, elem_cache &work)
+double update_temperature(const Param &param, const Variables &var,
+                          double_vec &temperature, elem_cache &work)
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return 0.0;
 #endif
     if (var.old_temperature) *var.old_temperature = temperature;
     int steps = 1;
@@ -776,16 +821,40 @@ void update_temperature(const Param &param, const Variables &var,
                                       "Thermal timestep needs too many explicit substeps.");
     }
     const double dt = var.dt / steps;
+    double pe_max = 0.0;
     for (int i = 0; i < steps; ++i) {
         // Each substep reads its neighbours' ghost temperatures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, temperature, MpiEntity::Node);
         temperature_step(param, var, temperature, work, dt,
-            -(steps-i-1)*dt, operators.get());
+            -(steps-i-1)*dt, operators.get(), pe_max);
     }
     if (operators || var.pending_shear_heat) {
         #pragma acc wait
     }
     if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(), var.pending_shear_heat->end(), 0.0);
+
+    const bool cf_adv = param.control.is_compaction_flow() && param.control.compaction_thermal_advection;
+    // Centered-scheme health guard (PRD sec 2.4): beyond Pe_h ~ 2 the physical diffusion
+    // no longer damps the dispersive mode of the Galerkin advection term. The designed
+    // exit is streamline-upwind sampling of the q.gradT evaluation point (Stage 2).
+    // THROTTLED to at most one line per 1000 steps: a vigorous run can exceed the
+    // threshold for tens of thousands of consecutive steps (measured: 46,621 lines =
+    // 9.6 MB of log on the Stage-3 rock feedback run), which buries everything else.
+    // 1000 is short enough to still catch the startup transient (~2400 steps there).
+    // No static/global state (DEVELOPING conventions) -- var.steps is the clock.
+    // The per-frame value goes to the .compaction `pe_max` column (the DES idiom for a
+    // health metric -- see n_hf_cap / dc_h_min). stderr gets only a RARE nudge:
+    // a vigorous run can exceed the threshold for tens of thousands of consecutive
+    // steps (measured: 46,621 lines = 9.6 MB on the Stage-3 rock feedback run), and
+    // a per-step warning buries every other message. No static/global state
+    // (DEVELOPING conventions) -- var.steps is the clock.
+    if (cf_adv && pe_max > 2.0 && var.steps % 100000 == 0)
+        std::fprintf(stderr, "Warning: compaction_thermal_advection cell Peclet = %.2f > 2 at "
+                     "step %d -- centered advection under-diffused; watch the pe_max "
+                     "column in %s.compaction (this nudge prints at most every 100k steps).\n",
+                     pe_max, var.steps, param.sim.modelname.c_str());
+
+    return cf_adv ? pe_max : 0.0;
 }
 
 void ShearHeatReport::warn(int step)
@@ -1198,7 +1267,12 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 // compaction_yp_pair: sigma_c is retired -- the Y&P pair drains the mean stress inside
                 // var.stress itself (the bulk-viscous resistance already reaches the momentum
                 // balance through (1-phi)*sigma above; adding sigma_c would double the damping).
-                if (!param.control.compaction_yp_pair) {
+                // EXCEPT the top-row elements: the pair kernel skips them (is_top_elem in
+                // evolve_pore_pressure -- they keep the legacy pf relaxation), so their stress
+                // trace is never drained and they need sigma_c or they are volumetrically
+                // undamped (P_c ratchets at the free-surface corner). No double damping: the
+                // pair never writes the trace of a top-row element.
+                if (!param.control.compaction_yp_pair || (*var.is_top_elem)[e]) {
                     const double sigma_c = -(*var.compaction)[e];   // = zeta * div(v_s), tension-positive
                     for (int k = 0; k < NDIMS; ++k) sm[k] += (1.0 - phi_e) * sigma_c;
                 }

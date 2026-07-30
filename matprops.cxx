@@ -781,6 +781,9 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     has_hydraulic_diffusion = p.control.has_hydraulic_diffusion;
     porosity_weakening = p.mat.porosity_weakening;
     melt_rho = cf_rho_f(p);
+    cf_thermal_adv = p.control.is_compaction_flow() && p.control.compaction_thermal_advection;
+    cf_cp_f = ::cf_cp_f(p);
+    fluid_conductivity = p.mat.fluid_conductivity;
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
     grain_compressibility = p.mat.grain_compressibility;
     // Finite-density transport requires one common fluid. Keep uniform
@@ -2094,7 +2097,26 @@ double MatProps::cp(int e) const
 
 double MatProps::k(int e) const
 {
+    // compaction-flow thermal advection: phi-weighted mixture conductivity (parallel bound).
+    // Gated so flag-off runs stay bit-exact.
+    if (cf_thermal_adv) {
+        const double phi = (*porosity)[e];
+        return (1.0 - phi) * arithmetic_mean(therm_cond, elemmarkers[e]) + phi * fluid_conductivity;
+    }
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_K];
+}
+
+// Mixture volumetric heat capacity for the thermal mass and the melt-advection
+// speed (doc/dev/compaction-flow-thermal.md). Reduces EXACTLY to vol_heat_capacity(e)
+// when compaction_thermal_advection is off (bit-exact gating; compute_mass consumes this
+// unconditionally).
+double MatProps::rhocp_mix(int e) const
+{
+    if (cf_thermal_adv) {
+        const double phi = (*porosity)[e];
+        return (1.0 - phi) * rho(e) * cp(e) + phi * melt_rho * cf_cp_f;
+    }
+    return vol_heat_capacity(e);
 }
 
 // hydraulic parameters
