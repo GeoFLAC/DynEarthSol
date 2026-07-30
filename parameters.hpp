@@ -386,18 +386,25 @@ struct Control {
                                     // (default 1; guarded by compaction_pt_tol when > 1)
     bool   compaction_ps_from_ref;         // source of the solid pressure P_s the FLUID coupling reads (pf_target,
                                     // P_c clamp, hydrofracture cap): true = the K-free analytic reference
-                                    // lithostat var.ref_pressure_e (default); false = the live element stress
-                                    // trace -trace(stress)/NDIMS. false arms the dt_cf_pe poroelastic-
-                                    // coupling clamp in compute_dt. See the rationale block in compaction_flow.hpp.
-    bool   compaction_divq_smooth;         // NMD-smooth div(q) (the pf/eigenstrain source) each pass. Default
-                                    // true (required for the wave benchmarks: kills the volumetric
-                                    // checkerboard). COSTS accuracy: smearing the per-step increment adds
-                                    // numerical diffusion D_num ~ c*h^2/dt -- a fixed ~O(30%) of D_h at
+                                    // lithostat var.ref_pressure_e; false = the live element stress trace
+                                    // -trace(stress)/NDIMS (arms the dt_cf_pe clamp in compute_dt).
+                                    // DERIVED since 2026-07-29 (retirement audit): = !compaction_yp_pair, set in
+                                    // input.cxx -- no cfg control (the deprecated option is a no-op stub).
+                                    // Bit-exact for every validated cfg family; A/B on the one changing
+                                    // family (archived viscous-trace): analysis script 44.
+    bool   compaction_divq_smooth;         // NMD-smooth div(q) (the pf/eigenstrain source) each pass. HARDWIRED
+                                    // true since 2026-07-29 (retirement audit; zero off-users, off-mode
+                                    // grows the checkerboard in every regime -- analysis script 45); cfg
+                                    // option is a no-op stub. Required for the wave benchmarks: kills the
+                                    // volumetric checkerboard. COSTS accuracy: smearing the per-step
+                                    // increment adds numerical diffusion D_num ~ c*h^2/dt, ~O(30%) of D_h at
                                     // the CFL-0.5 pf step (T1.5 measured +8% L2 vs erf). Disable for
                                     // quiet-column analytic diffusion tests.
     bool   compaction_coeff_smooth;        // smooth the phi-dependent flux coefficients k(phi), S_f(phi) with a
                                     // global NMD-smoothed phi (kills the checkerboard GENERATOR without
-                                    // touching the transported/conserved porosity).
+                                    // touching the transported/conserved porosity). HARDWIRED true
+                                    // since 2026-07-29 (retirement audit; zero off-users, off-mode strictly
+                                    // degrading -- analysis script 45); cfg option is a no-op stub.
     double compaction_fixed_stress;        // FIXED-STRESS split coupling (Stage-1 of the trace-stabilization
                                     // PRD, doc/dev/compaction-flow-yp-pair.md). c > 0 turns on
                                     // (a) the stabilized storage S_eff = S_f + c*alpha^2/K in the pf

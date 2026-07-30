@@ -1012,18 +1012,21 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction-flow clamp on the per-step melt-migration eigenstrain |dv_fluid| = |div(q)*dt| applied to "
          "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
          "a runaway volumetric strain. Default 1e-3.\n")
-        ("control.compaction_substep_max", opt::value<int>(&p.control.compaction_substep_max)->default_value(0),
+        ("control.compaction_substep_max", opt::value<int>(&p.control.compaction_substep_max)->default_value(2000),
          "Compaction flow SUBCYCLING: pore-pressure/porosity subcycles per mechanical step. "
-         "0 (default) = AUTO: the pf-diffusion CFL (dt_compaction) never clamps the GLOBAL dt -- the global "
+         "0 = UNCAPPED auto: the pf-diffusion CFL (dt_compaction) never clamps the GLOBAL dt -- the global "
          "dt is set by the other limiters (Maxwell/elastic/advection/diffusion) and the compaction-flow system "
          "subcycles nsub = ceil(dt/(0.9*dt_compaction)) times, i.e. the count adapts each step to the ratio "
          "of the mechanical dt to the pf CFL. The total number of pf substeps over a run is fixed by "
          "dt_compaction alone, so auto costs no more compaction-flow work than any cap -- it only removes redundant "
-         "mechanical steps. "
+         "mechanical steps. WARNING: uncapped auto is a PROVEN detonator at extreme ratios "
+         "(R = 50 chimney, 2026-07-29: ~42,000 substeps/step at startup -> NaN at step 10 -- the "
+         "frozen-solid operator splitting breaks long before that). "
          "1 = legacy behavior, dt_compaction clamps the global dt (no subcycling). "
          ">1 = auto with a CAP: the global dt may grow only up to compaction_substep_max*dt_compaction and "
-         "nsub <= compaction_substep_max; use to dial back if a config destabilizes at the larger "
-         "mechanical dt. During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
+         "nsub <= compaction_substep_max; the DEFAULT is 2000 (validated on the R = 50 chimney series; "
+         "clamps dt instead of skipping work, so the cap costs nothing when it never binds). "
+         "During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
          "frozen (operator splitting; valid when dt_compaction << the solid timescale) and the solid melt "
          "eigenstrain uses the subcycle-time-averaged div(q).\n");
 
@@ -2003,16 +2006,6 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction-flow porosity lower clamp in the porosity-evolution update. Default 0.\n")
         ("mat.porosity_max", opt::value<double>(&p.mat.porosity_max)->default_value(1.0),
          "Compaction-flow porosity upper clamp in the porosity-evolution update. Default 1.\n")
-        ("control.compaction_ps_from_ref", opt::value<bool>(&p.control.compaction_ps_from_ref)->default_value(true),
-         "Compaction flow: source of the solid pressure P_s that the FLUID coupling reads (pf_target baseline, "
-         "the P_c compaction-pressure clamp, and the plastic hydrofracture cap). true (default): P_s = the "
-         "K-free analytic reference lithostat (var.ref_pressure_e = ref_pressure(topo.zeff(centroid))) -- "
-         "noise-free and, for every rheology, severs the divq->eigenstrain->stress->pf->divq feedback loop. "
-         "false: P_s = the live element stress trace -trace(stress)/NDIMS, which re-arms that loop (and the "
-         "dt_cf_pe global-dt clamp in compute_dt); for viscous it injects K-amplified grid noise and for "
-         "maxwell/EVP the permanent elastic-memory imprints -- both cost a large dt penalty (measured 24-59x "
-         "at compaction_viscosity_ratio=1, vanishing by compaction_viscosity_ratio~1e3). Keep true unless deliberately studying the stress-"
-         "trace coupling. See the rationale block in twophase.hpp.\n")
         ("control.compaction_fixed_stress", opt::value<double>(&p.control.compaction_fixed_stress)->default_value(0.0),
          "Fixed-stress split coupling of pf to the solid stress (Stage-1 stabilization, see "
          "doc/dev/compaction-flow-yp-pair.md). c > 0 enables (a) the stabilized storage "
@@ -2086,20 +2079,6 @@ static void declare_parameters(opt::Registry &cfg,
          "instead of accumulating; melt LEAVING a top element (div(q) > 0) is untouched. A genuine sink "
          "(intended non-conservation, logged by the melt budget). 1 = full extraction (default), 0 = off "
          "(melt piles up against the lid).\n")
-        ("control.compaction_divq_smooth", opt::value<bool>(&p.control.compaction_divq_smooth)->default_value(true),
-         "Compaction flow: NMD-smooth div(q) (the pf/eigenstrain source) each pass. Default yes -- required "
-         "for wave/free-surface runs (kills the volumetric checkerboard the raw element gradient "
-         "carries). COSTS accuracy: smearing the per-step increment adds numerical diffusion "
-         "D_num ~ c*h^2/dt (a fixed ~O(30%) of D_h at the CFL-0.5 pf step; measured +8% L2 vs the erf "
-         "solution). Set no for quiet-column analytic diffusion benchmarks (T1.5).\n")
-        ("control.compaction_coeff_smooth", opt::value<bool>(&p.control.compaction_coeff_smooth)->default_value(true),
-         "Compaction flow: evaluate the phi-dependent flux coefficients k(phi)=perm0*(phi-phi_c)^n and "
-         "S_f(phi)=phi*beta_f+(1-phi)/K from a GLOBAL NMD-smoothed copy of phi, not the raw element field. "
-         "This removes the grid-scale (checkerboard) GENERATOR -- raw phi in k,S_f re-injects the Nyquist "
-         "mode every step -- without smoothing (diffusing) the transported/conserved porosity itself. "
-         "Edge-free (global), so it cannot relocate the oscillation. No-op for uniform phi (analytic "
-         "gates unaffected); costs one NMD pass per compaction-flow subcycle (~10% wall on subcycled runs). "
-         "Default yes; set no to run the raw-coefficient scheme (e.g. the pinned T0 tiny gate).\n")
         ("mat.porosity_hyperdiffusion", opt::value<double>(&p.mat.porosity_hyperdiffusion)->default_value(1e-12),
          "Compaction flow GLOBAL real Laplacian diffusion RATE [1/s] on phi among elements: dphi/dt = "
          "kappa*(S-I)phi, i.e. phi += kappa*dt*(S(phi)-phi), where S is one NMD (element-node-element, "
@@ -3541,6 +3520,23 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                       "cannot be both true (independent pore-pressure systems; pf would be double-counted "
                       "in the stress update).");
         }
+        // porosity_blob_radius silently does nothing without the Gaussian profile (the default
+        // blob is the RK4 solitary-wave shape whose width is set by delta_c) -- a trap the
+        // 2026-07-29 functional matrix caught; say so instead of ignoring the cfg's intent.
+        if ( p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian
+             && !vm.defaulted("ic.porosity_blob_radius") )
+            std::cout << "Note: ic.porosity_blob_radius is only read by the GAUSSIAN profile "
+                      << "(ic.porosity_blob_gaussian = yes); the default solitary-wave blob's "
+                      << "width is set by the compaction length delta_c -- the radius "
+                      << "value is ignored.\n";
+        // Retired-option derivations (2026-07-29): these Param fields no longer have a po
+        // binding, so set them UNCONDITIONALLY (compaction flow-off runs must not carry uninitialized
+        // bools even if today's kernels only read them under compaction flow-on). Rationale + the
+        // deprecation warnings live in the compaction-flow block below.
+        p.control.compaction_ps_from_ref = !p.control.compaction_yp_pair;
+        p.control.compaction_divq_smooth = true;
+        p.control.compaction_coeff_smooth = true;
+
         if ( p.control.is_compaction_flow() ) {
             // McKenzie compaction length: delta_c = sqrt(zeta * k / eta_f), where the bulk
             // (compaction) viscosity zeta = r_zeta * eta_s * phi^-m_visc and the permeability
@@ -3593,6 +3589,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           ".");
             }
             if ( p.control.compaction_yp_pair ) {
+                // Rheology-aware prerequisite auto-fill (2026-07-29 compaction flow-variable audit): a
+                // cfg that enables the pair but leaves compaction_pt_sweeps at its default gets the
+                // validated production value instead of an error. An EXPLICIT sweeps < 2
+                // still errors below (the one-pass IMEX of the pair is supercritical).
+                if ( p.control.compaction_pt_sweeps < 2 && vm.defaulted("control.compaction_pt_sweeps") ) {
+                    p.control.compaction_pt_sweeps = 3;
+                    std::cout << "Note: control.compaction_yp_pair auto-set control.compaction_pt_sweeps = 3 "
+                              << "(pair prerequisite; set it explicitly to override).\n";
+                }
                 if ( p.control.compaction_pt_sweeps < 2 ) {
                     die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair requires control.compaction_pt_sweeps >= 2 (the "
                               "one-pass IMEX of the pair is supercritical; 3 recommended); got ",
@@ -3660,12 +3665,27 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE);
             }
             if ( p.mat.dilatancy_porosity_coeff > 0.0 ) {
-                std::cerr << "WARNING: mat.dilatancy_porosity_coeff is EXPERIMENTAL: under persistent "
-                          << "yielding (e.g. the effective-stress shift on pf-pinned surface "
-                          << "rows at cohesion <~ 150 kPa) the source detonates with growth "
-                          << "time ~ 1/D (verified stable 50 kyr only at D = 1e-4 on the "
-                          << "smoke cfg; see parameters.hpp). Monitor melt_plastic and "
-                          << "vmax.\n";
+                if ( p.control.compaction_dphi_frac <= 0.0 ) {
+                    std::cerr << "Error: mat.dilatancy_porosity_coeff requires the porosity-rate "
+                              << "adaptive dt, control.compaction_dphi_frac > 0 (recommended 0.05) -- the "
+                              << "C3 v3 stability argument bounds the per-substep in-pair "
+                              << "increment THROUGH that limiter (the demand rate is folded "
+                              << "into it in compute_dt); with it off the suction is "
+                              << "dt-unbounded.\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                if ( p.mat.dilatancy_porosity_coeff >= 1.0e-2 )
+                    std::cerr << "WARNING: mat.dilatancy_porosity_coeff >= 1e-2 (~ the critical "
+                              << "dilatancy D_cr ~ 0.012): under PERSISTENT yielding the v3 "
+                              << "in-pair form still detonates eventually (28 kyr on the "
+                              << "homogeneously-critical smoke cfg); intended regime is "
+                              << "episodic (fault-valve) yielding. Monitor melt_plastic and "
+                              << "vmax.\n";
+                if ( !p.control.compaction_yp_pair )
+                    std::cerr << "WARNING: mat.dilatancy_porosity_coeff without control.compaction_yp_pair uses "
+                              << "the v2 relaxation-factored suction (no in-pair elastic "
+                              << "push-back; stability envelope unmapped there) -- the "
+                              << "validated C3 v3 form needs the pair.\n";
                 // NOTE: p.mat.rheol_type is parsed AFTER validate_parameters -- check the string.
                 const std::string rt = vm.str("mat.rheology_type");
                 if ( rt != "elasto-visco-plastic" && rt != "elasto-plastic" ) {
@@ -3684,6 +3704,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained and control.compaction_fixed_stress are mutually "
                           "exclusive (alternative canonical splits of the same coupling; enabling both "
                           "double-counts the mechanical-strain transfer).");
+            }
+            // Rheology-aware mode echo (2026-07-29 compaction flow-variable audit): incremental rheology
+            // in the default attractor mode is a valid quasi-steady regime (the validated
+            // manuscript matrix), but the pore fluid is TRACE-BLIND -- it never sees dynamic
+            // mean stress. Say so once at startup, with the two validated upgrades.
+            if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref
+                 && p.control.compaction_fixed_stress == 0.0 && !p.control.compaction_undrained ) {
+                const std::string rt = vm.str("mat.rheology_type");
+                if ( rt == "maxwell" || rt == "elasto-visco-plastic" || rt == "elasto-plastic" )
+                    std::cout << "Note: compaction-flow attractor mode on an incremental rheology -- "
+                              << "the pore fluid is blind to DYNAMIC mean stress ("
+                              << "topographic loading); fine for quasi-steady flow. For dynamic "
+                              << "coupling: compaction_fixed_stress = 1.0 (rate form) or "
+                              << "compaction_yp_pair = yes (full pair).\n";
             }
             std::vector<double> eta_s_local;
             get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);
