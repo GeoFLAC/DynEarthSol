@@ -92,6 +92,24 @@ void init_var(const Param& param, Variables& var)
         std::printf("has_bulk_yield: Lambda_Y = Y_c/(drho*g*delta_c) = %.3g "
                     "(Y_c = %.3g Pa, delta_c = %.3g m)\n",
                     lambda_y, param.mat.pore_collapse_yield, var.delta_c_bg);
+        // With compaction_yp_pair_top the pair also owns the free-surface band, whose exchange datum is
+        // P_y0 = ref_pressure - pf_hyd ~ (rho_s - rho_f)*g*depth -- of order Y_c itself at
+        // Lambda_Y ~ 1. MEASURED failure mode (2026-07-30, cf-evp-2d.cfg at Lambda_Y = 0.027):
+        // with Y_c far BELOW the band's tensile datum pe_lo = tau_II - sigma_T, the clamp's two
+        // branches TILE the real line, so it fires on every band element every substep and the
+        // datum bang-bangs between Y_c and pe_lo. The drained datum P_y0 then loses all governance
+        // (corr(P_e, P_y0) = -0.134 here vs +0.749 at Y_c = 0) and each switch delivers a ~7.7x
+        // amplified pressure kick. The symptom is NOT a loss of overburden support (the band in
+        // fact drifts UP) but per-substep chatter: an 8x rougher free surface (z std 0.181 m vs
+        // 0.022 m at Y_c = 0) and ~2x the near-surface porosity roughness at every depth.
+        if (param.control.compaction_yp_pair_top && lambda_y < 1.0)
+            std::fprintf(stderr, "WARNING: control.compaction_yp_pair_top with Lambda_Y = %.3g < 1 -- Y_c sits "
+                         "far below the free-surface band's tensile datum, so the bulk-yield clamp "
+                         "fires on every band element every substep and its datum chatters between "
+                         "the two branches (measured: 2x the near-surface porosity roughness and an "
+                         "8x rougher free surface). Set mat.pore_collapse_yield = 0, or raise it above "
+                         "drho*g*delta_c = %.3g Pa.\n",
+                         lambda_y, drho * param.control.gravity * var.delta_c_bg);
     }
 
     for (int i=0;i<nbdrytypes;++i)
@@ -2000,7 +2018,12 @@ int main(int argc, const char* argv[])
                 // Plastic-dilatancy source rate (mat.dilatancy_porosity_coeff; Stage C3): built once per
                 // mechanical step from this step's delta_plstrain, with the MECHANICAL dt --
                 // must precede the subcycle division below. No-op when the flag is off.
-                compute_dilatancy_source(param, var, *var.cf_dphi_pl_rate);
+                // RUNNING max of the returned Lambda_dil since the last output frame (cleared by
+                // the .compaction writer): yielding here is episodic (fault-valve), so an instantaneous
+                // per-frame sample would miss exactly the events the column exists to show.
+                var.cf_lam_dil_max = std::max(var.cf_lam_dil_max,
+                                               compute_dilatancy_source(param, var,
+                                                                        *var.cf_dphi_pl_rate));
                 if (param.control.compaction_substep_max != 1 && var.dt_cf > 0.0 &&
                     var.dt_cf < std::numeric_limits<double>::max()) {
                     cf_nsub = (int) std::ceil(var.dt / (0.9 * var.dt_cf));

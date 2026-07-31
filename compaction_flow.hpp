@@ -100,6 +100,59 @@ inline double cf_decomp_g(double P_e, double invR, double lam)
     return 1.0 + 0.5 * (invR - 1.0) * (1.0 + std::tanh(-P_e / lam));
 }
 
+// LOCAL compaction length delta_c = sqrt(k * zeta_eff / eta_f), zeta_eff = zeta * g_eff
+// (g_eff from cf_decomp_g under decompaction weakening, 1 otherwise; k from
+// cf_permeability). SINGLE SOURCE for the delta_c formula: shared by the .compaction dc_h_min
+// resolution monitor (Output::write_cf_budget) and the delta_c-legality mesh-refinement
+// metric (doc/dev/compaction-flow-mesh-refinement.md) -- consumers that disagree are the bug
+// (the cf_pair_owns precedent). Callers gate on k > 0 && zeta > 0 (percolating elements);
+// below the percolation threshold the length is undefined, NOT zero -- a drained band at
+// k = 0 still needs a resolution constraint (PRD open question 1), so never fold the gate
+// into this function.
+#pragma acc routine seq
+inline double cf_delta_c(double k, double zeta, double g_eff, double eta_f)
+{
+    return std::sqrt(k * zeta * g_eff / eta_f);
+}
+
+// The element size h of every dc/h ratio: 2-D sqrt(2A) (right-isosceles legs), 3-D cbrt(6V)
+// (unit-simplex edges). The metric machinery's equilateral h (1.075x / 1.12x larger) and
+// compute_dt's altitude 2A/L_max differ: every delta_c-legality consumer (the .compaction column, the
+// metric target, the trigger) uses this one, so the log column is the acceptance metric, and the
+// target's headroom factor absorbs the offset to the metric machinery.
+#pragma acc routine seq
+inline double cf_dc_elem_size(double vol)
+{
+#ifdef THREED
+    return std::cbrt(6.0 * vol);
+#else
+    return std::sqrt(2.0 * vol);
+#endif
+}
+
+// Does the Y&P visco-elastic pair OWN this element's volumetric law? (control.compaction_yp_pair,
+// control.compaction_yp_pair_top.) The pair historically skipped the free-surface band -- var.is_top_elem,
+// which is the nodal SUPPORT of every BOUNDZ1 node, i.e. ~2 element rows, not one -- leaving those
+// elements on the legacy pre-pair stack (pf_target relaxation, hydrofracture cap, Maxwell P_c,
+// sigma_c in momentum, full elastic dv). That band's volumetric leak rate is EXACTLY ZERO while the
+// interior's is r_b = K*dt/((1-phi)*zeta) ~ 0.36 per step, so one element edge separates a bounded
+// operator from an unbounded one, and a mean-stress excursion in the band has nothing to decay it:
+// measured +1.755e5 Pa coherent offset in P_t - ref_pressure_e, and a one-frame 3-4-element
+// dilational blister (P_t -> 9x the local lithostat) that killed a 216-kyr run (2026-07-30
+// investigation; benchmarks-cores/benchmark-evp). compaction_yp_pair_top hands the band to the pair too,
+// with the hydrostatic pf pin becoming the pair's fluid-row Dirichlet constraint instead of a
+// post-hoc overwrite.
+//
+// EVERY consumer of "does the pair own this element" must ask through THIS predicate. They
+// disagreed once -- update_force applied its gate globally while the kernel's was per-element --
+// and that gap was itself the bug (fixed by keeping sigma_c on the band). With pair_top = false
+// this returns literally the historical `yp_pair && !is_top`, so flag-off runs are bit-exact.
+#pragma acc routine seq
+inline bool cf_pair_owns(bool yp_pair, bool pair_top, bool is_top)
+{
+    return yp_pair && (pair_top || !is_top);
+}
+
 // Magma solitary-wave (magmon) phase-speed EIGENVALUE, in units of the background separation
 // velocity w0 = q0/phi0 (q0 = k(phi0)*delta_rho_eff*g/eta_f). For the 1-D compaction equation
 //   phi~_t + (phi~^n)_z = [phi~^n (zeta~(phi~) phi~_t)_z]_z     (phi~ = phi/phi0, z in delta_c)
@@ -219,7 +272,11 @@ int cf_coupled_sweeps(const Param& param, const Variables& var);
 // var.cf_dphi_pl_rate from this step's delta_plstrain. Call ONCE per mechanical step at
 // the top of the compaction-flow block (with the mechanical dt, before any subcycle division); no-op
 // when the flag is off. update_porosity and evolve_pore_pressure consume the rate.
-void compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate);
+// RETURNS the step's max Lambda_dil = dphi_pl/(S_f*p*) -- one step's conjugate pf suction in
+// units of the compaction pressure scale (0 when the flag is off). The caller accumulates it
+// into var.cf_lam_dil_max for the .compaction lam_dil_max health column; see the definition in
+// compaction_flow.cxx for why this replaced the per-step delta_plstrain stderr warning.
+double compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate);
 
 // Porosity (conservative MELT transport, stiff-matrix / magma-dynamics limit):
 //   Dphi/Dt = -div(q)   (+ Gamma/rho_s once melt production is added)

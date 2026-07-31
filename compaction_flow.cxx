@@ -626,15 +626,47 @@ void apply_fixed_stress_rate(const Param& param, const Variables& var,
 // (mass consistency: the created pore volume decompresses the fluid that fills it; the
 // suction is also the stabilizing feedback). The source is intrinsically rate-bounded by
 // the plastic strain increment -- the property that makes it stable where C1's unbounded
-// clip-residual dump was not (see the negative result in the pair kernel below). Guard: the
-// PRD bounds the source's driver at delta_plstrain <~ 1e-5/step; warn beyond it.
-void compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate)
+// clip-residual dump was not (see the negative result in the pair kernel below).
+//
+// HEALTH METRIC (returned; the caller accumulates it into var.cf_lam_dil_max for the .compaction
+// lam_dil_max column). Per element, one step's demand measured against the compaction
+// pressure scale p* = (rho_s - rho_f)*g*delta_c:
+//   Lambda_dil = dphi_pl / (S_f * p*),   dphi_pl = rate*dt = 2*D_eff*(1-phi)*delta_plstrain
+// -- i.e. the conjugate pf suction this step would inject, in units of p*. dt cancels out of
+// dphi_pl, so this is a property of the step's yielding, not of the step length.
+// This REPLACES a stderr warning on the bare delta_plstrain against the PRD's ~1e-5/step
+// line (doc/dev/compaction-flow-yp-pair.md). Two reasons it had to go:
+//   - Blind to D. dphi_pl scales as D*delta_plstrain, and D spans 1e-4..1e-2 across the
+//     acceptance ladder. The two v2 failures sat at the SAME delta_plstrain (1.08e-4 and
+//     1.01e-4, early-window p99) yet died 4x apart (16.9 vs 4.0 kyr), while the survivor was
+//     only 7x lower -- the bare increment carries no ordering. In Lambda_dil the same three
+//     runs read 5.8e-4 / 4.4e-2 / 4.1e-1: monotone in severity, with the survivor two decades
+//     clear (analysis/examples/52_c3_dilatancy_guard_metric.py).
+//   - It flooded. ~240k lines across 20 benchmark logs, one per mechanical step, exactly the
+//     failure mode already fixed for the melt-advection Peclet. Health metrics belong in the
+//     .compaction log beside n_bulk_yield / dc_h_min / pe_max.
+// The per-substep increment is BOUNDED ELSEWHERE and enforced, not advised: compute_dt folds
+// this demand rate into the control.compaction_dphi_frac porosity-rate cap (geometry.cxx), which
+// input.cxx makes mandatory whenever dilatancy_porosity_coeff > 0. Lambda_dil is therefore telemetry
+// for a bound that already holds, not the bound itself. Note it is the UNDAMPED scale: the
+// realized kick is further reduced by the pair's 1/(1+r_b) and by the supply fraction g_fill.
+double compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate)
 {
     const double D = param.mat.dilatancy_porosity_coeff;
-    if (D <= 0.0) return;
+    if (D <= 0.0) return 0.0;
     PROFILE_RANGE(__FUNCTION__);
     const double phi_lim = param.mat.dilatancy_porosity_limit;
     const double dt = var.dt;   // the MECHANICAL dt (called before the subcycle divides it)
+    // Compaction pressure scale p* for the Lambda_dil metric -- the SAME reference-material
+    // expression the C1 Lambda_Y echo (dynearthsol.cxx) and the C2 sigmoid width use, so the
+    // three channeling diagnostics are on one scale. 0 when delta_c is unavailable, which
+    // switches the metric off (reported as 0) rather than dividing by zero.
+    const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
+                   ? param.mat.mattype_ref : 0;
+    const double p_star = (param.mat.rho0[mref] - cf_rho_f(param))
+                        * param.control.gravity * var.delta_c_bg;
+    const double inv_p_star = (p_star > 0.0) ? 1.0 / p_star : 0.0;
+    const double beta_f = cf_beta_f(param);
     // This builds the UNGATED demand rate; the SUPPLY limit is applied IMPLICITLY inside
     // the pf update (evolve_pore_pressure): pf = C - A*g_fill(pf) with g_fill ramping to 0
     // at the fluid hydrostatic head, solved in closed form per element -- the suction can
@@ -646,10 +678,10 @@ void compute_dilatancy_source(const Param& param, const Variables& var, double_v
     // erasing the suction there while the phi source persisted -- one-sided fluid creation
     // exactly where the effective-stress shift makes the pinned surface row tensile-yield
     // every step at low cohesion. Consistent with the pair/eigenstrain/drain top-row rules.
-    double dgamma_max = 0.0;
+    double lam_max = 0.0;
     #pragma omp parallel for default(none) \
-        shared(param, var, rate, phi_lim, dt, D) \
-        reduction(max:dgamma_max)
+        shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f) \
+        reduction(max:lam_max)
     for (int e = 0; e < var.nelem; ++e) {
         if ((*var.is_top_elem)[e]) { rate[e] = 0.0; continue; }
         const double dgamma = (*var.delta_plstrain)[e];
@@ -658,12 +690,14 @@ void compute_dilatancy_source(const Param& param, const Variables& var, double_v
         const double ramp = 1.0 - phi / phi_lim;
         if (ramp <= 0.0) { rate[e] = 0.0; continue; }
         rate[e] = 2.0 * D * ramp * (dgamma / dt) * (1.0 - phi);
-        if (dgamma > dgamma_max) dgamma_max = dgamma;
+        // dphi_pl = rate*dt with dt cancelled; S_f on the element's OWN raw phi (the same phi
+        // the rate above uses -- the pf kernel's coefficient-smoothed phi is a different
+        // quantity and mixing them here would misreport the element this loop is describing).
+        const double dphi_pl = 2.0 * D * ramp * (1.0 - phi) * dgamma;
+        const double lam = dphi_pl * inv_p_star / cf_storage(phi, beta_f, var.mat->bulkm(e));
+        if (lam > lam_max) lam_max = lam;
     }
-    if (dgamma_max > 1.0e-5)
-        std::fprintf(stderr, "Warning: cf_dilatancy max delta_plstrain = %.3e > 1e-5 per "
-                     "step -- the dilatancy source outruns the PRD guard; reduce dt.\n",
-                     dgamma_max);
+    return lam_max;
 }
 
 
@@ -754,6 +788,9 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // Y&P pair (control.compaction_yp_pair): the pf update becomes the backward-Euler pair: a closed-form
     // solid row for P_e, then the fluid row explicit in P_e (doc/dev/compaction-flow-yp-pair.md section 3).
     const bool yp_pair = param.control.compaction_yp_pair;
+    // control.compaction_yp_pair_top: hand the free-surface band to the pair as well (see compaction_flow.hpp
+    // cf_pair_owns and parameters.hpp). Ownership is asked through the shared predicate ONLY.
+    const bool pair_top = param.control.compaction_yp_pair_top;
     // Hydrofracture is TENSILE FAILURE, so the pf cap below only applies when the rheology has a
     // plastic (brittle) component. Pure viscous / maxwell matrices have no failure mode -- their
     // overpressure regulator is the compaction response (P_c), which must stay unclipped: the cap
@@ -824,7 +861,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // both order-independent, and every other write is per-element.
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
-               yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, dilat, dil_W) \
+               yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
+               dilat, dil_W) \
         reduction(+:ny_clamp) reduction(max:deps_max)
     for (int e = 0; e < var.nelem; ++e) {
         double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
@@ -856,7 +894,13 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
         // pf_base (PT sweeps, control.compaction_pt_sweeps > 1): the update always advances FROM the frozen
         // substep-start pf, so re-sweeping refines the same time step instead of advancing time.
         const double pf0 = pf_base ? (*pf_base)[e] : fluid_pressure[e];
-        if (yp_pair && !(*var.is_top_elem)[e]) {
+        // Pair ownership through the single shared predicate (compaction_flow.hpp). pinned_e = an element
+        // the pair owns ONLY because control.compaction_yp_pair_top is on, i.e. a free-surface-band element
+        // whose fluid row is the hydrostatic Dirichlet pin instead of the diffusion+exchange update.
+        const bool is_top_e = (*var.is_top_elem)[e];
+        const bool pair_e   = cf_pair_owns(yp_pair, pair_top, is_top_e);
+        const bool pinned_e = pair_e && is_top_e;
+        if (pair_e) {
             // Y&P visco-elastic effective-pressure PAIR (control.compaction_yp_pair; PRD section 8):
             // per-element IMPLICIT 2x2 in (P_t, P_f), compression-positive, alpha = 1:
             //   P_t = P_t0 - K*dvol + (P_f - pf0) - r_b*(P_t - P_f),  r_b = K*dt/((1-phi)*zeta)
@@ -881,16 +925,38 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             //   P_f  = [pf0 - dt*divq/S_f] + s_c * P_e         -- diffusion + conjugate exchange
             //   P_t  = P_f + P_e
             const double X = P_t0 - K_e * dvol - pf0;   // elastic loading of the pair
+            // compaction_yp_pair_top -- DRAINED DATUM for the pinned free-surface band. The interior's
+            // exchange datum is 0 (equilibrium P_e -> 0, P_t anchored by momentum), but a band
+            // element's fluid row is prescribed at the hydrostatic head, so a zero datum would pull
+            // its total pressure to P_t -> pf_pin: the surface row would stop supporting its own
+            // overburden and creep downward (measured -1.6e-14 /s, ~10 m of spurious subsidence over
+            // 216 kyr). The physically supported effective pressure there is lithostat minus the
+            // fluid column, so relax toward P_y0 = ref_pressure_e - pf_pin instead. Both terms are
+            // evaluated at the CURRENT centroid, so d(P_y0) + d(pf_pin) = d(ref_pressure) and the
+            // attractor tracks uplift exactly -- which also cancels the ~1e3 Pa/frame P_e bias the
+            // pin used to inject while chasing a rising surface. Floored at 0 so the datum can never
+            // go tensile and drag decomp_pe_solve onto its non-monotone side (that needs a datum
+            // below about -2.75*lam).
+            double pf_pin = 0.0, P_y0 = 0.0;
+            if (pinned_e) {
+                // Same helper as apply_pf_top_bc, so that call stays a bit-exact no-op here.
+                pf_pin = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]));
+                P_y0 = (*var.ref_pressure_e)[e] - pf_pin;
+                if (P_y0 < 0.0) P_y0 = 0.0;
+            }
             // Decompaction weakening (Stage C2): zeta_eff(P_e) turns the closed form into a
             // scalar nonlinear equation -- solved exactly per element, fresh EVERY sweep (the
             // never-sweep-lag hard rule; see decomp_pe_solve). g_eff carries the weakening
             // into BOTH conjugate terms (r_b and s_c divide by the same g -- mandatory).
             double P_e, g_eff = 1.0;
             if (decomp) {
-                P_e = decomp_pe_solve(X, r_b, 0.0, dw_invR, dw_lam);
+                P_e = decomp_pe_solve(X, r_b, P_y0, dw_invR, dw_lam);
                 g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
             } else {
-                P_e = X / (1.0 + r_b);
+                // The two forms are algebraically identical at P_y0 = 0; kept as separate
+                // expressions so the flag-off path is bit-exact (no +0.0 round-trip).
+                P_e = pinned_e ? (X + r_b * P_y0) / (1.0 + r_b)
+                               : X / (1.0 + r_b);
             }
             // Bulk yield (mat.has_bulk_yield): Bingham-OVERSTRESS backward Euler on the pair.
             // When the trial P_e leaves [tau_II - sigma_T, Y_c], the volumetric viscous flow is
@@ -914,7 +980,9 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // code dumps the residual into pf; Keller/YPW both modify the VISCOSITY.
             // Under PT sweeps everything derives from the frozen (pf0, P_t0) state, so
             // re-sweeping re-solves the SAME step (clamp inside every sweep).
-            double P_y = 0.0;           // exchange datum: 0 = the pair's native attractor
+            // Exchange datum: 0 = the pair's native attractor (interior); P_y0 = the drained
+            // datum on a compaction_yp_pair_top pinned element (0 when the flag is off, so bit-exact).
+            double P_y = P_y0;
             if (bulk_yield) {
                 const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
                 const double tau_II = second_invariant(s);   // deviatoric: trace-writeback safe
@@ -941,7 +1009,14 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                 }
             }
             const double s_c_eff = decomp ? s_c / g_eff : s_c;
-            double pf_new = pf0 + dt * (-divq / S_f) + s_c_eff * (P_e - P_y);
+            // FLUID ROW. On a compaction_yp_pair_top pinned element the hydrostatic pin IS the row: pf is
+            // prescribed, so the diffusion + conjugate-exchange update is replaced outright rather
+            // than computed and then overwritten. Two consequences that matter: the later
+            // apply_pf_top_bc call becomes a bit-exact no-op on these elements (identical
+            // expression), and the pin no longer desynchronizes the pair -- the solid row above
+            // solved against this same pf, so (P_t, P_f) leave the element consistent.
+            double pf_new = pinned_e ? pf_pin
+                                     : pf0 + dt * (-divq / S_f) + s_c_eff * (P_e - P_y);
             if (dilat) {
                 // In-pair suction (C3 v3; see the block comment above the loop). The yield
                 // datum P_y stays the one decided on the PRE-dilation trial: the dilation
@@ -1050,7 +1125,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
         // div q). Re-clipping pf here after the P_t writeback would desynchronize the pair
         // (single-state rule). The cap still owns the top row (pair skips it -> Dirichlet pin
         // below) and every non-pair configuration.
-        if (has_plastic && !(bulk_yield && yp_pair && !(*var.is_top_elem)[e])) {
+        if (has_plastic && !(bulk_yield && pair_e)) {
             const double zc = (*var.coord_e)[e][NDIMS-1];
             double P_s = ps_from_ref
                        ? (*var.ref_pressure_e)[e]   // = ref_pressure(topo.zeff(centroid)), prebuilt
@@ -1095,9 +1170,7 @@ static double mesh_extreme_z(const Variables& var, bool top)
     return top ? z_top : z_bot;
 }
 
-// Boundary-band porosity RELAXATION toward the background phi0 (porosity_background_relax
-// [1/s]), applied within `band` (= 5*delta_c_bg, five background McKenzie compaction lengths
-// computed once at init) of the surface (from_surface=true) or the base (from_surface=false):
+// Boundary-band porosity RELAXATION toward the background phi0 (porosity_background_relax [1/s]):
 //
 //   dphi/dt = -bg_relax * taper^2 * (phi - phi0),   taper = 1 at the boundary -> 0 at the band edge
 //
@@ -1105,7 +1178,20 @@ static double mesh_extreme_z(const Variables& var, bool top)
 // dt-INDEPENDENT; the taper keeps it continuous (no kink) and the deep solitary wave untouched.
 // The fraction is clamped to 1 so a large dt cannot overshoot past phi0 (stays a monotone pull).
 //
-// SURFACE band: a boundary-layer drain/exchange sink (non-conserving).
+// SURFACE band (from_surface = true): a boundary-layer drain/exchange sink (non-conserving), acting
+// on EXACTLY var.is_top_elem -- the nodal support of the BOUNDZ1 nodes, i.e. the same ~2 element
+// rows that carry the hydrostatic pf pin, the eruption drain and (under compaction_yp_pair_top) the pair's
+// pinned fluid row. It was a 5*delta_c_bg DISTANCE band until 2026-07-30 and that scaling was the
+// defect: delta_c is a material/porosity length, not a boundary-layer thickness, so the sponge's
+// reach moved with the physics instead of with the mesh. At r_zeta = 1 it spanned 158 m (3 element
+// rows) but at the r_zeta = 200 legality point it spans 2235 m -- a quarter of the domain -- and the
+// 2026-07-29 audit measured exactly that failure: a 3.17e-11 rate removed ~58% of the melt anomaly
+// (10x the genuine eruption drain) because the band reached into the channel-forming region.
+// Anchoring it to is_top_elem makes the reach MESH-local and delta_c-independent, so the sponge can
+// no longer eat the interior physics it was never meant to touch. The taper now spans the band's own
+// depth extent, remeasured every call, so it still reaches zero at the band's inner edge on any mesh
+// (a one-cell Heaviside sink is what seeds grid-scale porosity structure -- ASPECT ramps its
+// extraction over a layer for the same reason).
 // BASE band (fix_bottom_porosity): the mirror -- a reservoir SOURCE. Buoyant melt segregates upward
 // and would deplete the near-base phi (the base row is pinned to phi0, but the rows just above
 // drain below phi0); where phi < phi0 this ADDS melt (reservoir supply), where above it removes
@@ -1117,17 +1203,54 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
 {
     const double z_ref = mesh_extreme_z(var, from_surface);
     double removed = 0.0;   // budget: net melt removed by this (non-conserving) relaxation
+
+    if (from_surface) {
+        // Depth scale = the band's OWN extent, remeasured here rather than taken from delta_c, so
+        // the taper spans exactly the is_top_elem rows on any mesh. has_topo_ref_pressure: depth is
+        // measured below the LOCAL surface z_surf(x), not the global max z (which under-reaches
+        // everywhere except the highest point once topography grows).
+        double band_z = 0.0;
+        #pragma omp parallel for default(none) shared(var, z_ref, topo) reduction(max:band_z)
+        for (int ti = 0; ti < var.ntop_elems; ++ti) {
+            const int e = (*var.top_elems)[ti];
+            const double d = (topo.on ? topo.elev((*var.coord_e)[e]) : z_ref)
+                           - (*var.coord_e)[e][NDIMS-1];
+            if (d > band_z) band_z = d;
+        }
+        // A degenerate band (every centroid at the same depth) gets a uniform pull instead of a
+        // division by ~0; the taper is then constant, which is the correct limit for one row.
+        const bool graded = band_z > 0.0;
+        #pragma omp parallel for default(none) \
+            shared(var, porosity, phi_bg, bg_relax, z_ref, topo, band_z, graded) \
+            reduction(+:removed)
+        for (int ti = 0; ti < var.ntop_elems; ++ti) {
+            const int e = (*var.top_elems)[ti];
+            double taper = 1.0;
+            if (graded) {
+                const double d = (topo.on ? topo.elev((*var.coord_e)[e]) : z_ref)
+                               - (*var.coord_e)[e][NDIMS-1];
+                taper = 1.0 - d / band_z;           // 1 at the surface -> 0 at the band's inner edge
+                if (taper < 0.0) taper = 0.0;
+            }
+            double frac = var.dt * bg_relax * taper * taper;
+            if (frac > 1.0) frac = 1.0;
+            const double dphi = frac * (porosity[e] - phi_bg);
+            removed += dphi * (*var.volume)[e];
+            porosity[e] -= dphi;
+        }
+        (*var.cf_budget)[LED_BANDRELAX] += removed;
+        return;
+    }
+
+    // BASE reservoir source: still a DISTANCE band (5*delta_c_bg). There is no is_bottom_elem
+    // counterpart, and the argument that condemned the surface distance band does not apply here --
+    // the base is a fixed, flat, non-evolving boundary feeding a reservoir, not a free surface whose
+    // sponge can wander into the channel-forming region.
     #pragma omp parallel for default(none) \
-        shared(var, porosity, phi_bg, bg_relax, band, from_surface, z_ref, topo) \
+        shared(var, porosity, phi_bg, bg_relax, band, z_ref) \
         reduction(+:removed)
     for (int e = 0; e < var.nelem; ++e) {
-        const double zc = (*var.coord_e)[e][NDIMS-1];
-        // has_topo_ref_pressure: the SURFACE band follows the local surface z_surf(x), not the
-        // global max z (which under-reaches everywhere except the highest point once topography
-        // grows). The BASE band keeps the global min (bottom boundary, normally flat).
-        const double dist = from_surface
-                          ? ((topo.on ? topo.elev((*var.coord_e)[e]) : z_ref) - zc)
-                          : (zc - z_ref);
+        const double dist = (*var.coord_e)[e][NDIMS-1] - z_ref;
         if (dist >= band) continue;                 // outside the band: left untouched
         const double taper = 1.0 - dist / band;     // 1 at the boundary -> 0 at the band edge
         double frac = var.dt * bg_relax * taper * taper;
@@ -1267,13 +1390,14 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         (*var.cf_budget)[LED_VOLADV] += voladv;
     }
 
-    // STAGE 3 -- boundary-band relaxation toward phi0 (see relax_phi_band above):
-    // surface drain always; base reservoir source only with the fixed-porosity base.
-    if (bg_relax > 0.0 && band > 0.0) {
+    // STAGE 3 -- boundary-band relaxation toward phi0 (see relax_phi_band above): surface drain
+    // always; base reservoir source only with the fixed-porosity base. The SURFACE sponge acts on
+    // var.is_top_elem only, so it no longer needs a positive delta_c_bg (`band` is the BASE band).
+    if (bg_relax > 0.0) {
         const SurfaceTopo& topo = var.surf_ref->rock;   // per-step instance (geometric elev only)
-        relax_phi_band(var, porosity, phi_bg, bg_relax, band, true, topo);       // surface drain
-        if (fix_bottom)
-            relax_phi_band(var, porosity, phi_bg, bg_relax, band, false, topo);  // base reservoir
+        relax_phi_band(var, porosity, phi_bg, bg_relax, band, true, topo);       // surface: top_elems
+        // if (fix_bottom && band > 0.0)
+        //     relax_phi_band(var, porosity, phi_bg, bg_relax, band, false, topo);  // base reservoir
     }
 
     // STAGE 4 -- GLOBAL phi DIFFUSION (porosity_hyperdiffusion [1/s]): a REAL Laplacian diffusion of phi

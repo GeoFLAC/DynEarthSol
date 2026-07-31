@@ -368,6 +368,20 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // monitor (Stage C2): channels live on delta_c/sqrt(R); below ~8 they are mesh-pinned and
 // the channel geometry means nothing. Saturated limiters = stabilizers overriding physics;
 // the counts are the health metric every rheology-extension run is judged by.
+// The last two columns are MAX-SINCE-THE-LAST-FRAME accumulators (cleared here, after the row
+// is written), not instantaneous samples -- both track episodic excursions that a per-frame
+// snapshot would step over:
+//   pe_max      = melt-advection cell Peclet rho_f*cp_f*|q|*h/k_mix (control.compaction_thermal_advection;
+//                 beyond ~2 the centered Galerkin advection term is under-diffused),
+//   lam_dil_max = plastic-dilatancy demand against the compaction pressure scale,
+//                 Lambda_dil = dphi_pl/(S_f*(rho_s-rho_f)*g*delta_c) with
+//                 dphi_pl = 2*D_eff*(1-phi)*delta_plstrain (mat.dilatancy_porosity_coeff, Stage C3)
+//                 -- one step's conjugate pf suction in units of p*. Calibration on the v2
+//                 D-ladder: 5.8e-4 survived 50 kyr, 4.4e-2 died at 16.9 kyr, 4.1e-1 died at
+//                 4.0 kyr (analysis/examples/52_c3_dilatancy_guard_metric.py).
+// Both are 0 when their flag is off. COLUMNS ARE ONLY EVER APPENDED HERE -- readers key on the
+// column COUNT to stay compatible with older logs (see the analysis reader), so never insert one
+// in the middle or renumber.
 void Output::write_cf_budget(const Variables& var, double dt)
 {
     const Param& param = param_;
@@ -430,8 +444,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
         // has_bulk_yield: the kernel skips the hf cap on pair elements (the pair clamp
         // supersedes it) -- mirror that here or n_hf_cap over-counts.
-        if (has_plastic && !(param.mat.has_bulk_yield && param.control.compaction_yp_pair
-                             && !(*var.is_top_elem)[e])) {
+        if (has_plastic && !(param.mat.has_bulk_yield
+                             && cf_pair_owns(param.control.compaction_yp_pair, param.control.compaction_yp_pair_top,
+                                              (*var.is_top_elem)[e]))) {
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
             const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], sref.rock.elev((*var.coord_e)[e]));
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
@@ -480,6 +495,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "lim_bulk_yield", 8, var.cf_nyield);
     cf_real(row, "res_dc_h_min", 10, 4, dc_h_min);
     cf_real(row, "res_pe_fmax", 10, 4, var.cf_pe_max);
+    cf_real(row, "lam_dil_max", 10, 4, var.cf_lam_dil_max);
     row.header += '\n';
     row.line += '\n';
 
@@ -803,11 +819,13 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     }
 
     write_info(var, dt);
-    if (param_.control.is_compaction_flow())
+    if (param_.control.is_compaction_flow()) {
         write_cf_budget(var, dt);
-        // pe_max is a max-since-last-frame accumulator (see dynearthsol.cxx); the frame
-        // boundary is here, so clear it now that the value has been recorded.
+        // pe_max and lam_dil_max are max-since-last-frame accumulators (see dynearthsol.cxx);
+        // the frame boundary is here, so clear them now that the values have been recorded.
         const_cast<Variables&>(var).cf_pe_max = 0.0;
+        const_cast<Variables&>(var).cf_lam_dil_max = 0.0;
+    }
 
     // if(dt / YEAR2SEC > 0.001)
     {

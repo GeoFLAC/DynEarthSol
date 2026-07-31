@@ -439,6 +439,40 @@ struct Control {
                                     // the mechanical strain into pf -- enabling both double-counts;
                                     // input.cxx enforces exclusivity). The flow substep keeps the
                                     // plain storage S_f. default false (off, bit-exact).
+    bool   compaction_yp_pair_top;         // Extend the pair to the FREE-SURFACE BAND (var.is_top_elem =
+                                    // the nodal support of every BOUNDZ1 node, ~2 element rows),
+                                    // which compaction_yp_pair alone skips. Without it those elements run
+                                    // the legacy pre-pair stack with volumetric leak rate EXACTLY
+                                    // ZERO while the interior drains at r_b = K*dt/((1-phi)*zeta)
+                                    // ~ 0.36/step: an unbounded volumetric operator one element
+                                    // edge from a bounded one. Measured consequence (2026-07-30,
+                                    // benchmarks-cores/benchmark-evp): a coherent +1.755e5 Pa
+                                    // P_t - ref_pressure_e offset in the band, and a one-frame
+                                    // 3-4-element dilational blister reaching 9x the local
+                                    // lithostat that killed a 216-kyr run.
+                                    // With it, the hydrostatic pf pin (apply_pf_top_bc) becomes the
+                                    // pair's fluid-row DIRICHLET constraint (pf = pf_pin inside the
+                                    // 2x2, so the post-hoc overwrite is a bit-exact no-op), and the
+                                    // solid row relaxes toward the DRAINED datum
+                                    //   P_y0 = max(0, ref_pressure_e - pf_pin)
+                                    // instead of the interior's P_e -> 0. That datum is load-bearing,
+                                    // not cosmetic: with P_y0 = 0 the band's attractor would be
+                                    // P_t -> pf_pin (hydrostatic), i.e. it would stop supporting its
+                                    // own overburden and creep at div(v_s) ~ -1.6e-14 /s -- about 10 m
+                                    // of spurious subsidence over 216 kyr. Both terms move with z, so
+                                    // the attractor tracks uplift exactly and the +1e3 Pa/frame bias
+                                    // from the pin chasing a rising surface cancels. P_y0 >= 0 also
+                                    // keeps decomp_pe_solve on its monotone side (non-monotonicity
+                                    // needs a datum below about -2.75*lam).
+                                    // Under this flag update_force MUST drop sigma_c on the band as
+                                    // well (the pair drains the trace itself; keeping both double-
+                                    // damps) -- both ask cf_pair_owns(), so they cannot disagree.
+                                    // CAUTION: with has_bulk_yield, a pore_collapse_yield below the
+                                    // band's own P_y0 clamps the whole surface row onto the
+                                    // compression yield surface and it stops supporting its
+                                    // overburden -- keep Lambda_Y >= 1 or pore_collapse_yield = 0
+                                    // (checked and echoed at init). Requires compaction_yp_pair.
+                                    // default false (off, bit-exact).
     bool   compaction_thermal_advection;   // melt-borne heat transport (doc/dev/compaction-flow-thermal.md,
                                     // Stage 1): adds the mesh-frame advection source
                                     // -rho_f*cp_f*(q . grad T) to the energy equation
@@ -1488,6 +1522,8 @@ struct Variables {
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
     int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
+                         // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
+                         // last substep/sweep of the step -- written to modelname.compaction)
     double cf_pe_max;   // max cell Peclet of the melt-borne-heat advection term this step
                          // (control.compaction_thermal_advection): Pe_h = rho_f*cp_f*|q|*h/k_mix. Beyond
                          // ~2 the centered Galerkin form is under-diffused. Written to the
@@ -1496,8 +1532,21 @@ struct Variables {
                          // threshold for tens of thousands of consecutive steps). Derived
                          // fresh every step, so it needs no checkpointing. 0 when the flag
                          // is off.
-                         // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
-                         // last substep/sweep of the step -- written to modelname.compaction)
+    double cf_lam_dil_max;  // max over sourcing elements of the plastic-dilatancy demand
+                         // measured against the compaction pressure scale (mat.dilatancy_porosity_coeff,
+                         // Stage C3):
+                         //   Lambda_dil = dphi_pl / (S_f * p*),  p* = (rho_s-rho_f)*g*delta_c
+                         //   dphi_pl    = 2*D_eff*(1-phi)*delta_plstrain      (dt cancels)
+                         // = one step's conjugate pf suction in units of p*. Written to the
+                         // .compaction log as lam_dil_max. It replaced a per-step stderr warning on
+                         // the bare delta_plstrain, which was blind to D (the parameter that
+                         // decides the outcome) and flooded the log; see compute_dilatancy_source
+                         // in compaction_flow.cxx for the measured justification. Telemetry only --
+                         // the per-substep increment is ENFORCED through the mandatory
+                         // control.compaction_dphi_frac cap in compute_dt, not through this number.
+                         // MAX SINCE THE LAST FRAME: accumulated in the main loop, cleared by
+                         // the .compaction writer. Derived fresh every step, so it needs no
+                         // checkpointing. 0 when the flag is off.
     SurfaceReference *surf_ref = nullptr;   // the reference below the current surface, built at init,
                               // restart and the top of each compaction-flow step; shared by update_ref_pressure_e
                               // and the compaction-flow kernels, which read its rock surface. Not checkpointed

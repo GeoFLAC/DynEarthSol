@@ -13,7 +13,7 @@
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
-#include "compaction_flow.hpp"
+#include "compaction_flow.hpp"   // cf_pair_owns: the single source of pair-ownership truth
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -97,6 +97,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_nsub = 1;
     var.cf_nyield = 0;
     var.cf_pe_max = 0.0;
+    var.cf_lam_dil_max = 0.0;
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
     // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
     // of every remesh (see remeshing.cxx) and reallocated in reset (below).
@@ -1270,9 +1271,15 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 // EXCEPT the top-row elements: the pair kernel skips them (is_top_elem in
                 // evolve_pore_pressure -- they keep the legacy pf relaxation), so their stress
                 // trace is never drained and they need sigma_c or they are volumetrically
-                // undamped (P_c ratchets at the free-surface corner). No double damping: the
-                // pair never writes the trace of a top-row element.
-                if (!param.control.compaction_yp_pair || (*var.is_top_elem)[e]) {
+                // undamped (P_c ratchets at the free-surface corner). Validated by A/B: with
+                // sigma_c reverted off the band the probe point dies at 213 kyr (NaN, vmax 3e151)
+                // where the same run with it survives 260 kyr clean.
+                // Under control.compaction_yp_pair_top the pair OWNS the band too and drains its trace at the
+                // interior's own r_b, so sigma_c must switch off there or the volumetric response is
+                // double-damped. Both sides ask cf_pair_owns() so they cannot disagree -- they did
+                // once (this gate was global while the kernel's was per-element) and that was the bug.
+                if (!cf_pair_owns(param.control.compaction_yp_pair, param.control.compaction_yp_pair_top,
+                                   (*var.is_top_elem)[e])) {
                     const double sigma_c = -(*var.compaction)[e];   // = zeta * div(v_s), tension-positive
                     for (int k = 0; k < NDIMS; ++k) sm[k] += (1.0 - phi_e) * sigma_c;
                 }

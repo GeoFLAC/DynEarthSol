@@ -2927,9 +2927,15 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 // compaction_yp_pair: the pair kernel in evolve_pore_pressure owns the ENTIRE
                 // volumetric law (-K*dvol + alpha*dP_f - drain, the backward-Euler pair with pf); the
                 // maxwell update here evolves only the deviatoric part (dv = 0 keeps the
-                // mean stress untouched by this call). Top row excluded (pair skips it) so
-                // its elastic volumetric response stays intact.
-                if (param.control.compaction_yp_pair && !(*var.is_top_elem)[e])
+                // mean stress untouched by this call). The free-surface band is excluded unless
+                // control.compaction_yp_pair_top hands it to the pair as well -- ask cf_pair_owns(), never
+                // the raw flags (see compaction_flow.hpp). Gated on porosity_evolution_option = 3 like the
+                // eigenstrain above: without it there is no evolve_pore_pressure to supply the
+                // replacement law, so dv = 0 would freeze the mean stress. validate_parameters
+                // rejects that cfg outright; this keeps the kernel correct on its own terms.
+                if (param.control.is_compaction_flow()
+                    && cf_pair_owns(param.control.compaction_yp_pair, param.control.compaction_yp_pair_top,
+                                     (*var.is_top_elem)[e]))
                     dv = 0.0;
                 // Compaction flow: the solid volumetric response stays PURELY ELASTIC and (off the
                 // pair) the fluid coupling takes P_s from the analytic
@@ -2979,7 +2985,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 // mapping (dilatancy anpsi, tension cutoff) still writes the trace, and the pair
                 // reads and drains that modified P_t next substep -- the fault-valve loop
                 // (dilation -> P_e < 0 -> pf suction into the band) emerges naturally.
-                const bool yp_e = param.control.compaction_yp_pair && !(*var.is_top_elem)[e];
+                // porosity_evolution_option = 3 gate: see rh_maxwell above.
+                const bool yp_e = param.control.is_compaction_flow()
+                               && cf_pair_owns(param.control.compaction_yp_pair,
+                                                param.control.compaction_yp_pair_top,
+                                                (*var.is_top_elem)[e]);
                 if (yp_e)
                     dv = 0.0;
                 // stress due to maxwell rheology

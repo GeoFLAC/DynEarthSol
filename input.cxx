@@ -2016,6 +2016,23 @@ static void declare_parameters(opt::Registry &cfg,
          "unconditionally contractive fixed-stress scheme (Kim et al. 2011; Mikelic-Wheeler 2013). "
          "Contraction window c >= 0.5; physical choice c = 1 (recommended). Default 0 (off, "
          "bit-exact).\n")
+        ("control.compaction_yp_pair_top", opt::value<bool>(&p.control.compaction_yp_pair_top)->default_value(false),
+         "Extend the Y&P pair to the FREE-SURFACE BAND (var.is_top_elem = the nodal support of every "
+         "BOUNDZ1 node, ~2 element rows), which compaction_yp_pair alone skips. Without it those elements run "
+         "the legacy pre-pair stack with a volumetric leak rate of EXACTLY ZERO while the interior "
+         "drains at r_b = K*dt/((1-phi)*zeta) ~ 0.36 per step -- an unbounded volumetric operator one "
+         "element edge from a bounded one. Measured consequence (2026-07-30): a coherent +1.755e5 Pa "
+         "P_t - ref_pressure_e offset in the band and a one-frame 3-4-element dilational blister "
+         "reaching 9x the local lithostat that killed a 216-kyr run. With the flag on, the hydrostatic "
+         "pf pin becomes the pair's fluid-row DIRICHLET constraint (so apply_pf_top_bc is a no-op "
+         "there) and the solid row relaxes toward the DRAINED datum P_y0 = max(0, ref_pressure_e - "
+         "pf_pin) rather than the interior's P_e -> 0 -- with a zero datum the band would relax to "
+         "hydrostatic total pressure, stop supporting its overburden and creep (~10 m of spurious "
+         "subsidence over 216 kyr). update_force then drops sigma_c on the band as well (the pair "
+         "drains the trace itself; both ask cf_pair_owns so they cannot disagree). CAUTION: with "
+         "has_bulk_yield, a pore_collapse_yield below the band's own P_y0 clamps the entire surface row "
+         "onto the compression yield surface -- keep Lambda_Y >= 1 or pore_collapse_yield = 0 (echoed at "
+         "init). Requires compaction_yp_pair. Default false (off, bit-exact).\n")
         ("mat.has_bulk_yield", opt::value<bool>(&p.mat.has_bulk_yield)->default_value(false),
          "Bulk yield / viscoplastic compaction cap on the Y&P pair (Keller, May & Kaus 2013, "
          "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham-overstress backward "
@@ -2076,8 +2093,15 @@ static void declare_parameters(opt::Registry &cfg,
          "Default false (off, bit-exact).\n")
         ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(0.0),
          "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
-         "(porosity_blob_background) within 5*delta_c of the free surface (delta_c = the background compaction "
-         "length, computed at init): dphi/dt = -rate*taper^2*(phi - phi0), taper = (1 - depth/(5*delta_c)). "
+         "(porosity_blob_background) over the FREE-SURFACE BAND -- exactly var.is_top_elem, the nodal "
+         "support of the BOUNDZ1 nodes (~2 element rows), the same elements that carry the pf pin and "
+         "the eruption drain: dphi/dt = -rate*taper^2*(phi - phi0), with taper = 1 at the surface "
+         "falling to 0 at the band's inner edge over the band's own measured depth. Before 2026-07-30 "
+         "the surface band was a 5*delta_c DISTANCE band, which scaled the sponge's reach with a "
+         "material length instead of the mesh: harmless at r_zeta = 1 (158 m) but a quarter of the "
+         "domain at the r_zeta = 200 legality point (2235 m), and the 2026-07-29 audit measured it "
+         "removing ~58% of the melt anomaly there. The BASE reservoir source (fix_bottom_porosity) "
+         "still uses the 5*delta_c distance band. "
          "The per-step change scales with dt (per-step fraction = dt*rate*taper^2, clamped to 1), so the "
          "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
          "discontinuity). WARNING -- this is a NON-CONSERVATIVE melt sink, not physics (2026-07-29 audit, "
@@ -3632,6 +3656,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "until the pair is validated).");
                 }
             }
+            if ( p.control.compaction_yp_pair_top && !p.control.compaction_yp_pair ) {
+                std::cerr << "Error: control.compaction_yp_pair_top requires control.compaction_yp_pair (it only decides "
+                          << "WHICH elements the pair owns; with the pair off there is nothing to "
+                          << "extend to the free-surface band).\n";
+                die(EXIT_CONFIG_VALUE);
+            }
             if ( p.mat.has_bulk_yield ) {
                 if ( !p.control.compaction_yp_pair ) {
                     die_error(EXIT_CONFIG_VALUE, "mat.has_bulk_yield requires control.compaction_yp_pair (the clamp "
@@ -3819,6 +3849,29 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << " (2A+1 = " << 2.0 * A + 1.0 << " unweakened), predicted speed c*w0 = "
                           << c * w0 << " m/s (" << c * w0 * (365.25 * 24 * 3600 * 1e3)
                           << " km/myr).\n";
+            }
+        }
+        else {
+            // compaction flow-only coupling knobs with control.porosity_evolution_option != 3. Every prerequisite
+            // check above is inside the compaction-flow block, so without this branch such a cfg is accepted
+            // silently. The Y&P pair is the one that is actively WRONG rather than merely inert:
+            // update_stress zeroes the volumetric increment dv on every element the pair owns
+            // (rheology.cxx, rh_maxwell and rh_evp), but the replacement volumetric law lives in
+            // evolve_pore_pressure, which never runs -- the element mean stress would simply
+            // freeze. The other four name physics stages (bulk yield, decompaction weakening,
+            // plastic dilatancy) whose readers are all compaction flow-gated, so they do nothing at all.
+            // Either way the cfg asked for something it will not get; say so instead of running.
+            const char* orphan = nullptr;
+            if      ( p.control.compaction_yp_pair )               orphan = "control.compaction_yp_pair";
+            else if ( p.control.compaction_yp_pair_top )           orphan = "control.compaction_yp_pair_top";
+            else if ( p.mat.has_bulk_yield )            orphan = "mat.has_bulk_yield";
+            else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
+            else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
+            if ( orphan ) {
+                die_error(EXIT_CONFIG_VALUE, orphan, " requires control.porosity_evolution_option = 3 (it "
+                          "configures the compaction-flow solid<->fluid coupling; with compaction flow off "
+                          "evolve_pore_pressure never runs, so the volumetric law it owns is never "
+                          "applied).");
             }
         }
     }
