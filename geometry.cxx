@@ -2076,11 +2076,16 @@ double compute_dt(const Param& param, Variables& var)
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
     int nan_elem_count = 0;
 
+    // Prescribed conversion point source (fluid_source.gaussian_rate): its |Gamma_v| is a porosity
+    // rate like |div q|, so it must feed the same compaction_dphi_frac cap (same field as the
+    // porosity/pf sources -- built through the one setup function).
+    const CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
+        default(none) shared(param, var, msrc) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
@@ -2242,8 +2247,24 @@ double compute_dt(const Param& param, Variables& var)
                     // cap, so the per-substep in-pair increment K*B/(1+r_b) stays a small
                     // fraction of the pair scale. One-step lag (last step's yield), like
                     // divq; identically zero when dilatancy_porosity_coeff = 0 (bit-exact off).
-                    const double adphi = std::fabs((*var.divq)[e])
-                                       + (*var.cf_dphi_pl_rate)[e];
+                    double adphi = std::fabs((*var.divq)[e])
+                                 + (*var.cf_dphi_pl_rate)[e];
+                    // The prescribed conversion source is a porosity rate as well. The field
+                    // is analytic (no divq-style one-step spatial lag), but the TIME gate
+                    // shares the limiter's cadence lag: compute_dt runs every
+                    // slow_updates_interval steps at the previous step's var.time, so a
+                    // gaussian_start_in_yr > 0 onset runs up to ~10 mechanical steps uncapped
+                    // (bounded by the phi clamps; input.cxx warns on delayed strong sources).
+                    // Zero when the source is off/outside its window.
+                    if (msrc.on) {
+                        double r2 = 0.0;
+                        #pragma acc loop seq
+                        for (int d = 0; d < NDIMS; ++d) {
+                            const double dx = (*var.coord_e)[e][d] - msrc.xc[d];
+                            r2 += dx * dx;
+                        }
+                        adphi += std::fabs(cf_melt_src(msrc, r2));
+                    }
                     if (adphi > 0.0)
                         dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
                                           * param.ic.porosity_blob_background / adphi);

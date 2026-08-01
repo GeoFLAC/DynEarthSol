@@ -153,6 +153,38 @@ inline bool cf_pair_owns(bool yp_pair, bool pair_top, bool is_top)
     return yp_pair && (pair_top || !is_top);
 }
 
+// Prescribed solid<->fluid conversion point source (doc/dev/compaction-flow-melting.md):
+// a Gaussian ball of volumetric conversion rate Gamma_v [1/s] (melting > 0, freezing < 0),
+// gated in model time -- the TEST harness for the mass-conserving phase-change plumbing, no
+// thermodynamics. The conversion is two-sided (the labyrinth hard rule -- never one-sided):
+//   update_porosity:        Dphi/Dt      += Gamma_v            (vacated-solid volume, slot 7)
+//   evolve_pore_pressure:   S_f dP_f/dt  += Gamma_v*(r_rho-1)  (created-fluid vs vacated-solid
+//                                            volume mismatch, r_rho = rho_s/rho_f)
+// r_rho < 1 (a fluid denser than its solid): melting CONTRACTS (pf suction), freezing expands.
+// r_rho > 1 (rock): melting expands, pf rises. No solid-row eigenstrain: at alpha = 1 the pair's
+// (P_f - pf0) exchange already carries the fluid-row change into P_t, and the magma-dynamics forms
+// have no stress-free phase-change strain, so one would double-count. The porosity source, the pf
+// source and compute_dt's limiter evaluate the SAME field: build the struct once per caller with
+// cf_melt_src_setup and evaluate per element with cf_melt_src.
+struct CfMeltSrc {
+    bool   on = false;       // rate != 0 and var.time inside [t0, t1)
+    double rate = 0.0;       // peak Gamma_v [1/s] (melting > 0, freezing < 0)
+    double inv_2r2 = 0.0;    // 1 / (2 sigma^2)
+    double xc[NDIMS] = {};   // absolute (Eulerian, fixed) center
+};
+CfMeltSrc cf_melt_src_setup(const Param& param, double time);
+
+// r2 = squared distance from the element centroid to s.xc, from the caller (the centroid
+// accessor type differs between the plain and SYCL builds). Early-out beyond ~26 sigma (exp
+// argument < -700): this runs domain-wide per substep per PT sweep in evolve_pore_pressure.
+#pragma acc routine seq
+inline double cf_melt_src(const CfMeltSrc& s, double r2)
+{
+    const double a = r2 * s.inv_2r2;
+    if (a > 700.0) return 0.0;
+    return s.rate * std::exp(-a);
+}
+
 // Magma solitary-wave (magmon) phase-speed EIGENVALUE, in units of the background separation
 // velocity w0 = q0/phi0 (q0 = k(phi0)*delta_rho_eff*g/eta_f). For the 1-D compaction equation
 //   phi~_t + (phi~^n)_z = [phi~^n (zeta~(phi~) phi~_t)_z]_z     (phi~ = phi/phi0, z in delta_c)

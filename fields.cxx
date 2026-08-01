@@ -93,7 +93,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.divq_avg = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
-    var.cf_budget = new double_vec(7, 0.0);
+    var.cf_budget = new double_vec(8, 0.0);
     var.cf_nsub = 1;
     var.cf_nyield = 0;
     var.cf_pe_max = 0.0;

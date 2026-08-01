@@ -114,7 +114,27 @@ static void declare_parameters(opt::Registry &cfg,
          "Temperature (K) of the injected fluid of each point; requires has_darcy_heat_advection. "
          "The linear-content heat input is rho_f*c_f*Q*(T_in - T), using fluid properties of mat.mattype_ref. "
          "Injection with no temperature supplied and all extraction use the local fluid temperature.")
-        ;
+
+        ("fluid_source.gaussian_rate", opt::value<double>(&p.bc.gaussian_rate)->default_value(0.0),
+         "Prescribed conversion point source, a test harness of the phase-change plumbing "
+         "(doc/dev/compaction-flow-melting.md): peak rate Gamma_v [1/s] of a Gaussian ball (melting > "
+         "0). Two-sided: porosity source Gamma_v (ledger led_source) plus the pf source "
+         "Gamma_v*(r_rho - 1)/S_f, r_rho = rho0[mattype_ref]/fluid_rho0 (melting rock "
+         "pressurizes); it feeds the compaction_dphi_frac cap. Requires "
+         "control.porosity_evolution_option = 3. 0 (default) = off.\n")
+        ("fluid_source.gaussian_x", opt::value<double>(&p.bc.gaussian_x)->default_value(0.5),
+         "Conversion-source center x as a fraction of xlength [0, 1]. Default 0.5.\n")
+        ("fluid_source.gaussian_y", opt::value<double>(&p.bc.gaussian_y)->default_value(0.5),
+         "Conversion-source center y as a fraction of ylength [0, 1] (3D only). Default 0.5.\n")
+        ("fluid_source.gaussian_z", opt::value<double>(&p.bc.gaussian_z)->default_value(0.5),
+         "Conversion-source center z as a fraction of zlength FROM THE BOTTOM [0, 1] "
+         "(porosity_blob_z_center convention). Default 0.5.\n")
+        ("fluid_source.gaussian_radius", opt::value<double>(&p.bc.gaussian_radius)->default_value(0.05),
+         "Conversion-source Gaussian sigma as a fraction of zlength. Default 0.05.\n")
+        ("fluid_source.gaussian_start_in_yr", opt::value<double>(&p.bc.gaussian_start_in_yr)->default_value(0.0),
+         "Conversion source switches ON at model time t0 [yr]. Default 0.\n")
+        ("fluid_source.gaussian_end_in_yr", opt::value<double>(&p.bc.gaussian_end_in_yr)->default_value(1.0e30),
+         "Conversion source switches OFF at model time t1 [yr]. Default 1e30 (never).\n");
     cfg.add_options()
         ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
          "Prefix for the output files")
@@ -3650,6 +3670,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             std::cerr << "Error: control.porosity_evolution_option = 3 and control.has_PT cannot be both true.\n";
             die(EXIT_CONFIG_VALUE);
         }
+        if ( !p.control.is_compaction_flow() &&
+             p.bc.gaussian_rate != 0.0 ) {
+            die_error(EXIT_CONFIG_VALUE, "fluid_source.gaussian_rate requires control.porosity_evolution_option = 3 (the "
+                      "source's porosity/pf plumbing lives in the compaction-flow update).");
+        }
         if ( p.control.is_compaction_flow() &&
              p.control.has_hydraulic_diffusion ) {
             // Two pore-pressure systems: compaction-flow evolves fluid_pressure, the Biot path the nodal ppressure
@@ -3862,6 +3887,38 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained and control.compaction_fixed_stress are mutually "
                           "exclusive (alternative canonical splits of the same coupling; enabling both "
                           "double-counts the mechanical-strain transfer).");
+            }
+            if ( p.bc.gaussian_rate != 0.0 ) {
+                if ( p.bc.gaussian_radius <= 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "fluid_source.gaussian_radius must be > 0 (Gaussian sigma as a "
+                              "fraction of zlength); got ", p.bc.gaussian_radius, ".");
+                }
+                if ( p.bc.gaussian_end_in_yr <= p.bc.gaussian_start_in_yr ) {
+                    die_error(EXIT_CONFIG_VALUE, "fluid_source.gaussian_end_in_yr must be > gaussian_start_in_yr (the "
+                              "source window would be empty); got t0 = ", p.bc.gaussian_start_in_yr,
+                              ", t1 = ", p.bc.gaussian_end_in_yr, ".");
+                }
+                if ( p.bc.gaussian_x < 0.0 || p.bc.gaussian_x > 1.0 ||
+                     p.bc.gaussian_y < 0.0 || p.bc.gaussian_y > 1.0 ||
+                     p.bc.gaussian_z < 0.0 || p.bc.gaussian_z > 1.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "fluid_source.gaussian_{x,y,z} are DOMAIN FRACTIONS and "
+                              "must be in [0, 1].");
+                }
+                if ( p.control.compaction_dphi_frac <= 0.0 )
+                    std::cerr << "Warning: fluid_source.gaussian_rate without control.compaction_dphi_frac > 0: "
+                              << "the source rate is NOT folded into the adaptive dt, so a "
+                              << "strong source can overshoot phi within one (sub)step "
+                              << "(recommended compaction_dphi_frac = 0.05).\n";
+                if ( p.bc.gaussian_start_in_yr > 0.0 && p.control.compaction_dphi_frac > 0.0 )
+                    std::cerr << "Note: fluid_source.gaussian_start_in_yr > 0 -- the compaction_dphi_frac dt cap "
+                              << "sees the source onset only at the next slow-updates refresh "
+                              << "(compute_dt cadence, ~10 steps), so the first steps after t0 "
+                              << "run uncapped; keep the onset rate modest or ramp it.\n";
+                if ( p.bc.gaussian_z > 0.9 )
+                    std::cerr << "Warning: fluid_source.gaussian_z > 0.9 places the source "
+                              << "in/near the free-surface band, where the top-row pf pin and "
+                              << "the eruption drain own the fluid row -- the conjugate pf "
+                              << "response will be partially overridden there.\n";
             }
             // Rheology-aware mode echo (2026-07-29 compaction flow-variable audit): incremental rheology
             // in the default attractor mode is a valid quasi-steady regime (the validated

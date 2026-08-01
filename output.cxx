@@ -379,7 +379,12 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 //                 -- one step's conjugate pf suction in units of p*. Calibration on the v2
 //                 D-ladder: 5.8e-4 survived 50 kyr, 4.4e-2 died at 16.9 kyr, 4.1e-1 died at
 //                 4.0 kyr (analysis/examples/52_c3_dilatancy_guard_metric.py).
-// Both are 0 when their flag is off. COLUMNS ARE ONLY EVER APPENDED HERE -- readers key on the
+// Both are 0 when their flag is off.
+// melt_source (appended after lam_dil_max, NOT next to the other budget columns -- the
+// append-only rule below) = cumulative melt volume CREATED by the prescribed conversion
+// point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
+// convention like melt_plastic (melting accumulates negative); var.cf_budget[7].
+// COLUMNS ARE ONLY EVER APPENDED HERE -- readers key on the
 // column COUNT to stay compatible with older logs (see the analysis reader), so never insert one
 // in the middle or renumber.
 void Output::write_cf_budget(const Variables& var, double dt)
@@ -496,6 +501,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "res_dc_h_min", 10, 4, dc_h_min);
     cf_real(row, "res_pe_fmax", 10, 4, var.cf_pe_max);
     cf_real(row, "lam_dil_max", 10, 4, var.cf_lam_dil_max);
+    cf_real(row, "led_source", 14, 8, (*var.cf_budget)[LED_SOURCE]);
     row.header += '\n';
     row.line += '\n';
 
@@ -1262,6 +1268,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
         bin.write_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
         bin.write_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
+        bin.write_scalar((*var.cf_budget)[LED_SOURCE], "compaction_fluid_source");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

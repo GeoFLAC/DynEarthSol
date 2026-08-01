@@ -1111,6 +1111,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             // Slot 5: the dilatancy source. Slot 6: the advective-volume attribution.
             bin.read_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
             bin.read_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
+            // Slot 7: the prescribed conversion source.
+            bin.read_scalar((*var.cf_budget)[LED_SOURCE], "compaction_fluid_source");
         }
     }
 

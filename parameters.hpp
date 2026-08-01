@@ -669,6 +669,22 @@ struct BC {
     SideBC side[nbdrytypes];  // filled from the codes above by validate_parameters()
 
     // compaction flow (porosity_evolution_option = 3)
+    double gaussian_rate;           // prescribed solid<->fluid conversion POINT SOURCE (Stage A of
+                                    // doc/dev/compaction-flow-melting.md; test harness, no
+                                    // thermodynamics): peak volumetric conversion rate Gamma_v
+                                    // [1/s] of a Gaussian ball (melting > 0, freezing < 0).
+                                    // Two-sided by construction (see CfMeltSrc, compaction_flow.hpp):
+                                    // porosity source Gamma_v (budget slot 7) + conjugate pf
+                                    // source Gamma_v*(r_rho - 1)/S_f, r_rho = rho0[mattype_ref]/
+                                    // melt_rho. Also caps dt through the compaction_dphi_frac limiter.
+                                    // 0 (default) = off, bit-exact.
+    double gaussian_x;              // source center x as a fraction of xlength [0,1]; default 0.5
+    double gaussian_y;              // source center y as a fraction of ylength (3D); default 0.5
+    double gaussian_z;              // source center z as a fraction of zlength FROM THE BOTTOM
+                                    // (porosity_blob_z_center convention); default 0.5
+    double gaussian_radius;         // Gaussian sigma as a fraction of zlength; default 0.05
+    double gaussian_start_in_yr;    // source ON at model time t0 [yr]; default 0
+    double gaussian_end_in_yr;      // source OFF at model time t1 [yr]; default 1e30 (never)
     bool   fix_bottom_porosity;     // fixed-porosity reservoir base: pin BOUNDZ0 elements' phi to phi0 AND
                                     // relax phi toward phi0 within 10*delta_c of the base (rate porosity_background_relax)
                                     // so the upward-segregating melt is replenished (near-base not depleted). off=false.
@@ -1126,7 +1142,7 @@ enum RSFSlipRateProjectionOption {
 // Slots of Variables::cf_budget; each is one ledger column of the .compaction log.
 enum CfLedger {
     LED_DRAINED, LED_BANDRELAX, LED_CLAMPED, LED_PINNED, LED_OUTFLUX, LED_PLASTIC, LED_VOLADV,
-    N_CF_LEDGER
+    LED_SOURCE, N_CF_LEDGER
 };
 
 enum MassScalingReferenceSpeed {
@@ -1717,7 +1733,7 @@ struct Variables {
     // solid eigenstrain dv_fluid = -divq*dt (rheology.cxx) must see the AVERAGE over the pf/porosity
     // substeps so divq*dt equals the accumulated subcycle volume change. Not carried across remesh.
     double_vec *divq_avg = nullptr;
-    // compaction-flow budget accumulators (length 7, checkpointed): CUMULATIVE melt volume [m^NDIMS] REMOVED
+    // compaction-flow budget accumulators (length 8, checkpointed): CUMULATIVE melt volume [m^NDIMS] REMOVED
     // from the domain by each non-conserving mechanism (signed; negative = melt ADDED):
     //   [0] free-surface eruption drain (bc.surface_drain_efficiency)
     //   [1] boundary-band relaxation toward phi0 (porosity_background_relax, surface + base bands)
@@ -1737,6 +1753,9 @@ struct Variables {
     //       in quiet runs, but the dominant closure term under vigorous drainage (the R=50
     //       chimney's -1.8% "drift" was 84% this term -- the matrix compacts by ~the erupted
     //       melt volume). Positive when compacting (removed-sign convention).
+    //   [7] prescribed solid<->fluid conversion source (fluid_source.gaussian_rate, Stage A of the
+    //       phase-change PRD): melt volume CREATED by the point source, REMOVED-sign
+    //       convention (melting accumulates negative, freezing positive).
     // Closure: melt_total(t) + sum(budget) = melt_total(0) + residual, residual ~ remesh remap
     // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
     double_vec *cf_budget = nullptr;

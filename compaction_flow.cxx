@@ -701,6 +701,34 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
 }
 
 
+// Resolve the prescribed solid<->fluid conversion point source (fluid_source.gaussian_*; Stage A
+// of doc/dev/compaction-flow-melting.md) to absolute geometry plus the model-time gate. Every
+// consumer -- the porosity source (update_porosity), the conjugate pf source
+// (evolve_pore_pressure) and the compaction_dphi_frac dt cap (compute_dt) -- builds through this
+// ONE function so all three evaluate the same field. Fractions follow the porosity_blob /
+// weakzone conventions: x/y as fractions of the mesh lengths, z measured from the BOTTOM.
+// The center is Eulerian (fixed in space): the source models a stationary heat anomaly,
+// not a material blob.
+CfMeltSrc cf_melt_src_setup(const Param& param, double time)
+{
+    CfMeltSrc s;
+    const double rate = param.bc.gaussian_rate;
+    if (rate == 0.0) return s;
+    if (time < param.bc.gaussian_start_in_yr * YEAR2SEC ||
+        time >= param.bc.gaussian_end_in_yr * YEAR2SEC) return s;
+    const double sigma = param.bc.gaussian_radius * param.mesh.zlength;
+    s.on = true;
+    s.rate = rate;
+    s.inv_2r2 = 1.0 / (2.0 * sigma * sigma);
+    s.xc[0] = param.bc.gaussian_x * param.mesh.xlength;
+#ifdef THREED
+    s.xc[1] = param.bc.gaussian_y * param.mesh.ylength;
+#endif
+    s.xc[NDIMS-1] = (param.bc.gaussian_z - 1.0) * param.mesh.zlength;
+    return s;
+}
+
+
 // Exact per-element solve of the pair's effective pressure under decompaction weakening
 // (the sigmoid g itself is cf_decomp_g in compaction_flow.hpp, shared with the .compaction writer).
 // (doc/dev/compaction-flow-yp-pair.md). With zeta_eff = zeta*g(P_e) the pair's
@@ -849,6 +877,24 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                  ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
                 - cf_rho_f(param)) * param.control.gravity * var.delta_c_bg);
 
+    // Prescribed conversion point source (fluid_source.gaussian_rate; Stage A of the phase-change
+    // PRD): the conjugate FLUID-ROW volume source. Melting rate Gamma_v creates fluid volume
+    // r_rho*Gamma_v (r_rho = rho_s/rho_f) into pore space opening at Gamma_v (the porosity
+    // side, update_porosity), so the net pressure forcing is Gamma_v*(r_rho - 1) -- folded
+    // into the same slot as -div(q) below, which routes it through ALL pf forms at once
+    // (plain, pair fluid row, dilatancy closure) and leaves the flag-off path bit-exact.
+    // r_rho < 1 (a fluid denser than the solid): melting -> suction, freezing -> pressurization. NO solid-row term:
+    // with alpha = 1 the pair's exchange already carries dP_f into P_t, and the standard
+    // compaction-flow forms have no stress-free strain for phase change (an extra K*Gamma_v*dt
+    // would double-count). rho_s is the REFERENCE density rho0[mattype_ref] -- a prescribed
+    // test knob, deliberately not the local mixture rho.
+    const CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+    const double src_fac = msrc.on
+        ? (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
+           ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
+          / cf_rho_f(param) - 1.0
+        : 0.0;
+
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
     // schedule(dynamic): per-element cost here varies by an order of magnitude and the
@@ -862,14 +908,26 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W) \
+               dilat, dil_W, msrc, src_fac) \
         reduction(+:ny_clamp) reduction(max:deps_max)
     for (int e = 0; e < var.nelem; ++e) {
         double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
         // if (phi < 0.0) phi = 0.0;
         // if (phi > 1.0) phi = 1.0;
 
-        const double divq = (*var.divq)[e];   // smoothed melt-migration source (also used by rheology)
+        double divq = (*var.divq)[e];   // local copy of the smoothed melt-migration source
+                                        // (rheology reads the var.divq ARRAY, which stays
+                                        // unmodified -- only this local carries the source)
+        // Conversion-source volume mismatch rides the -div(q) slot (see src_fac above), so every
+        // pf form below (plain, pair fluid row, dilatancy closure) sees it without duplication.
+        if (msrc.on) {
+            double r2 = 0.0;
+            for (int d = 0; d < NDIMS; ++d) {
+                const double dx = (*var.coord_e)[e][d] - msrc.xc[d];
+                r2 += dx * dx;
+            }
+            divq -= src_fac * cf_melt_src(msrc, r2);
+        }
         // Fluid storage; with the fixed-stress split (control.compaction_fixed_stress = c > 0) the mass
         // balance carries the STABILIZED storage S_eff = S_f + c*alpha^2/K (alpha = 1) -- the
         // element-local Schur-complement approximation that makes the sequential coupling
@@ -1310,19 +1368,37 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // with the conjugate pf suction applied in evolve_pore_pressure. Attributed to
         // budget slot 5 (melt_plastic) with the REMOVED-sign convention (created = negative).
         const bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
+        // Prescribed conversion point source (fluid_source.gaussian_rate): the POROSITY side,
+        // Dphi/Dt += Gamma_v (the volume the consumed solid vacates).
+        // The conjugate fluid-volume mismatch Gamma_v*(r_rho - 1) lives in evolve_pore_pressure
+        // (never one-sided). Applied per (sub)step with the current dt, like the dilatancy
+        // source; placed AFTER the drain interception (the drain intercepts TRANSPORT inflow
+        // only -- a prescribed source inside a top element must not be silently erupted).
+        const CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
         double drained = 0.0;   // melt volume erupted through the surface drain this (sub)step
         double clamped = 0.0;   // net melt removed by the phi bounds (negative = created at phi_min)
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
         double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)
+        double srced   = 0.0;   // net melt CREATED by the conversion source (stored negated)
         #pragma omp parallel for default(none) \
-            shared(var, porosity, phi_min, phi_max, drain, dilat) \
-            reduction(+:drained, clamped, outflux, dilated)
+            shared(var, porosity, phi_min, phi_max, drain, dilat, msrc) \
+            reduction(+:drained, clamped, outflux, dilated, srced)
         for (int e = 0; e < var.nelem; ++e) {
             double dphi = -var.dt * (*var.divq)[e];
             outflux -= dphi * (*var.volume)[e];
             if (dphi > 0.0 && (*var.is_top_elem)[e]) {
                 drained += dphi * drain * (*var.volume)[e];
                 dphi *= 1.0 - drain;
+            }
+            if (msrc.on) {
+                double r2 = 0.0;
+                for (int d = 0; d < NDIMS; ++d) {
+                    const double dx = (*var.coord_e)[e][d] - msrc.xc[d];
+                    r2 += dx * dx;
+                }
+                const double dsrc = cf_melt_src(msrc, r2) * var.dt;
+                dphi  += dsrc;
+                srced -= dsrc * (*var.volume)[e];
             }
             if (dilat) {
                 // C3 v2: the EFFECTIVE rate (demand * g_fill from the implicit suction solve
@@ -1343,6 +1419,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         (*var.cf_budget)[LED_CLAMPED] += clamped;
         (*var.cf_budget)[LED_OUTFLUX] += outflux;
         (*var.cf_budget)[LED_PLASTIC] += dilated;
+        (*var.cf_budget)[LED_SOURCE] += srced;
 
         // STAGE 2 -- Dirichlet BOTTOM porosity BC (fix_bottom_porosity): hold the bottom-boundary
         // elements at the background phi0 (a fixed-porosity reservoir/inflow condition), so melt
