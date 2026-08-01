@@ -2,6 +2,10 @@
 #define DYNEARTHSOL3D_REMESHING_HPP
 
 int bad_mesh_quality(const Param&, const Variables&, int&, double&);
+// Metric-size remesh trigger (mesh.mmg_size_trigger_frac; return code 4 at the call sites):
+// consult ONLY when bad_mesh_quality returned 0 -- correctness triggers always win. Mutates
+// its own derived progress-guard state in var (never checkpointed).
+bool metric_size_trigger(const Param&, Variables&);
 void remesh(const Param&, Variables&, int);
 void validate_stress_remap_boundaries(const Param&, const Variables&);
 void initialize_elem_size_n(const Variables&, double_vec &);

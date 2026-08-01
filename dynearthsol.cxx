@@ -53,6 +53,9 @@ void init_var(const Param& param, Variables& var)
     var.nremesh = 0;
     var.nremesh_prior = 0;
     var.just_remeshed = false;
+    var.mmg_size_trigger_last_n = -1;
+    var.mmg_size_trigger_warned = false;
+    var.mmg_metric_scale = 1.0;
     var.noutput = 0;
     var.nphasechange = 0;
     var.nsurface = 0;
@@ -1556,6 +1559,10 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
     {
         int quality_is_bad, bad_quality_index;
         quality_is_bad = bad_mesh_quality(param, var, bad_quality_index, min_quality);
+        // Metric-size trigger (return code 4) is consulted LAST: correctness
+        // triggers (quality/distortion/tiny) always win over size conformity.
+        if (!quality_is_bad && metric_size_trigger(param, var))
+            quality_is_bad = 4;
         if (quality_is_bad) {
             if (param.sim.has_output_during_remeshing && !resumes_before_remesh) {
                 var.output->write_exact(var, checkpoint_before_remesh);

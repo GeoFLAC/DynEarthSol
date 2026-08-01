@@ -552,6 +552,59 @@ static void declare_parameters(opt::Registry &cfg,
          "field exists, except on a top-surface node or a region boundary ('[weakzone]' log lines). "
          "0 disables all three; otherwise must be finite and > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
+        ("mesh.mmg_size_trigger_frac", opt::value<double>(&p.mesh.mmg_size_trigger_frac)->default_value(0.0),
+         "Metric-size remesh trigger: fire a remesh (return code 4, consulted only when "
+         "the quality/distortion/tiny checks pass) when the count of elements larger than "
+         "mmg_size_trigger_ratio times their own metric target exceeds max(32, frac * nelem). The "
+         "target is the same reconstruction R5 size recovery uses (init size hint x plastic-strain "
+         "refinement x side-wall clamp x floor), so the fired remesh removes the firing set "
+         "(minus R5's protected populations -- top-surface contact elements are excluded from "
+         "the count for that reason). Guards: a 5-quality-check-interval holdoff, and a "
+         "progress guard that suppresses "
+         "the trigger (with one loud warning) when a fired remesh failed to shrink the violation "
+         "count by 30% -- locally unreachable targets must not cause remesh storms. "
+         "0 (default) = off, bit-exact.")
+        ("mesh.mmg_size_trigger_ratio", opt::value<double>(&p.mesh.mmg_size_trigger_ratio)->default_value(2.0),
+         "Oversized threshold for mmg_size_trigger_frac: an element counts when its size exceeds "
+         "ratio x its nodal metric target. Default 2.0 = R5's oversized-split threshold (the "
+         "trigger fires exactly when R5 has work to do). Must be >= 1.5: below that, MMG's "
+         "output scatter plus hgrad slack around a fresh remesh re-cross the threshold "
+         "immediately (remesh storm).")
+        ("mesh.mmg_size_trigger_holdoff_yr", opt::value<double>(&p.mesh.mmg_size_trigger_holdoff_yr)->default_value(3000.0),
+         "Minimum model time [yr] between any remesh and a metric-size or melt-change trigger "
+         "fire. A stability floor: each remesh leaves a stress-recovery transient that heals "
+         "over ~3 kyr (compaction-flow remesh-crossing smoke), and faster fires let the kicks compound. Keep "
+         "it at or above the healing time of your setup. Must be >= 0.\n")
+        ("mesh.mmg_dc_nodes", opt::value<double>(&p.mesh.mmg_dc_nodes)->default_value(0.0),
+         "delta_c-legality mesh refinement (control.porosity_evolution_option = 3): keep at least "
+         "this many elements per LOCAL compaction-flow compaction length delta_c = "
+         "sqrt(k(phi)*zeta_eff/eta_f) -- the same quantity as the .compaction dc_h_min column. The MMG "
+         "metric is min-clamped to delta_c/(1.5*mmg_dc_nodes) (floored at max(2*hmin, "
+         "mmg_dc_min_size)); under-resolved percolating elements are graded SPLIT (rule R8) so "
+         "the conservative freeze cannot pin them; R5 size recovery and the metric-size trigger "
+         "see the same target (arm mmg_size_trigger_frac so legality erosion between remeshes "
+         "fires a remesh). Holds legality where delta_c collapses LOCALLY (drained surface band, "
+         "channels); a domain-wide illegal background degenerates to global refinement -- raise "
+         "mat.compaction_viscosity_ratio instead there. The maintained band is [0.75*N, 1.5*N] elements per "
+         "delta_c: recommended 6 (band [4.5, 9], never illegal); 4 parks the re-fire boundary ON "
+         "the legality floor of 3 and barely acts (measured). Literature floor 3, converged >= 8. "
+         "0 (default) = off, bit-exact.")
+        ("mesh.mmg_dc_min_size", opt::value<double>(&p.mesh.mmg_dc_min_size)->default_value(0.0),
+         "Floor [m] on the delta_c target size of mmg_dc_nodes (a cost guard). The target floor "
+         "is max(2*hmin, the MMG metric floor (see mmg_remesh_defensive_tiny_ratio), this "
+         "value), hmin = smallest_size^(1/NDIMS)*resolution; 0 (default) adds no floor. A "
+         "nonzero value below hmin is an error: MMG clips it, and the size trigger would fire "
+         "forever. Must be >= 0.")
+        ("mesh.mmg_dc_max_nelem", opt::value<double>(&p.mesh.mmg_dc_max_nelem)->default_value(0.0),
+         "Element budget of the delta_c refinement (mmg_dc_nodes): if the dc-clamped metric "
+         "predicts more elements, the dc targets are enlarged uniformly to fit and a [dc-metric] "
+         "line reports the elements per delta_c reached. All consumers (metric, R5, R8, size "
+         "trigger) see the relaxed targets; the relaxation restarts from 1 at every metric "
+         "build. It guards against an element-count blow-up when the refinement is armed where "
+         "all of the background is illegal. A soft cap (MMG delivers ~15% more). 0 (default) = "
+         "3x the base metric's predicted count, anchored to the init size hint so remeshes "
+         "cannot ratchet it up. DEV(tried, 2026-07-31): unbudgeted, that case grew 73x "
+         "(doc/dev/compaction-flow.md, dc-budget).")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
          "During remeshing the element stress is a Deborah-number-weighted blend of "
@@ -3217,6 +3270,53 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
           (p.mesh.mmg_remesh_size_recovery_ratio > 1.0 && std::isfinite(p.mesh.mmg_remesh_size_recovery_ratio)))) {
         // ratio <= 1 frees elements on the gradation envelope itself, at every remesh.
         die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite value > 1.");
+    }
+
+    if (p.mesh.mmg_size_trigger_frac < 0.0) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_size_trigger_frac must be >= 0 (0 = off).");
+    }
+    if (p.mesh.mmg_size_trigger_holdoff_yr < 0.0) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_size_trigger_holdoff_yr must be >= 0.");
+    }
+    if (p.mesh.mmg_size_trigger_frac > 0.0 && p.mesh.mmg_size_trigger_ratio < 1.5) {
+        // Below ~1.5 the trigger sits inside MMG's own output scatter + hgrad slack: a fresh
+        // remesh re-crosses the threshold immediately and the trigger saws (remesh storm).
+        std::cerr << "Error: mesh.mmg_size_trigger_ratio must be >= 1.5; got "
+                  << p.mesh.mmg_size_trigger_ratio << ".\n";
+        die(EXIT_CONFIG_VALUE);
+    }
+    if (p.mesh.mmg_dc_nodes < 0.0) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_nodes must be >= 0 (0 = off).");
+    }
+    if (p.mesh.mmg_dc_nodes > 0.0) {
+        if (!p.control.is_compaction_flow()) {
+            die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_nodes refines on the compaction-flow compaction length; it "
+                      "requires control.porosity_evolution_option = 3.");
+        }
+        if (p.mesh.mmg_dc_nodes < 3.0)
+            std::cerr << "Warning: mesh.mmg_dc_nodes = " << p.mesh.mmg_dc_nodes
+                      << " is below the delta_c-legality floor of 3 (Connolly & Podladchikov "
+                         "2007; see the .compaction res_dc_h_min column) -- the refinement will maintain "
+                         "an under-resolved mesh.\n";
+        if (p.mesh.mmg_size_trigger_frac <= 0.0)
+            std::cerr << "Warning: mesh.mmg_dc_nodes is set but mesh.mmg_size_trigger_frac is 0: "
+                         "legality erosion between remeshes will NOT fire a remesh, so the "
+                         "delta_c refinement acts only at quality/distortion-triggered remeshes. "
+                         "Arm mmg_size_trigger_frac (e.g. 0.002) for active maintenance.\n";
+        const double hmin_mmg = std::pow(p.mesh.smallest_size, 1.0 / NDIMS) * p.mesh.resolution;
+        if (p.mesh.mmg_dc_min_size > 0.0 && p.mesh.mmg_dc_min_size < hmin_mmg) {
+            die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_min_size = ", p.mesh.mmg_dc_min_size,
+                      " is below MMG's hmin = smallest_size^(1/NDIMS)*resolution = ", hmin_mmg,
+                      " -- such a target is silently unreachable (MMG clips it) and the size trigger would "
+                      "fire forever. Raise mmg_dc_min_size or lower mesh.smallest_size.");
+        }
+    }
+    if (p.mesh.mmg_dc_min_size < 0.0) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_min_size must be >= 0 (0 = 2x MMG hmin).");
+    }
+    if (p.mesh.mmg_dc_max_nelem < 0.0) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_max_nelem must be >= 0 (0 = 3x the base metric's "
+                  "predicted element count).");
     }
 
     if (!(p.mesh.remesh_deborah_min > 0 &&

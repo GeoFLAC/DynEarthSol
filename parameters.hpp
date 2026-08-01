@@ -222,6 +222,19 @@ struct Mesh {
     double mmg_remesh_defensive_quality_ratio;
     double mmg_remesh_size_recovery_ratio;
 
+    // Metric-size remesh trigger (metric_size_trigger in remeshing.cxx); rules in --help
+    double mmg_size_trigger_frac;    // oversized fraction of nelem that fires; 0 = off
+    double mmg_size_trigger_ratio;   // oversized: esize > ratio x the nodal metric target
+    double mmg_size_trigger_holdoff_yr; // minimum model time [yr] between any remesh and a fire
+                                     // (see trigger_held_off, remeshing.cxx)
+
+    // delta_c-legality refinement (compaction flow): the target rule (headroom, floor, budget) is
+    // the header of dc_target_size / dc_target_ctx in remeshing.cxx
+    double mmg_dc_nodes;             // target elements per delta_c; 0 = off
+    double mmg_dc_min_size;          // floor [m] on the delta_c target size; 0 = none beyond 2*hmin
+    double mmg_dc_max_nelem;         // element budget of the dc refinement; 0 = 3x the base
+                                     // metric's predicted count
+
     // Deborah-number-weighted blend of NN-remapped vs SPR-recovered stress at remeshing
     double remesh_deborah_min;
     double remesh_deborah_max;
@@ -1565,6 +1578,16 @@ struct Variables {
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
                         // remesh #N continues across a restart
     bool just_remeshed;
+    // Metric-size trigger progress guard (metric_size_trigger, remeshing.cxx): the oversized
+    // count the last FIRED trigger saw (-1 = armed), and whether the suppression warning has
+    // printed for the current episode. Derived state, never checkpointed -- a restart re-arms
+    // the trigger (worth at most one extra remesh).
+    int mmg_size_trigger_last_n;
+    bool mmg_size_trigger_warned;
+    // delta_c budget relaxation (>= 1) from compute_metric_field's element-budget pass, read by
+    // dc_target_ctx (see dc_target_size). Not checkpointed: a restart resets it to 1 and the
+    // first metric build restores it.
+    double mmg_metric_scale;
     int noutput;
     int nphasechange;
     int nsurface;

@@ -1145,7 +1145,95 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
 #endif
 }
 
-void compute_metric_field(const Param &param, const Variables &var, double_vec &metric, double_vec &etmp,
+
+// delta_c-LEGALITY refinement (mesh.mmg_dc_nodes > 0 && control.porosity_evolution_option = 3; PRD
+// doc/dev/compaction-flow-mesh-refinement.md). The compaction-flow compaction length
+// delta_c = sqrt(k(phi) * zeta_eff / eta_f) is a MOVING resolution target (it decays wherever
+// the surface drain depletes phi, and decompaction weakening shrinks it to delta_c/sqrt(R)
+// inside channels); below ~N_dc elements per delta_c the compaction physics is mesh-pinned
+// and the C1 yield avalanche returns (the 13-kyr stick-slip artifact). This context struct +
+// evaluator are the SINGLE SOURCE for the per-element delta_c and its target size
+//   h_t(e) = max( delta_c(e) / (N_dc * s),  h_floor ),   s = 1.5 headroom,
+//   h_floor = max(2*hmin, the metric floor, mesh.mmg_dc_min_size)   (never park on hmin:
+//             the tiny-element trigger fires there -- remesh storm)
+// consumed by build_metric_targets (=> R5 + the metric-size trigger), compute_metric_field's
+// nodal clamp, and rule R8. delta_c itself comes from the shared compaction_flow.hpp helpers
+// (cf_delta_c / cf_dc_elem_size), so the .compaction dc_h_min column is the acceptance metric.
+// phi is floored at mat.porosity_min before k(phi): the kernel clamps evolved phi there, so a
+// drained band sitting on the floor keeps its delta_c(phi_min) constraint instead of
+// dropping out through the percolation gate (PRD open question 1). Elements with k = 0 or
+// zeta = 0 after that floor have no compaction physics and get NO constraint (DBL_MAX).
+// The headroom s and the R5/trigger oversized ratio 2.0 bracket the maintained legality
+// band: refined to ~1.5*N_dc elements per delta_c, allowed to erode to ~0.75*N_dc before
+// the metric-size trigger re-fires.
+struct DcTargetCtx {
+    bool on = false;
+    double n_dc = 0.0, h_floor = 0.0;
+    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0;
+    bool decomp = false;
+    double dw_invR = 1.0, dw_lam = 0.0;
+    double h_scale = 1.0;   // budget-guard relaxation (var.mmg_metric_scale, >= 1)
+};
+
+static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
+{
+    DcTargetCtx c;
+    c.on = param.control.is_compaction_flow() &&
+           param.mesh.mmg_dc_nodes > 0.0;
+    if (!c.on) return c;
+    c.n_dc    = param.mesh.mmg_dc_nodes;
+    c.h_floor = std::max({2.0 * refine_floors(param.mesh).hmin, mmg_metric_floor(param.mesh),
+                          param.mesh.mmg_dc_min_size});
+    c.eta_f   = cf_eta_f(param);
+    c.perm0   = cf_perm0(param);
+    c.n_perm  = cf_n_perm(param);
+    c.phi_min = param.mat.porosity_min;
+    c.h_scale = var.mmg_metric_scale;
+    c.decomp  = param.mat.decompaction_weakening > 1.0;
+    if (c.decomp) {
+        // Same sigmoid parameters as the pair kernel / the .compaction writer.
+        const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
+                       ? param.mat.mattype_ref : 0;
+        c.dw_invR = 1.0 / param.mat.decompaction_weakening;
+        c.dw_lam  = param.mat.decompaction_weakening_width
+                  * (param.mat.rho0[mref] - cf_rho_f(param))
+                  * param.control.gravity * var.delta_c_bg;
+    }
+    return c;
+}
+
+// Local delta_c of element e, or 0 when it has no compaction physics. Valid mid-step and inside
+// remesh() before the remap; never after reallocate_variables, which zeroes var.zeta.
+static double dc_elem(const DcTargetCtx &c, const Variables &var, int e)
+{
+    // NOTE: the phi floor keeps the drained band constrained ONLY while
+    // CF_PHI_PERCOLATION < porosity_min (today the threshold is 0). If the percolation
+    // threshold is ever raised above the phi floor, k(phi_min) = 0 silently drops the
+    // band's constraint -- revisit this floor then (compaction_flow.hpp, cf_delta_c note).
+    const double phi = std::max((*var.porosity)[e], c.phi_min);
+    const double k = cf_permeability(phi, c.perm0, c.n_perm);
+    const double zeta = (*var.zeta)[e];
+    if (k <= 0.0 || zeta <= 0.0) return 0.0;
+    double g_eff = 1.0;
+    if (c.decomp) {
+        const double pe = -trace((*var.stress)[e]) / NDIMS - (*var.fluid_pressure)[e];
+        g_eff = cf_decomp_g(pe, c.dw_invR, c.dw_lam);
+    }
+    return cf_delta_c(k, zeta, g_eff, c.eta_f);
+}
+
+static double dc_target_size(const DcTargetCtx &c, const Variables &var, int e)
+{
+    const double dc = dc_elem(c, var, e);
+    if (dc <= 0.0) return std::numeric_limits<double>::max();
+    const double s = 1.5;   // headroom; also covers the ~1.075x offset between the
+                            // equilateral metric h and the sqrt(2A) dc/h convention
+    return std::max(c.h_scale * dc / (c.n_dc * s), c.h_floor);
+}
+
+
+
+void compute_metric_field(const Param &param, Variables &var, double_vec &metric, double_vec &etmp,
                           double_vec &refined_size,
                           const array_t &old_coord, const conn_t &old_connectivity)
 {
@@ -1405,6 +1493,76 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
             if ((*var.bcflag)[n] & side_bits)
                 metric[n] = std::min(metric[n], res);
     }
+
+    // delta_c nodal min clamp (dc_target_size): each node takes the finest dc target of its
+    // supporting elements. A downward min like the wall clamp, so presubdivide_interface_edges'
+    // neighbourhood-min preserves it; build_metric_targets carries the same term.
+    //
+    // Element budget (mesh.mmg_dc_max_nelem): above the predicted count, enlarge the dc targets
+    // uniformly (h_scale) and say so: a dropped legality target must be visible (doc/dev/compaction-flow.md,
+    // dc-budget). var.mmg_metric_scale feeds h_scale to every consumer; the solve restarts from
+    // 1 at each metric build, so the relaxation decays with the demand.
+    {
+        DcTargetCtx dcc = dc_target_ctx(param, var);
+        if (dcc.on) {
+            dcc.h_scale = 1.0;
+            // Per-element predicted count of the metric ask; with_dc folds the (scaled) dc
+            // targets in, without it this measures the BASE rules alone. A SOFT cap: it
+            // undercounts hgrad spreading and the nodal support-min (measured ~+15%
+            // delivered over predicted).
+            auto predict = [&](bool with_dc) {
+                double p = 0.0;
+                #pragma omp parallel for default(none) reduction(+:p) \
+                    shared(var, metric, dcc, old_connectivity, sizefactor, with_dc)
+                for (int e = 0; e < var.nelem; e++) {
+                    double h = with_dc ? dc_target_size(dcc, var, e)
+                                       : std::numeric_limits<double>::max();
+                    ConstConnAccessor conn = old_connectivity[e];
+                    for (int i = 0; i < NODES_PER_ELEM; ++i)
+                        h = std::min(h, metric[conn[i]]);
+                    p += (*var.volume)[e] / (sizefactor * std::pow(h, NDIMS));
+                }
+                return p;
+            };
+            // The auto cap is anchored to the base metric's predicted count (from the frozen
+            // init_elem_size_n), not to var.nelem: that would ratchet, each remesh's delivery
+            // raising the next cap.
+            const double cap = (param.mesh.mmg_dc_max_nelem > 0.0)
+                             ? param.mesh.mmg_dc_max_nelem : 3.0 * predict(false);
+            double predicted = predict(true);
+            for (int iter = 0; iter < 4 && predicted > cap; ++iter) {
+                dcc.h_scale *= std::pow(predicted / cap, 1.0 / NDIMS);
+                predicted = predict(true);   // re-measure AFTER scaling (floors bind)
+            }
+            if (dcc.h_scale > 1.0) {
+                std::cout << "      [dc-metric] element budget: predicted " << (long)predicted
+                          << " vs cap " << (long)cap << " -- delta_c targets ENLARGED by "
+                          << dcc.h_scale << " (effective elements per delta_c ~ "
+                          << param.mesh.mmg_dc_nodes / dcc.h_scale
+                          << " of the " << param.mesh.mmg_dc_nodes
+                          << " asked; raise mesh.mmg_dc_max_nelem, or raise mat.compaction_viscosity_ratio "
+                          << "if the whole domain is illegal).\n";
+                if (predicted > 1.05 * cap)   // tolerance: exact convergence lands ~ cap
+                    std::cout << "      [dc-metric] budget UNREACHABLE: floors / the base "
+                              << "metric alone predict " << (long)predicted
+                              << " > cap -- enlarging delta_c targets further cannot help; "
+                              << "the excess comes from mesh.smallest_size / mmg_dc_min_size "
+                              << "floors or the non-dc refinement rules.\n";
+            }
+            var.mmg_metric_scale = dcc.h_scale;
+            #pragma omp parallel for default(none) shared(var, metric, dcc)
+            for (int n = 0; n < var.nnode; n++) {
+                double h_t = std::numeric_limits<double>::max();
+                const int nsup = var.support.size(n);
+                const int* sup = var.support.patch(n);
+                for (int i = 0; i < nsup; ++i)
+                    h_t = std::min(h_t, dc_target_size(dcc, var, sup[i]));
+                if (h_t < metric[n]) metric[n] = h_t;
+            }
+        } else {
+            var.mmg_metric_scale = 1.0;
+        }
+    }
 }
 
 // ============================================================================
@@ -1415,7 +1573,8 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 //
 // Each rule may only increase the freedom allowed for a node or element.
 // R1/R2 rule_repair_and_refine, R3 rule_boundary_nodes, R4 rule_side_strip,
-// R5 rule_size_recovery. detect_flatten_broken supplies the R6 flags.
+// R8 rule_cf_legality (mmg_dc_nodes; runs before R5), R5 rule_size_recovery.
+// detect_flatten_broken supplies the R6 flags.
 // mark_quiet_required applies R6 and combines it with R7 on the collapse path.
 // mmg_adapt_quality_gated checks the result. Initial refinement in mesh.cxx
 // uses the same gate.
@@ -1444,6 +1603,7 @@ struct FreezeCounts {
     int n_r4_free  = 0;               // R4 side strip
     int n_r2_nmd_held = 0;            // R2 suppressed: element carries the NMD arrest core
     int n_r5_free  = 0;               // R5 size recovery (fossil-fine / oversized)
+    int n_r8_split = 0;               // R8 compaction-flow delta_c legality (dc/h < mmg_dc_nodes)
     // Movable-NODE attribution by node_rule (R3 grades nodes, not elements, so it only shows here).
     int n_mv[NODE_RULE_CODES] = {};
 };
@@ -1825,6 +1985,51 @@ void presubdivide_interface_edges(std::vector<double> &coord, std::vector<int> &
 namespace {
 #endif  // !THREED
 
+// Per-node metric TARGET (pre-gradation) and per-element current size, in R5's equilateral
+// esize convention sqrt(V/sizefactor) / cbrt(V/sizefactor). SINGLE SOURCE for "what size does
+// the metric system want at this node", so R5 and the metric-size remesh trigger
+// (metric_size_trigger) can never drift apart: plastic_size_targets, times
+// compute_metric_field's kept factor, min'd with the delta_c legality target of every element
+// of the node (DcTargetCtx), clamped to ~resolution on the restored side walls
+// (clamp_side_bits, option 13) and floored at the metric floor. compute_metric_field
+// expresses the SAME rules in its volume-ratio nodal aggregation; any NEW refinement source
+// must be added BOTH there and here, itself single-sourced as a per-element target-size
+// function.
+static void build_metric_targets(const Param &param, const Variables &var,
+                                 const conn_t &connectivity, int nnode, int nelem,
+                                 uint clamp_side_bits,
+                                 std::vector<double> &target_raw, std::vector<double> &esize)
+{
+    const double coeff = param.mesh.mmg_metric_refine_coeff;
+    const double metric_floor = mmg_metric_floor(param.mesh);
+    plastic_size_targets(coeff, connectivity, *var.volume, *var.plstrain, *var.init_elem_size_n,
+                         nnode, nelem, esize, target_raw);
+    const bool keep = !param.mesh.mmg_metric_refine_recover;
+    if (keep) {
+        for (int n = 0; n < nnode; ++n) {   // the kept factor compute_metric_field applied
+            const double t = plastic_size_target(var, coeff, n);
+            if (t > (*var.refined_elem_size_n)[n])
+                target_raw[n] *= (*var.refined_elem_size_n)[n] / t;
+        }
+    }
+    // delta_c legality (dc_target_size): min each element's target into its nodes, so R5
+    // neither coarsens dc-refined elements nor misses dc-oversized ones.
+    const DcTargetCtx dcc = dc_target_ctx(param, var);
+    if (dcc.on) {
+        for (int e = 0; e < nelem; ++e) {
+            const double tdc = dc_target_size(dcc, var, e);
+            ConstConnAccessor conn = connectivity[e];
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                target_raw[conn[i]] = std::min(target_raw[conn[i]], tdc);
+        }
+    }
+    for (int n = 0; n < nnode; ++n) {
+        if ((*var.bcflag)[n] & clamp_side_bits)
+            target_raw[n] = std::min(target_raw[n], param.mesh.resolution);  // wall clamp
+        target_raw[n] = std::max(target_raw[n], metric_floor);
+    }
+}
+
 // R5 SIZE RECOVERY: free a quiet element whose size left the range MMG would build. The wall clamp
 // (option 13) and the plastic-strain refinement make elements finer than init_elem_size_n; frozen
 // once quiet, the fine area could only grow (with mmg_metric_refine_recover = no the refinement is
@@ -1859,28 +2064,16 @@ void rule_size_recovery(const Param &param, const Variables &var,
     }
 
     const double hgrad = 1.3;   // MMG's default gradation; mmg_adapt does not override it
-    const double coeff = param.mesh.mmg_metric_refine_coeff;
-    const double metric_floor = mmg_metric_floor(param.mesh);
 
-    // (1) per-node fine target
-    std::vector<double> achievable, esize;
-    plastic_size_targets(coeff, connectivity, *var.volume, *var.plstrain, *var.init_elem_size_n,
-                         nnode, nelem, esize, achievable);
-    const bool keep = !param.mesh.mmg_metric_refine_recover;
-    for (int n = 0; n < nnode; ++n) {
-        if (keep) {   // the kept factor compute_metric_field applied to this node's metric
-            const double t = plastic_size_target(var, coeff, n);
-            if (t > (*var.refined_elem_size_n)[n])
-                achievable[n] *= (*var.refined_elem_size_n)[n] / t;
-        }
-        if ((*var.bcflag)[n] & clamp_side_bits)
-            achievable[n] = std::min(achievable[n], param.mesh.resolution);  // wall clamp
-        achievable[n] = std::max(achievable[n], metric_floor);
-    }
-
-    // Targets before the gradation sweep: OVERSIZED compares an element with its own target, not
-    // with an envelope a fine neighbour graded down.
-    std::vector<double> target_raw = achievable;
+    // (1) per-node fine target (shared reconstruction -- see build_metric_targets above).
+    // target_raw is each node's own intrinsic metric size BEFORE the gradation sweep: the
+    // oversized-element rule below compares against it (not the graded envelope) -- MMG
+    // applies its own hgrad, so we only free an element that is >= 2x its OWN target,
+    // never merely because a fine neighbour graded the envelope down.
+    std::vector<double> target_raw, esize;
+    build_metric_targets(param, var, connectivity, nnode, nelem, clamp_side_bits,
+                         target_raw, esize);
+    std::vector<double> achievable = target_raw;   // graded in place below
 
     // (2) gradation envelope: fixpoint of achievable(n) <= min(elem neighbours) * hgrad.
     //     Sweeps needed = mesh diameter in rings; 512 is a heuristic cap on that diameter.
@@ -1962,6 +2155,38 @@ void rule_size_recovery(const Param &param, const Variables &var,
                   << n_top_skipped << " top-surface, "
                   << n_mat_skipped << " iface, "
                   << n_fixed_skipped << " fixed-side band).\n";
+}
+
+
+// R8 compaction flow DELTA_C LEGALITY -- grade SPLIT an element whose compaction length is under-resolved,
+// dc/h < mesh.mmg_dc_nodes (the .compaction res_dc_h_min predicate). The metric asks for the
+// refinement; this rule lets MMG deliver it where the freeze would keep the element required.
+// SPLIT, never FREE: nodes stay pinned, so fields are carried with least damage and the
+// free-surface band refines without unpinning surface nodes. FROZEN -> SPLIT only.
+static void rule_cf_legality(const Param &param, const Variables &var,
+                              int nelem, FreezeMask &m)
+{
+    const DcTargetCtx c = dc_target_ctx(param, var);
+    if (!c.on) return;
+    int n_split = 0;
+    for (int e = 0; e < nelem; ++e) {
+        if (m.elem_grade[e] != ELEM_FROZEN) continue;
+        const double dc = dc_elem(c, var, e);
+        if (dc <= 0.0) continue;                        // no compaction physics here
+        if (dc >= c.n_dc * cf_dc_elem_size((*var.volume)[e])) continue;   // legal
+        // Split only when the floored target (dc_target_size) asks for a finer element: a
+        // band parked at h_floor would otherwise be re-tessellated and remapped at every
+        // remesh. Same gate as metric_size_trigger's top-band exception.
+#ifdef THREED
+        const double h_metric = std::cbrt((*var.volume)[e] / sizefactor);
+#else
+        const double h_metric = std::sqrt((*var.volume)[e] / sizefactor);
+#endif
+        if (h_metric <= dc_target_size(c, var, e)) continue;
+        m.elem_grade[e] = ELEM_SPLIT;
+        ++n_split;
+    }
+    m.counts.n_r8_split = n_split;
 }
 
 
@@ -2047,6 +2272,13 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
                       << "; blocking movable-node refs: R1=" << blk[1]
                       << " R3=" << blk[3] << " R4=" << blk[4] << "\n";
     }
+
+    // R8 runs BEFORE R5 deliberately (Stage-3 fix; measured at the r_zeta = 1 point): a
+    // delta_c-under-resolved element is graded SPLIT (nodes pinned, fields carried) here,
+    // and R5 skips SPLIT elements -- otherwise R5's oversized branch grades the same
+    // element FREE first (movable nodes, full re-tessellation/remap), which R8 may not
+    // downgrade, and the interior dc refinement is delivered with needless field damage.
+    rule_cf_legality(param, var, nelem, m);  // R8 (sets m.counts.n_r8_split itself)
 
     rule_size_recovery(param, var, connectivity, nnode, nelem, clamp_side_bits,
                        fixed_side_bits, m);  // R5
@@ -2174,8 +2406,9 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
         std::cout << note << ".\n";
     }
     if (n_split) {
-        std::cout << "      [freeze]   split: " << n_split << " R2 plastic-strain growth";
+        std::cout << "      [freeze]   split: " << n_split - c.n_r8_split << " R2 plastic-strain growth";
         if (c.n_r2_nmd_held) std::cout << ", " << c.n_r2_nmd_held << " R2 held (NMD arrest core)";
+        if (c.n_r8_split) std::cout << ", " << c.n_r8_split << " R8 compaction-flow delta_c legality";
         std::cout << " (refined in place, nodes pinned).\n";
     }
     const int n_movable = mnode - n_req_node;
@@ -3730,6 +3963,122 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
 #endif  // end of if THREED
 
 } // anonymous namespace
+
+// METRIC-SIZE remesh trigger (mesh.mmg_size_trigger_frac > 0; PRD
+// doc/dev/compaction-flow-mesh-refinement.md): fire a remesh when enough elements are
+// ACTIONABLE-OVERSIZED against the shared metric target, so refinement rules act when the
+// FIELDS move, not only when an unrelated quality/tiny/distortion trigger happens to fire.
+// The predicate deliberately equals R5's oversized-split rule -- esize > ratio * (max nodal
+// target_raw), same build_metric_targets reconstruction, ratio default 2.0 = R5's hard-coded
+// split threshold -- so the fired remesh removes exactly the firing set and the hysteresis is
+// inherited, not tuned (a fresh remesh's MMG output scatter sits far below 2x; validated
+// >= 1.5 in input.cxx against the smallest_vol/hmin storm class).
+// Ordering: the caller consults this LAST, only when bad_mesh_quality returned 0 --
+// correctness triggers (quality/distortion/tiny) always win; size conformity is fidelity.
+// Guards: a model-time holdoff of 5 quality-check intervals (dt-proxied) bounds the remesh
+// frequency, and the PROGRESS GUARD suppresses the trigger when a fired remesh failed to
+// shrink the violation count by >= 30% -- the hgrad envelope, required interface edges, or
+// frozen elements can all make a target locally unreachable in ways no static validation
+// catches, and the trigger must not saw against them. Guard state (var.mmg_size_trigger_*)
+// is derived, never checkpointed: a restart re-arms the trigger, worth at most one extra
+// remesh.
+bool metric_size_trigger(const Param &param, Variables &var)
+{
+    const double frac = param.mesh.mmg_size_trigger_frac;
+    if (frac <= 0.0) return false;                                   // off (default)
+    if ((int)var.init_elem_size_n->size() != var.nnode) return false;  // no hint yet
+    // Holdoff since the last remesh (ANY cause): the LARGER of 5 quality-check intervals
+    // (the anti-saw floor) and mmg_size_trigger_holdoff_yr of MODEL TIME. The model-time
+    // term is a STABILITY requirement, not a cost knob: every remesh leaves a post-remesh
+    // SPR force-dipole transient that heals over ~3 kyr (measured on the compaction-flow remesh-crossing
+    // smoke), and a fire cadence below the healing time lets the kicks COMPOUND -- the
+    // 400-kyr acceptance run destabilized exactly this way (cadence fell 1.2 -> 0.4 kyr as
+    // refinement begat faster erosion begat more refinement; velocity blew up 6 orders at
+    // t = 284.7 kyr). The default must therefore sit at/above the healing time.
+    const double holdoff = std::max(
+        5.0 * param.mesh.quality_check_step_interval * var.dt,
+        param.mesh.mmg_size_trigger_holdoff_yr * 3.1557e7);
+    if (var.time - var.last_remesh_time < holdoff) return false;
+
+    // Same wall-clamp bits as compute_metric_field: ALL restored sides, not inflow-gated.
+    uint clamp_side_bits = 0;
+    if (param.mesh.remeshing_option == 13) {
+        clamp_side_bits = BOUNDX0 | BOUNDX1;
+#ifdef THREED
+        clamp_side_bits |= BOUNDY0 | BOUNDY1;
+#endif
+    }
+    // The targets carry var.mmg_metric_scale of the last metric build: after a budget
+    // relaxation the run stays at relaxed legality until a remesh re-solves the scale (a lag).
+    std::vector<double> target_raw, esize;
+    build_metric_targets(param, var, *var.connectivity, var.nnode, var.nelem,
+                         clamp_side_bits, target_raw, esize);
+
+    // Count only elements the remesh could actually split: elements touching a top-surface
+    // node are skipped by R5's surface guard (they stay required, MMG cannot split them),
+    // so counting them would fire guaranteed-futile remeshes in surface-active runs and
+    // latch the progress guard off. EXCEPTION: when the delta_c-legality rule is armed
+    // (mmg_dc_nodes), R8 grades under-resolved elements SPLIT everywhere including the
+    // surface band -- the band IS its driving use case -- so a top-contact element counts
+    // iff its delta_c target (not the plstrain one) is what is violated. R5's other skip
+    // populations (R2 SPLIT band, fixed-side band) are remesh-time information not
+    // reproducible here; those residuals are what the progress guard is for.
+    std::vector<char> top_elem(var.nelem, 0);
+    for (int i = 0; i < var.ntop_elems; ++i)
+        top_elem[(*var.top_elems)[i]] = 1;
+    const DcTargetCtx dcc = dc_target_ctx(param, var);
+
+    const double ratio = param.mesh.mmg_size_trigger_ratio;
+    int n_over = 0, worst_e = -1;
+    double worst = 0.0;
+    for (int e = 0; e < var.nelem; ++e) {
+        if (top_elem[e]) {
+            if (!dcc.on) continue;
+            const double hdc = dc_target_size(dcc, var, e);
+            if (hdc == std::numeric_limits<double>::max() || esize[e] <= ratio * hdc)
+                continue;                       // not R8-actionable: skip as before
+        }
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double tgt = target_raw[conn[0]];
+        for (int i = 1; i < NODES_PER_ELEM; ++i)
+            tgt = std::max(tgt, target_raw[conn[i]]);   // R5's oversized convention
+        const double r = esize[e] / tgt;
+        if (r > ratio) {
+            ++n_over;
+            if (r > worst) { worst = r; worst_e = e; }
+        }
+    }
+
+    const int threshold = std::max(32, (int)(frac * var.nelem));
+    // Progress guard: armed by the last fired trigger; suppress while the count sits in
+    // [70%, 100%] of what that remesh was asked to fix. Re-arm on EITHER side of the band:
+    // below = the remesh (or a later one) made progress; above = genuinely NEW oversized
+    // work accumulated elsewhere, which must not stay silently suppressed behind a small
+    // stuck set.
+    if (var.mmg_size_trigger_last_n >= 0) {
+        if (n_over > 0.7 * var.mmg_size_trigger_last_n &&
+            n_over <= var.mmg_size_trigger_last_n) {
+            if (n_over > threshold && !var.mmg_size_trigger_warned) {
+                std::cout << "      [trigger] metric-size SUPPRESSED: the last size-triggered "
+                          << "remesh left " << n_over << " of " << var.mmg_size_trigger_last_n
+                          << " oversized element(s) (worst h/target = " << worst
+                          << " at elem " << worst_e << ") -- target locally unreachable "
+                          << "(hgrad envelope / required entities / frozen elements)?\n";
+                var.mmg_size_trigger_warned = true;
+            }
+            return false;
+        }
+        var.mmg_size_trigger_last_n = -1;                            // progress made: re-arm
+        var.mmg_size_trigger_warned = false;
+    }
+
+    if (n_over <= threshold) return false;
+    std::cout << "      [trigger] metric-size: " << n_over << " element(s) > "
+              << ratio << "x their metric target (threshold " << threshold
+              << ", worst h/target = " << worst << " at elem " << worst_e << ").\n";
+    var.mmg_size_trigger_last_n = n_over;
+    return true;
+}
 
 
 void initialize_elem_size_n(const Variables &var, double_vec &init_elem_size_n)
