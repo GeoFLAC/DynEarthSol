@@ -714,6 +714,43 @@ void initial_porosity_blob(const Param &param, const Variables &var,
                            : delta_c;
     const double xi_max = use_table ? xi_tab.back() : 0.0;
 
+    // LATERAL SEED for the 1-D column (porosity_blob_perturb). The column shape uses the vertical
+    // distance alone, so it is EXACTLY uniform in x -- and a uniform state cannot select a
+    // transverse wavelength, which is precisely what a channel-spacing test has to measure.
+    // It is also the state that most strongly forces the coherent domain-wide piston mode. This
+    // modulation has ZERO domain mean, so it does NOT remove the k=0 forcing -- it adds competing
+    // k>0 content and relies on that content outgrowing the piston mode.
+    // DEV(open, 2026-08-03): that the k>0 content outgrows the piston mode is an empirical
+    //   expectation, not verified (doc/dev/compaction-flow.md, lateral-seed-piston).
+    // So modulate the band's ANOMALY (phi - phi0, leaving the far field exactly at phi0):
+    //   phi = phi0 + (phi_col - phi0) * (1 + eps * S(x)),
+    //   S(x) = sum_d sum_{n=1..N} sin(2*pi*n*x_d/L_d + theta_n) / sqrt(N * n_horiz)
+    // over the n_horiz = NDIMS-1 horizontal directions. The modes are fixed PHYSICAL wavelengths
+    // L/1 .. L/N, NOT per-element noise: white noise has an h-dependent spectrum, so two
+    // resolutions would start from physically different CONTINUUM seeds and a grid-convergence
+    // comparison would mean nothing. (Two resolutions still sample that one continuum seed at
+    // their own centroids, so they agree to O(h^2) -- and only while L/N stays resolved, which
+    // input.cxx checks.) Phases are deterministic (golden-ratio sequence, no RNG), so the seed
+    // is reproducible and every arm is identical. RMS modulation is eps/sqrt(2); worst-case peak
+    // eps*sqrt(N*n_horiz) (input.cxx warns past 1, where the anomaly would change sign).
+    // 3D LIMITATION: the sum is SEPARABLE, S(x) + S(y), so it contains only axis-aligned
+    // wavevectors (kx,0) and (0,ky) -- never oblique ones. It cannot seed a hexagonal or oblique
+    // channel pattern and biases 3D pattern selection onto the mesh axes. Fine for the 2D
+    // spacing test it was written for; give 3D modes with both components before using it there.
+    const double eps_pert = param.ic.porosity_blob_1d_column ? param.ic.porosity_blob_perturb : 0.0;
+    const int    n_pert   = param.ic.porosity_blob_perturb_modes;
+    const bool   do_pert  = (eps_pert != 0.0 && n_pert > 0);
+    const int    n_horiz  = NDIMS - 1;
+    double_vec   theta;                  // phase per (horizontal dim, mode); built once
+    double       pert_norm = 0.0;
+    if (do_pert) {
+        const double golden = 0.6180339887498949;   // frac(golden ratio): low-discrepancy phases
+        theta.resize((std::size_t)n_pert * n_horiz);
+        for (std::size_t i = 0; i < theta.size(); ++i)
+            theta[i] = 2.0 * M_PI * std::fmod((i + 1) * golden, 1.0);
+        pert_norm = 1.0 / std::sqrt((double)(n_pert * n_horiz));
+    }
+
     for (int e = 0; e < var.nelem; ++e) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
         double center[NDIMS] = {0};
@@ -754,6 +791,17 @@ void initial_porosity_blob(const Param &param, const Variables &var,
         } else {
             const double ch = std::cosh(r / sigma_fb);
             phi = phi0 + amp / (ch * ch);
+        }
+
+        if (do_pert) {
+            double s = 0.0;
+            for (int d = 0; d < n_horiz; ++d) {
+                const double u = (center[d] - lo[d]) / (hi[d] - lo[d]);
+                const std::size_t row = (std::size_t)d * n_pert;
+                for (int n = 1; n <= n_pert; ++n)
+                    s += std::sin(2.0 * M_PI * n * u + theta[row + (n - 1)]);
+            }
+            phi = phi0 + (phi - phi0) * (1.0 + eps_pert * s * pert_norm);
         }
 
         if (phi < 0.0) phi = 0.0;

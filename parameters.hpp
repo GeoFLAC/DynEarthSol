@@ -828,11 +828,13 @@ struct IC {
                                     // <=0 => use mat.visc_min (correct only for isoviscous runs)
     bool porosity_blob_1d_column;   // true => horizontally-uniform 1-D column (vertical distance);
                                     // false (default) => localized radial blob (circle/sphere)
+    double porosity_blob_perturb;   // lateral seed: modulates the 1-D column's anomaly by
+                                    // (1 + eps*S(x)); 0 (default) => off. 1-D column only.
+    int porosity_blob_perturb_modes; // number of horizontal sine modes in S (wavelengths L/1..L/N);
+                                    // default 8. Read only when porosity_blob_perturb != 0.
     bool porosity_blob_gaussian;    // true => legacy Gaussian profile (sigma = porosity_blob_radius*height);
                                     // false (default) => finite-amplitude magma solitary-wave profile
-    double pore_pressure_offset;    // uniform offset [Pa] added to the pf IC everywhere; with the top-row
-                                    // Dirichlet pin this creates a STEP boundary condition for the pf
-                                    // diffusion benchmark (T1.5, erfc solution). default 0.
+    double pore_pressure_offset;    // uniform offset [Pa] on the pf IC (benchmark T1.5 step BC)
 };
 
 // Transversely isotropic stiffness in Love's (1927) notation, with the symmetry

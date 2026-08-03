@@ -2834,10 +2834,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (param.control.is_compaction_flow()
             && !param.control.compaction_yp_pair
             && !(*var.is_top_elem)[e]) {
-            // Apply the eigenstrain ONLY on the real-step pass. update_stress runs every PT
-            // iteration; the normal elastic dv = volume/volume_old-1 = 0 during PT (mesh frozen) so it
-            // does not accumulate -- a nonzero dv_fluid every iteration would over-accumulate ~PT_max_iter
-            // times and blow up. So advance the eigenstrain once per real step (like the mesh volume change).
+            // The eigenstrain must advance ONCE per real step. update_stress also runs every PT
+            // iteration, where a nonzero dv_fluid each iteration would over-accumulate ~PT_max_iter
+            // times and blow up -- the guard is that compaction flow and has_PT are mutually
+            // exclusive at input validation (input.cxx), so with compaction-flow on this pass IS the real step.
             dv_fluid = -(*var.divq)[e] * var.dt;
             const double dvf_max = param.control.compaction_eigenstrain_max; // clamp boundary div(q) spikes
             if (dv_fluid >  dvf_max) dv_fluid =  dvf_max;

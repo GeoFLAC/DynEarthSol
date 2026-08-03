@@ -384,6 +384,24 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // append-only rule below) = cumulative melt volume CREATED by the prescribed conversion
 // point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
 // convention like melt_plastic (melting accumulates negative); var.cf_budget[7].
+// res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
+// with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
+// CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
+// regions to porosity_min, where delta_c ~ phi^((n_perm - m_visc)/2) collapses and PINS the
+// minimum below the >= 3 legality floor at any affordable resolution -- two Tier-2
+// verification runs were abandoned chasing that unsatisfiable gate. The measured ladder and
+// the metric comparison live where they can be kept current, not here: the analysis
+// example 64_legality_metric_where_it_acts.py.
+// res_dc_h_min is still logged -- it flags that drainage HAS reached the floor -- but it is not
+// the legality criterion. THREE CAVEATS on this column:
+//  (a) an arithmetic weighted mean can sit above 3 while a slice of the melt is far below it;
+//      when that matters, take the melt-weighted PERCENTILE (script 64 computes it).
+//  (b) 3 is the hard floor, NOT the converged value 8 (Connolly & Podladchikov 2007; Dohmen &
+//      Schmeling 2021) -- in the Tier-2 runs most of the melt sat below 8 even where this
+//      column cleared 3, so say which bound is meant.
+//  (c) weight-sum 0 => 0, the same "no data" sentinel res_dc_h_min uses (it also occurs at frame 0,
+//      before var.zeta is filled), so consumers must mask res_dc_h_melt > 0 rather than reading 0
+//      as maximally illegal.
 // COLUMNS ARE ONLY EVER APPENDED HERE -- readers key on the
 // column COUNT to stay compatible with older logs (see the analysis reader), so never insert one
 // in the middle or renumber.
@@ -419,6 +437,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     double pf_min = std::numeric_limits<double>::max(), pf_max = -pf_min;
     double pc_absmax = 0.0, divq_absmax = 0.0;
     double dc_h_min = std::numeric_limits<double>::max();
+    // Melt-weighted companion to dc_h_min (see the header comment): accumulate
+    // sum(w*dc/h) and sum(w) with w = the melt volume ABOVE the porosity floor.
+    double dc_h_wsum = 0.0, dc_h_wacc = 0.0;
     long n_phi_bound = 0, n_dvf_sat = 0, n_pc_sat = 0, n_hf_cap = 0;
     for (int e = 0; e < var.nelem; ++e) {
         const double phi = (*var.porosity)[e];
@@ -471,6 +492,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // No percolating element leaves dc_h_min at DBL_MAX -- write 0 (a "no data" sentinel that
     // cannot be confused with a real resolution ratio).
     if (dc_h_min == std::numeric_limits<double>::max()) dc_h_min = 0.0;
+    // Same "no data" sentinel convention: 0 when no percolating element carries melt above
+    // the floor (weights all zero), which cannot be confused with a real ratio.
+    const double dc_h_melt = (dc_h_wsum > 0.0) ? dc_h_wacc / dc_h_wsum : 0.0;
 
     CfRow row;
     cf_int(row, "frame", 6, frame);
@@ -502,6 +526,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "res_pe_fmax", 10, 4, var.cf_pe_max);
     cf_real(row, "lam_dil_max", 10, 4, var.cf_lam_dil_max);
     cf_real(row, "led_source", 14, 8, (*var.cf_budget)[LED_SOURCE]);
+    cf_real(row, "res_dc_h_melt", 10, 4, dc_h_melt);
     row.header += '\n';
     row.line += '\n';
 

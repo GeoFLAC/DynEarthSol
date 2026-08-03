@@ -2006,9 +2006,9 @@ int main(int argc, const char* argv[])
             // mesh) and advance the cheap compaction-flow system (Darcy flux -> compaction -> div(q) -> pf ->
             // porosity) nsub times at dt/nsub <= dt_cf. The count AUTO-adapts each step to the
             // ratio of the mechanical dt to the pf CFL, nsub = ceil(dt/(0.9*dt_cf)); with
-            // compaction_substep_max = 0 (auto, default) it is uncapped and compute_dt drops dt_cf from
-            // the global min entirely, with compaction_substep_max > 1 both nsub and the dt relaxation are
-            // capped at that value. pf and phi advance TOGETHER inside the subcycle (required for
+            // compaction_substep_max > 1 (default 2000, input.cxx) both nsub and the dt relaxation are
+            // capped at that value, with compaction_substep_max = 0 (explicit opt-in) it is uncapped and
+            // compute_dt drops dt_cf from the global min entirely. pf and phi advance TOGETHER inside the subcycle (required for
             // porosity-wave propagation), so the porosity update moves here from its post-PT-loop
             // slot -- legal because compaction-flow and has_PT are mutually exclusive (input.cxx).
             // The solid melt eigenstrain dv_fluid = -divq*dt (rheology.cxx) consumes the subcycle

@@ -1058,7 +1058,8 @@ static void declare_parameters(opt::Registry &cfg,
          "(dt/(S_f*(1-phi)*zeta))*P_e, solved as a per-element implicit 2x2 each compaction flow (sub)step sweep, "
          "writing both pf and the stress trace. Elastic mean-stress fossils then decay on the physical "
          "tau_b = (1-phi)*zeta/K and the matrix truly compacts; the pf_target attractor is replaced by "
-         "the pair's own P_e -> 0 equilibrium. Requires compaction_pt_sweeps >= 2 and rheology_type = maxwell; "
+         "the pair's own P_e -> 0 equilibrium. Requires compaction_pt_sweeps >= 2 and rheology_type = maxwell "
+         "or elasto-visco-plastic; "
          "mutually exclusive with compaction_fixed_stress / compaction_undrained. Default false (off, bit-exact).\n")
         ("control.compaction_dphi_frac", opt::value<double>(&p.control.compaction_dphi_frac)->default_value(0.0),
          "Porosity-rate adaptive dt (YPW-code rule): cap the per-(sub)step porosity change at "
@@ -1718,10 +1719,23 @@ static void declare_parameters(opt::Registry &cfg,
          "Porosity blob shape: false (default) => localized radial blob (circle in 2D / sphere in 3D); "
          "true => horizontally-uniform 1-D column (vertical distance only) for a strict 1-D solitary-"
          "wave transport test.\n")
+        ("ic.porosity_blob_perturb", opt::value<double>(&p.ic.porosity_blob_perturb)->default_value(0.0),
+         "Porosity blob: lateral seed amplitude eps for the 1-D column (porosity_blob_1d_column = yes): "
+         "the column's anomaly is multiplied by (1 + eps*S), S a normalized sum of "
+         "porosity_blob_perturb_modes horizontal sine modes with deterministic phases, so a "
+         "channel-spacing test can select a wavelength. 0 (default) = off. Keep "
+         "eps*sqrt(N*(NDIMS-1)) < 1 or the band inverts locally. With the seed on, the peak is "
+         "amplitude*(1 + eps*max S), and the cfg is not a wave-speed benchmark.\n")
+        ("ic.porosity_blob_perturb_modes", opt::value<int>(&p.ic.porosity_blob_perturb_modes)->default_value(8),
+         "Porosity blob: number N of horizontal sine modes in the lateral seed (wavelengths L/1 .. "
+         "L/N, L = domain width); choose N so the band straddles the expected pattern "
+         "wavelength. Fixed physical wavelengths, so two resolutions sample the same seed while "
+         "L/N stays resolved (below ~4 elements per wavelength warns).\n")
         ("ic.porosity_blob_gaussian", opt::value<bool>(&p.ic.porosity_blob_gaussian)->default_value(false),
-         "Melt blob profile: false (default) => finite-amplitude magma solitary-wave profile (width "
-         "set by the compaction length); true => legacy Gaussian phi = background + amplitude*"
-         "exp(-r^2/(2*sigma^2)) with sigma = porosity_blob_radius*vertical_extent.\n")
+         "Porosity blob profile: false (default) => finite-amplitude magma solitary wave, amplitude "
+         "ratio A = 1 + amplitude/background, width set by the compaction length; true => "
+         "Gaussian phi = background + amplitude*exp(-r^2/(2*sigma^2)), sigma = "
+         "porosity_blob_radius*vertical_extent.\n")
 
         ;
 
@@ -3693,6 +3707,46 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                       << "(ic.porosity_blob_gaussian = yes); the default solitary-wave blob's "
                       << "width is set by the compaction length delta_c -- the radius "
                       << "value is ignored.\n";
+        // The lateral seed breaks the x-uniformity of the 1-D column; the radial blob does not
+        // read it.
+        if ( p.ic.has_porosity_blob && p.ic.porosity_blob_perturb != 0.0 && !p.ic.porosity_blob_1d_column )
+            std::cout << "Note: ic.porosity_blob_perturb is only read by the 1-D column seed "
+                      << "(ic.porosity_blob_1d_column = yes); the radial blob is already "
+                      << "laterally structured -- the perturbation value is ignored.\n";
+        if ( p.ic.has_porosity_blob && p.ic.porosity_blob_perturb == 0.0
+             && !vm.defaulted("ic.porosity_blob_perturb_modes") )
+            std::cout << "Note: ic.porosity_blob_perturb_modes does nothing while "
+                      << "ic.porosity_blob_perturb = 0 (the lateral seed is off).\n";
+        // ic.cxx sums N modes per horizontal direction (NDIMS-1 of them) and normalizes by
+        // sqrt(N*n_horiz), so the peak modulation is eps*sqrt(N*n_horiz), sqrt(2) larger in 3D.
+        // Beyond 1 the anomaly changes sign and the perturbed band has holes in it.
+        if ( p.ic.has_porosity_blob && p.ic.porosity_blob_1d_column && p.ic.porosity_blob_perturb != 0.0 ) {
+            if (p.ic.porosity_blob_perturb_modes < 1) {
+                die_error(EXIT_CONFIG_VALUE, "ic.porosity_blob_perturb_modes must be >= 1 when "
+                          "ic.porosity_blob_perturb is nonzero.");
+            }
+            const int n_horiz = NDIMS - 1;
+            const double nmode = (double)p.ic.porosity_blob_perturb_modes * n_horiz;
+            const double peak = std::fabs(p.ic.porosity_blob_perturb) * std::sqrt(nmode);
+            if (peak >= 1.0)
+                std::cout << "Warning: ic.porosity_blob_perturb * sqrt(modes*" << n_horiz << ") = "
+                          << peak << " >= 1; the lateral seed can invert the sign of the band "
+                          << "anomaly (porosity deficits below the background). Reduce "
+                          << "porosity_blob_perturb below " << 1.0 / std::sqrt(nmode)
+                          << " to keep it a perturbation.\n";
+            // The seed is a continuum field at fixed physical wavelengths: two resolutions see the
+            // same one only while the shortest mode L/N is resolved (~4 elements per wavelength).
+            // Compare against the resolution target: h = sqrt(2*area) runs ~1.76x it in 2D.
+            const double lam_min = std::min(p.mesh.xlength,
+                                            (NDIMS == 3) ? p.mesh.ylength : p.mesh.xlength)
+                                 / p.ic.porosity_blob_perturb_modes;
+            if (lam_min < 4.0 * p.mesh.resolution)
+                std::cout << "Warning: the shortest lateral seed mode is " << lam_min
+                          << " m = " << lam_min / p.mesh.resolution << " x mesh.resolution; "
+                          << "below ~4 the mode is not resolved and two resolutions no longer "
+                          << "sample the same continuum seed. Reduce "
+                          << "ic.porosity_blob_perturb_modes or refine.\n";
+        }
         // Retired-option derivations (2026-07-29): these Param fields no longer have a po
         // binding, so set them UNCONDITIONALLY (compaction flow-off runs must not carry uninitialized
         // bools even if today's kernels only read them under compaction flow-on). Rationale + the
