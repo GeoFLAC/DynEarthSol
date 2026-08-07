@@ -402,9 +402,21 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 //  (c) weight-sum 0 => 0, the same "no data" sentinel res_dc_h_min uses (it also occurs at frame 0,
 //      before var.zeta is filled), so consumers must mask res_dc_h_melt > 0 rather than reading 0
 //      as maximally illegal.
+// melt_clip / melt_outflux_raw (appended together, Tier-1 review F8): the ledger split of
+// melt_outflux. melt_outflux_raw = cumulative dt*sum(divq_raw*vol) BEFORE the porosity-bound
+// clip -- for the continuous nodal q the interior facet contributions cancel exactly, so this
+// is the true boundary flux integral. melt_clip = cumulative dt*sum((divq_clipped -
+// divq_raw)*vol), the melt the clip creates/removes in the DOMAIN (removed-sign convention:
+// clip-created melt accumulates negative, like melt_plastic). Identity: melt_outflux ==
+// melt_outflux_raw + melt_clip (the NMD smoother is conservative); an honest closure uses
+// melt_outflux_raw as the boundary term and melt_clip as its own line -- the pre-split
+// closure was an algebraic identity in divq and could not detect the clip even in principle.
+// var.cf_budget[8] and [9].
 // COLUMNS ARE ONLY EVER APPENDED HERE -- readers key on the
 // column COUNT to stay compatible with older logs (see the analysis reader), so never insert one
-// in the middle or renumber.
+// in the middle or renumber. Same-name RESTART across a column append produces a MIXED-width
+// file (old rows kept, new rows wider) that np.loadtxt rejects -- established behavior for
+// every append; start post-append audits from a fresh modelname.
 void Output::write_cf_budget(const Variables& var, double dt)
 {
     const Param& param = param_;
@@ -527,6 +539,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "lam_dil_max", 10, 4, var.cf_lam_dil_max);
     cf_real(row, "led_source", 14, 8, (*var.cf_budget)[LED_SOURCE]);
     cf_real(row, "res_dc_h_melt", 10, 4, dc_h_melt);
+    cf_real(row, "led_clip", 14, 8, (*var.cf_budget)[LED_CLIP]);
+    cf_real(row, "led_outflux_raw", 14, 8, (*var.cf_budget)[LED_OUTFLUX_RAW]);
     row.header += '\n';
     row.line += '\n';
 
@@ -1294,6 +1308,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
         bin.write_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
         bin.write_scalar((*var.cf_budget)[LED_SOURCE], "compaction_fluid_source");
+        bin.write_scalar((*var.cf_budget)[LED_CLIP], "compaction_fluid_clip");
+        bin.write_scalar((*var.cf_budget)[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

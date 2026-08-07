@@ -1144,7 +1144,7 @@ enum RSFSlipRateProjectionOption {
 // Slots of Variables::cf_budget; each is one ledger column of the .compaction log.
 enum CfLedger {
     LED_DRAINED, LED_BANDRELAX, LED_CLAMPED, LED_PINNED, LED_OUTFLUX, LED_PLASTIC, LED_VOLADV,
-    LED_SOURCE, N_CF_LEDGER
+    LED_SOURCE, LED_CLIP, LED_OUTFLUX_RAW, N_CF_LEDGER
 };
 
 enum MassScalingReferenceSpeed {
@@ -1758,9 +1758,24 @@ struct Variables {
     //   [7] prescribed solid<->fluid conversion source (fluid_source.gaussian_rate, Stage A of the
     //       phase-change PRD): melt volume CREATED by the point source, REMOVED-sign
     //       convention (melting accumulates negative, freezing positive).
+    //   [8] melt CREATED by the porosity-bound div(q) clip in compute_divq (Tier-1 review F8):
+    //       dt*sum((divq_clipped - divq_raw)*vol), REMOVED-sign convention like [5]/[7]
+    //       (clip-created melt accumulates negative). Splits the clip out of [4]: before this
+    //       slot existed the clip was silently absorbed into "outflux" and closure was an
+    //       algebraic identity in divq -- unable to detect the clip even in principle.
+    //   [9] TRUE boundary transport outflux dt*sum(divq_raw*vol) (pre-clip; for continuous
+    //       nodal q the interior facet contributions cancel exactly, so this IS the boundary
+    //       flux integral). Identity: [4] == [9] + [8] (the NMD smoother is conservative);
+    //       the honest closure uses [9] with [8] as its own ledger line.
     // Closure: melt_total(t) + sum(budget) = melt_total(0) + residual, residual ~ remesh remap
     // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
     double_vec *cf_budget = nullptr;
+    // Per-(sub)step div(q) flux sums captured by compute_divq for budget slots [8]/[9]
+    // (overwritten each call, integrated with the sub-dt in update_porosity):
+    //   [0] = sum(divq_raw*vol)  (pre-clip; the true boundary flux integral)
+    //   [1] = sum((divq_clipped - divq_raw)*vol)  (clip rate, removed-sign convention)
+    // Recomputed before every consumer -- not checkpointed.
+    double_vec *cf_divq_flux = nullptr;
     // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
     //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
     //   compaction  = compaction pressure P_c [Pa]; Maxwell-relaxed toward -zeta*edvoldt with bulk

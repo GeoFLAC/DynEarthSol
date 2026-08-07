@@ -1113,6 +1113,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
             // Slot 7: the prescribed conversion source.
             bin.read_scalar((*var.cf_budget)[LED_SOURCE], "compaction_fluid_source");
+            // Slots 8 and 9: the clip mass and the raw boundary outflux.
+            bin.read_scalar((*var.cf_budget)[LED_CLIP], "compaction_fluid_clip");
+            bin.read_scalar((*var.cf_budget)[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
         }
     }
 

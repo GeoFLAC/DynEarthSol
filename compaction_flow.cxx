@@ -412,7 +412,13 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
 
     // (2) element divergence of q (Pass A): div(q) = grad . q from the linear shape functions, with
     // the porosity-bound flux limiter applied. Stored into var.divq so it can be NMD-smoothed below.
-    #pragma omp parallel for default(none) shared(var, phi_min, phi_max)
+    // Ledger split (Tier-1 review F8): sum(divq_raw*vol) is the TRUE boundary flux integral
+    // (interior facets cancel for the continuous nodal q), and the clip's removal from it is a
+    // domain source/sink that used to be silently booked as "outflux". Both sums are captured
+    // here per (sub)step and integrated into budget slots [9]/[8] by update_porosity.
+    double divq_raw_sum = 0.0, divq_clip_sum = 0.0;
+    #pragma omp parallel for default(none) shared(var, phi_min, phi_max) \
+        reduction(+:divq_raw_sum, divq_clip_sum)
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         const double vol = (*var.volume)[e];
@@ -435,6 +441,7 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
 #endif
         double phi = (*var.porosity)[e];
 
+        const double divq_raw = divq;
         // Porosity-bound flux limiter (prototype TwoPhaseFlowModel.py:300-305). Since
         // dphi/dt = (1-phi)*div(v_s) = -(1-phi)*div(q), a cell already at a porosity bound must not
         // be driven further out of [phi_min, phi_max]: a SATURATED cell (phi>=phi_max) admits only
@@ -442,8 +449,13 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
         if (phi >= phi_max && divq < 0.0) divq = 0.0;
         if (phi <= phi_min && divq > 0.0) divq = 0.0;
 
+        divq_raw_sum  += divq_raw * vol;
+        divq_clip_sum += (divq - divq_raw) * vol;
+
         (*var.divq)[e] = divq;
     }
+    (*var.cf_divq_flux)[0] = divq_raw_sum;
+    (*var.cf_divq_flux)[1] = divq_clip_sum;
 
     // (2b) NMD-smooth div(q) (element->node->element average, like compute_edvoldt). div(q) is the
     // volumetric SOURCE for BOTH the pf diffusion term -div(q)/S_f below (1/S_f ~ 1e14 amplifier) and
@@ -1420,6 +1432,12 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         (*var.cf_budget)[LED_OUTFLUX] += outflux;
         (*var.cf_budget)[LED_PLASTIC] += dilated;
         (*var.cf_budget)[LED_SOURCE] += srced;
+        // Ledger split of [4] (Tier-1 review F8): the clip's domain source/sink [8] and the
+        // pre-clip TRUE boundary outflux [9], from the sums compute_divq captured this
+        // (sub)step. [4] stays the phi-update-consistent term (smoothed divq; the smoother is
+        // conservative, so [4] == [9] + [8] up to round-off -- a live consistency check).
+        (*var.cf_budget)[LED_CLIP] += var.dt * (*var.cf_divq_flux)[1];
+        (*var.cf_budget)[LED_OUTFLUX_RAW] += var.dt * (*var.cf_divq_flux)[0];
 
         // STAGE 2 -- Dirichlet BOTTOM porosity BC (fix_bottom_porosity): hold the bottom-boundary
         // elements at the background phi0 (a fixed-porosity reservoir/inflow condition), so melt
