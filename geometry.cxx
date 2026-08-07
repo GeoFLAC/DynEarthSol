@@ -476,8 +476,8 @@ void smooth_strain_rate(const Variables &var, tensor_t& strain_rate,
 }
 
 
-void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
-                double_vec *stressyy)
+void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, double_vec &dp_nd,
+                double_vec &etmp, double_vec *stressyy)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 : 0)) return;

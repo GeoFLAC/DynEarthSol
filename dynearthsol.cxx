@@ -1974,7 +1974,7 @@ int main(int argc, const char* argv[])
 
             // Nodal Mixed Discretization For Stress
             if (param.control.is_using_mixed_stress && !current_pressure)
-                NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                NMD_stress(param, var, *var.stress, *var.ntmp, *var.etmp,
                            param.mat.is_plane_strain ? var.stressyy : nullptr);
 
             // Compaction flow (McKenzie compaction) flow, Step 2: compute the buoyancy-driven Darcy
@@ -2185,7 +2185,7 @@ int main(int argc, const char* argv[])
             hydraulic_step.advance(param,var);
             if (current_pressure) {
                 if (param.control.is_using_mixed_stress)
-                    NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                    NMD_stress(param, var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr);
                 update_force(param,var,*var.force,*var.force_residual,*var.tmp_result);
                 update_velocity(var,*var.vel);
@@ -2216,7 +2216,7 @@ int main(int argc, const char* argv[])
 
         // elastic stress/strain are objective (frame-indifferent)
         if (var.mat->rheol_type & MatProps::rh_elastic)
-            rotate_stress(var, *var.stress, *var.strain, rotation_dt);
+            rotate_stress(param, var, *var.stress, *var.strain, rotation_dt);
 
         // Drain the async rotate_stress: the monitor and the slow-step updates below read
         // stress and strain on the host.

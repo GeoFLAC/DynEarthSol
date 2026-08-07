@@ -271,7 +271,7 @@ double evaluate_mechanical_trial(const Param& param, Variables& var,
                   *var.dyn_fric_coeff, *var.state_variable, true, initial_equilibrium);
     if (w.water) w.water->project_trial(param,var);
     if (param.control.is_using_mixed_stress)
-        NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+        NMD_stress(param, var, *var.stress, *var.ntmp, *var.etmp,
                    param.mat.is_plane_strain ? var.stressyy : nullptr);
     #pragma acc wait
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result,

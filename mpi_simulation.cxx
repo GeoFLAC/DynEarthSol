@@ -1382,7 +1382,7 @@ struct MpiSimulation::Impl {
             update_nmd_drift(var, *var.vol_drift);
             break;
         case MpiOp::Nmd:
-            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);
+            NMD_stress(param, var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);
             break;
         case MpiOp::Force:
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
@@ -1400,7 +1400,7 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.coord->data(), NDIMS}});
             break;
         case MpiOp::Rotation:
-            rotate_stress(var, *var.stress, *var.strain, arg);
+            rotate_stress(param, var, *var.stress, *var.strain, arg);
             break;
         case MpiOp::Volume:
             update_element_volumes(var);

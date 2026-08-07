@@ -1523,7 +1523,7 @@ namespace {
 }
 
 
-void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
+void rotate_stress(const Param &param, const Variables &var, tensor_t &stress, tensor_t &strain,
                    double dt)
 {
 #ifdef USEMPI

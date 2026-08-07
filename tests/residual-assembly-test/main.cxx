@@ -2436,14 +2436,14 @@ static void test_mixed_stress_trace()
     volume_n[0] += m.volume[1];
     m.var.dpressure = &trace_increment;
     m.var.volume_n = &volume_n;
-    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy);
+    NMD_stress(m.param, m.var, m.stress, nodal_work, element_work, &stressyy);
     #pragma acc wait
     for (int e = 0; e < m.var.nelem; ++e)
         for (int d = 0; d < NDIMS; ++d)
             check("equal mean stress across porous and nonporous elements", m.stress[e][d], 0);
 
     trace_increment = {0, 18};
-    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy);
+    NMD_stress(m.param, m.var, m.stress, nodal_work, element_work, &stressyy);
     #pragma acc wait
     check("in-plane correction in nonporous element", m.stress[0][0], 1);
     check("out-of-plane correction in nonporous element", stressyy[0], 1);
@@ -3506,7 +3506,7 @@ static void test_stress_rotation() {
         for (int k=0; k<NSTR; ++k) { m.stress[e][k] = s0[k]; strain[e][k] = 2*s0[k]; }
 
     const double dt = 1e-3;
-    rotate_stress(m.var, m.stress, strain, dt);
+    rotate_stress(m.param, m.var, m.stress, strain, dt);
     #pragma acc wait
 
     double S[NDIMS][NDIMS], expected[NDIMS][NDIMS];
@@ -3540,7 +3540,7 @@ static void test_stress_rotation() {
     m.stress[0][0] = 1;
     const int nstep = 20000;
     const double step = (M_PI/4) / nstep;
-    for (int n=0; n<nstep; ++n) rotate_stress(m.var, m.stress, strain, step);
+    for (int n=0; n<nstep; ++n) rotate_stress(m.param, m.var, m.stress, strain, step);
     #pragma acc wait
     double got[NDIMS][NDIMS];
     tensor_of(m.stress[0], got);
