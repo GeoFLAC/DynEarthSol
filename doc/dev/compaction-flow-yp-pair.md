@@ -12,6 +12,12 @@ input check stops the run. `viscous` runs either mode: it is the `maxwell` updat
 (deviatoric relaxation time `max(eta, 1e15 Pa s)/G`), so the pair accepts it with the same
 incremental trace. Other rheologies have no compaction-flow path.
 
+**Relaxation path** (off the pair). The solid keeps an elastic volumetric law. The melt
+volume enters the solid as an eigenstrain `dv_fluid = -div(q)*dt`, clamped at
+`compaction_eigenstrain_max` (`update_stress`). pf relaxes implicitly toward `pf_target = P_s - P_c`
+with `tau = S_sigma*zeta` (`cf_storage_legacy`). `P_s` is the reference lithostat
+`ref_pressure_e`, never the trace (`compute_compaction`). `update_force` adds
+`sigma_c = -P_c`. A startup note says the fluid is blind to dynamic mean stress.
 
 **Pair**. The input checks and auto-fills (`validate_parameters`):
 

@@ -4,6 +4,15 @@
 #include <cmath>
 
 // ---- compaction-flow constitutive closures (single source) --------------------------------------------
+// STRESS CONVENTION (Tier-1 Stage 1): var.stress is the INTRINSIC SOLID stress everywhere,
+// compaction-flow on or off, pair or legacy. Mixture quantities are derived at the consumer:
+// update_force's split sigma_mix = (1-phi)*sigma - phi*Pf*I delivers the total stress to
+// momentum; P_t = (1-phi)*P_s + phi*P_f and P_e = P_t - P_f = (1-phi)*(P_s - P_f). The Y&P
+// pair kernel works internally in (P_t, P_e) and converts at its read/writeback boundary
+// (evolve_pore_pressure). Under a hydrostatic P_f the equilibrium intrinsic solid pressure
+// is EXACTLY the solid-density lithostat rho_s*g*z = ref_pressure -- the identity that makes
+// the analytic reference the right anchor for P_s consumers.
+//
 // Phi-EXPLICIT compaction flow (McKenzie) closure kernels, in the melting.hpp free-function style.
 // They take phi as an argument (not an element index) because the call sites choose WHICH phi
 // to evaluate: the raw transported porosity (compute_dt, compute_compaction) or the
@@ -73,11 +82,33 @@ inline double cf_permeability(double phi, double perm0, double n_perm)
     return perm0 * kphi;
 }
 
-// Fluid storage S_f(phi) = phi*beta_f + (1-phi)/K_s (K_s = solid bulk modulus, MatProps::bulkm).
+// Fluid storage, PER FLUID-EQUATION MODE (Tier-1 Stage 2; Y&P 2015 eqs. 9-13, review F1/F2).
+// The pre-Stage-2 single form phi*beta_f + (1-phi)/K_drained matched NEITHER mode's law
+// (its comment called K_drained the grain modulus); the review's ALPHA-1/ALPHA-2 pair showed
+// the honest coefficient is mode-dependent:
+//
+//  - PAIR (compaction_yp_pair): the true Biot CONSTANT-STRAIN storage 1/M = phi*beta_f +
+//    (alpha - phi)*beta_s, with alpha = mat.biot_coeff and beta_s = 1/mat.bulk_modulus_s
+//    (MatProps::beta_mineral). alpha = 1 DECLARES incompressible grains, so the grain term
+//    is dropped identically there (beta_s is irrelevant by definition of the limit --
+//    passing the registered 37 GPa grain default through (1-phi)*beta_s would contradict
+//    the declared alpha and dominate phi*beta_f). Frame elasticity reaches the fluid row
+//    ONLY through the conjugate (1/K)dPe/dt exchange in evolve_pore_pressure -- never
+//    through storage (Y&P eq. 10; the missing term was review F2).
+//  - LEGACY relaxation path: the CONSTANT-TOTAL-STRESS storage S_sigma = phi*beta_f +
+//    alpha^2/K_drained, at G << K the Terzaghi consolidation storage: the right coefficient for a
+//    pf equation with no explicit solid-coupling term.
 #pragma acc routine seq
-inline double cf_storage(double phi, double beta_f, double bulkm_e)
+inline double cf_storage_pair(double phi, double beta_f, double alpha, double beta_s)
 {
-    return phi * beta_f + (1.0 - phi) / bulkm_e;
+    return (alpha >= 1.0) ? phi * beta_f
+                          : phi * beta_f + (alpha - phi) * beta_s;
+}
+
+#pragma acc routine seq
+inline double cf_storage_legacy(double phi, double beta_f, double alpha, double bulkm_e)
+{
+    return phi * beta_f + alpha * alpha / bulkm_e;
 }
 
 // Compaction (bulk) viscosity zeta = r_zeta * eta_s * max(phi, CF_PHI_EPS)^-m_visc, with the
@@ -273,7 +304,9 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
 
 
 // Pore-pressure evolution (prototype PORE PRESSURE EVOLUTION block): semi-implicit (IMEX) step for
-//   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau,   S_f = phi*beta_f + (1-phi)*beta_s,  tau = S_f*zeta
+//   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau,   tau = S_f*zeta
+// with the PER-MODE storage S_f (cf_storage_pair / cf_storage_legacy above); the pair
+// branch replaces the relaxation with the Y&P row + conjugate elastic exchange.
 // The diffusion term -div(q)/S_f is explicit (CFL-bounded by dt_cf); the relaxation term is treated
 // implicitly (backward Euler, unconditionally stable): P_f^new = [P_f + dt*(-div(q)/S_f) +
 // (dt/tau)*Pf_target] / (1 + dt/tau).
@@ -283,8 +316,14 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
 // hook (cf_coupled_sweeps), so repeated calls refine the same time step. nullptr = legacy.
 // Returns the number of elements clamped by the bulk yield surface (mat.has_bulk_yield;
 // 0 when the flag is off) -- the main loop stores it in var.cf_nyield for modelname.compaction.
+// omega: the PT-sweep damping factor (control.compaction_pt_relax), applied INSIDE the kernel so the
+// pair's trace writeback uses the SAME blended pf that is stored -- blending outside (the
+// pre-Stage-2 scheme) desynchronized (P_s, pf) by (1-phi)*(1-omega)*(F - pf_prev) per
+// substep, a pf-drift-proportional spurious P_e driver (measured +22.6% on the T-D pair
+// arm once the Stage-2 exchange made pf move). omega = 1 (default) is the undamped
+// single-pass path, bit-exact with the pre-Stage-2 kernel there.
 int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                         const double_vec* pf_base = nullptr);
+                         const double_vec* pf_base = nullptr, double omega = 1.0);
 
 // One coupled compaction flow (sub)step {darcy flux -> compaction -> div q -> pf}, refined by damped
 // fixed-point sweeps when control.compaction_pt_sweeps > 1 (omega = control.compaction_pt_relax) -- the damped

@@ -3834,6 +3834,48 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "control.compaction_fixed_stress and control.compaction_undrained (v1; composability deferred "
                               "until the pair is validated).");
                 }
+                // The pair's intrinsic-solid writeback P_s = pf + P_e/(1-phi) is singular at
+                // phi = 1, and update_porosity clamps phi AT porosity_max -- so the pair
+                // requires phi_max strictly below 1 (validated pair cfgs use <= 0.5). The
+                // Stage-2 pair storage (alpha - phi)*beta_s additionally goes NEGATIVE where
+                // phi exceeds alpha, so phi_max must stay below the smallest Biot alpha too.
+                {
+                    // p.mat.biot_coeff fills later in validate_parameters (get_numbers below): read
+                    // a local copy; the member vector is empty here.
+                    double_vec biot_local;
+                    get_numbers(vm, "mat.biot_coeff", biot_local, p.mat.nmat, "mat.num_materials", true);
+                    double alpha_min = 1.0;
+                    for (int m = 0; m < p.mat.nmat; ++m)
+                        alpha_min = std::min(alpha_min, biot_local[m]);
+                    if ( p.mat.porosity_max >= std::min(1.0, alpha_min) ) {
+                        die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair requires mat.porosity_max < min(1, "
+                                  "mat.biot_coeff) (the intrinsic-solid writeback P_s = pf + P_e/(1-phi) "
+                                  "is singular at phi = 1, the pair storage (alpha-phi)*beta_s goes "
+                                  "negative at phi > alpha, and phi saturates AT porosity_max); got "
+                                  "porosity_max = ", p.mat.porosity_max, ", min alpha = ", alpha_min, ".");
+                    }
+                }
+            }
+            // Biot alpha must be a physical coefficient wherever compaction-flow storage reads it
+            // (local read -- see the note above on validate_parameters' fill order).
+            {
+                double_vec biot_local;
+                get_numbers(vm, "mat.biot_coeff", biot_local, p.mat.nmat, "mat.num_materials", true);
+                bool any_alpha1 = false;
+                for (int m = 0; m < p.mat.nmat; ++m) {
+                    if ( biot_local[m] <= 0.0 || biot_local[m] > 1.0 ) {
+                        std::cerr << "Error: mat.biot_coeff must be in (0, 1] (material " << m
+                                  << " has " << biot_local[m] << ").\n";
+                        die(EXIT_CONFIG_VALUE);
+                    }
+                    if ( biot_local[m] >= 1.0 ) any_alpha1 = true;
+                }
+                // alpha = 1 DECLARES incompressible grains: the pair storage drops the
+                // grain term identically, so an explicitly-set grain modulus is ignored.
+                if ( any_alpha1 && !vm.defaulted("mat.bulk_modulus_s") )
+                    std::cout << "Note: mat.bulk_modulus_s is set but mat.biot_coeff = 1 "
+                              << "declares incompressible grains -- compaction flow ignores it "
+                              << "(grain_compressibility = 0).\n";
             }
             if ( p.control.compaction_yp_pair_top && !p.control.compaction_yp_pair ) {
                 std::cerr << "Error: control.compaction_yp_pair_top requires control.compaction_yp_pair (it only decides "

@@ -105,10 +105,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
     // of every remesh (see remeshing.cxx) and reallocated in reset (below).
     var.cf_ps_old = new double_vec(e, 0.0);
-    // PT-sweep scratch (control.compaction_pt_sweeps > 1): frozen substep-start pf/P_c + previous iterate.
+    // PT-sweep scratch (control.compaction_pt_sweeps > 1): frozen substep-start pf/P_c.
     var.cf_pf_start = new double_vec(e, 0.0);
     var.cf_pc_start = new double_vec(e, 0.0);
-    var.cf_pf_prev  = new double_vec(e, 0.0);
     var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache
     var.cf_psi_n     = new double_vec(n, 0.0);  // per-chain Darcy scratch (see compaction_flow.cxx)
     var.cf_psi_e     = new double_vec(e, 0.0);
@@ -285,8 +284,6 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.cf_pf_start, var.nelem, 0.0);
     delete var.cf_pc_start;
     var.cf_pc_start = new double_vec(var.nelem, 0.0);
-    delete var.cf_pf_prev;
-    var.cf_pf_prev = new double_vec(var.nelem, 0.0);
     delete var.cf_psi_ref_n;
     var.cf_psi_ref_n = new double_vec(var.nnode, 0.0);
     delete var.cf_psi_n;
@@ -1554,8 +1551,16 @@ void rotate_stress(const Param &param, const Variables &var, tensor_t &stress, t
     // sj[4] = dt * ( s0 * w4 - s2 * w4 + s3 * w5 - s5 * w3)
     // sj[5] = dt * ( s1 * w5 - s2 * w5 + s3 * w4 + s4 * w3)
 
+    // Compaction flow: the spin must come from the SOLID velocity, the same field
+    // update_strain_rate and update_coordinate use -- D and W are the symmetric and
+    // antisymmetric halves of ONE velocity gradient, and the mesh (= the stress's
+    // material frame) moves with v_s. Spinning with the mixture velocity adds a
+    // spurious skew(grad q) of the order of the physical solid spin.
+    const array_t* velp = param.control.is_compaction_flow()
+        ? var.vel_s : var.vel;
+
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, stress, strain) \
+    #pragma omp parallel for default(none) shared(var, stress, strain, velp) \
         firstprivate(dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
@@ -1569,7 +1574,7 @@ void rotate_stress(const Param &param, const Variables &var, tensor_t &stress, t
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
 
-            ConstArrayIndirectAccessor v = var.vel->view_const(conn);
+            ConstArrayIndirectAccessor v = velp->view_const(conn);
 
             w3 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
@@ -1594,7 +1599,7 @@ void rotate_stress(const Param &param, const Variables &var, tensor_t &stress, t
             double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             get_local_shape_fn(var, e, shpdx, shpdz);
 
-            ConstArrayIndirectAccessor v = var.vel->view_const(conn);
+            ConstArrayIndirectAccessor v = velp->view_const(conn);
 
             w2 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)

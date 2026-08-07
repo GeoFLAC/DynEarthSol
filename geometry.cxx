@@ -512,16 +512,29 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
         dp_nd[n] = acc / (*var.volume_n)[n];
     }
 
+    // Pair-owned elements (cf_pair_owns): the Y&P pair OWNS the volumetric law and rewrites
+    // the mean stress every (sub)step from ALREADY-NMD-SMOOTHED inputs (edvoldt), so the mean
+    // correction here is redundant on them -- and since the Stage-2 conjugate exchange it is
+    // DESTABILIZING: the exchange reads the trace and amplifies any externally-injected mean
+    // increment into pf at 1/(K*S_pair) ~ 27-130x per step (the 15-kyr EVP+pair smoke
+    // detonated at 9.7 kyr; plan Stage-2 amendment). Skip the WRITE on pair elements; their
+    // dpressure still feeds the nodal gather (legacy neighbors smooth as before). This
+    // function only ever writes the mean, so deviatoric smoothing is not affected.
+    const bool skip_pair = param.control.is_compaction_flow() && param.control.compaction_yp_pair;
+    const bool pair_top  = param.control.compaction_yp_pair_top;
+
     // dp_el is the averaged (i.e. smoothed) dp_nd on the element.
     mpi_sync(var, dp_nd, MpiEntity::Node);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy) \
+    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy, skip_pair, pair_top) \
         firstprivate(mpi_eb,mpi_ee)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
+        if (skip_pair && cf_pair_owns(true, pair_top, (*var.is_top_elem)[e]))
+            continue;
         ConstConnAccessor conn = (*var.connectivity)[e];
         double dp = 0;
         for (int i=0; i<NODES_PER_ELEM; ++i) {
@@ -2217,19 +2230,41 @@ double compute_dt(const Param& param, Variables& var)
 
         // Compute dt_cf: explicit stability limit for the compaction flow (McKenzie) pore-pressure
         // diffusion in evolve_pore_pressure (dPf/dt = -div(q)/S_f + ...). That term is a diffusion
-        // with hydraulic diffusivity D_h = (k/eta_f)/S_f, k = perm0*(phi-phi_c)^n_perm,
-        // S_f = phi*beta_f + (1-phi)*beta_s. Forward-Euler is stable only for dt <= 0.5*h^2/D_h.
-        // Without this the stiff-rock Maxwell dt overshoots D_h by ~100x and pf (hence the Darcy
-        // velocity) blows up. Only k>0 elements (phi above the percolation threshold) constrain dt.
+        // with hydraulic diffusivity D_h = (k/eta_f)/S_f. Forward-Euler is stable only for
+        // dt <= 0.5*h^2/D_h. The CFL follows THE SCHEME's storage, per fluid-equation mode
+        // (Stage 2): the pair's P_e is pf-independent, so its pf diffusion runs at the RAW
+        // D = k/(eta_f*S_pair) while dvol is frozen through the subcycle -- consolidation
+        // damping only enters on the mechanical step, so the small constant-strain S_pair
+        // (hence 13-40x more subcycles at physical K than the pre-Stage-2 coefficient) is
+        // the honest bound. Legacy mode uses its own equation's S_sigma. Without this the
+        // stiff-rock Maxwell dt overshoots D_h by ~100x and pf blows up. Only k>0 elements
+        // (phi above the percolation threshold) constrain dt.
         if (param.control.is_compaction_flow()) {
             const double phi = (*var.porosity)[e];
             const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param));
             if (k > 0.0) {
-                // Fixed-stress split (control.compaction_fixed_stress): the pf mass balance carries the
-                // stabilized storage S_eff = S_f + c/K, so the diffusion CFL uses it too
-                // (D_h drops, dt_cf grows -- fewer subcycles; must stay consistent with
-                // evolve_pore_pressure or the subcycle count under-resolves the true D_h).
-                double S_f = cf_storage(phi, cf_beta_f(param), var.mat->bulkm(e));
+                // Fixed-stress split (control.compaction_fixed_stress, legacy-only): the pf mass balance
+                // carries the stabilized storage S_eff = S_f + c/K, so the diffusion CFL uses
+                // it too (must stay consistent with evolve_pore_pressure or the subcycle
+                // count under-resolves the true D_h).
+                double S_f;
+                if (param.control.compaction_yp_pair) {
+                    S_f = cf_storage_pair(phi, cf_beta_f(param),
+                                           var.mat->alpha_biot(e),
+                                           var.mat->beta_mineral(e));
+                    // Without compaction_yp_pair_top the free-surface band still runs the LEGACY
+                    // update; at alpha = 1 S_pair < S_sigma always, but at alpha < 1 the
+                    // ordering can invert -- bound by the smaller storage so the band's
+                    // diffusion never outruns the CFL (identical at alpha = 1).
+                    if (!param.control.compaction_yp_pair_top)
+                        S_f = std::min(S_f, cf_storage_legacy(phi, cf_beta_f(param),
+                                                               var.mat->alpha_biot(e),
+                                                               var.mat->bulkm(e)));
+                } else {
+                    S_f = cf_storage_legacy(phi, cf_beta_f(param),
+                                             var.mat->alpha_biot(e),
+                                             var.mat->bulkm(e));
+                }
                 if (param.control.compaction_fixed_stress > 0.0)
                     S_f += param.control.compaction_fixed_stress / var.mat->bulkm(e);
                 const double D_h = (k / cf_eta_f(param)) / S_f;
@@ -2635,8 +2670,11 @@ void compute_mass(const Param &param, const Variables &var,
             // masses keep the drained K.
             double bulkm_u = bulk;
             if (param.control.is_compaction_flow() && param.control.compaction_undrained)
-                bulkm_u += 1.0 / cf_storage((*var.porosity)[e],
-                                             cf_beta_f(param), bulkm_u);
+                // legacy-mode M (compaction_undrained is excluded from the pair); see the note at
+                // apply_undrained_split -- a declared conflation, consistent with M_e there.
+                bulkm_u += 1.0 / cf_storage_legacy((*var.porosity)[e],
+                                                    cf_beta_f(param),
+                                                    (*var.mat).alpha_biot(e), bulkm_u);
 
             if (param.control.is_quasi_static) {
                 if (param.control.use_global_velocity_scaling) {

@@ -1216,7 +1216,10 @@ static double dc_elem(const DcTargetCtx &c, const Variables &var, int e)
     if (k <= 0.0 || zeta <= 0.0) return 0.0;
     double g_eff = 1.0;
     if (c.decomp) {
-        const double pe = -trace((*var.stress)[e]) / NDIMS - (*var.fluid_pressure)[e];
+        // P_e as the compaction_flow.cxx kernel defines it, with the RAW melt fraction (the floored
+        // phi is a permeability guard only). Keep equal to Output::write_cf_budget.
+        const double pe = (1.0 - (*var.porosity)[e])
+                        * (-trace((*var.stress)[e]) / NDIMS - (*var.fluid_pressure)[e]);
         g_eff = cf_decomp_g(pe, c.dw_invR, c.dw_lam);
     }
     return cf_delta_c(k, zeta, g_eff, c.eta_f);

@@ -1796,10 +1796,10 @@ struct Variables {
     // on (restart fallback: refill from the restored stress, zero first increment).
     double_vec *cf_ps_old = nullptr;
     // Scratch for the damped PT sweeps (control.compaction_pt_sweeps > 1): frozen substep-start pf and P_c,
-    // and the previous iterate for the damping blend. Contents live only within one substep.
+    //. Contents live only within one substep (the omega
+    // damping blend lives inside evolve_pore_pressure since Stage 2).
     double_vec *cf_pf_start = nullptr;
     double_vec *cf_pc_start = nullptr;
-    double_vec *cf_pf_prev = nullptr;
     // Per-step cached nodal reference head (build_cf_psi_ref) + per-chain Darcy scratch
     // hoisted out of compute_darcy_flux (the subcycled/swept path must not allocate).
     double_vec *cf_psi_ref_n = nullptr;
