@@ -90,8 +90,37 @@ void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid
 }
 
 // Background McKenzie compaction length delta_c = sqrt(zeta*k/eta_f) at the background porosity
-// phi0 = ic.porosity_blob_background. Matches the value DES prints at startup (input.cxx validate). Computed
-// once at init/restart into var.delta_c_bg and used to size the near-surface relaxation band (5*delta_c).
+// phi0 = ic.porosity_blob_background, with zeta = (r_zeta*phi0^-m_visc + C_dev)*eta_bg. THE delta_c
+// formula: the seeder (ic.cxx), the startup banner (input.cxx) and background_compaction_length
+// (var.delta_c_bg, which sets the decompaction sigmoid width dw_lam) all read it. The per-element
+// dc metric uses cf_delta_c instead (bulk only). eta_s_resolved comes from cf_background_eta_s.
+CfDeltaCBg cf_delta_c_bg(const Param& param, double eta_s_resolved)
+{
+    CfDeltaCBg out;
+    const double phi0 = param.ic.porosity_blob_background;
+    // mech-floor saturation, mirroring MatProps::visc exactly -- the solver clamps
+    // the weakened viscosity to min(max(eta, compaction_weakened_viscosity_floor), visc_max), so an
+    // unclamped eta_bg would understate delta_c by sqrt(floor/eta_bg) wherever the
+    // BACKGROUND weakened viscosity sits under the floor. visc_max
+    // must stay in the clamp: it WINS over the floor when visc_max < floor.
+    out.aphi0  = param.mat.porosity_weakening * phi0;
+    out.eta_bg = std::min(std::max(eta_s_resolved * std::exp(-out.aphi0),
+                                   param.control.compaction_weakened_viscosity_floor),
+                          param.mat.visc_max);
+    out.c_dev  = 2.0 * (NDIMS - 1.0) / NDIMS;
+    out.rz_m   = param.mat.compaction_viscosity_ratio * std::pow(phi0, -param.mat.compaction_viscosity_exponent);
+    if (phi0 <= 0.0 || cf_perm0(param) <= 0.0 || cf_eta_f(param) <= 0.0) {
+        out.perm = 0.0;
+        out.delta_c = 0.0;
+        return out;
+    }
+    const double zeta = (out.rz_m + out.c_dev) * out.eta_bg;
+    out.perm = cf_perm0(param) * std::pow(phi0, cf_n_perm(param));
+    out.delta_c = std::sqrt(zeta * out.perm / cf_eta_f(param));
+    return out;
+}
+
+// var.delta_c_bg (init/restart): cf_delta_c_bg at the resolved background eta_s of mattype_ref.
 double background_compaction_length(const Param& param)
 {
     const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
@@ -100,11 +129,7 @@ double background_compaction_length(const Param& param)
     const double eta_s = cf_background_eta_s(param.ic.porosity_blob_eta_s,
                                               param.mat.visc_fixed[mref],
                                               param.mat.visc_min);
-    const double phi0 = param.ic.porosity_blob_background;
-    if (phi0 <= 0.0 || cf_perm0(param) <= 0.0 || cf_eta_f(param) <= 0.0) return 0.0;
-    const double zeta = param.mat.compaction_viscosity_ratio * eta_s * std::pow(phi0, -param.mat.compaction_viscosity_exponent);
-    const double perm = cf_perm0(param)  * std::pow(phi0,  cf_n_perm(param));
-    return std::sqrt(zeta * perm / cf_eta_f(param));
+    return cf_delta_c_bg(param, eta_s).delta_c;
 }
 
 // Buoyancy-driven Darcy segregation flux on the staggered grid.

@@ -4132,21 +4132,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);
             const int mref = (p.mat.mattype_ref >= 0 && p.mat.mattype_ref < p.mat.nmat)
                            ? p.mat.mattype_ref : 0;
-            // Melt weakening (MatProps::visc, framework branch): with compaction flow the matrix
-            // viscosity carries exp(-porosity_weakening*phi), and zeta inherits it -- the run's
-            // ACTUAL background compaction length is weakened by exp(-aphi0/2) relative to the
-            // unweakened eta_s value.
-            const double aphi0 = p.mat.porosity_weakening * phi0;
-            // eta_s through THE single-source priority rule (compaction_flow.hpp, review F12);
-            // argument form because p.mat.visc_fixed fills later in validate_parameters.
+            // eta_s through the single-source priority rule (compaction_flow.hpp); argument form because
+            // p.mat.visc_fixed fills later in validate_parameters.
             const double eta_s_bg = cf_background_eta_s(p.ic.porosity_blob_eta_s,
                                                          eta_s_local[mref], p.mat.visc_min);
-            const double eta_s = eta_s_bg * std::exp(-aphi0);
-            // F12 warnings: (i) the RK4 seeder on a variable-viscosity run needs the explicit
-            // override or it seeds a wave sized for the wrong eta_s; (ii) if the melt-weakened
-            // viscosity saturates at control.compaction_weakened_viscosity_floor below the seeded peak, the solver's
-            // zeta~(f) is STIFFER than both the seed and the printed eigenvalue assume
-            // (test-solitary-wave.cfg: true c = 8.90 vs seeded 6.51, 37%).
+            // Melt weakening + C_dev enter through the delta_c formula (cf_delta_c_bg), shared
+            // with the RK4 seeder and background_compaction_length.
+            const CfDeltaCBg dc = cf_delta_c_bg(p, eta_s_bg);
+            const double eta_s = dc.eta_bg;
+            // Warnings: (i) the RK4 seeder on a variable-viscosity run needs the explicit override,
+            // or it seeds a wave sized for the wrong eta_s; (ii) where the melt-weakened viscosity
+            // saturates at control.compaction_weakened_viscosity_floor below the seeded peak, the solver's zeta~(f) is
+            // stiffer than the seed and the printed eigenvalue assume (test-solitary-wave.cfg: c
+            // 37% high).
             if ( p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian
                  && p.ic.porosity_blob_eta_s <= 0.0 && eta_s_local[mref] <= 0.0
                  && p.mat.visc_min != p.mat.visc_max )
@@ -4166,14 +4164,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "assume. Raise the floor's headroom or lower the seed "
                               << "amplitude if the magmon speed matters.\n";
             }
-            // Total (dynamic) compaction resistance zeta + C*eta: the momentum solver adds the
-            // deviatoric viscous stress C = 2*(NDIMS-1)/NDIMS to 1-D compaction (see the
-            // ic.cxx melt-blob seeder / cf_magmon_speed for the derivation).
-            const double C_dev = 2.0 * (NDIMS - 1.0) / NDIMS;
-            const double rz_m  = p.mat.compaction_viscosity_ratio * std::pow(phi0, -p.mat.compaction_viscosity_exponent);
-            const double zeta  = (rz_m + C_dev) * eta_s;
-            const double perm  = cf_perm0(p)  * std::pow(phi0,  cf_n_perm(p));
-            const double delta_c = std::sqrt(zeta * perm / cf_eta_f(p));
+            const double delta_c = dc.delta_c;
             const double cells_per_delta = delta_c / p.mesh.resolution;
             const double min_cells_per_delta = 3.0;
             std::cout << "  Compaction-flow compaction length delta_c = " << delta_c << " m ("
@@ -4209,7 +4200,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 const double T_mid = 0.5 * (p.bc.surface_temperature + p.bc.mantle_temperature);
                 delta_rho = rho_s * (1.0 - alpha_local[mref] * (T_mid - 273.0)) - rho_f;
             }
-            const double q0 = (perm / cf_eta_f(p)) * delta_rho * p.control.gravity;
+            const double q0 = (dc.perm / cf_eta_f(p)) * delta_rho * p.control.gravity;
             const double w0 = q0 / phi0;
             std::cout << "  Compaction-flow segregation velocity w0 = " << w0 << " m/s ("
                       << w0 * (365.25 * 24 * 3600 * 1e3) << " km/myr), Darcy flux q0 = " << q0 << " m/s"
@@ -4222,8 +4213,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // compared against the RIGHT target.
             if ( p.ic.has_porosity_blob && p.ic.porosity_blob_amplitude > 0.0 && w0 != 0.0 ) {
                 const double A = 1.0 + p.ic.porosity_blob_amplitude / phi0;
-                const double c = cf_magmon_speed(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, aphi0,
-                                                  rz_m / (rz_m + C_dev));
+                const double c = cf_magmon_speed(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, dc.aphi0,
+                                                  dc.rz_m / (dc.rz_m + dc.c_dev));
                 std::cout << "  Compaction-flow solitary wave: A = " << A << ", c = " << c
                           << " (2A+1 = " << 2.0 * A + 1.0 << " unweakened), predicted speed c*w0 = "
                           << c * w0 << " m/s (" << c * w0 * (365.25 * 24 * 3600 * 1e3)

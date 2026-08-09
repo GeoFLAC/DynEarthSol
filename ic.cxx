@@ -623,16 +623,12 @@ void initial_porosity_blob(const Param &param, const Variables &var,
     // 2A+1 (c = 6.05 vs 7 at the default alpha = 25 with phi0 = 0.03, A = 3).
     const double n_perm  = cf_n_perm(param);
     const double m_visc  = param.mat.compaction_viscosity_exponent;
-    // single-source priority rule (review F12; the pre-Stage-3 seeder skipped visc_fixed
-    // and silently seeded variable-viscosity runs at visc_min)
+    // the background matrix viscosity: the priority rule of cf_background_eta_s (compaction_flow.hpp)
     const int mref_es = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
                       ? param.mat.mattype_ref : 0;
     const double eta_s   = cf_background_eta_s(param.ic.porosity_blob_eta_s,
                                                 param.mat.visc_fixed[mref_es],
                                                 param.mat.visc_min);
-    const double aphi0   = param.mat.porosity_weakening * phi0;
-    const double eta_bg  = eta_s * std::exp(-aphi0);
-    const double perm    = cf_perm0(param) * std::pow(phi0, n_perm);
     // DEVIATORIC compaction resistance: DES's momentum balance resists 1-D (uniaxial)
     // compaction with the deviatoric viscous stress IN ADDITION to the compaction pressure
     // P_c = -zeta*div(v_s): sigma'_zz = 2*eta*(dv/dz - div(v)/NDIMS) = C*eta*div(v) with
@@ -640,15 +636,17 @@ void initial_porosity_blob(const Param &param, const Variables &var,
     // code uses -- true plane strain would give 4/3) -- the classic
     // "zeta + 4/3 eta" effective compaction viscosity. The wave WIDTH scales with the total
     // resistance, so ignoring C seeds a wave sqrt((r_zeta+C)/r_zeta) too narrow, which then
-    // slowly broadens and runs well below the eigenvalue speed for many compaction times
-    // (verified: r_zeta=1 seeds without C started ~35% slow and crept upward; the
-    // C-corrected width matches the emergent steady wave). The deviatoric term shares the
+    // slowly broadens and runs well below the eigenvalue speed for many compaction times; the
+    // C-corrected width matches the emergent steady wave. The deviatoric term shares the
     // melt-weakening exp(-alpha*phi) but NOT the phi^-m of the r_zeta part, so it also enters
     // the zeta~(f) weighting below.
-    const double C_dev   = 2.0 * (NDIMS - 1.0) / NDIMS;
-    const double rz_m    = param.mat.compaction_viscosity_ratio * std::pow(phi0, -m_visc);
-    const double zeta    = (rz_m + C_dev) * eta_bg;
-    const double delta_c = std::sqrt(zeta * perm / cf_eta_f(param));
+    // THE delta_c formula (cf_delta_c_bg) -- shared with the startup banner
+    // and background_compaction_length; the shape weights below must read the same bundle.
+    const CfDeltaCBg dcb = cf_delta_c_bg(param, eta_s);
+    const double aphi0   = dcb.aphi0;
+    const double C_dev   = dcb.c_dev;
+    const double rz_m    = dcb.rz_m;
+    const double delta_c = dcb.delta_c;
 
     // Finite-amplitude magma solitary wave. The traveling-wave shape phi~(xi) (phi~ = phi/phi0,
     // xi = distance/delta_c) of  phi_t + (phi^n)_z = [phi^n (phi^-m phi_t)_z]_z  with m = 0 obeys
