@@ -1321,6 +1321,12 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // so phi_n cannot be exactly reconstructed from the save file. Checkpointed for
         // bit-deterministic restart.
         bin.write_point_array(*var.phi_n, "phi_n");
+        // Stress-convention tag: 1 = the PAIR wrote the stress diagonals under the
+        // intrinsic-solid convention (evolve_pore_pressure); 0 = a non-pair compaction-flow run wrote them
+        // (legacy meaning). restart() refuses a pair restart unless the tag is present AND = 1;
+        // tagging every compaction-flow checkpoint 1 would wave through a mode-switching restart carrying
+        // the (1-phi) P_e bias. Bump past 1 if the stored-stress meaning ever changes.
+        bin.write_scalar(param_.control.compaction_yp_pair ? 1.0 : 0.0, "compaction_stress_conv");
         // Cumulative budget accumulators: true scalars.
         bin.write_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");
         bin.write_scalar((*var.cf_budget)[LED_BANDRELAX], "compaction_fluid_bandrelax");

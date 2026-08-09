@@ -520,6 +520,27 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                   "error.");
     }
 
+    // Stress-convention guard, checked FIRST so the refusal beats any format mismatch the reads
+    // below would hit: a pair restart needs stress diagonals the pair wrote under the
+    // intrinsic-solid convention (evolve_pore_pressure). Tag absent = P_t stored; tag 0 = a
+    // pair-off compaction-flow run wrote it, and a mode-switching restart would carry its (1-phi) P_e bias in.
+    // Non-pair restarts are unchecked: every version stores the same meaning there.
+    if (param.control.is_compaction_flow() &&
+        param.control.compaction_yp_pair) {
+        bool pair_written = false;
+        if (bin.has_array("compaction_stress_conv")) {
+            double conv = 0.0;
+            bin.read_scalar(conv, "compaction_stress_conv");
+            pair_written = (conv == 1.0);
+        }
+        if (!pair_written) {
+            die_error(EXIT_IO_RESTART, "restarting a compaction_yp_pair run from a checkpoint whose "
+                      "compaction_stress_conv tag is absent or 0 -- its stress diagonals were not written by the "
+                      "pair under the intrinsic-solid convention (pre-Stage-1 checkpoint, or a pair-off "
+                      "compaction-flow run) and P_e would restart biased by (1-phi). Restart from a pair-mode "
+                      "checkpoint written by a current binary, or re-run.");
+        }
+    }
     int content_model = 0;
     if (bin.has_array("hydraulic content model"))
         bin.read_scalar(content_model,"hydraulic content model");
@@ -1076,8 +1097,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.stressyy, "stressyy");
 
         if (param.control.is_compaction_flow()) {
-            // pf elem is written gated on porosity_evolution_option = 3 (Output::_write) -- reading it
-            // ungated broke every non-compaction-flow restart from frames written by this branch.
+            // Output::_write writes the fluid pressure only under compaction flow: read it only here.
             bin.read_array(*var.fluid_pressure, "fluid pressure");
             bin.read_array(*var.compaction, "compaction pressure");
             bin.read_array(*var.divq, "divq");
