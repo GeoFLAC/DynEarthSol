@@ -514,12 +514,20 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
 
     // Pair-owned elements (cf_pair_owns): the Y&P pair OWNS the volumetric law and rewrites
     // the mean stress every (sub)step from ALREADY-NMD-SMOOTHED inputs (edvoldt), so the mean
-    // correction here is redundant on them -- and since the Stage-2 conjugate exchange it is
-    // DESTABILIZING: the exchange reads the trace and amplifies any externally-injected mean
-    // increment into pf at 1/(K*S_pair) ~ 27-130x per step (the 15-kyr EVP+pair smoke
-    // detonated at 9.7 kyr; plan Stage-2 amendment). Skip the WRITE on pair elements; their
-    // dpressure still feeds the nodal gather (legacy neighbors smooth as before). This
-    // function only ever writes the mean, so deviatoric smoothing is not affected.
+    // correction here is redundant on them. RETRACTION (run-2 review R2-1): the earlier
+    // justification -- "the exchange amplifies injected trace increments into pf at
+    // 1/(K*S_pair) ~ 27-130x" -- was a one-sided derivative and is FALSE: the conjugate terms
+    // mirror exactly and dpf/d(trace) = 0 identically, on every kernel branch (run-2 review
+    // section 5). The skip is EMPIRICAL: the 15-kyr EVP+pair smoke detonated at 9.7 kyr with
+    // NMD writes on and survived with them off (Tier-1 evidence ladder); candidate mechanism
+    // under test = the momentum loop's CFL margin at the undrained K_u (run-2 R2-4, fixed in
+    // compute_mass). Skip the WRITE on pair elements; their dpressure still feeds the nodal
+    // gather (legacy neighbors smooth as before). This function only ever writes the mean,
+    // so deviatoric smoothing is not affected. CAVEAT (run-2 R2-3): the unskipped operator
+    // is exactly volume-conservative (sum V_e*ddp = 0); skipping a SUBSET (pair_top = no
+    // runs, where legacy top-band elements still receive) makes the redistribution
+    // one-sided -- a net mean-stress source at the pair/legacy interface. Unquantified;
+    // under pair_top = yes the skip covers everything and the operator is simply inert.
     const bool skip_pair = param.control.is_compaction_flow() && param.control.compaction_yp_pair;
     const bool pair_top  = param.control.compaction_yp_pair_top;
 
@@ -2076,7 +2084,7 @@ double compute_dt(const Param& param, Variables& var)
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
-    double dt_cf_pe = std::numeric_limits<double>::max(); // compaction-flow poroelastic-coupling limit
+    double dt_cf_pe = std::numeric_limits<double>::max(); // RETIRED limit -- stays MAX; kept for the dt-dump layout
     double dt_tadv = std::numeric_limits<double>::max();   // compaction-flow thermal-advection Courant (GLOBAL dt)
     double minl = std::numeric_limits<double>::max();
     // rheology_type = viscous: its stress 2*eta*edot has no elastic bound, so the pseudo-mass
@@ -2563,15 +2571,16 @@ double compute_dt(const Param& param, Variables& var)
         dt_cf_eff = std::numeric_limits<double>::max();
     else if (param.control.compaction_substep_max > 1 && dt_cf < std::numeric_limits<double>::max())
         dt_cf_eff = dt_cf * param.control.compaction_substep_max;
-    // dt_cf_pe (poroelastic-coupling gain limit) always clamps the GLOBAL dt: the
-    // divq->eigenstrain->stress->pf loop closes once per mechanical step, so subcycling the
-    // pf diffusion cannot relax it.
+    // dt_cf_pe is RETIRED (see the note at its arming site above) -- it stays MAX and is
+    // kept in the min() and the dump line only so the dt-dump column layout is stable.
+    // When it was live it clamped the GLOBAL dt (the divq->eigenstrain->stress->pf loop
+    // closed once per mechanical step, so subcycling the pf diffusion could not relax it).
     // dt_viscous: the explicit limit of 2*eta*edot on the pseudo-mass (rho as compute_mass builds it,
-    // h = MIN ALTITUDE). It gives amplify*dt*lambda = (lambda*h^2/nu) / (2*NDIMS); lambda*h^2/nu measured
-    // 2.6-7.8 on DES meshes when the limit was written (the cases were not recorded), so at the top of that
-    // range the product is 1.95 in 2D and 1.3 in 3D against the instability at 2: the 2D margin is thin, and
-    // control.dt_fraction < 1 is what widens it. amplify = the damping gain on an opposing force
-    // (fields.cxx apply_damping).
+    // h = MIN ALTITUDE). It gives amplify*dt*lambda = (lambda*h^2/nu) / (2*NDIMS) against the
+    // instability at 2; control.dt_fraction < 1 widens the margin. amplify = the damping gain on an
+    // opposing force (fields.cxx apply_damping).
+    // DEV(provisional, 2026-10-02): lambda*h^2/nu ~ 2.6-7.8 (2D product 1.95 at the top: a thin
+    //   margin) rests on unrecorded DES meshes (doc/dev/compaction-flow.md, dt-viscous-margin).
     double dt_viscous = std::numeric_limits<double>::max();
     if (viscous_only) {
         double rho_h2_eta = visc_mod_h2 / (scaling.speed_mass * scaling.speed_mass);
@@ -2669,12 +2678,35 @@ void compute_mass(const Param &param, const Variables &var,
             // Only the inertial pseudo-density below uses K_u; the thermal/hydraulic/Young
             // masses keep the drained K.
             double bulkm_u = bulk;
-            if (param.control.is_compaction_flow() && param.control.compaction_undrained)
-                // legacy-mode M (compaction_undrained is excluded from the pair); see the note at
-                // apply_undrained_split -- a declared conflation, consistent with M_e there.
-                bulkm_u += 1.0 / cf_storage_legacy((*var.porosity)[e],
-                                                    cf_beta_f(param),
-                                                    (*var.mat).alpha_biot(e), bulkm_u);
+            if (param.control.is_compaction_flow()) {
+                if (param.control.compaction_yp_pair) {
+                    // Pair mode responds UNDRAINED within a mechanical step: the fluid row
+                    // returns pf_new = pf0 - (dt*divq + dvol)/S_pair exactly (run-2 review
+                    // section 5, branch-independent), so where drainage is slow the momentum
+                    // loop integrates K_u = K + 1/S_pair -- up to ~40x K on the acceptance
+                    // cfgs, and growing as phi localizes downward (run-2 R2-4). phi is read
+                    // at mass-build time (stale between remeshes like every mass input).
+                    // The xReyn rho-cap below bounds the MASS on the phi -> 0 tail, but
+                    // where it binds the local pseudo wave speed exceeds what compute_dt's
+                    // Reynolds mirror assumes (that mirror reads the DRAINED mattype_ref
+                    // pwave): capped pair elements carry a CFL excess of
+                    // sqrt(pwave_u/pwave_ref), ~3-5x at production phi and larger toward
+                    // the floor -- a KNOWN OPEN HAZARD (run-2 reviewer MAJOR, recorded in
+                    // the run-2 fix plan), not a safety guarantee. Extending the
+                    // mirror per-element is the structural fix; it changes every capped
+                    // pair run's dt and is deferred with its arithmetic.
+                    const double phi_u = std::max((*var.porosity)[e], +CF_PHI_EPS);
+                    bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
+                                                      (*var.mat).alpha_biot(e),
+                                                      (*var.mat).beta_mineral(e));
+                } else if (param.control.compaction_undrained) {
+                    // legacy-mode M (compaction_undrained is excluded from the pair); see the note at
+                    // apply_undrained_split -- a declared conflation, consistent with M_e there.
+                    bulkm_u += 1.0 / cf_storage_legacy((*var.porosity)[e],
+                                                        cf_beta_f(param),
+                                                        (*var.mat).alpha_biot(e), bulkm_u);
+                }
+            }
 
             if (param.control.is_quasi_static) {
                 if (param.control.use_global_velocity_scaling) {

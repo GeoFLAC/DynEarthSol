@@ -757,10 +757,15 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time)
 // (doc/dev/compaction-flow-yp-pair.md). With zeta_eff = zeta*g(P_e) the pair's
 // closed form becomes the scalar equation
 //   f(P) = P + (r0/g(P))*(P - P_y) - X = 0,     r0 = K*dt/((1-phi)*zeta)
-// (P_y = 0 unclamped; the bulk-yield overstress datum when clamped). f is strictly
-// increasing (the logistic bound x*sech^2 <= 0.2785 keeps the g' term subdominant -- PRD
-// well-posedness argument), so the root is unique and bracketed by the two fixed-viscosity
-// solutions (g = 1 and g = 1/R). Bracketed Newton, deterministic strong-zeta seed (NO
+// (P_y = 0 unclamped; the bulk-yield overstress datum when clamped). At datum P_y = 0,
+// f is strictly increasing: the g' term is bounded by max_x x*sech^2(x) = 0.4477 (at
+// x = 0.7717; run-2 review corrected the 0.2785 previously stated here) times a factor
+// < 1, so it never overcomes the +1. With a NEGATIVE datum the bound grows linearly in
+// |P_y|/lam (sup ~ 0.79 at -0.5*lam, ~ 1.2 at -lam, ~ 2.8 at -2.75*lam): monotonicity --
+// hence root UNIQUENESS -- is only guaranteed for P_y >~ -0.7*lam. The pair_top datum is
+// floored at 0; the bulk-yield tensile datum can go below (run-1 M3, Tier-2 repair
+// pending). The bracketed bisection safeguard below still converges to A root inside
+// [P_strong, P_weak] regardless. Bracketed Newton, deterministic strong-zeta seed (NO
 // warm-start state: restart determinism needs no new lagged field). Solved fresh inside
 // every sweep -- the HARD RULE is never to lag g one sweep behind (lag gain ~ ln(R)/2
 // produces a bounded pf 2-cycle for R > ~40; the Rass/YPW codes under-relax within PT
@@ -1049,8 +1054,14 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             double P_y = P_y0;
             if (bulk_yield) {
                 const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
+                // Level consistency: P_e is the MIXTURE effective pressure (the convention note
+                // above), while s and ten_max are the INTRINSIC solid deviator and strength.
+                // The fluid carries no deviator, so the mixture-level Keller dyking datum
+                // (Keller, May & Kaus 2013 Eq. 38) is (1-phi) times the intrinsic one:
+                //   pe_lo = (1-phi)*(tau_II - sigma_T).
+                // (phi_pt = the same raw porosity the P_t/P_e boundary conversion uses.)
                 const double tau_II = second_invariant(s);   // deviatoric: trace-writeback safe
-                const double pe_lo = tau_II - ten_max;
+                const double pe_lo = (1.0 - phi_pt) * (tau_II - ten_max);
                 double yield = 0.0;
                 bool clamped = false;
                 if (P_e < pe_lo)               { yield = pe_lo; clamped = true; }

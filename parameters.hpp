@@ -1057,14 +1057,14 @@ struct Mat {
                                     //   dphi_pl/dt = 2 * D_eff * (delta_plstrain/dt) * (1 - phi),
                                     //   D_eff = D * max(0, 1 - phi/dilatancy_porosity_limit)
                                     // (critical-state ramp: dilation dies at the disaggregation
-                                    // porosity). The MANDATORY conjugate pf suction
-                                    // -dphi_pl_rate*dt/S_f is applied inside every pf (sub)step
-                                    // (evolve_pore_pressure) -- omitting it silently creates fluid
-                                    // AND deletes the dilatancy-hardening stabilizer (the same
-                                    // one-sided-bookkeeping pathology class as the C1 negative
-                                    // result; here the source is intrinsically rate-bounded by the
-                                    // plastic strain increment, which is why it is stable where
-                                    // C1's unbounded clip dump was not). Created melt volume is
+                                    // porosity). The conjugate pf suction of v2/v3 is SUPERSEDED
+                                    // in pair mode by the v4 derivation (see the v4 note below:
+                                    // it cancels identically against the conjugate exchange, so
+                                    // only the supply GATE survives); non-pair keeps the v2
+                                    // relaxation-factored suction. The source stays intrinsically
+                                    // rate-bounded by the plastic strain increment (why it is
+                                    // stable where C1's unbounded clip dump was not). Created
+                                    // melt volume is
                                     // attributed in budget slot 5 (melt_plastic). Note Keller-style
                                     // TENSILE dilation already emerges from C1's cap through
                                     // div v_s -- this source is for SHEAR-driven dilation only
@@ -1097,6 +1097,17 @@ struct Mat {
                                     // pair (v2 -- momentum-channel runaway, ~1/D); step-start
                                     // supply gate; friction-0 test cfgs (they disable dilatancy
                                     // hardening by construction).
+                                    // *** v4 (Stage-2 conjugate-exchange rederivation): the v3
+                                    // in-pair suction cancels IDENTICALLY against the exchange
+                                    // terms on the decompaction-OFF branch -- local pf is
+                                    // unchanged by dilation within the substep, the implicit
+                                    // 2x2 (dilat_pair_solve) is DELETED, and the supply limiter
+                                    // degenerates to the gate g_fill = clip((pf-pf_f)/W, 0, 1).
+                                    // phi still integrates the source; frame accommodation
+                                    // reaches the fluid through momentum on later steps. Under
+                                    // decompaction weakening (r > 1) the cancellation is only
+                                    // first-order (g_eff-modified exchange) -- validation warns
+                                    // (run-2 R2-9); D-ladder/Lambda_dil recalibration = Tier-2.
     double dilatancy_porosity_limit;   // critical-state / disaggregation porosity for the D_eff ramp
                                     // (Keller 2013 disaggregation range 0.25-0.35). Default 0.30.
     double fluid_conductivity;      // fluid thermal conductivity [W/m/K] (water 0.56; basaltic

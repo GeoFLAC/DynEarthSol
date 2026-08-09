@@ -2094,7 +2094,11 @@ static void declare_parameters(opt::Registry &cfg,
 
         // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3)
         ("mat.compaction_viscosity_ratio", opt::value<double>(&p.mat.compaction_viscosity_ratio)->default_value(1e3),
-         "Compaction-flow bulk/shear viscosity ratio; compaction viscosity zeta = r_zeta*eta*phi^-m_visc.\n")
+         "Compaction-flow bulk/shear viscosity ratio; compaction viscosity zeta = r_zeta*eta*phi^-m_visc. "
+         "NOTE the default 1e3 is a DELIBERATE numerical departure: Y&P 2015 Eq. 24 derives the "
+         "prefactor as 2m/(m+1) in {1, 4/3} (cylindrical/spherical pores), and most validated cfgs "
+         "override to 1e0. delta_c ~ sqrt(zeta), so omitting the knob gets a ~30x larger "
+         "compaction length than the anchor's.\n")
         ("mat.compaction_viscosity_exponent", opt::value<double>(&p.mat.compaction_viscosity_exponent)->default_value(0.0),
          "Compaction-flow compaction-viscosity porosity exponent m in zeta = r_zeta*eta*phi^-m_visc.\n")
         ("mat.porosity_min", opt::value<double>(&p.mat.porosity_min)->default_value(0.0),
@@ -2158,8 +2162,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Plastic dilatancy porosity source D (Hegyi et al. 2026 Eq. 4; Stage C3 of "
          "doc/dev/compaction-flow-yp-pair.md): shear-yielding elements create pore space at "
          "dphi/dt = 2*D_eff*(delta_plstrain/dt)*(1-phi), D_eff = D*max(0, 1 - phi/"
-         "dilatancy_porosity_limit), with the mandatory conjugate pf suction distributed across "
-         "the pf substeps and budget attribution (melt_plastic). Typical D ~ 0.01. Requires "
+         "dilatancy_porosity_limit), budget-attributed (melt_plastic). In pair mode the v4 "
+         "derivation applies: the in-pair suction cancels against the conjugate exchange and "
+         "only the ambient-overpressure supply gate survives (parameters.hpp v4 note); "
+         "non-pair keeps the v2 relaxation-factored suction. Typical D ~ 0.01. Requires "
          "compaction flow + a plastic rheology. 0 (default) = off, bit-exact.\n")
         ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
          "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
@@ -3706,9 +3712,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                       "cannot be both true (independent pore-pressure systems; pf would be double-counted "
                       "in the stress update).");
         }
-        // porosity_blob_radius silently does nothing without the Gaussian profile (the default
-        // blob is the RK4 solitary-wave shape whose width is set by delta_c) -- a trap the
-        // 2026-07-29 functional matrix caught; say so instead of ignoring the cfg's intent.
+        // porosity_blob_radius does nothing without the Gaussian profile (the default solitary-wave
+        // shape takes its width from delta_c): say so instead of ignoring the cfg.
         if ( p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian
              && !vm.defaulted("ic.porosity_blob_radius") )
             std::cout << "Note: ic.porosity_blob_radius is only read by the GAUSSIAN profile "
@@ -3869,39 +3874,58 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     }
                 }
             }
-            // Biot alpha must be a physical coefficient wherever compaction-flow storage reads it
-            // (local read -- see the note above on validate_parameters' fill order).
+            // Biot alpha under compaction-flow must be EXACTLY 1 (run-2 R2-8): only the storage
+            // helpers honour a general alpha -- the pair kernel's closed form assumes a
+            // pf-independent P_e (the solid row would gain a (1-alpha)dp_f/dt term), the
+            // conjugate exchange coefficient is 1/K not alpha/K, the compaction-flow effective-stress
+            // yield shift is plain Terzaghi (rheology.cxx), and the legacy Skempton seed
+            // carries an alpha = 1 storage (ic.cxx). Allowing alpha < 1 here builds a
+            // silent mixed-convention model; reject it until alpha is threaded everywhere.
+            // (local read -- see the note above on validate_parameters' fill order.)
             {
                 double_vec biot_local;
                 get_numbers(vm, "mat.biot_coeff", biot_local, p.mat.nmat, "mat.num_materials", true);
-                bool any_alpha1 = false;
                 for (int m = 0; m < p.mat.nmat; ++m) {
-                    if ( biot_local[m] <= 0.0 || biot_local[m] > 1.0 ) {
-                        std::cerr << "Error: mat.biot_coeff must be in (0, 1] (material " << m
-                                  << " has " << biot_local[m] << ").\n";
-                        die(EXIT_CONFIG_VALUE);
+                    if ( biot_local[m] != 1.0 ) {
+                        die_error(EXIT_CONFIG_VALUE, "compaction flow requires mat.biot_coeff = 1 exactly "
+                                  "(material ", m, " has ", biot_local[m], "): the pair kernel and the "
+                                  "conjugate exchange hard-code alpha = 1; "
+                                  "only the storage would honour ", biot_local[m], " (a mixed-convention "
+                                  "model).");
                     }
-                    if ( biot_local[m] >= 1.0 ) any_alpha1 = true;
                 }
                 // alpha = 1 DECLARES incompressible grains: the pair storage drops the
                 // grain term identically, so an explicitly-set grain modulus is ignored.
-                if ( any_alpha1 && !vm.defaulted("mat.bulk_modulus_s") )
+                if ( !vm.defaulted("mat.bulk_modulus_s") )
                     std::cout << "Note: mat.bulk_modulus_s is set but mat.biot_coeff = 1 "
                               << "declares incompressible grains -- compaction flow ignores it "
                               << "(grain_compressibility = 0).\n";
             }
-            // Stage-2 stability recipe (plan amendment; modeldb s1ab-smoke): with NMD
-            // stress mixing armed, a pair run WITHOUT pair_top leaves the legacy free-
-            // surface band reading its own NMD-modified trace as P_s, and its pf_target
-            // noise pumps neighboring pair columns through divq at the 1/(K*S_pair)
-            // amplifier (measured detonation at 14.8 kyr; with pair_top the same run is
-            // clean). Not auto-enabled: quiet closed-box studies are legitimate without it.
+            // Stage-2 stability recipe, EMPIRICAL (run-2 retraction R2-1: the old
+            // "1/(K*S_pair) pf amplifier" mechanism is FALSE -- dpf/d(trace) = 0
+            // identically; the destabilizing channel is momentum-side, unidentified).
+            // The measured ladder stands: pair + NMD + no pair_top detonates at
+            // ~14.8 kyr (reproduced on HEAD: E1 14.86 kyr pre-R1 mass, E3 14.75 kyr
+            // K_u mass -- the mass fix does not rescue it); NMD writes active
+            // mesh-wide detonate at ~10.6 kyr even under the K_u mass (E2); pair_top
+            // arms survive. Not auto-enabled: quiet closed-box studies are legitimate
+            // without it.
             if ( p.control.compaction_yp_pair && !p.control.compaction_yp_pair_top
                  && p.control.is_using_mixed_stress )
                 std::cerr << "WARNING: control.compaction_yp_pair without control.compaction_yp_pair_top while "
-                          << "NMD stress mixing is on -- the legacy free-surface band can "
-                          << "pump neighboring pair columns (measured detonation on the "
-                          << "EVP+pair smoke). Production runs: set compaction_yp_pair_top = yes.\n";
+                          << "NMD stress mixing is on -- this configuration detonates at "
+                          << "~14.8 kyr on the EVP+pair smoke (mechanism OPEN; run-2 "
+                          << "review R2-1). Production runs: set compaction_yp_pair_top = yes.\n";
+            // Run-2 R2-2 honesty notice: under the production recipe the NMD mean-write
+            // skip covers EVERY element (cf_pair_owns is identically true), so
+            // is_using_mixed_stress = yes is a bit-exact NO-OP -- proven by a 2x2
+            // bit-identity experiment (run-2 review C8). Say so, or the cfg lies.
+            if ( p.control.compaction_yp_pair && p.control.compaction_yp_pair_top
+                 && p.control.is_using_mixed_stress )
+                std::cerr << "NOTE: with compaction_yp_pair + compaction_yp_pair_top the pair owns every "
+                          << "element and the NMD mean-stress write is skipped mesh-wide: "
+                          << "is_using_mixed_stress = yes has NO effect in this run "
+                          << "(bit-exact no-op; run-2 review R2-2/C8).\n";
             if ( p.control.compaction_yp_pair_top && !p.control.compaction_yp_pair ) {
                 std::cerr << "Error: control.compaction_yp_pair_top requires control.compaction_yp_pair (it only decides "
                           << "WHICH elements the pair owns; with the pair off there is nothing to "
@@ -3990,6 +4014,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << p.mat.dilatancy_porosity_limit << ".\n";
                     die(EXIT_CONFIG_VALUE);
                 }
+                if ( p.control.compaction_yp_pair && p.mat.decompaction_weakening > 1.0 )
+                    std::cerr << "WARNING: dilatancy_porosity_coeff with decompaction_weakening > 1: the "
+                              << "C3 v4 suction cancellation is exact only on the "
+                              << "decompaction-OFF kernel branch; with weakening armed the "
+                              << "exchange responds through g_eff and the cancellation is "
+                              << "first-order (run-2 R2-9). The D-ladder / Lambda_dil "
+                              << "calibration for this combination is Tier-2 pending.\n";
             }
             if ( p.control.compaction_thermal_advection ) {
                 if ( !p.control.has_thermal_diffusion ) {
