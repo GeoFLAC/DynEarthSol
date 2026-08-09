@@ -575,7 +575,10 @@ private:
     bool compaction_flow;
     bool melt_porosity;   // Param::porosity_is_melt(): var.porosity is the melt fraction
     bool has_hydraulic_diffusion;   // rho_eff() is the saturated hydraulic_bulk_density
-    double porosity_weakening;
+
+    double porosity_weakening;      // melt weakening exp(-alpha_phi * phi) of the matrix
+    double compaction_weakened_viscosity_floor;
+    // melt_rho and cf_cp_f below: the fluid of compaction flow, cf_rho_f and cf_cp_f (compaction_flow.hpp)
     double melt_rho;
 
     // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): phi-weighted mixture

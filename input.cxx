@@ -1051,6 +1051,20 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
+        ("control.compaction_weakened_viscosity_floor", opt::value<double>(&p.control.compaction_weakened_viscosity_floor)->default_value(1e17),
+         "Compaction-flow melt-weakened matrix shear-viscosity FLOOR [Pa s] (was a hard-coded "
+         "1e17). Solver-stability floor (tau_Maxwell >> dt; must stay >> mat.fluid_visc), "
+         "but it also feeds zeta and the local compaction length delta_c wherever it binds "
+         "(phi >= ln(eta_s/floor)/porosity_weakening), so SWEEP it when channel geometry "
+         "matters. Default 1e17.\n")
+        ("control.compaction_pc_limit_ratio", opt::value<double>(&p.control.compaction_pc_limit_ratio)->default_value(1.0),
+         "Compaction-flow compaction-pressure limit: |P_c| is capped at compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor). "
+         "Bounds the stiff zeta*edvoldt amplification of localized strain rate (e.g. plastic strain-softening) "
+         "that otherwise drives a runaway pore-pressure spike. Default 1.\n")
+        ("control.compaction_pc_limit_floor", opt::value<double>(&p.control.compaction_pc_limit_floor)->default_value(0.0),
+         "Compaction-flow floor [Pa] on |P_s| in the P_c clamp, |P_c| <= compaction_pc_limit_ratio*max(|P_s|, "
+         "compaction_pc_limit_floor), so the viscous compaction resistance survives at the free surface (P_s "
+         "-> 0), where the volumetric checkerboard grows. Set ~zeta*div(v_s). Default 0 (off).\n")
         ("control.compaction_yp_pair", opt::value<bool>(&p.control.compaction_yp_pair)->default_value(false),
          "Yarushina-Podladchikov visco-elastic effective-pressure PAIR (Stage 3 of the trace-"
          "stabilization PRD): the volumetric constitutive law becomes the antisymmetric-coupled pair "
@@ -1074,14 +1088,6 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.compaction_pt_relax", opt::value<double>(&p.control.compaction_pt_relax)->default_value(0.7),
          "Damping factor omega in (0, 1] for the PT-sweep iterate: pf^k = (1-omega)*pf^(k-1) + "
          "omega*F(pf^(k-1)). Default 0.7.\n")
-        ("control.compaction_pc_limit_ratio", opt::value<double>(&p.control.compaction_pc_limit_ratio)->default_value(1.0),
-         "Compaction-flow compaction-pressure limit: |P_c| is capped at compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor). "
-         "Bounds the stiff zeta*edvoldt amplification of localized strain rate (e.g. plastic strain-softening) "
-         "that otherwise drives a runaway pore-pressure spike. Default 1.\n")
-        ("control.compaction_pc_limit_floor", opt::value<double>(&p.control.compaction_pc_limit_floor)->default_value(0.0),
-         "Compaction-flow floor [Pa] on |P_s| in the P_c clamp, |P_c| <= compaction_pc_limit_ratio*max(|P_s|, "
-         "compaction_pc_limit_floor), so the viscous compaction resistance survives at the free surface (P_s "
-         "-> 0), where the volumetric checkerboard grows. Set ~zeta*div(v_s). Default 0 (off).\n")
         ("control.compaction_eigenstrain_max", opt::value<double>(&p.control.compaction_eigenstrain_max)->default_value(1.0e-3),
          "Compaction-flow clamp on the per-step melt-migration eigenstrain |dv_fluid| = |div(q)*dt| applied to "
          "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
@@ -2081,8 +2087,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Melt-fraction exponent in the mush relation. "
          "n=1 -> closed-form solution (only value currently implemented). Default 1.\n")
         ("mat.porosity_weakening", opt::value<double>(&p.mat.porosity_weakening)->default_value(25.0),
-         "Two-regime rheology (PDF Sec.4): melt-weakening coefficient alpha_phi in the "
-         "framework branch eta = eta_s*exp(-alpha_phi*phi). Range 20-40. Default 25.\n")
+         "Two-regime rheology (PDF Sec.4): melt-weakening coefficient alpha_phi in the framework "
+         "branch eta = eta_s*exp(-alpha_phi*phi), from olivine-basalt creep (Mei et al. 2002, "
+         "EPSL 201), calibrated on 0.02 <= phi <= 0.12. Range 20-40. Default "
+         "25.\n")
 
         // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3)
         ("mat.compaction_viscosity_ratio", opt::value<double>(&p.mat.compaction_viscosity_ratio)->default_value(1e3),
@@ -3785,6 +3793,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << p.bc.surface_drain_efficiency << ".\n";
                 die(EXIT_CONFIG_VALUE);
             }
+            if ( p.control.compaction_weakened_viscosity_floor <= 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_weakened_viscosity_floor must be > 0 (a solver-stability floor on "
+                          "the melt-weakened matrix viscosity; default 1e17). Got ", p.control.compaction_weakened_viscosity_floor,
+                          ".");
+            }
             if ( p.control.compaction_fixed_stress < 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_fixed_stress must be >= 0 (0 = off; contraction "
                           "window c >= 0.5); got ", p.control.compaction_fixed_stress, ".");
@@ -3877,6 +3890,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "declares incompressible grains -- compaction flow ignores it "
                               << "(grain_compressibility = 0).\n";
             }
+            // Stage-2 stability recipe (plan amendment; modeldb s1ab-smoke): with NMD
+            // stress mixing armed, a pair run WITHOUT pair_top leaves the legacy free-
+            // surface band reading its own NMD-modified trace as P_s, and its pf_target
+            // noise pumps neighboring pair columns through divq at the 1/(K*S_pair)
+            // amplifier (measured detonation at 14.8 kyr; with pair_top the same run is
+            // clean). Not auto-enabled: quiet closed-box studies are legitimate without it.
+            if ( p.control.compaction_yp_pair && !p.control.compaction_yp_pair_top
+                 && p.control.is_using_mixed_stress )
+                std::cerr << "WARNING: control.compaction_yp_pair without control.compaction_yp_pair_top while "
+                          << "NMD stress mixing is on -- the legacy free-surface band can "
+                          << "pump neighboring pair columns (measured detonation on the "
+                          << "EVP+pair smoke). Production runs: set compaction_yp_pair_top = yes.\n";
             if ( p.control.compaction_yp_pair_top && !p.control.compaction_yp_pair ) {
                 std::cerr << "Error: control.compaction_yp_pair_top requires control.compaction_yp_pair (it only decides "
                           << "WHICH elements the pair owns; with the pair off there is nothing to "
@@ -4039,7 +4064,35 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // ACTUAL background compaction length is weakened by exp(-aphi0/2) relative to the
             // unweakened eta_s value.
             const double aphi0 = p.mat.porosity_weakening * phi0;
-            const double eta_s = eta_s_local[mref] * std::exp(-aphi0);
+            // eta_s through THE single-source priority rule (compaction_flow.hpp, review F12);
+            // argument form because p.mat.visc_fixed fills later in validate_parameters.
+            const double eta_s_bg = cf_background_eta_s(p.ic.porosity_blob_eta_s,
+                                                         eta_s_local[mref], p.mat.visc_min);
+            const double eta_s = eta_s_bg * std::exp(-aphi0);
+            // F12 warnings: (i) the RK4 seeder on a variable-viscosity run needs the explicit
+            // override or it seeds a wave sized for the wrong eta_s; (ii) if the melt-weakened
+            // viscosity saturates at control.compaction_weakened_viscosity_floor below the seeded peak, the solver's
+            // zeta~(f) is STIFFER than both the seed and the printed eigenvalue assume
+            // (test-solitary-wave.cfg: true c = 8.90 vs seeded 6.51, 37%).
+            if ( p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian
+                 && p.ic.porosity_blob_eta_s <= 0.0 && eta_s_local[mref] <= 0.0
+                 && p.mat.visc_min != p.mat.visc_max )
+                std::cerr << "Warning: RK4 magmon seed on a variable-viscosity run with no "
+                          << "ic.porosity_blob_eta_s and no mat.visc_fixed -- seeding at visc_min, "
+                          << "which is only correct for an isoviscous run.\n";
+            {
+                const double phi_peak = phi0 + p.ic.porosity_blob_amplitude;
+                const double eta_peak = eta_s_bg
+                                      * std::exp(-p.mat.porosity_weakening * phi_peak);
+                if ( p.ic.has_porosity_blob && eta_peak < p.control.compaction_weakened_viscosity_floor )
+                    std::cerr << "Warning: the melt-weakened matrix viscosity saturates at "
+                              << "control.compaction_weakened_viscosity_floor = " << p.control.compaction_weakened_viscosity_floor
+                              << " Pa.s below the seeded peak phi = " << phi_peak
+                              << " (unfloored eta there = " << eta_peak << ") -- the solver's "
+                              << "zeta~(f) is stiffer than the seed and the printed eigenvalue "
+                              << "assume. Raise the floor's headroom or lower the seed "
+                              << "amplitude if the magmon speed matters.\n";
+            }
             // Total (dynamic) compaction resistance zeta + C*eta: the momentum solver adds the
             // deviatoric viscous stress C = 2*(NDIMS-1)/NDIMS to 1-D compaction (see the
             // ic.cxx melt-blob seeder / cf_magmon_speed for the derivation).

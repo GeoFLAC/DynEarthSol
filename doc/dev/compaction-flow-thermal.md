@@ -14,7 +14,7 @@ written in the frame of the solid (the mesh), has one new term:
 rhocp_mix DT/Dt|mesh = div(k_mix grad T) - rho_f c_f (q . grad T) + H
 ```
 
-- `rho_f` = `mat.fluid_rho0`, `c_f` = `mat.fluid_heat_capacity` (`cf_rho_f`, `fluid_heat_capacity` in
+- `rho_f` = `mat.fluid_rho0`, `c_f` = `mat.fluid_heat_capacity` (`cf_rho_f`, `cf_cp_f` in
   compaction_flow.hpp; one value for all materials).
 - The term carries sensible heat only. Latent heat is not in this term.
 - It is the advective (non-conservative) form. The conservative enthalpy form is not written.

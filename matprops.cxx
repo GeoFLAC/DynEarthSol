@@ -780,6 +780,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     melt_porosity = p.porosity_is_melt();
     has_hydraulic_diffusion = p.control.has_hydraulic_diffusion;
     porosity_weakening = p.mat.porosity_weakening;
+    compaction_weakened_viscosity_floor = p.control.compaction_weakened_viscosity_floor;
     melt_rho = cf_rho_f(p);
     cf_thermal_adv = p.control.is_compaction_flow() && p.control.compaction_thermal_advection;
     cf_cp_f = ::cf_cp_f(p);
@@ -1477,10 +1478,11 @@ double MatProps::visc(int e) const
     if (melt_porosity) {
         double phi = (*porosity)[e];
         if (phi > 0.0) {
-            // framework weakening only (no suspension collapse to fluid)
+            // framework weakening only (no suspension collapse to fluid); floored at
+            // control.compaction_weakened_viscosity_floor (it binds above phi = ln(eta_s/floor)/alpha_phi and then sets
+            // zeta and delta_c, so it is a swept parameter, not an anonymous guard)
             visc = visc * std::exp(-porosity_weakening * phi);
-            const double mech_floor = 1.0e17;   // matrix shear floor (>> melt_visc); tau_Maxwell >> dt
-            visc = std::min(std::max(visc, mech_floor), visc_max);
+            visc = std::min(std::max(visc, compaction_weakened_viscosity_floor), visc_max);
         }
     }
 

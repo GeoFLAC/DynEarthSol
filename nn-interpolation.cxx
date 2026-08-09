@@ -632,6 +632,13 @@ namespace {
             double_vec *new_divq = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.divq, *new_divq, e);
 
+            // fluid_pressure carry-through (review F10): NN-remap it like the stress, so untouched
+            // elements keep the pre-remesh pore pressure VERBATIM and spr_node_to_elem can
+            // limit the SPR nodal-average round trip (a [1 2 1]/4-class filter, ~25%
+            // amplitude loss per remesh at 6 elements per delta_c) to CHANGED elements.
+            double_vec *new_fluid_pressure = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.fluid_pressure, *new_fluid_pressure, e);
+
             // NMD sub-patch drift: DERIVED from vol_ref every step, so this remap only re-sizes
             // it (the post-remesh frame shows the averaged value). UNCONDITIONAL: the only resize.
             double_vec *new_vol_drift = new double_vec(e);
@@ -668,6 +675,9 @@ namespace {
 
             rs.spr_blend_weight = std::move(new_blend_w);
             rs.spr_p_ref_old = std::move(new_p_ref_old);
+
+            delete var.fluid_pressure;
+            var.fluid_pressure = new_fluid_pressure;
 
             delete var.vol_drift;
             var.vol_drift = new_vol_drift;

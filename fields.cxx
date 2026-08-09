@@ -255,11 +255,12 @@ void reallocate_variables(const Param& param, Variables& var)
     // already swapped in remapped copies sized to the new mesh, which
     // spr_node_to_elem reads before overwriting with the SPR average.
 
+    // var.fluid_pressure is NOT reallocated here: the NN interpolation already swapped in a
+    // remapped copy (untouched elements verbatim), which spr_node_to_elem
+    // reads before overwriting CHANGED elements with the SPR average.
+
     // var.vol_drift is NOT reallocated here: NN-remapped by nn_interpolate_elem_fields
     // (its only resize). Re-adding a reset here releases the held penalty stress.
-    delete var.fluid_pressure;
-    var.fluid_pressure = new double_vec(var.nelem);
-
     renew(var.darcy_flux, var.nnode, 0.0);
 
     renew(var.vel_d, var.nnode, 0.0);

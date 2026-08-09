@@ -96,8 +96,10 @@ double background_compaction_length(const Param& param)
 {
     const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
                    ? param.mat.mattype_ref : 0;
-    double eta_s = param.mat.visc_fixed[mref];
-    if (eta_s <= 0.0) eta_s = param.mat.visc_min;   // visc_fixed=0 means "use the normal rheology"
+    // single-source priority rule -- must match the seeder and the banner
+    const double eta_s = cf_background_eta_s(param.ic.porosity_blob_eta_s,
+                                              param.mat.visc_fixed[mref],
+                                              param.mat.visc_min);
     const double phi0 = param.ic.porosity_blob_background;
     if (phi0 <= 0.0 || cf_perm0(param) <= 0.0 || cf_eta_f(param) <= 0.0) return 0.0;
     const double zeta = param.mat.compaction_viscosity_ratio * eta_s * std::pow(phi0, -param.mat.compaction_viscosity_exponent);
@@ -465,10 +467,12 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // mode and, once the porosity wave reaches the free surface (P_s->0, no confinement), detonates the
     // surface effective stress. Smoothing only removes high-wavenumber content, so it cannot violate
     // the dt_cf diffusion CFL. It does NOT touch porosity (porosity), only the divergence source.
-    // ACCURACY COST (control.compaction_divq_smooth, default on): smearing the per-step increment adds numerical
-    // diffusion D_num ~ c*h^2/dt_sub, a fixed fraction of D_h at the pf CFL -- measured +8% L2 against
-    // the erf solution on the T1.5 diffusion column. Keep ON for wave/surface runs; OFF for quiet
-    // analytic diffusion tests.
+    // ACCURACY COST (always on since the 2026-07-29 retirement): the smoother acts on the
+    // SOURCE div(q), so it REMOVES diffusivity by a spectral factor sigma(k) in [0, 1]
+    // (a row-stochastic PSD averaging operator) -- it does not ADD c*h^2/dt as this
+    // comment used to claim (review F28: wrong sign and form). Resolved fronts see
+    // sigma ~ 1 - (kh)^2 ~ negligible; the measured +8% L2 on the T1.5 erf column is the
+    // combined operator effect at front/h ~ 30.
     if (param.control.compaction_divq_smooth)
         smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
 

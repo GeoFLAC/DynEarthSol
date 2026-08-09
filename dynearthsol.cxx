@@ -267,12 +267,10 @@ void init(const Param& param, Variables& var)
         #pragma omp parallel for default(none) shared(var)
         for (int e = 0; e < var.nelem; ++e)
             (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
-        // Sequential-coupling strength diagnostic (Kim, Tchelepi & Juanes 2011, Comput. Methods
-        // Appl. Mech. Eng. 200:2094-2116 drained/undrained & 200:1591-1606 fixed-stress/-strain;
-        // also SPE J. 16:249-262): the drained-type
-        // split (the raw compaction_ps_from_ref = no trace read) is stable only where
-        // tau_c = alpha^2*M/K_constrained <= 1, INDEPENDENT of dt (M = 1/S_f). Printed so the
-        // tau_c > 1 map can be checked against any observed coupling instability.
+        // Sequential-coupling strength (Kim, Tchelepi & Juanes 2011, CMAME 200:2094-2116 and
+        // 200:1591-1606): a drained-type split is stable only where tau_c = alpha^2*M/K_c <= 1,
+        // independent of dt. Printed at alpha = 1 with the legacy storage
+        // (M = 1/S_sigma, K_c = K + 4G/3).
         {
             double tc_min = 1e300, tc_max = 0.0, tc_sum = 0.0; long n_super = 0;
             for (int e = 0; e < var.nelem; ++e) {

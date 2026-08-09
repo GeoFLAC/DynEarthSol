@@ -26,10 +26,13 @@ constexpr double CF_PHI_PERCOLATION = 0.0;
 
 // Source of the solid pressure P_s that the FLUID coupling reads (pf_target, P_c clamp,
 // hydrofracture cap threshold): the analytic ref_pressure LITHOSTAT vs -tr(sigma)/NDIMS.
-// Selected at RUNTIME by the boolean param.control.compaction_ps_from_ref (default true), read directly at
-// the three consumer sites (compute_compaction, evolve_pore_pressure) plus the dt_cf_pe gate in
-// compute_dt and the write_cf_budget diagnostic -- these must stay consistent (all read the same
-// flag). Why the DEFAULT (true, the ref lithostat) is right for every rheology:
+// NO LONGER A USER KNOB (2026-07-29 retirement; Tier-1 Stage 5 doc fix): input.cxx DERIVES
+// ps_from_ref := !compaction_yp_pair -- the pair owns the trace, every other mode uses the ref
+// anchor. The consumer sites (compute_compaction, evolve_pore_pressure, write_cf_budget)
+// all read the same derived flag; the old dt_cf_pe gate for the raw non-pair trace read is
+// retired with the combination that needed it. Under the Stage-1 intrinsic-solid convention
+// the ref lithostat rho_s*g*z IS the equilibrium P_s (see the convention note above). Why
+// the ref anchor is right for every non-pair rheology:
 //  - rh_viscous: the element mean stress is the elastic penalty K*tr(es) -- K-amplified grid
 //    noise (see compute_compaction).
 //  - rh_maxwell (and the maxwell sub-branch of rh_evp): the incremental mean stress is a
@@ -45,9 +48,8 @@ constexpr double CF_PHI_PERCOLATION = 0.0;
 //    the default) is pf responding to genuine dynamic mean-stress changes (topographic growth,
 //    surface loading): use control.compaction_fixed_stress (the RATE-form fixed-stress coupling below), which
 //    supplies exactly that response without reading the trace LEVEL (the maxwell campaign showed
-//    the level-read is anchor-critical and unstable). Set compaction_ps_from_ref = false only to
-//    deliberately study the raw stress-trace coupling (expect the standing-imprint melt wake,
-//    analysis/examples/37, plus a large dt penalty via dt_cf_pe unless compaction_viscosity_ratio is large).
+//    the level-read is anchor-critical and unstable). (The raw trace-LEVEL read is no longer
+//    representable -- the retired combination lives in git history and analysis/examples/37.)
 // Porosity floor for phi^-m_visc and q/phi divisions.
 // In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
 // ?:): gcc does not predetermine a constexpr global there.
@@ -109,6 +111,23 @@ inline double cf_storage_pair(double phi, double beta_f, double alpha, double be
 inline double cf_storage_legacy(double phi, double beta_f, double alpha, double bulkm_e)
 {
     return phi * beta_f + alpha * alpha / bulkm_e;
+}
+
+// Background matrix shear viscosity eta_s for delta_c estimates and the RK4 magmon seeder
+// -- THE priority rule, single source (review F12: three sites resolved eta_s differently;
+// the seeder ignored visc_fixed and the startup banner had no fallback, printing a false
+// "delta_c = 0 m" + under-resolution warning on cfgs like test-solitary-wave.cfg):
+//   1. eta_override (ic.porosity_blob_eta_s) when > 0 -- the explicit knob for variable-
+//      viscosity runs;
+//   2. else visc_fixed[mattype_ref] when > 0;
+//   3. else visc_min (the isoviscous fallback).
+// The argument form exists because validate_parameters must call it BEFORE p.mat.visc_fixed
+// is filled (it get_numbers a local copy -- the member vectors fill LATE in that function).
+inline double cf_background_eta_s(double eta_override, double visc_fixed_ref, double visc_min)
+{
+    if (eta_override > 0.0) return eta_override;
+    if (visc_fixed_ref > 0.0) return visc_fixed_ref;
+    return visc_min;
 }
 
 // Compaction (bulk) viscosity zeta = r_zeta * eta_s * max(phi, CF_PHI_EPS)^-m_visc, with the

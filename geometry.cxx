@@ -1880,10 +1880,25 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
     // Drain the async loop above: it reads stress_nn and stressyy_nn, which return frees.
     #pragma acc wait
 
-    // SPR-recovered nodal pf back onto elements, before this function returns.
-    if (pin_pf)
-        average_nodal_to_elem(static_cast<const double*>(var.pf_n->data()), *var.connectivity,
-                                var.nelem, fluid_pressure->data());
+    if (pin_pf) {
+        // Untouched elements (remesh_is_changed == 0) keep the NN-remapped
+        // pre-remesh pf VERBATIM (the p_ref round trip below is bit-exact there, like the
+        // stress); only CHANGED elements take the SPR nodal average. No Deborah blend --
+        // that weight is the solid Maxwell memory, not pf's (tau = S_f*zeta).
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param, var, fluid_pressure, remesh_is_changed)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int e = 0; e < var.nelem; ++e) {
+            if ((*remesh_is_changed)[e] == 0) continue;
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            double s_pf = 0.0;
+            #pragma acc loop seq
+            for (int k = 0; k < NODES_PER_ELEM; ++k)
+                s_pf += (*var.pf_n)[conn[k]];
+            (*fluid_pressure)[e] = s_pf / NODES_PER_ELEM;
+        }
+    }
 
 }
 
@@ -2341,26 +2356,11 @@ double compute_dt(const Param& param, Variables& var)
                 // observed as ~50x/step divq growth on the maxwell De->0 cfg with the viscous-
                 // penalty K = 1e13. Enforce g <= CF_PE_GAIN by clamping the GLOBAL dt (this
                 // limit is NOT subcyclable, unlike dt_cf).
-                // The loop only closes when the fluid coupling READS the element stress; with
-                // control.compaction_ps_from_ref = true (default) P_s comes from the analytic lithostat, which
-                // cuts the loop -- so this clamp is only armed when the flag is false.
-                // compaction_yp_pair: the divq->stress->pf exchange is the pair's IMPLICIT 2x2 --
-                // energy-decaying, no per-step gain to gate; the clamp would only throttle dt.
-                if (!param.control.compaction_ps_from_ref && !param.control.compaction_yp_pair) {
-                    constexpr double CF_PE_GAIN = 0.25;   // safety factor on the loop gain
-                    const double zeta = cf_compaction_viscosity(phi, (*var.viscosity)[e],
-                                                                 param.mat.compaction_viscosity_ratio,
-                                                                 param.mat.compaction_viscosity_exponent);
-                    const double tau = S_f * zeta;
-                    const double A = var.mat->bulkm(e) * k
-                                   / (cf_eta_f(param) * minh * minh);
-                    if (A > 0.0) {
-                        const double dt_pe = (A * tau >= CF_PE_GAIN)
-                                           ? std::sqrt(CF_PE_GAIN * tau / A)  // dt <= tau branch
-                                           : CF_PE_GAIN / A;                  // dt >  tau branch
-                        dt_cf_pe = std::min(dt_cf_pe, dt_pe);
-                    }
-                }
+                // dt_cf_pe RETIRED (Tier-1 Stage 5): its arming condition
+                // (!ps_from_ref && !yp_pair) became unreachable when ps_from_ref was
+                // derived as !yp_pair (the 2026-07-29 knob retirement). The variable and
+                // its printout slots are kept so the dt-limiter dump format (and its
+                // parsers) stay stable; it is always DBL_MAX now.
             }
         }
         minl = std::min(minl, minh);

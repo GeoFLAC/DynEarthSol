@@ -371,6 +371,10 @@ struct Control {
     int rsf_slip_rate_projection_option;
     double rsf_dtheta_max;
 
+    double compaction_weakened_viscosity_floor; // floor [Pa s] on the melt-weakened matrix shear viscosity; it
+                                                // propagates into zeta and delta_c: physics, not a guard
+    double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor)
+    double compaction_pc_limit_floor; // floor [Pa] on |P_s| in the P_c clamp (0 = off)
                                       // resistance survives at the free surface where P_s->0 (0 = off)
     int    compaction_pt_sweeps;    // damped fixed-point (pseudo-transient) sweeps of the coupled
                                     // {darcy flux -> compaction -> div q -> pf} sequence per compaction flow
@@ -391,8 +395,6 @@ struct Control {
                                        // DEV(open, 2026-07-03): its interaction with plasticity is
                                        //   unverified (commit "feat: .compaction budget log, cf-t0 gate,
                                        //   validated cfgs and fixes").
-    double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor)
-    double compaction_pc_limit_floor; // floor [Pa] on |P_s| in the P_c clamp (0 = off)
     int    compaction_substep_max;  // pf/porosity subcycles per mechanical step: 0 = uncapped auto,
                                     // 1 = legacy (dt_cf clamps the global dt), > 1 = capped auto
                                     // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
