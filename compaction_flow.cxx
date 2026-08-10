@@ -570,11 +570,19 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
     }
     for (int k = 0; k < nsweeps; ++k) {
         if (k == nsweeps - 1) {
-            // T2-S4 residual instrument: snapshot the pre-final-sweep iterates. pf holds
-            // pf^{k-1} here; compaction holds the PREVIOUS sweep's converged P_c (it is
-            // reset to pc_start below, so this is the last chance to read P_c^{k-1}).
+            // T2-S4 residual instrument (run-3 Stage 0 repurpose): snapshot the
+            // pre-final-sweep ITERATED quantities. pf holds pf^{k-1}. The second residual
+            // is on the WRITTEN-BACK stress trace P_s^{k-1} = pf^{k-1} + P_e/(1-phi) --
+            // NOT on P_c: run 3 proved P_c is restored to pc_start before every sweep and
+            // so is not part of the iterated fixed point (pt_resid_pc read exactly 0.0 on
+            // nine pair runs; two review rounds' "converged" rested on that dead null).
             *var.cf_pf_prev = pf;
-            *var.cf_pc_prev = *var.compaction;
+            if (yp_pair) {
+                double_vec& ps_prev = *var.cf_ps_prev;
+                #pragma omp parallel for default(none) shared(var, ps_prev)
+                for (int e = 0; e < var.nelem; ++e)
+                    ps_prev[e] = -trace((*var.stress)[e]) / NDIMS;
+            }
         }
         if (k > 0) {
             *var.compaction = pc_start;   // re-relax P_c from the same old value each sweep
@@ -602,30 +610,32 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         ny_clamp = evolve_pore_pressure(param, var, pf, &pf_start,
                                         (k == 0) ? 1.0 : omega);
     }
-    // T2-S4: last-sweep fixed-point residual r = ||x^k - x^{k-1}||_2 / ||x^k - x^0||_2 for
-    // pf and P_c -- the convergence telemetry the Tier-2 review found entirely absent
-    // (blocks-publication). Read-only w.r.t. the physics; running MAX since the last .compaction
-    // frame (the writer resets it, cf_pe_max pattern; scalar write through const_cast is
-    // the writer's own precedent). r << 1 means the final sweep changed little of what the
-    // whole iteration changed; the denominator == 0 (nothing moved at all) reports 0.
+    // T2-S4 (run-3 form): last-sweep fixed-point residual r = ||x^k - x^{k-1}|| / ||x^k - x^0||
+    // for pf and for the written-back trace P_s (pair only; the legacy writeback never
+    // touches the trace, so its ps residual is LEGITIMATELY zero -- the pre-registered
+    // zero case). Read-only; running MAX since the last .compaction frame (writer resets;
+    // const_cast is the writer's own precedent). denominator == 0 reports 0.
     {
-        double num_pf = 0.0, den_pf = 0.0, num_pc = 0.0, den_pc = 0.0;
-        const double_vec& pc  = *var.compaction;
+        double num_pf = 0.0, den_pf = 0.0, num_ps = 0.0, den_ps = 0.0;
         const double_vec& pfp = *var.cf_pf_prev;
-        const double_vec& pcp = *var.cf_pc_prev;
-        #pragma omp parallel for default(none) shared(var, pf, pf_start, pc, pc_start, pfp, pcp) \
-            reduction(+:num_pf, den_pf, num_pc, den_pc)
+        const double_vec& psp = *var.cf_ps_prev;
+        const double_vec& pt0 = *var.cf_ptot_start;
+        #pragma omp parallel for default(none) shared(var, pf, pf_start, pfp, psp, pt0, yp_pair) \
+            reduction(+:num_pf, den_pf, num_ps, den_ps)
         for (int e = 0; e < var.nelem; ++e) {
             const double dpf1 = pf[e] - pfp[e],      dpf0 = pf[e] - pf_start[e];
-            const double dpc1 = pc[e] - pcp[e],      dpc0 = pc[e] - pc_start[e];
             num_pf += dpf1 * dpf1;  den_pf += dpf0 * dpf0;
-            num_pc += dpc1 * dpc1;  den_pc += dpc0 * dpc0;
+            if (yp_pair) {
+                const double ps_k = -trace((*var.stress)[e]) / NDIMS;
+                const double dps1 = ps_k - psp[e],   dps0 = ps_k - pt0[e];
+                num_ps += dps1 * dps1;  den_ps += dps0 * dps0;
+            }
         }
         const double r_pf = (den_pf > 0.0) ? std::sqrt(num_pf / den_pf) : 0.0;
-        const double r_pc = (den_pc > 0.0) ? std::sqrt(num_pc / den_pc) : 0.0;
+        const double r_ps = (den_ps > 0.0) ? std::sqrt(num_ps / den_ps) : 0.0;
         Variables& mvar = const_cast<Variables&>(var);
         mvar.cf_pt_resid_pf = std::max(var.cf_pt_resid_pf, r_pf);
-        mvar.cf_pt_resid_pc = std::max(var.cf_pt_resid_pc, r_pc);
+        mvar.cf_pt_resid_ps = std::max(var.cf_pt_resid_ps, r_ps);
     }
     return ny_clamp;
 }
@@ -749,10 +759,12 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
     // switches the metric off (reported as 0) rather than dividing by zero.
     const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
                    ? param.mat.mattype_ref : 0;
-    const double p_star = (param.mat.rho0[mref] - cf_rho_f(param))
+    // |drho| for the same reason as dw_lam (run-3 R3A-3): p* is a pressure SCALE.
+    const double p_star = std::abs(param.mat.rho0[mref] - cf_rho_f(param))
                         * param.control.gravity * var.delta_c_bg;
     const double inv_p_star = (p_star > 0.0) ? 1.0 / p_star : 0.0;
     const double beta_f = cf_beta_f(param);
+    const bool yp_pair = param.control.compaction_yp_pair; // run-3 A3: Lambda_dil's storage per MODE
     // This builds the UNGATED demand rate; the SUPPLY limit is applied IMPLICITLY inside
     // the pf update (evolve_pore_pressure): pf = C - A*g_fill(pf) with g_fill ramping to 0
     // at the fluid hydrostatic head, solved in closed form per element -- the suction can
@@ -766,7 +778,7 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
     // every step at low cohesion. Consistent with the pair/eigenstrain/drain top-row rules.
     double lam_max = 0.0;
     #pragma omp parallel for default(none) \
-        shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f) \
+        shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f, yp_pair) \
         reduction(max:lam_max)
     for (int e = 0; e < var.nelem; ++e) {
         if ((*var.is_top_elem)[e]) { rate[e] = 0.0; continue; }
@@ -780,9 +792,16 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
         // the rate above uses -- the pf kernel's coefficient-smoothed phi is a different
         // quantity and mixing them here would misreport the element this loop is describing).
         const double dphi_pl = 2.0 * D * ramp * (1.0 - phi) * dgamma;
-        const double lam = dphi_pl * inv_p_star
-                         / cf_storage_pair(phi, beta_f, var.mat->alpha_biot(e),
-                                            var.mat->beta_mineral(e));
+        // Run-3 A3: the storage must follow the MODE the pf row will actually use
+        // (Lambda_dil measures the suction this dphi would inject through 1/S_f), or the
+        // metric misreports legacy runs by 1 + 1/(K*phi*beta_f). Mirrors the kernel's
+        // per-mode selection in evolve_pore_pressure.
+        const double S_dil = yp_pair
+            ? cf_storage_pair(phi, beta_f, var.mat->alpha_biot(e),
+                               var.mat->beta_mineral(e))
+            : cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e),
+                                 var.mat->bulkm(e));
+        const double lam = dphi_pl * inv_p_star / S_dil;
         if (lam > lam_max) lam_max = lam;
     }
     return lam_max;
@@ -836,17 +855,19 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time)
 // produces a bounded pf 2-cycle for R > ~40; the Rass/YPW codes under-relax within PT
 // loops iterated to tolerance, we run fixed sweeps so the per-element solve must be exact).
 static double decomp_pe_solve(double X, double r0, double P_y, double invR, double lam,
-                              bool* conv = nullptr)
+                              bool* conv = nullptr, bool* monotone = nullptr)
 {
     const double P_strong = (X + r0 * P_y) / (1.0 + r0);            // g = 1
     const double P_weak   = (X + (r0/invR) * P_y) / (1.0 + r0/invR); // g = 1/R
     double lo = std::min(P_strong, P_weak), hi = std::max(P_strong, P_weak);
+    // The Newton loop NARROWS lo/hi; the multi-rootness scan below must use the ORIGINAL
+    // bracket (scanning the tightened one would only ever see the single root it closed on).
+    const double lo0 = lo, hi0 = hi;
     double P = P_strong;
     const double ftol = 1.0e-12 * (std::fabs(X) + lam);
-    // Tier-2 M3b: report convergence instead of silently returning whatever the 40th
-    // iterate holds. ok = the residual test passed; a stagnation exit (Pn == P) without
-    // it counts as NOT converged (honest -- x-stagnation can sit on the non-monotone
-    // side's flat spot when the datum is below ~-0.7*lam; see the header note).
+    // Report convergence: ok = the residual test passed; a stagnation exit (Pn == P) without
+    // it counts as NOT converged (x-stagnation can sit on the non-monotone side's flat spot
+    // when the datum is below ~-0.7*lam; see the header note).
     bool ok = false;
     for (int it = 0; it < 40; ++it) {
         const double t  = std::tanh(-P / lam);
@@ -863,6 +884,31 @@ static double decomp_pe_solve(double X, double r0, double P_y, double invR, doub
         P = Pn;
     }
     if (conv) *conv = ok;
+    // Run-3 A2-M3B, CORRECTED after the Stage-4 review measured the first attempt DEAD:
+    // testing f' at the RETURNED root cannot detect non-uniqueness. The bracketed Newton
+    // with the sign-update safeguard always converges to an OUTER root of the S-curve,
+    // where f' > 0 BY CONSTRUCTION -- the middle root (the only one with f' < 0) is
+    // repelling and never returned. Measured detection rate of that version: 0 of 609
+    // genuinely multi-root cases (reviewer's brute-force sweep, R in {2, 10, 100}).
+    // What CAN fire is a direct multi-rootness test: count sign changes of f on the
+    // bracket. A unique root gives exactly ONE; three roots give three. NSCAN is small
+    // because this runs per element per (sub)step and the Newton above already costs
+    // ~40 evaluations; closely-spaced root pairs can be missed, so this is a CONSERVATIVE
+    // detector (false negatives possible, false positives not).
+    if (monotone) {
+        const int NSCAN = 12;
+        int changes = 0;
+        double f_prev = 0.0;
+        for (int i = 0; i <= NSCAN; ++i) {
+            const double Pi = lo0 + (hi0 - lo0) * (double(i) / NSCAN);
+            const double ti = std::tanh(-Pi / lam);
+            const double gi = 1.0 + 0.5 * (invR - 1.0) * (1.0 + ti);
+            const double fi = Pi + (r0 / gi) * (Pi - P_y) - X;
+            if (i > 0 && ((fi > 0.0) != (f_prev > 0.0))) ++changes;
+            f_prev = fi;
+        }
+        *monotone = (changes <= 1);
+    }
     return P;
 }
 
@@ -874,6 +920,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     nvtxRangePush(__FUNCTION__);
 #endif
     const double beta_f  = cf_beta_f(param);
+    const bool fs_form = param.control.compaction_pair_fs_form;   // run-3 Stage 2 staging knob
     const double dt      = var.dt;
     const double tau_min = 1.0e-30;
     CfDatum datum = cf_datum_setup(param, var);   // fluid reference column; non-const: gcc 8 rejects const in shared()
@@ -906,6 +953,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     const double Y_c = param.mat.pore_collapse_yield; // 0 = no compression cap
     int    ny_clamp = 0;     // elements on the bulk yield surface this call
     int    n_solve_noconv = 0;  // decomp_pe_solve exits without |f| <= ftol (Tier-2 M3b)
+    int    n_solve_nonmono = 0; // its root sits on the NON-MONOTONE branch (f' <= 0;
+                                // run-3 A2-M3B -- what the convergence flag cannot see)
     double deps_max = 0.0;   // max |plastic volumetric strain| routed this call
     // Decompaction weakening (mat.decompaction_weakening > 1; doc/dev/compaction-flow-yp-pair.md):
     // zeta_eff = zeta*g(P_e) with the Rass sigmoid, lam = decompaction_weakening_width * p*,
@@ -916,7 +965,11 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     if (decomp) {
         const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
                        ? param.mat.mattype_ref : 0;
-        const double drho = param.mat.rho0[mref] - cf_rho_f(param);
+        // lam is a WIDTH (the tanh regularization scale), so it must be POSITIVE whichever
+        // phase is denser: with a signed drho, a fluid denser than the solid
+        // flips the sigmoid's argument and g -> 1/R weakens under COMPRESSION
+        // instead of decompaction. drho == 0 is rejected at validation (lam = 0: a Heaviside).
+        const double drho = std::abs(param.mat.rho0[mref] - cf_rho_f(param));
         dw_lam = param.mat.decompaction_weakening_width
                * drho * param.control.gravity * var.delta_c_bg;
     }
@@ -933,10 +986,13 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // frozen pf0 every PT sweep; the demand rate also caps dt through the compaction_dphi_frac
     // limiter (geometry.cxx).
     const bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
+    // |drho| (run-3 Stage-4 reviewer MINOR): the 1 kPa floor prevents an inversion, but
+    // without abs the delta_c scaling silently COLLAPSES to that floor when the fluid is
+    // denser -- the supply gate loses its physical width exactly in the R3A-3 regime.
     const double dil_W = std::max(1.0e3,
-        0.03 * ((param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
-                 ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
-                - cf_rho_f(param)) * param.control.gravity * var.delta_c_bg);
+        0.03 * std::abs((param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
+                         ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
+                        - cf_rho_f(param)) * param.control.gravity * var.delta_c_bg);
 
     // Prescribed conversion point source (fluid_source.gaussian_rate; Stage A of the phase-change
     // PRD): the conjugate FLUID-ROW volume source. Melting rate Gamma_v creates fluid volume
@@ -968,10 +1024,15 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, src_fac) \
-        reduction(+:ny_clamp, n_solve_noconv) reduction(max:deps_max)
+               dilat, dil_W, msrc, src_fac, fs_form) \
+        reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono) reduction(max:deps_max)
     for (int e = 0; e < var.nelem; ++e) {
-        bool dc_ok = true;   // LAST decomp_pe_solve on this element converged (it wins P_e; M3b)
+        bool dc_ok = true;   // ALL decomp_pe_solve calls on this element converged (M3b;
+                             // run-3 A2-M3B: accumulated with &=, not overwritten -- an
+                             // early non-converged solve is a real failure even when the
+                             // final clamp re-solve succeeds)
+        bool dc_ok_i = true, dc_mono_i = true;   // per-call scratch
+        bool dc_mono = true;                     // ALL solves on this element monotone
         double phi = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
         // if (phi < 0.0) phi = 0.0;
         // if (phi > 1.0) phi = 1.0;
@@ -1093,7 +1154,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // into BOTH conjugate terms (r_b and s_c divide by the same g -- mandatory).
             double P_e, g_eff = 1.0;
             if (decomp) {
-                P_e = decomp_pe_solve(X, r_b, P_y0, dw_invR, dw_lam, &dc_ok);
+                P_e = decomp_pe_solve(X, r_b, P_y0, dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
+                dc_ok &= dc_ok_i;  dc_mono &= dc_mono_i;
                 g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
             } else {
                 // The two forms are algebraically identical at P_y0 = 0; kept as separate
@@ -1110,17 +1172,15 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // switch together -- mandatory; equilibrium moves from P_e -> 0 to P_e -> P_y and
             // the exchange stays bounded by the pair's own timescale). Continuous at the yield
             // surface (trial = P_y gives P_e = P_y). Tensile branch = Keller's dyking criterion
-            // P_e >= tau_II - sigma_T enforced by collapsing the compaction resistance (Keller,
-            // May & Kaus 2013 Eqs. 37-43) = the mass-consistent hydrofracture: pf rises toward
-            // P_t - P_y and the fracture porosity arrives via div q (conserved transport), NOT
-            // via an explicit dphi dump.
-            // NEGATIVE RESULT (2026-07-28, first C1 attempt -- do NOT retry): hard-projecting
-            // P_e onto yield and routing the clipped residual to porosity with an in-step
-            // conjugate pf suction -dphi_pl/S_f detonates in ~500 yr (NaN, vmax 1e150): the
-            // suction injects the residual at the storage amplifier 1/S_f (~40x here), a
-            // grid-scale pf/P_t shock per substep that the explicit diffusion term turns into
-            // a supercritical 2-cycle (loop gain (1+r_b)(1-phi)/(S_f*K) ~ 50). No published
-            // code dumps the residual into pf; Keller/YPW both modify the VISCOSITY.
+            // P_e >= (1-phi)(tau_II - sigma_T) enforced by collapsing the compaction resistance
+            // (Keller, May & Kaus 2013 Eqs. 37-43) = the mass-consistent hydrofracture: pf rises
+            // toward P_t - P_y and the fracture porosity arrives via div q (conserved transport),
+            // NOT via an explicit dphi dump.
+            // Never route the clipped residual into porosity with a -dphi/S_f suction: it makes a
+            // grid-scale pf shock on the 1/S_f amplifier; weaken the viscosity instead
+            // (Keller et al. 2013).
+            // DEV(tried, 2026-07-28): the first C1 attempt did this; it detonated in ~500 yr
+            //   (doc/dev/compaction-flow.md, c1-mass-dump).
             // Under PT sweeps everything derives from the frozen (pf0, P_t0) state, so
             // re-sweeping re-solves the SAME step (clamp inside every sweep).
             // Exchange datum: 0 = the pair's native attractor (interior); P_y0 = the drained
@@ -1144,7 +1204,9 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                     // Composed with decompaction weakening: re-solve the overstress return
                     // with the yield datum under the SAME zeta_eff(P_e) nonlinearity.
                     if (decomp) {
-                        P_e = decomp_pe_solve(X, r_b, yield, dw_invR, dw_lam, &dc_ok);
+                        P_e = decomp_pe_solve(X, r_b, yield, dw_invR, dw_lam, &dc_ok_i,
+                                              &dc_mono_i);
+                        dc_ok &= dc_ok_i;  dc_mono &= dc_mono_i;
                         g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
                     } else {
                         P_e = (X + r_b * yield) / (1.0 + r_b);
@@ -1164,11 +1226,36 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // apply_pf_top_bc call becomes a bit-exact no-op on these elements (identical
             // expression), and the pin no longer desynchronizes the pair -- the solid row above
             // solved against this same pf, so (P_t, P_f) leave the element consistent.
-            double pf_new = pinned_e ? pf_pin
-                                     : pf0 + dt * (-divq / S_f)
-                                       + inv_KSf * (P_e - P_e_old)
-                                       + s_c_eff * (P_e - P_y);
+            double pf_new;
+            if (pinned_e) {
+                pf_new = pf_pin;
+            } else if (fs_form) {
+                // FIXED-STRESS identity form (control.compaction_pair_fs_form). Algebraically the SAME row:
+                // adding a*(pf_new - pf0) to both sides of the standard form with
+                // a = (1 + r_b/g_eff)/K_e collapses the exchange terms into
+                // a*(P_t - P_t0) + (r_b/(g*K))*(P_e_old - P_y) exactly (the a-difference
+                // (a - 1/K)(P_e - P_e_old) cancels s_c_eff's (P_e - P_e_old) shift). P_t's pf is
+                // the PREVIOUS SWEEP's iterate pf_it -- exact at sweep convergence, a classical
+                // fixed-stress split between sweeps. The payoff is the denominator: divq divides by
+                // S_f + a, so the explicit-diffusion CFL relaxes by 1 + a/S_f
+                // (~1 + 1/(K*S_pair) = 41x at phi = 0.01); the paired dt_cf bound in
+                // geometry.cxx switches with this knob.
+                const double a = (1.0 + r_b / g_eff) / K_e;
+                pf_new = pf0 + (-dt * divq
+                                + a * ((P_e + pf_it) - P_t0)
+                                + (r_b / (g_eff * K_e)) * (P_e_old - P_y))
+                             / (S_f + a);
+            } else {
+                pf_new = pf0 + dt * (-divq / S_f)
+                       + inv_KSf * (P_e - P_e_old)
+                       + s_c_eff * (P_e - P_y);
+            }
             if (dilat) {
+                // NOTE (run-3 Stage-2 reviewer): the v4 cancellation below is derived
+                // against the STANDARD row's coefficients; within one sweep of the
+                // fs-form (control.compaction_pair_fs_form) the exchange responds at a/(S_f+a),
+                // not a/S_f, so the omission is exact only at sweep convergence -- the
+                // same order as the split error itself. Revisit if fs_form graduates.
                 // C3 v4 (Stage-2 rederivation; plan Stage-2 note). With the conjugate
                 // elastic exchange in the fluid row, the C3-v3 in-pair suction cancels
                 // IDENTICALLY: the dilation fluid source -B*g/S_f is repaid exactly by the
@@ -1195,7 +1282,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                         P_e += K_e * B * g_fill / (1.0 + r_b);      // elastic push-back
                     } else {
                         P_e = decomp_pe_solve(X + K_e * B * g_fill, r_b, P_y,
-                                              dw_invR, dw_lam, &dc_ok);
+                                              dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
+                        dc_ok &= dc_ok_i;  dc_mono &= dc_mono_i;
                         g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
                     }
                 }
@@ -1211,25 +1299,26 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // Write the new INTRINSIC SOLID pressure back into the stress diagonals
             // (deviatoric untouched; plane-strain syy is outside the NDIMS trace convention
             // and stays as-is): P_s = P_f + P_e/(1-phi), the partial-stress identity
-            // P_e = P_t - P_f = (1-phi)*(P_s - P_f) inverted. update_force's mixture split
-            // then delivers exactly -tr(sigma_mix)/NDIMS = P_f + P_e to the momentum
-            // balance (the pre-Stage-1 writeback stored P_t here, which the split turned
-            // into P_f + (1-phi)*P_e -- review F4/F13).
+            // P_e = P_t - P_f = (1-phi)*(P_s - P_f) inverted (the convention note above).
+            // update_force's mixture split then delivers exactly -tr(sigma_mix)/NDIMS = P_f + P_e
+            // to the momentum balance; storing P_t here would deliver P_f + (1-phi)*P_e.
             const double P_s_new = pf_new + P_e / (1.0 - phi_pt);
             const double ds_mean = (-P_s_new) - trace(s) / NDIMS;
+            // An explicit sigma_c-style damping on pair elements violates its own stability
+            // bound, which shrinks as 1/zeta.
+            // DEV(tried, 2026-08-10): under-relaxing this writeback left the accumulator's
+            //   growth unchanged; sigma_c damping made it worse
+            //   (doc/dev/compaction-flow.md, pair-writeback-relax).
             for (int d = 0; d < NDIMS; ++d) s[d] += ds_mean;
         } else {
-        // LEGACY relaxation path: constant-total-stress storage (cf_storage_legacy), plus
-        // the fixed-stress stabilizer c/K when armed -- both the diffusion term and the
-        // relaxation tau derive from the same stabilized storage. The RELAXATION term is
-        // IMPLICIT: unconditionally stable, and it matters because tau = S_f*zeta uses the
-        // MELT-WEAKENED matrix viscosity -- in melt-rich surface elements tau can fall to
-        // ~1e-4 s << dt, where an explicit term would overshoot ~1e9x and detonate pf; the
-        // implicit form gives pf -> pf_target as tau -> 0 and the explicit limit as
-        // tau -> inf.
-        // With the fixed-stress split armed, the stabilized storage REPLACES S_sigma:
-        // constant-strain storage + one stabilizer (Tier-2 T2-S6) -- the old S_sigma + c/K
-        // double-counted the 1/K-class term. Unstabilized relaxation keeps S_sigma.
+        // LEGACY relaxation path: constant-total-stress storage S_sigma (cf_storage_legacy); under
+        // the fixed-stress split (apply_fixed_stress_rate) the stabilized storage, constant-strain
+        // + one stabilizer, REPLACES it -- the element-local Schur-complement approximation that
+        // makes the sequential coupling contractive. The diffusion term and tau use the same S_f.
+        // The RELAXATION term is IMPLICIT: tau = S_f*zeta uses the MELT-WEAKENED matrix viscosity,
+        // so in melt-rich surface elements tau can fall to ~1e-4 s << dt, where an explicit term
+        // would overshoot ~1e9x and detonate pf; the implicit form gives pf -> pf_target as
+        // tau -> 0 and the explicit limit as tau -> inf.
         double S_f = (param.control.compaction_fixed_stress > 0.0)
                    ? cf_storage_fixed_stress(phi, beta_f, var.mat->alpha_biot(e),
                                               var.mat->beta_mineral(e), var.mat->bulkm(e),
@@ -1321,7 +1410,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
         // order row -> cap -> blend). Pair elements blended before their writeback above.
         if (!pair_e && omega < 1.0)
             fluid_pressure[e] = (1.0 - omega) * pf_it + omega * fluid_pressure[e];
-        if (!dc_ok) ++n_solve_noconv;   // Tier-2 M3b: count once per element
+        if (!dc_ok) ++n_solve_noconv;     // Tier-2 M3b: count once per element
+        if (!dc_mono) ++n_solve_nonmono;  // run-3 A2-M3B: non-monotone root
     }
 
     // Bulk-yield guard (PRD C1): the routed plastic volumetric strain must stay a small
@@ -1343,6 +1433,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
         Variables& mvar = const_cast<Variables&>(var);
         if (n_solve_noconv > mvar.cf_nsolve_noconv)
             mvar.cf_nsolve_noconv = n_solve_noconv;
+        if (n_solve_nonmono > mvar.cf_nsolve_nonmono)
+            mvar.cf_nsolve_nonmono = n_solve_nonmono;
     }
 
 #ifdef NPROF

@@ -134,14 +134,8 @@ inline double cf_background_eta_s(double eta_override, double visc_fixed_ref, do
     return visc_min;
 }
 
-// Background compaction-length bundle at the seed/background state phi0 -- THE single
-// formula (run-2 review R2-6: the RK4 seeder and the startup banner carried the melt
-// weakening exp(-aphi0) and the C_dev deviatoric share while background_compaction_length
-// omitted both, so var.delta_c_bg -- the dc-metric refinement base -- disagreed with the
-// printed and seeded delta_c). All three consumers read THIS: the seeder (ic.cxx), the
-// banner (input.cxx validate_parameters) and background_compaction_length(). eta_s_resolved
-// comes through cf_background_eta_s (the F12 priority rule); it is an argument because
-// validate_parameters runs before p.mat.visc_fixed fills (local get_numbers copy there).
+// Background compaction-length bundle at phi0, the one formula of the seeder, the banner and
+// background_compaction_length (cf_delta_c_bg in compaction_flow.cxx).
 struct CfDeltaCBg {
     double delta_c;   // sqrt((rz_m + c_dev)*eta_bg*perm/eta_f); 0 when phi0/perm0/eta_f unset
     double eta_bg;    // eta_s*exp(-aphi0), clamped to [compaction_weakened_viscosity_floor, visc_max] as MatProps::visc
@@ -181,6 +175,16 @@ inline double cf_decomp_g(double P_e, double invR, double lam)
 // below the percolation threshold the length is undefined, NOT zero -- a drained band at
 // k = 0 still needs a resolution constraint (PRD open question 1), so never fold the gate
 // into this function.
+//
+// Two conventions on purpose, as they measure different lengths. This BULK-only length is the
+// scale of the pf/compaction diffusion operator that the monitor and the mesh metric resolve; the
+// mmg_dc_nodes = 6 band is calibrated on it (doc/dev/compaction-flow-mesh-refinement.md). cf_delta_c_bg
+// (banner, seeder) adds the deviatoric share C_dev = 2*(NDIMS-1)/NDIMS: the momentum balance also
+// resists 1-D compaction with 2*eta*(dv/dz - div v/NDIMS), so a travelling wave's width follows
+// the total resistance (without C_dev the seeded wave is ~35 % too narrow, ic.cxx). The ratio is
+// sqrt((rz_m + C_dev)/rz_m), 1.41x at r_zeta = 1 in 2-D and 1.53x in 3-D: unifying the two changes
+// every dc-armed mesh by that factor; undecided (doc/dev/compaction-flow-mesh-refinement.md, section 1).
+// Both are printed, named, at startup.
 #pragma acc routine seq
 inline double cf_delta_c(double k, double zeta, double g_eff, double eta_f)
 {

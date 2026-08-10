@@ -519,9 +519,13 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
     // 1/(K*S_pair) ~ 27-130x" -- was a one-sided derivative and is FALSE: the conjugate terms
     // mirror exactly and dpf/d(trace) = 0 identically, on every kernel branch (run-2 review
     // section 5). The skip is EMPIRICAL: the 15-kyr EVP+pair smoke detonated at 9.7 kyr with
-    // NMD writes on and survived with them off (Tier-1 evidence ladder); candidate mechanism
-    // under test = the momentum loop's CFL margin at the undrained K_u (run-2 R2-4, fixed in
-    // compute_mass). Skip the WRITE on pair elements; their dpressure still feeds the nodal
+    // NMD writes on and survived with them off (Tier-1 evidence ladder). The K_u-CFL
+    // candidate mechanism was REFUTED by the E1-E3 ladder (E3: K_u + skip dies at the same
+    // ~14.8 kyr), and run 3 additionally showed the K_u mass is capped-INERT on the shipped
+    // pair cfgs (the xReyn cap binds 72-135x at the drained modulus). The live mechanism is
+    // the zeta-undamped volumetric ACCUMULATOR (run-3 review section 2.2; cure = run-3 plan
+    // Stage 1); how the NMD writes couple into it is still unmeasured -- the skip stays
+    // empirical. Skip the WRITE on pair elements; their dpressure still feeds the nodal
     // gather (legacy neighbors smooth as before). This function only ever writes the mean,
     // so deviatoric smoothing is not affected. CAVEAT (run-2 R2-3): the unskipped operator
     // is exactly volume-conservative (sum V_e*ddp = 0); skipping a SUBSET (pair_top = no
@@ -2275,6 +2279,13 @@ double compute_dt(const Param& param, Variables& var)
                     S_f = cf_storage_pair(phi, cf_beta_f(param),
                                            var.mat->alpha_biot(e),
                                            var.mat->beta_mineral(e));
+                    // Fixed-stress form (control.compaction_pair_fs_form): divq divides by
+                    // S_pair + a in the kernel, a = (1 + r_b/g)/K >= 1/K -- bound with
+                    // the CONSERVATIVE a = alpha^2/K (r_b = 0), the smallest stabilized
+                    // storage any element sees. Change it with the kernel row.
+                    if (param.control.compaction_pair_fs_form)
+                        S_f += var.mat->alpha_biot(e) * var.mat->alpha_biot(e)
+                               / var.mat->bulkm(e);
                     // Without compaction_yp_pair_top the free-surface band still runs the LEGACY
                     // update; at alpha = 1 S_pair < S_sigma always, but at alpha < 1 the
                     // ordering can invert -- bound by the smaller storage so the band's
@@ -2284,12 +2295,23 @@ double compute_dt(const Param& param, Variables& var)
                                                                var.mat->alpha_biot(e),
                                                                var.mat->bulkm(e)));
                 } else {
-                    S_f = cf_storage_legacy(phi, cf_beta_f(param),
+                    // Tier-2 T2-S6 THIRD call site (run-3 regression finding, four slices
+                    // convergent): with the fixed-stress split armed the stabilized
+                    // storage REPLACES S_sigma -- the old "S_sigma + c/K" carried the
+                    // 1/K-class term TWICE, leaving this limiter a derived 1.98x looser
+                    // than the scheme it protects (dt_cf shortens ~2x on fixed-stress
+                    // runs; the cf-fs-tiny gate pin pre-registered this drift as RED).
+                    // The pair path never arms fixed_stress (validation-excluded).
+                    S_f = (param.control.compaction_fixed_stress > 0.0)
+                        ? cf_storage_fixed_stress(phi, cf_beta_f(param),
+                                                   var.mat->alpha_biot(e),
+                                                   var.mat->beta_mineral(e),
+                                                   var.mat->bulkm(e),
+                                                   param.control.compaction_fixed_stress)
+                        : cf_storage_legacy(phi, cf_beta_f(param),
                                              var.mat->alpha_biot(e),
                                              var.mat->bulkm(e));
                 }
-                if (param.control.compaction_fixed_stress > 0.0)
-                    S_f += param.control.compaction_fixed_stress / var.mat->bulkm(e);
                 const double D_h = (k / cf_eta_f(param)) / S_f;
                 if (D_h > 0.0)
                     dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
@@ -2686,7 +2708,12 @@ void compute_mass(const Param &param, const Variables &var,
                     // loop integrates K_u = K + 1/S_pair -- up to ~40x K on the acceptance
                     // cfgs, and growing as phi localizes downward (run-2 R2-4). phi is read
                     // at mass-build time (stale between remeshes like every mass input).
-                    // The xReyn rho-cap below bounds the MASS on the phi -> 0 tail, but
+                    // RUN-3 MEASUREMENT: on all shipped pair cfgs the xReyn cap ALREADY
+                    // binds 72-135x at the DRAINED modulus at step 0, so min(rho, rho_cap)
+                    // = rho_cap before and after this augmentation -- the K_u mass is
+                    // CAPPED-INERT there (E3's null explained); it acts only where the cap
+                    // is off or slack. The xReyn rho-cap below bounds the MASS on the
+                    // phi -> 0 tail, but
                     // where it binds the local pseudo wave speed exceeds what compute_dt's
                     // Reynolds mirror assumes (that mirror reads the DRAINED mattype_ref
                     // pwave): capped pair elements carry a CFL excess of

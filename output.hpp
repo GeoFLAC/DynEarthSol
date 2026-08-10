@@ -33,6 +33,10 @@ private:
     const bool may_overwrite_;
     const int start_frame_;
     int frame;
+    // Run-3 Stage-0 accumulator monitor state (pc_efold_step .compaction column): previous
+    // frame's |P_c|max and step count. -1 sentinels = no previous frame yet.
+    double pc_prev_absmax_ = -1.0;
+    int step_prev_ = -1;
     int64_t run_time_ns;
 
     // The step of the last frame written, -1 if none.

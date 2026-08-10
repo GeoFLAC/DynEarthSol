@@ -439,8 +439,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     if (dw_R > 1.0) {
         const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
                        ? param.mat.mattype_ref : 0;
+        // NEVER-DRIFT TWIN of the kernel's dw_lam (compaction_flow.cxx; |drho| explained there).
         dw_lam = param.mat.decompaction_weakening_width
-               * (param.mat.rho0[mref] - cf_rho_f(param))
+               * std::abs(param.mat.rho0[mref] - cf_rho_f(param))
                * param.control.gravity * var.delta_c_bg;
     }
 
@@ -514,13 +515,30 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // T2-S4 PT-residual telemetry: warn at FRAME cadence only (one line, never per step --
     // the Peclet/Lambda_dil flood lesson), then let the columns carry the record.
     if (param.control.compaction_pt_tol > 0.0
-        && std::max(var.cf_pt_resid_pf, var.cf_pt_resid_pc) > param.control.compaction_pt_tol)
+        && std::max(var.cf_pt_resid_pf, var.cf_pt_resid_ps) > param.control.compaction_pt_tol)
         std::cerr << "Warning: PT-sweep residual pf " << var.cf_pt_resid_pf
-                  << " / P_c " << var.cf_pt_resid_pc
+                  << " / P_s " << var.cf_pt_resid_ps
                   << " > control.compaction_pt_tol = " << param.control.compaction_pt_tol
                   << " (frame " << frame << "; max since last frame) -- the split is not "
                   << "converged at compaction_pt_sweeps = " << param.control.compaction_pt_sweeps
                   << " (Tier-2 M1/T2-S4).\n";
+
+    // Run-3 Stage-0 accumulator monitor: per-STEP log growth of |P_c|max between frames,
+    // pc_efold_step = ln(|P_c|max^n / |P_c|max^prev) / (steps since last frame). THE
+    // between-step detector the zeta-undamped volumetric accumulator needed (the
+    // within-sweep residuals cannot see it: the growth is step-over-step, not
+    // sweep-over-sweep). Pre-registered targets on cf-terz2-load: ~0.029/step at
+    // r_zeta = 1e3, ~0.005/step at r_zeta = 1 (run-3 review section 2.2). NaN = no
+    // previous frame or a degenerate |P_c| (never 0 -- a zero growth is a real steady
+    // state; the X8 sentinel lesson). Caveats (reviewer): the state is not checkpointed
+    // (first post-restart row = NaN), and under has_output_during_remeshing the first
+    // e-fold after a remesh conflates the SPR remap jump with real growth -- read the
+    // trend, not single post-remesh rows.
+    double pc_efold_step = std::numeric_limits<double>::quiet_NaN();
+    if (pc_prev_absmax_ > 0.0 && pc_absmax > 0.0 && var.steps > step_prev_ && step_prev_ >= 0)
+        pc_efold_step = std::log(pc_absmax / pc_prev_absmax_) / (var.steps - step_prev_);
+    pc_prev_absmax_ = pc_absmax;
+    step_prev_ = var.steps;
 
     CfRow row;
     cf_int(row, "frame", 6, frame);
@@ -556,8 +574,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "led_clip", 14, 8, (*var.cf_budget)[LED_CLIP]);
     cf_real(row, "led_outflux_raw", 14, 8, (*var.cf_budget)[LED_OUTFLUX_RAW]);
     cf_real(row, "sol_pt_resid_pf_fmax", 10, 4, var.cf_pt_resid_pf);
-    cf_real(row, "pt_resid_pc", 10, 4, var.cf_pt_resid_pc);
+    cf_real(row, "sol_pt_resid_ps_fmax", 10, 4, var.cf_pt_resid_ps);
     cf_int(row, "sol_noconv_fmax", 8, var.cf_nsolve_noconv);
+    cf_real(row, "pc_efold_step", 10, 4, pc_efold_step);
+    cf_int(row, "sol_nonmono_fmax", 8, var.cf_nsolve_nonmono);
     row.header += '\n';
     row.line += '\n';
 
@@ -890,8 +910,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // T2-S4 residuals reset to the -1 "no multi-sweep data" sentinel (never 0 -- the
         // X8 lesson: 0 is a plausible residual and must stay unambiguous).
         const_cast<Variables&>(var).cf_pt_resid_pf = -1.0;
-        const_cast<Variables&>(var).cf_pt_resid_pc = -1.0;
+        const_cast<Variables&>(var).cf_pt_resid_ps = -1.0;
         const_cast<Variables&>(var).cf_nsolve_noconv = 0;
+        const_cast<Variables&>(var).cf_nsolve_nonmono = 0;
     }
 
     // if(dt / YEAR2SEC > 0.001)

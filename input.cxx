@@ -2114,15 +2114,23 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.porosity_max", opt::value<double>(&p.mat.porosity_max)->default_value(1.0),
          "Compaction-flow porosity upper clamp in the porosity-evolution update. Default 1.\n")
         ("control.compaction_fixed_stress", opt::value<double>(&p.control.compaction_fixed_stress)->default_value(0.0),
-         "Fixed-stress split coupling of pf to the solid stress (Stage-1 stabilization, see "
-         "doc/dev/compaction-flow-yp-pair.md). c > 0 enables (a) the stabilized storage "
-         "S_eff = S_f + c*alpha^2/K in the pf mass balance (diffusion, relaxation tau, dt_compaction CFL) and "
-         "(b) the RATE-form dynamic coupling dpf = (alpha/(K*S_eff))*(P_s - ps_old) once per mechanical "
-         "step (alpha = 1). The stress-trace LEVEL is never read (static datum stays on the reference "
-         "state), only its rate -- standing elastic imprints are invisible and the split is the "
-         "unconditionally contractive fixed-stress scheme (Kim et al. 2011; Mikelic-Wheeler 2013). "
-         "Contraction window c >= 0.5; physical choice c = 1 (recommended). Default 0 (off, "
-         "bit-exact).\n")
+         "Fixed-stress split coupling of pf to the solid stress "
+         "(doc/dev/compaction-flow-yp-pair.md): c > 0 adds c*alpha^2/K to the pf "
+         "storage and the rate coupling dpf = (alpha/(K*S_eff))*(P_s - ps_old) once per step, "
+         "never the trace level: the contractive fixed-stress scheme (Kim et al. 2011; "
+         "Mikelic-Wheeler 2013) for c >= 0.5, so c must be 0 or >= 0.5; c = 1 recommended. "
+         "Default 0 (off). Excludes "
+         "compaction_yp_pair and compaction_undrained.\n")
+        ("control.compaction_pair_fs_form", opt::value<bool>(&p.control.compaction_pair_fs_form)->default_value(false),
+         "STAGING KNOB (run-3 Stage 2): the pair fluid row in its fixed-stress identity form -- "
+         "the SAME physics (exact at sweep convergence; identity max rel err 3.2e-19), with the "
+         "divq denominator stabilized to S_pair + (1+r_b/g)/K so the pf CFL relaxes by "
+         "~1 + 1/(K*S_pair) on the DIFFUSION bound only. Requires compaction_yp_pair. MEASURED (run-3 "
+         "Stage 2): at the production compaction_pt_sweeps = 3 the split is NOT converged (Skempton "
+         "B = 0.72 vs 0.909; pt_resid_pf 0.196) -- size the sweep count to the contraction "
+         "c ~ 1/(1+K*S_pair) (B = 0.90 GREEN at n = 24, phi = 0.2 box); on active cfgs the "
+         "subcycle relief is bounded by the porosity-rate limiter (measured 1.24x, not 41x). "
+         "default no (bit-exact).\n")
         ("control.compaction_yp_pair_top", opt::value<bool>(&p.control.compaction_yp_pair_top)->default_value(false),
          "Extend the Y&P pair to the FREE-SURFACE BAND (var.is_top_elem = the nodal support of every "
          "BOUNDZ1 node, ~2 element rows), which compaction_yp_pair alone skips. Without it those elements run "
@@ -3846,6 +3854,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "-- the undrained Biot modulus M = 1/(phi*beta_f) diverges as phi -> 0; set a "
                           "positive transport floor.");
             }
+            if ( p.control.compaction_pair_fs_form && !p.control.compaction_yp_pair ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pair_fs_form is a form of the PAIR's fluid row and "
+                          "requires control.compaction_yp_pair.");
+            }
             if ( p.control.compaction_yp_pair ) {
                 // Tier-2 R2-13: the pair storage S_pair = phi*beta_f is UNFLOORED by design
                 // (a silent floor is the limiter class this review exists to find), and it
@@ -3994,6 +4006,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( p.mat.decompaction_weakening < 1.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening must be >= 1 (1 = off; the weakening "
                           "factor R); got ", p.mat.decompaction_weakening, ".");
+            }
+            if ( p.mat.decompaction_weakening > 1.0 ) {
+                // The sigmoid width lam = lambda*|drho|*g*delta_c_bg stays positive for a denser
+                // fluid, but drho == 0 makes lam 0: a Heaviside, never allowed
+                // for this switch.
+                double_vec rho0_local;
+                get_numbers(vm, "mat.rho0", rho0_local, p.mat.nmat, "mat.num_materials", true);
+                const int mref_d = (p.mat.mattype_ref >= 0 && p.mat.mattype_ref < p.mat.nmat)
+                                 ? p.mat.mattype_ref : 0;
+                if ( rho0_local[mref_d] == cf_rho_f(p) ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening > 1 with mat.fluid_rho0 equal to "
+                              "the reference solid density -- the sigmoid width lam ~ |rho_s - rho_f| "
+                              "collapses to 0, making the decompaction switch a Heaviside.");
+                }
             }
             if ( p.mat.decompaction_weakening > 1.0 ) {
                 if ( !p.control.compaction_yp_pair ) {
@@ -4167,6 +4193,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             const double delta_c = dc.delta_c;
             const double cells_per_delta = delta_c / p.mesh.resolution;
             const double min_cells_per_delta = 3.0;
+            // Print both conventions: the total-resistance length (banner, RK4 seeder, p*/lam
+            // scales) and the bulk-only length of the .compaction dc_h columns and the mmg_dc_nodes
+            // metric. They differ by sqrt((rz_m + C_dev)/rz_m).
+            const double dc_bulk = (dc.rz_m > 0.0)
+                                 ? delta_c * std::sqrt(dc.rz_m / (dc.rz_m + dc.c_dev)) : 0.0;
+            std::cout << "  Compaction-flow compaction length (BULK-only convention, = what the "
+                      << ".compaction dc_h columns and the mmg_dc_nodes metric measure) = "
+                      << dc_bulk << " m.\n";
             std::cout << "  Compaction-flow compaction length delta_c = " << delta_c << " m ("
                       << cells_per_delta << " cells at resolution " << p.mesh.resolution
                       << " m; melt-weakened eta_bg = " << eta_s << " Pa.s).\n";

@@ -1191,12 +1191,12 @@ static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
     c.h_scale = var.mmg_metric_scale;
     c.decomp  = param.mat.decompaction_weakening > 1.0;
     if (c.decomp) {
-        // Same sigmoid parameters as the pair kernel / the .compaction writer.
+        // The pair kernel's sigmoid parameters, |drho| included (see dw_lam in compaction_flow.cxx).
         const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
                        ? param.mat.mattype_ref : 0;
         c.dw_invR = 1.0 / param.mat.decompaction_weakening;
         c.dw_lam  = param.mat.decompaction_weakening_width
-                  * (param.mat.rho0[mref] - cf_rho_f(param))
+                  * std::abs(param.mat.rho0[mref] - cf_rho_f(param))
                   * param.control.gravity * var.delta_c_bg;
     }
     return c;

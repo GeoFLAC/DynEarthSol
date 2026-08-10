@@ -88,8 +88,11 @@ void init_var(const Param& param, Variables& var)
     // pore-collapse cap to the natural compaction-pressure scale Delta_rho*g*delta_c -- below ~1
     // the cap clips the background porosity-wave dynamics, not just localized pore collapse.
     if (param.mat.has_bulk_yield && param.mat.pore_collapse_yield > 0.0 && var.delta_c_bg > 0.0) {
-        const double drho = param.mat.rho0[param.mat.mattype_ref >= 0 ? param.mat.mattype_ref : 0]
-                          - cf_rho_f(param);
+        // |drho| so the three channeling diagnostics stay on one scale: a raw negative drho flips
+        // lambda_y's sign and fires the warning below unconditionally.
+        const double drho = std::abs(
+              param.mat.rho0[param.mat.mattype_ref >= 0 ? param.mat.mattype_ref : 0]
+            - cf_rho_f(param));
         const double lambda_y = param.mat.pore_collapse_yield
                               / (drho * param.control.gravity * var.delta_c_bg);
         std::printf("has_bulk_yield: Lambda_Y = Y_c/(drho*g*delta_c) = %.3g "
@@ -1101,9 +1104,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.fluid_pressure, "fluid pressure");
             bin.read_array(*var.compaction, "compaction pressure");
             bin.read_array(*var.divq, "divq");
-            // dt_cf: lagged state like dt (compute_dt runs only every slow_updates_interval
-            // steps and remeshing does not refresh it) -- must be restored, not recomputed,
-            // for bit-deterministic restart.
+            // dt_cf: lagged state, restored, not recomputed (its parameters.hpp field).
             bin.read_scalar(var.dt_cf, "dt_compaction");
             // Segregation state consumed by the first restarted step BEFORE it is recomputed:
             // vel_s feeds update_strain_rate / update_coordinate (the solid-velocity split --
@@ -1432,6 +1433,30 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         clear_inactive_pressure_nodes(var);
         var.mass_vel_mag = var.max_global_vel_mag;
         var.max_global_vel_mag = vel_cache;
+    }
+
+    // Run-3 B4: the restored dt was legal under the CHECKPOINTED run's subcycle policy.
+    // A restart cfg that lowers compaction_substep_max (e.g. to 1, the legacy no-subcycle
+    // semantics) keeps that dt until the next compute_dt refresh, so the first pf
+    // substeps run at up to nsub_checkpointed x their legal size (measured: a probe
+    // excess spiking 6e5 -> 1.8e8 Pa on the terz2 restart). Clamp dt to the CURRENT
+    // policy's bound. Bit-exact for same-cfg restarts FROM CHECKPOINTS CARRYING THE
+    // dt_cf SCALAR (the modern format): the checkpointed (dt, dt_cf) pair comes from
+    // one compute_dt invocation, so the continuous run's dt already satisfied this same
+    // bound and min() is inert. On the pre-scalar fallback path above, dt_cf is
+    // RECOMPUTED on the restored state and can be smaller than the checkpoint-era value
+    // -- the clamp may fire on such old checkpoints, which only makes that documented
+    // approximation safer (reviewer NIT).
+    if (param.control.is_compaction_flow() && param.control.compaction_substep_max != 0
+        && var.dt_cf > 0.0 && var.dt_cf < std::numeric_limits<double>::max()) {
+        const int nsub_max = std::max(param.control.compaction_substep_max, 1);
+        const double dt_bound = nsub_max * var.dt_cf * param.control.dt_fraction;
+        if (var.dt > dt_bound) {
+            std::cout << "  restart dt clamped to the current subcycle policy: "
+                      << var.dt << " -> " << dt_bound << " s (compaction_substep_max = "
+                      << param.control.compaction_substep_max << ").\n";
+            var.dt = dt_bound;
+        }
     }
 
     if (param.monitor.enabled) {

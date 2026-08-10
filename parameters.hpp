@@ -464,6 +464,31 @@ struct Control {
                                     // the mechanical strain into pf -- enabling both double-counts;
                                     // input.cxx enforces exclusivity). The flow substep keeps the
                                     // plain storage S_f. default false (off, bit-exact).
+    bool   compaction_pair_fs_form;        // STAGING KNOB (run-3 Stage 2): the pair fluid row in its
+                                    // FIXED-STRESS identity form -- algebraically the SAME row
+                                    // (verified identity, max rel err 3.2e-19 over 2000 states):
+                                    //   (S_f + a)(pf-pf0) = -dt*divq + a*(P_t - P_t0)
+                                    //                       + (r_b/(g*K))(P_e_old - P_y),
+                                    //   a = (1 + r_b/g)/K,
+                                    // with P_t's pf taken from the PREVIOUS sweep iterate (exact
+                                    // at sweep convergence; a classical fixed-stress split
+                                    // between sweeps, stabilizer a -> Mikelic-Wheeler alpha^2/K
+                                    // at r_b -> 0). The divq denominator becomes S_pair + a, so
+                                    // the pf CFL relaxes by ~1 + 1/(K*S_pair) (41x at phi=0.01)
+                                    // -- the Stage-2 subcycle-tax candidate. The paired dt_cf
+                                    // bound switches WITH this knob (CFL-pairing rule).
+                                    // RUN-3 STAGE-2 MEASURED VERDICT: production adoption at
+                                    // n = 3 REFUTED by two instruments (Skempton B = 0.7216 on
+                                    // T-A vs the 0.909 target; pt_resid_pf = 0.196 on the
+                                    // kitchen pin) -- the split's per-sweep contraction is
+                                    // c ~ 1/(1 + K*S_pair) (0.909 at the T-A point). Viable at
+                                    // sweep counts sized to c: n = 24 reads B = 0.9036 (GREEN).
+                                    // On active cfgs the subcycle relief is bounded by the
+                                    // OTHER dt_cf limiters (porosity-rate): measured 1.24x on
+                                    // the kitchen pin, not the 41x diffusion-only headline.
+                                    // The Tier-1 rule-out's iteration-cost arithmetic stays
+                                    // retracted (run-3 review section 3); its DIRECTION was
+                                    // right. default false (off, bit-exact).
     bool   compaction_yp_pair_top;         // Extend the pair to the FREE-SURFACE BAND (var.is_top_elem =
                                     // the nodal support of every BOUNDZ1 node, ~2 element rows),
                                     // which compaction_yp_pair alone skips. Without it those elements run
@@ -1584,7 +1609,15 @@ struct Variables {
                              // (reset by the writer, like cf_pe_max). -1 = no multi-sweep
                              // data this frame (compaction_pt_sweeps <= 1) -- a sentinel that cannot
                              // be confused with a real residual (the X8 lesson; never 0).
-    double cf_pt_resid_pc;  // same for the compaction pressure P_c.
+    double cf_pt_resid_ps;  // same for the WRITTEN-BACK stress trace P_s, pair mode only
+                             // (run-3 Stage 0: the original pt_resid_pc was structurally
+                             // ZERO -- P_c is restored between sweeps and never iterates;
+                             // legacy multi-sweep runs report a legitimate 0 here).
+    int cf_nsolve_nonmono;  // decomp_pe_solve roots on the NON-MONOTONE branch (f' <= 0
+                             // at the returned root; run-3 A2-M3B): max per-(sub)step
+                             // element count since the last .compaction frame. Nonzero means the
+                             // tensile datum drove the solve past its uniqueness bound --
+                             // the M3 hazard the convergence counter alone cannot detect.
     int cf_nsolve_noconv;   // decomp_pe_solve exits without meeting ftol (Tier-2 M3b):
                              // max per-(sub)step element count since the last .compaction frame
                              // (written as n_solve_noconv; reset by the writer). The
@@ -1834,10 +1867,10 @@ struct Variables {
     // damping blend lives inside evolve_pore_pressure since Stage 2).
     double_vec *cf_pf_start = nullptr;
     double_vec *cf_pc_start = nullptr;
-    // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, P_c^{k-1}); same lifetime
-    // as cf_pf_start. Dedicated buffers: etmp/tmp_result are clobbered by the sweep chain.
+    // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, written-back P_s^{k-1});
+    // same lifetime as cf_pf_start. Dedicated: etmp/tmp_result are clobbered by the chain.
     double_vec *cf_pf_prev = nullptr;
-    double_vec *cf_pc_prev = nullptr;
+    double_vec *cf_ps_prev = nullptr;
     // Per-step cached nodal reference head (build_cf_psi_ref) + per-chain Darcy scratch
     // hoisted out of compute_darcy_flux (the subcycled/swept path must not allocate).
     double_vec *cf_psi_ref_n = nullptr;
