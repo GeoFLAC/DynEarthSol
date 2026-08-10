@@ -555,7 +555,7 @@ void initial_compaction_flow_state(const Param &param, const Variables &var,
     // surface-relative datum apply_pf_top_bc pins from step 1, or a non-flat initial mesh starts
     // with a rho_f*g*dz top-row discontinuity. elev() is all it reads.
     SurfaceTopo topo;
-    topo.build(param, var);
+    topo.build(param, var, /*elev_only=*/true);
     const CfDatum datum = cf_datum_setup(param, var);
 
     for (int e = 0; e < var.nelem; ++e) {

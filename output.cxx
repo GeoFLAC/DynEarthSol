@@ -488,7 +488,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
             const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], sref.rock.elev((*var.coord_e)[e]));
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
-            if (pf >= pf_cap - 1e-3 * std::max(std::abs(pf_cap), 1.0)) ++n_hf_cap;
+            // The tolerance must scale with the cap's own MARGIN (ten_max, the distance from the
+            // background attractor to the cap): 1e-3*|pf_cap| can EXCEED that margin (pf_cap is
+            // dominated by the lithostat), and the column would report the background as saturated.
+            if (pf >= pf_cap - 1e-3 * std::max(ten_max, 1.0)) ++n_hf_cap;
         }
     }
 
@@ -507,6 +510,17 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // Same "no data" sentinel convention: 0 when no percolating element carries melt above
     // the floor (weights all zero), which cannot be confused with a real ratio.
     const double dc_h_melt = (dc_h_wsum > 0.0) ? dc_h_wacc / dc_h_wsum : 0.0;
+
+    // T2-S4 PT-residual telemetry: warn at FRAME cadence only (one line, never per step --
+    // the Peclet/Lambda_dil flood lesson), then let the columns carry the record.
+    if (param.control.compaction_pt_tol > 0.0
+        && std::max(var.cf_pt_resid_pf, var.cf_pt_resid_pc) > param.control.compaction_pt_tol)
+        std::cerr << "Warning: PT-sweep residual pf " << var.cf_pt_resid_pf
+                  << " / P_c " << var.cf_pt_resid_pc
+                  << " > control.compaction_pt_tol = " << param.control.compaction_pt_tol
+                  << " (frame " << frame << "; max since last frame) -- the split is not "
+                  << "converged at compaction_pt_sweeps = " << param.control.compaction_pt_sweeps
+                  << " (Tier-2 M1/T2-S4).\n";
 
     CfRow row;
     cf_int(row, "frame", 6, frame);
@@ -541,6 +555,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "res_dc_h_melt", 10, 4, dc_h_melt);
     cf_real(row, "led_clip", 14, 8, (*var.cf_budget)[LED_CLIP]);
     cf_real(row, "led_outflux_raw", 14, 8, (*var.cf_budget)[LED_OUTFLUX_RAW]);
+    cf_real(row, "sol_pt_resid_pf_fmax", 10, 4, var.cf_pt_resid_pf);
+    cf_real(row, "pt_resid_pc", 10, 4, var.cf_pt_resid_pc);
+    cf_int(row, "sol_noconv_fmax", 8, var.cf_nsolve_noconv);
     row.header += '\n';
     row.line += '\n';
 
@@ -870,6 +887,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // the frame boundary is here, so clear them now that the values have been recorded.
         const_cast<Variables&>(var).cf_pe_max = 0.0;
         const_cast<Variables&>(var).cf_lam_dil_max = 0.0;
+        // T2-S4 residuals reset to the -1 "no multi-sweep data" sentinel (never 0 -- the
+        // X8 lesson: 0 is a plausible residual and must stay unambiguous).
+        const_cast<Variables&>(var).cf_pt_resid_pf = -1.0;
+        const_cast<Variables&>(var).cf_pt_resid_pc = -1.0;
+        const_cast<Variables&>(var).cf_nsolve_noconv = 0;
     }
 
     // if(dt / YEAR2SEC > 0.001)

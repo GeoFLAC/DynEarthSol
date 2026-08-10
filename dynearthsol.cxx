@@ -282,8 +282,12 @@ void init(const Param& param, Variables& var)
                 tc_min = std::min(tc_min, tc); tc_max = std::max(tc_max, tc);
                 tc_sum += tc; if (tc > 1.0) ++n_super;
             }
-            std::printf("compaction-flow coupling strength tau_c = M/(K+4G/3): min %.3f  mean %.3f  "
-                        "max %.3f;  tau_c > 1 (drained-split unstable) in %ld/%d elements\n",
+            std::printf("compaction-flow coupling strength tau_c = M/(K+4G/3), LEGACY storage%s: "
+                        "min %.3f  mean %.3f  max %.3f;  tau_c > 1 (drained-split "
+                        "unstable) in %ld/%d elements\n",
+                        param.control.compaction_yp_pair
+                            ? " (diagnostic only -- this run is PAIR mode, whose implicit "
+                              "exchange does not use this split; Tier-2 R2-15)" : "",
                         tc_min, tc_sum / var.nelem, tc_max, n_super, var.nelem);
         }
     }

@@ -386,7 +386,17 @@ struct Control {
                                     // see the gain analysis in the trace-stabilization PRD). 1 (default)
                                     // = the legacy single pass, bit-exact.
     double compaction_pt_relax;     // damping factor omega in (0, 1] for the sweep iterate:
-                                    // pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}). Default 0.7.
+                                    // pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}). Default 1.0
+                                    // (undamped since Tier-2 T2-S1; the first sweep is always
+                                    // undamped regardless -- T2-S2).
+    double compaction_pt_tol;       // PT-sweep residual WARNING threshold (Tier-2 T2-S4): the
+                                    // .compaction pt_resid_pf column is the last-sweep fixed-point
+                                    // residual ||pf^k - pf^{k-1}|| / ||pf^k - pf^0|| (max over
+                                    // the substeps of a frame). When > tol the .compaction writer
+                                    // prints ONE stderr line per frame (never per step -- the
+                                    // Peclet/Lambda_dil flood lesson). Telemetry only: does
+                                    // NOT change dt or the sweep count. 0 disables. Default
+                                    // 0.05.
     bool   compaction_yp_pair;      // Yarushina-Podladchikov visco-elastic effective-pressure PAIR
     double compaction_dphi_frac;    // porosity-rate cap dt_cf <= frac*phi0/|div q| (YPW-code
                                     // rule; subcycled, so not the mechanical dt); 0 = off
@@ -1568,6 +1578,17 @@ struct Variables {
     int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
                          // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
                          // last substep/sweep of the step -- written to modelname.compaction)
+    double cf_pt_resid_pf;  // PT-sweep last-sweep fixed-point residual for pf (Tier-2 T2-S4):
+                             // ||pf^k - pf^{k-1}||_2 / ||pf^k - pf^0||_2 of the final sweep,
+                             // running MAX over the (sub)steps since the last .compaction frame
+                             // (reset by the writer, like cf_pe_max). -1 = no multi-sweep
+                             // data this frame (compaction_pt_sweeps <= 1) -- a sentinel that cannot
+                             // be confused with a real residual (the X8 lesson; never 0).
+    double cf_pt_resid_pc;  // same for the compaction pressure P_c.
+    int cf_nsolve_noconv;   // decomp_pe_solve exits without meeting ftol (Tier-2 M3b):
+                             // max per-(sub)step element count since the last .compaction frame
+                             // (written as n_solve_noconv; reset by the writer). The
+                             // pre-M3b solver returned the 40th iterate silently.
     double cf_pe_max;   // max cell Peclet of the melt-borne-heat advection term this step
                          // (control.compaction_thermal_advection): Pe_h = rho_f*cp_f*|q|*h/k_mix. Beyond
                          // ~2 the centered Galerkin form is under-diffused. Written to the
@@ -1813,6 +1834,10 @@ struct Variables {
     // damping blend lives inside evolve_pore_pressure since Stage 2).
     double_vec *cf_pf_start = nullptr;
     double_vec *cf_pc_start = nullptr;
+    // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, P_c^{k-1}); same lifetime
+    // as cf_pf_start. Dedicated buffers: etmp/tmp_result are clobbered by the sweep chain.
+    double_vec *cf_pf_prev = nullptr;
+    double_vec *cf_pc_prev = nullptr;
     // Per-step cached nodal reference head (build_cf_psi_ref) + per-chain Darcy scratch
     // hoisted out of compute_darcy_flux (the subcycled/swept path must not allocate).
     double_vec *cf_psi_ref_n = nullptr;

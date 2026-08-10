@@ -113,16 +113,20 @@ inline double cf_storage_legacy(double phi, double beta_f, double alpha, double 
     return phi * beta_f + alpha * alpha / bulkm_e;
 }
 
-// Background matrix shear viscosity eta_s for delta_c estimates and the RK4 magmon seeder
-// -- THE priority rule, single source (review F12: three sites resolved eta_s differently;
-// the seeder ignored visc_fixed and the startup banner had no fallback, printing a false
-// "delta_c = 0 m" + under-resolution warning on cfgs like test-solitary-wave.cfg):
-//   1. eta_override (ic.porosity_blob_eta_s) when > 0 -- the explicit knob for variable-
-//      viscosity runs;
-//   2. else visc_fixed[mattype_ref] when > 0;
-//   3. else visc_min (the isoviscous fallback).
-// The argument form exists because validate_parameters must call it BEFORE p.mat.visc_fixed
-// is filled (it get_numbers a local copy -- the member vectors fill LATE in that function).
+// Fixed-stress stabilized storage: the CONSTANT-STRAIN Biot storage plus exactly ONE stabilizer
+// c*alpha^2/K_d (Mikelic & Wheeler's beta_FS). Not cf_storage_legacy + c/K: S_sigma already holds
+// an alpha^2/K term, and a second one overdamps the split's pf response by (1+c)/c.
+#pragma acc routine seq
+inline double cf_storage_fixed_stress(double phi, double beta_f, double alpha,
+                                       double beta_s, double bulkm_e, double c_fs)
+{
+    return cf_storage_pair(phi, beta_f, alpha, beta_s)
+           + c_fs * alpha * alpha / bulkm_e;
+}
+
+// Background matrix shear viscosity eta_s for delta_c estimates and the RK4 magmon seeder, the one
+// priority rule: eta_override (ic.porosity_blob_eta_s) when > 0, else visc_fixed[mattype_ref] when > 0,
+// else visc_min. Arguments, as validate_parameters calls it before p.mat.visc_fixed fills.
 inline double cf_background_eta_s(double eta_override, double visc_fixed_ref, double visc_min)
 {
     if (eta_override > 0.0) return eta_override;

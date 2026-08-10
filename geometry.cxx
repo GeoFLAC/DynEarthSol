@@ -2700,11 +2700,14 @@ void compute_mass(const Param &param, const Variables &var,
                                                       (*var.mat).alpha_biot(e),
                                                       (*var.mat).beta_mineral(e));
                 } else if (param.control.compaction_undrained) {
-                    // legacy-mode M (compaction_undrained is excluded from the pair); see the note at
-                    // apply_undrained_split -- a declared conflation, consistent with M_e there.
-                    bulkm_u += 1.0 / cf_storage_legacy((*var.porosity)[e],
-                                                        cf_beta_f(param),
-                                                        (*var.mat).alpha_biot(e), bulkm_u);
+                    // Tier-2 T2X-10: the PHYSICAL Biot modulus M = 1/(constant-strain
+                    // storage), matching apply_undrained_split's M_e exactly (raw phi,
+                    // same floor) -- the old cf_storage_legacy read undersized K_u to
+                    // ~2K where the physical value is ~K + 1/(phi*beta_f).
+                    const double phi_u = std::max((*var.porosity)[e], +CF_PHI_EPS);
+                    bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
+                                                      (*var.mat).alpha_biot(e),
+                                                      (*var.mat).beta_mineral(e));
                 }
             }
 

@@ -101,6 +101,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_nyield = 0;
     var.cf_pe_max = 0.0;
     var.cf_lam_dil_max = 0.0;
+    var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
+    var.cf_pt_resid_pc = -1.0;
+    var.cf_nsolve_noconv = 0;    // M3b decomp-solve non-convergence counter
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
     // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
     // of every remesh (see remeshing.cxx) and reallocated in reset (below).
@@ -108,6 +111,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     // PT-sweep scratch (control.compaction_pt_sweeps > 1): frozen substep-start pf/P_c.
     var.cf_pf_start = new double_vec(e, 0.0);
     var.cf_pc_start = new double_vec(e, 0.0);
+    var.cf_pf_prev  = new double_vec(e, 0.0);  // pre-final-sweep iterates (T2-S4 residual)
+    var.cf_pc_prev  = new double_vec(e, 0.0);
     var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache
     var.cf_psi_n     = new double_vec(n, 0.0);  // per-chain Darcy scratch (see compaction_flow.cxx)
     var.cf_psi_e     = new double_vec(e, 0.0);
@@ -285,6 +290,10 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.cf_pf_start, var.nelem, 0.0);
     delete var.cf_pc_start;
     var.cf_pc_start = new double_vec(var.nelem, 0.0);
+    delete var.cf_pf_prev;
+    var.cf_pf_prev = new double_vec(var.nelem, 0.0);
+    delete var.cf_pc_prev;
+    var.cf_pc_prev = new double_vec(var.nelem, 0.0);
     delete var.cf_psi_ref_n;
     var.cf_psi_ref_n = new double_vec(var.nnode, 0.0);
     delete var.cf_psi_n;

@@ -1085,9 +1085,16 @@ static void declare_parameters(opt::Registry &cfg,
          "the single-pass operator-split lag is closed within the step (prerequisite for the "
          "viscoelastic effective-pressure pair, Stage 3 of the trace-stabilization PRD). 1 (default) "
          "= the legacy single pass, bit-exact.\n")
-        ("control.compaction_pt_relax", opt::value<double>(&p.control.compaction_pt_relax)->default_value(0.7),
-         "Damping factor omega in (0, 1] for the PT-sweep iterate: pf^k = (1-omega)*pf^(k-1) + "
-         "omega*F(pf^(k-1)). Default 0.7.\n")
+        ("control.compaction_pt_relax", opt::value<double>(&p.control.compaction_pt_relax)->default_value(1.0),
+         "Damping factor omega in (0, 1] of the PT-sweep iterate, pf^k = (1-omega)*pf^(k-1) + "
+         "omega*F(pf^(k-1)). Default 1 (undamped: the iteration is monotone, so damping only "
+         "slows it). Set < 1 only for a configuration whose sweep does not contract. Migration "
+         "(DEV, 2026-07-28): the default was 0.7.\n")
+        ("control.compaction_pt_tol", opt::value<double>(&p.control.compaction_pt_tol)->default_value(0.05),
+         "PT-sweep residual WARNING threshold (Tier-2 T2-S4): the .compaction pt_resid_pf column is "
+         "the last-sweep fixed-point residual ||pf^k - pf^(k-1)||/||pf^k - pf^0|| (max over a "
+         "frame's substeps; -1 = no multi-sweep data). One stderr line per FRAME when exceeded; "
+         "telemetry only, never changes dt or the sweep count. 0 disables. Default 0.05.\n")
         ("control.compaction_eigenstrain_max", opt::value<double>(&p.control.compaction_eigenstrain_max)->default_value(1.0e-3),
          "Compaction-flow clamp on the per-step melt-migration eigenstrain |dv_fluid| = |div(q)*dt| applied to "
          "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
@@ -1415,8 +1422,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction-flow fixed-porosity RESERVOIR base: if true, (a) pin the bottom-boundary (BOUNDZ0) elements' "
          "phi to the background phi0 every step, (b) open the base Darcy BC to a one-way INFLOW valve "
          "(upward q admitted -- the reservoir feeds the column at the ~q0 rate the local Darcy law carries "
-         "with the pinned phi0 row; downward leakage still clamped to zero), and (c) if porosity_background_relax > 0, "
-         "additionally relax phi toward phi0 within 5*delta_c of the base (bounded reservoir SOURCE). "
+         "with the pinned phi0 row; downward leakage still clamped to zero). (A third clause -- base-band "
+         "phi relaxation under porosity_background_relax -- was retired; the code path had been dead while this "
+         "text described it as live: Tier-2 T2-FS-11.) "
          "The pin alone is NOT a reservoir: with a strict no-flux base the background segregation drains a "
          "~10*delta_c depletion layer upward from the base. false = sealed no-flux base. Default false.\n");
 
@@ -2201,8 +2209,8 @@ static void declare_parameters(opt::Registry &cfg,
          "the surface band was a 5*delta_c DISTANCE band, which scaled the sponge's reach with a "
          "material length instead of the mesh: harmless at r_zeta = 1 (158 m) but a quarter of the "
          "domain at the r_zeta = 200 legality point (2235 m), and the 2026-07-29 audit measured it "
-         "removing ~58% of the melt anomaly there. The BASE reservoir source (fix_bottom_porosity) "
-         "still uses the 5*delta_c distance band. "
+         "removing ~58% of the melt anomaly there. (The base-reservoir relaxation branch is retired "
+         "-- T2-FS-11; this sponge acts on the SURFACE band only.) "
          "The per-step change scales with dt (per-step fraction = dt*rate*taper^2, clamped to 1), so the "
          "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
          "discontinuity). WARNING -- this is a NON-CONSERVATIVE melt sink, not physics (2026-07-29 audit, "
@@ -3824,11 +3832,45 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_pt_relax must be in (0, 1]; got ", p.control.compaction_pt_relax,
                           ".");
             }
+            if ( p.control.compaction_pt_tol < 0.0 ) {
+                std::cerr << "Error: control.compaction_pt_tol must be >= 0 (0 disables the warning); got "
+                          << p.control.compaction_pt_tol << ".\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+            // R2-13 guard extended to compaction_undrained (reviewer MINOR): its Biot modulus
+            // M = 1/S_pair diverges at the phi floor exactly like the pair's storage
+            // does (T2X-10 moved it to the physical constant-strain form).
+            if ( p.control.compaction_undrained && p.mat.porosity_min <= 0.0
+                 && vm.defaulted("mat.porosity_min") ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained with mat.porosity_min left at its default 0 "
+                          "-- the undrained Biot modulus M = 1/(phi*beta_f) diverges as phi -> 0; set a "
+                          "positive transport floor.");
+            }
             if ( p.control.compaction_yp_pair ) {
-                // Rheology-aware prerequisite auto-fill (2026-07-29 compaction flow-variable audit): a
-                // cfg that enables the pair but leaves compaction_pt_sweeps at its default gets the
-                // validated production value instead of an error. An EXPLICIT sweeps < 2
-                // still errors below (the one-pass IMEX of the pair is supercritical).
+                // Tier-2 R2-13: the pair storage S_pair = phi*beta_f is UNFLOORED by design
+                // (a silent floor is the limiter class this review exists to find), and it
+                // sits in three denominators of the pair kernel, so porosity_min = 0 permits
+                // S_pair -> 0: a reproducible hard NaN. The trap R2-13 names is the SILENT
+                // registered default -- error there. Seven shipped verification cfgs
+                // (cf-func/base-*, verify-t1/t1-v*) write 0.0 EXPLICITLY and ran clean
+                // historically (their phi never reached 0): an informed choice stays
+                // runnable, loudly.
+                if ( p.mat.porosity_min <= 0.0 ) {
+                    if ( vm.defaulted("mat.porosity_min") ) {
+                        die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair with mat.porosity_min left at its "
+                                  "default 0 -- the pair storage S_pair = phi*beta_f is unfloored and "
+                                  "divides three kernel terms; set a positive transport floor (shipped "
+                                  "pair cfgs use 0.005-0.015), or write porosity_min = 0.0 explicitly to "
+                                  "accept the NaN hazard on a run whose phi provably stays positive.");
+                    }
+                    std::cerr << "Warning: control.compaction_yp_pair with an EXPLICIT mat.porosity_min = "
+                              << p.mat.porosity_min << " -- S_pair = phi*beta_f has no floor; "
+                              << "if transport drives phi to 0 anywhere the run NaNs (Tier-2 "
+                              << "R2-13).\n";
+                }
+                // A pair cfg that leaves compaction_pt_sweeps at its default gets the production value 3;
+                // an explicit sweeps < 2 errors below (the one-pass IMEX of the pair is
+                // supercritical).
                 if ( p.control.compaction_pt_sweeps < 2 && vm.defaulted("control.compaction_pt_sweeps") ) {
                     p.control.compaction_pt_sweeps = 3;
                     std::cout << "Note: control.compaction_yp_pair auto-set control.compaction_pt_sweeps = 3 "

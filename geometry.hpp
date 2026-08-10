@@ -106,7 +106,7 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
 // kernel e^{-|k| d}, |k| = pi*sqrt((m/Lx)^2 + (n/Ly)^2).
 // Consumers build local instances from the current mesh, so remeshing needs no extra
 // plumbing; only the side-wall support (Variables::side_reference) keeps the initial one,
-// in the checkpoint. When inactive (no top nodes),
+// in the checkpoint, and the compaction-flow kernels read the per-step var.surf_ref. When inactive (no top nodes),
 // elev() returns 0.0 and zeff() returns z -- fixed-datum behavior, bit-exact.
 struct SurfaceTopo {
     bool on = false;
