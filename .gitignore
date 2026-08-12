@@ -50,3 +50,7 @@ dynearthsol-gospl
 .agents/
 guided-setup.md
 
+# gate verdicts written by the benchmarks-cores check scripts
+benchmarks-cores/*_check_*.json
+benchmarks-cores/cf_skempton_probe.json
+benchmarks-cores/compaction-flow-tests/*.json

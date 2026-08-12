@@ -1469,9 +1469,9 @@ double MatProps::visc(int e) const
     // Darcy segregation (compute_darcy_flux) and is already used there; the connected solid matrix
     // does NOT itself become the melt. Flooring the matrix shear at eta_f (=O(10) Pa.s) drives the
     // high-phi surface elements to NEAR-FLUID values when a porosity wave arrives, which the Lagrangian
-    // solid solver cannot sustain through remeshing -> velocity NaN at the next remesh -> total blow-up.
-    // So weaken the matrix but FLOOR at a solver-stable mechanical viscosity (the hardcoded
-    // mech_floor = 1e17 Pa.s below), well above melt_visc. The compaction viscosity zeta and pf
+    // solid solver cannot sustain through remeshing (velocity NaN at the next remesh).
+    // So weaken the matrix but FLOOR at a solver-stable mechanical viscosity
+    // (control.compaction_weakened_viscosity_floor below), well above eta_f. The compaction viscosity zeta and pf
     // relaxation inherit this floor too, which also keeps tau = S_f*zeta from collapsing below dt.
     // Same gate as rho(): the matrix weakening follows the melt mode, not the Darcy flag,
     // so a frozen-in blob (compaction-flow off) keeps the same matrix rheology as the segregating run.

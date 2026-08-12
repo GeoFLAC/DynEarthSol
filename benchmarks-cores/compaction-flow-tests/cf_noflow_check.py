@@ -19,10 +19,11 @@ Checks (last frame):
     max|qx_interior|/q0               <= DES_QX_TOL   (default 1e-3)
     max|phi_interior - phi0|/phi0     <= DES_PHI_TOL  (default 1e-4)
 
-Run from the DynEarthSol/ root with the conda python:
+Run from the DynEarthSol/ root with a python carrying h5py+numpy (e.g. the conda one):
     DES_MODEL_PATH=path/to/output/cf-noflow-test \
-        python analysis/examples/21_cf_noflow_check.py
-DES_JSON=1 writes analysis/examples/out/21_<modelname>.json and exits 0/1 (regression mode).
+        python benchmarks-cores/compaction-flow-tests/cf_noflow_check.py
+DES_JSON=1 writes benchmarks-cores/cf_noflow_check_<modelname>.json and exits 0/1
+(regression mode).
 Param overrides (defaults = test-cf-noflow.cfg values): DES_PHI0, DES_PERM0, DES_NPERM,
 DES_ETAF, DES_DRHO_EFF, DES_G.
 """
@@ -104,7 +105,6 @@ def main():
     print('PASS' if ok else 'FAIL')
 
     if JSON_MODE:
-        os.makedirs('analysis/examples/out', exist_ok=True)
         verdict = {
             'metric': 'background_flux_invariant',
             'value': {k: float(v) for k, (v, _) in checks.items()},
@@ -113,7 +113,7 @@ def main():
             'pass': bool(ok),
             'model': MODEL,
         }
-        jpath = f'analysis/examples/out/21_{os.path.basename(MODEL)}.json'
+        jpath = f'benchmarks-cores/cf_noflow_check_{os.path.basename(MODEL)}.json'
         with open(jpath, 'w') as f:
             json.dump(verdict, f, indent=1)
         print(f'verdict -> {jpath}')

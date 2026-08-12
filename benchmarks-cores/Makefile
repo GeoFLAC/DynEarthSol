@@ -75,7 +75,7 @@ endif
 # Reject a knob this Makefile does not know: a misspelled CASES= would otherwise
 # benchmark the default case and report a plausible-looking time.
 KNOWN_VARS = CASE FRAME OMP NDIMS ACC DEBUG NSYS VTK INDIR EXE NUM TFLAG \
-             ORIG CURR KERNEL PIN
+             ORIG CURR KERNEL PYTHON PIN
 CMDLINE_VARS = $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v))),$(v)))
 UNKNOWN_VARS = $(filter-out $(KNOWN_VARS),$(CMDLINE_VARS))
 ifneq ($(UNKNOWN_VARS),)
@@ -232,13 +232,13 @@ cf-t0-run:
 # pair states in one number -- 0 (conjugate exchange missing), 0.526 (old storage), 0.909
 # (correct) -- and before this target NOTHING would have failed if the exchange were
 # removed again. Runs both T-A arms (~2 min) and gates on the pair B within 5% of the
-# alpha = 1 Gassmann value via analysis/examples/68_skempton_probe.py (DES_GATE=1).
+# alpha = 1 Gassmann value via benchmarks-cores/compaction-flow-tests/cf_skempton_probe.py (DES_GATE=1).
 cf-skem:
 	rm -f cf-skem-pair.* cf-skem-legacy.*
 	OMP_NUM_THREADS=6 ../dynearthsol2d compaction-flow-tests/cf-skem-pair.cfg
 	OMP_NUM_THREADS=6 ../dynearthsol2d benchmark-tier1-review/cf-skem-legacy.cfg
 	cd .. && DES_RUN_DIR=benchmarks-cores DES_GATE=1 \
-		${PYTHON} analysis/examples/68_skempton_probe.py
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_skempton_probe.py
 
 # Stage-1 regression: the maxwell De->0 gate run (full 50 kyr, ~4 min) against its pinned
 # snapshot (81.38 +/- 0.46 km/Myr vs viscous 81.23 +/- 0.27, commit bcaef7f). Run cf-t0

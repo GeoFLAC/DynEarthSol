@@ -1106,7 +1106,9 @@ static void declare_parameters(opt::Registry &cfg,
          "PT-sweep residual WARNING threshold (Tier-2 T2-S4): the .compaction pt_resid_pf column is "
          "the last-sweep fixed-point residual ||pf^k - pf^(k-1)||/||pf^k - pf^0|| (max over a "
          "frame's substeps; -1 = no multi-sweep data). One stderr line per FRAME when exceeded; "
-         "telemetry only, never changes dt or the sweep count. 0 disables. Default 0.05.\n")
+         "telemetry only, never changes dt or the sweep count. 0 disables. Default 0.05 "
+         "(heuristic, untuned -- an order above the converged production residual, an order "
+         "below the 0.196 a non-contracting split reads).\n")
         ("control.compaction_eigenstrain_max", opt::value<double>(&p.control.compaction_eigenstrain_max)->default_value(1.0e-3),
          "Compaction-flow clamp on the per-step melt-migration eigenstrain |dv_fluid| = |div(q)*dt| applied to "
          "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
