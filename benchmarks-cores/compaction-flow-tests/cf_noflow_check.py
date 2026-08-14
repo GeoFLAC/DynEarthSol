@@ -1,0 +1,120 @@
+"""Compaction flow BACKGROUND-FLUX invariant check (T0 regression, analytic, ~30 s).
+
+On a uniform-phi0 column (benchmarks-cores/compaction-flow-tests/test-cf-noflow.cfg: the melt-blob amplitude set
+to zero) the pore pressure relaxes onto the ref_pressure lithostat attractor and the column
+carries the analytic McKenzie background segregation flux
+    q0 = perm0 * phi0^n * delta_rho_eff * g / eta_f
+UNIFORMLY upward (delta_rho_eff from the ref_pressure gradient: rho0 - fluid_rho0 = 600 for
+ref_pressure_option 1 in this cfg; the thermal-expansion-corrected value for option 3).
+The lithostat-centered psi projection makes this exact to ~7 digits in the interior
+(measured 2026-07-03: median qz/q0 - 1 = -3.0e-7, interior spread 3.2e-5*q0, lateral
+|qx| < 5e-5*q0, interior |phi-phi0|/phi0 < 5e-6). Any regression in the projection
+centering, the flux coefficients, the no-flux/valve BCs, or the porosity transport shows up
+here orders of magnitude above those floors. Boundary bands (top drain/relaxation, bottom
+reservoir) are excluded by the interior mask (central 50% in z).
+
+Checks (last frame):
+    |median(qz_interior)/q0 - 1|      <= DES_QZ_TOL   (default 1e-5)
+    spread(qz_interior)/q0            <= DES_SPREAD_TOL (default 1e-3)
+    max|qx_interior|/q0               <= DES_QX_TOL   (default 1e-3)
+    max|phi_interior - phi0|/phi0     <= DES_PHI_TOL  (default 1e-4)
+
+Run from the DynEarthSol/ root with the conda python:
+    DES_MODEL_PATH=path/to/output/cf-noflow-test \
+        python analysis/examples/21_cf_noflow_check.py
+DES_JSON=1 writes analysis/examples/out/21_<modelname>.json and exits 0/1 (regression mode).
+Param overrides (defaults = test-cf-noflow.cfg values): DES_PHI0, DES_PERM0, DES_NPERM,
+DES_ETAF, DES_DRHO_EFF, DES_G.
+"""
+import glob
+import json
+import os
+import sys
+
+import h5py
+import numpy as np
+
+BASE = '/VTKHDF/Assembly/grid/grid/'
+
+MODEL = os.environ.get('DES_MODEL_PATH', 'benchmarks-cores/cf-noflow-test')
+JSON_MODE = os.environ.get('DES_JSON', '') == '1'
+QZ_TOL = float(os.environ.get('DES_QZ_TOL', '1e-5'))
+SPREAD_TOL = float(os.environ.get('DES_SPREAD_TOL', '1e-3'))
+QX_TOL = float(os.environ.get('DES_QX_TOL', '1e-3'))
+PHI_TOL = float(os.environ.get('DES_PHI_TOL', '1e-4'))
+
+PHI0 = float(os.environ.get('DES_PHI0', '0.03'))
+PERM0 = float(os.environ.get('DES_PERM0', '1e-9'))
+NPERM = float(os.environ.get('DES_NPERM', '3.0'))
+ETAF = float(os.environ.get('DES_ETAF', '1e1'))
+DRHO_EFF = float(os.environ.get('DES_DRHO_EFF', '600.0'))   # ref_pressure_option 1: rho0 - fluid_rho0
+G = float(os.environ.get('DES_G', '9.81'))
+
+Q0 = PERM0 * PHI0 ** NPERM * DRHO_EFF * G / ETAF   # background Darcy flux
+
+
+def main():
+    files = sorted(glob.glob(MODEL + '.save.*.vtkhdf'))
+    if not files:
+        sys.exit(f'no {MODEL}.save.*.vtkhdf frames found')
+
+    with h5py.File(files[-1], 'r') as h:
+        q = h[BASE + 'PointData/darcy flux'][:]
+        phi = h[BASE + 'CellData/melt fraction'][:]
+        pts = h[BASE + 'Points'][:]
+        conn_flat = h[BASE + 'Connectivity'][:]
+
+    # VTK points are always 3-column; in 2-D the third component is zero and z is column 1
+    # (triangles, 3 nodes/elem); in 3-D z is column 2 (tets, 4 nodes/elem).
+    is2d = bool(np.allclose(pts[:, 2], 0.0))
+    zcol = 1 if is2d else 2
+    conn = conn_flat.reshape(-1, 3 if is2d else 4)
+
+    z = pts[:, zcol]
+    zc = pts[conn, zcol].mean(axis=1)
+    zmin, zmax = z.min(), z.max()
+    lo, hi = zmin + 0.25 * (zmax - zmin), zmax - 0.25 * (zmax - zmin)
+    in_n = (z > lo) & (z < hi)
+    in_e = (zc > lo) & (zc < hi)
+
+    # Nodal vectors share the coordinate layout: z-component = column zcol (VTK pads 2-D
+    # vectors to 3 columns with a zero third component).
+    qz = q[in_n, zcol]
+    qz_err = abs(np.median(qz) / Q0 - 1.0)
+    spread = (qz.max() - qz.min()) / Q0
+    lateral = [c for c in range(q.shape[1]) if c != zcol and not np.allclose(q[:, c], 0.0)]
+    qx_max = max((np.max(np.abs(q[in_n, c])) for c in lateral), default=0.0) / Q0
+    phi_err = np.max(np.abs(phi[in_e] - PHI0)) / PHI0
+
+    checks = {
+        'qz_median_rel_err': (qz_err, QZ_TOL),
+        'qz_spread': (spread, SPREAD_TOL),
+        'qx_max': (qx_max, QX_TOL),
+        'phi_interior_drift': (phi_err, PHI_TOL),
+    }
+    ok = all(v <= tol for v, tol in checks.values())
+
+    print(f'last frame: {os.path.basename(files[-1])}   q0 = {Q0:.4e} m/s')
+    for name, (v, tol) in checks.items():
+        print(f'  {name:22s} = {v:.3e}  (tol {tol:g})  {"ok" if v <= tol else "FAIL"}')
+    print('PASS' if ok else 'FAIL')
+
+    if JSON_MODE:
+        os.makedirs('analysis/examples/out', exist_ok=True)
+        verdict = {
+            'metric': 'background_flux_invariant',
+            'value': {k: float(v) for k, (v, _) in checks.items()},
+            'target': 0.0,
+            'tol': {k: t for k, (_, t) in checks.items()},
+            'pass': bool(ok),
+            'model': MODEL,
+        }
+        jpath = f'analysis/examples/out/21_{os.path.basename(MODEL)}.json'
+        with open(jpath, 'w') as f:
+            json.dump(verdict, f, indent=1)
+        print(f'verdict -> {jpath}')
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()
