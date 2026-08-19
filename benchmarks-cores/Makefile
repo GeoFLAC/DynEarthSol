@@ -203,7 +203,7 @@ fresh-restart-cmp:
 # Compaction flow T0 regression gate (run before every commit touching compaction_flow/rheology/fields):
 #   1. flag-off bit-identity      (non-compaction-flow cfg must be untouched by compaction flow-gated code)
 #   2. Compaction-flow snapshot regression    (validated viscous solitary-wave family, tiny)
-#   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits)
+#   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits (legacy; ~4.4 digits at the compaction_solid_vel_state default))
 #   4. restart determinism        (fresh -> checkpoint -> restart -> bit-identical)
 #   5. coverage pins (run-3 Stage 0): fixed-stress, undrained, and the pair kitchen sink
 #      (bulk_yield + decompaction + dilatancy) -- the knobs the Tier-1/2 remediation

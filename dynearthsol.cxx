@@ -2088,8 +2088,22 @@ int main(int argc, const char* argv[])
                     var.dt_cf < std::numeric_limits<double>::max()) {
                     cf_nsub = (int) std::ceil(var.dt / (0.9 * var.dt_cf));
                     if (cf_nsub < 1) cf_nsub = 1;
-                    if (param.control.compaction_substep_max > 1 && cf_nsub > param.control.compaction_substep_max)
+                    // Cap truncation must be OBSERVABLE (run-5 F7): a pinned nsub silently runs the
+                    // pf row above its own CFL. Log the uncapped demand (.compaction nsub_demand column)
+                    // and warn once.
+                    if (cf_nsub > var.cf_nsub_demand) var.cf_nsub_demand = cf_nsub;
+                    if (param.control.compaction_substep_max > 1 && cf_nsub > param.control.compaction_substep_max) {
+                        if (!var.cf_nsub_cap_warned) {
+                            std::cerr << "WARNING: compaction_substep_max = " << param.control.compaction_substep_max
+                                      << " truncates the pf subcycle (demand " << cf_nsub
+                                      << " at step " << var.steps
+                                      << ") -- the pore-pressure row is integrating above its own "
+                                      << "CFL. Watch the .compaction nsub_demand column; raise "
+                                      << "control.compaction_substep_max to honor it.\n";
+                            var.cf_nsub_cap_warned = true;
+                        }
                         cf_nsub = param.control.compaction_substep_max;
+                    }
                 }
                 if (cf_nsub == 1) {
                     // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
@@ -2124,13 +2138,20 @@ int main(int argc, const char* argv[])
             }
 
             if (!current_pressure || param.control.has_moving_mesh) {
-                update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-                update_velocity(var, *var.vel);
-                apply_platen_velocity(param, var, *var.vel);
+            update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+            // compaction_solid_vel_state: the integrated momentum state
+            // is the SOLID velocity; the mixture vel is DERIVED at the end of the step by
+            // adjust_mixture_velocity (vel = vel_s + phi_n*v_d, below). Between here and there
+            // var.vel holds the previous step's value -- its only readers in that window are the
+            // debug.dt diagnostic and the legacy compute_solid_velocity subtraction (the PT loop
+            // and update_pore_pressure also sit in the window but compaction-flow excludes both by validation).
+            const bool solid_state = param.control.is_compaction_flow()
+                                  && param.control.compaction_solid_vel_state;
+            update_velocity(var, solid_state ? *var.vel_s : *var.vel);
+            apply_platen_velocity(param, var, solid_state ? *var.vel_s : *var.vel);
 
             // debug.dt: per-step vmax / max nodal acceleration and their nodes -- traces where and
-            // how fast an instability grows (used to isolate the 3-D NMD_stress viscous write-back
-            // blow-up, 2026-07-03).
+            // how fast an instability grows.
             if (param.debug.dt) {
                 double vmax2 = 0; int nmax = -1;
                 for (int n=0; n<var.nnode; ++n) {
@@ -2155,7 +2176,9 @@ int main(int argc, const char* argv[])
                 std::cout << buf;
             }
 
-            if (param.control.is_compaction_flow())
+            // With compaction_solid_vel_state the subtraction is RETIRED: vel_s IS the state, and
+            // deriving it from the mixture would re-inject the -div q copy the flag removes.
+            if (param.control.is_compaction_flow() && !solid_state)
                 compute_solid_velocity(param, var, *var.vel_s);
 
                 var.l2_residual = calculate_residual_force(var, *var.force_residual);

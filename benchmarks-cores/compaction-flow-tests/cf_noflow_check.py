@@ -1,4 +1,4 @@
-"""Compaction flow BACKGROUND-FLUX invariant check (T0 regression, analytic, ~30 s).
+"""Compaction flow BACKGROUND-FLUX invariant check (T0 regression, analytic, ~3 min (2 kyr: past the compaction_solid_vel_state startup transient)).
 
 On a uniform-phi0 column (benchmarks-cores/compaction-flow-tests/test-cf-noflow.cfg: the melt-blob amplitude set
 to zero) the pore pressure relaxes onto the ref_pressure lithostat attractor and the column
@@ -7,14 +7,14 @@ carries the analytic McKenzie background segregation flux
 UNIFORMLY upward (delta_rho_eff from the ref_pressure gradient: rho0 - fluid_rho0 = 600 for
 ref_pressure_option 1 in this cfg; the thermal-expansion-corrected value for option 3).
 The lithostat-centered psi projection makes this exact to ~7 digits in the interior
-(measured 2026-07-03: median qz/q0 - 1 = -3.0e-7, interior spread 3.2e-5*q0, lateral
+(measured 2026-07-03: median qz/q0 - 1 = -3.0e-7, interior spread 3.2e-5*q0, lateral (legacy path; the flag-on default settles ~3.9e-5 off nominal as phi self-adjusts)
 |qx| < 5e-5*q0, interior |phi-phi0|/phi0 < 5e-6). Any regression in the projection
 centering, the flux coefficients, the no-flux/valve BCs, or the porosity transport shows up
 here orders of magnitude above those floors. Boundary bands (top drain/relaxation, bottom
 reservoir) are excluded by the interior mask (central 50% in z).
 
 Checks (last frame):
-    |median(qz_interior)/q0 - 1|      <= DES_QZ_TOL   (default 1e-5)
+    |median(qz_interior)/q0 - 1|      <= DES_QZ_TOL   (default 1e-4)
     spread(qz_interior)/q0            <= DES_SPREAD_TOL (default 1e-3)
     max|qx_interior|/q0               <= DES_QX_TOL   (default 1e-3)
     max|phi_interior - phi0|/phi0     <= DES_PHI_TOL  (default 1e-4)
@@ -38,7 +38,11 @@ BASE = '/VTKHDF/Assembly/grid/grid/'
 
 MODEL = os.environ.get('DES_MODEL_PATH', 'benchmarks-cores/cf-noflow-test')
 JSON_MODE = os.environ.get('DES_JSON', '') == '1'
-QZ_TOL = float(os.environ.get('DES_QZ_TOL', '1e-5'))
+# 1e-4 since the compaction_solid_vel_state default (2026-08-20): the settled flag-on state
+# self-adjusts phi slightly during its startup transient, landing the median 3.9e-5 off
+# the NOMINAL analytic q0 (legacy read 6.7e-6; measured on the 2-kyr extended column).
+# 2.5x headroom on the measured value; the spread/qx/phi invariants keep their pins.
+QZ_TOL = float(os.environ.get('DES_QZ_TOL', '1e-4'))
 SPREAD_TOL = float(os.environ.get('DES_SPREAD_TOL', '1e-3'))
 QX_TOL = float(os.environ.get('DES_QX_TOL', '1e-3'))
 PHI_TOL = float(os.environ.get('DES_PHI_TOL', '1e-4'))

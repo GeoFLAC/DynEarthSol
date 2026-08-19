@@ -98,6 +98,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     // by every compute_divq call, so neither remesh-remapped nor checkpointed.
     var.cf_divq_flux = new double_vec(2, 0.0);
     var.cf_nsub = 1;
+    var.cf_nsub_demand = 0;
+    var.cf_nsub_cap_warned = false;
     var.cf_nyield = 0;
     var.cf_pe_max = 0.0;
     var.cf_lam_dil_max = 0.0;
@@ -1020,26 +1022,36 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
     case 0:
         // no damping, stress field can become very noisy
         break;
-    case 1:
+    case 1: {
         // damping when force and velocity are parallel
         // acclerating when force and velocity are anti-parallel
+        // Sign source: the INTEGRATED momentum state -- var.vel by default, var.vel_s under
+        // compaction_solid_vel_state. FLAC damping is a Lyapunov pairing with the state the force
+        // actually advances: testing a field that is NOT the integrated state destabilizes.
+        // DEV(tried, 2026-08-19): the standalone vel_s test (compaction_damp_solid_vel alone) grew the
+        //   instability 2.4x faster (doc/dev/compaction-flow.md, damp-solid-vel).
+        const bool cf_on = param.control.is_compaction_flow();
+        const array_t& sv = (cf_on && (param.control.compaction_solid_vel_state
+                                        || param.control.compaction_damp_solid_vel))
+                          ? *var.vel_s : *var.vel;
 #ifndef ACC
 #ifdef GPP1X
         #pragma omp parallel for default(none) \
-            shared(var, param, force, small_vel)
+            shared(var, param, force, small_vel, sv)
 #else
         #pragma omp parallel for default(none) \
-            shared(var, param, force)  firstprivate(small_vel)
+            shared(var, param, force, sv)  firstprivate(small_vel)
 #endif
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async
         for (int i=0; i<var.nnode; ++i) {
             for (int j=0;j<NDIMS;j++)
-                if (std::fabs((*var.vel)[i][j]) > small_vel) {
-                    force[i][j] -= param.control.damping_factor * std::copysign(force[i][j], (*var.vel)[i][j]);
+                if (std::fabs(sv[i][j]) > small_vel) {
+                    force[i][j] -= param.control.damping_factor * std::copysign(force[i][j], sv[i][j]);
                 }
         }
         break;
+    }
     case 2:
         // damping prop. to force
 #ifndef ACC

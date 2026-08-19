@@ -2854,11 +2854,13 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
         // Compaction-flow effective-stress coupling for plastic failure: shift the solid stress to the
         // effective stress sigma' = sigma + Pf (DES tension-positive; Pf = fluid_pressure compression-pos)
-        // for the WHOLE rheology update, then revert to total below. The yield/return-mapping then
-        // sees sigma', so pore pressure reduces the effective confinement and promotes failure
-        // (Terzaghi). The shift is isotropic, so it is exactly neutral for the elastic/viscous parts
-        // (cancels) and leaves var.stress as the TOTAL stress (needed by update_force's mixture
-        // stress). Mutually exclusive with the Biot has_hydraulic_diffusion effective-stress path.
+        // for the WHOLE rheology update, then revert below. The yield/return-mapping then sees
+        // sigma', so pore pressure reduces the effective confinement and promotes failure
+        // (Terzaghi; weighted by mat.failure_pressure_coeff, as in the hydraulic path). The shift
+        // is isotropic, so it is exactly neutral for the elastic/viscous parts (cancels) and
+        // leaves var.stress on the INTRINSIC SOLID convention (the pair read/write-back in
+        // evolve_pore_pressure, compaction_flow.cxx) that update_force's mixture split assumes.
+        // Mutually exclusive with the Biot has_hydraulic_diffusion effective-stress path.
         // Only for plastic rheologies (rh_ep/rh_evp): they use the incremental elastic()/maxwell()
         // paths for which the isotropic shift is exactly neutral. Pure rh_viscous overwrites s, and
         // has no yield, so it is excluded.

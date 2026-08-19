@@ -578,6 +578,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "sol_noconv_fmax", 8, var.cf_nsolve_noconv);
     cf_real(row, "pc_efold_step", 10, 4, pc_efold_step);
     cf_int(row, "sol_nonmono_fmax", 8, var.cf_nsolve_nonmono);
+    cf_int(row, "sol_nsub_demand_fmax", 8, var.cf_nsub_demand);
     row.header += '\n';
     row.line += '\n';
 
@@ -907,6 +908,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // the frame boundary is here, so clear them now that the values have been recorded.
         const_cast<Variables&>(var).cf_pe_max = 0.0;
         const_cast<Variables&>(var).cf_lam_dil_max = 0.0;
+        const_cast<Variables&>(var).cf_nsub_demand = 0;
         // T2-S4 residuals reset to the -1 "no multi-sweep data" sentinel (never 0 -- the
         // X8 lesson: 0 is a plausible residual and must stay unambiguous).
         const_cast<Variables&>(var).cf_pt_resid_pf = -1.0;

@@ -831,6 +831,18 @@ static void declare_parameters(opt::Registry &cfg,
          "change. A start is 10 * H / c, ten wave crossings of the smallest extent H of the\n"
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
+        ("control.compaction_solid_vel_state", opt::value<bool>(&p.control.compaction_solid_vel_state)->default_value(true),
+         "Compaction flow only: integrate the momentum in the solid velocity vel_s and derive the "
+         "mixture velocity vel = vel_s + phi_n*v_d. no "
+         "integrates the mixture and derives vel_s by subtraction, which feeds the pair-mode "
+         "velocity instability. The damping sign test follows the integrated state. Default yes. "
+         "Migration (DEV, 2026-08-19): the default was no.")
+        ("control.compaction_damp_solid_vel", opt::value<bool>(&p.control.compaction_damp_solid_vel)->default_value(false),
+         "Compaction flow + damping_option 1 only: test the damping sign against the SOLID "
+         "velocity vel_s instead of the mixture velocity. MEASURED-REFUTED STANDALONE "
+         "(2.4x faster growth; the damper must test the INTEGRATED state's sign) and "
+         "subsumed by compaction_solid_vel_state -- reproducing the refuted arm now needs "
+         "compaction_solid_vel_state = no as well.")
 
         ("control.nmd_stab_modulus", opt::value<double>(&p.control.nmd_stab_modulus)->default_value(0.01),
          "Elastic penalty modulus [Pa] on the NMD sub-patch volumetric null-space "
@@ -4271,6 +4283,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.has_bulk_yield )            orphan = "mat.has_bulk_yield";
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
+            else if ( p.control.compaction_damp_solid_vel )    orphan = "control.compaction_damp_solid_vel";
+            // compaction_solid_vel_state is NOT an orphan candidate: default ON, and inert
+            // without compaction flow (the update_velocity conditional requires porosity_evolution_option = 3).
             if ( orphan ) {
                 die_error(EXIT_CONFIG_VALUE, orphan, " requires control.porosity_evolution_option = 3 (it "
                           "configures the compaction-flow solid<->fluid coupling; with compaction flow off "

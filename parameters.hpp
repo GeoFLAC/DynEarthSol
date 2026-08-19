@@ -283,6 +283,21 @@ struct Control {
     double fixed_dt;
     double damping_factor;
     int damping_option;
+    bool compaction_damp_solid_vel;  // damping_option 1 under compaction flow: test the sign of the
+                              // SOLID velocity vel_s instead of the mixture vel. The mixture
+                              // sign test injects energy where segregation flips the sign
+                              // (run-5 R5MOM-3); flag-gated for A/B attribution, default off.
+                              // REFUTED standalone (2.4x faster growth, modeldb acc-s1-dampvs):
+                              // the damper must test the INTEGRATED state's sign -- only
+                              // correct together with compaction_solid_vel_state.
+    bool compaction_solid_vel_state; // integrate the
+                              // momentum in the SOLID velocity (vel_s += dt*force/mass) and
+                              // derive the mixture vel = vel_s + phi_n*v_d, instead of the
+                              // reverse. Removes the -div q copy that the derived vel_s
+                              // carries into edvoldt -- the residual of that near-cancellation
+                              // feeds the velocity-block instability (R5MOM-1; Stage-0 novd arm
+                              // = 134x amplitude reduction). The pair fluid row keeps its live
+                              // divq diffusion untouched. Default ON since 2026-08-20; 'no' selects the legacy mixture-state path, bit-exact to pre-flip.
     double nmd_stab_modulus;  // Elastic penalty on the NMD sub-patch volumetric
                               // null-space (doc/dev/nmd-subpatch-stabilization.md):
                               // sigma_hg = K_hg * vol_drift, force-only (never in
@@ -1600,6 +1615,13 @@ struct Variables {
                          // compaction-flow subcycle count when control.compaction_substep_max > 1
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
+    int cf_nsub_demand; // UNCAPPED subcycle demand ceil(dt/(0.9*dt_cf)), running MAX since the
+                         // last .compaction frame (reset by the writer, like cf_pe_max). > nsub means
+                         // control.compaction_substep_max truncated it and the pf row ran above its own CFL
+                         // -- invisible before this column (run-5 F7: every pair arm reviewed sat
+                         // pinned at the 2000 cap, ~2x over the limit, and nobody could tell).
+                         // 0 under compaction_substep_max = 1 (legacy mode computes no demand).
+    bool cf_nsub_cap_warned; // the one-time stderr warning for the truncation has fired
     int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
                          // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
                          // last substep/sweep of the step -- written to modelname.compaction)
