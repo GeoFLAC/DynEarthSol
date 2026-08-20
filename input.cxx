@@ -3815,6 +3815,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires ic.porosity_blob_background "
                           "> 0 (background porosity sets the compaction length); got ", phi0, ".");
             }
+            // A seed with peak porosity >= 1 is unphysical for any coupling, and the pair's
+            // finite-phi0 eigenvalue quadrature is singular there ((1-phi0*x)^-2 weights).
+            if ( p.ic.has_porosity_blob && phi0 + p.ic.porosity_blob_amplitude >= 1.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "ic.porosity_blob_background + ic.porosity_blob_amplitude must be < 1 "
+                          "(peak porosity); got ", phi0 + p.ic.porosity_blob_amplitude, ".");
+            }
             if ( cf_perm0(p) <= 0.0 || cf_eta_f(p) <= 0.0 || p.mat.compaction_viscosity_ratio <= 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires positive mat.hydraulic_perm, "
                           "mat.fluid_visc and mat.compaction_viscosity_ratio.");
@@ -3858,6 +3864,26 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( p.control.compaction_pt_tol < 0.0 ) {
                 std::cerr << "Error: control.compaction_pt_tol must be >= 0 (0 disables the warning); got "
                           << p.control.compaction_pt_tol << ".\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+            // Porosity bounds: a negative floor is unphysical, and an inverted [min, max] makes
+            // every element out of bounds in the div(q) clip and the update_porosity clamp.
+            if ( p.mat.porosity_min < 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.porosity_min must be >= 0; got ", p.mat.porosity_min, ".");
+            }
+            if ( p.mat.porosity_min > p.mat.porosity_max ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.porosity_min (", p.mat.porosity_min, ") must not exceed "
+                          "mat.porosity_max (", p.mat.porosity_max, ").");
+            }
+            // delta_c-legality refinement reads k(max(phi, porosity_min)) (remeshing.cxx
+            // dc_elem), so a floor AT the percolation threshold gives k = 0 and silently
+            // drops the drained band's constraint. Only the two armed together are a bug.
+            if ( p.mesh.mmg_dc_nodes > 0.0
+                 && p.mat.porosity_min <= CF_PHI_PERCOLATION ) {
+                std::cerr << "Error: mesh.mmg_dc_nodes requires mat.porosity_min > "
+                          << CF_PHI_PERCOLATION << " (the permeability percolation "
+                          << "threshold): at or below it k(phi_min) = 0 and the delta_c "
+                          << "metric loses the drained band.\n";
                 die(EXIT_CONFIG_VALUE);
             }
             // R2-13 guard extended to compaction_undrained (reviewer MINOR): its Biot modulus
@@ -4257,15 +4283,23 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( w0 != 0.0 )
                 std::cout << "  Compaction-flow compaction time delta_c/w0 = "
                           << std::abs(delta_c / w0) / (365.25 * 24 * 3600) << " yr.\n";
-            // Seeded solitary wave: print the theoretical phase speed (the zeta~-weighted
-            // eigenvalue, = 2A+1 only for n=3 with constant zeta) so measured wave speeds are
-            // compared against the RIGHT target.
+            // Seeded solitary wave: print the theoretical phase speed. Legacy coupling: the
+            // zeta~-weighted small-phi eigenvalue (2A+1 for n=3, constant zeta), right because its
+            // pf_target anchors to the constant-density lithostat. Pair coupling: the YPC15
+            // finite-phi0 eigenvalue in the lab frame (the seeded shape, and what the xcorr gates
+            // measure).
             if ( p.ic.has_porosity_blob && p.ic.porosity_blob_amplitude > 0.0 && w0 != 0.0 ) {
                 const double A = 1.0 + p.ic.porosity_blob_amplitude / phi0;
-                const double c = cf_magmon_speed(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, dc.aphi0,
-                                                  dc.rz_m / (dc.rz_m + dc.c_dev));
+                const double rzf = dc.rz_m / (dc.rz_m + dc.c_dev);
+                const bool pair_law = p.control.compaction_yp_pair;
+                const double c = pair_law
+                    ? cf_magmon_speed_pair(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, dc.aphi0,
+                                            phi0, rzf)
+                    : cf_magmon_speed(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, dc.aphi0, rzf);
                 std::cout << "  Compaction-flow solitary wave: A = " << A << ", c = " << c
-                          << " (2A+1 = " << 2.0 * A + 1.0 << " unweakened), predicted speed c*w0 = "
+                          << (pair_law ? " (YPC15 finite-phi0 pair law; 2A+1 = "
+                                       : " (2A+1 = ")
+                          << 2.0 * A + 1.0 << " unweakened), predicted speed c*w0 = "
                           << c * w0 << " m/s (" << c * w0 * (365.25 * 24 * 3600 * 1e3)
                           << " km/myr).\n";
             }

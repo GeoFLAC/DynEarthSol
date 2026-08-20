@@ -39,6 +39,8 @@
 #   cf-t0            Compaction flow T0 regression gate: flag-off bit-identity, compaction flow
 #                     snapshot, background-flux invariant, restart determinism.
 #                     Run before every commit touching compaction_flow/rheology/fields.
+#   cf-t1            Stage-1 gate: maxwell De->0 snapshot + pair solitary-wave
+#                     speed vs the YPC15 finite-phi0 law (compaction-flow-tests/cf_magmon_speed_check.py).
 #   job               Run in the background; copy config with a timestamped name.
 #   cmpjob            Compare orig-job/ against ~/data/jobs/<CASE>/ (Form 2 compare).
 #   vtk               Convert current output to VTK via 2vtk.py.
@@ -240,12 +242,20 @@ cf-skem:
 	cd .. && DES_RUN_DIR=benchmarks-cores DES_GATE=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_skempton_probe.py
 
-# Stage-1 regression: the maxwell De->0 gate run (full 50 kyr, ~4 min) against its pinned
-# snapshot (81.38 +/- 0.46 km/Myr vs viscous 81.23 +/- 0.27, commit bcaef7f). Run cf-t0
-# AND cf-t1 before any commit touching the rheology branches or the P_s coupling.
+# Stage-1 regression, two checks. (1) The maxwell De->0 gate run (full 50 kyr, ~4 min)
+# against its pinned snapshot (81.38 +/- 0.46 km/Myr vs viscous 81.23 +/- 0.27). (2) The
+# pair solitary-wave SPEED scored against the YPC15 finite-phi0 law -- the law the seeder
+# plants and the banner prints for pair runs (cf_magmon_speed_pair; run6 closure-
+# attribution note). Scoring pair arms against 2A+1 is a -13% category error this check
+# exists to prevent. The speed leg needs the full validated 12-kyr horizon (~10 min at
+# OMP=4; shorter windows bias the fit low -- see the cfg header). Run cf-t0 AND cf-t1
+# before any commit touching the rheology branches, the P_s coupling, or the pair rows.
 cf-t1:
 	${MAKE} cmp CASE=test-cf-maxwell.cfg FRAME=100
-	@echo "=== cf-t1 (maxwell De->0) PASSED ==="
+	${MAKE} test CASE=compaction-flow-tests/test-cf-magmon-pair.cfg
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-magmon-pair DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_magmon_speed_check.py
+	@echo "=== cf-t1 (maxwell De->0 + pair magmon vs YPC15 law) PASSED ==="
 
 store:
 	rm -rf ${ORIG}

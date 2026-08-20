@@ -119,6 +119,13 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache
     var.cf_psi_n     = new double_vec(n, 0.0);  // per-chain Darcy scratch (see compaction_flow.cxx)
     var.cf_psi_e     = new double_vec(e, 0.0);
+    // Sized only when compaction-flow is on: cf_shpd alone is NDIMS*NODES_PER_ELEM doubles/element
+    // (96 B in 3-D, twice var.stress), and every remesh reallocates it.
+    const std::size_t ecf = param.control.is_compaction_flow()
+        ? std::size_t(e) : 0;
+    var.cf_ten_max   = new double_vec(ecf, 0.0);
+    var.cf_msrc_e    = new double_vec(ecf, 0.0);
+    var.cf_shpd      = new double_vec(ecf*NDIMS*NODES_PER_ELEM, 0.0);
     var.cf_q_e       = new array_t(e, 0.0);
     var.cf_ptot_start = new double_vec(e, 0.0);   // Y&P pair: substep-start P_t (sweep restore)
     var.cf_dphi_pl_rate = new double_vec(e, 0.0); // C3 dilatancy demand rate (per-step derived)
@@ -303,6 +310,14 @@ void reallocate_variables(const Param& param, Variables& var)
     var.cf_psi_n = new double_vec(var.nnode, 0.0);
     delete var.cf_psi_e;
     var.cf_psi_e = new double_vec(var.nelem, 0.0);
+    const std::size_t ecf = param.control.is_compaction_flow()
+        ? std::size_t(var.nelem) : 0;
+    delete var.cf_ten_max;
+    var.cf_ten_max = new double_vec(ecf, 0.0);
+    delete var.cf_msrc_e;
+    var.cf_msrc_e = new double_vec(ecf, 0.0);
+    delete var.cf_shpd;
+    var.cf_shpd = new double_vec(ecf*NDIMS*NODES_PER_ELEM, 0.0);
     delete var.cf_q_e;
     var.cf_q_e = new array_t(var.nelem, 0.0);
     delete var.cf_ptot_start;

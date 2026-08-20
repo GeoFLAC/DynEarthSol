@@ -670,32 +670,54 @@ void initial_porosity_blob(const Param &param, const Variables &var,
     bool use_table = false;
     if (!use_gaussian && A > 1.0 + 1.0e-6) {
         // Phase speed c: the zeta~-weighted eigenvalue (compaction_flow.hpp). For m_visc = 0 and no
-        // melt weakening this is the classic 2A+1 (n = 3).
+        // melt weakening this is the classic 2A+1 (n = 3). PAIR runs use the YPC15 finite-phi0
+        // eigenvalue instead (barycentric -- the frame the shape ODE lives in): the pair's
+        // momentum-anchored P_t feeds the fluid the (1-phi)*drho mixture buoyancy, which the
+        // small-phi law ignores (the legacy path's lithostat anchor keeps the small-phi law
+        // correct for it).
         const double rz_frac = rz_m / (rz_m + C_dev);
-        const double c = cf_magmon_speed(A, n_perm, m_visc, aphi0, rz_frac);
+        const bool pair_law = param.control.compaction_yp_pair;
+        const double c = pair_law
+            ? cf_magmon_speed_pair_bary(A, n_perm, m_visc, aphi0, phi0, rz_frac)
+            : cf_magmon_speed(A, n_perm, m_visc, aphi0, rz_frac);
 
         // Integrate the first-integral system  phi~' = g / zeta~(phi~),  g' = accel(phi~)
         // (g = zeta~*phi~', accel(p) = (p-1)/p^n - (1-p^-n)/c) outward from the peak
         // (xi=0, phi~=A, g=0) with RK4 until the saddle at phi~=1 is approached.
         // zeta~(f) = (rz_frac*f^-m_visc + 1-rz_frac) * exp(-aphi0*(f-1)) (see cf_magmon_speed);
         // constant zeta~ = 1 recovers the plain phi~'' = accel(phi~) scheme.
+        // PAIR shape (YPC15 Eqs. 17-18, dimensionless, same shooting structure):
+        //   phi~' = P / [zeta~ * (1-phi0)(c + phi0(1-phi0)) / (1-phi0*phi~)]
+        //   P'    = [c(phi~-1) + (1-phi0)^2] / (phi~^n (1-phi0*phi~)) - (1-phi0*phi~)
+        // which reduces to the legacy system at phi0 = 0 (P = c*g, identical trajectory).
         auto zeta_t = [m_visc, aphi0, rz_frac](double p) {
             return (rz_frac * std::pow(p, -m_visc) + 1.0 - rz_frac)
                  * std::exp(-aphi0 * (p - 1.0));
         };
+        const double om_fr = (1.0 - phi0) * (c + phi0 * (1.0 - phi0));
+        auto zeta_eff = [&](double p) {
+            const double zt = zeta_t(p);
+            return pair_law ? zt * om_fr / (1.0 - phi0 * p) : zt;
+        };
+        auto accel = [&](double p) {
+            if (!pair_law) return magma_accel(p, n_perm, c);
+            const double u = 1.0 - phi0 * p;
+            return (c * (p - 1.0) + (1.0 - phi0) * (1.0 - phi0))
+                   / (std::pow(p, n_perm) * u) - u;
+        };
         const int    maxstep = 40000;     // xi up to 400*delta_c (tail decays exponentially)
         const double tail    = 1.0e-6;    // stop when phi~ - 1 < tail
-        double xi = 0.0, phi = A, g = 0.0;   // g = zeta~(phi~) * phi~'
+        double xi = 0.0, phi = A, g = 0.0;   // g = zeta~(phi~) * phi~'  (pair: g = P)
         xi_tab.push_back(0.0);  phi_tab.push_back(A);
         for (int step = 0; step < maxstep; ++step) {
-            const double k1p = g / zeta_t(phi);
-            const double k1v = magma_accel(phi, n_perm, c);
-            const double k2p = (g + 0.5*dxi*k1v) / zeta_t(phi + 0.5*dxi*k1p);
-            const double k2v = magma_accel(phi + 0.5*dxi*k1p, n_perm, c);
-            const double k3p = (g + 0.5*dxi*k2v) / zeta_t(phi + 0.5*dxi*k2p);
-            const double k3v = magma_accel(phi + 0.5*dxi*k2p, n_perm, c);
-            const double k4p = (g +     dxi*k3v) / zeta_t(phi +     dxi*k3p);
-            const double k4v = magma_accel(phi +     dxi*k3p, n_perm, c);
+            const double k1p = g / zeta_eff(phi);
+            const double k1v = accel(phi);
+            const double k2p = (g + 0.5*dxi*k1v) / zeta_eff(phi + 0.5*dxi*k1p);
+            const double k2v = accel(phi + 0.5*dxi*k1p);
+            const double k3p = (g + 0.5*dxi*k2v) / zeta_eff(phi + 0.5*dxi*k2p);
+            const double k3v = accel(phi + 0.5*dxi*k2p);
+            const double k4p = (g +     dxi*k3v) / zeta_eff(phi +     dxi*k3p);
+            const double k4v = accel(phi +     dxi*k3p);
             phi += dxi/6.0 * (k1p + 2*k2p + 2*k3p + k4p);
             g   += dxi/6.0 * (k1v + 2*k2v + 2*k3v + k4v);
             xi  += dxi;

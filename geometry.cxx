@@ -2088,7 +2088,9 @@ double compute_dt(const Param& param, Variables& var)
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
-    double dt_cf_pe = std::numeric_limits<double>::max(); // RETIRED limit -- stays MAX; kept for the dt-dump layout
+    // RETIRED limit (see the note at its old arming site): no longer reduced over elements
+    // nor entered into the dt min -- only printed, so the dt-dump column layout holds.
+    const double dt_pe_retired = std::numeric_limits<double>::max();
     double dt_tadv = std::numeric_limits<double>::max();   // compaction-flow thermal-advection Courant (GLOBAL dt)
     double minl = std::numeric_limits<double>::max();
     // rheology_type = viscous: its stress 2*eta*edot has no elastic bound, so the pseudo-mass
@@ -2123,12 +2125,12 @@ double compute_dt(const Param& param, Variables& var)
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var, msrc) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_pe, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2286,22 +2288,11 @@ double compute_dt(const Param& param, Variables& var)
                     if (param.control.compaction_pair_fs_form)
                         S_f += var.mat->alpha_biot(e) * var.mat->alpha_biot(e)
                                / var.mat->bulkm(e);
-                    // Without compaction_yp_pair_top the free-surface band still runs the LEGACY
-                    // update; at alpha = 1 S_pair < S_sigma always, but at alpha < 1 the
-                    // ordering can invert -- bound by the smaller storage so the band's
-                    // diffusion never outruns the CFL (identical at alpha = 1).
-                    if (!param.control.compaction_yp_pair_top)
-                        S_f = std::min(S_f, cf_storage_legacy(phi, cf_beta_f(param),
-                                                               var.mat->alpha_biot(e),
-                                                               var.mat->bulkm(e)));
+                    // No legacy-storage under-bound for the band: input.cxx rejects compaction-flow with
+                    // biot_coeff != 1, where S_legacy = S_pair + 1/K > S_pair.
                 } else {
-                    // Tier-2 T2-S6 THIRD call site (run-3 regression finding, four slices
-                    // convergent): with the fixed-stress split armed the stabilized
-                    // storage REPLACES S_sigma -- the old "S_sigma + c/K" carried the
-                    // 1/K-class term TWICE, leaving this limiter a derived 1.98x looser
-                    // than the scheme it protects (dt_cf shortens ~2x on fixed-stress
-                    // runs; the cf-fs-tiny gate pin pre-registered this drift as RED).
-                    // The pair path never arms fixed_stress (validation-excluded).
+                    // Fixed-stress split (control.compaction_fixed_stress): the stabilized storage
+                    // (cf_storage_fixed_stress) replaces S_sigma. The pair never arms it.
                     S_f = (param.control.compaction_fixed_stress > 0.0)
                         ? cf_storage_fixed_stress(phi, cf_beta_f(param),
                                                    var.mat->alpha_biot(e),
@@ -2618,20 +2609,20 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_global = hydro_diffusivity > 0
         ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff, dt_cf_pe, dt_tadv,
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_cf_eff, dt_tadv,
                           dt_viscous}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_global << " " << dt_cf << " " << dt_cf_pe << " " << dt_advection << " " << dt_elastic
+                  << dt_hydro_global << " " << dt_cf << " " << dt_pe_retired << " " << dt_advection << " " << dt_elastic
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_cf_pe << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_pe_retired << " " << dt_advection << " " << dt_elastic
                       << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);

@@ -297,6 +297,52 @@ inline double cf_magmon_speed(double A, double n_perm, double m_visc, double aph
     }
     return I2 / I1;
 }
+
+// YPC15 finite-phi0 eigenvalue for the PAIR coupling (Yarushina, Podladchikov & Connolly 2015,
+// JGR 120:4843, Eqs. 17-18 -- the exact wave-frame system with every (1-phi) retained --
+// separated under the same zeta~(f) weight as above; derivation in
+// doc/dev/compaction-flow-yp-pair.md, section 8):
+//   omega_bary = [ int zt dx - (1-phi0)^2 int zt x^-n (1-phi0 x)^-2 dx ]
+//              / [ int zt (x-1) x^-n (1-phi0 x)^-2 dx ],   x in [1, A].
+// Reduces EXACTLY to cf_magmon_speed as phi0 -> 0. omega_bary is BARYCENTRIC (zero net volume
+// flux -- the frame the shape ODE lives in); DES pins the far-field solid, so the LAB speed the
+// banner prints and the xcorr gates measure is omega_bary + phi0*(1-phi0). The LEGACY coupling
+// must keep cf_magmon_speed: its pf_target anchors to the constant-density reference lithostat,
+// handing the fluid the small-phi buoyancy by construction (measured: legacy 96.9% of 2A+1,
+// pair 96-99% of THIS law at A = 2-3, phi0 = 0.03: 4.518/6.174/7.777 vs 5/7/9).
+// The zeta~(f) weighting at finite phi0 extends the note's constant-zeta derivation by
+// analogy (self-consistent with the seeded shape ODE); unmeasured against the weakened
+// pair continuum -- score a porosity_weakening > 0 pair magmon arm when one next runs.
+inline double cf_magmon_speed_pair_bary(double A, double n_perm, double m_visc, double aphi0,
+                                         double phi0, double rz_frac = 1.0)
+{
+    const double om = 1.0 - phi0;
+    // infinitesimal-amplitude limit of the quadrature ratio (-> n_perm as phi0 -> 0)
+    if (A <= 1.0 + 1.0e-12) return n_perm * om * om - 2.0 * phi0 * om;
+    const int NQ = 2000;   // converged < 1e-9 over the legal domain; mirrors cf_magmon_speed
+    const double hq = (A - 1.0) / NQ;
+    double I1 = 0.0, Ia = 0.0, Ib = 0.0;
+    for (int i = 0; i <= NQ; ++i) {
+        const double x = 1.0 + i * hq;
+        const double w = (i == 0 || i == NQ) ? 1.0 : (i % 2 ? 4.0 : 2.0);
+        const double zt = (rz_frac * std::pow(x, -m_visc) + 1.0 - rz_frac)
+                        * std::exp(-aphi0 * (x - 1.0));
+        const double xn = std::pow(x, -n_perm);
+        const double u  = 1.0 - phi0 * x;
+        Ia += w * zt;
+        Ib += w * zt * xn / (u * u);
+        I1 += w * zt * (x - 1.0) * xn / (u * u);
+    }
+    return (Ia - om * om * Ib) / I1;
+}
+
+// Lab-frame (far-field-solid-at-rest) pair speed: what DES's instruments measure.
+inline double cf_magmon_speed_pair(double A, double n_perm, double m_visc, double aphi0,
+                                    double phi0, double rz_frac = 1.0)
+{
+    return cf_magmon_speed_pair_bary(A, n_perm, m_visc, aphi0, phi0, rz_frac)
+         + phi0 * (1.0 - phi0);
+}
 // --------------------------------------------------------------------------------------------
 
 // Compaction flow (McKenzie compaction) flow.
@@ -325,7 +371,7 @@ inline double cf_magmon_speed(double A, double n_perm, double m_visc, double aph
 // all implemented (evolve_pore_pressure, update_porosity, compute_solid_velocity,
 // adjust_mixture_velocity below). Flag-off and flag-on mechanics are therefore NOT identical.
 void compute_darcy_flux(const Param& param, const Variables& var,
-                        array_t& darcy_flux, array_t& vel_d, elem_cache& vd_elem);
+                        array_t& darcy_flux, array_t& vel_d);
 // Per element: the compaction viscosity zeta, the Maxwell-relaxed compaction pressure P_c (which
 // update_force reads outside the pair) and the attractor pf_target = P_s - P_c, P_s the
 // reference lithostat off the pair.

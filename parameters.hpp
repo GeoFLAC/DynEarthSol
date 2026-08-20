@@ -1900,6 +1900,12 @@ struct Variables {
     double_vec *cf_psi_ref_n = nullptr;
     double_vec *cf_psi_n = nullptr;
     double_vec *cf_psi_e = nullptr;
+    // Per-STEP caches of quantities the compaction-flow subcycle freezes (mesh, plstrain, markers, time),
+    // all built at the top of the porosity_evolution_option = 3 block in dynearthsol.cxx and sized 0 when
+    // compaction-flow is off. cf_ten_max stays ZERO unless rheol_type & rh_plastic.
+    double_vec *cf_ten_max = nullptr;   // MatProps::strength_here tension cutoff
+    double_vec *cf_msrc_e = nullptr;    // Gaussian melt point source
+    double_vec *cf_shpd = nullptr;      // get_local_shape_fn (NDIMS*NODES_PER_ELEM per elem)
     array_t    *cf_q_e = nullptr;
     // Substep-start total pressure P_t = -tr(sigma)/NDIMS for the Y&P pair under PT sweeps:
     // each re-sweep restores the stress trace to this value so the pair's implicit exchange

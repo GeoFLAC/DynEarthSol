@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cassert>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -2068,9 +2069,59 @@ int main(int argc, const char* argv[])
             if (param.control.is_compaction_flow()) {
                 // Per-step nodal reference-head cache for the (subcycled, swept) Darcy projection.
                 build_cf_psi_ref(param, var, *var.cf_psi_ref_n);
+                // Per-STEP cache of the prescribed conversion point source. var.time and the
+                // centroids are frozen inside the step, yet the Gaussian exp was evaluated
+                // domain-wide in evolve_pore_pressure (per sweep) AND in update_porosity
+                // (per substep) -- 4 exps per element per substep for one frozen field.
+                {
+                    const CfMeltSrc ms = cf_melt_src_setup(param, var.time);
+                    double_vec& mse = *var.cf_msrc_e;
+                    if (!ms.on) mse.assign(var.nelem, 0.0);
+                    else
+                    #pragma omp parallel for default(none) shared(var, ms, mse)
+                    for (int e = 0; e < var.nelem; ++e) {
+                        double r2 = 0.0;
+                        for (int i = 0; i < NDIMS; ++i) {
+                            const double dx = (*var.coord_e)[e][i] - ms.xc[i];
+                            r2 += dx * dx;
+                        }
+                        mse[e] = cf_melt_src(ms, r2);
+                    }
+                }
+                // Per-STEP cache of the linear shape-function derivatives. The mesh is frozen
+                // through the subcycle, yet compute_darcy_flux and compute_divq each recomputed
+                // them per element per sweep (2*nsweeps*nsub = 228 times at nsub 38, sweeps 3).
+                {
+                    double_vec& shp = *var.cf_shpd;
+                    #pragma omp parallel for default(none) shared(var, shp)
+                    for (int e = 0; e < var.nelem; ++e) {
+                        ConstConnAccessor conn = (*var.connectivity)[e];
+                        const std::size_t b = std::size_t(e) * NDIMS * NODES_PER_ELEM;
+    #ifdef THREED
+                        get_local_shape_fn(var, e, &shp[b], &shp[b+NODES_PER_ELEM], &shp[b+2*NODES_PER_ELEM]);
+    #else
+                        get_local_shape_fn(var, e, &shp[b], &shp[b+NODES_PER_ELEM]);
+    #endif
+                    }
+                }
+                // Per-STEP cache of the plastic tension cutoff ten_max (MatProps::strength_here):
+                // plstrain and elemmarkers are FROZEN through the whole subcycle, so the
+                // 2 sin + 1 tan + 1 sqrt it costs was being recomputed nsub*nsweeps times per
+                // element (114x at nsub 38, sweeps 3) for a value that cannot change.
+                // Both consumers (the bulk-yield datum and the hydrofracture cap) sit behind
+                // rh_plastic, so the cache stays zero otherwise -- assert rather than defend.
+                assert(!param.mat.has_bulk_yield
+                       || (param.mat.rheol_type & MatProps::rh_plastic) != 0);
+                if ((param.mat.rheol_type & MatProps::rh_plastic) != 0) {
+                    double_vec& tmx = *var.cf_ten_max;
+                    #pragma omp parallel for default(none) shared(var, tmx)
+                    for (int e = 0; e < var.nelem; ++e) {
+                        tmx[e] = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
+                    }
+                }
                 // Fixed-stress RATE coupling (control.compaction_fixed_stress): reads this step's post-NMD
                 // stress-trace CHANGE into pf with the stabilized storage. Once per mechanical
-                // step, above the subcycle branch. See compaction_flow.hpp / the Stage-1 PRD.
+                // step, above the subcycle branch. See compaction_flow.hpp.
                 apply_fixed_stress_rate(param, var, *var.fluid_pressure, *var.cf_ps_old);
                 // Undrained split (control.compaction_undrained, mutually exclusive with the above): pf
                 // co-updates with the mechanical volumetric strain at the full Biot modulus.
