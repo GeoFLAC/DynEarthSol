@@ -224,6 +224,7 @@ cf-t0-run:
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-noflow-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_noflow_check.py
 	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny.cfg
+	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny-nmd.cfg
 	${MAKE} cmp CASE=test-cf-fs-tiny.cfg
 	${MAKE} cmp CASE=test-cf-und-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-tiny.cfg FRAME=2

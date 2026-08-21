@@ -517,30 +517,29 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
     }
     PROFILE_RANGE(__FUNCTION__);
     const double omega = param.control.compaction_pt_relax;
-    int ny_clamp = 0;   // bulk-yield clamp count of the LAST sweep (the routed one)
+    int ny_clamp = 0;   // bulk-yield clamp count (sweep-invariant; taken from sweep 0)
     double_vec& pf       = *var.fluid_pressure;
     double_vec& pf_start = *var.cf_pf_start;
-    double_vec& pc_start = *var.cf_pc_start;
     pf_start = pf;                     // frozen substep-start state
-    pc_start = *var.compaction;
     // Y&P pair: evolve_pore_pressure also advances the stress TRACE; freeze the substep-start
-    // RAW stored mean stress (the intrinsic-solid level since Stage 1 -- the freeze/restore is
-    // level-agnostic) so each re-sweep refines the same step (restore below).
+    compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
     const bool yp_pair = param.control.compaction_yp_pair;
     if (yp_pair) {
-        double_vec& pt_start = *var.cf_ptot_start;
-        #pragma omp parallel for default(none) shared(var, pt_start)
-        for (int e = 0; e < var.nelem; ++e)
-            pt_start[e] = -trace((*var.stress)[e]) / NDIMS;
+        double_vec& sd_start = *var.cf_stress_start;
+        #pragma omp parallel for default(none) shared(var, sd_start)
+        for (int e = 0; e < var.nelem; ++e) {
+            ConstTensorAccessor s = (*var.stress)[e];
+            for (int d = 0; d < NDIMS; ++d) sd_start[e*NDIMS + d] = s[d];
+        }
     }
     for (int k = 0; k < nsweeps; ++k) {
         if (k == nsweeps - 1) {
             // T2-S4 residual instrument (run-3 Stage 0 repurpose): snapshot the
             // pre-final-sweep ITERATED quantities. pf holds pf^{k-1}. The second residual
             // is on the WRITTEN-BACK stress trace P_s^{k-1} = pf^{k-1} + P_e/(1-phi) --
-            // NOT on P_c: run 3 proved P_c is restored to pc_start before every sweep and
-            // so is not part of the iterated fixed point (pt_resid_pc read exactly 0.0 on
-            // nine pair runs; two review rounds' "converged" rested on that dead null).
+            // NOT on P_c: run 3 proved P_c is not part of the iterated fixed point
+            // (pt_resid_pc read exactly 0.0 on nine pair runs; two review rounds'
+            // "converged" rested on that dead null). It is now computed once per substep.
             *var.cf_pf_prev = pf;
             if (yp_pair) {
                 double_vec& ps_prev = *var.cf_ps_prev;
@@ -550,19 +549,16 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
             }
         }
         if (k > 0) {
-            *var.compaction = pc_start;   // re-relax P_c from the same old value each sweep
             if (yp_pair) {
-                double_vec& pt_start = *var.cf_ptot_start;
-                #pragma omp parallel for default(none) shared(var, pt_start)
+                const double_vec& sd_start = *var.cf_stress_start;
+                #pragma omp parallel for default(none) shared(var, sd_start)
                 for (int e = 0; e < var.nelem; ++e) {
                     TensorAccessor s = (*var.stress)[e];
-                    const double ds = (-pt_start[e]) - trace(s) / NDIMS;
-                    for (int d = 0; d < NDIMS; ++d) s[d] += ds;
+                    for (int d = 0; d < NDIMS; ++d) s[d] = sd_start[e*NDIMS + d];
                 }
             }
         }
         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d);
-        compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
         compute_divq(param, var, *var.divq);
         // The damping blend pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}) lives INSIDE the
         // kernel since Stage 2, so the pair's trace writeback and the stored pf agree (see
@@ -572,8 +568,11 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         // the legacy single pass -- that inversion is why "sweeps on" once measured worse
         // than "sweeps off". Undamped, sweep 0 lands exactly on the legacy answer and the
         // remaining sweeps refine it. No-op at the default omega = 1.
-        ny_clamp = evolve_pore_pressure(param, var, pf, &pf_start,
-                                        (k == 0) ? 1.0 : omega);
+        // reuse_solid from the second sweep on: the solid row is substep-invariant (see
+        // the note at its guard), so only sweep 0 runs the Newton and the bulk-yield clamp.
+        const int ny = evolve_pore_pressure(param, var, pf, &pf_start,
+                                            (k == 0) ? 1.0 : omega, /*reuse_solid=*/k > 0);
+        if (k == 0) ny_clamp = ny;   // identical on every sweep; sweep 0 is the one that counts
     }
     // T2-S4 (run-3 form): last-sweep fixed-point residual r = ||x^k - x^{k-1}|| / ||x^k - x^0||
     // for pf and for the written-back trace P_s (pair only; the legacy writeback never
@@ -584,15 +583,18 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         double num_pf = 0.0, den_pf = 0.0, num_ps = 0.0, den_ps = 0.0;
         const double_vec& pfp = *var.cf_pf_prev;
         const double_vec& psp = *var.cf_ps_prev;
-        const double_vec& pt0 = *var.cf_ptot_start;
-        #pragma omp parallel for default(none) shared(var, pf, pf_start, pfp, psp, pt0, yp_pair) \
+        const double_vec& sd0 = *var.cf_stress_start;   // substep-start diagonals
+        #pragma omp parallel for default(none) shared(var, pf, pf_start, pfp, psp, sd0, yp_pair) \
             reduction(+:num_pf, den_pf, num_ps, den_ps)
         for (int e = 0; e < var.nelem; ++e) {
             const double dpf1 = pf[e] - pfp[e],      dpf0 = pf[e] - pf_start[e];
             num_pf += dpf1 * dpf1;  den_pf += dpf0 * dpf0;
             if (yp_pair) {
                 const double ps_k = -trace((*var.stress)[e]) / NDIMS;
-                const double dps1 = ps_k - psp[e],   dps0 = ps_k - pt0[e];
+                double tr0 = 0.0;
+                for (int d = 0; d < NDIMS; ++d) tr0 += sd0[e*NDIMS + d];
+                const double ps_0 = -tr0 / NDIMS;
+                const double dps1 = ps_k - psp[e],   dps0 = ps_k - ps_0;
                 num_ps += dps1 * dps1;  den_ps += dps0 * dps0;
             }
         }
@@ -882,7 +884,7 @@ static double decomp_pe_solve(double X, double r0, double P_y, double invR, doub
 
 
 int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                         const double_vec* pf_base, double omega)
+                         const double_vec* pf_base, double omega, bool reuse_solid)
 {
 #ifdef NPROF
     nvtxRangePush(__FUNCTION__);
@@ -990,7 +992,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // and plastic_props (tan/sin). Bit-exact: the only reductions are an int count and a max,
     // both order-independent, and every other write is per-element.
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
-        shared(param, var, fluid_pressure, pf_base, omega, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
+        shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
                dilat, dil_W, msrc, src_fac, fs_form) \
         reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono) reduction(max:deps_max)
@@ -1113,11 +1115,25 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                 P_y0 = (1.0 - phi_pt) * ((*var.ref_pressure_e)[e] - pf_pin);
                 if (P_y0 < 0.0) P_y0 = 0.0;
             }
-            // Decompaction weakening (Stage C2): zeta_eff(P_e) turns the closed form into a
-            // scalar nonlinear equation -- solved exactly per element, fresh EVERY sweep (the
-            // never-sweep-lag hard rule; see decomp_pe_solve). g_eff carries the weakening
-            // into BOTH conjugate terms (r_b and s_c divide by the same g -- mandatory).
-            double P_e, g_eff = 1.0;
+            // Decompaction weakening: zeta_eff(P_e) turns the closed form into a
+            // scalar nonlinear equation. g_eff carries the weakening into BOTH conjugate
+            // terms (r_b and s_c divide by the same g -- mandatory).
+            //
+            // SOLID ROW, SUBSTEP-INVARIANT. Every input below is frozen for the whole
+            // substep -- X, r_b, s_c and S_f come from the frozen edvoldt/viscosity/phi and
+            // the substep-start trace, and P_e is pf-independent at alpha = 1 (which a compaction flow
+            // run is forced to be). So sweeps after the first reload the result instead of
+            // re-running the Newton and the bulk-yield clamp. Verified exactly: P_e was
+            // measured bit-identical across 74.4M element-sweeps once the stress restore
+            // became exact. The counters are accumulated on the computing sweep only, and
+            // are identical on the others by the same invariance.
+            double P_e, g_eff = 1.0, P_y = P_y0;
+            double_vec& srow = *var.cf_solid_row;
+            if (reuse_solid) {
+                P_e   = srow[3*e + 0];
+                g_eff = srow[3*e + 1];
+                P_y   = srow[3*e + 2];
+            } else {
             if (decomp) {
                 P_e = decomp_pe_solve(X, r_b, P_y0, dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
                 dc_ok &= dc_ok_i;  dc_mono &= dc_mono_i;
@@ -1150,7 +1166,6 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // re-sweeping re-solves the SAME step (clamp inside every sweep).
             // Exchange datum: 0 = the pair's native attractor (interior); P_y0 = the drained
             // datum on a compaction_yp_pair_top pinned element (0 when the flag is off, so bit-exact).
-            double P_y = P_y0;
             if (bulk_yield) {
                 // Level consistency: P_e is the MIXTURE effective pressure (the convention note
                 // above), while s and ten_max are the INTRINSIC solid deviator and strength.
@@ -1187,6 +1202,10 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                     if (a > deps_max) deps_max = a;
                 }
             }
+            srow[3*e + 0] = P_e;
+            srow[3*e + 1] = g_eff;
+            srow[3*e + 2] = P_y;
+            }   // end solid row
             const double s_c_eff = decomp ? s_c / g_eff : s_c;
             // FLUID ROW. On a compaction_yp_pair_top pinned element the hydrostatic pin IS the row: pf is
             // prescribed, so the diffusion + conjugate-exchange update is replaced outright rather

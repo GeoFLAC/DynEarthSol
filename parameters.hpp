@@ -1890,7 +1890,6 @@ struct Variables {
     //. Contents live only within one substep (the omega
     // damping blend lives inside evolve_pore_pressure since Stage 2).
     double_vec *cf_pf_start = nullptr;
-    double_vec *cf_pc_start = nullptr;
     // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, written-back P_s^{k-1});
     // same lifetime as cf_pf_start. Dedicated: etmp/tmp_result are clobbered by the chain.
     double_vec *cf_pf_prev = nullptr;
@@ -1910,7 +1909,8 @@ struct Variables {
     // Substep-start total pressure P_t = -tr(sigma)/NDIMS for the Y&P pair under PT sweeps:
     // each re-sweep restores the stress trace to this value so the pair's implicit exchange
     // refines the same substep instead of compounding (control.compaction_yp_pair && compaction_pt_sweeps > 1).
-    double_vec *cf_ptot_start = nullptr;
+    double_vec *cf_stress_start = nullptr;   // pair: substep-start stress diagonals, NDIMS per element
+    double_vec *cf_solid_row = nullptr;      // pair: substep-invariant solid row {P_e, g_eff, P_y}/element
     // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3 v2), two fields:
     //   cf_dphi_pl_rate -- the DEMAND rate [1/s], built once per MECHANICAL step from this
     //     step's delta_plstrain (compute_dilatancy_source, compaction-flow block top, after update_stress);

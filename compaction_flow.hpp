@@ -305,14 +305,12 @@ inline double cf_magmon_speed(double A, double n_perm, double m_visc, double aph
 //   omega_bary = [ int zt dx - (1-phi0)^2 int zt x^-n (1-phi0 x)^-2 dx ]
 //              / [ int zt (x-1) x^-n (1-phi0 x)^-2 dx ],   x in [1, A].
 // Reduces EXACTLY to cf_magmon_speed as phi0 -> 0. omega_bary is BARYCENTRIC (zero net volume
-// flux -- the frame the shape ODE lives in); DES pins the far-field solid, so the LAB speed the
-// banner prints and the xcorr gates measure is omega_bary + phi0*(1-phi0). The LEGACY coupling
-// must keep cf_magmon_speed: its pf_target anchors to the constant-density reference lithostat,
-// handing the fluid the small-phi buoyancy by construction (measured: legacy 96.9% of 2A+1,
-// pair 96-99% of THIS law at A = 2-3, phi0 = 0.03: 4.518/6.174/7.777 vs 5/7/9).
-// The zeta~(f) weighting at finite phi0 extends the note's constant-zeta derivation by
-// analogy (self-consistent with the seeded shape ODE); unmeasured against the weakened
-// pair continuum -- score a porosity_weakening > 0 pair magmon arm when one next runs.
+// flux, the frame of the shape ODE); DES pins the far-field solid, so the LAB speed the banner
+// prints and the xcorr gates measure is omega_bary + phi0*(1-phi0). The LEGACY coupling keeps
+// cf_magmon_speed: its pf_target anchors to the constant-density reference lithostat, which
+// hands the fluid the small-phi buoyancy by construction.
+// Known limit: the zeta~(f) weight at finite phi0 extends the constant-zeta derivation by analogy;
+// at alpha*phi0 = 0.75 it over-predicts the measured speed by ~5 % (ab-mx-pair, ab-evp-pair).
 inline double cf_magmon_speed_pair_bary(double A, double n_perm, double m_visc, double aphi0,
                                          double phi0, double rz_frac = 1.0)
 {
@@ -414,7 +412,8 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
 // arm once the Stage-2 exchange made pf move). omega = 1 (default) is the undamped
 // single-pass path, bit-exact with the pre-Stage-2 kernel there.
 int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                         const double_vec* pf_base = nullptr, double omega = 1.0);
+                         const double_vec* pf_base = nullptr, double omega = 1.0,
+                         bool reuse_solid = false);
 
 // One coupled compaction flow (sub)step {darcy flux -> compaction -> div q -> pf}, refined by damped
 // fixed-point sweeps when control.compaction_pt_sweeps > 1 (omega = control.compaction_pt_relax) -- the damped

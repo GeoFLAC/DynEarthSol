@@ -512,41 +512,24 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
         dp_nd[n] = acc / (*var.volume_n)[n];
     }
 
-    // Pair-owned elements (cf_pair_owns): the Y&P pair OWNS the volumetric law and rewrites
-    // the mean stress every (sub)step from ALREADY-NMD-SMOOTHED inputs (edvoldt), so the mean
-    // correction here is redundant on them. RETRACTION (run-2 review R2-1): the earlier
-    // justification -- "the exchange amplifies injected trace increments into pf at
-    // 1/(K*S_pair) ~ 27-130x" -- was a one-sided derivative and is FALSE: the conjugate terms
-    // mirror exactly and dpf/d(trace) = 0 identically, on every kernel branch (run-2 review
-    // section 5). The skip is EMPIRICAL: the 15-kyr EVP+pair smoke detonated at 9.7 kyr with
-    // NMD writes on and survived with them off (Tier-1 evidence ladder). The K_u-CFL
-    // candidate mechanism was REFUTED by the E1-E3 ladder (E3: K_u + skip dies at the same
-    // ~14.8 kyr), and run 3 additionally showed the K_u mass is capped-INERT on the shipped
-    // pair cfgs (the xReyn cap binds 72-135x at the drained modulus). The live mechanism is
-    // the zeta-undamped volumetric ACCUMULATOR (run-3 review section 2.2; cure = run-3 plan
-    // Stage 1); how the NMD writes couple into it is still unmeasured -- the skip stays
-    // empirical. Skip the WRITE on pair elements; their dpressure still feeds the nodal
-    // gather (legacy neighbors smooth as before). This function only ever writes the mean,
-    // so deviatoric smoothing is not affected. CAVEAT (run-2 R2-3): the unskipped operator
-    // is exactly volume-conservative (sum V_e*ddp = 0); skipping a SUBSET (pair_top = no
-    // runs, where legacy top-band elements still receive) makes the redistribution
-    // one-sided -- a net mean-stress source at the pair/legacy interface. Unquantified;
-    // under pair_top = yes the skip covers everything and the operator is simply inert.
-    const bool skip_pair = param.control.is_compaction_flow() && param.control.compaction_yp_pair;
-    const bool pair_top  = param.control.compaction_yp_pair_top;
+    // Pair-owned elements receive the mean write like everyone else (skip RETIRED
+    // 2026-08-22, doc/dev/nmd-subpatch-stabilization.md). The old empirical skip's coupling
+    // was measured: the zeta-undamped volumetric accumulator, removed by
+    // control.compaction_solid_vel_state -- same-binary 2x2 (modeldb skipab-*): writes-on + cure
+    // matches the skip-on control at 15 kyr and at 400 kyr production (mass/pf/closure to
+    // 1e-4); writes-on WITHOUT the cure re-arms the ~8-kyr detonation (E2 class). The
+    // restored operator is exactly volume-conservative (sum V_e*ddp = 0, run-2 R2-3).
 
     // dp_el is the averaged (i.e. smoothed) dp_nd on the element.
     mpi_sync(var, dp_nd, MpiEntity::Node);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy, skip_pair, pair_top) \
+    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy) \
         firstprivate(mpi_eb,mpi_ee)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
-        if (skip_pair && cf_pair_owns(true, pair_top, (*var.is_top_elem)[e]))
-            continue;
         ConstConnAccessor conn = (*var.connectivity)[e];
         double dp = 0;
         for (int i=0; i<NODES_PER_ELEM; ++i) {

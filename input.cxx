@@ -3996,31 +3996,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "declares incompressible grains -- compaction flow ignores it "
                               << "(grain_compressibility = 0).\n";
             }
-            // Stage-2 stability recipe, EMPIRICAL (run-2 retraction R2-1: the old
-            // "1/(K*S_pair) pf amplifier" mechanism is FALSE -- dpf/d(trace) = 0
-            // identically; the destabilizing channel is momentum-side, unidentified).
-            // The measured ladder stands: pair + NMD + no pair_top detonates at
-            // ~14.8 kyr (reproduced on HEAD: E1 14.86 kyr pre-R1 mass, E3 14.75 kyr
-            // K_u mass -- the mass fix does not rescue it); NMD writes active
-            // mesh-wide detonate at ~10.6 kyr even under the K_u mass (E2); pair_top
-            // arms survive. Not auto-enabled: quiet closed-box studies are legitimate
-            // without it.
-            if ( p.control.compaction_yp_pair && !p.control.compaction_yp_pair_top
+            // The old pair/NMD instability is CLOSED (doc/dev/nmd-subpatch-stabilization.md,
+            // modeldb skipab-*): the coupling was the zeta-undamped accumulator and
+            // compaction_solid_vel_state removes it -- the smoke completes 15 kyr with the
+            // cure on, writes on, pair_top unset. Only the cure-OFF combination still
+            // detonates (~8 kyr, E2 class), so the warning is now gated on that.
+            if ( p.control.compaction_yp_pair && !p.control.compaction_solid_vel_state
                  && p.control.is_using_mixed_stress )
-                std::cerr << "WARNING: control.compaction_yp_pair without control.compaction_yp_pair_top while "
-                          << "NMD stress mixing is on -- this configuration detonates at "
-                          << "~14.8 kyr on the EVP+pair smoke (mechanism OPEN; run-2 "
-                          << "review R2-1). Production runs: set compaction_yp_pair_top = yes.\n";
-            // Run-2 R2-2 honesty notice: under the production recipe the NMD mean-write
-            // skip covers EVERY element (cf_pair_owns is identically true), so
-            // is_using_mixed_stress = yes is a bit-exact NO-OP -- proven by a 2x2
-            // bit-identity experiment (run-2 review C8). Say so, or the cfg lies.
-            if ( p.control.compaction_yp_pair && p.control.compaction_yp_pair_top
-                 && p.control.is_using_mixed_stress )
-                std::cerr << "NOTE: with compaction_yp_pair + compaction_yp_pair_top the pair owns every "
-                          << "element and the NMD mean-stress write is skipped mesh-wide: "
-                          << "is_using_mixed_stress = yes has NO effect in this run "
-                          << "(bit-exact no-op; run-2 review R2-2/C8).\n";
+                std::cerr << "Warning: control.compaction_yp_pair with NMD stress mixing while "
+                          << "control.compaction_solid_vel_state = no -- this detonates at ~8 kyr "
+                          << "on the EVP+pair smoke (modeldb skipab-c). Re-enable "
+                          << "compaction_solid_vel_state (the default) unless reproducing the "
+                          << "pre-cure instability on purpose.\n";
             if ( p.control.compaction_yp_pair_top && !p.control.compaction_yp_pair ) {
                 std::cerr << "Error: control.compaction_yp_pair_top requires control.compaction_yp_pair (it only decides "
                           << "WHICH elements the pair owns; with the pair off there is nothing to "
