@@ -254,6 +254,13 @@ struct Control {
     double fixed_dt;
     double damping_factor;
     int damping_option;
+    double nmd_stab_modulus;  // Elastic penalty on the NMD sub-patch volumetric
+                              // null-space (doc/dev/nmd-subpatch-stabilization.md):
+                              // sigma_hg = K_hg * vol_drift, force-only (never in
+                              // var.stress). Value < 1 = RATIO: K_hg(e) = value*bulkm(e)
+                              // (DEFAULT 0.01 since 2026-08-22); >= 1 = absolute [Pa]. 0 = OFF.
+    double nmd_stab_deadband; // |vol_drift| below this carries no penalty, so resolved
+                              // volumetric transients (< ~1%) never feel it.
     bool has_highpass_damping;
     double highpass_damping_rate;
     double highpass_averaging_time;
@@ -1259,6 +1266,10 @@ struct Variables {
     // R2 baseline (mark_quiet_required): plstrain minus its growth since the last remesh, so a
     // fossil band stays frozen. Includes the prescribed weak zone (init, restart re-seed).
     double_vec *plstrain_remesh = nullptr;
+    // Accumulated sub-patch volumetric strain since the last remesh,
+    // integral of (element div v - edvoldt). Feeds the control.nmd_stab_modulus
+    // penalty in update_force; reset when remeshing rebuilds the geometry.
+    double_vec *vol_drift = nullptr;
     double_vec *stressyy = nullptr, *dpressure = nullptr, *viscosity = nullptr;
     double_vec *old_mean_stress = nullptr;
     double_vec *ntmp = nullptr;

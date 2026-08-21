@@ -96,6 +96,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.plstrain = new double_vec(e);
         var.delta_plstrain = new double_vec(e);
         var.plstrain_remesh = new double_vec(e);
+        var.vol_drift = new double_vec(e, 0.0); // NMD sub-patch volumetric drift since last remesh
         var.vel = new array_t(n, 0);
         var.strain = new tensor_t(e, 0);
         var.radiogenic_source = new double_vec(e, 0);
@@ -1060,15 +1061,44 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 
+            // the stress the force sees: the stored stress plus force-only terms
+            double sm[NSTR];
+            for (int k = 0; k < NSTR; ++k) sm[k] = s[k];
+
+            // NMD sub-patch stabilization (doc/dev/nmd-subpatch-stabilization.md):
+            // elastic penalty sigma = modulus * vol_drift on the volumetric strain the
+            // anti-locking correction leaves stress-free. Force-only (never stored in
+            // var.stress: the yield mapping and the compaction-flow pair must not see it); the dead
+            // band keeps resolved volumetric transients unpenalized. Tension-positive
+            // like sigma_c: a dilated element (vol_drift > 0) gets a tensile restoring
+            // stress that pulls its nodes back. Deliberately NOT (1-phi)-weighted like
+            // sigma_c: this prices a numerical null-space, not a mixture stress, and
+            // weakening it where phi is high is where the drift is worst.
+            if (param.control.nmd_stab_modulus > 0) {
+                const double eh = (*var.vol_drift)[e];
+                const double ex = std::fabs(eh) - param.control.nmd_stab_deadband;
+                if (ex > 0) {
+                    // Ratio mode (value < 1): per-element K_hg = ratio * bulkm(e), so the
+                    // penalty tracks each material's own stiffness (multi-material runs, and
+                    // a regime-portable default). bulkm(e) is the marker-averaged cache the
+                    // rheology reads, so K_hg steps when an element's material flips at a
+                    // phase change -- deliberate, not a bug to cache away.
+                    const double k_hg = (param.control.nmd_stab_modulus < 1.0)
+                        ? param.control.nmd_stab_modulus * var.mat->bulkm(e)
+                        : param.control.nmd_stab_modulus;
+                    const double sigma_hg = k_hg * (eh > 0 ? ex : -ex);
+                    for (int k = 0; k < NDIMS; ++k) sm[k] += sigma_hg;
+                }
+            }
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
 #ifdef THREED
-                tr[i] = (s[0]*shpdx[i] + s[3]*shpdy[i] + s[4]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[3]*shpdx[i] + s[1]*shpdy[i] + s[5]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy) * vol;
+                tr[i] = (sm[0]*shpdx[i] + sm[3]*shpdy[i] + sm[4]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM] = (sm[3]*shpdx[i] + sm[1]*shpdy[i] + sm[5]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM*2] = (sm[4]*shpdx[i] + sm[5]*shpdy[i] + sm[2]*shpdz[i] + buoy) * vol;
 #else
-                tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy) * vol;
+                tr[i] = (sm[0]*shpdx[i] + sm[2]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM] = (sm[2]*shpdx[i] + sm[1]*shpdz[i] + buoy) * vol;
 #endif
             }
         }

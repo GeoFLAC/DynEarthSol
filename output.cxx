@@ -456,6 +456,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(*var.pending_plastic_pore_content, "pending plastic pore content");
     }
 
+    // NMD sub-patch drift state (control.nmd_stab_modulus): diagnostics + the Stage-4
+    // acceptance metric. Flag-gated so flag-off outputs stay byte-identical.
+    if (param_.control.nmd_stab_modulus > 0)
+        bin.write_cell_array(*var.vol_drift, "vol drift");
+
     // The step's own values and the window's averages; a restart reads the increment, not this
     // rate. A fatal-error frame of init() may come before the step's dt; its rate is not finite.
     if (is_checkpoint && var.last_step_dt == 0)

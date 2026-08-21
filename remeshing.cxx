@@ -7482,6 +7482,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
     renew(var.plstrain_remesh, *var.plstrain);
 
+    // Reset the NMD sub-patch drift: it measures drift of THIS geometry, which the remesh
+    // just rebuilt (also re-sizes the vector to the new nelem -- no remap by design).
+    delete var.vol_drift;
+    var.vol_drift = new double_vec(var.nelem, 0.0);
+
     validate_hydraulic_boundaries(param, var);
     place_sources(param, var, &sources);
 

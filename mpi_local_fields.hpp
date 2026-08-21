@@ -14,7 +14,8 @@
  F(old_mean_stress) F(radiogenic_source) F(dyn_fric_coeff) F(state_variable) F(porosity) \
  F(pending_shear_heat) F(shear_heating_rate) \
  F(pore_strain) F(pore_recovery) F(pore_dilation) F(pore_plastic_increment) \
- F(matrix_pressure) F(plastic_porosity) F(plastic_pore_content) F(pending_plastic_pore_content)
+ F(matrix_pressure) F(plastic_porosity) F(plastic_pore_content) F(pending_plastic_pore_content) \
+ F(vol_drift)
 // One contiguous row per simplex in local corner order.
 #define MPI_ELEMENT_CORNERS(F) F(created_pores)
 #define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate) F(slip_eigenstrain) F(coord_e)

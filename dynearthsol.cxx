@@ -749,6 +749,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
+        // NMD sub-patch drift (control.nmd_stab_modulus): lagged state, written to the
+        // save frame when the flag is on. Restore for bit-deterministic restart; a frame
+        // without it (older save, or written flag-off) restarts from zero = one
+        // remesh-equivalent reset of the drift clock.
+        if (param.control.nmd_stab_modulus > 0 && bin.has_array("vol drift"))
+            bin.read_array(*var.vol_drift, "vol drift");
         // a checkpoint from a run without the damping has none: the mean then starts from vel
         if (var.vel_highpass_mean && bin.has_array("high-pass mean velocity")) {
             bin.read_array(*var.vel_highpass_mean, "high-pass mean velocity");
@@ -1742,6 +1748,21 @@ int main(int argc, const char* argv[])
             }
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
+            // NMD sub-patch drift (doc/dev/nmd-subpatch-stabilization.md): integrate the
+            // volumetric strain the anti-locking correction removes (raw element trace minus
+            // edvoldt) BEFORE update_stress overwrites the element trace in place. Placed here
+            // (not in update_stress) so it advances exactly once per real step, and var.dt is
+            // the same dt update_coordinate will move the mesh by.
+            if (param.control.nmd_stab_modulus > 0) {
+    #ifndef ACC
+                #pragma omp parallel for default(none) shared(param, var)
+    #endif
+                #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+                for (int e = 0; e < var.nelem; ++e) {
+                    (*var.vol_drift)[e] += (trace((*var.strain_rate)[e])
+                                            - (*var.edvoldt)[e]) * var.dt;
+                }
+            }
             if (hydraulic_strain_form(param)) {
                 update_pore_pressure(param, var, *var.ppressure, *var.dppressure,
                     *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);

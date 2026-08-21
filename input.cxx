@@ -748,6 +748,22 @@ static void declare_parameters(opt::Registry &cfg,
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
 
+        ("control.nmd_stab_modulus", opt::value<double>(&p.control.nmd_stab_modulus)->default_value(0.01),
+         "Elastic penalty modulus [Pa] on the NMD sub-patch volumetric null-space "
+         "(doc/dev/nmd-subpatch-stabilization.md). The anti-locking correction prices "
+         "volumetric strain at the nodal-patch scale, so the per-element residual "
+         "(div v - edvoldt) is stress-free and drifts secularly where strength ~ 0. "
+         "This adds sigma = K_hg * vol_drift to the element normal stress in "
+         "update_force ONLY (never stored in the stress tensor -- invisible to the "
+         "yield mapping and the compaction-flow pair). TWO MODES by value: < 1 = dimensionless "
+         "RATIO, per-element K_hg = value * bulkm(e) (recommended: 0.01 -- adapts to "
+         "each material's stiffness); >= 1 = absolute modulus [Pa]. 0 = off. DEFAULT ON "
+         "(0.01) since 2026-08-22 after the 6-gate promotion (doc/dev/nmd-subpatch-stabilization.md); "
+         "set 0 to reproduce pre-flip runs bit-exactly.")
+        ("control.nmd_stab_deadband", opt::value<double>(&p.control.nmd_stab_deadband)->default_value(0.01),
+         "Dead band for the nmd_stab_modulus penalty: |vol_drift| below this carries no "
+         "penalty, so resolved volumetric transients (compaction waves ~1e-2 strain) "
+         "never feel it; only secular drift beyond it is priced.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -3106,6 +3122,36 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires control.fixed_dt=0.");
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
+        }
+        if ( p.control.nmd_stab_modulus < 0 || p.control.nmd_stab_deadband < 0 ) {
+            die(EXIT_CONFIG_VALUE, "control.nmd_stab_modulus and control.nmd_stab_deadband must be >= 0.");
+        }
+        if ( p.control.nmd_stab_modulus > 0 && p.control.nmd_stab_modulus < 1.0 ) {
+            // RATIO mode: K_hg(e) = value * bulkm(e). Same locking-risk bound, now exact
+            // per element by construction.
+            if ( p.control.nmd_stab_modulus > 0.1 )
+                std::cerr << "Warning: control.nmd_stab_modulus = " << p.control.nmd_stab_modulus
+                          << " (ratio mode, < 1) is > 0.1 of the bulk modulus -- the sub-patch "
+                          << "penalty approaches the physical bulk stiffness and risks "
+                          << "re-introducing volumetric locking.\n";
+        }
+        else if ( p.control.nmd_stab_modulus >= 1.0 ) {
+            // ABSOLUTE mode [Pa]. The 1.0 mode boundary cannot collide: no physical
+            // modulus is < 1 Pa and no sane stiffness ratio is >= 1.
+            // Local get_numbers copy: p.mat.bulk_modulus fills late in validate_parameters.
+            double_vec bulkm_local;
+            get_numbers(vm, "mat.bulk_modulus", bulkm_local, p.mat.nmat, "mat.num_materials", true);
+            double min_bulkm = *std::min_element(bulkm_local.begin(), bulkm_local.end());
+            if ( p.control.nmd_stab_modulus > 0.1 * min_bulkm )
+                std::cerr << "Warning: control.nmd_stab_modulus = " << p.control.nmd_stab_modulus
+                          << " is > 10% of the smallest mat.bulk_modulus (" << min_bulkm
+                          << ") -- the sub-patch penalty approaches the physical bulk stiffness "
+                          << "and risks re-introducing volumetric locking.\n";
+            if ( p.control.nmd_stab_modulus < 1e-4 * min_bulkm )
+                std::cerr << "Warning: control.nmd_stab_modulus = " << p.control.nmd_stab_modulus
+                          << " Pa (absolute mode) is < 1e-4 of the smallest mat.bulk_modulus -- "
+                          << "far below the 20-100x driver-stress lower bound, an effective "
+                          << "no-op. Did you mean ratio mode (a value < 1, e.g. 0.01)?\n";
         }
         if ( !(p.control.highpass_damping_rate >= 0 && std::isfinite(p.control.highpass_damping_rate)) ) {
             die(EXIT_CONFIG_VALUE, "control.highpass_damping_rate must be finite and nonnegative.");
