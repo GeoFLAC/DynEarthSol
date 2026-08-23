@@ -424,6 +424,31 @@ void initial_stress_state(const Param &param, const Variables &var,
 
     // The Winkler base: the column below a rock surface at z = 0, with the water above z = 0.
     compensation_pressure = ref_pressure(param, -param.mesh.zlength) + loading_water_pressure(param, 0.0);
+
+    // Winkler + melt: ref_pressure is melt-BLIND (option 3 reads rho0[mattype_ref] only), but the
+    // base traction it anchors subtracts the LIVE melt-weighted rho_eff (bc.cxx) -- a DC net
+    // UPWARD traction phi*(rho_s - rho_f)*g*L, 1.5 MPa at phi0 = 0.03 over 8 km = 47 m of uplift
+    // against the rho*g spring, driving an accelerating rigid-body rise. Anchor on the ACTUAL
+    // initial overburden. Gated on melt CONTENT, not the compaction-flow flag: rho_eff takes the mixture
+    // branch on (porosity_evolution_option = 3 || porosity > 0), so a frozen-in blob has the same bug.
+    // VALIDITY: a t=0 snapshot. Melt sources, surface_drain_efficiency and porosity_background_relax move
+    // sum(phi*vol) afterwards and the residual grows with that change; re-run, do not restart,
+    // to pick it up (compensation_pressure is checkpointed).
+    if (param.bc.has_winkler_foundation && param.porosity_is_melt()) {
+        double melt_vol = 0.0, tot_vol = 0.0;
+        for (int e = 0; e < var.nelem; ++e) {
+            melt_vol += (*var.porosity)[e] * (*var.volume)[e];
+            tot_vol  += (*var.volume)[e];
+        }
+        const double drho = param.mat.rho0[param.mat.mattype_ref] - cf_rho_f(param);
+        const double dp = (melt_vol / tot_vol) * drho
+                        * param.control.gravity * param.mesh.zlength;
+        if (dp != 0.0) {   // melt-free runs subtract nothing and stay bit-exact
+            compensation_pressure -= dp;
+            std::cout << "  Winkler base: melt-corrected compensation_pressure by " << -dp
+                      << " Pa (mean phi0 = " << melt_vol / tot_vol << ").\n";
+        }
+    }
 }
 
 void initial_stress_state_1d_load(const Param &param, const Variables &var,
