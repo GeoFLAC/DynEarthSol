@@ -839,24 +839,20 @@ static void declare_parameters(opt::Registry &cfg,
          "velocity instability. The damping sign test follows the integrated state. Default yes. "
          "Migration (DEV, 2026-08-19): the default was no.")
         ("control.compaction_damp_solid_vel", opt::value<bool>(&p.control.compaction_damp_solid_vel)->default_value(false),
-         "Compaction flow + damping_option 1 only: test the damping sign against the SOLID "
-         "velocity vel_s instead of the mixture velocity. MEASURED-REFUTED STANDALONE "
-         "(2.4x faster growth; the damper must test the INTEGRATED state's sign) and "
-         "subsumed by compaction_solid_vel_state -- reproducing the refuted arm now needs "
-         "compaction_solid_vel_state = no as well.")
+         "Compaction flow + damping_option 1: test the damping sign against vel_s. "
+         "compaction_solid_vel_state = yes already does; with compaction_solid_vel_state = no the tested field "
+         "is not the integrated state, and the damper destabilizes the run. Default no. "
+         "DEV(tried, 2026-08-19): alone it grew the instability 2.4x faster (doc/dev/compaction-flow.md, "
+         "damp-solid-vel).")
 
         ("control.nmd_stab_modulus", opt::value<double>(&p.control.nmd_stab_modulus)->default_value(0.01),
-         "Elastic penalty modulus [Pa] on the NMD sub-patch volumetric null-space "
-         "(doc/dev/nmd-subpatch-stabilization.md). The anti-locking correction prices "
-         "volumetric strain at the nodal-patch scale, so the per-element residual "
-         "(div v - edvoldt) is stress-free and drifts secularly where strength ~ 0. "
-         "This adds sigma = K_hg * vol_drift to the element normal stress in "
-         "update_force ONLY (never stored in the stress tensor -- invisible to the "
-         "yield mapping and the compaction-flow pair). TWO MODES by value: < 1 = dimensionless "
-         "RATIO, per-element K_hg = value * bulkm(e) (recommended: 0.01 -- adapts to "
-         "each material's stiffness); >= 1 = absolute modulus [Pa]. 0 = off. DEFAULT ON "
-         "(0.01) since 2026-08-22 after the 6-gate promotion (doc/dev/nmd-subpatch-stabilization.md); "
-         "set 0 to reproduce pre-flip runs bit-exactly.")
+         "Elastic penalty on the NMD sub-patch volumetric null space "
+         "(doc/dev/nmd-subpatch-stabilization.md): adds sigma = K_hg * vol_drift to the "
+         "element normal stress in update_force only (not stored, so the yield mapping and the "
+         "compaction-flow pair do not see it), against the stress-free drift of div v - edvoldt where "
+         "strength ~ 0. < 1: a ratio, K_hg = value * bulkm(e) (recommended 0.01); >= 1: an "
+         "absolute modulus [Pa]; 0 = off. Default 0.01. Migration (DEV, 2026-08-21): the "
+         "default was 0; set 0 to reproduce earlier runs.")
         ("control.nmd_stab_deadband", opt::value<double>(&p.control.nmd_stab_deadband)->default_value(0.01),
          "Dead band for the nmd_stab_modulus penalty: |vol_drift| below this carries no "
          "penalty, so resolved volumetric transients (compaction waves ~1e-2 strain) "
@@ -2197,7 +2193,16 @@ static void declare_parameters(opt::Registry &cfg,
          "derivation applies: the in-pair suction cancels against the conjugate exchange and "
          "only the ambient-overpressure supply gate survives (parameters.hpp v4 note); "
          "non-pair keeps the v2 relaxation-factored suction. Typical D ~ 0.01. Requires "
-         "compaction flow + a plastic rheology. 0 (default) = off, bit-exact.\n")
+         "compaction flow + a plastic rheology. 0 (default) = off, bit-exact.\n"
+         "CALIBRATION vs the Mohr-Coulomb dilation angle: with "
+         "an MC frame D ~ sin(psi) to leading order; exactly D = [sin(psi)/(1-sin(psi))] "
+         "divided by the depls invariant sqrt((3+2*anpsi+3*anpsi^2)/8), anpsi = "
+         "(1+sin psi)/(1-sin psi). So the validated D = 1e-3 corresponds to psi ~ 0.06 deg, "
+         "and a geological psi = 10-35 deg maps to D = 0.17-0.53 -- above this parameter's "
+         "[0, 0.1] ceiling and 17-53x past the D_cr ~ 0.012 detonation line. D and "
+         "mat.dilation_angle0/1 are NOT one degree of freedom (anpsi also scales the plastic "
+         "multiplier; D is a pure supply-gated mass source), so setting BOTH is rejected at "
+         "input time as a double-count.\n")
         ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
          "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
          "0.25-0.35). Default 0.30.\n")
@@ -3625,8 +3630,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "control.nmd_stab_modulus and control.nmd_stab_deadband must be >= 0.");
         }
         if ( p.control.nmd_stab_modulus > 0 && p.control.nmd_stab_modulus < 1.0 ) {
-            // RATIO mode: K_hg(e) = value * bulkm(e). Same locking-risk bound, now exact
-            // per element by construction.
+            // RATIO mode: K_hg(e) = value * bulkm(e), so the locking-risk bound holds per element.
+            // Known limit: no lower-bound warning, unlike absolute mode. On low-K benchmarks (K =
+            // 1e7-2e8) the 0.01 default gives K_hg below the driver-stress bound: a silent no-op.
             if ( p.control.nmd_stab_modulus > 0.1 )
                 std::cerr << "Warning: control.nmd_stab_modulus = " << p.control.nmd_stab_modulus
                           << " (ratio mode, < 1) is > 0.1 of the bulk modulus -- the sub-patch "
@@ -3825,6 +3831,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires positive mat.hydraulic_perm, "
                           "mat.fluid_visc and mat.compaction_viscosity_ratio.");
             }
+            // m < 0 inverts zeta = r_zeta*eta*phi^-m into a porosity-stiffening law; m > n_perm
+            // flips the sign of the exponent in delta_c ~ phi^((n_perm-m)/2) that the dc-legality
+            // metric uses.
+            if ( p.mat.compaction_viscosity_exponent < 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.compaction_viscosity_exponent must be >= 0 (compaction viscosity zeta = "
+                          "r_zeta*eta*phi^-m_visc; a negative exponent makes zeta INCREASE with porosity "
+                          "-- porosity-stiffening, inverting the law); got ", p.mat.compaction_viscosity_exponent, ".");
+            }
+            if ( p.mat.compaction_viscosity_exponent > cf_n_perm(p) )
+                std::cerr << "Warning: mat.compaction_viscosity_exponent (" << p.mat.compaction_viscosity_exponent << ") > "
+                          << "mat.permeability_exponent (" << cf_n_perm(p) << "): delta_c ~ "
+                          << "phi^((n_perm - m_visc)/2) then SHRINKS with porosity, so the "
+                          << "dc-legality metric and mmg_dc_nodes refine the wrong band. "
+                          << "No shipped cfg does this -- check the intent.\n";
             if ( p.control.compaction_substep_max < 0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_substep_max must be >= 0 (0 = auto, 1 = legacy, >1 = "
                           "capped); got ", p.control.compaction_substep_max, ".");
@@ -4076,6 +4096,24 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE);
             }
             if ( p.mat.dilatancy_porosity_coeff > 0.0 ) {
+                // Double-count guard: the MC dilation
+                // angle and the C3 porosity source are both shear-induced dilation from the
+                // same plastic increment. Latent today -- every such cfg sets dilation = [0].
+                std::vector<double> dil0_local, dil1_local;
+                get_numbers(vm, "mat.dilation_angle0", dil0_local, p.mat.nmat, "mat.num_materials", true);
+                get_numbers(vm, "mat.dilation_angle1", dil1_local, p.mat.nmat, "mat.num_materials", true);
+                for (int m = 0; m < p.mat.nmat; ++m) {
+                    if ( dil0_local[m] != 0.0 || dil1_local[m] != 0.0 ) {
+                        std::cerr << "Error: mat.dilatancy_porosity_coeff > 0 together with a nonzero "
+                                  << "mat.dilation_angle0/1 (material " << m << ": "
+                                  << dil0_local[m] << " / " << dil1_local[m] << " deg) "
+                                  << "double-counts shear-induced dilation -- the MC flow rule "
+                                  << "dilates the solid AND the C3 source creates porosity from "
+                                  << "the same plastic increment. Set dilation_angle0/1 = [0] "
+                                  << "(the compaction-flow convention) or mat.dilatancy_porosity_coeff = 0.\n";
+                        die(EXIT_CONFIG_VALUE);
+                    }
+                }
                 if ( p.control.compaction_dphi_frac <= 0.0 ) {
                     std::cerr << "Error: mat.dilatancy_porosity_coeff requires the porosity-rate "
                               << "adaptive dt, control.compaction_dphi_frac > 0 (recommended 0.05) -- the "
@@ -4283,12 +4321,46 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     ? cf_magmon_speed_pair(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, dc.aphi0,
                                             phi0, rzf)
                     : cf_magmon_speed(A, cf_n_perm(p), p.mat.compaction_viscosity_exponent, dc.aphi0, rzf);
-                std::cout << "  Compaction-flow solitary wave: A = " << A << ", c = " << c
-                          << (pair_law ? " (YPC15 finite-phi0 pair law; 2A+1 = "
-                                       : " (2A+1 = ")
-                          << 2.0 * A + 1.0 << " unweakened), predicted speed c*w0 = "
-                          << c * w0 << " m/s (" << c * w0 * (365.25 * 24 * 3600 * 1e3)
-                          << " km/myr).\n";
+                const double kmmyr = 365.25 * 24 * 3600 * 1e3;
+                const bool column = p.ic.porosity_blob_1d_column;
+                // Both eigenvalue helpers and the ic.cxx shape ODE are d = 1 theory: the d > 1 wave
+                // has a (d-1)/r curvature term with no closed-form first integral (Simpson &
+                // Spiegelman 2011, arXiv:1009.0297, Eq. 5). A radial blob (d = NDIMS) is slower at
+                // the same amplitude, so c is an upper bound for it; the ratio c(d)/c(1) at n = 3,
+                // m = 0 is bracketed below and falls with A (S&S Tables 1-4).
+                // DEV(provisional, 2026-08-23): d_lo = 0.85 in 2D rests on b2d-viscous vs
+                //   b2d-viscous-col only; transverse resolution not separated (doc/dev/compaction-flow.md).
+                const double d_lo = (NDIMS == 2) ? 0.85 : 0.775;  // DES-measured 2-D / S&S Table 4 3-D
+                const double d_hi = (NDIMS == 2) ? 0.91 : 0.81;   // S&S Tables 1-3, smallest published A
+                // An exact target requires the exact eigenfunction AND an unperturbed seed; a
+                // Gaussian is not one in EITHER geometry (ic.cxx samples the d = 1 RK4 table on
+                // the radius, so "exact" is d = 1 only).
+                const bool exact_seed = !p.ic.porosity_blob_gaussian && p.ic.porosity_blob_perturb == 0.0;
+                std::cout << "  Compaction-flow solitary wave: A = " << A << ", seed = ";
+                if ( column ) std::cout << "1-D column (d = 1)";
+                else          std::cout << "radial blob (d = " << NDIMS << ")";
+                std::cout << ", " << (p.ic.porosity_blob_gaussian ? "Gaussian" : "RK4 (d = 1 exact)")
+                          << " profile.\n";
+                // Keep the literal "predicted speed ... (X km/myr)" -- analysis/examples 19, 29
+                // and 30 parse it out of the runlog and fail SILENTLY (no theory line) if it goes.
+                std::cout << "    d = 1 column target: c = " << c
+                          << " w0, predicted speed c*w0 = " << c * w0
+                          << " m/s (" << c * w0 * kmmyr << " km/myr)"
+                          << (pair_law ? ", YPC15 finite-phi0 pair law; 2A+1 = "
+                                       : "; 2A+1 = ")
+                          << 2.0 * A + 1.0 << " unweakened.\n";
+                std::cout << "    d = " << NDIMS << " radial-blob target: no exact eigenvalue "
+                          << "exists; AT THE SAME A expect " << d_lo << "-" << d_hi << " x that = "
+                          << d_lo * c * w0 * kmmyr << "-" << d_hi * c * w0 * kmmyr
+                          << " km/myr (S&S 2011 Tables 1-4"
+                          << (NDIMS == 2 ? " + DES-measured" : "")
+                          << "). The deficit grows with A, and a seed whose A decays reads "
+                          << "lower still.\n";
+                std::cout << "    THIS cfg seeds the " << (column ? "column" : "radial blob")
+                          << ", so the d = 1 number "
+                          << (column ? "IS its target" : "is an UPPER BOUND, not its target")
+                          << (exact_seed ? ".\n" : ", and the seed is not an eigenfunction --"
+                                                   " expect a relaxation transient first.\n");
             }
         }
         else {
@@ -4529,8 +4601,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "(known noise-rectification artifact). Set a finite cohesion0 / "
                               << "max_tension.\n";
             }
-            else if (p.mat.rheol_type == MatProps::rh_viscous) {
-                std::cout << "  Compaction-flow note: pure viscous rheology -- the effective-stress "
+            else {
+                // The paired 'if' above is the rh_plastic test, so this arm is every non-plastic
+                // rheology (maxwell and elastic have no yield either; maxwell + compaction_yp_pair ships,
+                // b2d-maxwell.cfg).
+                std::cout << "  Compaction-flow note: non-plastic rheology -- the effective-stress "
                           << "shift and the hydrofracture pf cap are INACTIVE by design (no "
                           << "yield); overpressure is regulated by the compaction response.\n";
             }
