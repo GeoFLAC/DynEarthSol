@@ -212,6 +212,9 @@ fresh-restart-cmp:
 #      changed with zero gate coverage. Field-compare pins also freeze dt/nsub implicitly
 #      (a dt_compaction change shifts the substep sizes and the fields drift).
 #   6. Skempton undrained response (cf-skem below)
+#   7. Reservoir base inflow (test-cf-basefeed-tiny): the ONLY case with
+#      fix_bottom_porosity = yes. That branch evaluates the permeability law on its own
+#      line, so before this case a change to it passed the whole gate unseen.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -228,6 +231,8 @@ cf-t0-run:
 	${MAKE} cmp CASE=test-cf-fs-tiny.cfg
 	${MAKE} cmp CASE=test-cf-und-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-f4-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-basefeed-tiny.cfg FRAME=2
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

@@ -2240,20 +2240,15 @@ double compute_dt(const Param& param, Variables& var)
             visc_h2 = std::min(visc_h2, h2_eta);
         }
 
-        // Compute dt_cf: explicit stability limit for the compaction flow (McKenzie) pore-pressure
-        // diffusion in evolve_pore_pressure (dPf/dt = -div(q)/S_f + ...). That term is a diffusion
-        // with hydraulic diffusivity D_h = (k/eta_f)/S_f. Forward-Euler is stable only for
-        // dt <= 0.5*h^2/D_h. The CFL follows THE SCHEME's storage, per fluid-equation mode
-        // (Stage 2): the pair's P_e is pf-independent, so its pf diffusion runs at the RAW
-        // D = k/(eta_f*S_pair) while dvol is frozen through the subcycle -- consolidation
-        // damping only enters on the mechanical step, so the small constant-strain S_pair
-        // (hence 13-40x more subcycles at physical K than the pre-Stage-2 coefficient) is
-        // the honest bound. Legacy mode uses its own equation's S_sigma. Without this the
-        // stiff-rock Maxwell dt overshoots D_h by ~100x and pf blows up. Only k>0 elements
-        // (phi above the percolation threshold) constrain dt.
+        // dt_cf: explicit stability limit of the pf diffusion in evolve_pore_pressure,
+        // dPf/dt = -div(q)/S_f + ..., D_h = (k/eta_f)/S_f, Forward Euler: dt <= 0.5*h^2/D_h. S_f
+        // is the storage of the scheme's own fluid row: the pair runs at the constant-strain
+        // S_pair (dvol is frozen through the subcycle), legacy mode at S_sigma. Only k > 0
+        // elements constrain dt.
         if (param.control.is_compaction_flow()) {
             const double phi = (*var.porosity)[e];
-            const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param));
+            const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param),
+                                                cf_phi_c(param));
             if (k > 0.0) {
                 // Fixed-stress split (control.compaction_fixed_stress, legacy-only): the pf mass balance
                 // carries the stabilized storage S_eff = S_f + c/K, so the diffusion CFL uses
@@ -2289,83 +2284,89 @@ double compute_dt(const Param& param, Variables& var)
                 const double D_h = (k / cf_eta_f(param)) / S_f;
                 if (D_h > 0.0)
                     dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
+            }
 
-                // Porosity-rate limit (control.compaction_dphi_frac > 0; Stage C2 prerequisite, the
-                // YPW-code rule dt = frac*phi0/max|dphi/dt| with Dphi/Dt = -div q here).
-                // Folded into dt_cf, NOT the global dt: the porosity transport runs once per
-                // pf subcycle, so the auto subcycle count enforces the per-substep cap. div q
-                // is the previous compaction-flow pass's value (compute_dt runs before the compaction-flow block) --
-                // a one-step lag, same as every other state this limiter reads.
-                if (param.control.compaction_dphi_frac > 0.0) {
-                    // C3 v3: the dilatancy demand rate is a porosity rate too -- same YPW
-                    // cap, so the per-substep in-pair increment K*B/(1+r_b) stays a small
-                    // fraction of the pair scale. One-step lag (last step's yield), like
-                    // divq; identically zero when dilatancy_porosity_coeff = 0 (bit-exact off).
-                    double adphi = std::fabs((*var.divq)[e])
-                                 + (*var.cf_dphi_pl_rate)[e];
-                    // The prescribed conversion source is a porosity rate as well. The field
-                    // is analytic (no divq-style one-step spatial lag), but the TIME gate
-                    // shares the limiter's cadence lag: compute_dt runs every
-                    // slow_updates_interval steps at the previous step's var.time, so a
-                    // gaussian_start_in_yr > 0 onset runs up to ~10 mechanical steps uncapped
-                    // (bounded by the phi clamps; input.cxx warns on delayed strong sources).
-                    // Zero when the source is off/outside its window.
-                    if (msrc.on) {
-                        double r2 = 0.0;
-                        #pragma acc loop seq
-                        for (int d = 0; d < NDIMS; ++d) {
-                            const double dx = (*var.coord_e)[e][d] - msrc.xc[d];
-                            r2 += dx * dx;
-                        }
-                        adphi += std::fabs(cf_melt_src(msrc, r2));
-                    }
-                    if (adphi > 0.0)
-                        dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
-                                          * param.ic.porosity_blob_background / adphi);
-                }
+            // The two limiters below are OUTSIDE the k > 0 test on purpose: they bound the
+            // porosity RATE and the melt-borne heat Courant number, both of which read the
+            // lagged div(q) / darcy_flux, not k. A sub-threshold element (k = 0 under
+            // mat.percolation_threshold) still RECEIVES melt, so it still needs both bounds --
+            // and it is exactly the element the one-way gate forces to accumulate.
 
-                // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): Courant
-                // bound on the heat-capacity-weighted melt advection speed
-                //   v_T = (rho_f*cp_f / rho_c_mix) * |q_e|.
-                // Bounds the once-per-MECHANICAL-step temperature update, so it clamps
-                // the GLOBAL dt (non-subcyclable, same class as dt_diffusion). A guard
-                // rail -- non-binding in every current regime (~30 yr vs mechanical
-                // ~0.01 yr at chimney vigor). q_e = nodal-average darcy_flux (lagged one
-                // step, like divq above).
-                if (param.control.compaction_thermal_advection) {
-                    double q2 = 0.0;
+            // Porosity-rate limit (control.compaction_dphi_frac > 0; Stage C2 prerequisite, the
+            // YPW-code rule dt = frac*phi0/max|dphi/dt| with Dphi/Dt = -div q here).
+            // Folded into dt_cf, NOT the global dt: the porosity transport runs once per
+            // pf subcycle, so the auto subcycle count enforces the per-substep cap. div q
+            // is the previous compaction-flow pass's value (compute_dt runs before the compaction-flow block) --
+            // a one-step lag, same as every other state this limiter reads.
+            if (param.control.compaction_dphi_frac > 0.0) {
+                // C3 v3: the dilatancy demand rate is a porosity rate too -- same YPW
+                // cap, so the per-substep in-pair increment K*B/(1+r_b) stays a small
+                // fraction of the pair scale. One-step lag (last step's yield), like
+                // divq; identically zero when dilatancy_porosity_coeff = 0 (bit-exact off).
+                double adphi = std::fabs((*var.divq)[e])
+                             + (*var.cf_dphi_pl_rate)[e];
+                // The prescribed conversion source is a porosity rate as well. The field
+                // is analytic (no divq-style one-step spatial lag), but the TIME gate
+                // shares the limiter's cadence lag: compute_dt runs every
+                // slow_updates_interval steps at the previous step's var.time, so a
+                // gaussian_start_in_yr > 0 onset runs up to ~10 mechanical steps uncapped
+                // (bounded by the phi clamps; input.cxx warns on delayed strong sources).
+                // Zero when the source is off/outside its window.
+                if (msrc.on) {
+                    double r2 = 0.0;
                     #pragma acc loop seq
                     for (int d = 0; d < NDIMS; ++d) {
-                        double qd = 0.0;
-                        for (int i = 0; i < NODES_PER_ELEM; ++i)
-                            qd += (*var.darcy_flux)[(*var.connectivity)[e][i]][d];
-                        qd /= NODES_PER_ELEM;
-                        q2 += qd * qd;
+                        const double dx = (*var.coord_e)[e][d] - msrc.xc[d];
+                        r2 += dx * dx;
                     }
-                    const double v_T = cf_rho_f(param) * cf_cp_f(param)
-                                     * std::sqrt(q2) / var.mat->rhocp_mix(e);
-                    if (v_T > 0.0)
-                        dt_tadv = std::min(dt_tadv, 0.5 * minh / v_T);
+                    adphi += std::fabs(cf_melt_src(msrc, r2));
                 }
-
-                // Poroelastic-coupling stability limit (INCREMENTAL rheologies only; the pure
-                // viscous branch takes P_s from ref_pressure, so its stress never feeds pf).
-                // The operator-split closes a once-per-MECHANICAL-step feedback loop:
-                //   div(q) --(eigenstrain dv_fluid = -divq*dt, x K in the stress update)-->
-                //   mean stress --(P_s -> pf_target, implicit relax r/(1+r))--> pf
-                //   --(Darcy, ~k/(eta_f h^2) per Pa)--> div(q).
-                // Per-step gain g = [K*k/(eta_f h^2)] * dt * min(1, dt/tau), tau = S_f*zeta.
-                // With g > 1 the loop doubles-or-worse each step regardless of the pf-diffusion
-                // CFL or subcycling (the eigenstrain is applied once per mechanical step) --
-                // observed as ~50x/step divq growth on the maxwell De->0 cfg with the viscous-
-                // penalty K = 1e13. Enforce g <= CF_PE_GAIN by clamping the GLOBAL dt (this
-                // limit is NOT subcyclable, unlike dt_cf).
-                // dt_cf_pe RETIRED (Tier-1 Stage 5): its arming condition
-                // (!ps_from_ref && !yp_pair) became unreachable when ps_from_ref was
-                // derived as !yp_pair (the 2026-07-29 knob retirement). The variable and
-                // its printout slots are kept so the dt-limiter dump format (and its
-                // parsers) stay stable; it is always DBL_MAX now.
+                if (adphi > 0.0)
+                    dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
+                                      * param.ic.porosity_blob_background / adphi);
             }
+
+            // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): Courant
+            // bound on the heat-capacity-weighted melt advection speed
+            //   v_T = (rho_f*cp_f / rho_c_mix) * |q_e|.
+            // Bounds the once-per-MECHANICAL-step temperature update, so it clamps
+            // the GLOBAL dt (non-subcyclable, same class as dt_diffusion). A guard
+            // rail -- non-binding in every current regime (~30 yr vs mechanical
+            // ~0.01 yr at chimney vigor). q_e = nodal-average darcy_flux (lagged one
+            // step, like divq above).
+            if (param.control.compaction_thermal_advection) {
+                double q2 = 0.0;
+                #pragma acc loop seq
+                for (int d = 0; d < NDIMS; ++d) {
+                    double qd = 0.0;
+                    for (int i = 0; i < NODES_PER_ELEM; ++i)
+                        qd += (*var.darcy_flux)[(*var.connectivity)[e][i]][d];
+                    qd /= NODES_PER_ELEM;
+                    q2 += qd * qd;
+                }
+                const double v_T = cf_rho_f(param) * cf_cp_f(param)
+                                 * std::sqrt(q2) / var.mat->rhocp_mix(e);
+                if (v_T > 0.0)
+                    dt_tadv = std::min(dt_tadv, 0.5 * minh / v_T);
+            }
+
+            // Poroelastic-coupling stability limit (INCREMENTAL rheologies only; the pure
+            // viscous branch takes P_s from ref_pressure, so its stress never feeds pf).
+            // The operator-split closes a once-per-MECHANICAL-step feedback loop:
+            //   div(q) --(eigenstrain dv_fluid = -divq*dt, x K in the stress update)-->
+            //   mean stress --(P_s -> pf_target, implicit relax r/(1+r))--> pf
+            //   --(Darcy, ~k/(eta_f h^2) per Pa)--> div(q).
+            // Per-step gain g = [K*k/(eta_f h^2)] * dt * min(1, dt/tau), tau = S_f*zeta.
+            // With g > 1 the loop doubles-or-worse each step regardless of the pf-diffusion
+            // CFL or subcycling (the eigenstrain is applied once per mechanical step) --
+            // observed as ~50x/step divq growth on the maxwell De->0 cfg with the viscous-
+            // penalty K = 1e13. Enforce g <= CF_PE_GAIN by clamping the GLOBAL dt (this
+            // limit is NOT subcyclable, unlike dt_cf).
+            // dt_cf_pe RETIRED (Tier-1 Stage 5): its arming condition
+            // (!ps_from_ref && !yp_pair) became unreachable when ps_from_ref was
+            // derived as !yp_pair (the 2026-07-29 knob retirement). The variable and
+            // its printout slots are kept so the dt-limiter dump format (and its
+            // parsers) stay stable; it is always DBL_MAX now.
         }
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);

@@ -89,6 +89,10 @@ def read_data(des, frame):
         stuff.vs_x = np.array(vel_s[:,0])
         stuff.vs_z = np.array(vel_s[:,-1])
         stuff.pf = des.read_field(frame, 'fluid pressure')
+        # The transported porosity itself. Without it a change confined to melt
+        # transport -- moving phi only where k = 0, hence leaving q, v_d and pf
+        # untouched -- compares BIT-EXACT on every other field.
+        stuff.phi = des.read_field(frame, 'melt fraction')
     except KeyError:
         # No compaction flow fields; fill with zeros for comparison
         stuff.vd_x = np.zeros_like(stuff.vx)
@@ -96,6 +100,7 @@ def read_data(des, frame):
         stuff.vs_x = np.zeros_like(stuff.vx)
         stuff.vs_z = np.zeros_like(stuff.vz)
         stuff.pf = np.zeros_like(stuff.pls)
+        stuff.phi = np.zeros_like(stuff.pls)
 
     # NMD sub-patch drift (control.nmd_stab_modulus): flag-gated, and INDEPENDENT of
     # compaction flow, so it is read outside the block above. It is now carried across a
@@ -206,6 +211,7 @@ def compare(old, new):
             (old.srI,    new.srI,    'S. rate I'),
             (old.srII,   new.srII,   'S. rate II'),
             (old.pf,     new.pf,     'P.Fluid elem'),
+            (old.phi,    new.phi,    'Porosity'),
             (old.vdrift, new.vdrift, 'NMDvol drift'),
             (old.phi_base, new.phi_base, 'phi baseline'),
             (old.visc,   new.visc,   'Viscosity'),

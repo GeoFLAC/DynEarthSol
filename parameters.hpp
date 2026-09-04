@@ -1019,6 +1019,7 @@ struct Mat {
     double_vec permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
+    double_vec percolation_threshold;   // phi_c: at or below it the pore fluid is disconnected
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
     // MatProps reads entry 0 of these two in every run (melt_rho, cf_cp_f); the initializers are

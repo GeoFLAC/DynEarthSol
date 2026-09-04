@@ -1169,7 +1169,7 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
 struct DcTargetCtx {
     bool on = false;
     double n_dc = 0.0, h_floor = 0.0;
-    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0;
+    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0, phi_c = 0.0;
     bool decomp = false;
     double dw_invR = 1.0, dw_lam = 0.0;
     double h_scale = 1.0;   // budget-guard relaxation (var.mmg_metric_scale, >= 1)
@@ -1188,6 +1188,7 @@ static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
     c.perm0   = cf_perm0(param);
     c.n_perm  = cf_n_perm(param);
     c.phi_min = param.mat.porosity_min;
+    c.phi_c   = cf_phi_c(param);
     c.h_scale = var.mmg_metric_scale;
     c.decomp  = param.mat.decompaction_weakening > 1.0;
     if (c.decomp) {
@@ -1207,11 +1208,11 @@ static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
 static double dc_elem(const DcTargetCtx &c, const Variables &var, int e)
 {
     // NOTE: the phi floor keeps the drained band constrained ONLY while
-    // CF_PHI_PERCOLATION < porosity_min (today the threshold is 0). If the percolation
-    // threshold is ever raised above the phi floor, k(phi_min) = 0 silently drops the
-    // band's constraint -- revisit this floor then (compaction_flow.hpp, cf_delta_c note).
+    // percolation_threshold < porosity_min: at or above the floor, k(phi_min) = 0 silently
+    // drops the band's constraint. input.cxx errors on that combination when the metric
+    // is armed (mmg_dc_nodes > 0), which is what keeps this floor meaningful.
     const double phi = std::max((*var.porosity)[e], c.phi_min);
-    const double k = cf_permeability(phi, c.perm0, c.n_perm);
+    const double k = cf_permeability(phi, c.perm0, c.n_perm, c.phi_c);
     const double zeta = (*var.zeta)[e];
     if (k <= 0.0 || zeta <= 0.0) return 0.0;
     double g_eff = 1.0;

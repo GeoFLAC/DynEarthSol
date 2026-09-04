@@ -115,7 +115,14 @@ CfDeltaCBg cf_delta_c_bg(const Param& param, double eta_s_resolved)
         return out;
     }
     const double zeta = (out.rz_m + out.c_dev) * out.eta_bg;
-    out.perm = cf_perm0(param) * std::pow(phi0, cf_n_perm(param));
+    // Same law as cf_permeability (percolation threshold included), kept on std::pow: the
+    // helper's n_perm = 3 fast path differs from pow(phi, 3.0) by 1 ulp at some phi0, and this
+    // value seeds the RK4 solitary wave, which amplifies that ulp to ~1e-12 in velocity (no
+    // bit-identity). Startup only. A TWIN of cf_permeability and of the reservoir-base influx in
+    // compute_darcy_flux: change the law in all three or none.
+    out.perm = cf_perm0(param)
+             * std::pow(std::max(phi0 - cf_phi_c(param), 0.0),
+                        cf_n_perm(param));
     out.delta_c = std::sqrt(zeta * out.perm / cf_eta_f(param));
     return out;
 }
@@ -137,12 +144,13 @@ double background_compaction_length(const Param& param)
 // Per the 1-D prototype (TwoPhaseFlowModel.py:288):
 //     q = -(k/eta_f) * (dP_f/dz + rho_f * g)            [z up; q == 0 at hydrostatic]
 // Generalised to NDIMS via the head form psi = P_f + rho_f*g*z (rho_f constant), so
-//     q = -(k/eta_f) * grad(psi),     k(phi) = perm0 * phi^n_perm.
+//     q = -(k/eta_f) * grad(psi),     k(phi) = perm0 * max(phi - phi_c, 0)^n_perm.
 //
-// Staggered discretisation (see the detailed (1a)/(1b)/(2)/(3) comments in the body):
-//   (1) form the flux-potential RESIDUAL psi_e = fluid_pressure - ref_pressure_e ON ELEMENTS
-//       (ref_pressure_e = the analytic lithostat evaluated at topo.zeff(centroid)), so only the
-//       small residual passes through the non-consistent lumped projection,
+// The head form is exact for linear elements (rho_f constant) and gives q == 0 at the hydrostatic
+// IC. Staggered discretisation (the (1a)/(1b)/(2)/(3) comments in the body):
+//   (1a) form the flux-potential RESIDUAL psi_e = fluid_pressure - ref_pressure_e ON ELEMENTS
+//        (ref_pressure_e = var.surf_ref->pressure(centroid), water included), so only the
+//        small residual passes through the non-consistent lumped projection,
 //   (1b) project the residual to nodes (lumped support average) and add the analytic reference
 //        psi_ref = var.surf_ref->pressure(node) + rho_f g z back EXACTLY at each node,
 //   (2) per element, grad(psi) from the linear shape functions of psi_n -> element flux VECTOR q_e,
@@ -160,6 +168,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     const double g      = param.control.gravity;
     const double perm0  = cf_perm0(param);
     const double n_perm = cf_n_perm(param);
+    const double phi_c  = cf_phi_c(param);
     const double eta_f  = cf_eta_f(param);
     const double rho_f  = cf_rho_f(param);
 
@@ -239,11 +248,11 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // responds to both the lateral (q_x, q_y) and vertical (q_z) pore-pressure gradient + buoyancy.
     // The segregation velocity v_d = q/phi is formed in the fused nodal pass below.
     #pragma omp parallel for default(none) \
-        shared(var, psi_n, q_e, perm0, coeff_smooth, eta_f, n_perm)
+        shared(var, psi_n, q_e, perm0, coeff_smooth, eta_f, n_perm, phi_c)
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         const double phi_smooth = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
-        const double kmu = cf_permeability(phi_smooth, perm0, n_perm) / eta_f;
+        const double kmu = cf_permeability(phi_smooth, perm0, n_perm, phi_c) / eta_f;
 
         ArrayAccessor q = q_e[e];
         const std::size_t sb = std::size_t(e) * NDIMS * NODES_PER_ELEM;
@@ -284,7 +293,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     const double drho_g_fb = base_inflow
         ? (param.mat.rho0[param.mat.mattype_ref] - rho_f) * g : 0.0;
     #pragma omp parallel for default(none) \
-        shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, eta_f)
+        shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, phi_c, eta_f)
     for (int n = 0; n < var.nnode; ++n) {
         double qsum[NDIMS] = {0.0};
         double vd_sum[NDIMS] = {0.0};
@@ -311,7 +320,13 @@ void compute_darcy_flux(const Param& param, const Variables& var,
         if (base_inflow && ((*var.bcflag)[n] & BOUNDZ0)) {
             const double phin = (*var.phi_n)[n];          // pre-update value
             const double eff  = (phin > 0.0) ? phin : 0.0;
-            qn[NDIMS-1] = (perm0 / eta_f) * std::pow(eff, n_perm) * drho_g_fb;
+            // Same law as cf_permeability, kept on std::pow for the same reason as
+            // cf_delta_c_bg: the helper's n_perm = 3 fast path differs from pow(phi, 3.0)
+            // by 1 ulp at some phi, and this BC is an absolute flux, not a residual. Boundary
+            // nodes only, so the pow cost the fast path exists to avoid is irrelevant.
+            // The SECOND twin of the law -- change it in all three places or none.
+            qn[NDIMS-1] = (perm0 / eta_f)
+                        * std::pow(std::max(eff - phi_c, 0.0), n_perm) * drho_g_fb;
         }
         ArrayAccessor vd_node = vel_d[n];
         for (int d = 0; d < NDIMS; ++d)
@@ -397,6 +412,13 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     PROFILE_RANGE(__FUNCTION__);
     const double phi_min = param.mat.porosity_min;
     const double phi_max = param.mat.porosity_max;
+    // ONE-WAY (percolation) gate, folded into the same lower clip as the phi_min bound: an
+    // element at or below the percolation threshold holds DISCONNECTED melt, so it may only
+    // GAIN melt, never release it. k(phi) already returns 0 there, which stops it DRIVING any
+    // flux; this stops a percolating NEIGHBOUR's projected nodal flux from draining it (the
+    // lumped q projection spreads a neighbour's gradient across the shared nodes, so div(q) > 0
+    // is reachable in an element whose own k is 0). Both halves are needed for "in, not out".
+    const double phi_out_floor = std::max(phi_min, cf_phi_c(param));
 
 
     // (2) element divergence of q (Pass A): div(q) = grad . q from the linear shape functions, with
@@ -406,7 +428,7 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // domain source/sink that used to be silently booked as "outflux". Both sums are captured
     // here per (sub)step and integrated into budget slots [9]/[8] by update_porosity.
     double divq_raw_sum = 0.0, divq_clip_sum = 0.0;
-    #pragma omp parallel for default(none) shared(var, phi_min, phi_max) \
+    #pragma omp parallel for default(none) shared(var, phi_out_floor, phi_max) \
         reduction(+:divq_raw_sum, divq_clip_sum)
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
@@ -437,9 +459,10 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
         // Porosity-bound flux limiter (prototype TwoPhaseFlowModel.py:300-305). Since
         // dphi/dt = (1-phi)*div(v_s) = -(1-phi)*div(q), a cell already at a porosity bound must not
         // be driven further out of [phi_min, phi_max]: a SATURATED cell (phi>=phi_max) admits only
-        // div(q)>=0 (melt may leave, not pile up) and a DEPLETED cell (phi<=phi_min) only div(q)<=0.
+        // div(q)>=0 (melt may leave, not pile up) and a DEPLETED cell (phi<=phi_out_floor) only
+        // div(q)<=0. phi_out_floor is max(phi_min, phi_c) -- see the percolation note above.
         if (phi >= phi_max && divq < 0.0) divq = 0.0;
-        if (phi <= phi_min && divq > 0.0) divq = 0.0;
+        if (phi <= phi_out_floor && divq > 0.0) divq = 0.0;
 
         divq_raw_sum  += divq_raw * vol;
         divq_clip_sum += (divq - divq_raw) * vol;
@@ -465,6 +488,34 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // combined operator effect at front/h ~ 30.
     if (param.control.compaction_divq_smooth)
         smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
+
+    // Re-apply the PERCOLATION half of the lower clip on the SMOOTHED field. The smoother is a
+    // neighbour average, so it hands a gated element a positive div(q) borrowed from percolating
+    // neighbours -- and the smoothed array is the one update_porosity and evolve_pore_pressure
+    // actually read, so clipping only the raw field leaves the one-way guarantee ~87% defeated
+    // (measured: 8.12 -> 7.02 of 23357 m^2 escaping sub-threshold rock, vs 0 with this pass).
+    // Only the percolation half is re-applied: the phi_min half already has a backstop (the phi
+    // clamp in update_porosity, booked to budget slot [2]), and re-clipping it would break
+    // bit-identity with every pre-threshold baseline. The gate at phi_out_floor > phi_min is what
+    // keeps percolation_threshold = 0 bit-exact.
+    // LIMITATION: this reintroduces a div(q) discontinuity at the threshold contour that the
+    // smoother had removed -- the hard one-way constraint is chosen over spectral smoothness there.
+    if (phi_out_floor > phi_min) {
+        double post_clip_sum = 0.0;
+        #pragma omp parallel for default(none) shared(var, phi_out_floor) \
+            reduction(+:post_clip_sum)
+        for (int e = 0; e < var.nelem; ++e) {
+            const double dq = (*var.divq)[e];
+            if ((*var.porosity)[e] <= phi_out_floor && dq > 0.0) {
+                post_clip_sum -= dq * (*var.volume)[e];
+                (*var.divq)[e] = 0.0;
+            }
+        }
+        // Same ledger as the pre-smoothing clip (removed outflux is negative), so the
+        // [4] == [9] + [8] closure identity survives: the smoother is conservative, so
+        // sum(divq*vol) after smoothing still equals the clipped pre-smoothing sum.
+        (*var.cf_divq_flux)[1] += post_clip_sum;
+    }
 
     // Top-surface handling history: zeroing top-row div(q) here (to protect the unconfined surface
     // solid from the eigenstrain) breaks sum(div(q)*vol)=0 and leaks melt; a volume-weighted
@@ -1692,6 +1743,17 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // stability. NOTE: this is a 2nd-order diffusion (less scale-selective than the old biharmonic),
     // so it also smooths the ~3-cell wave a little -- keep kappa small (long diffusion time) so the
     // wave is preserved.
+    // The percolation gate (mat.percolation_threshold) applies here too: this diffusion is a
+    // second, default-ON path by which a sub-threshold element loses melt -- (S(phi) - phi) is
+    // negative wherever its neighbourhood is poorer, and the conservation shift can push it
+    // down again. A gated element may still GAIN from diffusion (melt arriving is exactly what
+    // the one-way contract permits), so the constraint is no-decrease, not skip. Gated elements
+    // are also excluded from the shift and from Vsum, so the redistribution lands only on
+    // elements allowed to give melt up and total melt is still conserved exactly.
+    // Armed only when phi_c > phi_min, which is what keeps percolation_threshold = 0 bit-exact
+    // (at phi_c = 0 the gate set would be phi <= phi_min, which used to diffuse freely).
+    const double phi_gate = std::max(phi_min, cf_phi_c(param));
+    const bool   gate_on  = phi_gate > phi_min;
     if (kappa > 0.0) {
         double_vec s1(porosity);
         smooth_elem_field(var, s1, *var.ntmp, *var.etmp);   // s1 = S(phi) (neighbor average)
@@ -1699,22 +1761,40 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         if (r > 1.0) r = 1.0;                               // explicit-diffusion stability
         double dM = 0.0, Vsum = 0.0;
         #pragma omp parallel for default(none) \
-            shared(var, porosity, s1, r, phi_min, phi_max) reduction(+:dM, Vsum)
+            shared(var, porosity, s1, r, phi_min, phi_max, phi_gate, gate_on) \
+            reduction(+:dM, Vsum)
         for (int e = 0; e < var.nelem; ++e) {
             if ((*var.is_top_elem)[e]) continue;            // keep the top-row pin
             const double vol = (*var.volume)[e];
-            double newphi = porosity[e] + r * (s1[e] - porosity[e]);  // += kappa*dt*(S-I)phi
+            const double old = porosity[e];
+            double newphi = old + r * (s1[e] - old);        // += kappa*dt*(S-I)phi
             if (newphi < phi_min) newphi = phi_min;
             if (newphi > phi_max) newphi = phi_max;
-            dM   += (newphi - porosity[e]) * vol;
-            Vsum += vol;
+            const bool gated = gate_on && old <= phi_gate;
+            if (gated && newphi < old) newphi = old;         // one-way: may gain, never lose
+            dM += (newphi - old) * vol;
+            if (!gated) Vsum += vol;                         // only ungated elements are shifted
             porosity[e] = newphi;
+            // Hand the gated mask to the shift loop through s1, which is dead from here on.
+            // The shift loop MUST use this and not re-test porosity: phi has just been
+            // modified, so an element that crossed phi_gate during the diffusion would be
+            // counted in Vsum here and skipped there (or the reverse), breaking conservation.
+            s1[e] = gated ? 1.0 : 0.0;
         }
         if (Vsum > 0.0) {                                   // exact melt conservation
             const double shift = -dM / Vsum;
-            #pragma omp parallel for default(none) shared(var, porosity, shift)
-            for (int e = 0; e < var.nelem; ++e)
-                if (!(*var.is_top_elem)[e]) porosity[e] += shift;
+            #pragma omp parallel for default(none) shared(var, porosity, shift, s1)
+            for (int e = 0; e < var.nelem; ++e) {
+                if ((*var.is_top_elem)[e]) continue;
+                if (s1[e] != 0.0) continue;                  // gated (mask set above)
+                porosity[e] += shift;
+            }
+        }
+        else if (dM != 0.0) {
+            // Every non-top element is gated, so nothing may give melt up and dM cannot be
+            // compensated. Book it in the clamp ledger (slot [2], negative = created) rather
+            // than letting it drift out of the budget silently.
+            (*var.cf_budget)[LED_CLAMPED] -= dM;
         }
     }
 }

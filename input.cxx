@@ -596,19 +596,14 @@ static void declare_parameters(opt::Registry &cfg,
          "over ~3 kyr (compaction-flow remesh-crossing smoke), and faster fires let the kicks compound. Keep "
          "it at or above the healing time of your setup. Must be >= 0.\n")
         ("mesh.mmg_dc_nodes", opt::value<double>(&p.mesh.mmg_dc_nodes)->default_value(0.0),
-         "delta_c-legality mesh refinement (control.porosity_evolution_option = 3): keep at least "
-         "this many elements per LOCAL compaction-flow compaction length delta_c = "
-         "sqrt(k(phi)*zeta_eff/eta_f) -- the same quantity as the .compaction dc_h_min column. The MMG "
-         "metric is min-clamped to delta_c/(1.5*mmg_dc_nodes) (floored at max(2*hmin, "
-         "mmg_dc_min_size)); under-resolved percolating elements are graded SPLIT (rule R8) so "
-         "the conservative freeze cannot pin them; R5 size recovery and the metric-size trigger "
-         "see the same target (arm mmg_size_trigger_frac so legality erosion between remeshes "
-         "fires a remesh). Holds legality where delta_c collapses LOCALLY (drained surface band, "
-         "channels); a domain-wide illegal background degenerates to global refinement -- raise "
-         "mat.compaction_viscosity_ratio instead there. The maintained band is [0.75*N, 1.5*N] elements per "
-         "delta_c: recommended 6 (band [4.5, 9], never illegal); 4 parks the re-fire boundary ON "
-         "the legality floor of 3 and barely acts (measured). Literature floor 3, converged >= 8. "
-         "0 (default) = off, bit-exact.")
+         "delta_c-legality mesh refinement: keep at least N = this many elements per local "
+         "compaction length delta_c = sqrt(k(phi)*zeta_eff/eta_f) (.compaction res_dc_h_min). The "
+         "metric is min-clamped to delta_c/(1.5*N), floored as in mmg_dc_min_size; R8 splits "
+         "under-resolved elements, and R5 and the size trigger share the target (arm "
+         "mmg_size_trigger_frac). 6 recommended; below 3, the legality floor (Connolly & "
+         "Podladchikov 2007), warns; converged >= 8. Where all of the background is illegal "
+         "raise mat.compaction_viscosity_ratio instead. Requires control.porosity_evolution_option = 3 and mat.porosity_min "
+         "> mat.percolation_threshold. 0 (default) = off.")
         ("mesh.mmg_dc_min_size", opt::value<double>(&p.mesh.mmg_dc_min_size)->default_value(0.0),
          "Floor [m] on the delta_c target size of mmg_dc_nodes (a cost guard). The target floor "
          "is max(2*hmin, the MMG metric floor (see mmg_remesh_defensive_tiny_ratio), this "
@@ -2048,7 +2043,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Legacy alias for ic.porosity_by_mattype.")
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law, 3 the compaction flow "
-         "law k = hydraulic_perm*phi^permeability_exponent. "
+         "law k = hydraulic_perm*max(phi - percolation_threshold, 0)^permeability_exponent. "
          "Models 1 and 2 require evolving porosity (control.porosity_evolution_option 1 or 2) and use "
          "the porosity field under option 1 and structural porosity under option 2; model 3 "
          "is the law of porosity option 3 (compaction-flow melt transport), which requires it.")
@@ -2058,6 +2053,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Evaluate each material at the transport porosity before taking the harmonic mean.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
          "Isotropic intrinsic permeability at the reference porosity (m^2). Mixed elements use the harmonic mean over their markers.")
+        ("mat.percolation_threshold", opt::list()->default_value("[0]"),
+         "Compaction-flow percolation threshold phi_c, below which melt is immobile: k = 0 at or below it "
+         "(mat.permeability_evolution_option 3); an element at or below phi_c may only gain melt "
+         "(control.compaction_facet_gate, or the routed clip); and the yield shift sigma' = sigma + "
+         "failure_pressure_coeff*pf is skipped there (Keller 2013 x_phi). Default 0 = none. The solitary-wave seeder and "
+         "magmon-speed law assume no threshold; ic.porosity_blob_background <= phi_c makes the "
+         "background immobile.")
         ("mat.dual_porosity_storage", opt::list()->default_value("[0]"),
          "Immobile matrix reservoir storage per bulk volume in 1/Pa.")
         ("mat.dual_porosity_exchange", opt::list()->default_value("[0]"),
@@ -3582,6 +3584,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.percolation_threshold", p.mat.percolation_threshold, p.mat.nmat, nmat_key, true);
         for (double exponent : p.mat.permeability_exponent)
             if (!(exponent > 0 && std::isfinite(exponent)))
                 die(EXIT_CONFIG_VALUE, "mat.permeability_exponent must be positive and finite.");
@@ -3608,6 +3611,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             one_value("mat.fluid_heat_capacity", p.mat.fluid_heat_capacity);
             one_value("mat.hydraulic_perm", p.mat.hydraulic_perm);
             one_value("mat.permeability_exponent", p.mat.permeability_exponent);
+            one_value("mat.percolation_threshold", p.mat.percolation_threshold);
         }
     }
 
@@ -3808,7 +3812,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.is_compaction_flow() ) {
             // McKenzie compaction length: delta_c = sqrt(zeta * k / eta_f), where the bulk
             // (compaction) viscosity zeta = r_zeta * eta_s * phi^-m_visc and the permeability
-            // k = perm0 * phi^n_perm, both evaluated at the background porosity phi0. The melt
+            // k = perm0 * max(phi - phi_c, 0)^n_perm, both at the background porosity phi0. The melt
             // segregation organises on the scale delta_c, so the mesh must resolve it (a few cells
             // across) or the porosity wave is under-resolved and numerically smeared / unstable.
             // Use the reference material's fixed viscosity mat.visc_fixed[mattype_ref] as eta_s,
@@ -3816,10 +3820,60 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // compaction length (matching background_compaction_length in compaction_flow.cxx and the value
             // printed at startup). Note: unlike compaction_flow.cxx, this check does NOT fall back to
             // visc_min when visc_fixed is 0.
+            // Range-check phi_c BEFORE the phi0 guards below read it, so an out-of-range
+            // value reports itself instead of surfacing as a confusing seeder error.
+            if ( cf_phi_c(p) < 0.0
+                 || cf_phi_c(p) >= p.mat.porosity_max ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.percolation_threshold must be in [0, mat.porosity_max); got ",
+                          cf_phi_c(p), " (porosity_max = ", p.mat.porosity_max,
+                          "). At or above the upper clamp no element can ever percolate and the Darcy flux "
+                          "is identically zero.");
+            }
+
             const double phi0 = p.ic.porosity_blob_background;
             if ( phi0 <= 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires ic.porosity_blob_background "
                           "> 0 (background porosity sets the compaction length); got ", phi0, ".");
+            }
+            // A background at or below the percolation threshold does not percolate: k(phi0) = 0,
+            // so the BACKGROUND compaction length delta_c_bg is 0. That is correct physics and a
+            // legitimate setup (melt mobile only where it concentrates), but two consumers need a
+            // finite delta_c_bg and would otherwise degrade SILENTLY.
+            if ( phi0 <= cf_phi_c(p) ) {
+                // The solitary-wave seeder samples the profile at xi = distance/delta_c: at delta_c
+                // = 0 the blob collapses to phi0 silently. The Gaussian option takes
+                // ic.porosity_blob_radius instead.
+                if ( p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian ) {
+                    die_error(EXIT_CONFIG_VALUE, "ic.porosity_blob_background (", phi0, ") is at or below "
+                              "mat.percolation_threshold (", cf_phi_c(p), "), so the "
+                              "background does not percolate and the solitary-wave compaction length is 0 "
+                              "-- the seeded blob would silently collapse to the background. Lower "
+                              "mat.percolation_threshold below the background porosity, or set "
+                              "ic.porosity_blob_gaussian = yes (its width comes from ic.porosity_blob_radius).");
+                }
+                // The decompaction sigmoid width lam = lambda*|drho|*g*delta_c_bg collapses to 0,
+                // making the switch a Heaviside -- the same failure the drho guard below rejects.
+                if ( p.mat.decompaction_weakening > 1.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.decompaction_weakening > 1 with ic.porosity_blob_background (",
+                              phi0, ") at or below mat.percolation_threshold (", cf_phi_c(p),
+                              ") -- the sigmoid width lam ~ delta_c_bg collapses to 0, making the "
+                              "decompaction switch a Heaviside.");
+                }
+            }
+            // Below that hard edge the degradation is continuous: delta_c_bg ~ max(phi0 - phi_c,
+            // 0)^(n_perm/2) (phi_c = 0.028 at phi0 = 0.03 shrinks the seeded wave ~58x). The seeder
+            // and the magmon banner assume k ~ phi^n with no threshold: report the shrink factor
+            // and let the resolution warning below judge it.
+            if ( cf_phi_c(p) > 0.0 && phi0 > cf_phi_c(p)
+                 && p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian ) {
+                const double shrink = std::pow(phi0 / (phi0 - cf_phi_c(p)),
+                                               0.5 * cf_n_perm(p));
+                std::cerr << "Warning: mat.percolation_threshold = " << cf_phi_c(p)
+                          << " with ic.porosity_blob_background = " << phi0 << " shrinks the seeded "
+                          << "solitary wave by " << shrink << "x -- the RK4 seed shape and the "
+                          << "magmon speed printed below assume k ~ phi^n with no threshold and "
+                          << "are quantitatively wrong here. Use ic.porosity_blob_gaussian = yes for "
+                          << "a threshold-independent seed width.\n";
             }
             // A seed with peak porosity >= 1 is unphysical for any coupling, and the pair's
             // finite-phi0 eigenvalue quadrature is singular there ((1-phi0*x)^-2 weights).
@@ -3899,16 +3953,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // dc_elem), so a floor AT the percolation threshold gives k = 0 and silently
             // drops the drained band's constraint. Only the two armed together are a bug.
             if ( p.mesh.mmg_dc_nodes > 0.0
-                 && p.mat.porosity_min <= CF_PHI_PERCOLATION ) {
-                std::cerr << "Error: mesh.mmg_dc_nodes requires mat.porosity_min > "
-                          << CF_PHI_PERCOLATION << " (the permeability percolation "
-                          << "threshold): at or below it k(phi_min) = 0 and the delta_c "
-                          << "metric loses the drained band.\n";
-                die(EXIT_CONFIG_VALUE);
+                 && p.mat.porosity_min <= cf_phi_c(p) ) {
+                die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_nodes requires mat.porosity_min > ",
+                          cf_phi_c(p), " (mat.percolation_threshold, the permeability "
+                          "percolation threshold): at or below it k(phi_min) = 0 and the delta_c metric "
+                          "loses the drained band.");
             }
-            // R2-13 guard extended to compaction_undrained (reviewer MINOR): its Biot modulus
-            // M = 1/S_pair diverges at the phi floor exactly like the pair's storage
-            // does (T2X-10 moved it to the physical constant-strain form).
+            // The same floor guard for compaction_undrained: its Biot modulus M = 1/S_pair diverges at the
+            // phi floor like the pair storage.
             if ( p.control.compaction_undrained && p.mat.porosity_min <= 0.0
                  && vm.defaulted("mat.porosity_min") ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained with mat.porosity_min left at its default 0 "

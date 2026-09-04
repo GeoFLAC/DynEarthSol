@@ -20,10 +20,6 @@
 // two callers (input.cxx validation, background_compaction_length) run where only Param exists.
 // Element-indexed EFFECTIVE properties (mixture rho, melt-weakened visc) live in MatProps.
 
-// Percolation threshold phi_c for the permeability law (single definition; was duplicated in
-// compute_darcy_flux and compute_dt with "must match" comments).
-constexpr double CF_PHI_PERCOLATION = 0.0;
-
 // Source of the solid pressure P_s that the FLUID coupling reads (pf_target, P_c clamp,
 // hydrofracture cap threshold): the analytic ref_pressure LITHOSTAT vs -tr(sigma)/NDIMS.
 // NO LONGER A USER KNOB (2026-07-29 retirement; Tier-1 Stage 5 doc fix): input.cxx DERIVES
@@ -70,14 +66,22 @@ inline double cf_cp_f(const Param& p)   { return p.mat.fluid_heat_capacity[0]; }
 inline double cf_perm0(const Param& p)  { return p.mat.hydraulic_perm[0]; }
 #pragma acc routine seq
 inline double cf_n_perm(const Param& p) { return p.mat.permeability_exponent[0]; }
-
-// Permeability k(phi) = perm0 * max(phi - phi_c, 0)^n_perm. Cubic fast path: n_perm = 3 is the
-// standard (and hot) case; pow with a double exponent is ~20x the cost of two multiplies and
-// this runs per element per (sub)step. Returns 0 at/below the percolation threshold.
 #pragma acc routine seq
-inline double cf_permeability(double phi, double perm0, double n_perm)
+inline double cf_phi_c(const Param& p)  { return p.mat.percolation_threshold[0]; }
+
+// Permeability k(phi) = perm0 * max(phi - phi_c, 0)^n_perm, phi_c = mat.percolation_threshold.
+// Cubic fast path: n_perm = 3 is the standard (and hot) case; pow with a double exponent is
+// ~20x the cost of two multiplies and this runs per element per (sub)step. Returns 0 at/below
+// the percolation threshold, where the melt is disconnected and cannot drive Darcy flux; the
+// conjugate one-way gate that also forbids such an element to LOSE melt lives in compute_divq.
+// Every element-loop evaluation goes through here; an inline perm0*pow(phi, n) ignores
+// phi_c. TWO deliberate twins keep std::pow for bit-identity with the pre-threshold
+// baselines (the cubic fast path differs from pow by 1 ulp): cf_delta_c_bg and the
+// reservoir base-inflow BC in compute_darcy_flux. Change the law in all three or none.
+#pragma acc routine seq
+inline double cf_permeability(double phi, double perm0, double n_perm, double phi_c)
 {
-    double eff_phi = phi - CF_PHI_PERCOLATION;
+    double eff_phi = phi - phi_c;
     if (eff_phi <= 0.0) return 0.0;
     const double kphi = (n_perm == 3.0) ? eff_phi * eff_phi * eff_phi
                                         : std::pow(eff_phi, n_perm);
@@ -344,30 +348,10 @@ inline double cf_magmon_speed_pair(double A, double n_perm, double m_visc, doubl
 // --------------------------------------------------------------------------------------------
 
 // Compaction flow (McKenzie compaction) flow.
-//
-// Step 2: the Darcy segregation flux only. Given the element-centered pore pressure
-// (var.fluid_pressure) and porosity phi (= var.porosity), compute the buoyancy-driven
-// Darcy flux on a staggered grid (pf on elements, projected to nodes; flux back on
-// elements), matching the 1-D prototype TwoPhaseFlowModel.py:
-//
-//     q = -(k/eta_f) * (grad(P_f) + rho_f * g * z_hat)        (prototype line 288)
-//
-// implemented in the equivalent head form q = -(k/eta_f) * grad(psi), psi = P_f + rho_f*g*z,
-// which is exact for linear elements (rho_f constant) and gives q == 0 at the hydrostatic IC.
-// k(phi) = hydraulic_perm * phi^permeability_exponent (prototype get_permeability). q is a VECTOR (NDIMS
-// components) driven by both the lateral and vertical pore-pressure gradient plus buoyancy;
-// the full nodal vector is stored in darcy_flux. The Darcy (segregation) velocity
-// vel_d = q / phi (intrinsic pore-fluid velocity, prototype vel_d) is also produced.
-//
-// compute_darcy_flux itself is read-only w.r.t. the mechanical solver (it writes only the
-// diagnostic segregation fields darcy_flux/vel_d). But the compaction flow-flow flag as a whole DOES
-// change the momentum balance: with porosity_evolution_option = 3 enabled, update_force (fields.cxx)
-// assembles the effective mixture stress sm = (1-phi)*sigma - phi*Pf*I plus the (1-phi)*
-// compaction-resistance term, and the solver advances the solid velocity vel_s (see
-// compute_solid_velocity / adjust_mixture_velocity). The porosity evolution, pore-pressure
-// relaxation, mixture-stress coupling and velocity split once deferred to "later steps" are now
-// all implemented (evolve_pore_pressure, update_porosity, compute_solid_velocity,
-// adjust_mixture_velocity below). Flag-off and flag-on mechanics are therefore NOT identical.
+
+// The Darcy segregation flux q = -(k/eta_f) * grad(P_f + rho_f*g*z) at the nodes (darcy_flux) and
+// the segregation velocity vel_d = q/phi. Writes these two fields and var.phi_n (the nodal phi
+// that the vel_s split reads).
 void compute_darcy_flux(const Param& param, const Variables& var,
                         array_t& darcy_flux, array_t& vel_d);
 // Per element: the compaction viscosity zeta, the Maxwell-relaxed compaction pressure P_c (which
