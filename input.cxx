@@ -1729,19 +1729,25 @@ static void declare_parameters(opt::Registry &cfg,
          "(12-19 MPa on that example).")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
-         "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law. "
+         "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law, 3 power law above mat.percolation_threshold. "
          "Models 1 and 2 require evolving porosity. Both use the porosity field under "
-         "porosity_evolution_option=1 and structural porosity under option 2.")
+         "porosity_evolution_option=1 and structural porosity under option 2. "
+         "Model 3 and compaction flow (control.porosity_evolution_option=3) require each other.")
         ("mat.reference_porosity", opt::list()->default_value("[]"),
          "Measurement porosity for bulk_modulus, shear_modulus, biot_coeff and hydraulic_perm. "
          "Defaults to the initial porosity. A different initial state requires a positive reference "
          "and finite grain modulus. Finite-density flow updates calibrated isotropic moduli and "
          "Biot coupling with storage porosity (output field 'porosity') using spherical modified DEM.")
         ("mat.permeability_reference_porosity", opt::list()->default_value("[]"),
-         "Legacy permeability-only measurement porosity. Cannot be combined with mat.reference_porosity.")
+         "Measurement porosity of hydraulic_perm alone. Cannot be combined with mat.reference_porosity. "
+         "permeability_evolution_option=3 requires it, above mat.percolation_threshold and below 1.")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),
-         "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2. "
+         "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2, "
+         "and in k=k_ref*max((phi-phi_c)/(phi_ref-phi_c),0)^n for option 3. "
          "Evaluate each material at the transport porosity before taking the harmonic mean.")
+        ("mat.percolation_threshold", opt::list()->default_value("[0]"),
+         "Porosity phi_c at or below which the pores are disconnected and the permeability is zero, for "
+         "permeability_evolution_option=3.")
         ("mat.pore_recovery_time", opt::list()->default_value("[0]"),
          "Recovery time in seconds at pore_recovery_temperature; 0 disables recovery. "
          "Recovery acts on the Biot porosity change from plastic volumetric strain. "
@@ -3015,6 +3021,11 @@ static bool read_reference_porosity(const opt::Registry &vm, Param &p, const cha
 static void read_pore_properties(const opt::Registry &vm, Param &p, const char *nmat_key)
 {
     get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.percolation_threshold", p.mat.percolation_threshold, p.mat.nmat, nmat_key, true);
+    if (p.mat.permeability_evolution_option != 3 &&
+        std::any_of(p.mat.percolation_threshold.begin(), p.mat.percolation_threshold.end(),
+                    [](double phi_c) { return phi_c != 0; }))
+        die(EXIT_CONFIG_VALUE, "mat.percolation_threshold requires mat.permeability_evolution_option = 3.");
     get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
     get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
     get_numbers(vm, "mat.pore_recovery_energy", p.mat.pore_recovery_energy, p.mat.nmat, nmat_key, true);
@@ -3080,6 +3091,21 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
                   std::isfinite(p.ic.porosity_blob_x_center) && std::isfinite(p.ic.porosity_blob_y_center) &&
                   std::isfinite(p.ic.porosity_blob_z_center)))
         die(EXIT_CONFIG_VALUE, "The porosity blob requires a positive ic.porosity_blob_radius and a finite center.");
+
+    // No fallback to the initial porosity, which can lie below the threshold.
+    double_vec given;
+    if (p.mat.permeability_evolution_option != 3 ||
+        read_numbers(vm.str("mat.permeability_reference_porosity"), given, 0) == 0)
+        die(EXIT_CONFIG_VALUE, "Compaction flow requires mat.permeability_evolution_option = 3 and "
+            "mat.permeability_reference_porosity, the porosity at which mat.hydraulic_perm holds.");
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const double phi_c = p.mat.percolation_threshold[m], ref = p.mat.permeability_reference_porosity[m];
+        if (!(phi_c >= 0 && phi_c < ref && ref < 1))
+            die_error(EXIT_CONFIG_VALUE, "Compaction flow requires 0 <= mat.percolation_threshold < "
+                      "mat.permeability_reference_porosity < 1. Material ", m, " has ", phi_c, " and ", ref, ".");
+        if (!(p.mat.hydraulic_perm[m] >= 0 && std::isfinite(p.mat.hydraulic_perm[m])))
+            die(EXIT_CONFIG_VALUE, "Compaction flow requires a nonnegative finite mat.hydraulic_perm.");
+    }
 }
 
 static void read_strength_coupling(const opt::Registry &vm, Param &p, const char *nmat_key)
@@ -3110,9 +3136,12 @@ static void check_hydraulic_coupling(const Param &p, bool remap_deposition)
         !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
         die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
     if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 3 ||
-        p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 2)
-        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3; mat.permeability_evolution_option must be 0, 1 or 2.");
-    if (p.mat.permeability_evolution_option && !p.control.hydraulic_porosity_evolves())
+        p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 3)
+        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3; mat.permeability_evolution_option must be 0, 1, 2 or 3.");
+    if (p.mat.permeability_evolution_option == 3 && !p.control.is_compaction_flow())
+        die(EXIT_CONFIG_VALUE, "mat.permeability_evolution_option = 3 requires compaction flow "
+            "(control.porosity_evolution_option = 3).");
+    if (p.mat.permeability_evolution_option && !p.control.porosity_evolution_option)
         die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");
     if (p.control.porosity_evolution_option == 2 && !(p.mat.rheol_type & MatProps::rh_plastic))
         std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";

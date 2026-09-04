@@ -748,6 +748,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     dual_porosity_exchange = p.mat.dual_porosity_exchange;
     hydraulic_perm = p.mat.hydraulic_perm;
     permeability_exponent = p.mat.permeability_exponent;
+    percolation_threshold = p.mat.percolation_threshold;
     if (p.mat.permeability_reference_porosity != porosity0)
         permeability_reference_porosity = p.mat.permeability_reference_porosity;
     pore_recovery_time = p.mat.pore_recovery_time;
@@ -1106,7 +1107,7 @@ MatProps::~MatProps()
 
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,biot_coeff,grain_compressibility,failure_pressure_coefficients)
-    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,critical_state_porosity)
+    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,percolation_threshold,critical_state_porosity)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
@@ -2366,6 +2367,10 @@ double MatProps::material_permeability(int m, double pore) const
     const double k = hydraulic_perm[m];
     if (!permeability_evolution_option || !k) return k;
     const double ref = permeability_reference_porosity.empty() ? porosity0[m] : permeability_reference_porosity[m];
+    if (permeability_evolution_option == 3) {
+        const double connected = pore - percolation_threshold[m];
+        return connected > 0 ? k * portable::pow(connected/(ref - percolation_threshold[m]),permeability_exponent[m]) : 0;
+    }
     return permeability_evolution_option == 1 ? kozeny_carman(k,ref,pore) :
            k * portable::pow(pore/ref,permeability_exponent[m]);
 }

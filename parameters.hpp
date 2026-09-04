@@ -703,6 +703,7 @@ struct Mat {
     // hydraulic parameters
     int permeability_evolution_option;
     double_vec permeability_exponent, permeability_reference_porosity;
+    double_vec percolation_threshold;   // at or below it the pores are disconnected: no permeability
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.

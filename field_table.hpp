@@ -514,15 +514,15 @@ constexpr int slow_updates_interval = 10;
  F("density",                                         computed(FRAME),                           ALWAYS,                                        "density") \
  F("dominant material",                               computed(FRAME),                           ALWAYS,                                        "material") \
  F("mesh quality",                                    computed(FRAME),                           ALWAYS,                                        "mesh quality") \
- F("porosity from the pore strain",                   computed(FRAME),                           var.pore_strain || param.mat.permeability_evolution_option, \
+ F("porosity from the pore strain",                   computed(FRAME),                           var.pore_strain, \
                                                                                                                                                 "porosity") \
- F("permeability",                                    computed(FRAME),                           var.pore_strain || param.mat.permeability_evolution_option, \
+ F("permeability",                                    computed(FRAME),                           var.pore_strain || var.fluid_pressure, \
                                                                                                                                                 "permeability") \
  F("saturation",                                      computed(FRAME),                           param.control.has_hydraulic_diffusion && (var.mat->has_partial_saturation || var.new_porosity_at_vertex), \
                                                                                                                                                 "pore saturation, effective pore saturation, " \
                                                                                                                                                 "relative permeability, bulk density") \
  F("fluid mass",                                      computed(FRAME),                           var.fixed_stress_buffer,                       "fluid mass") \
- F("drained moduli",                                  computed(FRAME),                           (var.pore_strain || param.mat.permeability_evolution_option) && (var.new_porosity_at_vertex || var.mat->evolving_frame()), \
+ F("drained moduli",                                  computed(FRAME),                           var.pore_strain && (var.new_porosity_at_vertex || var.mat->evolving_frame()), \
                                                                                                                                                 "Biot coefficient, drained bulk modulus, drained shear modulus") \
  F("initial position",                                computed(FRAME),                           param.sim.derived_fields & derived_initial_position, \
                                                                                                                                                 "horizon, location_x, location_y?") \

@@ -994,12 +994,16 @@ static void write_pore_fields(HDF5Output &bin, const Param &param, const Variabl
 {
     if (var.porosity && !var.pore_strain)
         bin.write_cell_array(*var.porosity, "porosity");
-    if (var.fluid_pressure)
+    if (var.fluid_pressure) {
         bin.write_cell_array(*var.fluid_pressure, "fluid pressure");
+        double_vec perm(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) perm[e] = var.mat->perm(e);
+        bin.write_cell_array(perm, "permeability");
+    }
     if (var.matrix_pressure)
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
     write_saturation_fields(bin, param, var);
-    if (var.pore_strain || var.mat->permeability_evolution_option) {
+    if (var.pore_strain) {
         double_vec cell_values(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
             cell_values[e] = var.mat->phi(e);
