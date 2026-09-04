@@ -784,7 +784,7 @@ const char* kLinePrefix = "              ";
 
 // Called from validate_parameters, so a gate may read only values Boost has already bound
 // and notify()'d. Fields filled LATER in validate_parameters (p.mat.rheol_type,
-// p.ic.melt_blob_background_mat, ...) are still unset here -- gate on the cfg string, or
+// p.ic.porosity_blob_background_mat, ...) are still unset here -- gate on the cfg string, or
 // move the call.
 bool gate_is_on(InfoGate g, const Param& param)
 {

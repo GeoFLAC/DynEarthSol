@@ -605,6 +605,7 @@ void initial_porosity_blob(const Param &param, const Variables &var,
 
     const double amp    = param.ic.porosity_blob_amplitude;
     const double phi0   = param.ic.porosity_blob_background;
+    const double_vec& bg_mat = param.ic.porosity_blob_background_mat; // empty = scalar phi0
     if (phi0 <= 1.0e-10) {
         die_error(EXIT_CONFIG_VALUE, "porosity_blob_background must be > 1e-10 to build a solitary-wave seed.");
     }
@@ -828,6 +829,14 @@ void initial_porosity_blob(const Param &param, const Variables &var,
                     s += std::sin(2.0 * M_PI * n * u + theta[row + (n - 1)]);
             }
             phi = phi0 + (phi - phi0) * (1.0 + eps_pert * s * pert_norm);
+        }
+
+        // Per-material background (ic.porosity_blob_background_mat): re-base the flat background on
+        // the dominant marker material of the element; the anomaly (phi - phi0) rides on top.
+        if (!bg_mat.empty()) {
+            const int_vec& cnt = (*var.elemmarkers)[e];
+            const int m_dom = int(std::max_element(cnt.begin(), cnt.end()) - cnt.begin());
+            phi += bg_mat[m_dom] - phi0;
         }
 
         if (phi < 0.0) phi = 0.0;

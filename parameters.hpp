@@ -874,6 +874,9 @@ struct IC {
     bool has_porosity_blob;         // master switch; default false
     double porosity_blob_amplitude; // peak porosity at the center; default 0.1
     double porosity_blob_background; // uniform background porosity; default 0
+    double_vec porosity_blob_background_mat; // per-material background (empty = use the scalar);
+                                    // the blob anomaly is added on top of the material's value;
+                                    // the surface sponge and base pin relax toward it (compaction_flow.cxx)
     double porosity_blob_x_center;  // center x as fraction of domain width [0,1]; default 0.5
     double porosity_blob_y_center;  // center y as fraction of domain width [0,1] (3D); default 0.5
     double porosity_blob_z_center;  // center z as fraction from the bottom [0,1]; default 0.5
@@ -1051,6 +1054,9 @@ struct Mat {
 
     // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3).
     // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
+    bool percolation_sealed;           // SEALED barrier instead of the one-way gate: nodes touching a
+                                    // sub-threshold element carry zero Darcy flux, gated elements
+                                    // neither gain nor lose melt (doc/dev/compaction-flow-yp-pair.md)
     double compaction_viscosity_ratio; // bulk/shear viscosity ratio; zeta = r_zeta*eta_s*phi^-m_visc
     double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
     double porosity_min;            // porosity lower clamp for the evolution update
@@ -1084,6 +1090,13 @@ struct Mat {
                                     // has_bulk_yield: P_e above Y_c is clipped and routed to plastic
                                     // COMPACTION (porosity destroyed). 0 (default) = no compression
                                     // cap (tensile/dyking branch only).
+    double_vec frame_yield;         // per-material FRAME compaction yield Y_frame [Pa]
+                                    // (doc/dev/compaction-flow-yp-pair.md, Perzyna cap after Jacquey
+                                    // & Cacace 2020b): the pair's viscous compaction and its
+                                    // conjugate fluid exchange run only on the excess <P_e - Y_frame>;
+                                    // below it the element is poroelastic and HOLDS its drained
+                                    // effective pressure. 0 (default) = McKenzie (P_e -> 0 at rest).
+                                    // Pair only; Y_c must be >= max Y_frame when armed.
     double decompaction_weakening;  // DECOMPACTION WEAKENING factor R (Rass, Duretz & Podladchikov
                                     // 2019, GJI 218:1591, Eq. 8; Stage C2 of
                                     // doc/dev/compaction-flow-yp-pair.md) -- the channeling driver:
@@ -1629,6 +1642,8 @@ struct Variables {
     int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
                          // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
                          // last substep/sweep of the step -- written to modelname.compaction)
+    int cf_nhold;       // pair elements HELD by the frame cap (P_e <= Y_frame, no viscous
+                         // compaction) in the last pf update; .compaction column n_frame_hold
     double cf_pt_resid_pf;  // PT-sweep last-sweep fixed-point residual for pf (Tier-2 T2-S4):
                              // ||pf^k - pf^{k-1}||_2 / ||pf^k - pf^0||_2 of the final sweep,
                              // running MAX over the (sub)steps since the last .compaction frame
@@ -1912,7 +1927,9 @@ struct Variables {
     // each re-sweep restores the stress trace to this value so the pair's implicit exchange
     // refines the same substep instead of compounding (control.compaction_yp_pair && compaction_pt_sweeps > 1).
     double_vec *cf_stress_start = nullptr;   // pair: substep-start stress diagonals, NDIMS per element
-    double_vec *cf_solid_row = nullptr;      // pair: substep-invariant solid row {P_e, g_eff, P_y}/element
+    double_vec *cf_solid_row = nullptr;      // pair: substep-invariant solid row {P_e, g_eff, P_y, held}/element
+                                    // (held: 1 = frame cap hold, 2 = C1 tensile clamp -> barrier relief)
+    double_vec *cf_gate_e = nullptr;         // sealed barrier: 1 = closed sub-threshold element (no open node)
     // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3 v2), two fields:
     //   cf_dphi_pl_rate -- the DEMAND rate [1/s], built once per MECHANICAL step from this
     //     step's delta_plstrain (compute_dilatancy_source, compaction-flow block top, after update_stress);

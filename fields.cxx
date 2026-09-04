@@ -101,6 +101,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_nsub_demand = 0;
     var.cf_nsub_cap_warned = false;
     var.cf_nyield = 0;
+    var.cf_nhold  = 0;
     var.cf_pe_max = 0.0;
     var.cf_lam_dil_max = 0.0;
     var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
@@ -128,7 +129,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_q_e       = new array_t(e, 0.0);
     // Y&P pair: substep-start stress DIAGONALS (NDIMS per element) for the exact sweep restore.
     var.cf_stress_start = new double_vec(std::size_t(e)*NDIMS, 0.0);
-    var.cf_solid_row    = new double_vec(std::size_t(e)*3, 0.0);
+    var.cf_solid_row    = new double_vec(std::size_t(e)*4, 0.0);
+    var.cf_gate_e       = new double_vec(e, 0.0);   // sealed-barrier closed mask (per chain)
     var.cf_dphi_pl_rate = new double_vec(e, 0.0); // C3 dilatancy demand rate (per-step derived)
     var.cf_dphi_pl_eff  = new double_vec(e, 0.0); // C3 effective rate = demand*g_fill (per-substep)
     if (param.control.hydraulic_porosity_evolves())
@@ -322,7 +324,9 @@ void reallocate_variables(const Param& param, Variables& var)
     delete var.cf_stress_start;
     var.cf_stress_start = new double_vec(std::size_t(var.nelem)*NDIMS, 0.0);
     delete var.cf_solid_row;
-    var.cf_solid_row = new double_vec(std::size_t(var.nelem)*3, 0.0);
+    var.cf_solid_row = new double_vec(std::size_t(var.nelem)*4, 0.0);
+    delete var.cf_gate_e;
+    var.cf_gate_e = new double_vec(var.nelem, 0.0);
     delete var.cf_dphi_pl_rate;
     var.cf_dphi_pl_rate = new double_vec(var.nelem, 0.0);
     delete var.cf_dphi_pl_eff;

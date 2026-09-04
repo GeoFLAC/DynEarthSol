@@ -209,7 +209,7 @@ public:
     #pragma acc routine seq
     double k(int e) const;
     #pragma acc routine seq
-    double rhocp_mix(int e) const;   // mixture volumetric heat capacity [J/m^3/K]
+    double rhocp_mix(int e) const;   // mixture volumetric heat capacity [J/m^3/K]; vol_heat_capacity without compaction-flow advection
 
     // hydraulic parameter function
     #pragma acc routine seq
@@ -309,6 +309,10 @@ public:
     double failure_pressure_coeff(int e) const;
     #pragma acc routine seq
     double beta_mineral(int e) const;
+    // Frame compaction yield Y_frame [Pa] (doc/dev/compaction-flow-yp-pair.md): the pair's
+    // viscous compaction runs only on the excess <P_e - Y_frame>; 0 = McKenzie (off).
+    #pragma acc routine seq
+    double frame_yield(int e) const;
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
@@ -570,7 +574,7 @@ private:
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;
-    std::vector<VanGenuchtenIntegral> retention_integrals;
+    double_vec frame_yield_by_mat;  // per-material frame compaction yield [Pa]
 
     bool compaction_flow;
     bool melt_porosity;   // Param::porosity_is_melt(): var.porosity is the melt fraction
@@ -586,6 +590,7 @@ private:
     // volumetric heat capacity (== rho(e)*cp(e) exactly when off -- bit-exact gating).
     bool   cf_thermal_adv;
     double cf_cp_f, fluid_conductivity;
+    std::vector<VanGenuchtenIntegral> retention_integrals;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

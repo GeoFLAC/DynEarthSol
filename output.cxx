@@ -579,6 +579,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "pc_efold_step", 10, 4, pc_efold_step);
     cf_int(row, "sol_nonmono_fmax", 8, var.cf_nsolve_nonmono);
     cf_int(row, "sol_nsub_demand_fmax", 8, var.cf_nsub_demand);
+    cf_int(row, "lim_frame_hold", 8, var.cf_nhold);
     row.header += '\n';
     row.line += '\n';
 
@@ -766,6 +767,15 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // written when the flag is on so restart resumes bit-deterministically.
         if (param_.control.compaction_fixed_stress > 0.0)
             bin.write_cell_array(*var.cf_ps_old, "fixed stress ps_old");
+        // Sealed-barrier relief valve reads the previous substep's solid row (slot 3 == 2.0)
+        // on the first chain of a step: lagged cross-step state, so checkpoint it when armed.
+        // Only slot 3 (held/tensile mark) is read across steps; it goes out as a per-element
+        // array via the etmp scratch.
+        if (param_.mat.percolation_sealed) {
+            double_vec& held = *var.etmp;
+            for (int e = 0; e < var.nelem; ++e) held[e] = (*var.cf_solid_row)[4*e + 3];
+            bin.write_cell_array(held, "cf solid row held");
+        }
     }
     if (var.shear_heating_rate) {
         bin.write_cell_array(*var.shear_heating_rate, "shear heating");

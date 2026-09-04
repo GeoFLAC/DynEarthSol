@@ -397,6 +397,7 @@ void smooth_elem_field(const Variables &var, double_vec &efield,
     }
 }
 
+
 // The NMD drift of the total form, d = ln(V/V_ref) - Pi[ln(V/V_ref)], with Pi = smooth_elem_field
 // (the rules: the drift block in dynearthsol.cxx). smooth_elem_field works in place, so the log
 // is recomputed rather than buffered -- cheaper than another per-element field.
@@ -422,6 +423,59 @@ void update_nmd_drift(const Variables &var, double_vec &vol_drift)
     mpi_sync(var, vol_drift, MpiEntity::Element);
 }
 
+
+void smooth_elem_field_masked(const Variables &var, double_vec &efield,
+                              double_vec &ntmp, double_vec &etmp,
+                              const double_vec &gate)
+{
+    PROFILE_RANGE(__FUNCTION__);
+    // Same NMD operator as smooth_elem_field, restricted to the UNGATED set (gate[e] <= 0.5):
+    // gated elements neither lend nor receive (lump weight 0, nodal volume rebuilt from the
+    // ungated support, result 0 on them). Conservative on the ungated set in the same sense
+    // as the unmasked operator (sum_n ntmp[n]*vol_n_masked[n] = sum_ungated(vol*efield)).
+    // The unmasked smoother hands a sealed percolation barrier ~1/3 of its neighbour's
+    // inflow, which would let a barrier that must stay FIXED gain melt (measured 17% of
+    // the arriving melt).
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, efield, etmp, gate)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e = 0; e < var.nelem; ++e)
+        etmp[e] = (gate[e] > 0.5) ? 0.0 : efield[e] * (*var.volume)[e];
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, ntmp, etmp, gate)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int n = 0; n < var.nnode; ++n) {
+        double s = 0.0, v = 0.0;
+        const int nsup = var.support.size(n);
+        const int* sup = var.support.patch(n);
+        for (int i = 0; i < nsup; ++i) {
+            const int e = sup[i];
+            if (gate[e] > 0.5) continue;
+            s += etmp[e];
+            v += (*var.volume)[e];
+        }
+        // volume_n is the PLAIN support volume sum (compute_mass), so the masked lump divides by
+        // the masked sum as-is (a /NODES_PER_ELEM here tripled the ungated field -- reviewer
+        // BLOCKER; every sealed arm run before this fix carried 3x melt transport).
+        ntmp[n] = (v > 0.0) ? s / v : 0.0;
+    }
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, efield, ntmp, gate)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e = 0; e < var.nelem; ++e) {
+        if (gate[e] > 0.5) { efield[e] = 0.0; continue; }
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double s = 0.0;
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            s += ntmp[conn[i]];
+        efield[e] = s / NODES_PER_ELEM;
+    }
+}
 
 
 void smooth_strain_rate(const Variables &var, tensor_t& strain_rate,
@@ -2533,9 +2587,36 @@ double compute_dt(const Param& param, Variables& var)
     if (scaling.rho_cap > 0) {
         int mref = param.mat.mattype_ref;
         double pwave_ref = param.mat.bulk_modulus[mref] + 4.0/3.0 * param.mat.shear_modulus[mref];
-        double rho_inert  = pwave_ref / (scaling.speed_mass * scaling.speed_mass);
+        // Frame cap (mat.frame_yield > 0, doc/dev/compaction-flow-yp-pair.md): a HELD pair
+        // element is elastic-UNDRAINED (K_u = K + 1/S_pair, no viscous drain to damp it) and its
+        // pseudo-mass is xReyn-capped (compute_mass), so its pseudo wave speed is
+        // sqrt(pwave_u/rho_cap), not the drained mirror below. On frame-ARMED elements the
+        // mirror reads the same K_u compute_mass builds; every other element keeps the drained
+        // reference (bit-exact for runs without a frame yield). Measurements: PRD 8b.
+        double pwave_mirror = pwave_ref;
+        if (param.control.is_compaction_flow() &&
+        param.control.compaction_yp_pair) {
+            bool frame_armed = false;
+            for (std::size_t m = 0; m < param.mat.frame_yield.size(); ++m)
+                if (param.mat.frame_yield[m] > 0.0) frame_armed = true;
+            if (frame_armed) {
+                double pwave_u_max = 0.0;
+                #pragma omp parallel for default(none) shared(var, param) reduction(max:pwave_u_max)
+                for (int e = 0; e < var.nelem; ++e) {
+                    if (var.mat->frame_yield(e) <= 0.0) continue;
+                    const double phi_u = std::max((*var.porosity)[e], +CF_PHI_EPS);
+                    const double k_u = var.mat->bulkm(e)
+                                     + 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
+                                                              var.mat->alpha_biot(e),
+                                                              var.mat->beta_mineral(e));
+                    pwave_u_max = std::max(pwave_u_max, k_u + 4.0/3.0 * var.mat->shearm(e));
+                }
+                pwave_mirror = std::max(pwave_mirror, pwave_u_max);
+            }
+        }
+        double rho_inert  = pwave_mirror / (scaling.speed_mass * scaling.speed_mass);
         if (rho_inert > scaling.rho_cap) {
-            double vel_sound2 = std::sqrt(pwave_ref / scaling.rho_cap);
+            double vel_sound2 = std::sqrt(pwave_mirror / scaling.rho_cap);
             dt_elastic = std::min(dt_elastic, 0.5 * minl / vel_sound2);
         }
     }

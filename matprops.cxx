@@ -776,6 +776,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     fluid_bulk_modulus = p.mat.fluid_bulk_modulus;
     fluid_visc = p.mat.fluid_visc;
     biot_coeff = p.mat.biot_coeff;
+    frame_yield_by_mat = p.mat.frame_yield;
     compaction_flow = p.control.is_compaction_flow();
     melt_porosity = p.porosity_is_melt();
     has_hydraulic_diffusion = p.control.has_hydraulic_diffusion;
@@ -2313,6 +2314,13 @@ double MatProps::compaction_factor(int e) const
 double MatProps::existing_biot(int e) const
 {
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_ALPHA_BIOT];
+}
+
+
+double MatProps::frame_yield(int e) const
+{
+    // Off the per-element cache: master's 8 slots are full (MPC_FAILURE_PRESSURE, MPC_PHI0).
+    return arithmetic_property(frame_yield_by_mat, e);
 }
 
 double MatProps::failure_pressure_coeff(int e) const

@@ -215,8 +215,14 @@ void center_stress_to_ref(const Param& param, const Variables& var,
 // operator as compute_dvoldt+compute_edvoldt / NMD_stress. ntmp (nnode) and etmp (nelem) are scratch.
 void smooth_elem_field(const Variables &var, double_vec &efield,
                        double_vec &ntmp, double_vec &etmp);
+// Same operator restricted to elements with gate[e] <= 0.5 (sealed percolation barrier,
+// gate = var.cf_gate_e): gated elements neither lend nor receive and come back 0;
+// conservative on the ungated set.
 // The NMD drift of the total form, d = ln(V/V_ref) - smooth(ln(V/V_ref)), into vol_drift.
 void update_nmd_drift(const Variables &var, double_vec &vol_drift);
+void smooth_elem_field_masked(const Variables &var, double_vec &efield,
+                              double_vec &ntmp, double_vec &etmp,
+                              const double_vec &gate);
 
 // Smooth a tensor strain-rate field with the same NMD operator as smooth_elem_field,
 // applied per component. Used on the step right after a remesh (var.just_remeshed), under compaction flow only.

@@ -1126,6 +1126,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                         (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
                 }
             }
+            // Sealed-barrier relief valve: the solid row's tensile mark is read on the first
+            // chain after restart; older saves leave it zero (= sealed, the safe direction).
+            if (param.mat.percolation_sealed && bin.has_array("cf solid row held")) {
+                bin.read_array(*var.etmp, "cf solid row held");
+                for (int e = 0; e < var.nelem; ++e)
+                    (*var.cf_solid_row)[4*e + 3] = (*var.etmp)[e];
+            }
             bin.read_array(*var.phi_n, "phi_n");
             // Cumulative compaction-flow budget accumulators (see parameters.hpp).
             bin.read_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -292,12 +293,31 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     const bool base_inflow = param.bc.fix_bottom_porosity;
     const double drho_g_fb = base_inflow
         ? (param.mat.rho0[param.mat.mattype_ref] - rho_f) * g : 0.0;
+    // Sealed percolation barrier (mat.percolation_sealed): a node whose support contains ANY
+    // element at or below phi_c carries zero Darcy flux. Zeroing the NODAL flux (not the
+    // element divergence) is what makes the barrier conservative: the percolating neighbour's
+    // div q then sees q = 0 on the shared face and the melt ponds in it, and the gated element
+    // forms div q = 0 from its all-zero nodes. The one-way gate in compute_divq stays a no-op
+    // on these elements. Raw porosity, the same field compute_divq's gate reads.
+    // RELIEF (hydrofracture): a sealed node OPENS while any element in its support sits on
+    // the C1 tensile bound (srow slot 3 == 2.0: the previous substep's value on sweep 0, the
+    // same substep's on later sweeps; zero on the first chain after init/remesh/restart =
+    // sealed, the safe direction). The pond under an impermeable lid over-pressures until
+    // the barrier fails; without relief the lid is squeezed undrained without bound
+    // (doc/dev/compaction-flow-yp-pair.md). Needs compaction_yp_pair + has_bulk_yield to ever fire.
+    // An open barrier element takes the one-way trap semantics for that chain (may gain).
+    // var.cf_gate_e (1 = closed barrier element) is rebuilt here every chain for
+    // compute_divq / update_porosity; ntmp scratch carries the open nodes between the loops.
+    const bool sealed = param.mat.percolation_sealed;
+    const double_vec& srow = *var.cf_solid_row;
+    double_vec& open_n = *var.ntmp;
     #pragma omp parallel for default(none) \
-        shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, phi_c, eta_f)
+        shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, phi_c, eta_f, sealed, srow, open_n)
     for (int n = 0; n < var.nnode; ++n) {
         double qsum[NDIMS] = {0.0};
         double vd_sum[NDIMS] = {0.0};
         double phi_sum = 0.0;
+        bool touches_sub = false, open_node = false;
         const int nsup = var.support.size(n);
         const int* sup = var.support.patch(n);
         for (int i = 0; i < nsup; ++i) {
@@ -311,7 +331,12 @@ void compute_darcy_flux(const Param& param, const Variables& var,
                 vd_sum[d] += (qe[d] / phi_safe) * v;
             }
             phi_sum += phe * v;
+            if (sealed) {
+                if (phe <= phi_c) touches_sub = true;
+                if (srow[4*elem + 3] == 2.0) open_node = true;
+            }
         }
+        if (sealed) open_n[n] = open_node ? 1.0 : 0.0;
         ArrayAccessor qn = darcy_flux[n];
         for (int d = 0; d < NDIMS; ++d)
             qn[d] = qsum[d] / (*var.volume_n)[n];
@@ -333,6 +358,24 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             vd_node[d] = vd_sum[d] / (*var.volume_n)[n];
         (*var.phi_n)[n] = phi_sum / (*var.volume_n)[n];
         darcy_flux_bc_node((*var.bcflag)[n], base_inflow, vd_node);
+        if (touches_sub && !open_node) {   // sealed barrier: after every BC; relief opens it
+            for (int d = 0; d < NDIMS; ++d) { qn[d] = 0.0; vd_node[d] = 0.0; }
+        }
+    }
+    if (sealed) {
+        // Closed-barrier element mask for the masked smoother and the hyperdiffusion
+        // gate: sub-threshold AND no open node.
+        double_vec& gate_e = *var.cf_gate_e;
+        #pragma omp parallel for default(none) shared(var, gate_e, open_n, phi_c)
+        for (int e = 0; e < var.nelem; ++e) {
+            bool closed = (*var.porosity)[e] <= phi_c;
+            if (closed) {
+                ConstConnAccessor conn = (*var.connectivity)[e];
+                for (int i = 0; i < NODES_PER_ELEM; ++i)
+                    if (open_n[conn[i]] != 0.0) { closed = false; break; }
+            }
+            gate_e[e] = closed ? 1.0 : 0.0;
+        }
     }
 }
 
@@ -486,36 +529,23 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // comment used to claim (review F28: wrong sign and form). Resolved fronts see
     // sigma ~ 1 - (kh)^2 ~ negligible; the measured +8% L2 on the T1.5 erf column is the
     // combined operator effect at front/h ~ 30.
-    if (param.control.compaction_divq_smooth)
-        smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
-
-    // Re-apply the PERCOLATION half of the lower clip on the SMOOTHED field. The smoother is a
-    // neighbour average, so it hands a gated element a positive div(q) borrowed from percolating
-    // neighbours -- and the smoothed array is the one update_porosity and evolve_pore_pressure
-    // actually read, so clipping only the raw field leaves the one-way guarantee ~87% defeated
-    // (measured: 8.12 -> 7.02 of 23357 m^2 escaping sub-threshold rock, vs 0 with this pass).
-    // Only the percolation half is re-applied: the phi_min half already has a backstop (the phi
-    // clamp in update_porosity, booked to budget slot [2]), and re-clipping it would break
-    // bit-identity with every pre-threshold baseline. The gate at phi_out_floor > phi_min is what
-    // keeps percolation_threshold = 0 bit-exact.
-    // LIMITATION: this reintroduces a div(q) discontinuity at the threshold contour that the
-    // smoother had removed -- the hard one-way constraint is chosen over spectral smoothness there.
-    if (phi_out_floor > phi_min) {
-        double post_clip_sum = 0.0;
-        #pragma omp parallel for default(none) shared(var, phi_out_floor) \
-            reduction(+:post_clip_sum)
-        for (int e = 0; e < var.nelem; ++e) {
-            const double dq = (*var.divq)[e];
-            if ((*var.porosity)[e] <= phi_out_floor && dq > 0.0) {
-                post_clip_sum -= dq * (*var.volume)[e];
-                (*var.divq)[e] = 0.0;
-            }
-        }
-        // Same ledger as the pre-smoothing clip (removed outflux is negative), so the
-        // [4] == [9] + [8] closure identity survives: the smoother is conservative, so
-        // sum(divq*vol) after smoothing still equals the clipped pre-smoothing sum.
-        (*var.cf_divq_flux)[1] += post_clip_sum;
+    // Sealed barrier: smooth on the UNGATED set only, or the lump hands the barrier row
+    // ~1/3 of its neighbour's inflow (measured 17% of the arriving melt on the basefeed
+    // barrier arm). Unsealed: unchanged.
+    if (param.control.compaction_divq_smooth) {
+        if (param.mat.percolation_sealed)
+            smooth_elem_field_masked(var, *var.divq, *var.ntmp, *var.etmp, *var.cf_gate_e);
+        else
+            smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
     }
+
+    // The one-way (percolation) clip acts on the RAW field only, so the trap is SOFT: the
+    // smoother undoes most of it (measured when the gate was added: 8.12 m^2 escaping
+    // sub-threshold rock unclipped, 7.02 with the raw clip, of 23357 m^2); only k = 0 (no
+    // driving) is exact. Do NOT
+    // re-clip the SMOOTHED field: an element-wise clip after the smoother re-injects the
+    // divergence discontinuity at the 1/S_f amplifier and seeds a pf checkerboard nothing
+    // damps (b2d-evp-frame-demo: NaN at 40.7 kyr with it, clean without; analysis/examples/160-161).
 
     // Top-surface handling history: zeroing top-row div(q) here (to protect the unconfined surface
     // solid from the eigenstrain) breaks sum(div(q)*vol)=0 and leaks melt; a volume-weighted
@@ -973,6 +1003,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     const bool bulk_yield = param.mat.has_bulk_yield;
     const double Y_c = param.mat.pore_collapse_yield; // 0 = no compression cap
     int    ny_clamp = 0;     // elements on the bulk yield surface this call
+    int    n_hold = 0;       // pair elements held by the frame cap this call (.compaction n_frame_hold)
     int    n_solve_noconv = 0;  // decomp_pe_solve exits without |f| <= ftol (Tier-2 M3b)
     int    n_solve_nonmono = 0; // its root sits on the NON-MONOTONE branch (f' <= 0;
                                 // run-3 A2-M3B -- what the convergence flag cannot see)
@@ -1046,7 +1077,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
                dilat, dil_W, msrc, src_fac, fs_form) \
-        reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono) reduction(max:deps_max)
+        reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono, n_hold) reduction(max:deps_max)
     for (int e = 0; e < var.nelem; ++e) {
         bool dc_ok = true;   // ALL decomp_pe_solve calls on this element converged (M3b;
                              // run-3 A2-M3B: accumulated with &=, not overwritten -- an
@@ -1172,32 +1203,52 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             //
             // SOLID ROW, SUBSTEP-INVARIANT. Every input below is frozen for the whole
             // substep -- X, r_b, s_c and S_f come from the frozen edvoldt/viscosity/phi and
-            // the substep-start trace, and P_e is pf-independent at alpha = 1 (which a compaction flow
-            // run is forced to be). So sweeps after the first reload the result instead of
-            // re-running the Newton and the bulk-yield clamp. Verified exactly: P_e was
-            // measured bit-identical across 74.4M element-sweeps once the stress restore
-            // became exact. The counters are accumulated on the computing sweep only, and
-            // are identical on the others by the same invariance.
+            // the substep-start trace (restored exactly, freeze_substep_start), and P_e is
+            // pf-independent at alpha = 1 (which a compaction-flow run is forced to be). So sweeps after the
+            // first reload the result instead of re-running the Newton and the bulk-yield clamp,
+            // bit-identically. The counters are accumulated on the computing sweep only.
+            // FRAME CAP (mat.frame_yield; doc/dev/compaction-flow-yp-pair.md). One-sided
+            // Perzyna overstress on the volumetric branch (Jacquey & Cacace 2020b compaction
+            // cap; Shahin et al. 2019 <f> form): the viscous drain and its CONJUGATE fluid
+            // exchange act only on the excess <P_e - Y_f>. Trial X at or below Y_f => the
+            // element is poroelastic this substep: P_e = X, r_b_eff = 0, no exchange -- the
+            // frame carries the load and the drained effective pressure is HELD. Above Y_f
+            // the datum moves from 0 to Y_f (relaxation toward Y_f, never below it). This is
+            // deliberately NOT the two-sided reuse of the closed form with P_y = Y_f: below
+            // the threshold that would DILATE the matrix toward Y_f and suck fluid in. The
+            // pinned compaction_yp_pair_top band keeps its own drained datum P_y0 (two-sided by its
+            // design); Y_f = 0 (default) reproduces the McKenzie interior bit-exactly.
+            const double Y_f = var.mat->frame_yield(e);
+            const bool frame_on = !pinned_e && Y_f > 0.0;
+            const double P_yd = pinned_e ? P_y0 : Y_f;   // datum the viscous branch relaxes to
+            bool held = false, tens = false;   // tens: C1 tensile clamp engaged (hydrofracture)
             double P_e, g_eff = 1.0, P_y = P_y0;
             double_vec& srow = *var.cf_solid_row;
             if (reuse_solid) {
-                P_e   = srow[3*e + 0];
-                g_eff = srow[3*e + 1];
-                P_y   = srow[3*e + 2];
+                P_e   = srow[4*e + 0];
+                g_eff = srow[4*e + 1];
+                P_y   = srow[4*e + 2];
+                held  = srow[4*e + 3] == 1.0;   // 2.0 = tensile-clamped (barrier relief)
             } else {
-            if (decomp) {
-                P_e = decomp_pe_solve(X, r_b, P_y0, dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
+            if (frame_on && X <= Y_f) {
+                held = true;
+                P_e  = X;
+                P_y  = Y_f;
+            } else if (decomp) {
+                P_e = decomp_pe_solve(X, r_b, P_yd, dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
                 dc_ok &= dc_ok_i;  dc_mono &= dc_mono_i;
                 g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
+                if (frame_on) P_y = Y_f;
             } else {
                 // The two forms are algebraically identical at P_y0 = 0; kept as separate
                 // expressions so the flag-off path is bit-exact (no +0.0 round-trip).
-                P_e = pinned_e ? (X + r_b * P_y0) / (1.0 + r_b)
-                               : X / (1.0 + r_b);
+                P_e = (pinned_e || frame_on) ? (X + r_b * P_yd) / (1.0 + r_b)
+                                             : X / (1.0 + r_b);
+                if (frame_on) P_y = Y_f;
             }
             // Bulk yield (mat.has_bulk_yield): Bingham-OVERSTRESS backward Euler on the pair.
-            // When the trial P_e leaves [tau_II - sigma_T, Y_c], the volumetric viscous flow is
-            // driven by the EXCESS over the yield stress P_y only (Bingham element), so the
+            // When the trial P_e leaves [(1-phi)(tau_II - sigma_T), Y_c], the volumetric viscous
+            // flow is driven by the EXCESS over the yield stress P_y only (Bingham element), so the
             // solid row's drain term becomes r_b*(P_e - P_y) and the closed form
             //   P_e = (X + r_b*P_y) / (1 + r_b)        (-> P_y on the physical tau_b = zeta1/K)
             // with the CONJUGATE fluid exchange s_c*(P_e - P_y) below (both conjugate terms
@@ -1232,7 +1283,9 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                                    * (second_invariant(s) - (*var.cf_ten_max)[e]);
                 double yield = 0.0;
                 bool clamped = false;
-                if (P_e < pe_lo)               { yield = pe_lo; clamped = true; }
+                // The tensile (hydrofracture) branch overrides a frame hold: held = false
+                // re-arms the viscous drain and the exchange with the yield datum.
+                if (P_e < pe_lo)               { yield = pe_lo; clamped = true; held = false; tens = true; }
                 else if (Y_c > 0.0 && P_e > Y_c) { yield = Y_c;  clamped = true; }
                 if (clamped) {
                     // Composed with decompaction weakening: re-solve the overstress return
@@ -1253,11 +1306,18 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                     if (a > deps_max) deps_max = a;
                 }
             }
-            srow[3*e + 0] = P_e;
-            srow[3*e + 1] = g_eff;
-            srow[3*e + 2] = P_y;
+            srow[4*e + 0] = P_e;
+            srow[4*e + 1] = g_eff;
+            srow[4*e + 2] = P_y;
+            srow[4*e + 3] = held ? 1.0 : (tens ? 2.0 : 0.0);   // 2.0 opens a sealed barrier node
             }   // end solid row
-            const double s_c_eff = decomp ? s_c / g_eff : s_c;
+            if (held) ++n_hold;
+            // Held element: no viscous drain this substep, so the conjugate exchange and the
+            // r_b-carrying terms of the fluid row vanish too (single-state rule: both rows
+            // switch together). The elastic exchange inv_KSf*(P_e - P_e_old) stays -- that is
+            // the poroelastic (undrained) response of the held frame.
+            const double r_b_eff = held ? 0.0 : r_b;
+            const double s_c_eff = held ? 0.0 : (decomp ? s_c / g_eff : s_c);
             // FLUID ROW. On a compaction_yp_pair_top pinned element the hydrostatic pin IS the row: pf is
             // prescribed, so the diffusion + conjugate-exchange update is replaced outright rather
             // than computed and then overwritten. Two consequences that matter: the later
@@ -1278,10 +1338,10 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                 // S_f + a, so the explicit-diffusion CFL relaxes by 1 + a/S_f
                 // (~1 + 1/(K*S_pair) = 41x at phi = 0.01); the paired dt_cf bound in
                 // geometry.cxx switches with this knob.
-                const double a = (1.0 + r_b / g_eff) / K_e;
+                const double a = (1.0 + r_b_eff / g_eff) / K_e;
                 pf_new = pf0 + (-dt * divq
                                 + a * ((P_e + pf_it) - P_t0)
-                                + (r_b / (g_eff * K_e)) * (P_e_old - P_y))
+                                + (r_b_eff / (g_eff * K_e)) * (P_e_old - P_y))
                              / (S_f + a);
             } else {
                 pf_new = pf0 + dt * (-divq / S_f)
@@ -1316,8 +1376,11 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                     g_fill = (pf_new - pf_f) / dil_W;
                     if (g_fill > 1.0) g_fill = 1.0;
                     if (g_fill < 0.0) g_fill = 0.0;
-                    if (!decomp) {
-                        P_e += K_e * B * g_fill / (1.0 + r_b);      // elastic push-back
+                    // A HELD element takes the pure elastic push-back (r_b_eff = 0): the
+                    // decomp re-solve below would relax it two-sidedly toward Y_f with the
+                    // full r_b after the fluid row was formed with s_c_eff = 0 (reviewer MAJOR).
+                    if (!decomp || held) {
+                        P_e += K_e * B * g_fill / (1.0 + r_b_eff);  // elastic push-back
                     } else {
                         P_e = decomp_pe_solve(X + K_e * B * g_fill, r_b, P_y,
                                               dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
@@ -1478,6 +1541,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             mvar.cf_nsolve_noconv = n_solve_noconv;
         if (n_solve_nonmono > mvar.cf_nsolve_nonmono)
             mvar.cf_nsolve_nonmono = n_solve_nonmono;
+        mvar.cf_nhold = n_hold;   // last (sub)step/sweep wins, like cf_nyield
     }
 
 #ifdef NPROF
@@ -1523,15 +1587,21 @@ static double mesh_extreme_z(const Variables& var, bool top)
 // depth extent, remeasured every call, so it still reaches zero at the band's inner edge on any mesh
 // (a one-cell Heaviside sink is what seeds grid-scale porosity structure -- ASPECT ramps its
 // extraction over a layer for the same reason).
-// BASE band (fix_bottom_porosity): the mirror -- a reservoir SOURCE. Buoyant melt segregates upward
-// and would deplete the near-base phi (the base row is pinned to phi0, but the rows just above
-// drain below phi0); where phi < phi0 this ADDS melt (reservoir supply), where above it removes
-// it. The no-flux Darcy base is kept (opening it to the nodal flux is numerically unstable --
-// corner blow-up); this is a bounded volumetric source, not a flux BC.
-// Surface-band relaxation toward phi0. The BASE-reservoir variant was removed with its
-// (never-taken) from_surface = false branch, so the band is always measured from the top.
+// Background porosity of element e: the per-material value (ic.porosity_blob_background_mat, by
+// dominant marker material -- the same rule initial_melt_blob seeds with) or the scalar phi0.
+static inline double bg_phi_elem(const Variables& var, const double_vec& bg_mat, double phi0, int e)
+{
+    if (bg_mat.empty()) return phi0;
+    const int_vec& cnt = (*var.elemmarkers)[e];
+    return bg_mat[std::max_element(cnt.begin(), cnt.end()) - cnt.begin()];
+}
+
+// Surface-band relaxation toward the element's background porosity. The BASE-reservoir variant
+// was removed with its (never-taken) from_surface = false branch, so the band is always measured
+// from the top.
 static void relax_phi_band(const Variables& var, double_vec& porosity,
-                           double phi_bg, double bg_relax, const SurfaceTopo& topo)
+                           const double_vec& bg_mat, double phi_bg, double bg_relax,
+                           const SurfaceTopo& topo)
 {
     const double z_ref = mesh_extreme_z(var, /*top=*/true);
     double removed = 0.0;   // budget: net melt removed by this (non-conserving) relaxation
@@ -1552,7 +1622,7 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
     // division by ~0; the taper is then constant, which is the correct limit for one row.
     const bool graded = band_z > 0.0;
     #pragma omp parallel for default(none) \
-        shared(var, porosity, phi_bg, bg_relax, z_ref, topo, band_z, graded) \
+        shared(var, porosity, bg_mat, phi_bg, bg_relax, z_ref, topo, band_z, graded) \
         reduction(+:removed)
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
@@ -1565,7 +1635,7 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
         }
         double frac = var.dt * bg_relax * taper * taper;
         if (frac > 1.0) frac = 1.0;
-        const double dphi = frac * (porosity[e] - phi_bg);
+        const double dphi = frac * (porosity[e] - bg_phi_elem(var, bg_mat, phi_bg, e));
         removed += dphi * (*var.volume)[e];
         porosity[e] -= dphi;
     }
@@ -1584,7 +1654,8 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     const double phi_min    = param.mat.porosity_min;
     const double phi_max    = param.mat.porosity_max;
     const double phi_bg     = param.ic.porosity_blob_background;
-    const bool   fix_bottom = param.bc.fix_bottom_porosity;   // pin bottom-boundary phi to phi0
+    const double_vec& bg_mat = param.ic.porosity_blob_background_mat; // per-material background (empty = phi_bg)
+    const bool   fix_bottom = param.bc.fix_bottom_porosity;   // pin bottom-boundary phi to the background
     const double bg_relax   = param.mat.porosity_background_relax;
     const double kappa      = param.mat.porosity_hyperdiffusion;
     const double drain      = param.bc.surface_drain_efficiency;   // free-surface extraction efficiency [0..1]
@@ -1674,19 +1745,20 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         (*var.cf_budget)[LED_OUTFLUX_RAW] += var.dt * (*var.cf_divq_flux)[0];
 
         // STAGE 2 -- Dirichlet BOTTOM porosity BC (fix_bottom_porosity): hold the bottom-boundary
-        // elements at the background phi0 (a fixed-porosity reservoir/inflow condition), so melt
+        // elements at their background porosity (a fixed-porosity reservoir/inflow condition), so melt
         // entering from below does not accumulate/deplete at the base. Overwrites whatever STAGE 1
         // transported there.
         if (fix_bottom) {
             double pinned = 0.0;   // budget: net melt removed by the pin (negative = reservoir feed)
-            #pragma omp parallel for default(none) shared(var, porosity, phi_bg) \
+            #pragma omp parallel for default(none) shared(var, porosity, bg_mat, phi_bg) \
                 reduction(+:pinned)
             for (int e = 0; e < var.nelem; ++e) {
                 ConstConnAccessor conn = (*var.connectivity)[e];
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
                     if ((*var.bcflag)[conn[i]] & BOUNDZ0) {
-                        pinned += (porosity[e] - phi_bg) * (*var.volume)[e];
-                        porosity[e] = phi_bg;
+                        const double phi_e = bg_phi_elem(var, bg_mat, phi_bg, e);
+                        pinned += (porosity[e] - phi_e) * (*var.volume)[e];
+                        porosity[e] = phi_e;
                         break;
                     }
             }
@@ -1719,12 +1791,12 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         (*var.cf_budget)[LED_VOLADV] += voladv;
     }
 
-    // STAGE 3 -- boundary-band relaxation toward phi0 (see relax_phi_band above): surface drain
+    // STAGE 3 -- boundary-band relaxation toward the background (see relax_phi_band above): surface drain
     // always; base reservoir source only with the fixed-porosity base. The SURFACE sponge acts on
     // var.is_top_elem only, so it no longer needs a positive delta_c_bg (`band` is the BASE band).
     if (bg_relax > 0.0) {
         const SurfaceTopo& topo = var.surf_ref->rock;   // per-step instance (geometric elev only)
-        relax_phi_band(var, porosity, phi_bg, bg_relax, topo);   // surface: top_elems
+        relax_phi_band(var, porosity, bg_mat, phi_bg, bg_relax, topo);   // surface: top_elems
         // Tier-2 T2-FS-11: the BASE-reservoir relaxation branch is RETIRED (it had been a
         // commented-out call while two --help strings described it as live). The reservoir
         // base is the phi pin + one-way inflow valve (fix_bottom_porosity), nothing else.
@@ -1754,14 +1826,18 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // (at phi_c = 0 the gate set would be phi <= phi_min, which used to diffuse freely).
     const double phi_gate = std::max(phi_min, cf_phi_c(param));
     const bool   gate_on  = phi_gate > phi_min;
+    const bool   sealed   = param.mat.percolation_sealed;   // gated elements: no change at all
     if (kappa > 0.0) {
         double_vec s1(porosity);
-        smooth_elem_field(var, s1, *var.ntmp, *var.etmp);   // s1 = S(phi) (neighbor average)
+        if (sealed)   // barrier: the ungated side must not diffuse toward the lid's phi
+            smooth_elem_field_masked(var, s1, *var.ntmp, *var.etmp, *var.cf_gate_e);
+        else
+            smooth_elem_field(var, s1, *var.ntmp, *var.etmp);   // s1 = S(phi) (neighbor average)
         double r = kappa * var.dt;                          // dt-scaled diffusion weight
         if (r > 1.0) r = 1.0;                               // explicit-diffusion stability
         double dM = 0.0, Vsum = 0.0;
         #pragma omp parallel for default(none) \
-            shared(var, porosity, s1, r, phi_min, phi_max, phi_gate, gate_on) \
+            shared(var, porosity, s1, r, phi_min, phi_max, phi_gate, gate_on, sealed) \
             reduction(+:dM, Vsum)
         for (int e = 0; e < var.nelem; ++e) {
             if ((*var.is_top_elem)[e]) continue;            // keep the top-row pin
@@ -1771,7 +1847,9 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             if (newphi < phi_min) newphi = phi_min;
             if (newphi > phi_max) newphi = phi_max;
             const bool gated = gate_on && old <= phi_gate;
-            if (gated && newphi < old) newphi = old;         // one-way: may gain, never lose
+            const bool closed = sealed && (*var.cf_gate_e)[e] > 0.5;
+            if (gated && (closed || newphi < old)) newphi = old;   // one-way: may gain, never
+                                                                   // lose; closed barrier: fixed
             dM += (newphi - old) * vol;
             if (!gated) Vsum += vol;                         // only ungated elements are shifted
             porosity[e] = newphi;

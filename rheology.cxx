@@ -2864,8 +2864,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // Only for plastic rheologies (rh_ep/rh_evp): they use the incremental elastic()/maxwell()
         // paths for which the isotropic shift is exactly neutral. Pure rh_viscous overwrites s, and
         // has no yield, so it is excluded.
+        // Connectivity gate (doc/dev/compaction-flow-yp-pair.md, Keller, May & Kaus 2013 eq. 19
+        // x_phi; Dymkova & Gerya 2013): melt at or below the percolation threshold is DISCONNECTED
+        // and its pressure does not reduce the frictional confinement -- the Terzaghi shift applies
+        // only to a connected pore fluid. Armed only when phi_c > 0 (otherwise the shift applies at
+        // every phi).
         const bool cf_eff_stress = param.control.is_compaction_flow()
-                                  && (param.mat.rheol_type & MatProps::rh_plastic);
+                                  && (param.mat.rheol_type & MatProps::rh_plastic)
+                                  && !(cf_phi_c(param) > 0.0 && (*var.porosity)[e] <= cf_phi_c(param));
         double pf_eff = 0.0;
         if (cf_eff_stress) {
             pf_eff = var.mat->failure_pressure_coeff(e) * (*var.fluid_pressure)[e];

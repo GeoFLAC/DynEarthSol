@@ -130,7 +130,7 @@ Connected melt (`g > 0`) in an element whose background melt is below `phi_c_eff
 excess `porosity_max - phi_c_eff` at any `phi` (`phi_refine_factor_uncapped`). A channel through
 sealed rock, such as an eruption path through a lid, then refines fully, where the linear rule
 stays under R9's onset. A host with a background above the threshold keeps the linear rule.
-- The background is `cf_bg_phi_elem` (`ic.melt_blob_background_mat` by dominant material, else
+- The background is `cf_bg_phi_elem` (`ic.porosity_blob_background_mat` by dominant material, else
   `ic.porosity_blob_background`), as in the transport. Damage that lowers `phi_c` below it unseals.
 - Gate: `test-cf-phi-sealed-tiny.cfg`, where the linear rule never splits: 55 R9 splits against
   0 with the switch off (`doc/dev/compaction-flow-tests.md` §3.8).

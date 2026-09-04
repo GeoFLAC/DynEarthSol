@@ -1426,7 +1426,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("bc.fix_bottom_porosity", opt::value<bool>(&p.bc.fix_bottom_porosity)->default_value(false),
          "Compaction-flow fixed-porosity RESERVOIR base: if true, (a) pin the bottom-boundary (BOUNDZ0) elements' "
-         "phi to the background phi0 every step, (b) open the base Darcy BC to a one-way INFLOW valve "
+         "phi to the background phi0 (or the element's material value under ic.porosity_blob_background_mat) "
+         "every step, (b) open the base Darcy BC to a one-way INFLOW valve "
          "(upward q admitted -- the reservoir feeds the column at the ~q0 rate the local Darcy law carries "
          "with the pinned phi0 row; downward leakage still clamped to zero). (A third clause -- base-band "
          "phi relaxation under porosity_background_relax -- was retired; the code path had been dead while this "
@@ -1714,9 +1715,20 @@ static void declare_parameters(opt::Registry &cfg,
          "solitary wave; set ic.porosity_blob_gaussian = yes for a Gaussian). The default parameters give a "
          "domain-centered circle (2D) / sphere (3D); overwrites the melt-model phi where applied.\n")
         ("ic.porosity_blob_amplitude", opt::value<double>(&p.ic.porosity_blob_amplitude)->default_value(0.1),
-         "Melt blob: peak melt fraction at the center. phi = background + amplitude*exp(-r^2/(2*sigma^2)).\n")
+         "Porosity blob: peak porosity anomaly above the background phi0 (both profiles; see "
+         "ic.porosity_blob_gaussian). With compaction flow, background + amplitude must be < 1.\n")
         ("ic.porosity_blob_background", opt::value<double>(&p.ic.porosity_blob_background)->default_value(0.0),
-         "Melt blob: uniform background melt fraction added everywhere; default 0.\n")
+         "Porosity blob: uniform background porosity phi0 added everywhere; default 0. "
+         "Compaction flow requires > 0 (it sets the compaction length).\n")
+        ("ic.porosity_blob_background_mat", opt::list()->default_value("[]"),
+         "Per-material background porosity '[b0, b1, ...]' (one per material, or one value "
+         "broadcast). Empty (default) = use ic.porosity_blob_background everywhere. When set, each "
+         "element's background is the value of its dominant marker material and the blob "
+         "anomaly is added on top; the surface-band relaxation and the reservoir base pin also pull "
+         "toward the material's value, while the SCALAR porosity_blob_background stays the reference "
+         "for the solitary-wave seed and delta_c. A material "
+         "at or below mat.percolation_threshold is a percolation barrier "
+         "(doc/dev/compaction-flow-yp-pair.md).\n")
         ("ic.pore_pressure_offset", opt::value<double>(&p.ic.pore_pressure_offset)->default_value(0.0),
          "Compaction-flow fluid-pressure IC: uniform offset [Pa] added everywhere. With the top-row "
          "Dirichlet pin (re-imposed from step 1) this creates a STEP boundary condition -- the "
@@ -2117,6 +2129,20 @@ static void declare_parameters(opt::Registry &cfg,
          "25.\n")
 
         // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3)
+        ("mat.percolation_sealed", opt::value<bool>(&p.mat.percolation_sealed)->default_value(false),
+         "Make the percolation threshold a SEALED barrier instead of the one-way trap "
+         "(doc/dev/compaction-flow-yp-pair.md): every node touching an element at or below "
+         "percolation_threshold carries zero Darcy flux, so a sub-threshold layer neither drives, "
+         "receives nor loses melt and keeps its pore pressure; melt arriving from a percolating "
+         "neighbour PONDS in that neighbour (conservative by construction -- the flux is zeroed "
+         "before the divergence is formed). The divq smoother and the hyperdiffusion run on the "
+         "ungated set only, so gated elements stay FIXED. RELIEF: with compaction_yp_pair + "
+         "has_bulk_yield a barrier node opens while a supporting element sits on the C1 tensile "
+         "clamp (hydrofracture), and the barrier row may then gain melt (trap semantics); "
+         "otherwise the seal is absolute. EXPERIMENTAL: a sealed k = 0 layer over a fed melt "
+         "column is squeezed undrained and has detonated in every gate arm so far "
+         "(doc/dev/compaction-flow-yp-pair.md). Requires percolation_threshold > 0. Default no "
+         "(the one-way trap, bit-exact).\n")
         ("mat.compaction_viscosity_ratio", opt::value<double>(&p.mat.compaction_viscosity_ratio)->default_value(1e3),
          "Compaction-flow bulk/shear viscosity ratio; compaction viscosity zeta = r_zeta*eta*phi^-m_visc. "
          "NOTE the default 1e3 is a DELIBERATE numerical departure: Y&P 2015 Eq. 24 derives the "
@@ -2179,9 +2205,23 @@ static void declare_parameters(opt::Registry &cfg,
          "Compression-side bulk yield Y_c [Pa] (pore-collapse cap) for has_bulk_yield: P_e above "
          "Y_c is clipped and routed to plastic compaction (porosity destroyed). 0 (default) = no "
          "compression cap (tensile/dyking branch only).\n")
+        ("mat.frame_yield", opt::list()->default_value("[0]"),
+         "Per-material FRAME compaction yield Y_frame [Pa] '[y0, y1, ...]' "
+         "(doc/dev/compaction-flow-yp-pair.md; Perzyna overstress cap after Jacquey & Cacace 2020 "
+         "part II). The Y&P pair's viscous compaction and its conjugate fluid exchange act only on "
+         "the excess <P_e - Y_frame>: an element whose trial effective pressure X = P_e_old - K*dvol "
+         "stays at or below Y_frame is poroelastic this substep (P_e = X, no drain, no exchange) "
+         "and HOLDS its drained effective pressure -- the solid frame carries that part of the "
+         "load. Above Y_frame the pair relaxes P_e toward Y_frame (not 0) on the physical "
+         "zeta/K. The C1 tensile branch (has_bulk_yield) overrides the hold; the pinned "
+         "compaction_yp_pair_top band keeps its own drained datum. 0 (default) = McKenzie rest state "
+         "P_e -> 0, bit-exact. Requires compaction_yp_pair; with pore_collapse_yield > 0 that cap must be "
+         ">= max Y_frame. Y_frame = 0 in a hot low-porosity mantle recovers every magmon "
+         "benchmark; a value above the drained (1-phi)*(P_lith - pf_hyd) keeps a cold crust or "
+         "jammed mush drained.\n")
         ("mat.decompaction_weakening", opt::value<double>(&p.mat.decompaction_weakening)->default_value(1.0),
-         "Decompaction weakening factor R (Rass et al. 2019 Eq. 8; Stage C2 of "
-         "doc/dev/compaction-flow-yp-pair.md): the pair's compaction viscosity collapses by 1/R where "
+         "Decompaction weakening factor R (Rass et al. 2019 Eq. 8; "
+         "doc/dev/compaction-flow-yp-pair.md): the pair's compaction viscosity drops by 1/R where "
          "the matrix decompacts, zeta_eff = zeta*[1 + (1/2)(1/R-1)(1 + tanh(-P_e/lam))], solved "
          "per element inside every sweep. Channels live on delta_c/sqrt(R): keep >= 8 elements "
          "per local delta_c (watch res_dc_h_min in the .compaction log). Requires compaction_yp_pair and "
@@ -2235,7 +2275,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Default false (off, bit-exact).\n")
         ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(0.0),
          "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
-         "(porosity_blob_background) over the FREE-SURFACE BAND -- exactly var.is_top_elem, the nodal "
+         "(porosity_blob_background, or the element's material value under porosity_blob_background_mat) "
+         "over the FREE-SURFACE BAND -- exactly var.is_top_elem, the nodal "
          "support of the BOUNDZ1 nodes (~2 element rows), the same elements that carry the pf pin and "
          "the eruption drain: dphi/dt = -rate*taper^2*(phi - phi0), with taper = 1 at the surface "
          "falling to 0 at the band's inner edge over the band's own measured depth. Before 2026-07-30 "
@@ -3848,6 +3889,56 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "). At or above the upper clamp no element can ever percolate and the Darcy flux "
                           "is identically zero.");
             }
+            // Frame cap (F2): pair-only, and the pore-collapse cap must sit above it or the whole
+            // domain parks on the compression yield surface. p.mat.frame_yield fills late
+            // in validate_parameters, so read a local copy (the biot_coeff precedent).
+            {
+                double_vec fy_local;
+                get_numbers(vm, "mat.frame_yield", fy_local, p.mat.nmat, "mat.num_materials", true);
+                double fy_max = 0.0;
+                for (std::size_t m = 0; m < fy_local.size(); ++m) {
+                    if ( fy_local[m] < 0.0 ) {
+                        die_error(EXIT_CONFIG_VALUE, "mat.frame_yield[", m, "] must be >= 0 (0 = off); "
+                                  "got ", fy_local[m], ".");
+                    }
+                    fy_max = std::max(fy_max, fy_local[m]);
+                }
+                if ( fy_max > 0.0 && !p.control.compaction_yp_pair ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.frame_yield > 0 requires control.compaction_yp_pair = yes "
+                              "(the frame cap lives in the pair's solid row; the legacy relaxation path "
+                              "has no threshold form).");
+                }
+                if ( fy_max > 0.0 && p.mat.has_bulk_yield && p.mat.pore_collapse_yield > 0.0
+                     && p.mat.pore_collapse_yield < fy_max ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.pore_collapse_yield (", p.mat.pore_collapse_yield,
+                              ") must be >= max mat.frame_yield (", fy_max, "): a pore-collapse cap "
+                              "below the frame yield puts every held element on the compression yield "
+                              "surface.");
+                }
+            }
+            if ( p.mat.percolation_sealed && cf_phi_c(p) <= 0.0 ) {
+                std::cerr << "Error: mat.percolation_sealed requires mat.percolation_threshold > 0 "
+                          << "(there is no barrier to seal at phi_c = 0).\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+            // p.ic.porosity_blob_background_mat fills ~1000 lines later in this function, so
+            // validate a local copy (the biot_coeff / frame_yield idiom; reviewer MAJOR --
+            // the first version iterated an empty vector and accepted 0.9 against phi_max 0.5).
+            {
+                std::string bs = vm.str("ic.porosity_blob_background_mat");
+                bs.erase(std::remove_if(bs.begin(), bs.end(), ::isspace), bs.end());
+                if (bs != "[]" && !bs.empty()) {
+                    double_vec bg_local;
+                    get_numbers(vm, "ic.porosity_blob_background_mat", bg_local, p.mat.nmat, "mat.num_materials", true);
+                    for (std::size_t m = 0; m < bg_local.size(); ++m) {
+                        const double b = bg_local[m];
+                        if ( b < 0.0 || b >= p.mat.porosity_max ) {
+                            die_error(EXIT_CONFIG_VALUE, "ic.porosity_blob_background_mat[", m, "] = ", b,
+                                      " must be in [0, mat.porosity_max = ", p.mat.porosity_max, ").");
+                        }
+                    }
+                }
+            }
 
             const double phi0 = p.ic.porosity_blob_background;
             if ( phi0 <= 0.0 ) {
@@ -5064,6 +5155,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #endif
         }
 
+        // Per-material background porosity (empty list = scalar ic.porosity_blob_background).
+        {
+            std::string s = vm.str("ic.porosity_blob_background_mat");
+            s.erase(std::remove_if(s.begin(), s.end(), ::isspace), s.end());
+            if (s != "[]" && !s.empty())
+                get_numbers(vm, "ic.porosity_blob_background_mat", p.ic.porosity_blob_background_mat,
+                            p.mat.nmat, "mat.num_materials", true);
+        }
+
         // Hydraulic parameters
         const bool legacy_porosity = !vm.defaulted("mat.porosity");
         if (vm.as<int>("ic.porosity_option") != 0)
@@ -5119,6 +5219,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         get_numbers(vm, "mat.visc_fixed", p.mat.visc_fixed, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.frame_yield", p.mat.frame_yield, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
         if (vm.count("mat.critical_porosity") && !vm.defaulted("mat.critical_state_porosity"))
             die(EXIT_CONFIG_VALUE, "Specify only mat.critical_state_porosity or mat.critical_porosity.");
