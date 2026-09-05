@@ -1054,6 +1054,9 @@ struct Mat {
 
     // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3).
     // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
+    bool cavitation;                // pore fluid cavitates: pf >= fluid_pressure_floor, the pore volume the
+                                    // fluid cannot fill is booked as vapour porosity var.cf_phi_vap
+    double fluid_pressure_floor;    // cavitation floor [Pa] (fluid vapour pressure; default 0)
     bool percolation_sealed;           // SEALED barrier instead of the one-way gate: nodes touching a
                                     // sub-threshold element carry zero Darcy flux, gated elements
                                     // neither gain nor lose melt (doc/dev/compaction-flow-yp-pair.md)
@@ -1639,21 +1642,17 @@ struct Variables {
                          // pinned at the 2000 cap, ~2x over the limit, and nobody could tell).
                          // 0 under compaction_substep_max = 1 (legacy mode computes no demand).
     bool cf_nsub_cap_warned; // the one-time stderr warning for the truncation has fired
-    int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update
-                         // (mat.has_bulk_yield diagnostics; set in evolve_pore_pressure --
-                         // last substep/sweep of the step -- written to modelname.compaction)
-    int cf_nhold;       // pair elements HELD by the frame cap (P_e <= Y_frame, no viscous
-                         // compaction) in the last pf update; .compaction column n_frame_hold
-    double cf_pt_resid_pf;  // PT-sweep last-sweep fixed-point residual for pf (Tier-2 T2-S4):
-                             // ||pf^k - pf^{k-1}||_2 / ||pf^k - pf^0||_2 of the final sweep,
-                             // running MAX over the (sub)steps since the last .compaction frame
-                             // (reset by the writer, like cf_pe_max). -1 = no multi-sweep
-                             // data this frame (compaction_pt_sweeps <= 1) -- a sentinel that cannot
-                             // be confused with a real residual (the X8 lesson; never 0).
-    double cf_pt_resid_ps;  // same for the WRITTEN-BACK stress trace P_s, pair mode only
-                             // (run-3 Stage 0: the original pt_resid_pc was structurally
-                             // ZERO -- P_c is restored between sweeps and never iterates;
-                             // legacy multi-sweep runs report a legitimate 0 here).
+    int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update (last
+                         // substep/sweep; set in evolve_pore_pressure; .compaction)
+    int cf_nhold;       // pair elements held by the frame cap (P_e <= Y_frame) in the last pf
+                         // update; .compaction lim_frame_hold
+    int cf_ncavit;      // elements with vapour porosity > 0 after the last pf update (.compaction lim_cavit)
+    double cf_pt_resid_pf;  // final-sweep PT residual ||pf^k - pf^{k-1}||_2 / ||pf^k - pf^0||_2,
+                             // running max over the (sub)steps since the last .compaction frame (reset by
+                             // the writer). -1 = no multi-sweep data (compaction_pt_sweeps <= 1): a
+                             // sentinel, never 0, which is a plausible residual
+    double cf_pt_resid_ps;  // same for the written-back stress trace P_s, pair mode only (a
+                             // legitimate 0 on non-pair multi-sweep runs)
     int cf_nsolve_nonmono;  // decomp_pe_solve roots on the NON-MONOTONE branch (f' <= 0
                              // at the returned root; run-3 A2-M3B): max per-(sub)step
                              // element count since the last .compaction frame. Nonzero means the
@@ -1903,10 +1902,12 @@ struct Variables {
     // remesh (first post-remesh increment = 0 by construction); checkpointed when the flag is
     // on (restart fallback: refill from the restored stress, zero first increment).
     double_vec *cf_ps_old = nullptr;
-    // Scratch for the damped PT sweeps (control.compaction_pt_sweeps > 1): frozen substep-start pf and P_c,
-    //. Contents live only within one substep (the omega
-    // damping blend lives inside evolve_pore_pressure since Stage 2).
+    // Frozen substep-start pf for the PT sweeps (control.compaction_pt_sweeps > 1); lives one substep.
     double_vec *cf_pf_start = nullptr;
+    double_vec *cf_phi_vap = nullptr;        // mat.cavitation: vapour (void) porosity per element -- the pore
+                                    // volume the fluid could not fill at pf = fluid_pressure_floor. Persistent
+                                    // state: NN-remapped like fluid_pressure, saved/restored with the frame.
+    double_vec *cf_phi_vap_start = nullptr;  // frozen substep-start copy for the PT sweeps (like cf_pf_start)
     // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, written-back P_s^{k-1});
     // same lifetime as cf_pf_start. Dedicated: etmp/tmp_result are clobbered by the chain.
     double_vec *cf_pf_prev = nullptr;

@@ -102,6 +102,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_nsub_cap_warned = false;
     var.cf_nyield = 0;
     var.cf_nhold  = 0;
+    var.cf_ncavit = 0;
     var.cf_pe_max = 0.0;
     var.cf_lam_dil_max = 0.0;
     var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
@@ -114,6 +115,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_ps_old = new double_vec(e, 0.0);
     // PT-sweep scratch (control.compaction_pt_sweeps > 1): frozen substep-start pf/P_c.
     var.cf_pf_start = new double_vec(e, 0.0);
+    var.cf_phi_vap       = new double_vec(e, 0.0);   // cavitation void porosity (persistent)
+    var.cf_phi_vap_start = new double_vec(e, 0.0);
     var.cf_pf_prev  = new double_vec(e, 0.0);  // pre-final-sweep iterates (T2-S4 residual)
     var.cf_ps_prev  = new double_vec(e, 0.0);
     var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache
@@ -301,10 +304,10 @@ void reallocate_variables(const Param& param, Variables& var)
 
     // PT-sweep scratch: contents live only within one substep, plain resize.
     renew(var.cf_pf_start, var.nelem, 0.0);
-    delete var.cf_pf_prev;
-    var.cf_pf_prev = new double_vec(var.nelem, 0.0);
-    delete var.cf_ps_prev;
-    var.cf_ps_prev = new double_vec(var.nelem, 0.0);
+    // var.cf_phi_vap is NOT reallocated here: NN-remapped like fluid_pressure (persistent state).
+    renew(var.cf_phi_vap_start, var.nelem, 0.0);
+    renew(var.cf_pf_prev, var.nelem, 0.0);
+    renew(var.cf_ps_prev, var.nelem, 0.0);
     delete var.cf_psi_ref_n;
     var.cf_psi_ref_n = new double_vec(var.nnode, 0.0);
     delete var.cf_psi_n;

@@ -503,6 +503,10 @@ def process_single_frame(args):
         except KeyError:
             pass
         convert_field(des, frame, 'melt fraction', fvtu)
+        try:   # mat.cavitation only
+            convert_field(des, frame, 'vapour porosity', fvtu)
+        except KeyError:
+            pass
         
         # element number for debugging
         vtk_dataarray(fvtu, np.arange(nelem, dtype=np.int32), 'elem number')

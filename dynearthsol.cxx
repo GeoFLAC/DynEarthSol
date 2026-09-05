@@ -1128,6 +1128,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
             // Sealed-barrier relief valve: the solid row's tensile mark is read on the first
             // chain after restart; older saves leave it zero (= sealed, the safe direction).
+            // Cavitation void porosity: persistent state; older saves (or flag-off frames)
+            // restart it from zero.
+            if (param.mat.cavitation && bin.has_array("vapour porosity"))
+                bin.read_array(*var.cf_phi_vap, "vapour porosity");
             if (param.mat.percolation_sealed && bin.has_array("cf solid row held")) {
                 bin.read_array(*var.etmp, "cf solid row held");
                 for (int e = 0; e < var.nelem; ++e)

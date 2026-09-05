@@ -2129,6 +2129,19 @@ static void declare_parameters(opt::Registry &cfg,
          "25.\n")
 
         // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3)
+        ("mat.cavitation", opt::value<bool>(&p.mat.cavitation)->default_value(false),
+         "Compaction-flow cavitation floor: the pore fluid pressure cannot fall below mat.fluid_pressure_floor "
+         "(its vapour pressure). The pore volume the liquid cannot fill is booked as VAPOUR "
+         "porosity (save-frame field 'vapour porosity', .compaction columns n_cavit / vap_total) and must "
+         "close before pf rises off the floor again. P_e is untouched: the total pressure follows "
+         "the fluid down to the floor and the momentum balance reloads the frame over later steps "
+         "(the drained limit, reached by strain). Without it a sealed element "
+         "(phi <= percolation_threshold, k = 0) that dilates under doming reaches pf = -1/(phi*beta_f) "
+         "x strain, measured -45 MPa (Neuzil & Pollock 1983 unloading underpressure; real fluids "
+         "vaporise near 0, Brantut 2020). Default off (bit-exact).\n")
+        ("mat.fluid_pressure_floor", opt::value<double>(&p.mat.fluid_pressure_floor)->default_value(0.0),
+         "Cavitation floor [Pa] for mat.cavitation: the fluid vapour pressure (0 for silicate "
+         "melt; ~2e3 for water at 20 C).\n")
         ("mat.percolation_sealed", opt::value<bool>(&p.mat.percolation_sealed)->default_value(false),
          "Make the percolation threshold a SEALED barrier instead of the one-way trap "
          "(doc/dev/compaction-flow-yp-pair.md): every node touching an element at or below "
@@ -2285,6 +2298,8 @@ static void declare_parameters(opt::Registry &cfg,
          "domain at the r_zeta = 200 legality point (2235 m), and the 2026-07-29 audit measured it "
          "removing ~58% of the melt anomaly there. (The base-reservoir relaxation branch is retired "
          "-- T2-FS-11; this sponge acts on the SURFACE band only.) "
+         "Set 0 when a percolating melt column reaches the surface: the sponge holds the top row below "
+         "percolation_threshold and makes it an impermeable lid (see surface_drain_efficiency). "
          "The per-step change scales with dt (per-step fraction = dt*rate*taper^2, clamped to 1), so the "
          "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
          "discontinuity). WARNING -- this is a NON-CONSERVATIVE melt sink, not physics (2026-07-29 audit, "
@@ -2298,8 +2313,13 @@ static void declare_parameters(opt::Registry &cfg,
          "ONE-WAY drain: the fraction surface_drain_efficiency of any net melt INFLOW (div(q) < 0 -- converging flux "
          "with nowhere to go, the surface is the domain lid) is extracted through the surface (erupted) "
          "instead of accumulating; melt LEAVING a top element (div(q) > 0) is untouched. A genuine sink "
-         "(intended non-conservation, logged by the melt budget). 1 = full extraction (default), 0 = off "
-         "(melt piles up against the lid).\n")
+         "(intended non-conservation, logged by the melt budget). 1 = full extraction (default), 0 = off. "
+         "WHEN A PERCOLATING MELT COLUMN REACHES THE SURFACE set this to 0 (and porosity_background_relax = 0): "
+         "the drain keeps the top row at the background phi, i.e. BELOW percolation_threshold, so the row "
+         "is an impermeable lid, the column piles beneath it (7 MPa pf jump across one element, top-node "
+         "outflux 6% of the arriving flux) and the drain + sponge delete what the lid blocks. With both off "
+         "the top row percolates and the one-way surface valve carries the arriving flux out (measured "
+         "on b2d-evp-frame-demo, analysis/examples/165).\n")
         ("mat.porosity_hyperdiffusion", opt::value<double>(&p.mat.porosity_hyperdiffusion)->default_value(1e-12),
          "Compaction flow GLOBAL real Laplacian diffusion RATE [1/s] on phi among elements: dphi/dt = "
          "kappa*(S-I)phi, i.e. phi += kappa*dt*(S(phi)-phi), where S is one NMD (element-node-element, "
@@ -4077,6 +4097,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "-- the undrained Biot modulus M = 1/(phi*beta_f) diverges as phi -> 0; set a "
                           "positive transport floor.");
             }
+            if ( p.control.compaction_pair_fs_form && p.mat.cavitation ) {
+                // The fs identity divides the fluid row by S_f + a (a = (1 + r_b/g)/K), which scales
+                // the increment relative to the sweep iterate, not the level: the void conversion
+                // S_eff*(pf - floor) would under-book cavitation onset by a*(pf0 - floor). Not derived.
+                die_error(EXIT_CONFIG_VALUE, "mat.cavitation is not implemented for "
+                          "control.compaction_pair_fs_form (void conversion of the fixed-stress identity row not "
+                          "derived).");
+            }
             if ( p.control.compaction_pair_fs_form && !p.control.compaction_yp_pair ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_pair_fs_form is a form of the PAIR's fluid row and "
                           "requires control.compaction_yp_pair.");
@@ -4541,6 +4569,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.has_bulk_yield )            orphan = "mat.has_bulk_yield";
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
+            else if ( p.mat.cavitation )            orphan = "mat.cavitation";
             else if ( p.control.compaction_damp_solid_vel )    orphan = "control.compaction_damp_solid_vel";
             // compaction_solid_vel_state is NOT an orphan candidate: default ON, and inert
             // without compaction flow (the update_velocity conditional requires porosity_evolution_option = 3).

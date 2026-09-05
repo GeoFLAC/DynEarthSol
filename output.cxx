@@ -445,7 +445,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
                * param.control.gravity * var.delta_c_bg;
     }
 
-    double melt_total = 0.0;
+    double melt_total = 0.0, vap_total = 0.0;   // vap_total: sum(phi_vap*vol), cavitation void volume
     double phi_min = 1.0, phi_max = 0.0;
     double pf_min = std::numeric_limits<double>::max(), pf_max = -pf_min;
     double pc_absmax = 0.0, divq_absmax = 0.0;
@@ -462,6 +462,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
         const double vol = (*var.volume)[e];
 
         melt_total += phi * vol;
+        vap_total  += (*var.cf_phi_vap)[e] * vol;
         if (phi < phi_min) phi_min = phi;
         if (phi > phi_max) phi_max = phi;
         if (pf < pf_min) pf_min = pf;
@@ -580,6 +581,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "sol_nonmono_fmax", 8, var.cf_nsolve_nonmono);
     cf_int(row, "sol_nsub_demand_fmax", 8, var.cf_nsub_demand);
     cf_int(row, "lim_frame_hold", 8, var.cf_nhold);
+    cf_int(row, "lim_cavit", 8, var.cf_ncavit);
+    cf_real(row, "st_vap_total", 14, 8, vap_total);
     row.header += '\n';
     row.line += '\n';
 
@@ -767,6 +770,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // written when the flag is on so restart resumes bit-deterministically.
         if (param_.control.compaction_fixed_stress > 0.0)
             bin.write_cell_array(*var.cf_ps_old, "fixed stress ps_old");
+        // Cavitation void porosity (mat.cavitation): persistent state, restored on restart.
+        if (param_.mat.cavitation)
+            bin.write_cell_array(*var.cf_phi_vap, "vapour porosity");
         // Sealed-barrier relief valve reads the previous substep's solid row (slot 3 == 2.0)
         // on the first chain of a step: lagged cross-step state, so checkpoint it when armed.
         // Only slot 3 (held/tensile mark) is read across steps; it goes out as a per-element

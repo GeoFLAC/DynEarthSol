@@ -602,6 +602,8 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
     double_vec& pf       = *var.fluid_pressure;
     double_vec& pf_start = *var.cf_pf_start;
     pf_start = pf;                     // frozen substep-start state
+    if (param.mat.cavitation)
+        *var.cf_phi_vap_start = *var.cf_phi_vap;   // same freezing rule for the void state
     // Y&P pair: evolve_pore_pressure also advances the stress TRACE; freeze the substep-start
     compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
     const bool yp_pair = param.control.compaction_yp_pair;
@@ -1002,6 +1004,21 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // doc/dev/compaction-flow-yp-pair.md). Guards reported below the loop.
     const bool bulk_yield = param.mat.has_bulk_yield;
     const double Y_c = param.mat.pore_collapse_yield; // 0 = no compression cap
+    // CAVITATION FLOOR (mat.cavitation): the fluid row cannot take pf below pf_floor (its
+    // vapour pressure). The fluid volume the row asked for but the liquid cannot supply is
+    // booked as vapour porosity phi_vap = S_f*(pf_floor - pf_unclamped), which must close
+    // again before pf can rise above the floor on recompression. The solid row is NOT
+    // touched: P_e stays the frame's strain response, so the writeback lowers the total
+    // pressure by the suction the vapour cannot transmit and the momentum balance loads
+    // the frame over the following steps (drained limit reached by strain, never by a
+    // pressure transfer). Cures the 1/(phi beta_f) suction of a sealed dilating element
+    // (measured -45 MPa; Neuzil & Pollock 1983 unloading underpressure, Brantut 2020
+    // vaporisation cap). Flag off: bit-exact.
+    const bool cavit = param.mat.cavitation;
+    const double pf_floor = param.mat.fluid_pressure_floor;
+    double_vec& phi_vap = *var.cf_phi_vap;
+    const double_vec& vap_start = pf_base ? *var.cf_phi_vap_start : *var.cf_phi_vap;
+    int    n_cavit = 0;      // elements with vapour porosity > 0 after this call (.compaction n_cavit)
     int    ny_clamp = 0;     // elements on the bulk yield surface this call
     int    n_hold = 0;       // pair elements held by the frame cap this call (.compaction n_frame_hold)
     int    n_solve_noconv = 0;  // decomp_pe_solve exits without |f| <= ftol (Tier-2 M3b)
@@ -1076,8 +1093,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, src_fac, fs_form) \
-        reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono, n_hold) reduction(max:deps_max)
+               dilat, dil_W, msrc, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start) \
+        reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono, n_hold, n_cavit) reduction(max:deps_max)
     for (int e = 0; e < var.nelem; ++e) {
         bool dc_ok = true;   // ALL decomp_pe_solve calls on this element converged (M3b;
                              // run-3 A2-M3B: accumulated with &=, not overwritten -- an
@@ -1394,6 +1411,20 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             // the SAME value or the round-trip identity breaks by (1-phi)*(1-omega)*dpf per
             // substep (measured +22.6% spurious P_e on the T-D pair arm). The dilatancy gate
             // above reads the raw row value (heuristic supply gate; pre-blend by choice).
+            // Cavitation floor (see the header note): the void opens by the fluid volume the row
+            // could not supply and must close before pf leaves the floor. Applied to the RAW row value, before the
+            // omega blend, so a damped sweep books the full void. P_e is left alone --
+            // the total pressure drops with the fluid and the mechanics reload the frame.
+            if (cavit && !pinned_e) {
+                const double pf_unc = pf_new;
+                const double head = pf_unc - pf_floor;               // >0: fluid above the floor
+                const double vap0 = vap_start[e];
+                double vap = vap0 - S_f * head;                      // void after this substep (fs_form rejected by validation)
+                if (vap > 0.0) pf_new = pf_floor;                    // void open: liquid at vapour pressure
+                else { vap = 0.0; pf_new = pf_unc - vap0 / S_f; }    // void closed: the rest pressurises
+                phi_vap[e] = vap;
+                if (vap > 0.0) ++n_cavit;
+            }
             if (omega < 1.0)
                 pf_new = (1.0 - omega) * pf_it + omega * pf_new;
             fluid_pressure[e] = pf_new;
@@ -1508,8 +1539,25 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
             if (fluid_pressure[e] > pf_cap) fluid_pressure[e] = pf_cap;
         }
+        // Cavitation floor on the legacy row (no solid writeback here; the effective stress
+        // follows through rheology's sigma + pf). Same void bookkeeping as the pair branch,
+        // on the raw row value before the omega blend.
+        // Top-row elements are Dirichlet-pinned by apply_pf_top_bc below and never cavitate
+        // (clamping them would grow a fake void against the pin every substep). Under
+        // compaction_fixed_stress the row divides by the stabilized storage; the physical storage is
+        // used for the void level, the increment part is split-damped and converges over steps.
+        if (cavit && !pair_e && !is_top_e) {
+            const double S_l = cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e), var.mat->bulkm(e));
+            const double head = fluid_pressure[e] - pf_floor;
+            const double vap0 = vap_start[e];
+            double vap = vap0 - S_l * head;
+            if (vap > 0.0)      fluid_pressure[e] = pf_floor;
+            else { vap = 0.0; fluid_pressure[e] -= vap0 / S_l; }
+            phi_vap[e] = vap;
+            if (vap > 0.0) ++n_cavit;
+        }
         // omega damping blend, LEGACY elements (after the hf cap, preserving the pre-Stage-2
-        // order row -> cap -> blend). Pair elements blended before their writeback above.
+        // order row -> cap -> clamp -> blend). Pair elements blended before their writeback above.
         if (!pair_e && omega < 1.0)
             fluid_pressure[e] = (1.0 - omega) * pf_it + omega * fluid_pressure[e];
         if (!dc_ok) ++n_solve_noconv;     // Tier-2 M3b: count once per element
@@ -1542,6 +1590,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
         if (n_solve_nonmono > mvar.cf_nsolve_nonmono)
             mvar.cf_nsolve_nonmono = n_solve_nonmono;
         mvar.cf_nhold = n_hold;   // last (sub)step/sweep wins, like cf_nyield
+        mvar.cf_ncavit = n_cavit;
     }
 
 #ifdef NPROF

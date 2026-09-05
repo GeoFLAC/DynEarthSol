@@ -45,6 +45,7 @@ OUTSIDE = {
     "cf_dphi_pl_eff": "compaction flow", "cf_dphi_pl_rate": "compaction flow",
     "cf_gate_e": "compaction flow", "cf_msrc_e": "compaction flow",
     "cf_pf_prev": "compaction flow", "cf_pf_start": "compaction flow",
+    "cf_phi_vap": "compaction flow", "cf_phi_vap_start": "compaction flow",
     "cf_ps_old": "compaction flow", "cf_ps_prev": "compaction flow", "cf_psi_e": "compaction flow",
     "cf_psi_n": "compaction flow", "cf_psi_ref_n": "compaction flow", "cf_q_e": "compaction flow",
     "cf_shpd": "compaction flow", "cf_solid_row": "compaction flow",

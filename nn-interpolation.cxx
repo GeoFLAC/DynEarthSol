@@ -638,6 +638,10 @@ namespace {
             // amplitude loss per remesh at 6 elements per delta_c) to CHANGED elements.
             double_vec *new_fluid_pressure = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.fluid_pressure, *new_fluid_pressure, e);
+            // Cavitation void porosity (mat.cavitation): persistent element state, carried
+            // through like fluid_pressure (untouched elements verbatim).
+            double_vec *new_phi_vap = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.cf_phi_vap, *new_phi_vap, e);
 
             // NMD sub-patch drift: DERIVED from vol_ref every step, so this remap only re-sizes
             // it (the post-remesh frame shows the averaged value). UNCONDITIONAL: the only resize.
@@ -678,6 +682,9 @@ namespace {
 
             delete var.fluid_pressure;
             var.fluid_pressure = new_fluid_pressure;
+
+            delete var.cf_phi_vap;
+            var.cf_phi_vap = new_phi_vap;
 
             delete var.vol_drift;
             var.vol_drift = new_vol_drift;

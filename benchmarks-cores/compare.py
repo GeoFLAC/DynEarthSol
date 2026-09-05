@@ -93,6 +93,12 @@ def read_data(des, frame):
         # transport -- moving phi only where k = 0, hence leaving q, v_d and pf
         # untouched -- compares BIT-EXACT on every other field.
         stuff.phi = des.read_field(frame, 'melt fraction')
+        # Cavitation void porosity (mat.cavitation): flag-gated field, zero when absent so
+        # the restart/pin comparison of a cavitating case checks the void state too.
+        try:
+            stuff.vap = des.read_field(frame, 'vapour porosity')
+        except KeyError:
+            stuff.vap = np.zeros_like(stuff.phi)
     except KeyError:
         # No compaction flow fields; fill with zeros for comparison
         stuff.vd_x = np.zeros_like(stuff.vx)
@@ -101,6 +107,7 @@ def read_data(des, frame):
         stuff.vs_z = np.zeros_like(stuff.vz)
         stuff.pf = np.zeros_like(stuff.pls)
         stuff.phi = np.zeros_like(stuff.pls)
+        stuff.vap = np.zeros_like(stuff.pls)
 
     # NMD sub-patch drift (control.nmd_stab_modulus): flag-gated, and INDEPENDENT of
     # compaction flow, so it is read outside the block above. It is now carried across a
@@ -212,6 +219,7 @@ def compare(old, new):
             (old.srII,   new.srII,   'S. rate II'),
             (old.pf,     new.pf,     'P.Fluid elem'),
             (old.phi,    new.phi,    'Porosity'),
+            (old.vap,    new.vap,    'Vapour phi'),
             (old.vdrift, new.vdrift, 'NMDvol drift'),
             (old.phi_base, new.phi_base, 'phi baseline'),
             (old.visc,   new.visc,   'Viscosity'),
