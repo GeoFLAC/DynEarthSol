@@ -420,10 +420,9 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 void Output::write_cf_budget(const Variables& var, double dt)
 {
     const Param& param = param_;
-    const double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
-    const double bound_eps = 1e-12;
-    // This writer re-derives the kernel's clamp/cap criteria and must never drift from it (it did
-    // once: rh_evp audit counted 0 cap engagements while the kernel was clipping, 2026-07-03), so it
+    double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
+    double bound_eps = 1e-12;
+    // This writer re-derives the kernel's clamp/cap criteria and must never drift from it, so it
     // reads the SAME control.compaction_ps_from_ref flag the kernel uses to pick P_s.
     const bool ps_from_ref = param.control.compaction_ps_from_ref;
     const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
@@ -434,7 +433,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
     // Local-compaction-length resolution monitor (see the header comment): needs the same
     // zeta_eff(P_e) the pair kernel uses, so the sigmoid parameters are rebuilt identically.
-    const double dw_R = param.mat.decompaction_weakening;
+    double dw_R = param.mat.decompaction_weakening;
     double dw_lam = 0.0;
     if (dw_R > 1.0) {
         const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
@@ -548,13 +547,13 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "dt[s]", 12, 4, dt);
     cf_int(row, "nsub", 6, var.cf_nsub);
     cf_real(row, "melt_total", 14, 8, melt_total);
-    cf_real(row, "melt_drained", 14, 8, (*var.cf_budget)[LED_DRAINED]);
-    cf_real(row, "melt_bandrelax", 14, 8, (*var.cf_budget)[LED_BANDRELAX]);
-    cf_real(row, "led_clamped", 14, 8, (*var.cf_budget)[LED_CLAMPED]);
-    cf_real(row, "led_pinned_base", 14, 8, (*var.cf_budget)[LED_PINNED]);
-    cf_real(row, "led_outflux", 14, 8, (*var.cf_budget)[LED_OUTFLUX]);
-    cf_real(row, "melt_plastic", 14, 8, (*var.cf_budget)[LED_PLASTIC]);
-    cf_real(row, "led_voladv", 14, 8, (*var.cf_budget)[LED_VOLADV]);
+    cf_real(row, "melt_drained", 14, 8, var.cf_budget[LED_DRAINED]);
+    cf_real(row, "melt_bandrelax", 14, 8, var.cf_budget[LED_BANDRELAX]);
+    cf_real(row, "led_clamped", 14, 8, var.cf_budget[LED_CLAMPED]);
+    cf_real(row, "led_pinned_base", 14, 8, var.cf_budget[LED_PINNED]);
+    cf_real(row, "led_outflux", 14, 8, var.cf_budget[LED_OUTFLUX]);
+    cf_real(row, "melt_plastic", 14, 8, var.cf_budget[LED_PLASTIC]);
+    cf_real(row, "led_voladv", 14, 8, var.cf_budget[LED_VOLADV]);
     cf_real(row, "st_phi_min", 10, 4, phi_min);
     cf_real(row, "st_phi_max", 10, 4, phi_max);
     cf_real(row, "st_pf_min[Pa]", 12, 4, pf_min);
@@ -570,10 +569,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "res_dc_h_min", 10, 4, dc_h_min);
     cf_real(row, "res_pe_fmax", 10, 4, var.cf_pe_max);
     cf_real(row, "lam_dil_max", 10, 4, var.cf_lam_dil_max);
-    cf_real(row, "led_source", 14, 8, (*var.cf_budget)[LED_SOURCE]);
+    cf_real(row, "led_source", 14, 8, var.cf_budget[LED_SOURCE]);
     cf_real(row, "res_dc_h_melt", 10, 4, dc_h_melt);
-    cf_real(row, "led_clip", 14, 8, (*var.cf_budget)[LED_CLIP]);
-    cf_real(row, "led_outflux_raw", 14, 8, (*var.cf_budget)[LED_OUTFLUX_RAW]);
+    cf_real(row, "led_clip", 14, 8, var.cf_budget[LED_CLIP]);
+    cf_real(row, "led_outflux_raw", 14, 8, var.cf_budget[LED_OUTFLUX_RAW]);
     cf_real(row, "sol_pt_resid_pf_fmax", 10, 4, var.cf_pt_resid_pf);
     cf_real(row, "sol_pt_resid_ps_fmax", 10, 4, var.cf_pt_resid_ps);
     cf_int(row, "sol_noconv_fmax", 8, var.cf_nsolve_noconv);
@@ -1367,16 +1366,16 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // the (1-phi) P_e bias. Bump past 1 if the stored-stress meaning ever changes.
         bin.write_scalar(param_.control.compaction_yp_pair ? 1.0 : 0.0, "compaction_stress_conv");
         // Cumulative budget accumulators: true scalars.
-        bin.write_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");
-        bin.write_scalar((*var.cf_budget)[LED_BANDRELAX], "compaction_fluid_bandrelax");
-        bin.write_scalar((*var.cf_budget)[LED_CLAMPED], "compaction_fluid_clamped");
-        bin.write_scalar((*var.cf_budget)[LED_PINNED], "compaction_fluid_pinned");
-        bin.write_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
-        bin.write_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
-        bin.write_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
-        bin.write_scalar((*var.cf_budget)[LED_SOURCE], "compaction_fluid_source");
-        bin.write_scalar((*var.cf_budget)[LED_CLIP], "compaction_fluid_clip");
-        bin.write_scalar((*var.cf_budget)[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
+        bin.write_scalar(var.cf_budget[LED_DRAINED], "compaction_fluid_drained");
+        bin.write_scalar(var.cf_budget[LED_BANDRELAX], "compaction_fluid_bandrelax");
+        bin.write_scalar(var.cf_budget[LED_CLAMPED], "compaction_fluid_clamped");
+        bin.write_scalar(var.cf_budget[LED_PINNED], "compaction_fluid_pinned");
+        bin.write_scalar(var.cf_budget[LED_OUTFLUX], "compaction_fluid_outflux");
+        bin.write_scalar(var.cf_budget[LED_PLASTIC], "compaction_fluid_plastic");
+        bin.write_scalar(var.cf_budget[LED_VOLADV], "compaction_fluid_voladv");
+        bin.write_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
+        bin.write_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
+        bin.write_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

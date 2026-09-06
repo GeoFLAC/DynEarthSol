@@ -32,6 +32,8 @@ OUTSIDE = {
     "tmp_result": "scratch", "old_temperature": "physical-step baseline from local temperature",
     # Lookup tables, identical everywhere.
     "log_table": "table", "sin_table": "table", "tan_table": "table",
+    # Read on rank zero only, and by the compaction-flow kernels.
+    "is_top_elem": "rank zero",
     # Accepted-step sums travel in the metadata and are reduced on all ranks.
     "fluid_balance": "reduced over the ranks",
     "energy_balance": "reduced over the ranks",
@@ -41,8 +43,9 @@ OUTSIDE = {
     "compaction": "compaction flow", "darcy_flux": "compaction flow", "divq": "compaction flow",
     "divq_avg": "compaction flow", "fluid_pressure": "compaction flow", "pf_n": "compaction flow",
     "pf_target": "compaction flow", "phi_coeff": "compaction flow", "phi_n": "compaction flow",
-    "cf_budget": "compaction flow", "cf_divq_flux": "compaction flow",
+    "cf_divq_clip": "compaction flow", "cf_divq_raw": "compaction flow",
     "cf_dphi_pl_eff": "compaction flow", "cf_dphi_pl_rate": "compaction flow",
+    "cf_ev_deps": "compaction flow", "cf_ev_flag": "compaction flow",
     "cf_gate_e": "compaction flow", "cf_msrc_e": "compaction flow",
     "cf_pf_prev": "compaction flow", "cf_pf_start": "compaction flow",
     "cf_phi_vap": "compaction flow", "cf_phi_vap_start": "compaction flow",

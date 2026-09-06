@@ -1510,21 +1510,20 @@ void compute_metric_field(const Param &param, Variables &var, double_vec &metric
         DcTargetCtx dcc = dc_target_ctx(param, var);
         if (dcc.on) {
             dcc.h_scale = 1.0;
-            // Per-element predicted count of the metric ask; with_dc folds the (scaled) dc
-            // targets in, without it this measures the BASE rules alone. A SOFT cap: it
-            // undercounts hgrad spreading and the nodal support-min (measured ~+15%
-            // delivered over predicted).
+            // Predicted element count of the metric; with_dc folds the scaled dc targets in.
+            // A soft cap: it undercounts the hgrad spreading and the nodal support-min.
             auto predict = [&](bool with_dc) {
                 double p = 0.0;
+                double sf = sizefactor;   // plain local: gcc 8 rejects the namespace const in shared()
                 #pragma omp parallel for default(none) reduction(+:p) \
-                    shared(var, metric, dcc, old_connectivity, sizefactor, with_dc)
+                    shared(var, metric, dcc, old_connectivity, sf, with_dc)
                 for (int e = 0; e < var.nelem; e++) {
                     double h = with_dc ? dc_target_size(dcc, var, e)
                                        : std::numeric_limits<double>::max();
                     ConstConnAccessor conn = old_connectivity[e];
                     for (int i = 0; i < NODES_PER_ELEM; ++i)
                         h = std::min(h, metric[conn[i]]);
-                    p += (*var.volume)[e] / (sizefactor * std::pow(h, NDIMS));
+                    p += (*var.volume)[e] / (sf * std::pow(h, NDIMS));
                 }
                 return p;
             };

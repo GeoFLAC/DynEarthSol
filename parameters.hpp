@@ -36,7 +36,6 @@ using int_vec2D = std::vector<int_vec>;
 using double_vec2D = std::vector<double_vec>;
 using uint_vec = std::vector<uint>;
 using uchar_vec = std::vector<unsigned char>;
-using bool_vec = std::vector<bool>;
 using size_t_vec = std::vector<size_t>;
 using int_pair_vec = std::vector<int_pair>;
 
@@ -1776,7 +1775,7 @@ struct Variables {
     int_vec *datum_base_node = nullptr;   // per node: the base (BOUNDZ0) node nearest in the horizontal -- the
                                 //   column it belongs to for bc.datum_relax_steps (mesh.cxx
                                 //   create_datum_columns, rebuilt at init/restart/remesh)
-    bool_vec *is_top_elem = nullptr;
+    int_vec *is_top_elem = nullptr;   // 0/1 flags, NOT std::vector<bool>: its bit-packed proxy is misread inside device kernels
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()
@@ -1876,13 +1875,20 @@ struct Variables {
     //       the honest closure uses [9] with [8] as its own ledger line.
     // Closure: melt_total(t) + sum(budget) = melt_total(0) + residual, residual ~ remesh remap
     // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
-    double_vec *cf_budget = nullptr;
+    // Plain host array, NOT a managed vector: it is written on the host every pf substep, and a
+    // managed 10-double object shares its page with device-touched objects, so every write
+    // migrated that page off the device and the next kernel pulled it back (nsys, 2026-09-06).
+    double cf_budget[10];
     // Per-(sub)step div(q) flux sums captured by compute_divq for budget slots [8]/[9]
     // (overwritten each call, integrated with the sub-dt in update_porosity):
     //   [0] = sum(divq_raw*vol)  (pre-clip; the true boundary flux integral)
     //   [1] = sum((divq_clipped - divq_raw)*vol)  (clip rate, removed-sign convention)
     // Recomputed before every consumer -- not checkpointed.
-    double_vec *cf_divq_flux = nullptr;
+    // Per-element carriers from the pf chain to update_porosity's ONE reduction per (sub)step:
+    // pre-smoothing div(q) raw and clipped (budget slots 8/9), and evolve_pore_pressure's health
+    // flags (CF_EV_* bits) and |deps_v^pl|. A wait per producer kernel is what they replace.
+    double_vec *cf_divq_raw = nullptr, *cf_divq_clip = nullptr;
+    double_vec *cf_ev_flag = nullptr, *cf_ev_deps = nullptr;
     // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
     //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
     //   compaction  = compaction pressure P_c [Pa]; Maxwell-relaxed toward -zeta*edvoldt with bulk

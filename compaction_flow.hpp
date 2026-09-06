@@ -376,28 +376,20 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
 
 
 
-// Pore-pressure evolution (prototype PORE PRESSURE EVOLUTION block): semi-implicit (IMEX) step for
-//   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau,   tau = S_f*zeta
-// with the PER-MODE storage S_f (cf_storage_pair / cf_storage_legacy above); the pair
-// branch replaces the relaxation with the Y&P row + conjugate elastic exchange.
-// The diffusion term -div(q)/S_f is explicit (CFL-bounded by dt_cf); the relaxation term is treated
-// implicitly (backward Euler, unconditionally stable): P_f^new = [P_f + dt*(-div(q)/S_f) +
-// (dt/tau)*Pf_target] / (1 + dt/tau).
-// where div(q) is the FEM divergence of the element Darcy flux (projected to nodes, then
-// differentiated). Updates fluid_pressure in place. Run after compute_darcy_flux + compute_compaction.
-// pf_base (optional): advance FROM this frozen state instead of fluid_pressure itself -- the PT-sweep
-// hook (cf_coupled_sweeps), so repeated calls refine the same time step. nullptr = legacy.
-// Returns the number of elements clamped by the bulk yield surface (mat.has_bulk_yield;
-// 0 when the flag is off) -- the main loop stores it in var.cf_nyield for modelname.compaction.
-// omega: the PT-sweep damping factor (control.compaction_pt_relax), applied INSIDE the kernel so the
-// pair's trace writeback uses the SAME blended pf that is stored -- blending outside (the
-// pre-Stage-2 scheme) desynchronized (P_s, pf) by (1-phi)*(1-omega)*(F - pf_prev) per
-// substep, a pf-drift-proportional spurious P_e driver (measured +22.6% on the T-D pair
-// arm once the Stage-2 exchange made pf move). omega = 1 (default) is the undamped
-// single-pass path, bit-exact with the pre-Stage-2 kernel there.
-int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                         const double_vec* pf_base = nullptr, double omega = 1.0,
-                         bool reuse_solid = false);
+// Pore-pressure step, in place on fluid_pressure, after compute_darcy_flux and compute_compaction: the
+// legacy IMEX relaxation dP_f/dt = -div(q)/S_f + (pf_target - P_f)/tau, tau = S_f*zeta, or the
+// pair's Y&P row. pf_base: advance from this frozen state (the PT sweeps); nullptr = fluid_pressure.
+// omega: the sweep damping (control.compaction_pt_relax), applied INSIDE the kernel so the pair's trace
+// write-back uses the stored blended pf (blended outside, (P_s, pf) drift apart by
+// (1-phi)*(1-omega)*(F - pf_prev) per substep, a spurious P_e driver).
+// reuse_solid: keep the solid row of the previous sweep (it is substep-invariant).
+// Per-element health flags go to var.cf_ev_flag, which update_porosity counts (the bulk-yield
+// clamps into var.cf_nyield). Solid-row bits are the computing sweep's; HELD/CAVIT refresh every
+// sweep.
+enum { CF_EV_CLAMPED = 1, CF_EV_NOCONV = 2, CF_EV_NONMONO = 4, CF_EV_HELD = 8, CF_EV_CAVIT = 16 };
+void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                          const double_vec* pf_base = nullptr, double omega = 1.0,
+                          bool reuse_solid = false);
 
 // One coupled compaction flow (sub)step {darcy flux -> compaction -> div q -> pf}, refined by damped
 // fixed-point sweeps when control.compaction_pt_sweeps > 1 (omega = control.compaction_pt_relax) -- the damped
@@ -411,7 +403,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
 // The caller advances porosity once afterwards, with the converged div q. sweeps = 1 is
 // bit-exact legacy behavior. Returns the LAST pf pass's bulk-yield clamp count (see
 // evolve_pore_pressure).
-int cf_coupled_sweeps(const Param& param, const Variables& var);
+void cf_coupled_sweeps(const Param& param, const Variables& var);
 
 // Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills
 // var.cf_dphi_pl_rate from this step's delta_plstrain. Call ONCE per mechanical step at

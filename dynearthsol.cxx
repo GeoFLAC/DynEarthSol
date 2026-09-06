@@ -1139,19 +1139,19 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
             bin.read_array(*var.phi_n, "phi_n");
             // Cumulative compaction-flow budget accumulators (see parameters.hpp).
-            bin.read_scalar((*var.cf_budget)[LED_DRAINED], "compaction_fluid_drained");
-            bin.read_scalar((*var.cf_budget)[LED_BANDRELAX], "compaction_fluid_bandrelax");
-            bin.read_scalar((*var.cf_budget)[LED_CLAMPED], "compaction_fluid_clamped");
-            bin.read_scalar((*var.cf_budget)[LED_PINNED], "compaction_fluid_pinned");
-            bin.read_scalar((*var.cf_budget)[LED_OUTFLUX], "compaction_fluid_outflux");
+            bin.read_scalar(var.cf_budget[LED_DRAINED], "compaction_fluid_drained");
+            bin.read_scalar(var.cf_budget[LED_BANDRELAX], "compaction_fluid_bandrelax");
+            bin.read_scalar(var.cf_budget[LED_CLAMPED], "compaction_fluid_clamped");
+            bin.read_scalar(var.cf_budget[LED_PINNED], "compaction_fluid_pinned");
+            bin.read_scalar(var.cf_budget[LED_OUTFLUX], "compaction_fluid_outflux");
             // Slot 5: the dilatancy source. Slot 6: the advective-volume attribution.
-            bin.read_scalar((*var.cf_budget)[LED_PLASTIC], "compaction_fluid_plastic");
-            bin.read_scalar((*var.cf_budget)[LED_VOLADV], "compaction_fluid_voladv");
+            bin.read_scalar(var.cf_budget[LED_PLASTIC], "compaction_fluid_plastic");
+            bin.read_scalar(var.cf_budget[LED_VOLADV], "compaction_fluid_voladv");
             // Slot 7: the prescribed conversion source.
-            bin.read_scalar((*var.cf_budget)[LED_SOURCE], "compaction_fluid_source");
+            bin.read_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
             // Slots 8 and 9: the clip mass and the raw boundary outflux.
-            bin.read_scalar((*var.cf_budget)[LED_CLIP], "compaction_fluid_clip");
-            bin.read_scalar((*var.cf_budget)[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
+            bin.read_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
+            bin.read_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
         }
     }
 
@@ -2078,18 +2078,25 @@ int main(int argc, const char* argv[])
             // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change.
             cf_nsub = 1;
             if (param.control.is_compaction_flow()) {
+                // The compaction-flow chain is device kernels on the same queue as the stress/centroid/
+                // edvoldt producers; its reductions are synchronous, so host reads of them are safe.
+                // var.surf_ref was built at the top of this step (see update_ref_pressure_e there);
+                // the kernels below are subcycled and the mesh does not move within the subcycles.
                 // Per-step nodal reference-head cache for the (subcycled, swept) Darcy projection.
                 build_cf_psi_ref(param, var, *var.cf_psi_ref_n);
-                // Per-STEP cache of the prescribed conversion point source. var.time and the
-                // centroids are frozen inside the step, yet the Gaussian exp was evaluated
-                // domain-wide in evolve_pore_pressure (per sweep) AND in update_porosity
-                // (per substep) -- 4 exps per element per substep for one frozen field.
+                // Per-STEP cache of the prescribed conversion point source: var.time and the
+                // centroids are frozen inside the step, so evolve_pore_pressure (per sweep) and
+                // update_porosity (per substep) read this instead of re-evaluating the Gaussian.
                 {
-                    const CfMeltSrc ms = cf_melt_src_setup(param, var.time);
+                    CfMeltSrc ms = cf_melt_src_setup(param, var.time);
                     double_vec& mse = *var.cf_msrc_e;
                     if (!ms.on) mse.assign(var.nelem, 0.0);
                     else
+                    #ifndef ACC
                     #pragma omp parallel for default(none) shared(var, ms, mse)
+                    #endif
+                    // firstprivate: see apply_pf_top_bc (compaction_flow.cxx)
+                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ms)
                     for (int e = 0; e < var.nelem; ++e) {
                         double r2 = 0.0;
                         for (int i = 0; i < NDIMS; ++i) {
@@ -2104,7 +2111,10 @@ int main(int argc, const char* argv[])
                 // them per element per sweep (2*nsweeps*nsub = 228 times at nsub 38, sweeps 3).
                 {
                     double_vec& shp = *var.cf_shpd;
+                    #ifndef ACC
                     #pragma omp parallel for default(none) shared(var, shp)
+                    #endif
+                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
                     for (int e = 0; e < var.nelem; ++e) {
                         ConstConnAccessor conn = (*var.connectivity)[e];
                         const std::size_t b = std::size_t(e) * NDIMS * NODES_PER_ELEM;
@@ -2125,7 +2135,10 @@ int main(int argc, const char* argv[])
                        || (param.mat.rheol_type & MatProps::rh_plastic) != 0);
                 if ((param.mat.rheol_type & MatProps::rh_plastic) != 0) {
                     double_vec& tmx = *var.cf_ten_max;
+                    #ifndef ACC
                     #pragma omp parallel for default(none) shared(var, tmx)
+                    #endif
+                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
                     for (int e = 0; e < var.nelem; ++e) {
                         tmx[e] = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
                     }
@@ -2171,32 +2184,44 @@ int main(int argc, const char* argv[])
                     // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
                     // cf_coupled_sweeps = the {flux -> compaction -> divq -> pf} sequence, with
                     // damped fixed-point refinement when control.compaction_pt_sweeps > 1.
-                    var.cf_nyield = cf_coupled_sweeps(param, var);
+                    cf_coupled_sweeps(param, var);
                     update_porosity(param, var, *var.porosity);
                 } else {
                     const double dt_full = var.dt;
                     var.dt = dt_full / cf_nsub;   // every compaction-flow kernel reads var.dt internally
                     double_vec& divq_avg = *var.divq_avg;
-                    divq_avg.assign(var.nelem, 0.0);
+    #ifndef ACC
+                    #pragma omp parallel for default(none) shared(var, divq_avg)
+    #endif
+                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+                    for (int e = 0; e < var.nelem; ++e) divq_avg[e] = 0.0;
                     for (int s = 0; s < cf_nsub; ++s) {
-                        var.cf_nyield = cf_coupled_sweeps(param, var);   // last substep wins
+                        cf_coupled_sweeps(param, var);   // last substep wins
                         // Transport stages only; the rate-based regularization (band relax, phi
                         // hyperdiffusion) is dt-scaled and applied once below with the full dt.
                         update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
+                        #ifndef ACC
                         #pragma omp parallel for default(none) shared(var, divq_avg)
+                        #endif
+                        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
                         for (int e = 0; e < var.nelem; ++e)
                             divq_avg[e] += (*var.divq)[e];
                     }
                     var.dt = dt_full;
                     update_porosity(param, var, *var.porosity, PHI_REGULARIZE);
-                    const double inv_nsub = 1.0 / cf_nsub;
+                    double inv_nsub = 1.0 / cf_nsub;
+                    #ifndef ACC
                     #pragma omp parallel for default(none) shared(var, divq_avg, inv_nsub)
+                    #endif
+                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
                     for (int e = 0; e < var.nelem; ++e)
                         (*var.divq)[e] = divq_avg[e] * inv_nsub;
                 }
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
-                if (param.sim.has_compaction_probe)
+                if (param.sim.has_compaction_probe) {
+                    #pragma acc wait   // host CSV writer reads element fields the chain kernels produce
                     write_cf_probe(param, var);
+                }
             }
 
             if (!current_pressure || param.control.has_moving_mesh) {
@@ -2238,10 +2263,12 @@ int main(int argc, const char* argv[])
                 std::cout << buf;
             }
 
-            // With compaction_solid_vel_state the subtraction is RETIRED: vel_s IS the state, and
+            // With compaction_solid_vel_state the subtraction is skipped: vel_s IS the state, and
             // deriving it from the mixture would re-inject the -div q copy the flag removes.
-            if (param.control.is_compaction_flow() && !solid_state)
+            if (param.control.is_compaction_flow() && !solid_state) {
+                #pragma acc wait   // update_velocity is async; the split reads vel on the host
                 compute_solid_velocity(param, var, *var.vel_s);
+            }
 
                 var.l2_residual = calculate_residual_force(var, *var.force_residual);
             }

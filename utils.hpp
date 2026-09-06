@@ -262,6 +262,7 @@ static double second_invariant2(T t, double syy)
 #endif
 }
 
+#pragma acc routine seq
 template <typename T>
 static double second_invariant(T t)
 {

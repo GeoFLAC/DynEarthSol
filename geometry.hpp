@@ -148,8 +148,11 @@ struct SurfaceTopo {
     double zeff(const double* p) const;             // reference-depth coord, SOLID references
     #pragma acc routine seq
     double heff_at(const double* p, double d) const;  // attenuation-table lookup (internals)
+    #pragma acc routine seq
     double elev(ConstArrayAccessor p) const;
+    #pragma acc routine seq
     double zeff(ConstArrayAccessor p) const;
+    #pragma acc routine seq
     double heff_at(ConstArrayAccessor p, double d) const;
 #ifndef THREED
     // Mean z_surf over [xa, xb], exact for the piecewise-linear profile. build()

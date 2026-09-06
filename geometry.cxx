@@ -251,7 +251,7 @@ void update_elem_centroid(const Variables &var, array_t &coord_e)
 #endif
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
-    const double inv_n = 1.0 / NODES_PER_ELEM;
+    double inv_n = 1.0 / NODES_PER_ELEM;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, coord_e, inv_n)
 #endif
@@ -566,13 +566,10 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
         dp_nd[n] = acc / (*var.volume_n)[n];
     }
 
-    // Pair-owned elements receive the mean write like everyone else (skip RETIRED
-    // 2026-08-22, doc/dev/nmd-subpatch-stabilization.md). The old empirical skip's coupling
-    // was measured: the zeta-undamped volumetric accumulator, removed by
-    // control.compaction_solid_vel_state -- same-binary 2x2 (modeldb skipab-*): writes-on + cure
-    // matches the skip-on control at 15 kyr and at 400 kyr production (mass/pf/closure to
-    // 1e-4); writes-on WITHOUT the cure re-arms the ~8-kyr detonation (E2 class). The
-    // restored operator is exactly volume-conservative (sum V_e*ddp = 0, run-2 R2-3).
+    // Pair-owned elements take the mean write; safe only with control.compaction_solid_vel_state. The
+    // operator conserves volume: sum V_e*ddp = 0.
+    // DEV(tried, 2026-08-21): the writes without compaction_solid_vel_state re-armed the ~8-kyr detonation
+    //   (doc/dev/compaction-flow.md, nmd-pair-write).
 
     // dp_el is the averaged (i.e. smoothed) dp_nd on the element.
     mpi_sync(var, dp_nd, MpiEntity::Node);
@@ -1948,6 +1945,8 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
             (*fluid_pressure)[e] = s_pf / NODES_PER_ELEM;
         }
     }
+    // stress_nn / stressyy_nn / contact are locals read by the async kernels above: drain before they die.
+    #pragma acc wait
 
 }
 
@@ -2158,7 +2157,7 @@ double compute_dt(const Param& param, Variables& var)
     // Prescribed conversion point source (fluid_source.gaussian_rate): its |Gamma_v| is a porosity
     // rate like |div q|, so it must feed the same compaction_dphi_frac cap (same field as the
     // porosity/pf sources -- built through the one setup function).
-    const CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+    CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();

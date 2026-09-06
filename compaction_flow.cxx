@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -15,6 +16,19 @@
 #ifdef NPROF
 #include <nvToolsExt.h>
 #endif
+
+// Element-field copy as a kernel: a std::vector assignment in the chain is a HOST copy, which on
+// the device build migrates both arrays to the host and back every (sub)step.
+static void copy_elem_field(const Variables& var, const double_vec& src, double_vec& dst)
+{
+    // Sizes are nelem by allocation (fields.cxx); no host read of the vector headers here --
+    // it would migrate the device-resident header page every call.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, src, dst)
+#endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e) dst[e] = src[e];
+}
 
 // No-flux (impermeable) boundary condition for a nodal segregation field (segregation velocity or the
 // projected flux): zero the boundary-normal component at domain boundary nodes (axis-aligned
@@ -39,6 +53,7 @@
 // Per-node kernel of the nodal projection loops in
 // compute_darcy_flux (which fold the BC into their own parallel region -- the compaction-flow pass is
 // subcycled, so avoiding two extra whole-mesh parallel regions per pass matters).
+#pragma acc routine seq
 static inline void darcy_flux_bc_node(uint flag, bool base_inflow, ArrayAccessor v)
 {
     if (!(flag & BOUND_ANY)) return;
@@ -78,15 +93,24 @@ void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid
     // elev_only build is done instead -- a fluid-column head never needs the
     // topo_ref_attenuation table.
     SurfaceTopo topo_local;
-    if (!topo_cached) {
+    const bool local = !topo_cached;
+    if (local) {
         topo_local.build(param, var, /*elev_only=*/true);
         topo_cached = &topo_local;
     }
     const SurfaceTopo& topo = *topo_cached;
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(var, fluid_pressure, datum, topo)
+    #endif
+    // firstprivate: an aggregate defaults to copy, and its async copy-back would land after the
+    // variable's lifetime ends, in whatever then holds its stack slot.
+    #pragma acc parallel loop gang vector async firstprivate(datum)
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
         fluid_pressure[e] = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]));
+    }
+    if (local) {
+        #pragma acc wait   // the async kernel reads the local tables: drain before they die
     }
 }
 
@@ -166,12 +190,12 @@ void compute_darcy_flux(const Param& param, const Variables& var,
                         array_t& darcy_flux, array_t& vel_d)
 {
     PROFILE_RANGE(__FUNCTION__);
-    const double g      = param.control.gravity;
-    const double perm0  = cf_perm0(param);
-    const double n_perm = cf_n_perm(param);
-    const double phi_c  = cf_phi_c(param);
-    const double eta_f  = cf_eta_f(param);
-    const double rho_f  = cf_rho_f(param);
+    double g      = param.control.gravity;
+    double perm0  = cf_perm0(param);
+    double n_perm = cf_n_perm(param);
+    double phi_c  = cf_phi_c(param);
+    double eta_f  = cf_eta_f(param);
+    double rho_f  = cf_rho_f(param);
 
     // Coefficient smoothing (compaction_coeff_smooth): evaluate the phi-dependent flux coefficient k(phi) from a
     // GLOBALLY NMD-smoothed copy of phi, not the raw element field. Raw phi in k(phi) (and S_f(phi) in
@@ -183,7 +207,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // (Runs FIRST so the fused psi/perm loop below can read phi_coeff.)
     // phi_coeff is refreshed ONCE per (sub)step by cf_coupled_sweeps (phi only changes in
     // update_porosity, so re-smoothing it per sweep was pure waste under compaction_pt_sweeps > 1).
-    const bool coeff_smooth = param.control.compaction_coeff_smooth;
+    bool coeff_smooth = param.control.compaction_coeff_smooth;
 
     // (1a) flux potential on elements psi_e = fluid_pressure + rho_f g z_centroid, CENTERED on the
     // analytic lithostatic reference ref_pressure(z): psi_e' = psi_e - psi_ref(z_c) with
@@ -210,13 +234,14 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // is driven from under highs toward lows (physical). sref = var.surf_ref, built once
     // per step in the compaction-flow block (this kernel is subcycled).
     double_vec& psi_e = *var.cf_psi_e;   // per-chain scratch (fully overwritten below)
+    #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(param, var, psi_e, g, rho_f, perm0, n_perm, eta_f, coeff_smooth)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
-        // residual = psi_e - psi_ref = (pf + rho_f g z) - (ref_pressure(z) + rho_f g z):
-        // the rho_f g z parts cancel EXACTLY -- both belong to the analytic part added back in (1b).
-        // var.ref_pressure_e[e] = ref_pressure(topo.zeff(centroid)), prebuilt at the top of the step
-        // (bit-identical to the per-element call it replaces; the node add-back below still uses topo).
+        // residual = (pf + rho_f g z) - (ref_pressure(z) + rho_f g z): the rho_f g z parts cancel
+        // EXACTLY. var.ref_pressure_e[e] = var.surf_ref->pressure(centroid), prebuilt per step.
         psi_e[e] = (*var.fluid_pressure)[e] - (*var.ref_pressure_e)[e];
     }
 
@@ -227,7 +252,10 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // psi_ref_n = ref_pressure(topo.zeff(node)) + rho_f g z_n is FROZEN within the step (mesh
     // and topo do not move inside the subcycles) -- read the per-step cache built by
     // build_cf_psi_ref instead of re-evaluating zeff + ref_pressure per node per chain.
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(var, psi_e, psi_n, rho_f, g)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int n = 0; n < var.nnode; ++n) {
         double s = 0.0; int cnt = 0;
         const int nsup = var.support.size(n);
@@ -248,8 +276,11 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // (2) element Darcy flux VECTOR q = -(k/eta_f) grad(psi). The full gradient is taken, so q
     // responds to both the lateral (q_x, q_y) and vertical (q_z) pore-pressure gradient + buoyancy.
     // The segregation velocity v_d = q/phi is formed in the fused nodal pass below.
+    #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, psi_n, q_e, perm0, coeff_smooth, eta_f, n_perm, phi_c)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         const double phi_smooth = coeff_smooth ? (*var.phi_coeff)[e] : (*var.porosity)[e];
@@ -290,8 +321,8 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // recovered from the linear shape functions (matches the vel_d projection above).
     // No-flux at domain boundaries (q.n = 0) folded into the same pass (per-node kernel): the pore
     // fluid neither drains through nor accumulates at the surface / walls during the pf evolution.
-    const bool base_inflow = param.bc.fix_bottom_porosity;
-    const double drho_g_fb = base_inflow
+    bool base_inflow = param.bc.fix_bottom_porosity;
+    double drho_g_fb = base_inflow
         ? (param.mat.rho0[param.mat.mattype_ref] - rho_f) * g : 0.0;
     // Sealed percolation barrier (mat.percolation_sealed): a node whose support contains ANY
     // element at or below phi_c carries zero Darcy flux. Zeroing the NODAL flux (not the
@@ -308,11 +339,14 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // An open barrier element takes the one-way trap semantics for that chain (may gain).
     // var.cf_gate_e (1 = closed barrier element) is rebuilt here every chain for
     // compute_divq / update_porosity; ntmp scratch carries the open nodes between the loops.
-    const bool sealed = param.mat.percolation_sealed;
+    bool sealed = param.mat.percolation_sealed;
     const double_vec& srow = *var.cf_solid_row;
     double_vec& open_n = *var.ntmp;
+    #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, phi_c, eta_f, sealed, srow, open_n)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int n = 0; n < var.nnode; ++n) {
         double qsum[NDIMS] = {0.0};
         double vd_sum[NDIMS] = {0.0};
@@ -366,7 +400,10 @@ void compute_darcy_flux(const Param& param, const Variables& var,
         // Closed-barrier element mask for the masked smoother and the hyperdiffusion
         // gate: sub-threshold AND no open node.
         double_vec& gate_e = *var.cf_gate_e;
+        #ifndef ACC
         #pragma omp parallel for default(none) shared(var, gate_e, open_n, phi_c)
+        #endif
+        #pragma acc parallel loop gang vector async
         for (int e = 0; e < var.nelem; ++e) {
             bool closed = (*var.porosity)[e] <= phi_c;
             if (closed) {
@@ -406,9 +443,12 @@ void compute_compaction(const Param& param, const Variables& var,
     // depth-attenuated topographic load. Read from var.ref_pressure_e (update_ref_pressure_e,
     // prebuilt at the top of the step), so no per-element SurfaceTopo lookup is needed here.
 
+    #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(param, var, zeta, compaction, pf_target, \
                r_zeta, m_visc, pc_ratio, pc_floor, dt, ps_from_ref)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         // compaction (bulk) viscosity zeta = r_zeta * eta * phi^-m_visc
         const double zeta_e = cf_compaction_viscosity((*var.porosity)[e], (*var.viscosity)[e],
@@ -454,14 +494,14 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
 {
     PROFILE_RANGE(__FUNCTION__);
     const double phi_min = param.mat.porosity_min;
-    const double phi_max = param.mat.porosity_max;
+    double phi_max = param.mat.porosity_max;
     // ONE-WAY (percolation) gate, folded into the same lower clip as the phi_min bound: an
     // element at or below the percolation threshold holds DISCONNECTED melt, so it may only
     // GAIN melt, never release it. k(phi) already returns 0 there, which stops it DRIVING any
     // flux; this stops a percolating NEIGHBOUR's projected nodal flux from draining it (the
     // lumped q projection spreads a neighbour's gradient across the shared nodes, so div(q) > 0
     // is reachable in an element whose own k is 0). Both halves are needed for "in, not out".
-    const double phi_out_floor = std::max(phi_min, cf_phi_c(param));
+    double phi_out_floor = std::max(phi_min, cf_phi_c(param));
 
 
     // (2) element divergence of q (Pass A): div(q) = grad . q from the linear shape functions, with
@@ -470,12 +510,12 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // (interior facets cancel for the continuous nodal q), and the clip's removal from it is a
     // domain source/sink that used to be silently booked as "outflux". Both sums are captured
     // here per (sub)step and integrated into budget slots [9]/[8] by update_porosity.
-    double divq_raw_sum = 0.0, divq_clip_sum = 0.0;
-    #pragma omp parallel for default(none) shared(var, phi_out_floor, phi_max) \
-        reduction(+:divq_raw_sum, divq_clip_sum)
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, phi_out_floor, phi_max)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
-        const double vol = (*var.volume)[e];
         ConstArrayIndirectAccessor qn = var.darcy_flux->view_const(conn);
 
         const std::size_t sb = std::size_t(e) * NDIMS * NODES_PER_ELEM;
@@ -507,13 +547,13 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
         if (phi >= phi_max && divq < 0.0) divq = 0.0;
         if (phi <= phi_out_floor && divq > 0.0) divq = 0.0;
 
-        divq_raw_sum  += divq_raw * vol;
-        divq_clip_sum += (divq - divq_raw) * vol;
+        // Pre-smoothing values for update_porosity's budget sums (slots 8/9): summed there, in
+        // its one reduction per substep, instead of a reduction + wait here on every sweep.
+        (*var.cf_divq_raw)[e]  = divq_raw;
+        (*var.cf_divq_clip)[e] = divq;
 
         (*var.divq)[e] = divq;
     }
-    (*var.cf_divq_flux)[0] = divq_raw_sum;
-    (*var.cf_divq_flux)[1] = divq_clip_sum;
 
     // (2b) NMD-smooth div(q) (element->node->element average, like compute_edvoldt). div(q) is the
     // volumetric SOURCE for BOTH the pf diffusion term -div(q)/S_f below (1/S_f ~ 1e14 amplifier) and
@@ -564,7 +604,10 @@ void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_
     // The mesh and var.surf_ref are frozen within the compaction-flow subcycles. Called once per mechanical
     // step, right after var.surf_ref->build.
     const SurfaceReference& sref = *var.surf_ref;
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, psi_ref_n, sref)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int n = 0; n < var.nnode; ++n) {
         double c[NDIMS];
         for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
@@ -573,13 +616,13 @@ void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_
 }
 
 
-int cf_coupled_sweeps(const Param& param, const Variables& var)
+void cf_coupled_sweeps(const Param& param, const Variables& var)
 {
     // phi_coeff refresh (compaction_coeff_smooth): phi only changes in update_porosity, i.e. once per
     // (sub)step -- smooth the flux coefficients ONCE here instead of per compute_darcy_flux
     // call (under compaction_pt_sweeps > 1 the per-call smoothing repeated identical work each sweep).
     if (param.control.compaction_coeff_smooth) {
-        *var.phi_coeff = *var.porosity;
+        copy_elem_field(var, *var.porosity, *var.phi_coeff);
         smooth_elem_field(var, *var.phi_coeff, *var.ntmp, *var.etmp);
     }
     // One compaction flow (sub)step of the coupled {darcy flux -> compaction -> div q -> pf} sequence,
@@ -594,22 +637,25 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d);
         compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
         compute_divq(param, var, *var.divq);
-        return evolve_pore_pressure(param, var, *var.fluid_pressure);
+        evolve_pore_pressure(param, var, *var.fluid_pressure);
+        return;
     }
     PROFILE_RANGE(__FUNCTION__);
     const double omega = param.control.compaction_pt_relax;
-    int ny_clamp = 0;   // bulk-yield clamp count (sweep-invariant; taken from sweep 0)
     double_vec& pf       = *var.fluid_pressure;
     double_vec& pf_start = *var.cf_pf_start;
-    pf_start = pf;                     // frozen substep-start state
+    copy_elem_field(var, pf, pf_start);            // frozen substep-start state
     if (param.mat.cavitation)
-        *var.cf_phi_vap_start = *var.cf_phi_vap;   // same freezing rule for the void state
-    // Y&P pair: evolve_pore_pressure also advances the stress TRACE; freeze the substep-start
+        copy_elem_field(var, *var.cf_phi_vap, *var.cf_phi_vap_start);   // same freezing rule for the void state
     compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
-    const bool yp_pair = param.control.compaction_yp_pair;
+    bool yp_pair = param.control.compaction_yp_pair;
+    // Y&P pair: evolve_pore_pressure also advances the stress TRACE; freeze the substep-start
     if (yp_pair) {
         double_vec& sd_start = *var.cf_stress_start;
+        #ifndef ACC
         #pragma omp parallel for default(none) shared(var, sd_start)
+        #endif
+        #pragma acc parallel loop gang vector async
         for (int e = 0; e < var.nelem; ++e) {
             ConstTensorAccessor s = (*var.stress)[e];
             for (int d = 0; d < NDIMS; ++d) sd_start[e*NDIMS + d] = s[d];
@@ -623,10 +669,13 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
             // NOT on P_c: run 3 proved P_c is not part of the iterated fixed point
             // (pt_resid_pc read exactly 0.0 on nine pair runs; two review rounds'
             // "converged" rested on that dead null). It is now computed once per substep.
-            *var.cf_pf_prev = pf;
+            copy_elem_field(var, pf, *var.cf_pf_prev);
             if (yp_pair) {
                 double_vec& ps_prev = *var.cf_ps_prev;
+                #ifndef ACC
                 #pragma omp parallel for default(none) shared(var, ps_prev)
+                #endif
+                #pragma acc parallel loop gang vector async
                 for (int e = 0; e < var.nelem; ++e)
                     ps_prev[e] = -trace((*var.stress)[e]) / NDIMS;
             }
@@ -634,7 +683,10 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         if (k > 0) {
             if (yp_pair) {
                 const double_vec& sd_start = *var.cf_stress_start;
+                #ifndef ACC
                 #pragma omp parallel for default(none) shared(var, sd_start)
+                #endif
+                #pragma acc parallel loop gang vector async
                 for (int e = 0; e < var.nelem; ++e) {
                     TensorAccessor s = (*var.stress)[e];
                     for (int d = 0; d < NDIMS; ++d) s[d] = sd_start[e*NDIMS + d];
@@ -644,18 +696,13 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d);
         compute_divq(param, var, *var.divq);
         // The damping blend pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}) lives INSIDE the
-        // kernel since Stage 2, so the pair's trace writeback and the stored pf agree (see
-        // the omega note at the declaration). The top-row pin is preserved (both terms
-        // identical there). The FIRST sweep is always undamped (Tier-2 T2-S2): damping k = 0
-        // blends toward the PREVIOUS substep's value, so a damped 3-sweep run started BEHIND
-        // the legacy single pass -- that inversion is why "sweeps on" once measured worse
-        // than "sweeps off". Undamped, sweep 0 lands exactly on the legacy answer and the
-        // remaining sweeps refine it. No-op at the default omega = 1.
+        // kernel, so the pair's trace writeback and the stored pf agree (evolve_pore_pressure).
+        // The top-row pin is preserved (both terms identical there). The FIRST sweep is
+        // undamped: damping k = 0 blends toward the PREVIOUS substep's value and starts behind
+        // the single pass; undamped, sweep 0 lands on the single pass and the rest refine it.
         // reuse_solid from the second sweep on: the solid row is substep-invariant (see
         // the note at its guard), so only sweep 0 runs the Newton and the bulk-yield clamp.
-        const int ny = evolve_pore_pressure(param, var, pf, &pf_start,
-                                            (k == 0) ? 1.0 : omega, /*reuse_solid=*/k > 0);
-        if (k == 0) ny_clamp = ny;   // identical on every sweep; sweep 0 is the one that counts
+        evolve_pore_pressure(param, var, pf, &pf_start, (k == 0) ? 1.0 : omega, /*reuse_solid=*/k > 0);
     }
     // T2-S4 (run-3 form): last-sweep fixed-point residual r = ||x^k - x^{k-1}|| / ||x^k - x^0||
     // for pf and for the written-back trace P_s (pair only; the legacy writeback never
@@ -667,8 +714,11 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
         const double_vec& pfp = *var.cf_pf_prev;
         const double_vec& psp = *var.cf_ps_prev;
         const double_vec& sd0 = *var.cf_stress_start;   // substep-start diagonals
+        #ifndef ACC
         #pragma omp parallel for default(none) shared(var, pf, pf_start, pfp, psp, sd0, yp_pair) \
             reduction(+:num_pf, den_pf, num_ps, den_ps)
+        #endif
+        #pragma acc parallel loop gang vector reduction(+:num_pf, den_pf, num_ps, den_ps) async
         for (int e = 0; e < var.nelem; ++e) {
             const double dpf1 = pf[e] - pfp[e],      dpf0 = pf[e] - pf_start[e];
             num_pf += dpf1 * dpf1;  den_pf += dpf0 * dpf0;
@@ -681,13 +731,13 @@ int cf_coupled_sweeps(const Param& param, const Variables& var)
                 num_ps += dps1 * dps1;  den_ps += dps0 * dps0;
             }
         }
+        #pragma acc wait   // reduction result is read on the host next
         const double r_pf = (den_pf > 0.0) ? std::sqrt(num_pf / den_pf) : 0.0;
         const double r_ps = (den_ps > 0.0) ? std::sqrt(num_ps / den_ps) : 0.0;
         Variables& mvar = const_cast<Variables&>(var);
         mvar.cf_pt_resid_pf = std::max(var.cf_pt_resid_pf, r_pf);
         mvar.cf_pt_resid_ps = std::max(var.cf_pt_resid_ps, r_ps);
     }
-    return ny_clamp;
 }
 
 
@@ -709,10 +759,13 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
     // Excludes apply_fixed_stress_rate (input.cxx). Top row skipped: the Dirichlet pf pin owns it.
     if (!param.control.compaction_undrained) return;
     PROFILE_RANGE(__FUNCTION__);
-    const double beta_f = cf_beta_f(param);
-    const bool coeff_smooth = param.control.compaction_coeff_smooth;
-    const double dt = var.dt;
+    double beta_f = cf_beta_f(param);
+    bool coeff_smooth = param.control.compaction_coeff_smooth;
+    double dt = var.dt;
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, coeff_smooth, dt)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         if ((*var.is_top_elem)[e]) continue;
         // Tier-2 T2X-10: M is the PHYSICAL Biot modulus = 1/(constant-strain storage) --
@@ -735,18 +788,23 @@ void apply_fixed_stress_rate(const Param& param, const Variables& var,
     // Fixed-stress RATE-form coupling (control.compaction_fixed_stress = c > 0;
     // doc/dev/compaction-flow-yp-pair.md). Once per MECHANICAL step, full dt:
     //   dpf = (alpha/(K*S_eff)) * (P_s - ps_old),   S_eff = S_f + c*alpha^2/K,  alpha = 1,
-    // then ps_old := P_s. The fluid sees only the CHANGE of the mean stress -- genuine dynamic
-    // loading (topography, tides, the wave's own pressure) passes through; standing elastic
-    // imprints (dP_s/dt = 0 once formed) are invisible; and with the S_eff stabilization the
-    // split is the unconditionally contractive fixed-stress scheme (lambda = (1-g/2)/(1+g/2)).
-    // Reads the post-NMD stress of THIS step (the compaction-flow block runs after update_stress/NMD).
-    // Top row skipped: the Dirichlet pf pin owns it (consistent with the other kicks).
-    const double c_fs = param.control.compaction_fixed_stress;
+    // then ps_old := P_s. The classic fixed-stress split (Kim, Tchelepi & Juanes 2011, CMAME
+    // 200:1591-1606; contraction for c >= 1/2: Mikelic & Wheeler 2013, Comput. Geosci. 17:455-461).
+    // The fluid sees only the CHANGE of the mean stress -- genuine dynamic loading (topography,
+    // tides, the wave's own pressure) passes through; standing elastic imprints are invisible; the
+    // split is unconditionally contractive (lambda = (1-g/2)/(1+g/2)). evolve_pore_pressure and the
+    // dt_cf CFL (geometry.cxx) use the same S_eff. Reads the post-NMD stress of THIS step; ps_old
+    // is checkpointed, and refilled at init, after every remesh and on a restart whose frame
+    // lacks it. Top row skipped: the pf pin owns it.
+    double c_fs = param.control.compaction_fixed_stress;
     if (c_fs <= 0.0) return;
     PROFILE_RANGE(__FUNCTION__);
-    const double beta_f = cf_beta_f(param);
-    const bool coeff_smooth = param.control.compaction_coeff_smooth;
+    double beta_f = cf_beta_f(param);
+    bool coeff_smooth = param.control.compaction_coeff_smooth;
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, fluid_pressure, ps_old, c_fs, beta_f, coeff_smooth)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         const double P_s = -trace((*var.stress)[e]) / NDIMS;
         if ((*var.is_top_elem)[e]) { ps_old[e] = P_s; continue; }
@@ -798,11 +856,11 @@ void apply_fixed_stress_rate(const Param& param, const Variables& var,
 // realized kick is further reduced by the pair's 1/(1+r_b) and by the supply fraction g_fill.
 double compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate)
 {
-    const double D = param.mat.dilatancy_porosity_coeff;
+    double D = param.mat.dilatancy_porosity_coeff;
     if (D <= 0.0) return 0.0;
     PROFILE_RANGE(__FUNCTION__);
-    const double phi_lim = param.mat.dilatancy_porosity_limit;
-    const double dt = var.dt;   // the MECHANICAL dt (called before the subcycle divides it)
+    double phi_lim = param.mat.dilatancy_porosity_limit;
+    double dt = var.dt;   // the MECHANICAL dt (called before the subcycle divides it)
     // Compaction pressure scale p* for the Lambda_dil metric -- the SAME reference-material
     // expression the C1 Lambda_Y echo (dynearthsol.cxx) and the C2 sigmoid width use, so the
     // three channeling diagnostics are on one scale. 0 when delta_c is unavailable, which
@@ -812,9 +870,9 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
     // |drho| for the same reason as dw_lam (run-3 R3A-3): p* is a pressure SCALE.
     const double p_star = std::abs(param.mat.rho0[mref] - cf_rho_f(param))
                         * param.control.gravity * var.delta_c_bg;
-    const double inv_p_star = (p_star > 0.0) ? 1.0 / p_star : 0.0;
-    const double beta_f = cf_beta_f(param);
-    const bool yp_pair = param.control.compaction_yp_pair; // run-3 A3: Lambda_dil's storage per MODE
+    double inv_p_star = (p_star > 0.0) ? 1.0 / p_star : 0.0;
+    double beta_f = cf_beta_f(param);
+    bool yp_pair = param.control.compaction_yp_pair; // run-3 A3: Lambda_dil's storage per MODE
     // This builds the UNGATED demand rate; the SUPPLY limit is applied IMPLICITLY inside
     // the pf update (evolve_pore_pressure): pf = C - A*g_fill(pf) with g_fill ramping to 0
     // at the fluid hydrostatic head, solved in closed form per element -- the suction can
@@ -827,9 +885,12 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
     // exactly where the effective-stress shift makes the pinned surface row tensile-yield
     // every step at low cohesion. Consistent with the pair/eigenstrain/drain top-row rules.
     double lam_max = 0.0;
+    #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f, yp_pair) \
         reduction(max:lam_max)
+    #endif
+    #pragma acc parallel loop gang vector reduction(max:lam_max) async
     for (int e = 0; e < var.nelem; ++e) {
         if ((*var.is_top_elem)[e]) { rate[e] = 0.0; continue; }
         const double dgamma = (*var.delta_plstrain)[e];
@@ -854,6 +915,7 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
         const double lam = dphi_pl * inv_p_star / S_dil;
         if (lam > lam_max) lam_max = lam;
     }
+    #pragma acc wait   // reduction result is read on the host next
     return lam_max;
 }
 
@@ -904,6 +966,7 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time)
 // every sweep -- the HARD RULE is never to lag g one sweep behind (lag gain ~ ln(R)/2
 // produces a bounded pf 2-cycle for R > ~40; the Rass/YPW codes under-relax within PT
 // loops iterated to tolerance, we run fixed sweeps so the per-element solve must be exact).
+#pragma acc routine seq
 static double decomp_pe_solve(double X, double r0, double P_y, double invR, double lam,
                               bool* conv = nullptr, bool* monotone = nullptr)
 {
@@ -966,44 +1029,52 @@ static double decomp_pe_solve(double X, double r0, double P_y, double invR, doub
 }
 
 
-int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                         const double_vec* pf_base, double omega, bool reuse_solid)
+// Pore-pressure step (prototype PORE PRESSURE EVOLUTION block), in place on fluid_pressure. Legacy row:
+//   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau,   tau = S_f*zeta,
+// div(q) explicit (dt_cf CFL), the relaxation backward Euler. Pair (control.compaction_yp_pair): the Y&P
+// solid row and fluid row with the conjugate exchange, and the stress-trace writeback (the
+// convention note in the pair branch). pf_base: advance FROM this frozen state (PT sweeps) instead
+// of fluid_pressure. omega: the sweep damping, applied INSIDE the kernel so the writeback and the stored
+// pf are the same value. reuse_solid: reload the substep-invariant solid row. Health flags go to
+// var.cf_ev_flag (CF_EV_*), counted by update_porosity.
+void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                          const double_vec* pf_base, double omega, bool reuse_solid)
 {
 #ifdef NPROF
     nvtxRangePush(__FUNCTION__);
 #endif
-    const double beta_f  = cf_beta_f(param);
-    const bool fs_form = param.control.compaction_pair_fs_form;   // run-3 Stage 2 staging knob
-    const double dt      = var.dt;
-    const double tau_min = 1.0e-30;
+    double beta_f  = cf_beta_f(param);
+    bool fs_form = param.control.compaction_pair_fs_form;   // the pair fluid row's fixed-stress identity form
+    double dt      = var.dt;
+    double tau_min = 1.0e-30;
     CfDatum datum = cf_datum_setup(param, var);   // fluid reference column; non-const: gcc 8 rejects const in shared()
     // Use the coefficient-smoothed phi for S_f(phi) (see compute_darcy_flux): the raw-phi S_f is part of
     // the checkerboard generator. var.phi_coeff was computed this step in compute_darcy_flux.
-    const bool coeff_smooth = param.control.compaction_coeff_smooth;
+    bool coeff_smooth = param.control.compaction_coeff_smooth;
     // K-free P_s basis (see compute_compaction; runtime-selected by control.compaction_ps_from_ref).
-    const bool ps_from_ref = param.control.compaction_ps_from_ref;
+    bool ps_from_ref = param.control.compaction_ps_from_ref;
     // Y&P pair (control.compaction_yp_pair): the pf update becomes the backward-Euler pair: a closed-form
     // solid row for P_e, then the fluid row explicit in P_e (doc/dev/compaction-flow-yp-pair.md section 3).
-    const bool yp_pair = param.control.compaction_yp_pair;
+    bool yp_pair = param.control.compaction_yp_pair;
     // control.compaction_yp_pair_top: hand the free-surface band to the pair as well (see compaction_flow.hpp
     // cf_pair_owns and parameters.hpp). Ownership is asked through the shared predicate ONLY.
-    const bool pair_top = param.control.compaction_yp_pair_top;
+    bool pair_top = param.control.compaction_yp_pair_top;
     // Hydrofracture is TENSILE FAILURE, so the pf cap below only applies when the rheology has a
     // plastic (brittle) component. Pure viscous / maxwell matrices have no failure mode -- their
     // overpressure regulator is the compaction response (P_c), which must stay unclipped: the cap
     // historically only produced artifacts there (surface pf ratchet; solitary-wave flank noise when
     // the zero-margin cap sat on the McKenzie background attractor pf = lithostat), while the runaway
     // it guards against (pf -> tensile plastic yield -> plastic strain blow-up) needs plasticity.
-    const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
+    bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
     // has_topo_ref_pressure: cap references below the CURRENT surface (see compute_compaction)
     // -- a fixed-datum cap under uplifted topography clips too early, under subsided topography
     // too late. P_s is a SOLID reference (zeff: attenuated with topo_ref_attenuation); pf_hyd
     // is a FLUID-COLUMN head (elev: always columnar -- a fluid column does not attenuate).
     const SurfaceTopo& topo = var.surf_ref->rock;
     // Bulk yield / viscoplastic compaction cap on the pair (mat.has_bulk_yield; Stage C1 of
-    // doc/dev/compaction-flow-yp-pair.md). Guards reported below the loop.
-    const bool bulk_yield = param.mat.has_bulk_yield;
-    const double Y_c = param.mat.pore_collapse_yield; // 0 = no compression cap
+    // doc/dev/compaction-flow-yp-pair.md). Its |deps_v^pl| guard is in update_porosity.
+    bool bulk_yield = param.mat.has_bulk_yield;
+    double Y_c = param.mat.pore_collapse_yield; // 0 = no compression cap
     // CAVITATION FLOOR (mat.cavitation): the fluid row cannot take pf below pf_floor (its
     // vapour pressure). The fluid volume the row asked for but the liquid cannot supply is
     // booked as vapour porosity phi_vap = S_f*(pf_floor - pf_unclamped), which must close
@@ -1014,22 +1085,18 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // pressure transfer). Cures the 1/(phi beta_f) suction of a sealed dilating element
     // (measured -45 MPa; Neuzil & Pollock 1983 unloading underpressure, Brantut 2020
     // vaporisation cap). Flag off: bit-exact.
-    const bool cavit = param.mat.cavitation;
-    const double pf_floor = param.mat.fluid_pressure_floor;
+    bool cavit = param.mat.cavitation;
+    double pf_floor = param.mat.fluid_pressure_floor;
     double_vec& phi_vap = *var.cf_phi_vap;
     const double_vec& vap_start = pf_base ? *var.cf_phi_vap_start : *var.cf_phi_vap;
-    int    n_cavit = 0;      // elements with vapour porosity > 0 after this call (.compaction n_cavit)
-    int    ny_clamp = 0;     // elements on the bulk yield surface this call
-    int    n_hold = 0;       // pair elements held by the frame cap this call (.compaction n_frame_hold)
-    int    n_solve_noconv = 0;  // decomp_pe_solve exits without |f| <= ftol (Tier-2 M3b)
-    int    n_solve_nonmono = 0; // its root sits on the NON-MONOTONE branch (f' <= 0;
-                                // run-3 A2-M3B -- what the convergence flag cannot see)
-    double deps_max = 0.0;   // max |plastic volumetric strain| routed this call
+    // Health counters (lim_cavit, bulk-yield clamps, frame holds, decomp solve failures, max
+    // |deps_v^pl|) leave this kernel as per-element flags in var.cf_ev_flag / cf_ev_deps and
+    // are counted by update_porosity's reduction, so this kernel needs no wait per sweep.
     // Decompaction weakening (mat.decompaction_weakening > 1; doc/dev/compaction-flow-yp-pair.md):
     // zeta_eff = zeta*g(P_e) with the Rass sigmoid, lam = decompaction_weakening_width * p*,
     // p* = |rho_s - rho_f|*g*delta_c_bg.
-    const bool decomp = param.mat.decompaction_weakening > 1.0;
-    const double dw_invR = 1.0 / param.mat.decompaction_weakening;
+    bool decomp = param.mat.decompaction_weakening > 1.0;
+    double dw_invR = 1.0 / param.mat.decompaction_weakening;
     double dw_lam = 0.0;
     if (decomp) {
         const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
@@ -1054,11 +1121,11 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // the phi source and the fluid bookkeeping share g_fill exactly. Re-derived from the
     // frozen pf0 every PT sweep; the demand rate also caps dt through the compaction_dphi_frac
     // limiter (geometry.cxx).
-    const bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
+    bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
     // |drho| (run-3 Stage-4 reviewer MINOR): the 1 kPa floor prevents an inversion, but
     // without abs the delta_c scaling silently COLLAPSES to that floor when the fluid is
     // denser -- the supply gate loses its physical width exactly in the R3A-3 regime.
-    const double dil_W = std::max(1.0e3,
+    double dil_W = std::max(1.0e3,
         0.03 * std::abs((param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
                          ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
                         - cf_rho_f(param)) * param.control.gravity * var.delta_c_bg);
@@ -1074,8 +1141,8 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // compaction-flow forms have no stress-free strain for phase change (an extra K*Gamma_v*dt
     // would double-count). rho_s is the REFERENCE density rho0[mattype_ref] -- a prescribed
     // test knob, deliberately not the local mixture rho.
-    const CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
-    const double src_fac = msrc.on
+    CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+    double src_fac = msrc.on
         ? (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
            ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
           / cf_rho_f(param) - 1.0
@@ -1090,12 +1157,16 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // path is a closed form; the expensive one is decomp_pe_solve (Newton, <=40 its)
     // and plastic_props (tan/sin). Bit-exact: the only reductions are an int count and a max,
     // both order-independent, and every other write is per-element.
+    #ifndef ACC
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, coeff_smooth, ps_from_ref, \
                yp_pair, pair_top, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start) \
-        reduction(+:ny_clamp, n_solve_noconv, n_solve_nonmono, n_hold, n_cavit) reduction(max:deps_max)
+               dilat, dil_W, msrc, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start)
+    #endif
+    #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
     for (int e = 0; e < var.nelem; ++e) {
+        bool ev_clamped = false, ev_held = false, ev_cavit = false;   // this element's flags
+        double ev_deps = 0.0;
         bool dc_ok = true;   // ALL decomp_pe_solve calls on this element converged (M3b;
                              // run-3 A2-M3B: accumulated with &=, not overwritten -- an
                              // early non-converged solve is a real failure even when the
@@ -1316,11 +1387,11 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                         P_e = (X + r_b * yield) / (1.0 + r_b);
                     }
                     P_y = yield;
-                    ++ny_clamp;
+                    ev_clamped = true;
                     // Viscoplastic volumetric strain increment this substep (guard/diagnostic):
                     // dt*(P_e - P_y)/((1-phi)*zeta_eff) = (r_b/g_eff)*(P_e - P_y)/K.
                     const double a = std::abs((r_b / g_eff) * (P_e - P_y) / K_e);
-                    if (a > deps_max) deps_max = a;
+                    ev_deps = a;
                 }
             }
             srow[4*e + 0] = P_e;
@@ -1328,7 +1399,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             srow[4*e + 2] = P_y;
             srow[4*e + 3] = held ? 1.0 : (tens ? 2.0 : 0.0);   // 2.0 opens a sealed barrier node
             }   // end solid row
-            if (held) ++n_hold;
+            ev_held = held;
             // Held element: no viscous drain this substep, so the conjugate exchange and the
             // r_b-carrying terms of the fluid row vanish too (single-state rule: both rows
             // switch together). The elastic exchange inv_KSf*(P_e - P_e_old) stays -- that is
@@ -1423,7 +1494,7 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
                 if (vap > 0.0) pf_new = pf_floor;                    // void open: liquid at vapour pressure
                 else { vap = 0.0; pf_new = pf_unc - vap0 / S_f; }    // void closed: the rest pressurises
                 phi_vap[e] = vap;
-                if (vap > 0.0) ++n_cavit;
+                ev_cavit = vap > 0.0;
             }
             if (omega < 1.0)
                 pf_new = (1.0 - omega) * pf_it + omega * pf_new;
@@ -1554,24 +1625,31 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
             if (vap > 0.0)      fluid_pressure[e] = pf_floor;
             else { vap = 0.0; fluid_pressure[e] -= vap0 / S_l; }
             phi_vap[e] = vap;
-            if (vap > 0.0) ++n_cavit;
+            ev_cavit = vap > 0.0;
         }
         // omega damping blend, LEGACY elements (after the hf cap, preserving the pre-Stage-2
         // order row -> cap -> clamp -> blend). Pair elements blended before their writeback above.
         if (!pair_e && omega < 1.0)
             fluid_pressure[e] = (1.0 - omega) * pf_it + omega * fluid_pressure[e];
-        if (!dc_ok) ++n_solve_noconv;     // Tier-2 M3b: count once per element
-        if (!dc_mono) ++n_solve_nonmono;  // run-3 A2-M3B: non-monotone root
+        {   // health flags for update_porosity (see CF_EV_* in compaction_flow.hpp)
+            double_vec& evf = *var.cf_ev_flag;
+            int fl = reuse_solid ? ((int)evf[e] & (CF_EV_CLAMPED | CF_EV_NOCONV | CF_EV_NONMONO)) : 0;
+            if (!reuse_solid) {
+                if (ev_clamped) fl |= CF_EV_CLAMPED;
+                if (!dc_ok)     fl |= CF_EV_NOCONV;    // once per element
+                if (!dc_mono)   fl |= CF_EV_NONMONO;   // a non-unique root
+                (*var.cf_ev_deps)[e] = ev_deps;
+            }
+            if (ev_held)  fl |= CF_EV_HELD;
+            if (ev_cavit) fl |= CF_EV_CAVIT;
+            evf[e] = fl;
+        }
     }
 
     // Bulk-yield guard (PRD C1): the routed plastic volumetric strain must stay a small
     // per-step increment; beyond 1e-3/step the backward-Euler return is straining faster
     // than the elastic state can track -- shrink dt (the Delta-phi-rate adaptive dt lands
     // with Stage C2). Warn loudly, once per offending call.
-    if (bulk_yield && deps_max > 1.0e-3)
-        std::fprintf(stderr, "Warning: has_bulk_yield max |deps_v^pl| = %.3e > 1e-3 per step "
-                     "(%d elements on yield) -- reduce dt.\n", deps_max, ny_clamp);
-
     // Dirichlet pf on the TOP-surface elements (pinned to the hydrostatic reference). Factored into
     // apply_pf_top_bc so it can also be re-imposed after remeshing (which rebuilds fluid_pressure via SPR).
     // Bit-exact NO-OP when the pair owns the whole free-surface band undamped: the pinned
@@ -1583,20 +1661,9 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
     // Tier-2 M3b: surface the non-converged decomp solves as a health counter (running
     // MAX per-(sub)step count since the last .compaction frame; the writer resets it). The old
     // behavior silently returned the 40th iterate.
-    {
-        Variables& mvar = const_cast<Variables&>(var);
-        if (n_solve_noconv > mvar.cf_nsolve_noconv)
-            mvar.cf_nsolve_noconv = n_solve_noconv;
-        if (n_solve_nonmono > mvar.cf_nsolve_nonmono)
-            mvar.cf_nsolve_nonmono = n_solve_nonmono;
-        mvar.cf_nhold = n_hold;   // last (sub)step/sweep wins, like cf_nyield
-        mvar.cf_ncavit = n_cavit;
-    }
-
 #ifdef NPROF
     nvtxRangePop();
 #endif
-    return ny_clamp;
 }
 
 
@@ -1605,12 +1672,16 @@ int evolve_pore_pressure(const Param& param, const Variables& var, double_vec& f
 static double mesh_extreme_z(const Variables& var, bool top)
 {
     double z_top = -1.0e30, z_bot = 1.0e30;
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(var) reduction(max:z_top) reduction(min:z_bot)
+    #endif
+    #pragma acc parallel loop gang vector reduction(max:z_top) reduction(min:z_bot) async
     for (int n = 0; n < var.nnode; ++n) {
         const double z = (*var.coord)[n][NDIMS-1];
         if (z > z_top) z_top = z;
         if (z < z_bot) z_bot = z;
     }
+    #pragma acc wait   // reduction result is read on the host next
     return top ? z_top : z_bot;
 }
 
@@ -1638,11 +1709,15 @@ static double mesh_extreme_z(const Variables& var, bool top)
 // extraction over a layer for the same reason).
 // Background porosity of element e: the per-material value (ic.porosity_blob_background_mat, by
 // dominant marker material -- the same rule initial_melt_blob seeds with) or the scalar phi0.
+#pragma acc routine seq
 static inline double bg_phi_elem(const Variables& var, const double_vec& bg_mat, double phi0, int e)
 {
     if (bg_mat.empty()) return phi0;
     const int_vec& cnt = (*var.elemmarkers)[e];
-    return bg_mat[std::max_element(cnt.begin(), cnt.end()) - cnt.begin()];
+    int best = 0;   // first maximum, as std::max_element (device-callable loop form)
+    for (std::size_t m = 1; m < cnt.size(); ++m)
+        if (cnt[m] > cnt[best]) best = (int)m;
+    return bg_mat[best];
 }
 
 // Surface-band relaxation toward the element's background porosity. The BASE-reservoir variant
@@ -1652,7 +1727,8 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
                            const double_vec& bg_mat, double phi_bg, double bg_relax,
                            const SurfaceTopo& topo)
 {
-    const double z_ref = mesh_extreme_z(var, /*top=*/true);
+    double* budget = const_cast<Variables&>(var).cf_budget;   // host-resident accumulators
+    double z_ref = mesh_extreme_z(var, /*top=*/true);
     double removed = 0.0;   // budget: net melt removed by this (non-conserving) relaxation
 
     // Depth scale = the band's OWN extent, remeasured here rather than taken from delta_c, so
@@ -1660,7 +1736,10 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
     // measured below the LOCAL surface z_surf(x), not the global max z (which under-reaches
     // everywhere except the highest point once topography grows).
     double band_z = 0.0;
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(var, z_ref, topo) reduction(max:band_z)
+    #endif
+    #pragma acc parallel loop gang vector reduction(max:band_z) async
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
         const double d = (topo.on ? topo.elev((*var.coord_e)[e]) : z_ref)
@@ -1669,10 +1748,14 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
     }
     // A degenerate band (every centroid at the same depth) gets a uniform pull instead of a
     // division by ~0; the taper is then constant, which is the correct limit for one row.
-    const bool graded = band_z > 0.0;
+    #pragma acc wait   // reduction result is read on the host next
+    bool graded = band_z > 0.0;
+    #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, porosity, bg_mat, phi_bg, bg_relax, z_ref, topo, band_z, graded) \
         reduction(+:removed)
+    #endif
+    #pragma acc parallel loop gang vector reduction(+:removed) async
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
         double taper = 1.0;
@@ -1688,7 +1771,8 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
         removed += dphi * (*var.volume)[e];
         porosity[e] -= dphi;
     }
-    (*var.cf_budget)[LED_BANDRELAX] += removed;
+    #pragma acc wait   // reduction result is read on the host next
+    budget[LED_BANDRELAX] += removed;
 }
 
 // Advance the element melt fraction phi. Called after the PT loop (see the caller in
@@ -1699,15 +1783,16 @@ static void relax_phi_band(const Variables& var, double_vec& porosity,
 void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
                      int stages)
 {
+    double* budget = const_cast<Variables&>(var).cf_budget;   // host-resident accumulators
     PROFILE_RANGE(__FUNCTION__);
-    const double phi_min    = param.mat.porosity_min;
-    const double phi_max    = param.mat.porosity_max;
-    const double phi_bg     = param.ic.porosity_blob_background;
+    double phi_min    = param.mat.porosity_min;
+    double phi_max    = param.mat.porosity_max;
+    double phi_bg     = param.ic.porosity_blob_background;
     const double_vec& bg_mat = param.ic.porosity_blob_background_mat; // per-material background (empty = phi_bg)
     const bool   fix_bottom = param.bc.fix_bottom_porosity;   // pin bottom-boundary phi to the background
     const double bg_relax   = param.mat.porosity_background_relax;
     const double kappa      = param.mat.porosity_hyperdiffusion;
-    const double drain      = param.bc.surface_drain_efficiency;   // free-surface extraction efficiency [0..1]
+    double drain      = param.bc.surface_drain_efficiency;   // free-surface extraction efficiency [0..1]
 
     // STAGE 1 -- conservative melt transport in the stiff-matrix limit:
     //     Dphi/Dt = -div(q)          (standard magma-dynamics porosity-wave form)
@@ -1738,23 +1823,46 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // subcycled, so the full-step increment accumulates across the subcycle in lockstep
         // with the conjugate pf suction applied in evolve_pore_pressure. Attributed to
         // budget slot 5 (melt_plastic) with the REMOVED-sign convention (created = negative).
-        const bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
+        bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
         // Prescribed conversion point source (fluid_source.gaussian_rate): the POROSITY side,
         // Dphi/Dt += Gamma_v (the volume the consumed solid vacates).
         // The conjugate fluid-volume mismatch Gamma_v*(r_rho - 1) lives in evolve_pore_pressure
         // (never one-sided). Applied per (sub)step with the current dt, like the dilatancy
         // source; placed AFTER the drain interception (the drain intercepts TRANSPORT inflow
         // only -- a prescribed source inside a top element must not be silently erupted).
-        const CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+        CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
         double drained = 0.0;   // melt volume erupted through the surface drain this (sub)step
         double clamped = 0.0;   // net melt removed by the phi bounds (negative = created at phi_min)
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
         double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)
         double srced   = 0.0;   // net melt CREATED by the conversion source (stored negated)
+        // From the pf chain's per-element carriers (see parameters.hpp): the pre-smoothing div(q)
+        // budget sums and evolve_pore_pressure's health counters, so those kernels need no wait.
+        double divq_raw_sum = 0.0, divq_clip_sum = 0.0, deps_max = 0.0;
+        int ny_clamp = 0, n_noconv = 0, n_nonmono = 0, n_hold = 0, n_cavit = 0;
+        #ifndef ACC
         #pragma omp parallel for default(none) \
             shared(var, porosity, phi_min, phi_max, drain, dilat, msrc) \
-            reduction(+:drained, clamped, outflux, dilated, srced)
+            reduction(+:drained, clamped, outflux, dilated, srced, divq_raw_sum, divq_clip_sum) \
+            reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max)
+        #endif
+        #pragma acc parallel loop gang vector reduction(+:drained, clamped, outflux, dilated, srced, divq_raw_sum, divq_clip_sum) \
+            reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max) async
         for (int e = 0; e < var.nelem; ++e) {
+            {
+                const double vol = (*var.volume)[e];
+                const double raw = (*var.cf_divq_raw)[e];
+                divq_raw_sum  += raw * vol;
+                divq_clip_sum += ((*var.cf_divq_clip)[e] - raw) * vol;
+                const int fl = (int)(*var.cf_ev_flag)[e];
+                ny_clamp  += (fl & CF_EV_CLAMPED) != 0;
+                n_noconv  += (fl & CF_EV_NOCONV) != 0;
+                n_nonmono += (fl & CF_EV_NONMONO) != 0;
+                n_hold    += (fl & CF_EV_HELD) != 0;
+                n_cavit   += (fl & CF_EV_CAVIT) != 0;
+                const double dv = (*var.cf_ev_deps)[e];
+                if (dv > deps_max) deps_max = dv;
+            }
             double dphi = -var.dt * (*var.divq)[e];
             outflux -= dphi * (*var.volume)[e];
             if (dphi > 0.0 && (*var.is_top_elem)[e]) {
@@ -1781,17 +1889,34 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         }
         // Cumulative budget (modelname.compaction); var.dt is the SUB-step dt when subcycled, so the
         // accumulation integrates correctly across subcycles.
-        (*var.cf_budget)[LED_DRAINED] += drained;
-        (*var.cf_budget)[LED_CLAMPED] += clamped;
-        (*var.cf_budget)[LED_OUTFLUX] += outflux;
-        (*var.cf_budget)[LED_PLASTIC] += dilated;
-        (*var.cf_budget)[LED_SOURCE] += srced;
+        #pragma acc wait   // reduction result is read on the host next
+        budget[LED_DRAINED] += drained;
+        budget[LED_CLAMPED] += clamped;
+        budget[LED_OUTFLUX] += outflux;
+        budget[LED_PLASTIC] += dilated;
+        budget[LED_SOURCE] += srced;
         // Ledger split of [4] (Tier-1 review F8): the clip's domain source/sink [8] and the
         // pre-clip TRUE boundary outflux [9], from the sums compute_divq captured this
         // (sub)step. [4] stays the phi-update-consistent term (smoothed divq; the smoother is
         // conservative, so [4] == [9] + [8] up to round-off -- a live consistency check).
-        (*var.cf_budget)[LED_CLIP] += var.dt * (*var.cf_divq_flux)[1];
-        (*var.cf_budget)[LED_OUTFLUX_RAW] += var.dt * (*var.cf_divq_flux)[0];
+        budget[LED_CLIP] += var.dt * divq_clip_sum;
+        budget[LED_OUTFLUX_RAW] += var.dt * divq_raw_sum;
+
+        // evolve_pore_pressure's health counters (last sweep's flags; the solid-row bits are
+        // the computing sweep's -- see CF_EV_* in compaction_flow.hpp).
+        {
+            Variables& mvar = const_cast<Variables&>(var);
+            mvar.cf_nyield = ny_clamp;
+            if (n_noconv > mvar.cf_nsolve_noconv) mvar.cf_nsolve_noconv = n_noconv;
+            if (n_nonmono > mvar.cf_nsolve_nonmono) mvar.cf_nsolve_nonmono = n_nonmono;
+            mvar.cf_nhold = n_hold;    // last (sub)step wins, like cf_nyield
+            mvar.cf_ncavit = n_cavit;
+            // Bulk-yield guard: beyond 1e-3 per step the backward-Euler return strains faster
+            // than the elastic state can track.
+            if (param.mat.has_bulk_yield && deps_max > 1.0e-3)
+                std::fprintf(stderr, "Warning: has_bulk_yield max |deps_v^pl| = %.3e > 1e-3 per step "
+                             "(%d elements on yield) -- reduce dt.\n", deps_max, ny_clamp);
+        }
 
         // STAGE 2 -- Dirichlet BOTTOM porosity BC (fix_bottom_porosity): hold the bottom-boundary
         // elements at their background porosity (a fixed-porosity reservoir/inflow condition), so melt
@@ -1799,8 +1924,11 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // transported there.
         if (fix_bottom) {
             double pinned = 0.0;   // budget: net melt removed by the pin (negative = reservoir feed)
+            #ifndef ACC
             #pragma omp parallel for default(none) shared(var, porosity, bg_mat, phi_bg) \
                 reduction(+:pinned)
+            #endif
+            #pragma acc parallel loop gang vector reduction(+:pinned) async
             for (int e = 0; e < var.nelem; ++e) {
                 ConstConnAccessor conn = (*var.connectivity)[e];
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -1811,7 +1939,8 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                         break;
                     }
             }
-            (*var.cf_budget)[LED_PINNED] += pinned;
+            #pragma acc wait   // reduction result is read on the host next
+            budget[LED_PINNED] += pinned;
         }
     }
 
@@ -1834,10 +1963,14 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // meaningless there (remap already breaks exact closure across remeshes).
     {
         double voladv = 0.0;
+        #ifndef ACC
         #pragma omp parallel for default(none) shared(var, porosity) reduction(+:voladv)
+        #endif
+        #pragma acc parallel loop gang vector reduction(+:voladv) async
         for (int e = 0; e < var.nelem; ++e)
             voladv -= porosity[e] * ((*var.volume)[e] - (*var.volume_old)[e]);
-        (*var.cf_budget)[LED_VOLADV] += voladv;
+        #pragma acc wait   // reduction result is read on the host next
+        budget[LED_VOLADV] += voladv;
     }
 
     // STAGE 3 -- boundary-band relaxation toward the background (see relax_phi_band above): surface drain
@@ -1873,9 +2006,9 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // elements allowed to give melt up and total melt is still conserved exactly.
     // Armed only when phi_c > phi_min, which is what keeps percolation_threshold = 0 bit-exact
     // (at phi_c = 0 the gate set would be phi <= phi_min, which used to diffuse freely).
-    const double phi_gate = std::max(phi_min, cf_phi_c(param));
-    const bool   gate_on  = phi_gate > phi_min;
-    const bool   sealed   = param.mat.percolation_sealed;   // gated elements: no change at all
+    double phi_gate = std::max(phi_min, cf_phi_c(param));
+    bool   gate_on  = phi_gate > phi_min;
+    bool   sealed   = param.mat.percolation_sealed;   // gated elements: no change at all
     if (kappa > 0.0) {
         double_vec s1(porosity);
         if (sealed)   // barrier: the ungated side must not diffuse toward the lid's phi
@@ -1885,9 +2018,12 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         double r = kappa * var.dt;                          // dt-scaled diffusion weight
         if (r > 1.0) r = 1.0;                               // explicit-diffusion stability
         double dM = 0.0, Vsum = 0.0;
+        #ifndef ACC
         #pragma omp parallel for default(none) \
             shared(var, porosity, s1, r, phi_min, phi_max, phi_gate, gate_on, sealed) \
             reduction(+:dM, Vsum)
+        #endif
+        #pragma acc parallel loop gang vector reduction(+:dM, Vsum) async
         for (int e = 0; e < var.nelem; ++e) {
             if ((*var.is_top_elem)[e]) continue;            // keep the top-row pin
             const double vol = (*var.volume)[e];
@@ -1908,9 +2044,13 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             // counted in Vsum here and skipped there (or the reverse), breaking conservation.
             s1[e] = gated ? 1.0 : 0.0;
         }
+        #pragma acc wait   // reduction result is read on the host next
         if (Vsum > 0.0) {                                   // exact melt conservation
-            const double shift = -dM / Vsum;
+            double shift = -dM / Vsum;
+            #ifndef ACC
             #pragma omp parallel for default(none) shared(var, porosity, shift, s1)
+            #endif
+            #pragma acc parallel loop gang vector async
             for (int e = 0; e < var.nelem; ++e) {
                 if ((*var.is_top_elem)[e]) continue;
                 if (s1[e] != 0.0) continue;                  // gated (mask set above)
@@ -1921,8 +2061,9 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             // Every non-top element is gated, so nothing may give melt up and dM cannot be
             // compensated. Book it in the clamp ledger (slot [2], negative = created) rather
             // than letting it drift out of the budget silently.
-            (*var.cf_budget)[LED_CLAMPED] -= dM;
+            budget[LED_CLAMPED] -= dM;
         }
+        #pragma acc wait   // async kernels above read the local s1: drain before it dies
     }
 }
 
@@ -1982,7 +2123,10 @@ void write_cf_probe(const Param& param, const Variables& var)
 void compute_solid_velocity(const Param& param, const Variables& var, array_t& vel_s)
 {
     PROFILE_RANGE(__FUNCTION__);
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vel_s)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int n = 0; n < var.nnode; ++n) {
         ArrayAccessor vs = vel_s[n];
         ConstArrayAccessor v = (*var.vel)[n];
@@ -1996,7 +2140,10 @@ void compute_solid_velocity(const Param& param, const Variables& var, array_t& v
 void adjust_mixture_velocity(const Variables& var, array_t& vel)
 {
     PROFILE_RANGE(__FUNCTION__);
+    #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vel)
+    #endif
+    #pragma acc parallel loop gang vector async
     for (int i=0; i<var.nnode; ++i) {
         ArrayAccessor v = vel[i];
         ConstArrayAccessor vs = (*var.vel_s)[i];

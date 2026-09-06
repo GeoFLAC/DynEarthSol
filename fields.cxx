@@ -93,10 +93,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.divq_avg = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
-    var.cf_budget = new double_vec(10, 0.0);
+    for (int i = 0; i < 10; ++i) var.cf_budget[i] = 0.0;
     // Per-(sub)step div(q) flux sums for budget slots [8]/[9] (see parameters.hpp); overwritten
     // by every compute_divq call, so neither remesh-remapped nor checkpointed.
-    var.cf_divq_flux = new double_vec(2, 0.0);
     var.cf_nsub = 1;
     var.cf_nsub_demand = 0;
     var.cf_nsub_cap_warned = false;
@@ -128,6 +127,10 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         ? std::size_t(e) : 0;
     var.cf_ten_max   = new double_vec(ecf, 0.0);
     var.cf_msrc_e    = new double_vec(ecf, 0.0);
+    var.cf_divq_raw  = new double_vec(ecf, 0.0);
+    var.cf_divq_clip = new double_vec(ecf, 0.0);
+    var.cf_ev_flag   = new double_vec(ecf, 0.0);
+    var.cf_ev_deps   = new double_vec(ecf, 0.0);
     var.cf_shpd      = new double_vec(ecf*NDIMS*NODES_PER_ELEM, 0.0);
     var.cf_q_e       = new array_t(e, 0.0);
     // Y&P pair: substep-start stress DIAGONALS (NDIMS per element) for the exact sweep restore.
@@ -320,6 +323,10 @@ void reallocate_variables(const Param& param, Variables& var)
     var.cf_ten_max = new double_vec(ecf, 0.0);
     delete var.cf_msrc_e;
     var.cf_msrc_e = new double_vec(ecf, 0.0);
+    delete var.cf_divq_raw;  var.cf_divq_raw  = new double_vec(ecf, 0.0);
+    delete var.cf_divq_clip; var.cf_divq_clip = new double_vec(ecf, 0.0);
+    delete var.cf_ev_flag;   var.cf_ev_flag   = new double_vec(ecf, 0.0);
+    delete var.cf_ev_deps;   var.cf_ev_deps   = new double_vec(ecf, 0.0);
     delete var.cf_shpd;
     var.cf_shpd = new double_vec(ecf*NDIMS*NODES_PER_ELEM, 0.0);
     delete var.cf_q_e;
@@ -618,7 +625,7 @@ static void temperature_step(const Param &param, const Variables &var,
     // to the Lagrangian mesh with the Darcy flux q and carries sensible heat the mesh frame
     // does not see -- the advection source -rho_f*cp_f*(q . grad T) is assembled below like
     // the other element sources. pe_max tracks the cell Peclet of the centered scheme.
-    const bool cf_adv = param.control.is_compaction_flow() && param.control.compaction_thermal_advection;
+    bool cf_adv = param.control.is_compaction_flow() && param.control.compaction_thermal_advection;
     double pe_max = 0.0;
 #ifndef ACC
     #pragma omp parallel default(none) shared(param,var,temperature,tmp_result,cf_adv,pe_max) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
@@ -885,6 +892,9 @@ double update_temperature(const Param &param, const Variables &var,
     // steps (measured: 46,621 lines = 9.6 MB on the Stage-3 rock feedback run), and
     // a per-step warning buries every other message. No static/global state
     // (DEVELOPING conventions) -- var.steps is the clock.
+    // pe_max is reduced by the async kernel above: drain before the host reads it (and before
+    // the automatic goes out of scope at return).
+    #pragma acc wait
     if (cf_adv && pe_max > 2.0 && var.steps % 100000 == 0)
         std::fprintf(stderr, "Warning: compaction_thermal_advection cell Peclet = %.2f > 2 at "
                      "step %d -- centered advection under-diffused; watch the pe_max "
