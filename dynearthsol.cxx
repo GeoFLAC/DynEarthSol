@@ -317,6 +317,11 @@ void init(const Param& param, Variables& var)
         (*var.viscosity)[e] = var.mat->visc(e);
 
     initialize_fluid_content(param,var);
+    // Assemble mass after initial_temperature() and refresh_elem_cache().
+    // rho(e), rhocp_mix(e) and the element cache read the initialized nodal temperatures,
+    // marker counts and melt fraction; run earlier, tmass would be built at T = 0 K and phi = 0.
+    // Initial isostasy can rebuild mass on a fixed mesh because it calls
+    // update_mesh() ungated before the loop.
     place_sources(param, var);
     // Mass assembly uses the initialized density and the velocity scale from compute_dt.
     var.dt = compute_dt(param, var);
@@ -1055,9 +1060,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.volume_old, "volume_old");
 
         bin.read_array(*var.surfinfo.edvacc_surf, "dv surface acc");
+        // Surface extrusion accumulator (absent in older / flag-off checkpoints -> stays 0).
+        const bool has_extr = param.bc.surface_extrusion && bin.has_array("dv surface extr");
+        if (has_extr)
+            bin.read_array(*var.surfinfo.edvacc_extr, "dv surface extr");
         {   // The entries follow the top-facet order of the run that wrote them; put each on its facet.
+            // "dv surface extr" has the same order.
             const int_vec ids = top_facet_ids(var);
             double_vec& acc = *var.surfinfo.edvacc_surf;
+            double_vec& extr = *var.surfinfo.edvacc_extr;
             if (bin.has_array("dv surface acc facets")) {
                 int_vec written(ids.size());
                 bin.read_array(written, "dv surface acc facets");
@@ -1066,6 +1077,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     slot[i] = std::pair(ids[i], int(i));
                 std::sort(slot.begin(), slot.end());
                 const double_vec saved(acc);
+                const double_vec saved_extr(extr);
                 std::vector<bool> filled(ids.size(), false);
                 for (std::size_t i = 0; i < written.size(); ++i) {
                     auto s = std::lower_bound(slot.begin(), slot.end(), std::pair(written[i], 0));
@@ -1073,13 +1085,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                         die(EXIT_IO_RESTART, "The checkpoint's \"dv surface acc facets\" are not each top facet once.");
                     filled[s->second] = true;
                     acc[s->second] = saved[i];
+                    if (has_extr) extr[s->second] = saved_extr[i];
                 }
             } else {
                 // A checkpoint that utils/convert_checkpoint.py converted from an earlier build.
                 // An element's two top facets may hold each other's entries (ids are sorted by
                 // element). Equal entries restart the same either way; different ones cannot.
                 for (std::size_t i = 1; i < ids.size(); ++i)
-                    if (ids[i] / FACETS_PER_ELEM == ids[i-1] / FACETS_PER_ELEM && acc[i] != acc[i-1])
+                    if (ids[i] / FACETS_PER_ELEM == ids[i-1] / FACETS_PER_ELEM &&
+                        (acc[i] != acc[i-1] || (has_extr && extr[i] != extr[i-1])))
                         die(EXIT_IO_RESTART, "The checkpoint does not record the top facet of each \"dv surface acc\" "
                             "entry, and an element with two top facets has different entries.");
             }
@@ -1152,6 +1166,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             // Slots 8 and 9: the clip mass and the raw boundary outflux.
             bin.read_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
             bin.read_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
+            // Written only while surface_extrusion is on: a restart that turns it on starts these at 0.
+            if (param.bc.surface_extrusion && bin.has_array("compaction_fluid_extruded")) {
+                bin.read_scalar(var.cf_melt_extruded, "compaction_fluid_extruded");
+                bin.read_scalar(var.cf_depo_extruded, "compaction_deposit_extruded");
+                bin.read_scalar(var.cf_heat_extruded, "compaction_heat_extruded");
+            }
         }
     }
 

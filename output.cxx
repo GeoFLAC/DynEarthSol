@@ -412,6 +412,61 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // melt_outflux_raw as the boundary term and melt_clip as its own line -- the pre-split
 // closure was an algebraic identity in divq and could not detect the clip even in principle.
 // var.cf_budget[8] and [9].
+// heat_melt_debit = the OTHER SIDE of heat_extruded. The eruption heat credits
+// (erupted melt mass)*L when melt crystallises at the surface; nothing in the compaction-flow system
+// ever debits the latent heat that creating that melt would have absorbed, because the fluid
+// phase has no energy state. This column makes the asymmetry visible:
+//     heat_melt_debit = melt_rho * mat.extrusion_latent_heat * ( -(budget[1]+[2]+[3]+[5]+[7]) )
+// i.e. the net melt CREATED DURING THE RUN by every non-conservative porosity path -- band
+// relaxation, the porosity clamps, the bottom-phi Dirichlet pin, plastic dilatancy and the
+// prescribed conversion source (removed-sign convention, so negating gives created-positive;
+// a net REMOVAL therefore reads negative, the latent heat that freezing would have released and
+// nothing credited).
+// It is a FLOW, deliberately not including the melt the IC placed at t = 0. That stock is also
+// unpaid, and it is usually far larger -- on the tiny silicate case it is ~175x the whole
+// eruption credit -- but it is a stock, not a flow, and mixing the two makes the column
+// uninterpretable. Read it off the existing columns instead: melt_total on the FIRST row, times
+// melt_rho * extrusion_latent_heat. Excluded, deliberately: [0] drained and [9] outflux_raw are REMOVALS through
+// the surface and the boundaries, [8] clip is a transport artefact already inside [4], [4] is the
+// sum of [8] and [9], and [6] voladv changes no phi. It uses the extrusion's own L so that the
+// two columns are commensurate, which also means both are 0 when the eruption heat is off.
+// heat_extruded - heat_melt_debit is the NET energy the extrusion machinery adds; if the erupted
+// melt was entirely manufactured, that difference goes to ~0. Only the conversion source (LED_SOURCE) is a
+// genuine phase change -- the rest are numerical, and their appearance here is the point.
+// SCOPE: in-domain porosity creation only. The companion column heat_melt_bnd covers the other
+// flow, melt crossing a boundary.
+// heat_melt_bnd = melt_rho * mat.extrusion_latent_heat
+//                 * ( melt_drained + melt_outflux - melt_extruded )
+// This is the PROVENANCE of the eruption credit, not a second error term -- a distinction worth
+// stating because it is easy to get backwards. Latent heat is conserved as long as every L released
+// was previously absorbed somewhere in the accounted system. Melt imported across a boundary brings
+// latent inventory from outside (the base), and releasing it inside is then a GENUINE
+// heat source fed by that boundary, not a fabrication. Melt created inside the domain without
+// absorbing L is the fabrication, and that is heat_melt_debit.
+// So: removed-sign like the slots it is built from, so NEGATIVE = net import = the share of
+// heat_extruded that is boundary-fed and therefore legitimate; POSITIVE = net export of latent
+// inventory. What IS unbooked at a boundary is the SENSIBLE share, mass*cp_f*(T_melt - T_ref),
+// which this column cannot express (see below).
+// led_extruded is subtracted because that share IS booked -- the eruption credit pays L on it when
+// it crystallises -- and without the subtraction the term comes out exactly equal to heat_extruded
+// on a case whose whole outflux erupts, which is the double count.
+// It is the LATENT share only, and the sensible share is the one genuinely unbooked at a boundary.
+// It cannot be formed here: the fluid has no temperature of its own, and getting one would need a
+// flux-weighted per-facet accumulator over the boundary, i.e. real new state rather than a derived
+// column. That remains an open gap.
+// PRECISION: when essentially the whole outflux erupts, this is a small difference of two large
+// nearly-equal numbers (2-D case: 5.17696e4 - 5.17696e4). The column is computed in double, so read
+// it from the column; recomputing it from the 9-figure printed melt_outflux and melt_extruded loses
+// about three digits.
+// Both companion columns use the extrusion's own L so all three are commensurate.
+// Reading the three together tells you where the eruption heat came from. 3-D smoke case:
+// heat_melt_bnd = -1.22x the credit, so the credit is entirely boundary-fed -- 2.5e5 of melt enters
+// across the base beyond what erupted -- and is legitimate. 2-D case: heat_melt_bnd is -0.001x, so
+// nothing came in; the erupted melt was drawn down from the melt the IC placed at t = 0, whose L
+// was never absorbed, so that credit IS fabricated. That initial stock is the third term and it
+// needs no column: melt_total on the FIRST row times melt_rho * extrusion_latent_heat (175x the
+// credit in 2-D, 300x in 3-D).
+// BOTH ARE DIAGNOSTICS, not corrections: nothing subtracts either from var.temperature.
 // COLUMNS ARE ONLY EVER APPENDED HERE -- readers key on the
 // column COUNT to stay compatible with older logs (see the analysis reader), so never insert one
 // in the middle or renumber. Same-name RESTART across a column append produces a MIXED-width
@@ -540,6 +595,16 @@ void Output::write_cf_budget(const Variables& var, double dt)
     pc_prev_absmax_ = pc_absmax;
     step_prev_ = var.steps;
 
+    // See the column note above: the latent heat never absorbed for the melt this run created.
+    const double melt_created = -(var.cf_budget[LED_BANDRELAX] + var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PINNED]
+                                  + var.cf_budget[LED_PLASTIC] + var.cf_budget[LED_SOURCE]);
+    const double heat_melt_debit = cf_rho_f(param) * param.mat.extrusion_latent_heat
+                                   * melt_created;
+    // The companion boundary term: melt that left or entered without its enthalpy. The extruded
+    // share is booked by the eruption credit, so it comes out (see the column note above).
+    const double melt_bnd = var.cf_budget[LED_DRAINED] + var.cf_budget[LED_OUTFLUX] - var.cf_melt_extruded;
+    const double heat_melt_bnd = cf_rho_f(param) * param.mat.extrusion_latent_heat * melt_bnd;
+
     CfRow row;
     cf_int(row, "frame", 6, frame);
     cf_int(row, "step", 10, var.steps);
@@ -582,6 +647,11 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "lim_frame_hold", 8, var.cf_nhold);
     cf_int(row, "lim_cavit", 8, var.cf_ncavit);
     cf_real(row, "st_vap_total", 14, 8, vap_total);
+    cf_real(row, "led_extruded", 14, 8, var.cf_melt_extruded);
+    cf_real(row, "led_deposit", 14, 8, var.cf_depo_extruded);
+    cf_real(row, "heat_extruded[J]", 14, 8, var.cf_heat_extruded);
+    cf_real(row, "heat_melt_debit[J]", 14, 8, heat_melt_debit);
+    cf_real(row, "heat_melt_bnd[J]", 14, 8, heat_melt_bnd);
     row.header += '\n';
     row.line += '\n';
 
@@ -1261,6 +1331,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(ids, "dv surface acc facets");
     }
     bin.write_point_array(*var.surfinfo.dhacc, "dhacc");
+    // Surface extrusion: the extrusive deposit accumulator awaiting markers (persistent, like
+    // dv surface acc, and in the order of "dv surface acc facets"); the per-step hmelt_extr is
+    // consumed within the step and not saved.
+    if (param_.bc.surface_extrusion)
+        bin.write_aux_array(*var.surfinfo.edvacc_extr, "dv surface extr");
 
     bin.write_cell_array(*var.volume_old, "volume_old");
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");
@@ -1376,6 +1451,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
         bin.write_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
         bin.write_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
+        if (param_.bc.surface_extrusion) {
+            bin.write_scalar(var.cf_melt_extruded, "compaction_fluid_extruded");
+            bin.write_scalar(var.cf_depo_extruded, "compaction_deposit_extruded");
+            bin.write_scalar(var.cf_heat_extruded, "compaction_heat_extruded");
+        }
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

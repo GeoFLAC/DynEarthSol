@@ -7794,6 +7794,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     for (int i=0; i<var.surfinfo.etop; i++) {
         double inv_volume = 1.0 / old_surface_area[i];
         (*var.surfinfo.edvacc_surf)[i] *= inv_volume;
+        (*var.surfinfo.edvacc_extr)[i] *= inv_volume;
     }
 
     // convert volume_old to dv = volume/volume_old - 1 for NN interpolation.
@@ -8324,6 +8325,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; i++) {
         (*var.surfinfo.edvacc_surf)[i] *= surface_area[i];
+        (*var.surfinfo.edvacc_extr)[i] *= surface_area[i];
     }
 
     // convert dv back to actual old volume using the new mesh volumes.

@@ -1890,6 +1890,24 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // Cumulative budget (modelname.compaction); var.dt is the SUB-step dt when subcycled, so the
         // accumulation integrates correctly across subcycles.
         #pragma acc wait   // reduction result is read on the host next
+        // Surface extrusion (bc.surface_extrusion): the melt height leaving through
+        // the free surface this substep, per top node -- the nodal Darcy flux after the one-way
+        // valve (upward only), vertical component (flat-surface approximation).
+        // surface_processes converts it to a solid deposit thickness at the end of the step.
+        // Sits after the acc wait above: darcy_flux is written by an async kernel.
+        if (param.bc.surface_extrusion) {
+            double_vec& hm = *var.surfinfo.hmelt_extr;
+            double sdt = var.dt;
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var, hm, sdt)
+#endif
+            #pragma acc parallel loop gang vector async
+            for (int i = 0; i < var.surfinfo.ntop; ++i) {
+                const int nt = (*var.surfinfo.top_nodes)[i];
+                const double qz = (*var.darcy_flux)[nt][NDIMS-1];
+                if (qz > 0.0) hm[nt] += qz * sdt;
+            }
+        }
         budget[LED_DRAINED] += drained;
         budget[LED_CLAMPED] += clamped;
         budget[LED_OUTFLUX] += outflux;

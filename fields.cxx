@@ -104,6 +104,10 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_ncavit = 0;
     var.cf_pe_max = 0.0;
     var.cf_lam_dil_max = 0.0;
+    var.cf_melt_extruded = 0.0;
+    var.cf_depo_extruded = 0.0;
+    var.cf_heat_extruded = 0.0;
+    var.cf_extr_warned = false;
     var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
     var.cf_pt_resid_ps = -1.0;
     var.cf_nsolve_noconv = 0;    // M3b decomp-solve non-convergence counter

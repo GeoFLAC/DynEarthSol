@@ -523,11 +523,15 @@ namespace {
 
             double_vec *new_edvacc_surf = new double_vec(nfacet);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.surfinfo.edvacc_surf, *new_edvacc_surf, nfacet);
+            double_vec *new_edvacc_extr = new double_vec(nfacet);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.surfinfo.edvacc_extr, *new_edvacc_extr, nfacet);
 
             #pragma acc wait
 
             delete var.surfinfo.edvacc_surf;
             var.surfinfo.edvacc_surf = new_edvacc_surf;
+            delete var.surfinfo.edvacc_extr;
+            var.surfinfo.edvacc_extr = new_edvacc_extr;
         } else {
             int e = var.nelem;   // named in shared(): non-const for gcc-8 (OpenMP 4.5)
 

@@ -282,28 +282,14 @@ struct Control {
     double fixed_dt;
     double damping_factor;
     int damping_option;
-    bool compaction_damp_solid_vel;  // damping_option 1 under compaction flow: test the sign of the
-                              // SOLID velocity vel_s instead of the mixture vel. The mixture
-                              // sign test injects energy where segregation flips the sign
-                              // (run-5 R5MOM-3); flag-gated for A/B attribution, default off.
-                              // REFUTED standalone (2.4x faster growth, modeldb acc-s1-dampvs):
-                              // the damper must test the INTEGRATED state's sign -- only
-                              // correct together with compaction_solid_vel_state.
-    bool compaction_solid_vel_state; // integrate the
-                              // momentum in the SOLID velocity (vel_s += dt*force/mass) and
-                              // derive the mixture vel = vel_s + phi_n*v_d, instead of the
-                              // reverse. Removes the -div q copy that the derived vel_s
-                              // carries into edvoldt -- the residual of that near-cancellation
-                              // feeds the velocity-block instability (R5MOM-1; Stage-0 novd arm
-                              // = 134x amplitude reduction). The pair fluid row keeps its live
-                              // divq diffusion untouched. Default ON since 2026-08-20; 'no' selects the legacy mixture-state path, bit-exact to pre-flip.
-    double nmd_stab_modulus;  // Elastic penalty on the NMD sub-patch volumetric
-                              // null-space (doc/dev/nmd-subpatch-stabilization.md):
-                              // sigma_hg = K_hg * vol_drift, force-only (never in
-                              // var.stress). Value < 1 = RATIO: K_hg(e) = value*bulkm(e)
-                              // (DEFAULT 0.01 since 2026-08-22); >= 1 = absolute [Pa]. 0 = OFF.
-    double nmd_stab_deadband; // |vol_drift| below this carries no penalty, so resolved
-                              // volumetric transients (< ~1%) never feel it.
+    bool compaction_damp_solid_vel;  // damping_option 1 under compaction flow tests the sign of vel_s, not
+                              // vel; valid only with compaction_solid_vel_state (see --help)
+    bool compaction_solid_vel_state; // integrate the momentum in vel_s and derive vel = vel_s + phi_n*v_d
+                              // no = legacy mixture state
+    double nmd_stab_modulus;  // NMD sub-patch volumetric penalty K_hg (force only, not var.stress)
+                              // (doc/dev/nmd-subpatch-stabilization.md): < 1 = ratio to
+                              // bulkm(e), >= 1 = [Pa], 0 = off
+    double nmd_stab_deadband; // |vol_drift| below this carries no penalty
     double remesh_projection_tol;    // post-remesh stress projection (remeshing.cxx, always on):
     int remesh_projection_max_iter;  //   PCG stop / cap
     bool has_highpass_damping;
@@ -722,6 +708,8 @@ struct BC {
     SideBC side[nbdrytypes];  // filled from the codes above by validate_parameters()
 
     // compaction flow (porosity_evolution_option = 3)
+    bool surface_extrusion;     // erupted melt (surface Darcy outflux) becomes a solid surface deposit
+                              // through the sediment chain (doc/dev/compaction-flow-boundaries.md)
     double gaussian_rate;           // prescribed solid<->fluid conversion POINT SOURCE (Stage A of
                                     // doc/dev/compaction-flow-melting.md; test harness, no
                                     // thermodynamics): peak volumetric conversion rate Gamma_v
@@ -944,6 +932,12 @@ struct Mat {
     int mattype_partial_melting_mantle;
     int mattype_continental_crust;
     int mattype_sediment;
+    int mattype_extrusive;          // material of the extruded surface deposit (-1 = mattype_sediment)
+    double extrusion_spread;        // lateral spreading of the deposit: fraction smoothed per sweep
+    int extrusion_spread_sweeps;    // number of smoothing sweeps per step
+    double extrusion_temperature;   // temperature the deposit arrives at [K]; < 0 = the receiving
+                                    // element's own T, which makes the sensible term identically 0
+    double extrusion_latent_heat;   // latent heat released as the erupted melt crystallises [J/kg]
     int mattype_oceanic_crust;
     int mattype_serpentinite;
     int mattype_eclogite;
@@ -1539,6 +1533,9 @@ struct SurfaceInfo {
     double max_surf_vel;
 
     double_vec *dh;
+    double_vec *spread_dv;    // mat.extrusion_spread: per top node, one sweep's deposit THICKNESS
+                              // change [m] -- dv_n/A_n, not dv_n; per-step scratch, no remap and
+                              // no checkpoint (replaces the never-read dh_oc)
     double_vec *src_locs;
 
     double_vec *total_dx;
@@ -1553,10 +1550,15 @@ struct SurfaceInfo {
     double_vec *dhacc;
     // variable allocate by remesh
     double_vec *edvacc_surf;
+    double_vec *hmelt_extr;   // per NODE (nnode, like dhacc): melt height erupted this step through the
+                              // surface valve, sum(q_out*dt) over the pf substeps, then overwritten in
+                              // place with the deposit thickness. Nodal indexing lets any top ELEMENT
+                              // read its own deposit without the facet map. Consumed per step.
+    double_vec *edvacc_extr;  // per top facet (etop): accumulated EXTRUSIVE deposit volume awaiting a
+                              // marker (twin of edvacc_surf, remapped/rescaled the same way)
     Support support_surf;  // surface node -> its top facets; no lidx needed
     segment_t *elem_and_nodes;
 
-    int_map arctop_facet_elems;
     int_map arctop_nodes;
 
 
@@ -1687,6 +1689,10 @@ struct Variables {
     SurfaceReference *surf_ref = nullptr;   // the reference below the current surface, built at init,
                               // restart and the top of each compaction-flow step; shared by update_ref_pressure_e
                               // and the compaction-flow kernels, which read its rock surface. Not checkpointed
+    double cf_melt_extruded;  // cumulative melt volume erupted through the surface and converted (.compaction)
+    double cf_depo_extruded;  // cumulative solid deposit volume it became (.compaction)
+    double cf_heat_extruded;  // cumulative eruption heat injected: latent + sensible [J] (.compaction)
+    bool cf_extr_warned;      // once-only warning: a top element with no node free to take the heat
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;

@@ -23,6 +23,7 @@
 
 
 #include "bc.hpp"
+#include "compaction_flow.hpp"
 
 
 namespace {
@@ -2416,6 +2417,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 
 }
 
+// The material of the extrusive deposit (bc.surface_extrusion).
+static int extrusive_material(const Param& param)
+{
+    return (param.mat.mattype_extrusive >= 0) ? param.mat.mattype_extrusive : param.mat.mattype_sediment;
+}
+
 void restore_surface_porosity(const Variables& var, const double_vec& surface_pores)
 {
     // Encode the mixed pore fractions against the receiving material, after refreshing it.
@@ -2483,6 +2490,91 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         std::cout << "Error: unknown surface process option: " << param.control.surface_process_option << '\n';
         die(EXIT_CONFIG_VALUE);
     }
+
+    // Surface extrusion (bc.surface_extrusion): the melt height erupted this step
+    // (surfinfo.hmelt_extr, filled per pf substep in update_porosity) becomes a solid deposit
+    // dh_extr = h_melt*(rho_f/rho_dep)/(1-phi_v), added to dh so the existing chain moves the
+    // nodes and corrects elements/markers. hmelt_extr is overwritten with dh_extr here and
+    // zeroed after the facet loop; edvacc_surf receives dh - dh_extr (sediment only),
+    // edvacc_extr the extrusive share (its own material in set_surface_marker below).
+    // (non-const locals: g++ 8 rejects a const in shared(); the acc kernels take them firstprivate)
+    bool extrude = param.bc.surface_extrusion;
+    int mat_x = extrusive_material(param);
+    // Mass-conserving thickness: melt of density rho_f (mat.fluid_rho0) becomes solid of density rho0[mat_x].
+    // A vesicular deposit is expressed as a low-rho0 material, NOT as a void factor here -- the
+    // model has no void field for the deposit, so dividing by (1 - phi_v) would create mass.
+    double ratio = extrude ? cf_rho_f(param) / param.mat.rho0[mat_x] : 0.0;
+    if (extrude) {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, ratio)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i = 0; i < var.surfinfo.ntop; ++i) {
+            const int nt = (*var.surfinfo.top_nodes)[i];
+            (*var.surfinfo.hmelt_extr)[nt] *= ratio;          // now the deposit thickness
+        }
+
+        // LATERAL SPREADING (mat.extrusion_spread): conservative smoothing of the deposit over the
+        // surface facet graph, so the pile flows out instead of standing where it erupted.
+        //   dv_n = a * sum_f w_f * (mean_f(h) - h_n),   w_f = base_f/NDIMS,   h_n += dv_n / sum_f w_f
+        // Summed over nodes the exchange telescopes to zero, so sum_n h_n*A_n -- the deposit volume
+        // the ledger, the topography and the markers all derive from -- is conserved to round-off.
+        // h_new = (1-a)h_n + a*(convex combination of h), so it cannot go negative or overshoot for
+        // a <= 1; a per-sweep FRACTION, not a diffusivity, so it needs no CFL and cannot interact
+        // with dt. Gathers over support_surf: race-free, and one kernel for 2D and 3D.
+        // Exact, not second-order, because compute_area_facet is the HORIZONTAL projection: the
+        // only coordinate change before the ledger reads the same base is the vertical node raise
+        // below, so w_f here is bit-identical to w_f there.
+        for (int sweep = 0; sweep < param.mat.extrusion_spread_sweeps
+                            && param.mat.extrusion_spread > 0.0; ++sweep) {
+            double alpha = param.mat.extrusion_spread;
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var, alpha)
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int i = 0; i < var.surfinfo.ntop; ++i) {
+                const int nsup = var.surfinfo.support_surf.size(i);
+                const int* sup = var.surfinfo.support_surf.patch(i);
+                const double h_i = (*var.surfinfo.hmelt_extr)[(*var.surfinfo.top_nodes)[i]];
+                double A = 0., S = 0.;
+                for (int k = 0; k < nsup; ++k) {
+                    const int f = sup[k];
+                    ConstArrayIndirectAccessor cs = var.coord->view_const((*var.connectivity_surface)[f]);
+                    const double w = compute_area_facet(cs) / NDIMS;
+                    double h_avg = 0.;
+                    for (int j = 0; j < NDIMS; ++j)
+                        h_avg += (*var.surfinfo.hmelt_extr)[(*var.connectivity_surface)[f][j]];
+                    h_avg /= NDIMS;
+                    A += w;
+                    S += w * (h_avg - h_i);
+                }
+                // A == 0 is legal, not defensive: the projection vanishes for a node whose every
+                // surface facet is vertical (a cliff step). Such a node keeps its own thickness.
+                (*var.surfinfo.spread_dv)[i] = (A > 0.) ? alpha * S / A : 0.;
+            }
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var)
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int i = 0; i < var.surfinfo.ntop; ++i)
+                (*var.surfinfo.hmelt_extr)[(*var.surfinfo.top_nodes)[i]] += (*var.surfinfo.spread_dv)[i];
+        }
+
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i = 0; i < var.surfinfo.ntop; ++i)
+            (*var.surfinfo.dh)[i] += (*var.surfinfo.hmelt_extr)[(*var.surfinfo.top_nodes)[i]];
+        // var.etmp collects each top element's deposit VOLUME this step (element-sized scratch;
+        // free here -- the option-1 diffusion above is done with it and nothing downstream reads it).
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i = 0; i < var.ntop_elems; ++i)
+            (*var.etmp)[(*var.top_elems)[i]] = 0.;
+    }
 }
 
 // apply_surface_dh's NMD V_ref bracket for a step that does not move the surface. (V_ref/V)*V
@@ -2508,10 +2600,14 @@ void reseat_top_vol_ref(const Variables& var)
     }
 }
 
-void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
 {
+    // (non-const locals: g++ 8 rejects a const in shared(); the acc kernels take them firstprivate)
+    bool extrude = param.bc.surface_extrusion;
+    double depo = 0.;   // extrusive solid volume added this step (ledger)
+
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var, coord)
+    #pragma omp parallel default(none) shared(var, coord, extrude, depo)
 #endif
     {
         // The NMD drift reads GEOMETRY (d = ln(V/V_ref) - Pi[..]), so dh must not enter it:
@@ -2547,11 +2643,17 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
             (*var.vol_ref)[e] *= compute_volume(var.coord->view_const((*var.connectivity)[e]));
         }
 
-        // update edvacc_surf of connected elements
+        // update edvacc_surf of connected elements (and the extrusive share + its ledger)
+        // nvc++ rejects this loop's atomic unless BOTH the target and its subscript are
+        // plain (NVC++-S-0155): a std::vector::operator[] call is unacceptable in either
+        // position here (nvc++ 25.7), though both forms compile in isolation. Managed memory makes
+        // the host pointer valid on the device, as for every other field in these kernels, and
+        // const Variables& still yields a writable double* (only the pointer is const).
+        double *etmp_p = var.etmp->data();
 #ifndef ACC
-        #pragma omp for
+        #pragma omp for reduction(+:depo)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:depo) async
         for (int i=0;i<var.surfinfo.etop;i++) {
             double dh_e = 0.;
 
@@ -2561,7 +2663,25 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
             ConstArrayIndirectAccessor coord_surf = var.coord->view_const((*var.connectivity_surface)[i]);
             double base = compute_area_facet(coord_surf);
 
-            (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
+            double dh_x = 0.;   // extrusive share of dh_e (0 when the feature is off)
+            if (extrude)
+                for (int j=0;j<NDIMS;j++)
+                    dh_x += (*var.surfinfo.hmelt_extr)[(*var.connectivity_surface)[i][j]];
+            (*var.surfinfo.edvacc_surf)[i] += (dh_e - dh_x) * base / NDIMS;
+            if (extrude) {
+                const double dV = dh_x * base / NDIMS;
+                (*var.surfinfo.edvacc_extr)[i] += dV;
+                depo += dV;
+                // An element can own TWO top facets (a spike in 2D, two BOUNDZ1 faces in 3D), so
+                // sum atomically and do the per-element work once, below.
+                const int te = (*var.surfinfo.top_facet_elems)[i];
+#ifdef ACC
+                #pragma acc atomic update
+#else
+                #pragma omp atomic update
+#endif
+                etmp_p[te] += dV;
+            }
         }
     }
 
@@ -2581,6 +2701,14 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
     #pragma acc wait
 
     surfinfo.max_surf_vel = maxdh / var.dt;
+    if (extrude) {
+        // Ledger (.compaction led_extruded / led_deposit) after the wait: the facet kernel above
+        // finished reading hmelt_extr.
+        const double ratio = cf_rho_f(param) / param.mat.rho0[extrusive_material(param)];
+        Variables& mvar = const_cast<Variables&>(var);
+        mvar.cf_depo_extruded += depo;
+        mvar.cf_melt_extruded += depo / ratio;
+    }
 }
 
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
@@ -2594,7 +2722,7 @@ void update_surface_topography(const Param& param, const Variables& var, array_t
         surfinfo.max_surf_vel = 0;
         return;
     }
-    apply_surface_dh(var, coord, surfinfo);
+    apply_surface_dh(param, var, coord, surfinfo);
 }
 
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
@@ -2618,6 +2746,88 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     const bool correct = topography_active || marker_step;
     if (correct) save_surface_element_volumes(var, *var.volume_old);
     update_surface_topography(param, var, coord, surfinfo);
+
+    // (non-const locals: g++ 8 rejects a const in shared(); the acc kernels take them firstprivate)
+    bool extrude = param.bc.surface_extrusion;
+    int mat_x = extrusive_material(param);
+
+    if (extrude) {
+        // ONE pass per top element (var.etmp holds its deposit volume, summed atomically above):
+        //  phi -- the deposit is melt-free, so phi*(V - dV)/V keeps the element's melt VOLUME.
+        //         Scaling by correct_surface_element's rdv instead would divide out the step's whole
+        //         mechanical volume change: an unbooked melt sink on every growing top element.
+        //  heat -- the erupted mass releases mat.extrusion_latent_heat and equilibrates from
+        //         mat.extrusion_temperature to the element's own T. etmp is left holding that
+        //         element's per-node energy share for the nodal gather below. Both terms are
+        //         identically 0 at the defaults (latent 0, temperature < 0 = arrives at the host T).
+        double t_dep = param.mat.extrusion_temperature;
+        double lat   = param.mat.extrusion_latent_heat;
+        double rho_x = param.mat.rho0[mat_x];
+        // cp of the DEPOSIT, not of the receiving element: the sensible term is the erupted
+        // material's own heat content change, so it pairs with rho_x. mat->cp(e) is the host's
+        // marker average, which also drifts as extrusive markers accumulate.
+        double cp_x = param.mat.heat_capacity[mat_x];
+        bool  thermal = (lat != 0.0 || t_dep >= 0.0);
+        double heat = 0.;
+        int nskip = 0;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, param, t_dep, lat, rho_x, cp_x, thermal) \
+            reduction(+:heat, nskip)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:heat, nskip) async
+        for (int i=0;i<var.ntop_elems;i++) {
+            const int e = (*var.top_elems)[i];
+            const double dV = (*var.etmp)[e];
+            (*var.etmp)[e] = 0.;              // reused below as the per-node energy share
+            if (dV <= 0.) continue;
+            const double V = compute_volume(var.coord->view_const((*var.connectivity)[e]));
+            if (dV < V)
+                (*var.porosity)[e] *= (V - dV) / V;
+            if (!thermal) continue;
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            double Te = 0.;
+            int m = 0;                        // nodes free to take the heat (see the gather below)
+            for (int j=0;j<NODES_PER_ELEM;j++) {
+                Te += (*var.temperature)[conn[j]];
+                if (!is_temperature_dirichlet(param, (*var.bcflag)[conn[j]])) ++m;
+            }
+            Te /= NODES_PER_ELEM;
+            if (m == 0) { ++nskip; continue; }
+            const double E = dV * rho_x * (lat + cp_x * ((t_dep < 0.) ? 0. : (t_dep - Te)));
+            (*var.etmp)[e] = E / m;
+            heat += E;
+        }
+        #pragma acc wait
+        if (thermal) {
+            // Gather the energy onto the nodes update_temperature actually integrates, skipping
+            // its Dirichlet set (is_temperature_dirichlet): a dT on a pinned row would be frozen in.
+            // sum_n tmass[n]*dT_n == sum_e E_e exactly, since m counted these same nodes.
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var, param)
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int n=0;n<var.nnode;n++) {
+                if (is_temperature_dirichlet(param, (*var.bcflag)[n])) continue;
+                double Esum = 0.;
+                const int nsup = var.support.size(n);
+                const int* sup = var.support.patch(n);
+                for (int k=0;k<nsup;k++)
+                    if ((*var.is_top_elem)[sup[k]]) Esum += (*var.etmp)[sup[k]];
+                if (Esum != 0. && (*var.tmass)[n] > 0.)
+                    (*var.temperature)[n] += Esum / (*var.tmass)[n];
+            }
+            #pragma acc wait
+            Variables& hvar = const_cast<Variables&>(var);
+            hvar.cf_heat_extruded += heat;
+            if (nskip > 0 && !var.cf_extr_warned) {
+                hvar.cf_extr_warned = true;
+                std::cerr << "Warning: mat.extrusion_latent_heat/extrusion_temperature: " << nskip
+                          << " top element(s) have every node on a Dirichlet z-boundary, so their "
+                          << "eruption heat was dropped (domain one element thick?).\n";
+            }
+        }
+        std::fill(surfinfo.hmelt_extr->begin(), surfinfo.hmelt_extr->end(), 0.0);
+    }
 
     if (correct)
         correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain,
@@ -2650,9 +2860,14 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
             for (int i=0;i<var.surfinfo.ntop;i++)
                 (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
         }
-        if (deposit_markers)
+        if (deposit_markers) {
             markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                              edvacc, elemmarkers, markers_in_elem);
+            // The extrusive deposit, with its own accumulator and material.
+            if (extrude)
+                markersets[0]->set_surface_marker(param, var, volume, mat_x,
+                                                 *surfinfo.edvacc_extr, elemmarkers, markers_in_elem);
+        }
     }
 
 #ifndef THREED

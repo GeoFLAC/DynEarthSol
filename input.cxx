@@ -1424,6 +1424,15 @@ static void declare_parameters(opt::Registry &cfg,
          "letters, in m: the x0 wall velocity tapers linearly to 0 from this height above the bottom "
          "down to the bottom. 0 disables it.")
 
+        ("bc.surface_extrusion", opt::value<bool>(&p.bc.surface_extrusion)->default_value(false),
+         "Compaction-flow surface extrusion: the melt that leaves through the free surface (the one-way "
+         "Darcy valve at the top nodes) is converted every step into a SOLID surface deposit of "
+         "mat.mattype_extrusive, dh = h_melt*fluid_rho0/rho0[mat] (a vesicular deposit is a low-rho0 "
+         "material, not a void factor), and "
+         "fed through the sediment chain (node uplift, element correction, marker seeding). "
+         "Ledger: .compaction melt_extruded / depo_extruded. The valve loss itself is already in the melt "
+         "budget; this attributes it. Default off. Use with surface_drain_efficiency = 0 (the drain's share is "
+         "not captured). doc/dev/compaction-flow-boundaries.md\n")
         ("bc.fix_bottom_porosity", opt::value<bool>(&p.bc.fix_bottom_porosity)->default_value(false),
          "Compaction-flow fixed-porosity RESERVOIR base: if true, (a) pin the bottom-boundary (BOUNDZ0) elements' "
          "phi to the background phi0 (or the element's material value under ic.porosity_blob_background_mat) "
@@ -1877,6 +1886,30 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.mattype_schist", opt::value<int>(&p.mat.mattype_schist)->default_value(-1),
          "Index of schist material. For mat.phase_change_option 3: mattype_metasediment dehydrates to this "
          "(Wei et al. 2004). Default -1 (unset); must be set while mat.has_sediment_metamorphism is on.")
+        ("mat.mattype_extrusive", opt::value<int>(&p.mat.mattype_extrusive)->default_value(-1),
+         "Material of the extruded surface deposit (bc.surface_extrusion); -1 = mattype_sediment.\n")
+        ("mat.extrusion_spread", opt::value<double>(&p.mat.extrusion_spread)->default_value(0.0),
+         "Lateral spreading of the extruded deposit (bc.surface_extrusion): the FRACTION of "
+         "the deposit smoothed over the surface facet graph per sweep, in [0, 1]; 0 (default) = the "
+         "deposit stays where it erupted. Conservative -- the deposit volume the ledger, the "
+         "topography and the markers derive from is unchanged -- and positivity-preserving, so it "
+         "needs no timestep limit. It smooths the deposit INCREMENT only; the topographic pile itself "
+         "is also spread by control.surface_process_option 1 from the next step onward. Values above "
+         "~0.5 smooth most of the increment in one sweep; use mat.extrusion_spread_sweeps for more.\n")
+        ("mat.extrusion_spread_sweeps", opt::value<int>(&p.mat.extrusion_spread_sweeps)->default_value(1),
+         "Number of mat.extrusion_spread sweeps per step (>= 1): n sweeps of fraction a reach "
+         "~sqrt(a*n/2) facets, and equal a*n give the same profile to leading order. The reach "
+         "is fixed in elements, not metres: a regularizer that does not converge under "
+         "refinement.\n")
+        ("mat.extrusion_temperature", opt::value<double>(&p.mat.extrusion_temperature)->default_value(-1.0),
+         "Temperature [K] of the extruded deposit (bc.surface_extrusion); negative "
+         "(default) = the receiving element's temperature, so no sensible heat. Set the magmatic "
+         "temperature to inject it.\n")
+        ("mat.extrusion_latent_heat", opt::value<double>(&p.mat.extrusion_latent_heat)->default_value(0.0),
+         "Latent heat [J/kg] released as the erupted melt crystallises "
+         "(bc.surface_extrusion); 0 (default) = off. "
+         "One-sided: the erupted melt's enthalpy is never removed as it "
+         "leaves, so this adds heat. Ledger: .compaction heat_extruded [J].\n")
         ("mat.mattype_sediment", opt::value<int>(&p.mat.mattype_sediment)->default_value(0),
          "Index of sediment material. Should be the same as mattype['sediment'] in 2vtk.py for sediment time convertion. "
          "With mat.phase_change_option 3: wet crust for the serpentinization grid (with mat.has_serpentinization) "
@@ -2308,14 +2341,14 @@ static void declare_parameters(opt::Registry &cfg,
          "region and 1/rate is comparable to the compaction time. Default 0 (OFF). Opt in only as a "
          "background-noise cleaner on quiet runs (keep 1/rate >> delta_c/w0; was 3.17e-10 before "
          "2026-07-29 -- the pinned regression cfgs set that value explicitly).\n")
-        ("bc.surface_drain_efficiency", opt::value<double>(&p.bc.surface_drain_efficiency)->default_value(1.0),
+        ("bc.surface_drain_efficiency", opt::value<double>(&p.bc.surface_drain_efficiency)->default_value(0.0),
          "Compaction-flow free-surface melt-extraction (eruption) efficiency [0..1]. The top-row elements are a "
          "ONE-WAY drain: the fraction surface_drain_efficiency of any net melt INFLOW (div(q) < 0 -- converging flux "
          "with nowhere to go, the surface is the domain lid) is extracted through the surface (erupted) "
          "instead of accumulating; melt LEAVING a top element (div(q) > 0) is untouched. A genuine sink "
-         "(intended non-conservation, logged by the melt budget). 1 = full extraction (default), 0 = off. "
-         "WHEN A PERCOLATING MELT COLUMN REACHES THE SURFACE set this to 0 (and porosity_background_relax = 0): "
-         "the drain keeps the top row at the background phi, i.e. BELOW percolation_threshold, so the row "
+         "(intended non-conservation, logged by the melt budget). 1 = full extraction, 0 = off (DEFAULT since "
+         "2026-09-06; was 1.0). Keep it 0 when a percolating melt column reaches the surface (with "
+         "porosity_background_relax = 0): the drain keeps the top row at the background phi, i.e. BELOW percolation_threshold, so the row "
          "is an impermeable lid, the column piles beneath it (7 MPa pf jump across one element, top-node "
          "outflux 6% of the arriving flux) and the drain + sponge delete what the lid blocks. With both off "
          "the top row percolates and the one-way surface valve carries the arriving flux out (measured "
@@ -4097,6 +4130,49 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "-- the undrained Biot modulus M = 1/(phi*beta_f) diverges as phi -> 0; set a "
                           "positive transport floor.");
             }
+            if ( p.bc.surface_extrusion ) {
+                if ( !p.control.has_moving_mesh ) {
+                    std::cerr << "Error: bc.surface_extrusion needs surface_processes every step; "
+                              << "control.has_moving_mesh = no skips it (the "
+                              << "erupted melt would accumulate unconverted).\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                const int mx = p.mat.mattype_extrusive >= 0 ? p.mat.mattype_extrusive : p.mat.mattype_sediment;
+                if ( mx < 0 || mx >= p.mat.nmat ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.mattype_extrusive (", p.mat.mattype_extrusive,
+                              ") must name a material in [0, num_materials).");
+                }
+                if ( p.mat.extrusion_spread < 0.0 || p.mat.extrusion_spread > 1.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.extrusion_spread must be in [0, 1] (a per-sweep "
+                              "fraction; above 1 the smoothing overshoots and can go negative).");
+                }
+                if ( p.mat.extrusion_spread_sweeps < 1 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.extrusion_spread_sweeps must be >= 1.");
+                }
+                if ( p.mat.extrusion_latent_heat < 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.extrusion_latent_heat must be >= 0.");
+                }
+                if ( p.mat.extrusion_temperature == 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.extrusion_temperature = 0 K is not a deposit "
+                              "temperature; use a positive value, or a negative one to inherit the host "
+                              "element's T.");
+                }
+                // Not a warning: with thermal diffusion off, compute_mass leaves tmass[n] == 0 for
+                // every node, so the injector's own tmass > 0 guard never fires and the energy is
+                // DISCARDED -- while heat_extruded keeps accumulating it. Measured: heat_extruded
+                // == depo*rho*L exactly with max|T - T0| = 2e-13 K. A silently fictitious ledger.
+                if ( (p.mat.extrusion_latent_heat != 0.0 || p.mat.extrusion_temperature >= 0.0)
+                     && !p.control.has_thermal_diffusion ) {
+                    std::cerr << "Error: the extrusion heat terms need control.has_thermal_diffusion = yes. "
+                              << "With it off every tmass is zero, so the injected energy is discarded while "
+                              << "the .compaction heat_extruded column still reports it.\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                if ( p.bc.surface_drain_efficiency > 0.0 )
+                    std::cerr << "Warning: bc.surface_extrusion captures the surface VALVE outflux "
+                              << "only; the surface_drain_efficiency = " << p.bc.surface_drain_efficiency
+                              << " share of arriving melt is deleted, not deposited.\n";
+            }
             if ( p.control.compaction_pair_fs_form && p.mat.cavitation ) {
                 // The fs identity divides the fluid row by S_f + a (a = (1 + r_b/g)/K), which scales
                 // the increment relative to the sweep iterate, not the level: the void conversion
@@ -4570,6 +4646,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
+            else if ( p.bc.surface_extrusion )  orphan = "bc.surface_extrusion";
+            else if ( p.mat.extrusion_latent_heat != 0.0 ) orphan = "mat.extrusion_latent_heat";
+            else if ( p.mat.extrusion_spread != 0.0 )   orphan = "mat.extrusion_spread";
             else if ( p.control.compaction_damp_solid_vel )    orphan = "control.compaction_damp_solid_vel";
             // compaction_solid_vel_state is NOT an orphan candidate: default ON, and inert
             // without compaction flow (the update_velocity conditional requires porosity_evolution_option = 3).

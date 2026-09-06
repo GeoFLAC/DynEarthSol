@@ -3356,8 +3356,12 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
 
     renew(surfinfo.dh, ntop,0.);
     renew(surfinfo.dhacc, var.nnode,0);
+    renew(surfinfo.hmelt_extr, var.nnode,0.);   // per-step scratch, consumed before any remesh
+    // edvacc_extr is NOT re-created here: NN-remapped like edvacc_surf.
     renew(surfinfo.top_facet_elems, etop,0);
     renew(surfinfo.elem_and_nodes, etop);
+
+    renew(surfinfo.spread_dv, ntop,0.);
 
     renew(surfinfo.total_dx, var.nnode,0.);
     renew(surfinfo.total_slope, var.nnode,0.);
@@ -3453,8 +3457,12 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.dh = new double_vec(ntop,0.);
     surfinfo.dhacc = new double_vec(var.nnode,0);
     surfinfo.edvacc_surf = new double_vec(etop,0);
+    surfinfo.hmelt_extr = new double_vec(var.nnode,0.);
+    surfinfo.edvacc_extr = new double_vec(etop,0.);
     surfinfo.top_facet_elems = new int_vec(etop,0);
     surfinfo.elem_and_nodes = new segment_t(etop);
+
+    surfinfo.spread_dv = new double_vec(ntop,0.);
 
     surfinfo.src_locs = new double_vec(2,0.);
 

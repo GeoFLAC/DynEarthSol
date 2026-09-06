@@ -218,6 +218,24 @@ fresh-restart-cmp:
 #   8. Cavitation floor (test-cf-cavit-tiny): kitchen sink + mat.cavitation with the
 #      floor set above the shallow pf so the clamp/void/writeback path fires; its
 #      fresh-restart-cmp proves the 'vapour porosity' state is checkpointed.
+#   9. Surface extrusion (test-cf-extrude-tiny): visco-tiny + bc.surface_extrusion --
+#      erupted melt becomes a surface deposit (node uplift, edvacc_extr, extrusive markers);
+#      its fresh-restart-cmp covers the 'dv surface extr' checkpoint.
+#  10. Extrusion HEAT + SPREADING (test-cf-extrude-therm-tiny): the same case with
+#      mat.extrusion_latent_heat, mat.extrusion_temperature and mat.extrusion_spread armed --
+#      the parent case pins the inert defaults of all three, so both branches are covered.
+#      Energy closure is checked by analysis/examples/167 against a disarmed twin; the
+#      spreading operator's volume conservation by analysis/examples/168; the gather's
+#      normalization by analysis/examples/172. Its fresh-restart-cmp covers the temperature
+#      field resuming under armed heat terms, and compaction-flow-tests/cf_extr_restart_check.py covers the three
+#      checkpointed LEDGER scalars, which compare.py cannot see: they are accumulators with no
+#      feedback into any field, so losing their restart read leaves every field bit-exact.
+#  11. Extrusion into a DIFFERENT material (test-cf-extrude-2mat-tiny): num_materials = 2 with
+#      the extrusive material given its own rho0 and heat_capacity. Every other case has
+#      mattype_extrusive == the host, which made the deposit's cp and the host's cp equal and
+#      hid a real mismatch (deposit mass x host specific heat) until 2026-09-07. Here they
+#      differ by 50 %, so the ledger coefficient separates 1.375 from 1.250; it is also the
+#      only case that seeds markers of a distinct extrusive material. Figure: examples/171.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -238,6 +256,14 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-basefeed-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
 	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-therm-tiny.cfg FRAME=6
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-extrude-therm-tiny.cfg FRAME=6
+	${PYTHON} ./compaction-flow-tests/cf_extr_restart_check.py \
+		orig-compaction-flow-tests/test-cf-extrude-therm-tiny-frc.cfg/cf-extrude-therm-test.compaction \
+		cf-extrude-therm-test.compaction
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-2mat-tiny.cfg FRAME=6
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 
