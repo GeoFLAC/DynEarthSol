@@ -75,12 +75,14 @@ static void declare_parameters(opt::Registry &cfg,
     // Built from the field table so the help can never drift from the catalog.
     const std::string info_fields_help =
         "Which items the on-screen status line shows, and in which order:\n"
-        "  '[name, name, ...]', or '[]' to suppress the line.\n"
+        "  '[name, name, ...]', or '[]' to suppress the line. An unknown name is an error.\n"
         "Available: " + info_display_catalog() + "\n"
         "  min_q appears only on a moving-mesh quality check that measured it.\n"
-        "  vmax_max and dt_min cover the interval since the PREVIOUS line,\n"
+        "  dt_compaction and compaction_* need control.porosity_evolution_option = 3; without it they warn and\n"
+        "  are dropped, so one cfg fragment can serve compaction-flow and non-compaction-flow runs.\n"
+        "  vmax_max, dt_min and compaction_nsub_max cover the interval since the PREVIOUS line,\n"
         "  not the output frame -- they see spikes an instantaneous field misses. dt_min\n"
-        "  is a true per-step extreme; vmax_max samples only every tenth\n"
+        "  and compaction_nsub_max are true per-step extremes; vmax_max samples only every tenth\n"
         "  step, because that is how often vmax itself is recomputed.\n"
         "  eta extrapolates that interval's rate linearly, so it reads optimistic while\n"
         "  dt is falling; sps, beside it, is exact. '--:--:--' = no estimate.\n";
@@ -2297,19 +2299,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
          "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
          "0.25-0.35). Default 0.30.\n")
-        ("control.compaction_thermal_advection", opt::value<bool>(&p.control.compaction_thermal_advection)->default_value(false),
-         "Compaction flow MELT-BORNE HEAT TRANSPORT (doc/dev/compaction-flow-thermal.md): add the mesh-frame "
-         "advection source -rho_f*cp_f*(q . grad T) to the energy equation (the melt moves relative to "
-         "the Lagrangian mesh with the Darcy flux q and carries sensible heat the mesh frame does not "
-         "see), switch the thermal mass and conductivity to the phi-weighted mixtures "
-         "rho_c = (1-phi)*rho_s*cp_s + phi*rho_f*cp_f and k = (1-phi)*k_s + phi*k_f, and arm a global-dt "
-         "Courant guard on the effective thermal-advection speed v_T = (rho_f*cp_f/rho_c)*|q| plus a "
-         "cell-Peclet warning (centered scheme; Pe_h = v_T*h/kappa > 2 flags under-diffused advection). "
-         "Single-temperature (local thermal equilibrium); SENSIBLE heat only. "
-         "Requires porosity_evolution_option = 3 and "
-         "has_thermal_diffusion. Default false (off, bit-exact).\n")
         ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(0.56),
-         "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of compaction_thermal_advection. "
+         "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 0.56 (liquid water); basaltic melt ~1.5.\n")
         ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
          "Undrained split of the compaction-flow coupling (Stage-2 stabilization, the explicit-FLAC "
@@ -4157,16 +4148,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "temperature; use a positive value, or a negative one to inherit the host "
                               "element's T.");
                 }
-                // Not a warning: with thermal diffusion off, compute_mass leaves tmass[n] == 0 for
-                // every node, so the injector's own tmass > 0 guard never fires and the energy is
-                // DISCARDED -- while heat_extruded keeps accumulating it. Measured: heat_extruded
-                // == depo*rho*L exactly with max|T - T0| = 2e-13 K. A silently fictitious ledger.
+                // has_thermal_diffusion gates conduction and every heat source; only melt-borne
+                // advection is exempt. The eruption heat is a source, so it stays gated.
                 if ( (p.mat.extrusion_latent_heat != 0.0 || p.mat.extrusion_temperature >= 0.0)
                      && !p.control.has_thermal_diffusion ) {
-                    std::cerr << "Error: the extrusion heat terms need control.has_thermal_diffusion = yes. "
-                              << "With it off every tmass is zero, so the injected energy is discarded while "
-                              << "the .compaction heat_extruded column still reports it.\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE, "the extrusion heat terms need "
+                              "control.has_thermal_diffusion = yes. That flag gates conduction and every "
+                              "heat source; with it off the deposit heat would be injected into a field "
+                              "nothing else drives, and before tmass was built under compaction flow it was "
+                              "discarded outright while the .compaction heat_extruded column still reported it.");
                 }
                 if ( p.bc.surface_drain_efficiency > 0.0 )
                     std::cerr << "Warning: bc.surface_extrusion captures the surface VALVE outflux "
@@ -4422,18 +4412,36 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "first-order (run-2 R2-9). The D-ladder / Lambda_dil "
                               << "calibration for this combination is Tier-2 pending.\n";
             }
-            if ( p.control.compaction_thermal_advection ) {
-                if ( !p.control.has_thermal_diffusion ) {
-                    std::cerr << "Error: control.compaction_thermal_advection requires "
-                              << "control.has_thermal_diffusion (the advection source is "
-                              << "assembled inside the temperature update).\n";
-                    std::exit(1);
-                }
-                if ( cf_cp_f(p) <= 0.0 || p.mat.fluid_conductivity <= 0.0 ) {
-                    std::cerr << "Error: mat.fluid_heat_capacity and mat.fluid_conductivity must be > 0; got "
-                              << cf_cp_f(p) << ", " << p.mat.fluid_conductivity << ".\n";
-                    die(EXIT_CONFIG_VALUE);
-                }
+            // Melt-borne heat transport is unconditional here. Each guard is armed on the
+            // condition its own consumer runs under: cp_f multiplies q.grad T in the advection
+            // term (compaction flow alone), k_f only enters MatProps::k, which is read by the
+            // conduction operator.
+            if ( cf_cp_f(p) <= 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.fluid_heat_capacity must be > 0; got ", cf_cp_f(p),
+                          ". It multiplies q.grad T in the melt-borne transport term, so 0 silently "
+                          "disables the transport and a negative value inverts it.");
+            }
+            if ( p.control.has_thermal_diffusion && p.mat.fluid_conductivity <= 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.fluid_conductivity must be > 0; got ", p.mat.fluid_conductivity,
+                          " (it is the fluid conductivity in the mixture k).");
+            }
+            // Advection-only mode: no conduction operator. update_temperature adds the artificial
+            // diffusivity v_T*h/2 (first-order upwind), and res_pe_fmax carries the advective Courant
+            // number, not the cell Peclet. dt_tadv is the only thermal dt limit there.
+            if ( !p.control.has_thermal_diffusion ) {
+                // The radiogenic source is dropped by the same gate, but that is no error:
+                // ic.radiogenic_heating_of_crust defaults to 1e-9, so every diffusion-off cfg would
+                // fail. The warning names it.
+                std::cerr << "Warning: control.has_thermal_diffusion = no with compaction flow -- "
+                          << "melt-borne transport runs with no conduction operator. Centered "
+                          << "advection with forward Euler is UNCONDITIONALLY unstable there, so "
+                          << "an artificial diffusivity v_T*h/2 is added to stabilise it (making "
+                          << "the scheme first-order-upwind equivalent, Pe_h = 2); the .compaction "
+                          << "res_pe_fmax column carries the advective COURANT number in this mode "
+                          << "instead of the cell Peclet; dt_tadv is the only thermal dt limit; "
+                          << "the BOUNDZ1 row is now re-pinned to bc.surface_temperature every "
+                          << "step, where the field used to stay at its IC; and the radiogenic "
+                          << "source is not assembled either.\n";
             }
             if ( p.control.compaction_undrained && p.control.compaction_fixed_stress > 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained and control.compaction_fixed_stress are mutually "
@@ -4649,6 +4657,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.bc.surface_extrusion )  orphan = "bc.surface_extrusion";
             else if ( p.mat.extrusion_latent_heat != 0.0 ) orphan = "mat.extrusion_latent_heat";
             else if ( p.mat.extrusion_spread != 0.0 )   orphan = "mat.extrusion_spread";
+            else if ( p.mat.extrusion_temperature >= 0.0 ) orphan = "mat.extrusion_temperature";
             else if ( p.control.compaction_damp_solid_vel )    orphan = "control.compaction_damp_solid_vel";
             // compaction_solid_vel_state is NOT an orphan candidate: default ON, and inert
             // without compaction flow (the update_velocity conditional requires porosity_evolution_option = 3).

@@ -573,6 +573,7 @@ private:
     const double_vec *pore_strain, *plastic_porosity, *created_pores;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
+    double_vec bulk_modulus_s;   // compaction flow only: beta_mineral is their inverse harmonic mean
     std::vector<SaturationLaw> saturation_laws;
     double_vec frame_yield_by_mat;  // per-material frame compaction yield [Pa]
 
@@ -585,10 +586,9 @@ private:
     // melt_rho and cf_cp_f below: the fluid of compaction flow, cf_rho_f and cf_cp_f (compaction_flow.hpp)
     double melt_rho;
 
-    // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): phi-weighted mixture
-    // thermal properties. k(e) returns the mixture when armed; rhocp_mix(e) is the mixture
-    // volumetric heat capacity (== rho(e)*cp(e) exactly when off -- bit-exact gating).
-    bool   cf_thermal_adv;
+    // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): fluid properties of the phi-weighted
+    // mixture that k(e) and rhocp_mix(e) return under compaction_flow (melt-borne transport
+    // is unconditional there); the mixture reduces to rho(e)*cp(e) exactly when there is no melt.
     double cf_cp_f, fluid_conductivity;
     std::vector<VanGenuchtenIntegral> retention_integrals;
 

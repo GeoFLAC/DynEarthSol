@@ -635,11 +635,14 @@ namespace {
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.compaction, *new_compaction, e);
             double_vec *new_divq = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.divq, *new_divq, e);
+            // Remapped so that it is resized: update_temperature writes it for every element each
+            // step. The values only fill the post-remesh frame; the next step overwrites them.
+            double_vec *new_adv_heat = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec,
+                         *var.cf_adv_heat_rate, *new_adv_heat, e);
 
-            // fluid_pressure carry-through (review F10): NN-remap it like the stress, so untouched
-            // elements keep the pre-remesh pore pressure VERBATIM and spr_node_to_elem can
-            // limit the SPR nodal-average round trip (a [1 2 1]/4-class filter, ~25%
-            // amplitude loss per remesh at 6 elements per delta_c) to CHANGED elements.
+            // fluid_pressure: NN-remapped like the stress, so untouched elements keep it verbatim and
+            // spr_node_to_elem limits the SPR nodal average (a smoothing) to CHANGED ones.
             double_vec *new_fluid_pressure = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.fluid_pressure, *new_fluid_pressure, e);
             // Cavitation void porosity (mat.cavitation): persistent element state, carried
@@ -727,6 +730,8 @@ namespace {
             var.compaction = new_compaction;
             delete var.divq;
             var.divq = new_divq;
+            delete var.cf_adv_heat_rate;
+            var.cf_adv_heat_rate = new_adv_heat;
         }
 
     }

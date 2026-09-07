@@ -1172,6 +1172,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 bin.read_scalar(var.cf_depo_extruded, "compaction_deposit_extruded");
                 bin.read_scalar(var.cf_heat_extruded, "compaction_heat_extruded");
             }
+            // OUTSIDE the surface_extrusion guard above: update_temperature feeds these on any
+            // compaction-flow run.
+            bin.read_scalar(var.cf_heat_adv, "compaction_heat_adv");
         }
     }
 
@@ -1995,13 +1998,23 @@ int main(int argc, const char* argv[])
             update_ref_pressure_e(param, var, *var.surf_ref, *var.ref_pressure_e);
         }
 
-        if (has_temperature_transport(param) && !finite_density)
+        // Under compaction-flow without temperature transport this runs in ADVECTION-ONLY mode: melt-borne
+        // transport is unconditional, conduction and the heat sources are not.
+        if ((has_temperature_transport(param) ||
+             param.control.is_compaction_flow()) && !finite_density) {
+            // This step's applied heat per mechanism, for the .compaction energy ledgers. update_temperature
+            // takes a const Variables&, so it hands them back and the accumulation happens here --
+            // the same route pe_max takes.
+            double heat_adv_dt = 0.0;
             // RUNNING max since the last output frame (reset by the .compaction writer): an
-            // instantaneous per-frame sample would miss between-frame excursions, and the
-            // startup transient is exactly such an excursion (Pe -> 2163 measured).
+            // instantaneous per-frame sample would miss between-frame excursions, such as the
+            // startup transient.
             var.cf_pe_max = std::max(var.cf_pe_max,
                                       update_temperature(param, var, *var.temperature,
-                                                         *var.tmp_result));
+                                                         *var.tmp_result,
+                                                         heat_adv_dt));
+            var.cf_heat_adv   += heat_adv_dt;
+        }
         hydraulic_step.begin(param,var);
         const bool current_pressure = finite_density && !param.control.has_PT;
 

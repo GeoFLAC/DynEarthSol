@@ -139,10 +139,14 @@ struct ShearHeatReport {
 
 void accumulate_shear_heat(const Variables &var, ShearHeatReport &report);
 // returns the max cell Peclet of the melt-borne-heat term this step (0 when
-// control.compaction_thermal_advection is off) -- the caller stores it in var.cf_pe_max
+// there is no compaction flow, and also when there IS but conduction is off -- the cell Peclet
+// needs a conduction operator to compare against) -- the caller stores it in var.cf_pe_max
 // for the .compaction health column.
+// heat_adv_dt returns THIS STEP's applied heat [J] for the .compaction energy ledger;
+// the caller accumulates it (var is const here, as it is for pe_max).
 double update_temperature(const Param &param, const Variables &var,
-    double_vec &temperature, elem_cache& tmp_result);
+    double_vec &temperature, elem_cache& tmp_result,
+                          double &heat_adv_dt);
 // Check shared Dirichlet nodes. Set their temperatures only when a field is supplied.
 void validate_temperature_bcs(const Param &param, const Variables &var, double_vec *temperature = nullptr);
 #pragma acc routine seq

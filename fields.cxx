@@ -91,6 +91,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.phi_coeff = new double_vec(e, 0.0);   // smoothed-phi for flux coefficients (compaction_coeff_smooth)
     // Scratch for the compaction-flow subcycle-averaged div(q) (control.compaction_substep_max > 1); contents live only
     var.divq_avg = new double_vec(e, 0.0);
+    // melt-borne advective heating rate [W/m^3]; rewritten every step by update_temperature and
+    // NN-remapped at remesh (nn-interpolation.cxx), so it is not recreated in reallocate_variables
+    var.cf_adv_heat_rate = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
     for (int i = 0; i < 10; ++i) var.cf_budget[i] = 0.0;
@@ -107,6 +110,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_melt_extruded = 0.0;
     var.cf_depo_extruded = 0.0;
     var.cf_heat_extruded = 0.0;
+    var.cf_heat_adv = 0.0;
     var.cf_extr_warned = false;
     var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
     var.cf_pt_resid_ps = -1.0;
@@ -608,7 +612,7 @@ double nodal_step_limit(const Variables &var, const elem_cache &work, const doub
 static void temperature_step(const Param &param, const Variables &var,
                              double_vec &temperature, elem_cache &tmp_result,
                              double dt, double time, const ThermalOperator *prepared,
-                             double &pe_max_out)
+                             double &pe_max_out, double &heat_adv)
 {
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
@@ -629,36 +633,48 @@ static void temperature_step(const Param &param, const Variables &var,
     // to the Lagrangian mesh with the Darcy flux q and carries sensible heat the mesh frame
     // does not see -- the advection source -rho_f*cp_f*(q . grad T) is assembled below like
     // the other element sources. pe_max tracks the cell Peclet of the centered scheme.
-    bool cf_adv = param.control.is_compaction_flow() && param.control.compaction_thermal_advection;
+    // UNCONDITIONAL under compaction flow: the melt moves relative to the Lagrangian mesh and
+    // carries sensible heat whether or not a flag says so. has_thermal_diffusion does not gate
+    // it -- with that flag off this function still runs and assembles the advection term ALONE
+    // (cond == false below). What the flag still gates is conduction and every heat SOURCE
+    // (radiogenic and the extrusion heat in bc.cxx); validate_parameters
+    // rejects arming a source in that mode rather than dropping it silently.
+    bool cf_adv = param.control.is_compaction_flow();
+    bool cond = param.control.has_thermal_diffusion;
     double pe_max = 0.0;
+    // Diagnostic energy ledgers (.compaction): the heat each term ACTUALLY applied this step, summed over
+    // the domain. Power, not energy -- multiplied by dt after the region. Heating positive.
+    double p_adv = 0.0;
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result,cf_adv,pe_max) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result,cf_adv,cond,pe_max,p_adv) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
 #endif
     {
 #ifndef ACC
-        #pragma omp for reduction(max:pe_max)
+        #pragma omp for reduction(max:pe_max) reduction(+:p_adv)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:pe_max) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:pe_max) reduction(+:p_adv) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             // diffusion matrix
 
             ConstConnAccessor conn = (*var.connectivity)[e];
             ElemCacheAccessor tr = tmp_result[e];
             const bool transport_heat = param.control.has_thermal_diffusion || param.control.has_darcy_heat_advection;
+            // Without transport_heat, compaction flow assembles the melt-borne term alone.
             double rh = transport_heat ?
                 (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM : 0;
             if (var.mat->use_saturated_heat_capacity) rh *= 1-var.mat->phi(e);
             // Integrate the previous accepted energy, not its old power times
             // this step's possibly different dt. Each substep consumes its share.
             if (var.pending_shear_heat) rh += (*var.pending_shear_heat)[e] / (NODES_PER_ELEM * var.dt);
-            if (!transport_heat) {
+            if (!transport_heat && !cf_adv) {
                 for (int i = 0; i < NODES_PER_ELEM; ++i) tr[i] = -rh;
                 continue;
             }
             double transport[NODES_PER_ELEM][NODES_PER_ELEM];
             if (param.control.has_darcy_heat_advection && !prepared)
                 thermal_transport_operator(param, var, e, transport);
-            const double kv = !param.control.has_darcy_heat_advection && param.control.has_thermal_diffusion
+            // Advection-only mode (cond == false) sets kv to an artificial conductivity below.
+            double kv = !param.control.has_darcy_heat_advection && param.control.has_thermal_diffusion
                 ? var.mat->k(e)*(*var.volume)[e] : 0;
             const auto* shape = !param.control.has_darcy_heat_advection && var.mat->has_conductivity_shape
                 ? &var.mat->conductivity_shape_at(e) : nullptr;
@@ -695,6 +711,7 @@ static void temperature_step(const Param &param, const Variables &var,
             // toward hot) locally cools => enters tr[] with +, matching the source
             // convention above (tr positive = cooling; T -= dt*tr/tmass).
             double adv_rh = 0;
+            (*var.cf_adv_heat_rate)[e] = 0.0;   // else a stale rate survives wherever cf_adv is off
             if (cf_adv) {
                 double gT[NDIMS] = {0.}, qe[NDIMS] = {0.};
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -714,6 +731,15 @@ static void temperature_step(const Param &param, const Variables &var,
                 }
                 const double rhocf = cf_rho_f(param) * cf_cp_f(param);
                 adv_rh = rhocf * qdT * (*var.volume)[e] / NODES_PER_ELEM;
+                // Diagnostics. adv_rh enters tr with a PLUS and tr positive means cooling, so the
+                // heating power density is -rhocf*qdT (the volume cancels against the /NODES_PER_ELEM
+                // share summed over the element's nodes). Upward q on a downward-increasing T gives
+                // qdT < 0, hence warming -- the sign is not free to choose, see parameters.hpp.
+                (*var.cf_adv_heat_rate)[e] = -rhocf * qdT;
+                // Same quantity as the rate field, times the volume -- and formed undivided, for
+                // the (x/3)*3 != x reason above. The rate field and this ledger are therefore the
+                // SAME expression by construction; keep them that way.
+                p_adv += -rhocf * qdT * (*var.volume)[e];
                 // cell Peclet of the centered scheme: Pe_h = v_T*h/kappa_mix,
                 // v_T = rhocf*|q|/rhocp_mix, kappa_mix = k_mix/rhocp_mix
                 // => Pe_h = rhocf*|q|*h / k_mix (rhocp cancels).
@@ -722,8 +748,28 @@ static void temperature_step(const Param &param, const Variables &var,
 #else
                 const double h_e = std::sqrt(2.0 * (*var.volume)[e]);
 #endif
-                const double pe = rhocf * std::sqrt(q2) * h_e / var.mat->k(e);
-                if (pe > pe_max) pe_max = pe;
+                if (cond) {
+                    const double pe = rhocf * std::sqrt(q2) * h_e / var.mat->k(e);
+                    if (pe > pe_max) pe_max = pe;
+                } else {
+                    // ADVECTION-ONLY mode. Centered advection with forward Euler and no
+                    // conduction operator is UNCONDITIONALLY unstable, not merely under-diffused:
+                    // the 1-D amplification factor is |G|^2 = 1 + C^2 sin^2(kh) > 1 for every
+                    // C > 0, so dt_tadv -- a Courant limit -- sets the growth rate but cannot
+                    // bound it. Add the artificial diffusivity kappa_art = v_T*h/2, whose
+                    // equivalent conductivity is exactly rhocf*|q|*h/2: that is the centered +
+                    // kappa_art == first-order upwind equivalence, and it makes Pe_h == 2, the
+                    // criterion the conduction-on path is judged against.
+                    kv = rhocf * std::sqrt(q2) * h_e * 0.5 * (*var.volume)[e];
+                    // res_pe_fmax would now read exactly 2 by construction. Report the advective
+                    // COURANT number instead -- the quantity that governs accuracy once the
+                    // scheme is upwind-equivalent. NOTE the column carries two different
+                    // quantities: cell Peclet with conduction on, Courant with it off. The
+                    // startup warning in validate_parameters names which.
+                    const double c_adv = rhocf * std::sqrt(q2) / var.mat->rhocp_mix(e)
+                                         * var.dt / h_e;
+                    if (c_adv > pe_max) pe_max = c_adv;
+                }
             }
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
@@ -805,7 +851,11 @@ static void temperature_step(const Param &param, const Variables &var,
             }
         }
     }
+    // The async reductions write locals: drain before the host reads them.
+    #pragma acc wait
     pe_max_out = std::max(pe_max_out, pe_max);
+    // The reductions above are power [W]; dt turns them into this substep's energy.
+    heat_adv   += p_adv * dt;
 }
 
 void project_elem_dT_to_nodes(const Param& param, const Variables& var,
@@ -839,7 +889,8 @@ int explicit_substeps(double dt, double limit, const char *message)
 }
 
 double update_temperature(const Param &param, const Variables &var,
-                          double_vec &temperature, elem_cache &work)
+                          double_vec &temperature, elem_cache &work,
+                          double &heat_adv_dt)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return 0.0;
@@ -869,19 +920,21 @@ double update_temperature(const Param &param, const Variables &var,
                                       "Thermal timestep needs too many explicit substeps.");
     }
     const double dt = var.dt / steps;
+    // Energy ledgers (.compaction), handed back for the caller to accumulate (var is const here).
     double pe_max = 0.0;
+    heat_adv_dt = 0.0;
     for (int i = 0; i < steps; ++i) {
         // Each substep reads its neighbours' ghost temperatures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, temperature, MpiEntity::Node);
         temperature_step(param, var, temperature, work, dt,
-            -(steps-i-1)*dt, operators.get(), pe_max);
+            -(steps-i-1)*dt, operators.get(), pe_max, heat_adv_dt);
     }
     if (operators || var.pending_shear_heat) {
         #pragma acc wait
     }
     if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(), var.pending_shear_heat->end(), 0.0);
 
-    const bool cf_adv = param.control.is_compaction_flow() && param.control.compaction_thermal_advection;
+    const bool cf_adv = param.control.is_compaction_flow();
     // Centered-scheme health guard (PRD sec 2.4): beyond Pe_h ~ 2 the physical diffusion
     // no longer damps the dispersive mode of the Galerkin advection term. The designed
     // exit is streamline-upwind sampling of the q.gradT evaluation point (Stage 2).
@@ -900,7 +953,7 @@ double update_temperature(const Param &param, const Variables &var,
     // the automatic goes out of scope at return).
     #pragma acc wait
     if (cf_adv && pe_max > 2.0 && var.steps % 100000 == 0)
-        std::fprintf(stderr, "Warning: compaction_thermal_advection cell Peclet = %.2f > 2 at "
+        std::fprintf(stderr, "Warning: melt-borne-heat cell Peclet = %.2f > 2 at "
                      "step %d -- centered advection under-diffused; watch the pe_max "
                      "column in %s.compaction (this nudge prints at most every 100k steps).\n",
                      pe_max, var.steps, param.sim.modelname.c_str());

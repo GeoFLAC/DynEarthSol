@@ -2525,9 +2525,21 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         // Exact, not second-order, because compute_area_facet is the HORIZONTAL projection: the
         // only coordinate change before the ledger reads the same base is the vertical node raise
         // below, so w_f here is bit-identical to w_f there.
-        for (int sweep = 0; sweep < param.mat.extrusion_spread_sweeps
-                            && param.mat.extrusion_spread > 0.0; ++sweep) {
-            double alpha = param.mat.extrusion_spread;
+        double alpha = param.mat.extrusion_spread;
+        const int nsweep = (alpha > 0.0) ? param.mat.extrusion_spread_sweeps : 0;
+        if (nsweep > 0) {
+            // Hoisted: nothing inside the sweeps moves a node, so the NDIMS*nsweep evaluations
+            // per facet collapse to one. Same coords, same expression -- w_f stays bit-identical.
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var)
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int f = 0; f < var.surfinfo.etop; ++f) {
+                ConstArrayIndirectAccessor cs = var.coord->view_const((*var.connectivity_surface)[f]);
+                (*var.surfinfo.spread_wf)[f] = compute_area_facet(cs) / NDIMS;
+            }
+        }
+        for (int sweep = 0; sweep < nsweep; ++sweep) {
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, alpha)
 #endif
@@ -2539,8 +2551,7 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
                 double A = 0., S = 0.;
                 for (int k = 0; k < nsup; ++k) {
                     const int f = sup[k];
-                    ConstArrayIndirectAccessor cs = var.coord->view_const((*var.connectivity_surface)[f]);
-                    const double w = compute_area_facet(cs) / NDIMS;
+                    const double w = (*var.surfinfo.spread_wf)[f];
                     double h_avg = 0.;
                     for (int j = 0; j < NDIMS; ++j)
                         h_avg += (*var.surfinfo.hmelt_extr)[(*var.connectivity_surface)[f][j]];
@@ -2567,6 +2578,9 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         for (int i = 0; i < var.surfinfo.ntop; ++i)
             (*var.surfinfo.dh)[i] += (*var.surfinfo.hmelt_extr)[(*var.surfinfo.top_nodes)[i]];
         // var.etmp collects each top element's deposit VOLUME this step (element-sized scratch;
+        // the zero pass covers top_elems while the facet loop writes top_facet_elems -- safe
+        // because top_facet_elems is a SUBSET of top_elems, both deriving from bfacets[iboundz1]
+        // and the support of the top nodes (mesh.cxx create_top_elems);
         // free here -- the option-1 diffusion above is done with it and nothing downstream reads it).
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var)
@@ -2674,12 +2688,13 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
                 depo += dV;
                 // An element can own TWO top facets (a spike in 2D, two BOUNDZ1 faces in 3D), so
                 // sum atomically and do the per-element work once, below.
+                // Summation order is therefore unspecified for such an element: the last bits of
+                // dV are not run-to-run reproducible there.
                 const int te = (*var.surfinfo.top_facet_elems)[i];
-#ifdef ACC
-                #pragma acc atomic update
-#else
+#ifndef ACC
                 #pragma omp atomic update
 #endif
+                #pragma acc atomic update
                 etmp_p[te] += dV;
             }
         }
@@ -2781,27 +2796,35 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
             (*var.etmp)[e] = 0.;              // reused below as the per-node energy share
             if (dV <= 0.) continue;
             const double V = compute_volume(var.coord->view_const((*var.connectivity)[e]));
-            if (dV < V)
-                (*var.porosity)[e] *= (V - dV) / V;
+            // The deposit is melt-free, so phi loses the deposit's share of the element. dV >= V
+            // needs a deposit thicker than the element's own height; the limit is phi -> 0, and
+            // leaving phi untouched there inflated the melt volume with no ledger slot.
+            (*var.porosity)[e] *= std::max(0., (V - dV) / V);
             if (!thermal) continue;
             ConstConnAccessor conn = (*var.connectivity)[e];
+            // Te is the mean over the nodes the energy is DELIVERED to, not over all of them.
+            // Averaging the pinned nodes in too made the source non-saturating: with 2 of 3 nodes
+            // held at bc.surface_temperature the sensible term vanished only at
+            // T_free = 3*t_dep - 2*T_s (4473 K for 1673 against 273), so the deposit kept
+            // injecting at full strength however hot the receiving node got -- a max-principle
+            // violation. Referencing the receiving nodes makes it vanish at t_dep.
             double Te = 0.;
-            int m = 0;                        // nodes free to take the heat (see the gather below)
+            int m = 0;
             for (int j=0;j<NODES_PER_ELEM;j++) {
+                if (is_temperature_dirichlet(param, (*var.bcflag)[conn[j]])) continue;
                 Te += (*var.temperature)[conn[j]];
-                if (!is_temperature_dirichlet(param, (*var.bcflag)[conn[j]])) ++m;
+                ++m;
             }
-            Te /= NODES_PER_ELEM;
             if (m == 0) { ++nskip; continue; }
+            Te /= m;
             const double E = dV * rho_x * (lat + cp_x * ((t_dep < 0.) ? 0. : (t_dep - Te)));
             (*var.etmp)[e] = E / m;
             heat += E;
         }
-        #pragma acc wait
         if (thermal) {
             // Gather the energy onto the nodes update_temperature actually integrates, skipping
-            // its Dirichlet set (is_temperature_dirichlet): a dT on a pinned row would be frozen in.
-            // sum_n tmass[n]*dT_n == sum_e E_e exactly, since m counted these same nodes.
+            // its Dirichlet set (is_temperature_dirichlet): a dT on a pinned row would be frozen
+            // in. sum_n tmass[n]*dT_n == sum_e E_e exactly, since m counted these same nodes.
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, param)
 #endif

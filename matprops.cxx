@@ -783,7 +783,11 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     porosity_weakening = p.mat.porosity_weakening;
     compaction_weakened_viscosity_floor = p.control.compaction_weakened_viscosity_floor;
     melt_rho = cf_rho_f(p);
-    cf_thermal_adv = p.control.is_compaction_flow() && p.control.compaction_thermal_advection;
+    // Melt-borne transport is unconditional under compaction flow, INCLUDING with
+    // has_thermal_diffusion off: the advection term is assembled there too, so the mixture
+    // rho*cp it divides by must be the mixture as well. Gated on conduction, the advection-only
+    // mode would transport at rho_f cp_f|q|/(rho_s cp_s), too fast. k(e) and rhocp_mix(e) key on
+    // compaction_flow for this.
     cf_cp_f = ::cf_cp_f(p);
     fluid_conductivity = p.mat.fluid_conductivity;
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
@@ -2100,24 +2104,27 @@ double MatProps::cp(int e) const
 
 double MatProps::k(int e) const
 {
-    // compaction-flow thermal advection: phi-weighted mixture conductivity (parallel bound).
-    // Gated so flag-off runs stay bit-exact.
-    if (cf_thermal_adv) {
+    // compaction-flow thermal advection: phi-weighted mixture conductivity (parallel bound). therm_cond is a
+    // pure solid property, unlike rho(e), so this one weights it directly. Reduces to the solid
+    // value when there is no melt.
+    if (compaction_flow) {
         const double phi = (*porosity)[e];
         return (1.0 - phi) * arithmetic_mean(therm_cond, elemmarkers[e]) + phi * fluid_conductivity;
     }
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_K];
 }
 
-// Mixture volumetric heat capacity for the thermal mass and the melt-advection
-// speed (doc/dev/compaction-flow-thermal.md). Reduces EXACTLY to vol_heat_capacity(e)
-// when compaction_thermal_advection is off (bit-exact gating; compute_mass consumes this
-// unconditionally).
+// Mixture volumetric heat capacity for the thermal mass and the melt-advection speed
+// (doc/dev/compaction-flow-thermal.md). Reduces to rho(e)*cp(e) when there is no melt;
+// compute_mass consumes it unconditionally.
 double MatProps::rhocp_mix(int e) const
 {
-    if (cf_thermal_adv) {
+    if (compaction_flow) {
         const double phi = (*porosity)[e];
-        return (1.0 - phi) * rho(e) * cp(e) + phi * melt_rho * cf_cp_f;
+        // rho(e) ALREADY returns the phi mixture (1-phi)*rho_s + phi*melt_rho, so multiplying it
+        // by (1-phi) again would double-count the porosity. rho(e) - phi*melt_rho IS
+        // (1-phi)*rho_s exactly, so this is the documented formula.
+        return (rho(e) - phi * melt_rho) * cp(e) + phi * melt_rho * cf_cp_f;
     }
     return vol_heat_capacity(e);
 }

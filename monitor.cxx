@@ -737,13 +737,20 @@ enum InfoField {
     IF_FRAME,
     IF_WT,
     IF_SPS,
-    IF_ETA
+    IF_ETA,
+    IF_DT_CF,
+    IF_CF_NSUB,
+    IF_CF_NSUB_MAX,
+    IF_CF_NYIELD,
+    IF_CF_NHOLD,
+    IF_CF_NCAVIT
 };
 
 // A field whose subsystem is off is dropped with a warning rather than printed as a
 // meaningless constant.
 enum InfoGate {
-    GATE_NONE
+    GATE_NONE,
+    GATE_CF
 };
 
 struct InfoFieldSpec {
@@ -771,6 +778,12 @@ const InfoFieldSpec kInfoFields[] = {
     {"wt",         IF_WT,         GATE_NONE},
     {"sps",        IF_SPS,        GATE_NONE},
     {"eta",        IF_ETA,        GATE_NONE},
+    {"dt_compaction",     IF_DT_CF,     GATE_CF},
+    {"compaction_nsub",   IF_CF_NSUB,   GATE_CF},
+    {"compaction_nsub_max", IF_CF_NSUB_MAX, GATE_CF},
+    {"compaction_nyield", IF_CF_NYIELD, GATE_CF},
+    {"compaction_nhold",  IF_CF_NHOLD,  GATE_CF},
+    {"compaction_ncavit", IF_CF_NCAVIT, GATE_CF},
 };
 const std::size_t kNumInfoFields = std::size(kInfoFields);
 
@@ -790,6 +803,7 @@ bool gate_is_on(InfoGate g, const Param& param)
 {
     switch (g) {
     case GATE_NONE: return true;
+    case GATE_CF:  return param.control.is_compaction_flow();
     }
     return true;
 }
@@ -798,6 +812,7 @@ const char* gate_reason(InfoGate g)
 {
     switch (g) {
     case GATE_NONE: return "";
+    case GATE_CF:  return "control.porosity_evolution_option != 3";
     }
     return "";
 }
@@ -873,11 +888,12 @@ int64_t window_eta_ns(const Param& param, const Variables& var, int64_t now_ns)
 }
 
 // The whole line is sampled AFTER the quality check, so on a step that remeshed (a quality
-// failure, or ic.has_initial_remeshing) dt, nelem, nnode and nremesh are the
+// failure, or ic.has_initial_remeshing) dt, dt_cf, nelem, nnode and nremesh are the
 // POST-remesh values, while the .info/.compaction row for that frame was written before it. Both
 // are right at their own sampling point; do not read a mismatch there as an error.
 //
-// false = this field skips itself on this line (min_q outside a moving-mesh quality check).
+// false = this field skips itself on this line (min_q outside a moving-mesh quality check,
+// dt_cf when nothing percolates).
 bool emit_field(char* buf, std::size_t n, InfoField id, const Param& param,
                 const Variables& var, const InfoDisplayContext& ctx, int64_t now_ns)
 {
@@ -920,6 +936,29 @@ bool emit_field(char* buf, std::size_t n, InfoField id, const Param& param,
         break;
     case IF_FRAME:
         written = std::snprintf(buf, n, "frame = %d", ctx.frame);
+        break;
+    case IF_DT_CF:
+        // DBL_MAX means no element percolates, so the pf row imposes no CFL limit at all
+        // -- a state, not a number (dynearthsol.cxx tests for it the same way). Printing
+        // it raw reads as 'dt_cf = 5.69667e+300 yr'.
+        if (var.dt_cf >= std::numeric_limits<double>::max()) return false;
+        written = std::snprintf(buf, n, "dt_compaction = %.5e yr", var.dt_cf / YEAR2SEC);
+        break;
+    case IF_CF_NSUB:
+        written = std::snprintf(buf, n, "compaction_nsub = %d", var.cf_nsub);
+        break;
+    case IF_CF_NSUB_MAX:
+        written = std::snprintf(buf, n, "compaction_nsub_max = %d",
+                                var.info_display_window.cf_nsub_max);
+        break;
+    case IF_CF_NYIELD:
+        written = std::snprintf(buf, n, "compaction_nyield = %d", var.cf_nyield);
+        break;
+    case IF_CF_NHOLD:
+        written = std::snprintf(buf, n, "compaction_nhold = %d", var.cf_nhold);
+        break;
+    case IF_CF_NCAVIT:
+        written = std::snprintf(buf, n, "compaction_ncavit = %d", var.cf_ncavit);
         break;
     case IF_WT: {
         char t[32];
@@ -1120,8 +1159,8 @@ void info_display_parse(const std::string& spec, const Param& param, std::vector
 }
 
 
-// NOT all at the same resolution. var.dt is current every step, so dt_min is a true
-// per-step extreme. var.max_global_vel_mag is written only
+// NOT all three at the same resolution. var.dt and var.cf_nsub are current every step, so
+// dt_min and cf_nsub_max are true per-step extremes. var.max_global_vel_mag is written only
 // by compute_dt, which the main loop calls every slow_updates_interval (10) steps plus once
 // per remesh -- so vmax_max is a max over every tenth step and cannot see a spike shorter
 // than that.
@@ -1130,6 +1169,7 @@ void info_display_accumulate(Variables& var)
     InfoDisplayWindow& w = var.info_display_window;
     if (var.max_global_vel_mag > w.vmax_max) w.vmax_max = var.max_global_vel_mag;
     if (var.dt < w.dt_min)                   w.dt_min = var.dt;
+    if (var.cf_nsub > w.cf_nsub_max)       w.cf_nsub_max = var.cf_nsub;
 }
 
 
@@ -1145,6 +1185,7 @@ void info_display_window_reset(Variables& var, int64_t now_ns)
     // dt_min is never the DBL_MAX seed.
     w.vmax_max = 0.0;
     w.dt_min = std::numeric_limits<double>::max();
+    w.cf_nsub_max = 0;
 }
 
 

@@ -507,6 +507,10 @@ def process_single_frame(args):
             convert_field(des, frame, 'vapour porosity', fvtu)
         except KeyError:
             pass
+        try:   # control.porosity_evolution_option = 3 only
+            convert_field(des, frame, 'fluid heat advection', fvtu)
+        except KeyError:
+            pass
         
         # element number for debugging
         vtk_dataarray(fvtu, np.arange(nelem, dtype=np.int32), 'elem number')

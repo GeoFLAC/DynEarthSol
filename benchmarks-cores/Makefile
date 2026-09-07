@@ -236,6 +236,23 @@ fresh-restart-cmp:
 #      hid a real mismatch (deposit mass x host specific heat) until 2026-09-07. Here they
 #      differ by 50 %, so the ledger coefficient separates 1.375 from 1.250; it is also the
 #      only case that seeds markers of a distinct extrusive material. Figure: examples/171.
+#  12. Advection-only melt-borne transport (test-cf-advonly-tiny): visco-tiny with
+#      has_thermal_diffusion = no and a 273 K surface. Melt-borne transport became
+#      unconditional under porosity_evolution_option = 3, so with conduction off update_temperature runs
+#      the advection term ALONE -- and nothing else in the repo reaches that mode, because every
+#      other compaction-flow case either has conduction on or is isothermal (q.grad T = 0, measured 4.5e-13 K).
+#      Measured here: 0.624 K of pure advective transport over frames 1-4 on 1570 of 1636 nodes.
+#  13. Linear-geotherm IC (test-linear-geotherm-tiny): test-rect-tiny with
+#      ic.temperature_option = 104 and nothing else changed, so it isolates the IC. Gated
+#      ANALYTICALLY, not just by a pin: a linear profile is the exact steady state of 1-D
+#      conduction between two Dirichlet ends, and option 104 writes no radiogenic source, so the
+#      closed form must hold at frame 0 and each node must keep its temperature afterwards.
+#      The cfg pins the base (bc.has_bottom_temperature_bc = yes): a free base is zero-flux and
+#      conducts away from the profile.
+#      Measured: IC error 0.0 (bit-exact on the closed form, both anchors exact), node-wise drift
+#      5.5e-12 relative over 4 steps. The instrument matters -- comparing the last frame at each
+#      node's CURRENT position measures the 0.35 m of Lagrangian node motion instead, and reads
+#      7.0e-6. Verified in 3-D off-gate too (4649 nodes: IC 1.7e-16, drift 1.5e-12).
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -243,6 +260,9 @@ cf-t0:
 
 cf-t0-run:
 	${MAKE} cmp CASE=test-rect-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-linear-geotherm-tiny.cfg
+	cd .. && DES_MODEL_PATH=benchmarks-cores/linear-geotherm-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/linear_geotherm_check.py
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-visco-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-noflow.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-noflow-test DES_JSON=1 \
@@ -264,6 +284,7 @@ cf-t0-run:
 		orig-compaction-flow-tests/test-cf-extrude-therm-tiny-frc.cfg/cf-extrude-therm-test.compaction \
 		cf-extrude-therm-test.compaction
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-2mat-tiny.cfg FRAME=6
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-advonly-tiny.cfg
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

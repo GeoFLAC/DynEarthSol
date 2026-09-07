@@ -3362,6 +3362,7 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
     renew(surfinfo.elem_and_nodes, etop);
 
     renew(surfinfo.spread_dv, ntop,0.);
+    renew(surfinfo.spread_wf, etop,0.);
 
     renew(surfinfo.total_dx, var.nnode,0.);
     renew(surfinfo.total_slope, var.nnode,0.);
@@ -3463,6 +3464,7 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.elem_and_nodes = new segment_t(etop);
 
     surfinfo.spread_dv = new double_vec(ntop,0.);
+    surfinfo.spread_wf = new double_vec(etop,0.);
 
     surfinfo.src_locs = new double_vec(2,0.);
 

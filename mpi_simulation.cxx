@@ -1347,7 +1347,11 @@ struct MpiSimulation::Impl {
             hydraulic_step.advance(param, var);
             break;
         case MpiOp::Temperature:
-            update_temperature(param, var, *var.temperature, *var.tmp_result);
+        {
+            // Compaction flow is rejected under MPI (check_mpi_support), so its heat ledgers stay 0.
+            double heat_adv_dt = 0.0;
+            update_temperature(param, var, *var.temperature, *var.tmp_result, heat_adv_dt);
+        }
             exchange(MpiEntity::Node, {{var.temperature->data(), 1}});
             break;
         case MpiOp::PorePressure:

@@ -525,15 +525,6 @@ struct Control {
                                     // overburden -- keep Lambda_Y >= 1 or pore_collapse_yield = 0
                                     // (checked and echoed at init). Requires compaction_yp_pair.
                                     // default false (off, bit-exact).
-    bool   compaction_thermal_advection;   // melt-borne heat transport (doc/dev/compaction-flow-thermal.md,
-                                    // Stage 1): adds the mesh-frame advection source
-                                    // -rho_f*cp_f*(q . grad T) to the energy equation
-                                    // (update_temperature), switches tmass and k(e) to the
-                                    // phi-weighted mixture rho*cp and k, and arms the global-dt
-                                    // Courant guard on v_T = (rho_f cp_f/rho_c_mix)|q| plus the
-                                    // cell-Peclet warning (Pe_h > 2). Single-temperature LTE;
-                                    // SENSIBLE heat only.
-                                    // Default false (bit-exact off).
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -1535,7 +1526,10 @@ struct SurfaceInfo {
     double_vec *dh;
     double_vec *spread_dv;    // mat.extrusion_spread: per top node, one sweep's deposit THICKNESS
                               // change [m] -- dv_n/A_n, not dv_n; per-step scratch, no remap and
-                              // no checkpoint (replaces the never-read dh_oc)
+                              // no checkpoint
+    double_vec *spread_wf;    // per top facet (etop): the spreading weight base_f/NDIMS, refilled
+                              // once per step before the sweeps (coord moves between steps, never
+                              // inside them); same scratch contract as spread_dv
     double_vec *src_locs;
 
     double_vec *total_dx;
@@ -1576,7 +1570,7 @@ struct SurfaceInfo {
 
 // Per-display-window accumulators for the status line (sim.info_display_fields). Reset
 // every time a line prints, so a *_max / *_min field reports the interval that line covers
-// -- not the output frame. Display-only: nothing
+// -- NOT the .compaction running maxima, whose window is the output frame. Display-only: nothing
 // here is checkpointed, so a restart simply starts a fresh window.
 struct InfoDisplayWindow {
     int64_t wall_ns = 0;      // wall clock when this window opened
@@ -1584,6 +1578,7 @@ struct InfoDisplayWindow {
     double  time = 0.0;       // var.time   when this window opened
     double  vmax_max = 0.0;
     double  dt_min = 0.0;
+    int     cf_nsub_max = 0;
 };
 
 // Structures for model variables
@@ -1654,23 +1649,17 @@ struct Variables {
                              // sentinel, never 0, which is a plausible residual
     double cf_pt_resid_ps;  // same for the written-back stress trace P_s, pair mode only (a
                              // legitimate 0 on non-pair multi-sweep runs)
-    int cf_nsolve_nonmono;  // decomp_pe_solve roots on the NON-MONOTONE branch (f' <= 0
-                             // at the returned root; run-3 A2-M3B): max per-(sub)step
-                             // element count since the last .compaction frame. Nonzero means the
-                             // tensile datum drove the solve past its uniqueness bound --
-                             // the M3 hazard the convergence counter alone cannot detect.
-    int cf_nsolve_noconv;   // decomp_pe_solve exits without meeting ftol (Tier-2 M3b):
-                             // max per-(sub)step element count since the last .compaction frame
-                             // (written as n_solve_noconv; reset by the writer). The
-                             // pre-M3b solver returned the 40th iterate silently.
-    double cf_pe_max;   // max cell Peclet of the melt-borne-heat advection term this step
-                         // (control.compaction_thermal_advection): Pe_h = rho_f*cp_f*|q|*h/k_mix. Beyond
-                         // ~2 the centered Galerkin form is under-diffused. Written to the
-                         // .compaction log as pe_max -- a per-frame health column like n_hf_cap /
-                         // dc_h_min, NOT a stderr flood (a vigorous run can exceed the
-                         // threshold for tens of thousands of consecutive steps). Derived
-                         // fresh every step, so it needs no checkpointing. 0 when the flag
-                         // is off.
+    int cf_nsolve_nonmono;  // decomp_pe_solve solves whose residual changes sign more than once
+                             // on the bracket: max per-(sub)step count since the last .compaction
+                             // frame; nonzero = the tensile datum drove the solve past its
+                             // uniqueness bound
+    int cf_nsolve_noconv;   // decomp_pe_solve exits without meeting ftol: max per-(sub)step count
+                             // since the last .compaction frame (sol_noconv_fmax; reset by the writer)
+    double cf_pe_max;   // running max since the last .compaction frame of the cell Peclet Pe_h =
+                         // rho_f*cp_f*|q|*h/k_mix of the melt-borne heat term (beyond ~2 the
+                         // centered Galerkin form is under-diffused); the advective Courant number
+                         // with conduction off. .compaction column res_pe_fmax; reset by the writer, not
+                         // checkpointed; 0 when off
     double cf_lam_dil_max;  // max over sourcing elements of the plastic-dilatancy demand
                          // measured against the compaction pressure scale (mat.dilatancy_porosity_coeff,
                          // Stage C3):
@@ -1689,10 +1678,18 @@ struct Variables {
     SurfaceReference *surf_ref = nullptr;   // the reference below the current surface, built at init,
                               // restart and the top of each compaction-flow step; shared by update_ref_pressure_e
                               // and the compaction-flow kernels, which read its rock surface. Not checkpointed
+    // The three cumulative ledgers below are CHECKPOINTED accumulators (output.cxx writes them,
+    // dynearthsol.cxx reads them back has_array-guarded); cf_extr_warned is NOT.
     double cf_melt_extruded;  // cumulative melt volume erupted through the surface and converted (.compaction)
     double cf_depo_extruded;  // cumulative solid deposit volume it became (.compaction)
     double cf_heat_extruded;  // cumulative eruption heat injected: latent + sensible [J] (.compaction)
-    bool cf_extr_warned;      // once-only warning: a top element with no node free to take the heat
+    // The energy ledger below is the time+volume integral of the source update_temperature
+    // ASSEMBLED, with its term's own gating (advection: porosity_evolution_option = 3). Heating
+    // positive. Read the caveats in output.cxx's column note before using it as an energy
+    // balance: it excludes the Dirichlet-adjacent share that never reaches the temperature field.
+    double cf_heat_adv;       // cumulative melt-borne advective heat [J] -> .compaction heat_adv
+    bool cf_extr_warned;      // NOT checkpointed -- re-warns once per restart.
+                               // once-only warning: a top element with no node free to take the heat
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;
@@ -1847,6 +1844,10 @@ struct Variables {
     // solid eigenstrain dv_fluid = -divq*dt (rheology.cxx) must see the AVERAGE over the pf/porosity
     // substeps so divq*dt equals the accumulated subcycle volume change. Not carried across remesh.
     double_vec *divq_avg = nullptr;
+    // Melt-borne advective source power density [W/m^3], heating positive: -rho_f*cp_f*(q.grad T)
+    // as update_temperature assembles it (fields.cxx); not a local heating rate. Diagnostic, not
+    // checkpointed; NN-remapped at a remesh because every e < nelem is written each step.
+    double_vec *cf_adv_heat_rate = nullptr;
     // compaction-flow budget accumulators (length 8, checkpointed): CUMULATIVE melt volume [m^NDIMS] REMOVED
     // from the domain by each non-conserving mechanism (signed; negative = melt ADDED):
     //   [0] free-surface eruption drain (bc.surface_drain_efficiency)

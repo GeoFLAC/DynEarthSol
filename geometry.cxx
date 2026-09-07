@@ -2383,11 +2383,12 @@ double compute_dt(const Param& param, Variables& var)
             // bound on the heat-capacity-weighted melt advection speed
             //   v_T = (rho_f*cp_f / rho_c_mix) * |q_e|.
             // Bounds the once-per-MECHANICAL-step temperature update, so it clamps
-            // the GLOBAL dt (non-subcyclable, same class as dt_diffusion). A guard
-            // rail -- non-binding in every current regime (~30 yr vs mechanical
-            // ~0.01 yr at chimney vigor). q_e = nodal-average darcy_flux (lagged one
-            // step, like divq above).
-            if (param.control.compaction_thermal_advection) {
+            // the GLOBAL dt (non-subcyclable, same class as dt_diffusion); a guard rail.
+            // q_e = nodal-average darcy_flux (lagged one step, like divq above).
+            // Armed wherever the advection term is ASSEMBLED, which is under compaction flow
+            // alone. With conduction off, dt_diffusion is DBL_MAX too, so this is the only
+            // thermal dt limit the mode has.
+            if (param.control.is_compaction_flow()) {
                 double q2 = 0.0;
                 #pragma acc loop seq
                 for (int d = 0; d < NDIMS; ++d) {
@@ -2679,14 +2680,14 @@ double compute_dt(const Param& param, Variables& var)
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_global << " " << dt_cf << " " << dt_pe_retired << " " << dt_advection << " " << dt_elastic
+                  << dt_hydro_global << " " << dt_cf << " " << dt_pe_retired << " " << dt_advection << " " << dt_elastic << " " << dt_tadv
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_pe_retired << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_hydro_global << " " << dt_cf << " " << dt_pe_retired << " " << dt_advection << " " << dt_elastic << " " << dt_tadv
                       << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
@@ -2815,9 +2816,10 @@ void compute_mass(const Param &param, const Variables &var,
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
-            // rhocp_mix == vol_heat_capacity(e) exactly unless compaction_thermal_advection is armed
-            // (then the phi-weighted mixture -- doc/dev/compaction-flow-thermal.md).
-            const double tm = has_temperature_transport(param)
+            // Also under compaction-flow alone: melt-borne advection runs with has_thermal_diffusion off
+            // and divides by tmass, so it must exist there too.
+            const double tm = (has_temperature_transport(param) ||
+                               param.control.is_compaction_flow())
                 ? var.mat->rhocp_mix(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
             if (hydraulic) {
                 if (hydraulic_element(*var.mat, e)) {
@@ -2881,7 +2883,8 @@ void compute_mass(const Param &param, const Variables &var,
                     ConstElemCacheAccessor tr = tmp_result[patch[i]];
                     volume_n[n] += tr[0];
                     mass[n] += tr[1];
-                    if (has_temperature_transport(param))
+                    if (has_temperature_transport(param) ||
+                        param.control.is_compaction_flow())
                         tmass[n] += tr[2];
                     if (hydraulic) hmass[n] += tr[hydraulic_mass_slot];
                     ymass[n] += tr[3];
