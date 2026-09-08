@@ -1298,6 +1298,10 @@ static void declare_parameters(opt::Registry &cfg,
          "91: the temperature at the nodes of another mesh (ic.Nodes_filename, ic.Connectivity_filename,\n"
          "    ic.Temp_filename), interpolated to the nodes; blank lines and lines starting with # are\n"
          "    skipped.\n"
+         "104: linear geothermal gradient, bc.surface_temperature at z = 0 to bc.mantle_temperature "
+         "at z = -mesh.zlength, the profile control.ref_pressure_option = 3 assumes. Pair it with "
+         "bc.has_bottom_temperature_bc = yes to hold it: a free base is zero-flux.\n"
+         "     Private. Migration (DEV, 2026-12-14): it was option 4, which master now uses.\n"
          "936: from the Geodynamic World Builder world ic.gwb_filename (needs a build with usegwb=1).\n")
 
         // for temperature_option = 0
@@ -3183,6 +3187,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "ic.radiogenic_heat_dome_width must be greater than 0 for ic.temperature_option=3.");
             }
         }
+
+        // temperature_option 104 divides by zlength, and 0 would give a silent NaN field.
+        // Unconditional because ref_pressure_option 3 divides by it too.
+        if (p.mesh.zlength <= 0.0)
+            die(EXIT_CONFIG_VALUE, "mesh.zlength must be greater than 0.");
+
+        // A descending profile is what makes `bottom_temperature = max over nodes` (ic.cxx) equal
+        // the basal value. Option 104 is the first option where an inverted gradient is one cfg line
+        // away, and it would silently hand remeshing the SURFACE temperature as the mantle datum.
+        if (p.ic.temperature_option == 104 && p.bc.mantle_temperature < p.bc.surface_temperature)
+            die(EXIT_CONFIG_VALUE, "ic.temperature_option = 104 requires bc.mantle_temperature >= "
+                                   "bc.surface_temperature (equal is legal: an isothermal box).");
         // A restart takes its temperatures from the checkpoint and reads none of the files.
         if (p.ic.temperature_option == 90 && ! p.sim.is_restarting)
             die(EXIT_CONFIG_VALUE, "ic.temperature_option 90 is retired: use 91, whose "

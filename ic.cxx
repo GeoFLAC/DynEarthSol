@@ -1047,6 +1047,47 @@ void initial_temperature(const Param &param, const Variables &var,
             temperature[n] = t+param.ic.temperature_anomaly_amplitude*std::exp(-r2);
         }
         break;
+    case 104:
+        {
+            // TODO: option 5 gives the same steady geotherm on z/zlength (round-off apart; it lacks the
+            //   mesh-floor check below); move the option-104 cfgs to 5 and retire 104.
+            // Linear geotherm on the fixed datum z = 0, anchored on the two Dirichlet z-boundary
+            // values. It is the exact steady state of 1-D conduction between them, so a conduction
+            // run with bc.has_bottom_temperature_bc starts AT equilibrium instead of relaxing into
+            // it -- option 0's erf profile stops short of mantle_temperature at the base and the
+            // BOUNDZ0 pin then drives a transient. It is also the profile
+            // control.ref_pressure_option = 3 already assumes (see ref_pressure in matprops.cxx),
+            // so the temperature field and the reference lithostat agree by construction.
+            const double t_top = param.bc.surface_temperature;
+            const double t_bot = param.bc.mantle_temperature;
+            const double zl = param.mesh.zlength;
+
+            double z_max = (*var.coord)[0][NDIMS-1], z_min = z_max;
+            for (int i=1; i<var.nnode; ++i) {
+                const double z = (*var.coord)[i][NDIMS-1];
+                if (z > z_max) z_max = z;
+                if (z < z_min) z_min = z;
+            }
+            // zl sets the gradient, so a mesh that does not reach -zlength rescales the whole
+            // profile silently -- the one way this option is WRONG rather than approximate. An
+            // external mesh file disagreeing with the cfg is the way it happens. Tolerance is
+            // relative: a 20 km and a 3000 km domain cannot share an absolute epsilon.
+            if (std::fabs(z_min + zl) > 1e-3 * zl)
+                die(EXIT_CONFIG_VALUE, "ic.temperature_option = 104: the mesh floor is not at "
+                                       "-mesh.zlength, so the geotherm would be silently rescaled");
+            // A non-flat top is a DEGRADATION, not an error: those nodes start off the every-step
+            // BOUNDZ1 surface pin and relax away. Report the size instead of dying on it.
+            if (std::fabs(z_max) > 1e-3 * zl)
+                std::cerr << "Warning: ic.temperature_option = 104 measures depth from z = 0, but the "
+                          << "mesh top reaches z = " << z_max << " m, so the top row starts "
+                          << std::fabs((t_bot - t_top) * z_max / zl)
+                          << " K off bc.surface_temperature and relaxes through a transient.\n";
+
+            const double dTdz = (t_bot - t_top) / zl;   // hoisted: no division per node
+            for (int i=0; i<var.nnode; ++i)
+                temperature[i] = t_top - dTdz * (*var.coord)[i][NDIMS-1];
+            break;
+        }
     case 91:
         read_external_temperature(param, var, *var.temperature);
         break;
@@ -1058,8 +1099,7 @@ void initial_temperature(const Param &param, const Variables &var,
         }
         break;
     default:
-        std::cout << "Error: unknown ic.temperature option: " << param.ic.temperature_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown ic.temperature_option: ", param.ic.temperature_option);
     }
 
     // Remeshing options 1 and 13 reset the rebuilt bottom nodes to this value, so take it
