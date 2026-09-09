@@ -13,39 +13,14 @@
 // is EXACTLY the solid-density lithostat rho_s*g*z = ref_pressure -- the identity that makes
 // the analytic reference the right anchor for P_s consumers.
 //
-// Phi-EXPLICIT compaction flow (McKenzie) closure kernels, in the melting.hpp free-function style.
-// They take phi as an argument (not an element index) because the call sites choose WHICH phi
-// to evaluate: the raw transported porosity (compute_dt, compute_compaction) or the
-// NMD-smoothed phi_coeff (compute_darcy_flux, evolve_pore_pressure with compaction_coeff_smooth), and
-// two callers (input.cxx validation, background_compaction_length) run where only Param exists.
+// Phi-explicit compaction flow (McKenzie) closure kernels, as free functions. They
+// take phi, not an element index, because input.cxx validation and background_compaction_length
+// run where only Param exists. Every kernel passes the raw transported porosity.
 // Element-indexed EFFECTIVE properties (mixture rho, melt-weakened visc) live in MatProps.
 
-// Source of the solid pressure P_s that the FLUID coupling reads (pf_target, P_c clamp,
-// hydrofracture cap threshold): the analytic ref_pressure LITHOSTAT vs -tr(sigma)/NDIMS.
-// NO LONGER A USER KNOB (2026-07-29 retirement; Tier-1 Stage 5 doc fix): input.cxx DERIVES
-// ps_from_ref := !compaction_yp_pair -- the pair owns the trace, every other mode uses the ref
-// anchor. The consumer sites (compute_compaction, evolve_pore_pressure, write_cf_budget)
-// all read the same derived flag; the old dt_cf_pe gate for the raw non-pair trace read is
-// retired with the combination that needed it. Under the Stage-1 intrinsic-solid convention
-// the ref lithostat rho_s*g*z IS the equilibrium P_s (see the convention note above). Why
-// the ref anchor is right for every non-pair rheology:
-//  - rh_viscous: the element mean stress is the elastic penalty K*tr(es) -- K-amplified grid
-//    noise (see compute_compaction).
-//  - rh_maxwell (and the maxwell sub-branch of rh_evp): the incremental mean stress is a
-//    PERMANENT elastic memory; reading it (false) closes two loops (fast: divq -> eigenstrain*K ->
-//    P_s -> pf -> divq, bounded only by dt_cf_pe at heavy dt cost; slow: wave-passage
-//    imprints -> standing P_s holes -> melt traps). Relaxing the memory instead (maxwell
-//    bulk_relax) removes the pf ANCHOR and stalls the magmon (2026-07-03: both attractors
-//    failed). Diagnosed & gated: De->0 recovery passed at 0.18% with the ref anchor.
-//  - rh_ep / rh_evp (+_rsf, Stage 2): the effective-stress YIELD shift (sigma' = sigma + pf,
-//    rheology.cxx) and the fault-valve path (shear-band edvoldt -> P_c -> pf_target) are
-//    INDEPENDENT of the P_s source and stay fully active -- the pf-into-yield physics does
-//    not require the fluid to read the stress trace. What IS lost (for all rheologies with
-//    the default) is pf responding to genuine dynamic mean-stress changes (topographic growth,
-//    surface loading): use control.compaction_fixed_stress (the RATE-form fixed-stress coupling below), which
-//    supplies exactly that response without reading the trace LEVEL (the maxwell campaign showed
-//    the level-read is anchor-critical and unstable). (The raw trace-LEVEL read is no longer
-//    representable -- the retired combination lives in git history and analysis/examples/37.)
+// The solid pressure P_s the fluid coupling reads (the stress trace under the pair, the reference
+// lithostat off it): see compute_compaction.
+
 // Porosity floor for phi^-m_visc and q/phi divisions.
 // In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
 // ?:): gcc does not predetermine a constexpr global there.
@@ -170,15 +145,11 @@ inline double cf_decomp_g(double P_e, double invR, double lam)
     return 1.0 + 0.5 * (invR - 1.0) * (1.0 + std::tanh(-P_e / lam));
 }
 
-// LOCAL compaction length delta_c = sqrt(k * zeta_eff / eta_f), zeta_eff = zeta * g_eff
-// (g_eff from cf_decomp_g under decompaction weakening, 1 otherwise; k from
-// cf_permeability). SINGLE SOURCE for the delta_c formula: shared by the .compaction dc_h_min
-// resolution monitor (Output::write_cf_budget) and the delta_c-legality mesh-refinement
-// metric (doc/dev/compaction-flow-mesh-refinement.md) -- consumers that disagree are the bug
-// (the cf_pair_owns precedent). Callers gate on k > 0 && zeta > 0 (percolating elements);
-// below the percolation threshold the length is undefined, NOT zero -- a drained band at
-// k = 0 still needs a resolution constraint (PRD open question 1), so never fold the gate
-// into this function.
+// LOCAL compaction length delta_c = sqrt(k * zeta * g_eff / eta_f) (g_eff from cf_decomp_g, else
+// 1; k from cf_permeability), for the .compaction res_dc_h_min monitor (Output::write_cf_budget) and the
+// delta_c-legality mesh metric. Callers gate on k > 0 && zeta > 0: below the percolation threshold
+// the length is undefined, not zero (a drained band still needs a resolution constraint,
+// doc/dev/compaction-flow-mesh-refinement.md), so never fold the gate into this function.
 //
 // Two conventions on purpose, as they measure different lengths. This BULK-only length is the
 // scale of the pf/compaction diffusion operator that the monitor and the mesh metric resolve; the
@@ -210,34 +181,21 @@ inline double cf_dc_elem_size(double vol)
 #endif
 }
 
-// Does the Y&P visco-elastic pair OWN this element's volumetric law? (control.compaction_yp_pair,
-// control.compaction_yp_pair_top.) The pair historically skipped the free-surface band -- var.is_top_elem,
-// which is the nodal SUPPORT of every BOUNDZ1 node, i.e. ~2 element rows, not one -- leaving those
-// elements on the legacy pre-pair stack (pf_target relaxation, hydrofracture cap, Maxwell P_c,
-// sigma_c in momentum, full elastic dv). That band's volumetric leak rate is EXACTLY ZERO while the
-// interior's is r_b = K*dt/((1-phi)*zeta) ~ 0.36 per step, so one element edge separates a bounded
-// operator from an unbounded one, and a mean-stress excursion in the band has nothing to decay it:
-// measured +1.755e5 Pa coherent offset in P_t - ref_pressure_e, and a one-frame 3-4-element
-// dilational blister (P_t -> 9x the local lithostat) that killed a 216-kyr run (2026-07-30
-// investigation; benchmarks-cores/benchmark-evp). compaction_yp_pair_top hands the band to the pair too,
-// with the hydrostatic pf pin becoming the pair's fluid-row Dirichlet constraint instead of a
-// post-hoc overwrite.
-//
-// EVERY consumer of "does the pair own this element" must ask through THIS predicate. They
-// disagreed once -- update_force applied its gate globally while the kernel's was per-element --
-// and that gap was itself the bug (fixed by keeping sigma_c on the band). With pair_top = false
-// this returns literally the historical `yp_pair && !is_top`, so flag-off runs are bit-exact.
-#pragma acc routine seq
-inline bool cf_pair_owns(bool yp_pair, bool pair_top, bool is_top)
-{
-    return yp_pair && (pair_top || !is_top);
-}
+// FREE-SURFACE BAND, for the pair (control.compaction_yp_pair): the pair owns EVERY element it is armed on,
+// the band included. It historically skipped var.is_top_elem -- the nodal support of every BOUNDZ1
+// node, ~2 element rows -- which left a volumetric leak rate of EXACTLY ZERO one element edge from
+// the interior's r_b = K*dt/((1-phi)*zeta) ~ 0.36/step: measured +1.755e5 Pa coherent offset in
+// P_t - ref_pressure_e and a one-frame dilational blister at 9x the local lithostat that killed a
+// 216-kyr run (2026-07-30, benchmarks-cores/benchmark-evp). Ownership is no longer a per-element
+// question, so the predicate that answered it is gone; what remains per-element is PINNEDNESS (the
+// band's fluid row is the hydrostatic Dirichlet pin, and its solid row relaxes toward the drained
+// datum P_y0 rather than the interior's zero) -- see evolve_pore_pressure and parameters.hpp.
 
 // Prescribed solid<->fluid conversion point source (doc/dev/compaction-flow-melting.md):
 // a Gaussian ball of volumetric conversion rate Gamma_v [1/s] (melting > 0, freezing < 0),
-// gated in model time -- the TEST harness for the mass-conserving phase-change plumbing, no
-// thermodynamics. The conversion is two-sided (the labyrinth hard rule -- never one-sided):
-//   update_porosity:        Dphi/Dt      += Gamma_v            (vacated-solid volume, slot 7)
+// gated in model time: a test harness for the phase-change plumbing, no thermodynamics. The
+// conversion is two-sided, never one-sided (the socket every melting law rides):
+//   update_porosity:        Dphi/Dt      += Gamma_v            (vacated-solid volume, slot LED_SOURCE)
 //   evolve_pore_pressure:   S_f dP_f/dt  += Gamma_v*(r_rho-1)  (created-fluid vs vacated-solid
 //                                            volume mismatch, r_rho = rho_s/rho_f)
 // r_rho < 1 (a fluid denser than its solid): melting CONTRACTS (pf suction), freezing expands.
@@ -427,12 +385,10 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
 // is no longer consumed and was removed from the signature (commit acc8fc0). Run once per real step
 // (or once per compaction-flow subcycle when control.compaction_substep_max > 1, see dynearthsol.cxx).
 //
-// Stage selection (compaction-flow subcycling): PHI_TRANSPORT = the CFL-coupled melt transport (stage 1
-// divq update + surface drain, stage 2 bottom reservoir pin) that must advance with pf every
-// subcycle; PHI_REGULARIZE = the rate-based, dt-scaled corrections (stage 3 boundary-band
-// relaxation, stage 4 global phi diffusion) whose per-step effect scales with dt, so the
-// subcycled caller applies them ONCE per mechanical step with the full dt instead of nsub times
-// with dt/nsub (equivalent to O(dt^2), and saves ~5 parallel regions per subcycle). PHI_ALL = legacy.
+// Stages: PHI_TRANSPORT advances with pf every subcycle; PHI_REGULARIZE runs once per mechanical
+// step with the FULL dt, and must: its stage 2b differences var.volume against var.volume_old,
+// which advance per mechanical step only, so per subcycle it would multiply-count LED_VOLADV.
+// PHI_ALL = both, the single-pass path.
 enum PhiUpdateStages { PHI_TRANSPORT = 1, PHI_REGULARIZE = 2, PHI_ALL = 3 };
 void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
                      int stages = PHI_ALL);
@@ -440,10 +396,8 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
 void compute_solid_velocity(const Param& param, const Variables& var, array_t& vel_s);
 void adjust_mixture_velocity(const Variables& var, array_t& vel);
 
-// Background McKenzie compaction length delta_c = sqrt(zeta*k/eta_f), evaluated at the background
-// porosity phi0 = ic.porosity_blob_background (zeta = r_zeta*eta_s*phi0^-m_visc, k = perm0*phi0^n_perm,
-// eta_s = visc_fixed[mattype_ref], falling back to visc_min if that is <=0). Same value DES reports at
-// startup. Computed once and stored in var.delta_c_bg (init/restart); sets the near-surface relaxation band.
+// cf_delta_c_bg's delta_c at the cf_background_eta_s viscosity, the value the banner prints;
+// stored in var.delta_c_bg at init and restart.
 double background_compaction_length(const Param& param);
 
 // The FLUID REFERENCE column (compression-positive pf) at height z. Every site that needs the

@@ -1080,7 +1080,23 @@ static void declare_parameters(opt::Registry &cfg,
          "tau_b = (1-phi)*zeta/K and the matrix truly compacts; the pf_target attractor is replaced by "
          "the pair's own P_e -> 0 equilibrium. Requires compaction_pt_sweeps >= 2 and rheology_type = maxwell "
          "or elasto-visco-plastic; "
-         "mutually exclusive with compaction_fixed_stress / compaction_undrained. Default false (off, bit-exact).\n")
+         "mutually exclusive with compaction_fixed_stress / compaction_undrained. "
+         "FREE-SURFACE BAND: the pair owns it too -- var.is_top_elem, the nodal support of every "
+         "BOUNDZ1 node (~2 element rows) -- unconditionally, since control.compaction_yp_pair_top was retired. "
+         "Leaving the band out gave it a volumetric leak rate of EXACTLY ZERO one element edge from "
+         "the interior's r_b = K*dt/((1-phi)*zeta) ~ 0.36 per step, measured as a coherent +1.755e5 "
+         "Pa P_t - ref_pressure_e offset and a one-frame dilational blister at 9x the local "
+         "lithostat that killed a 216-kyr run (2026-07-30). On the band the hydrostatic pf pin IS "
+         "the pair's fluid-row DIRICHLET constraint (apply_pf_top_bc is then a no-op) and the solid "
+         "row relaxes toward the DRAINED datum P_y0 = max(0, ref_pressure_e - pf_pin) rather than "
+         "the interior's P_e -> 0, so band and interior have DIFFERENT attractors. At a zero datum "
+         "the band relaxes to hydrostatic total pressure, stops supporting its overburden and creeps "
+         "(~10 m of spurious subsidence over 216 kyr) -- which is exactly what happens for "
+         "fluid_rho0 > rho0, where the surface-hung pin sits above the lithostat and P_y0 floors at 0 "
+         "everywhere. "
+         "CAUTION with has_bulk_yield: a pore_collapse_yield below the band's own P_y0 clamps the "
+         "whole surface row onto the compression yield surface -- keep Lambda_Y >= 1 or "
+         "pore_collapse_yield = 0 (echoed at init). Default false (off, bit-exact).\n")
         ("control.compaction_dphi_frac", opt::value<double>(&p.control.compaction_dphi_frac)->default_value(0.0),
          "Porosity-rate adaptive dt (YPW-code rule): cap the per-(sub)step porosity change at "
          "frac*phi0 by folding dt <= frac*phi0/|div q| into the subcyclable dt_compaction. Prerequisite "
@@ -1427,24 +1443,42 @@ static void declare_parameters(opt::Registry &cfg,
          "down to the bottom. 0 disables it.")
 
         ("bc.surface_extrusion", opt::value<bool>(&p.bc.surface_extrusion)->default_value(false),
-         "Compaction-flow surface extrusion: the melt that leaves through the free surface (the one-way "
-         "Darcy valve at the top nodes) is converted every step into a SOLID surface deposit of "
-         "mat.mattype_extrusive, dh = h_melt*fluid_rho0/rho0[mat] (a vesicular deposit is a low-rho0 "
-         "material, not a void factor), and "
-         "fed through the sediment chain (node uplift, element correction, marker seeding). "
-         "Ledger: .compaction melt_extruded / depo_extruded. The valve loss itself is already in the melt "
-         "budget; this attributes it. Default off. Use with surface_drain_efficiency = 0 (the drain's share is "
-         "not captured). doc/dev/compaction-flow-boundaries.md\n")
+         "Compaction-flow surface extrusion: the melt that leaves through the free surface (the "
+         "one-way Darcy valve at the top nodes) becomes every step a solid surface deposit of "
+         "mat.mattype_extrusive, dh = h_melt*fluid_rho0/rho0[mat], fed through the sediment chain "
+         "(node uplift, element correction, marker seeding). Ledger: .compaction led_extruded / "
+         "led_deposit. Default off. doc/dev/compaction-flow-boundaries.md\n")
         ("bc.fix_bottom_porosity", opt::value<bool>(&p.bc.fix_bottom_porosity)->default_value(false),
          "Compaction-flow fixed-porosity RESERVOIR base: if true, (a) pin the bottom-boundary (BOUNDZ0) elements' "
          "phi to the background phi0 (or the element's material value under ic.porosity_blob_background_mat) "
          "every step, (b) open the base Darcy BC to a one-way INFLOW valve "
          "(upward q admitted -- the reservoir feeds the column at the ~q0 rate the local Darcy law carries "
-         "with the pinned phi0 row; downward leakage still clamped to zero). (A third clause -- base-band "
-         "phi relaxation under porosity_background_relax -- was retired; the code path had been dead while this "
-         "text described it as live: Tier-2 T2-FS-11.) "
+         "with the pinned phi0 row; downward leakage still clamped to zero). "
          "The pin alone is NOT a reservoir: with a strict no-flux base the background segregation drains a "
-         "~10*delta_c depletion layer upward from the base. false = sealed no-flux base. Default false.\n");
+         "~10*delta_c depletion layer upward from the base. Its free-surface mirror is "
+         "bc.fix_top_porosity. false = sealed no-flux base. Default false.\n")
+        ("bc.fix_top_porosity", opt::value<bool>(&p.bc.fix_top_porosity)->default_value(false),
+         "Compaction-flow fixed-porosity FREE-SURFACE band: if true, pin the free-surface band elements' phi to "
+         "the background phi0 (or the element's material value under ic.porosity_blob_background_mat) every "
+         "(sub)step -- exactly var.top_elems, the nodal support of the BOUNDZ1 nodes, the same elements "
+         "that carry the hydrostatic pf pin and, under control.compaction_yp_pair, the pair's pinned fluid row. "
+         "It is the MIRROR of bc.fix_bottom_porosity clause (a) and NOTHING ELSE: that flag needs a second "
+         "clause because the base is otherwise a sealed no-flux wall, whereas the top face is a one-way "
+         "OUTFLOW valve unconditionally, so the boundary transport a top pin needs already exists. "
+         "NON-CONSERVATIVE: what the pin deletes or supplies is booked to .compaction melt_pinned_top "
+         "(removed-sign: positive = deleted, negative = manufactured) and counted in heat_melt_debit, NOT "
+         "heat_melt_bnd -- nothing crossed a boundary to produce it. WHICH SIGN it takes is the case's, "
+         "not the flag's: read the column. "
+         "NOT A DROP-IN REPLACEMENT for the retired mat.porosity_background_relax sponge -- it is strictly "
+         "stronger. The sponge tapered to zero at the band's inner edge; a hard pin is a one-cell step "
+         "there, and holding the band flat is itself measurable as a lateral-variance step across one "
+         "element row. "
+         "WARNING with bc.surface_extrusion: the deposit is melt-free, so the extrusion scales "
+         "the top element's phi by (V-dV)/V to conserve melt VOLUME, and this pin undoes exactly that -- "
+         "re-manufacturing melt the deposit had accounted for. "
+         "WARNING when the pinned background is at or below mat.percolation_threshold (possible per material "
+         "via ic.porosity_blob_background_mat): k(phi0) = 0 makes the band an IMPERMEABLE LID that an arriving "
+         "melt column piles up beneath, and the surface valve has nothing to pass. Default false.\n");
 
     cfg.add_options()
         ("ic.mattype_option", opt::value<int>(&p.ic.mattype_option)->default_value(0),
@@ -1733,13 +1767,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Compaction flow requires > 0 (it sets the compaction length).\n")
         ("ic.porosity_blob_background_mat", opt::list()->default_value("[]"),
          "Per-material background porosity '[b0, b1, ...]' (one per material, or one value "
-         "broadcast). Empty (default) = use ic.porosity_blob_background everywhere. When set, each "
-         "element's background is the value of its dominant marker material and the blob "
-         "anomaly is added on top; the surface-band relaxation and the reservoir base pin also pull "
-         "toward the material's value, while the SCALAR porosity_blob_background stays the reference "
-         "for the solitary-wave seed and delta_c. A material "
-         "at or below mat.percolation_threshold is a percolation barrier "
-         "(doc/dev/compaction-flow-yp-pair.md).\n")
+         "broadcast); empty (default) = ic.porosity_blob_background everywhere. Each element takes "
+         "the value of its dominant marker material, with the blob anomaly on top; the phi pins "
+         "pull toward it too. The scalar porosity_blob_background stays the reference of the "
+         "solitary-wave seed and delta_c. A material at or below mat.percolation_threshold is a "
+         "percolation barrier (doc/dev/compaction-flow-yp-pair.md).\n")
         ("ic.pore_pressure_offset", opt::value<double>(&p.ic.pore_pressure_offset)->default_value(0.0),
          "Compaction-flow fluid-pressure IC: uniform offset [Pa] added everywhere. With the top-row "
          "Dirichlet pin (re-imposed from step 1) this creates a STEP boundary condition -- the "
@@ -2183,7 +2215,7 @@ static void declare_parameters(opt::Registry &cfg,
          "percolation_threshold carries zero Darcy flux, so a sub-threshold layer neither drives, "
          "receives nor loses melt and keeps its pore pressure; melt arriving from a percolating "
          "neighbour PONDS in that neighbour (conservative by construction -- the flux is zeroed "
-         "before the divergence is formed). The divq smoother and the hyperdiffusion run on the "
+         "before the divergence is formed). The divq smoother runs on the "
          "ungated set only, so gated elements stay FIXED. RELIEF: with compaction_yp_pair + "
          "has_bulk_yield a barrier node opens while a supporting element sits on the C1 tensile "
          "clamp (hydrofracture), and the barrier row may then gain melt (trap semantics); "
@@ -2221,23 +2253,6 @@ static void declare_parameters(opt::Registry &cfg,
          "c ~ 1/(1+K*S_pair) (B = 0.90 GREEN at n = 24, phi = 0.2 box); on active cfgs the "
          "subcycle relief is bounded by the porosity-rate limiter (measured 1.24x, not 41x). "
          "default no (bit-exact).\n")
-        ("control.compaction_yp_pair_top", opt::value<bool>(&p.control.compaction_yp_pair_top)->default_value(false),
-         "Extend the Y&P pair to the FREE-SURFACE BAND (var.is_top_elem = the nodal support of every "
-         "BOUNDZ1 node, ~2 element rows), which compaction_yp_pair alone skips. Without it those elements run "
-         "the legacy pre-pair stack with a volumetric leak rate of EXACTLY ZERO while the interior "
-         "drains at r_b = K*dt/((1-phi)*zeta) ~ 0.36 per step -- an unbounded volumetric operator one "
-         "element edge from a bounded one. Measured consequence (2026-07-30): a coherent +1.755e5 Pa "
-         "P_t - ref_pressure_e offset in the band and a one-frame 3-4-element dilational blister "
-         "reaching 9x the local lithostat that killed a 216-kyr run. With the flag on, the hydrostatic "
-         "pf pin becomes the pair's fluid-row DIRICHLET constraint (so apply_pf_top_bc is a no-op "
-         "there) and the solid row relaxes toward the DRAINED datum P_y0 = max(0, ref_pressure_e - "
-         "pf_pin) rather than the interior's P_e -> 0 -- with a zero datum the band would relax to "
-         "hydrostatic total pressure, stop supporting its overburden and creep (~10 m of spurious "
-         "subsidence over 216 kyr). update_force then drops sigma_c on the band as well (the pair "
-         "drains the trace itself; both ask cf_pair_owns so they cannot disagree). CAUTION: with "
-         "has_bulk_yield, a pore_collapse_yield below the band's own P_y0 clamps the entire surface row "
-         "onto the compression yield surface -- keep Lambda_Y >= 1 or pore_collapse_yield = 0 (echoed at "
-         "init). Requires compaction_yp_pair. Default false (off, bit-exact).\n")
         ("mat.has_bulk_yield", opt::value<bool>(&p.mat.has_bulk_yield)->default_value(false),
          "Bulk yield / viscoplastic compaction cap on the Y&P pair (Keller, May & Kaus 2013, "
          "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham-overstress backward "
@@ -2254,19 +2269,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Y_c is clipped and routed to plastic compaction (porosity destroyed). 0 (default) = no "
          "compression cap (tensile/dyking branch only).\n")
         ("mat.frame_yield", opt::list()->default_value("[0]"),
-         "Per-material FRAME compaction yield Y_frame [Pa] '[y0, y1, ...]' "
-         "(doc/dev/compaction-flow-yp-pair.md; Perzyna overstress cap after Jacquey & Cacace 2020 "
-         "part II). The Y&P pair's viscous compaction and its conjugate fluid exchange act only on "
-         "the excess <P_e - Y_frame>: an element whose trial effective pressure X = P_e_old - K*dvol "
-         "stays at or below Y_frame is poroelastic this substep (P_e = X, no drain, no exchange) "
-         "and HOLDS its drained effective pressure -- the solid frame carries that part of the "
-         "load. Above Y_frame the pair relaxes P_e toward Y_frame (not 0) on the physical "
-         "zeta/K. The C1 tensile branch (has_bulk_yield) overrides the hold; the pinned "
-         "compaction_yp_pair_top band keeps its own drained datum. 0 (default) = McKenzie rest state "
-         "P_e -> 0, bit-exact. Requires compaction_yp_pair; with pore_collapse_yield > 0 that cap must be "
-         ">= max Y_frame. Y_frame = 0 in a hot low-porosity mantle recovers every magmon "
-         "benchmark; a value above the drained (1-phi)*(P_lith - pf_hyd) keeps a cold crust or "
-         "jammed mush drained.\n")
+         "Per-material frame compaction yield Y_frame [Pa] '[y0, y1, ...]' "
+         "(doc/dev/compaction-flow-yp-pair.md; Perzyna cap after Jacquey & Cacace 2020 part II): "
+         "the pair's compaction and fluid exchange act only on <P_e - Y_frame>, so an element "
+         "below Y_frame is poroelastic and its frame holds the load; above it P_e relaxes toward "
+         "Y_frame. has_bulk_yield's tensile branch overrides the hold. 0 (default) = McKenzie "
+         "rest P_e -> 0 (hot mantle); above the drained (1-phi)*(P_lith - pf_hyd) a cold crust "
+         "stays drained. Requires compaction_yp_pair; a pore_collapse_yield > 0 must be >= max Y_frame.\n")
         ("mat.decompaction_weakening", opt::value<double>(&p.mat.decompaction_weakening)->default_value(1.0),
          "Decompaction weakening factor R (Rass et al. 2019 Eq. 8; "
          "doc/dev/compaction-flow-yp-pair.md): the pair's compaction viscosity drops by 1/R where "
@@ -2303,56 +2312,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 0.56 (liquid water); basaltic melt ~1.5.\n")
         ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
-         "Undrained split of the compaction-flow coupling (Stage-2 stabilization, the explicit-FLAC "
-         "architecture): pf co-updates with the mechanical volumetric strain once per step "
-         "(dpf = -M*edvoldt*dt, M = 1/S_f = Biot modulus) and the quasi-static pseudo-mass uses the "
-         "UNDRAINED modulus K_u = K + M instead of K, keeping the explicit mechanics CFL-stable "
-         "against the stiffened volumetric response (Kim et al. 2011 B-stable; FLAC's apparent-"
-         "modulus rule). Alternative canonical split to compaction_fixed_stress -- mutually exclusive. "
-         "Default false (off, bit-exact).\n")
-        ("mat.porosity_background_relax", opt::value<double>(&p.mat.porosity_background_relax)->default_value(0.0),
-         "Compaction-flow relaxation RATE [1/s] pulling near-surface phi toward the background phi0 "
-         "(porosity_blob_background, or the element's material value under porosity_blob_background_mat) "
-         "over the FREE-SURFACE BAND -- exactly var.is_top_elem, the nodal "
-         "support of the BOUNDZ1 nodes (~2 element rows), the same elements that carry the pf pin and "
-         "the eruption drain: dphi/dt = -rate*taper^2*(phi - phi0), with taper = 1 at the surface "
-         "falling to 0 at the band's inner edge over the band's own measured depth. Before 2026-07-30 "
-         "the surface band was a 5*delta_c DISTANCE band, which scaled the sponge's reach with a "
-         "material length instead of the mesh: harmless at r_zeta = 1 (158 m) but a quarter of the "
-         "domain at the r_zeta = 200 legality point (2235 m), and the 2026-07-29 audit measured it "
-         "removing ~58% of the melt anomaly there. (The base-reservoir relaxation branch is retired "
-         "-- T2-FS-11; this sponge acts on the SURFACE band only.) "
-         "Set 0 when a percolating melt column reaches the surface: the sponge holds the top row below "
-         "percolation_threshold and makes it an impermeable lid (see surface_drain_efficiency). "
-         "The per-step change scales with dt (per-step fraction = dt*rate*taper^2, clamped to 1), so the "
-         "relaxation timescale (~1/rate at the surface) is dt-INDEPENDENT. Tapered to 0 at the band base (no "
-         "discontinuity). WARNING -- this is a NON-CONSERVATIVE melt sink, not physics (2026-07-29 audit, "
-         "doc/dev/compaction-flow-yp-pair.md): at chimney parameters a 3.17e-11 rate removed ~58% of the melt "
-         "anomaly (10x the genuine eruption drain) because the 5*delta_c band spans the channel-forming "
-         "region and 1/rate is comparable to the compaction time. Default 0 (OFF). Opt in only as a "
-         "background-noise cleaner on quiet runs (keep 1/rate >> delta_c/w0; was 3.17e-10 before "
-         "2026-07-29 -- the pinned regression cfgs set that value explicitly).\n")
-        ("bc.surface_drain_efficiency", opt::value<double>(&p.bc.surface_drain_efficiency)->default_value(0.0),
-         "Compaction-flow free-surface melt-extraction (eruption) efficiency [0..1]. The top-row elements are a "
-         "ONE-WAY drain: the fraction surface_drain_efficiency of any net melt INFLOW (div(q) < 0 -- converging flux "
-         "with nowhere to go, the surface is the domain lid) is extracted through the surface (erupted) "
-         "instead of accumulating; melt LEAVING a top element (div(q) > 0) is untouched. A genuine sink "
-         "(intended non-conservation, logged by the melt budget). 1 = full extraction, 0 = off (DEFAULT since "
-         "2026-09-06; was 1.0). Keep it 0 when a percolating melt column reaches the surface (with "
-         "porosity_background_relax = 0): the drain keeps the top row at the background phi, i.e. BELOW percolation_threshold, so the row "
-         "is an impermeable lid, the column piles beneath it (7 MPa pf jump across one element, top-node "
-         "outflux 6% of the arriving flux) and the drain + sponge delete what the lid blocks. With both off "
-         "the top row percolates and the one-way surface valve carries the arriving flux out (measured "
-         "on b2d-evp-frame-demo, analysis/examples/165).\n")
-        ("mat.porosity_hyperdiffusion", opt::value<double>(&p.mat.porosity_hyperdiffusion)->default_value(1e-12),
-         "Compaction flow GLOBAL real Laplacian diffusion RATE [1/s] on phi among elements: dphi/dt = "
-         "kappa*(S-I)phi, i.e. phi += kappa*dt*(S(phi)-phi), where S is one NMD (element-node-element, "
-         "volume-weighted) pass and (S-I) is the discrete Laplacian coupling node-sharing neighbors. A "
-         "genuine conservative diffusion; the per-step change scales with dt (per-step weight = kappa*dt, "
-         "clamped to 1), so the diffusion timescale ~1/kappa is dt-INDEPENDENT. Applied everywhere except the "
-         "pinned top row, with an exact volume-weighted melt-conservation correction. 2nd-order (less "
-         "scale-selective than a biharmonic), so keep kappa small to avoid smoothing the ~3-cell wave. "
-         "0 = off. Default 1e-12 (~1/(30 kyr), gentle).\n")
+         "Undrained split of the compaction-flow coupling (the explicit-FLAC architecture): pf "
+         "co-updates with the volumetric strain once per step (dpf = -M*edvoldt*dt, M = 1/S_f) "
+         "and the pseudo-mass uses the undrained modulus K_u = K + M, keeping the explicit "
+         "mechanics CFL-stable (Kim et al. 2011; FLAC's apparent-modulus rule). A porosity_min "
+         "left at its default stops the run (M diverges as phi -> 0). Excludes compaction_fixed_stress "
+         "and compaction_yp_pair. Default false.\n")
 
         ("mat.visc_fixed", opt::list()->default_value("[0]"),
          "Fixed viscosity for each material (Pa·s). Use 0 to use the normal rheology calculation.")
@@ -3911,7 +3876,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // deprecation warnings live in the compaction-flow block below.
         p.control.compaction_ps_from_ref = !p.control.compaction_yp_pair;
         p.control.compaction_divq_smooth = true;
-        p.control.compaction_coeff_smooth = true;
 
         if ( p.control.is_compaction_flow() ) {
             // McKenzie compaction length: delta_c = sqrt(zeta * k / eta_f), where the bulk
@@ -3989,6 +3953,40 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 requires ic.porosity_blob_background "
                           "> 0 (background porosity sets the compaction length); got ", phi0, ".");
             }
+            // Both phi pins write their target unclamped every (sub)step and the transport clamp
+            // pulls it back, so a target outside the bounds makes them fight and book equal and
+            // opposite volumes.
+            if ( (p.bc.fix_top_porosity || p.bc.fix_bottom_porosity)
+                 && p.mat.porosity_min <= p.mat.porosity_max ) { // inverted range has its own error
+                double_vec pin_targets(1, phi0);
+                {
+                    std::string bs = vm.str("ic.porosity_blob_background_mat");
+                    bs.erase(std::remove_if(bs.begin(), bs.end(), ::isspace), bs.end());
+                    if (bs != "[]" && !bs.empty())
+                        get_numbers(vm, "ic.porosity_blob_background_mat", pin_targets, p.mat.nmat, "mat.num_materials", true);
+                }
+                for (std::size_t m = 0; m < pin_targets.size(); ++m)
+                    if ( pin_targets[m] < p.mat.porosity_min || pin_targets[m] > p.mat.porosity_max ) {
+                        die_error(EXIT_CONFIG_VALUE, "bc.fix_top_porosity / bc.fix_bottom_porosity pin phi "
+                                  "to the background, but the pin target ", pin_targets[m],
+                                  " is outside [mat.porosity_min = ", p.mat.porosity_min, ", mat.porosity_max "
+                                  "= ", p.mat.porosity_max, "]. The pin writes it unclamped every (sub)step "
+                                  "and the transport clamp pulls it back, so the two fight forever.");
+                    }
+                if ( p.bc.fix_top_porosity ) {
+                    double lowest = pin_targets[0];
+                    for (std::size_t m = 1; m < pin_targets.size(); ++m)
+                        if (pin_targets[m] < lowest) lowest = pin_targets[m];
+                    if ( lowest <= cf_phi_c(p) )
+                        std::cerr << "Warning: bc.fix_top_porosity holds the free-surface band at "
+                                  << lowest << " <= mat.percolation_threshold ("
+                                  << cf_phi_c(p) << "), so k(phi0) = 0 there: the band "
+                                  << "becomes an IMPERMEABLE LID, the one-way surface valve has nothing "
+                                  << "to pass, and an arriving melt column ponds beneath it. Even above "
+                                  << "the threshold the pin throttles the band to k(phi0). Watch .compaction "
+                                  << "led_pinned_top and st_phi_max.\n";
+                }
+            }
             // A background at or below the percolation threshold does not percolate: k(phi0) = 0,
             // so the BACKGROUND compaction length delta_c_bg is 0. That is correct physics and a
             // legitimate setup (melt mobile only where it concentrates), but two consumers need a
@@ -4057,12 +4055,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_substep_max must be >= 0 (0 = auto, 1 = legacy, >1 = "
                           "capped); got ", p.control.compaction_substep_max, ".");
             }
-            if ( p.bc.surface_drain_efficiency < 0.0 || p.bc.surface_drain_efficiency > 1.0 ) {
-                std::cerr << "Error: bc.surface_drain_efficiency must be in [0, 1] (fraction of net melt "
-                          << "inflow extracted through the free surface); got "
-                          << p.bc.surface_drain_efficiency << ".\n";
-                die(EXIT_CONFIG_VALUE);
-            }
             if ( p.control.compaction_weakened_viscosity_floor <= 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_weakened_viscosity_floor must be > 0 (a solver-stability floor on "
                           "the melt-weakened matrix viscosity; default 1e17). Got ", p.control.compaction_weakened_viscosity_floor,
@@ -4122,6 +4114,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "positive transport floor.");
             }
             if ( p.bc.surface_extrusion ) {
+                if ( p.bc.fix_top_porosity )
+                    std::cerr << "Warning: bc.fix_top_porosity with bc.surface_extrusion. The "
+                              << "melt-free deposit scales the top element's phi by (V-dV)/V to conserve "
+                              << "melt VOLUME, and the pin undoes exactly that, so it acts as a melt "
+                              << "SOURCE here and part of what it manufactures is re-erupted into "
+                              << "permanent solid deposit. The .compaction melt_pinned_top column measures the "
+                              << "cost per run; a negative value is fabricated melt.\n";
                 if ( !p.control.has_moving_mesh ) {
                     std::cerr << "Error: bc.surface_extrusion needs surface_processes every step; "
                               << "control.has_moving_mesh = no skips it (the "
@@ -4158,10 +4157,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "nothing else drives, and before tmass was built under compaction flow it was "
                               "discarded outright while the .compaction heat_extruded column still reported it.");
                 }
-                if ( p.bc.surface_drain_efficiency > 0.0 )
-                    std::cerr << "Warning: bc.surface_extrusion captures the surface VALVE outflux "
-                              << "only; the surface_drain_efficiency = " << p.bc.surface_drain_efficiency
-                              << " share of arriving melt is deleted, not deposited.\n";
             }
             if ( p.control.compaction_pair_fs_form && p.mat.cavitation ) {
                 // The fs identity divides the fluid row by S_f + a (a = (1 + r_b/g)/K), which scales
@@ -4272,11 +4267,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "declares incompressible grains -- compaction flow ignores it "
                               << "(grain_compressibility = 0).\n";
             }
-            // The old pair/NMD instability is CLOSED (doc/dev/nmd-subpatch-stabilization.md,
-            // modeldb skipab-*): the coupling was the zeta-undamped accumulator and
-            // compaction_solid_vel_state removes it -- the smoke completes 15 kyr with the
-            // cure on, writes on, pair_top unset. Only the cure-OFF combination still
-            // detonates (~8 kyr, E2 class), so the warning is now gated on that.
+            // The pair + NMD coupling is stable with compaction_solid_vel_state (it removes the
+            // zeta-undamped accumulator); warn on the cure-off combination.
             if ( p.control.compaction_yp_pair && !p.control.compaction_solid_vel_state
                  && p.control.is_using_mixed_stress )
                 std::cerr << "Warning: control.compaction_yp_pair with NMD stress mixing while "
@@ -4284,12 +4276,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "on the EVP+pair smoke (modeldb skipab-c). Re-enable "
                           << "compaction_solid_vel_state (the default) unless reproducing the "
                           << "pre-cure instability on purpose.\n";
-            if ( p.control.compaction_yp_pair_top && !p.control.compaction_yp_pair ) {
-                std::cerr << "Error: control.compaction_yp_pair_top requires control.compaction_yp_pair (it only decides "
-                          << "WHICH elements the pair owns; with the pair off there is nothing to "
-                          << "extend to the free-surface band).\n";
-                die(EXIT_CONFIG_VALUE);
-            }
             if ( p.mat.has_bulk_yield ) {
                 if ( !p.control.compaction_yp_pair ) {
                     die_error(EXIT_CONFIG_VALUE, "mat.has_bulk_yield requires control.compaction_yp_pair (the clamp "
@@ -4476,14 +4462,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "run uncapped; keep the onset rate modest or ramp it.\n";
                 if ( p.bc.gaussian_z > 0.9 )
                     std::cerr << "Warning: fluid_source.gaussian_z > 0.9 places the source "
-                              << "in/near the free-surface band, where the top-row pf pin and "
-                              << "the eruption drain own the fluid row -- the conjugate pf "
+                              << "in/near the free-surface band, where the top-row pf pin owns "
+                              << "the fluid row -- the conjugate pf "
                               << "response will be partially overridden there.\n";
             }
-            // Rheology-aware mode echo (2026-07-29 compaction flow-variable audit): incremental rheology
-            // in the default attractor mode is a valid quasi-steady regime (the validated
-            // manuscript matrix), but the pore fluid is TRACE-BLIND -- it never sees dynamic
-            // mean stress. Say so once at startup, with the two validated upgrades.
+            // Rheology-aware mode echo: incremental rheology in the default attractor mode is a
+            // valid quasi-steady regime, but the pore fluid is trace-blind (it never sees dynamic
+            // mean stress). Say so once at startup, with the two validated upgrades.
             if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref
                  && p.control.compaction_fixed_stress == 0.0 && !p.control.compaction_undrained ) {
                 const std::string rt = vm.str("mat.rheology_type");
@@ -4649,11 +4634,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // Either way the cfg asked for something it will not get; say so instead of running.
             const char* orphan = nullptr;
             if      ( p.control.compaction_yp_pair )               orphan = "control.compaction_yp_pair";
-            else if ( p.control.compaction_yp_pair_top )           orphan = "control.compaction_yp_pair_top";
             else if ( p.mat.has_bulk_yield )            orphan = "mat.has_bulk_yield";
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
+            else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";
+            else if ( p.bc.fix_top_porosity )           orphan = "bc.fix_top_porosity";
             else if ( p.bc.surface_extrusion )  orphan = "bc.surface_extrusion";
             else if ( p.mat.extrusion_latent_heat != 0.0 ) orphan = "mat.extrusion_latent_heat";
             else if ( p.mat.extrusion_spread != 0.0 )   orphan = "mat.extrusion_spread";

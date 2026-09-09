@@ -42,7 +42,7 @@ OUTSIDE = {
     # check_mpi_support (input.cxx) rejects them, so their fields stay on rank zero.
     "compaction": "compaction flow", "darcy_flux": "compaction flow", "divq": "compaction flow",
     "divq_avg": "compaction flow", "fluid_pressure": "compaction flow", "pf_n": "compaction flow",
-    "pf_target": "compaction flow", "phi_coeff": "compaction flow", "phi_n": "compaction flow",
+    "pf_target": "compaction flow", "phi_n": "compaction flow",
     "cf_adv_heat_rate": "compaction flow", "cf_divq_clip": "compaction flow",
     "cf_divq_raw": "compaction flow", "cf_dphi_pl_eff": "compaction flow",
     "cf_dphi_pl_rate": "compaction flow", "cf_ev_deps": "compaction flow",

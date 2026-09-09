@@ -13,7 +13,7 @@
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
-#include "compaction_flow.hpp"   // cf_pair_owns: the single source of pair-ownership truth
+#include "compaction_flow.hpp"
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -88,7 +88,6 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.vel_s      = new array_t(n, 0.0);     // nodal solid velocity
     var.zeta       = new double_vec(e, 0.0); // compaction viscosity
     var.pf_target  = new double_vec(e, 0.0); // target pore pressure
-    var.phi_coeff = new double_vec(e, 0.0);   // smoothed-phi for flux coefficients (compaction_coeff_smooth)
     // Scratch for the compaction-flow subcycle-averaged div(q) (control.compaction_substep_max > 1); contents live only
     var.divq_avg = new double_vec(e, 0.0);
     // melt-borne advective heating rate [W/m^3]; rewritten every step by update_temperature and
@@ -96,8 +95,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_adv_heat_rate = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
-    for (int i = 0; i < 10; ++i) var.cf_budget[i] = 0.0;
-    // Per-(sub)step div(q) flux sums for budget slots [8]/[9] (see parameters.hpp); overwritten
+    for (int i = 0; i < 9; ++i) var.cf_budget[i] = 0.0;
+    // Per-(sub)step div(q) flux sums for budget slots [6]/[7] (see parameters.hpp); overwritten
     // by every compute_divq call, so neither remesh-remapped nor checkpointed.
     var.cf_nsub = 1;
     var.cf_nsub_demand = 0;
@@ -298,9 +297,6 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.vel_d, var.nnode, 0.0);
 
     renew(var.phi_n, var.nnode, 0.0);
-
-    delete var.phi_coeff;
-    var.phi_coeff = new double_vec(var.nelem, 0.0);
 
     renew(var.zeta, var.nelem, 0.0);
 
@@ -1378,21 +1374,12 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 // collapses (mesh crash) or phi->NaN. Restoring the viscous zeta*div(v_s) term makes the
                 // volumetric restoring stress proportional to the strain RATE (soft, viscously damped),
                 // which damps that checkerboard at the surface.
-                // compaction_yp_pair: sigma_c is retired -- the Y&P pair drains the mean stress inside
-                // var.stress itself (the bulk-viscous resistance already reaches the momentum
-                // balance through (1-phi)*sigma above; adding sigma_c would double the damping).
-                // EXCEPT the top-row elements: the pair kernel skips them (is_top_elem in
-                // evolve_pore_pressure -- they keep the legacy pf relaxation), so their stress
-                // trace is never drained and they need sigma_c or they are volumetrically
-                // undamped (P_c ratchets at the free-surface corner). Validated by A/B: with
-                // sigma_c reverted off the band the probe point dies at 213 kyr (NaN, vmax 3e151)
-                // where the same run with it survives 260 kyr clean.
-                // Under control.compaction_yp_pair_top the pair OWNS the band too and drains its trace at the
-                // interior's own r_b, so sigma_c must switch off there or the volumetric response is
-                // double-damped. Both sides ask cf_pair_owns() so they cannot disagree -- they did
-                // once (this gate was global while the kernel's was per-element) and that was the bug.
-                if (!cf_pair_owns(param.control.compaction_yp_pair, param.control.compaction_yp_pair_top,
-                                   (*var.is_top_elem)[e])) {
+                // compaction_yp_pair: no sigma_c -- the Y&P pair drains the mean stress inside var.stress
+                // itself, on every element (the free-surface band included), and that bulk-viscous
+                // resistance already reaches the momentum balance through (1-phi)*sigma above;
+                // sigma_c too would double-damp the volumetric response. This gate and the pair's
+                // must test the same flag: an element neither drains runs to NaN.
+                if (!param.control.compaction_yp_pair) {
                     const double sigma_c = -(*var.compaction)[e];   // = zeta * div(v_s), tension-positive
                     for (int k = 0; k < NDIMS; ++k) sm[k] += (1.0 - phi_e) * sigma_c;
                 }

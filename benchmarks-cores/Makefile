@@ -253,6 +253,12 @@ fresh-restart-cmp:
 #      5.5e-12 relative over 4 steps. The instrument matters -- comparing the last frame at each
 #      node's CURRENT position measures the 0.35 m of Lagrangian node motion instead, and reads
 #      7.0e-6. Verified in 3-D off-gate too (4649 nodes: IC 1.7e-16, drift 1.5e-12).
+#  14. Free-surface phi pin (test-cf-toppin-tiny): basefeed-tiny with bc.fix_top_porosity = yes.
+#      The only case that arms the top pin, so it is the only cover for budget slot [8], the
+#      .compaction melt_pinned_top column and the bcflag & BOUNDZ1 element selection. It also pins the
+#      two-boundary SIGN split that motivated a separate slot: at frame 2 the base pin is a
+#      sink (melt_pinned +2.32e2) while the top pin is a SOURCE (melt_pinned_top -2.24e1),
+#      refilling a band the upward segregation had drained below phi0.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -274,6 +280,7 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-f4-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-basefeed-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-toppin-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
 	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg

@@ -10,10 +10,11 @@ leave every field bit-exact and only the .compaction ledger wrong. Two assertion
      checkpoint read would start it at 0;
   2. its final row agrees with the uninterrupted run's, which is what 1 buys you.
 
-The three ledger columns are addressed POSITIONALLY (offsets -5, -4, -3 since heat_melt_debit and
-heat_melt_bnd were appended) because a fresh run writes a '#'-commented name header and a restart does not, so a name
-lookup would work on one file and not the other. NCOL is asserted so that appending another column
-fails loudly here instead of silently shifting the comparison onto the wrong ones. heat_melt_debit and
+The three ledger columns are addressed POSITIONALLY (see OFF below) because a name lookup would
+have to trust the header, and a restart can leave one that does not describe the rows beneath it
+(the writer now discards a header it did not write, but older logs on disk predate that). NCOL is
+asserted so that appending -- or removing -- a column fails loudly here instead of silently
+shifting the comparison onto the wrong ones. heat_melt_debit and
 heat_melt_bnd are NOT gated: both are derived at write time from already-checkpointed budget slots
 and compaction_fluid_extruded, so they carry no restart state of their own.
 
@@ -22,12 +23,16 @@ Usage:  cf_extr_restart_check.py <fresh .compaction> <restarted .compaction>
 import sys
 
 # Budget-slot column indices, positional for the same reason NAMES is (no header on a restart).
-# Order is the analysis reader CF_COLS: drained 6, bandrelax 7, clamped 8, pinned 9, outflux 10,
-# plastic 11, voladv 12, source 28, clip 30, outflux_raw 31, melt_extruded 41.
-I_DRAINED, I_BANDRELAX, I_CLAMPED, I_PINNED = 6, 7, 8, 9
-I_PLASTIC, I_VOLADV, I_SOURCE = 11, 12, 28
-I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 30, 31, 41
-NCOL = 47                     # .compaction width; heat_adv appended 2026-09-08
+# Order is the analysis reader CF_COLS: clamped 6, pinned 7, outflux 8, plastic 9, voladv 10,
+# source 26, clip 28, outflux_raw 29, melt_extruded 39, pinned_top 46 (LAST).
+I_CLAMPED, I_PINNED = 6, 7
+I_PLASTIC, I_VOLADV, I_SOURCE = 9, 10, 26
+I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 28, 29, 39
+I_PINNED_TOP = 46
+NCOL = 47                     # .compaction width. CAUTION: this assert is BLIND to a simultaneous
+                              # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
+                              # -- the width is unchanged and only the NAMES moved. Check the
+                              # index table above against the writer, not just this number.
 # heat_adv joins the list because its checkpoint chain is new and a
 # write-scope narrower than the read-scope resumes it silently at 0 -- the exact mistake this
 # check exists to catch. It is fed by update_temperature, not the eruption, so it is the
@@ -36,9 +41,9 @@ NAMES = ("led_extruded", "led_deposit", "heat_extruded", "heat_adv")
 # POSITIVE indices on purpose. These were -5/-4/-3 and shifted the moment two columns were
 # appended -- silently, because a negative offset still lands on a real number. Counting from the
 # start cannot drift, and the NCOL assert below catches the append that would need new numbers.
-OFF = (41, 42, 43, 46)
+OFF = (39, 40, 41, 44, 45)
 assert len(NAMES) == len(OFF), "NAMES and OFF must stay in step"
-I_DEBIT, I_BND = 44, 45      # derived at write time from already-checkpointed slots, so they
+I_DEBIT, I_BND = 42, 43      # derived at write time from already-checkpointed slots, so they
                              # carry no restart state to gate -- only the identity check reads them
 RTOL = 1e-8                                # the .compaction prints 9 significant figures
 
@@ -69,13 +74,13 @@ def check_derived(path):
     compare.py reads frame fields, not the .compaction. But both are the SAME constant (fluid_rho0 * L)
     times a combination of other columns in the same row, so recovering that constant from one
     and predicting the other is an exact, cfg-free identity. It catches a sign flip, a wrong
-    budget slot, and the [4]-vs-[9] routing mistake -- none of which any other check can see.
+    budget slot, and the [2]-vs-[7] routing mistake -- none of which any other check can see.
     """
     bad = []
     for r in rows_of(path):
-        created = -(r[I_BANDRELAX] + r[I_CLAMPED] + r[I_PLASTIC]
-                    + r[I_VOLADV] + r[I_SOURCE] + r[I_CLIP])
-        bnd_vol = r[I_DRAINED] + r[I_PINNED] + r[I_OUTFLUX_RAW] - r[I_MELT_EXTR]
+        created = -(r[I_CLAMPED] + r[I_PLASTIC] + r[I_VOLADV]
+                    + r[I_SOURCE] + r[I_CLIP] + r[I_PINNED_TOP])
+        bnd_vol = r[I_PINNED] + r[I_OUTFLUX_RAW] - r[I_MELT_EXTR]
         debit, bnd = r[I_DEBIT], r[I_BND]
         if abs(created) < 1e-30 or abs(debit) < 1e-30:
             continue                     # L = 0 or nothing created yet: no teeth, skip
@@ -85,9 +90,16 @@ def check_derived(path):
         # outflux erupts, outflux_raw ~ led_extruded to 8 figures), so its precision through the
         # .compaction's 9 significant figures is set by CANCELLATION, not by the result's own size. Budget
         # the tolerance from the input magnitudes or this fires on correct data.
-        eps_vol = 1e-9 * (abs(r[I_DRAINED]) + abs(r[I_PINNED])
-                          + abs(r[I_OUTFLUX_RAW]) + abs(r[I_MELT_EXTR]))
-        tol = abs(k) * eps_vol * 4.0 + 1e-9 * abs(pred)
+        # RTOL, not a hardcoded 1e-9: the columns are written '%14.8e' = 9 significant
+        # figures, so the last printed digit sits at RELATIVE 1e-8. The 1e-9 that used to be
+        # here was 10x too tight and made the budget a function of how complete the
+        # cancellation happened to be -- it passed only while outflux_raw and led_extruded
+        # still differed in the 8th figure. When the coefficient smoother was removed they
+        # came to agree to the 9th, bnd_vol fell to 2.0e-3 = 20 print quanta, and the check
+        # fired on a discrepancy of 8.45e-5 -- LESS THAN ONE quantum of the difference.
+        eps_vol = RTOL * (abs(r[I_PINNED]) + abs(r[I_OUTFLUX_RAW])
+                          + abs(r[I_MELT_EXTR]))
+        tol = abs(k) * eps_vol * 4.0 + RTOL * abs(pred)
         if abs(pred - bnd) > tol:
             bad.append(f"frame {int(r[0])}: heat_melt_bnd {bnd:.9e} but the constant recovered "
                        f"from heat_melt_debit predicts {pred:.9e} "

@@ -99,18 +99,15 @@ void init_var(const Param& param, Variables& var)
         std::printf("has_bulk_yield: Lambda_Y = Y_c/(drho*g*delta_c) = %.3g "
                     "(Y_c = %.3g Pa, delta_c = %.3g m)\n",
                     lambda_y, param.mat.pore_collapse_yield, var.delta_c_bg);
-        // With compaction_yp_pair_top the pair also owns the free-surface band, whose exchange datum is
-        // P_y0 = ref_pressure - pf_hyd ~ (rho_s - rho_f)*g*depth -- of order Y_c itself at
-        // Lambda_Y ~ 1. MEASURED failure mode (2026-07-30, cf-evp-2d.cfg at Lambda_Y = 0.027):
-        // with Y_c far BELOW the band's tensile datum pe_lo = tau_II - sigma_T, the clamp's two
-        // branches TILE the real line, so it fires on every band element every substep and the
-        // datum bang-bangs between Y_c and pe_lo. The drained datum P_y0 then loses all governance
-        // (corr(P_e, P_y0) = -0.134 here vs +0.749 at Y_c = 0) and each switch delivers a ~7.7x
-        // amplified pressure kick. The symptom is NOT a loss of overburden support (the band in
-        // fact drifts UP) but per-substep chatter: an 8x rougher free surface (z std 0.181 m vs
-        // 0.022 m at Y_c = 0) and ~2x the near-surface porosity roughness at every depth.
-        if (param.control.compaction_yp_pair_top && lambda_y < 1.0)
-            std::fprintf(stderr, "WARNING: control.compaction_yp_pair_top with Lambda_Y = %.3g < 1 -- Y_c sits "
+        // The pair owns the free-surface band (validate_parameters ties has_bulk_yield to
+        // compaction_yp_pair), whose datum P_y0 = (1-phi)(ref_pressure - pf_hyd) is of order Y_c at
+        // Lambda_Y ~ 1. With Y_c far below the tensile datum pe_lo = (1-phi)(tau_II - sigma_T), the
+        // clamp's two branches tile the real line: it fires every substep and the datum chatters.
+        // DEV(tried, 2026-07-30): cf-evp-2d.cfg at Lambda_Y = 0.027 chattered: an 8x rougher
+        //   free surface (doc/dev/compaction-flow.md, bulk-yield-band-chatter).
+        if (lambda_y < 1.0)
+            std::fprintf(stderr, "Warning: mat.has_bulk_yield on the pair's free-surface band: "
+                         "Lambda_Y = %.3g < 1 -- Y_c sits "
                          "far below the free-surface band's tensile datum, so the bulk-yield clamp "
                          "fires on every band element every substep and its datum chatters between "
                          "the two branches (measured: 2x the near-surface porosity roughness and an "
@@ -1153,19 +1150,18 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
             bin.read_array(*var.phi_n, "phi_n");
             // Cumulative compaction-flow budget accumulators (see parameters.hpp).
-            bin.read_scalar(var.cf_budget[LED_DRAINED], "compaction_fluid_drained");
-            bin.read_scalar(var.cf_budget[LED_BANDRELAX], "compaction_fluid_bandrelax");
             bin.read_scalar(var.cf_budget[LED_CLAMPED], "compaction_fluid_clamped");
             bin.read_scalar(var.cf_budget[LED_PINNED], "compaction_fluid_pinned");
             bin.read_scalar(var.cf_budget[LED_OUTFLUX], "compaction_fluid_outflux");
-            // Slot 5: the dilatancy source. Slot 6: the advective-volume attribution.
+            // Slot 3: the dilatancy source. Slot 4: the advective-volume attribution.
             bin.read_scalar(var.cf_budget[LED_PLASTIC], "compaction_fluid_plastic");
             bin.read_scalar(var.cf_budget[LED_VOLADV], "compaction_fluid_voladv");
-            // Slot 7: the prescribed conversion source.
+            // Slot 5: the prescribed conversion source.
             bin.read_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
-            // Slots 8 and 9: the clip mass and the raw boundary outflux.
+            // Slots 6 and 7: the clip mass and the raw boundary outflux.
             bin.read_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
             bin.read_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
+            bin.read_scalar(var.cf_budget[LED_PINNED_TOP], "compaction_fluid_pinned_top");
             // Written only while surface_extrusion is on: a restart that turns it on starts these at 0.
             if (param.bc.surface_extrusion && bin.has_array("compaction_fluid_extruded")) {
                 bin.read_scalar(var.cf_melt_extruded, "compaction_fluid_extruded");
@@ -2230,8 +2226,8 @@ int main(int argc, const char* argv[])
                     for (int e = 0; e < var.nelem; ++e) divq_avg[e] = 0.0;
                     for (int s = 0; s < cf_nsub; ++s) {
                         cf_coupled_sweeps(param, var);   // last substep wins
-                        // Transport stages only; the rate-based regularization (band relax, phi
-                        // hyperdiffusion) is dt-scaled and applied once below with the full dt.
+                        // Transport stages only; the once-per-mechanical-step stages (advective-
+                        // volume attribution, band relax) run below with the full dt.
                         update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
                         #ifndef ACC
                         #pragma omp parallel for default(none) shared(var, divq_avg)

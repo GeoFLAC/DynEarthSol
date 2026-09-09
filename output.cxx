@@ -326,7 +326,10 @@ std::uint64_t new_frame_id()
 static const int CF_LINE_MAX = 1024;
 
 // One row of the .compaction log and the '#' header that names its columns. Both grow one column at a
-// time, so a column's name, number format and value cannot come apart.
+// time, so a column's name, number format and value cannot come apart. The same-name-restart
+// rewrite compares the header against the one on disk: a restart that appends rows under a header
+// of another layout gives a log whose widths match and whose columns are mislabelled, so an old
+// header is kept only when it is byte-identical to this one.
 struct CfRow {
     std::string header{"#"}, line;
 };
@@ -355,15 +358,20 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 }
 
 // Compaction-flow budget/diagnostics: one line per output frame -> modelname.compaction.
-// Columns: frame, step, time, dt, nsub, melt_total (sum phi*vol), melt_drained (cumulative
-// surface-erupted melt volume; var.cf_budget[0]), melt_bandrelax, melt_clamped, melt_pinned,
-// melt_outflux (cumulative melt volume removed by boundary-band relaxation, porosity clamps,
-// bottom-phi pin, and net transport outflux respectively; var.cf_budget[1..4]),
+// Columns: frame, step, time, dt, nsub, melt_total (sum phi*vol), melt_clamped, melt_pinned,
+// melt_outflux (cumulative melt volume removed by the porosity clamps, the bottom-phi pin, and net
+// transport outflux respectively; var.cf_budget[0..2]),
 // melt_plastic (cumulative melt CREATED (negative, removed-sign convention) by the plastic
-// dilatancy source under mat.dilatancy_porosity_coeff, Stage C3; var.cf_budget[5]),
+// dilatancy source under mat.dilatancy_porosity_coeff, Stage C3; var.cf_budget[3]),
 // melt_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
 // matrix compaction/dilation that the stiff-matrix transport drops -- attribution only, no
-// phi change; dominates closure in vigorous-drain regimes; var.cf_budget[6]), phi_min/max,
+// phi change; dominates closure in vigorous-drain regimes; var.cf_budget[4]),
+// (two columns have been REMOVED from the front of this row -- melt_drained with the
+// bc.surface_drain_efficiency eruption drain, then melt_bandrelax with the mat.porosity_background_relax sponge --
+// so every budget index here sits two below any pre-removal log or comment. The width happens to
+// be 47 both before and after the second removal, because melt_pinned_top was appended in the
+// same change: the analysis reader therefore reads the '#' header when a log has one and only falls
+// back to the column count when it does not), phi_min/max,
 // pf_min/max [Pa], |P_c|_max [Pa], |div q|_max [1/s],
 // |v_d|_max [m/s], then LIMITER-SATURATION counts (elements currently AT each limiter):
 // n_phi_bound (phi at porosity_min/max), n_dvf_sat (|div(q)*dt| >= compaction_eigenstrain_max, the eigenstrain-
@@ -390,7 +398,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // melt_source (appended after lam_dil_max, NOT next to the other budget columns -- the
 // append-only rule below) = cumulative melt volume CREATED by the prescribed conversion
 // point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
-// convention like melt_plastic (melting accumulates negative); var.cf_budget[7].
+// convention like melt_plastic (melting accumulates negative); var.cf_budget[5].
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -418,15 +426,16 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // melt_outflux_raw + melt_clip (the NMD smoother is conservative); an honest closure uses
 // melt_outflux_raw as the boundary term and melt_clip as its own line -- the pre-split
 // closure was an algebraic identity in divq and could not detect the clip even in principle.
-// var.cf_budget[8] and [9].
+// var.cf_budget[6] and [7].
 // heat_melt_debit = the OTHER SIDE of heat_extruded. The eruption heat credits
 // (erupted melt mass)*L when melt crystallises at the surface; nothing in the compaction-flow system
 // ever debits the latent heat that creating that melt would have absorbed, because the fluid
 // phase has no energy state. This column makes the asymmetry visible:
-//     heat_melt_debit = melt_rho * mat.extrusion_latent_heat * ( -(budget[1]+[2]+[5]+[6]+[7]+[8]) )
-// i.e. the net melt CREATED DURING THE RUN by every non-conservative porosity path -- band
-// relaxation, the porosity clamps, plastic dilatancy, the advective-volume term and the
-// prescribed conversion source (removed-sign convention, so negating gives created-positive;
+//     heat_melt_debit = melt_rho * mat.extrusion_latent_heat * ( -(LED_CLAMPED + LED_VOLADV + LED_SOURCE + LED_CLIP + LED_PINNED_TOP) )
+// i.e. the net melt CREATED DURING THE RUN by every non-conservative porosity path -- the
+// porosity clamps, plastic dilatancy, the advective-volume term, the prescribed conversion
+// source, the div(q) clip and the free-surface phi pin (removed-sign convention, so negating
+// gives created-positive;
 // a net REMOVAL therefore reads negative, the latent heat that freezing would have released and
 // nothing credited).
 // It is a FLOW, deliberately not including the melt the IC placed at t = 0. That stock is also
@@ -434,30 +443,36 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // eruption credit -- but it is a stock, not a flow, and mixing the two makes the column
 // uninterpretable. Read it off the existing columns instead: melt_total on the FIRST row, times
 // melt_rho * extrusion_latent_heat.
-// [8] melt_clip is melt CREATED IN-DOMAIN by the div(q) porosity-bound clip, so it is counted HERE
-// and not in the boundary column: [4] == [9] + [8], and parameters.hpp's own contract is "the
-// honest closure uses [9] with [8] as its own ledger line". Excluded: [0] drained and [9] are
-// REMOVALS through the surface and the boundaries, and [4] would double-count [8].
-// [6] melt_voladv is INCLUDED, on the criterion the column is built on -- melt volume appearing
+// [6] melt_clip is melt CREATED IN-DOMAIN by the div(q) porosity-bound clip, so it is counted HERE
+// and not in the boundary column: [2] == [7] + [6], and parameters.hpp's own contract is "the
+// honest closure uses [7] with [6] as its own ledger line". Excluded: [7] is a REMOVAL through the
+// boundaries, and [2] would double-count [6].
+// [8] melt_pinned_top is INCLUDED here, the OPPOSITE of the bottom pin [1] below, and the asymmetry
+// is the point: the base is a sealed wall, so [1] is exactly what the facet flux could not supply
+// and belongs with the boundary; the top face is an unconditional one-way valve whose whole
+// throughput LED_OUTFLUX_RAW already books, so the pin's overwrite lands afterwards on melt that never crossed
+// anything -- an in-domain fabrication (or deletion), which is what this column measures.
+// [4] melt_voladv is INCLUDED, on the criterion the column is built on -- melt volume appearing
 // with no flux and no absorbed L. compaction_flow.cxx's own Stage 2b header settles it: the transport
 // Dphi/Dt = -div(q) DROPS the -phi*div(v_s) term, so sum(phi*vol) really does change by
 // sum(phi*dvol) with nothing crossing a facet. It is not a reconciliation term for a conserving
 // phi equation; it measures a non-conservation. Nor is it a small correction: 210x the other
-// in-domain slots on cf-basefeed-tiny, and on the two cases where the column is live it largely
-// CANCELS band relaxation -- the sponge injects melt while the matrix compacts -- shrinking the
-// debit 12.2x on extrude-2mat and FLIPPING ITS SIGN on extrude-therm (analysis/examples/179). The
-// pre-settlement column was reporting a fabrication the volume term had already taken back. One
+// in-domain slots on cf-basefeed-tiny. The 12.2x shrink and sign flip measured on the extrude
+// cases (analysis/examples/179) were this term largely CANCELLING the porosity_background_relax sponge,
+// which injected melt while the matrix compacted; that sponge is retired, so the cancellation is
+// gone and only the volume term itself remains -- the magnitude argument stands, the worked
+// numbers describe a configuration that no longer exists. One
 // caveat from Stage 2b: a remesh rebuilds volume_old, so its tick there is meaningless and the
 // cumulative column inherits that.
-// [3] melt_pinned is EXCLUDED from the debit and counted with the BOUNDARY term instead. The
+// [1] melt_pinned is EXCLUDED from the debit and counted with the BOUNDARY term instead. The
 // fix_bottom_porosity pin is a Dirichlet condition on the bottom row -- the same object as a fixed
 // bottom temperature -- so the melt it supplies enters from below the domain and brings its latent
 // inventory with it. Being applied cell-centred rather than as a facet flux changes where the
-// algebra sits, not the provenance. It does not double-count the base Darcy influx in [9]: [9] is
-// the facet divergence and [3] is the override applied to the same cells afterwards, i.e. exactly
+// algebra sits, not the provenance. It does not double-count the base Darcy influx in LED_OUTFLUX_RAW: LED_OUTFLUX_RAW is
+// the facet divergence and LED_PINNED is the override applied to the same cells afterwards, i.e. exactly
 // what the flux failed to supply, so the two SUM to the boundary supply. Measured on the first case
 // that pairs the pin with a live eruption heat (benchmarks-cores/solitary-wave/b2d-geo-ext, 20 kyr):
-// routing [3] here instead of into the debit shifts heat_melt_bnd by +2.46e9 J, -0.15 % of the term.
+// routing LED_PINNED here instead of into the debit shifts heat_melt_bnd by +2.46e9 J, -0.15 % of the term.
 // No cf-t0 case exercises that pairing, so the gate cannot see this.
 // It uses the extrusion's own L so that the
 // two columns are commensurate, which also means both are 0 when the eruption heat is off.
@@ -467,7 +482,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // SCOPE: in-domain porosity creation only. The companion column heat_melt_bnd covers the other
 // flow, melt crossing a boundary.
 // heat_melt_bnd = melt_rho * mat.extrusion_latent_heat
-//                 * ( melt_drained + melt_pinned + melt_outflux_raw - melt_extruded )
+//                 * ( melt_pinned + melt_outflux_raw - melt_extruded )
 // This is the PROVENANCE of the eruption credit, not a second error term -- a distinction worth
 // stating because it is easy to get backwards. Latent heat is conserved as long as every L released
 // was previously absorbed somewhere in the accounted system. Melt imported across a boundary brings
@@ -586,9 +601,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
         // has_bulk_yield: the kernel skips the hf cap on pair elements (the pair clamp
         // supersedes it) -- mirror that here or n_hf_cap over-counts.
-        if (has_plastic && !(param.mat.has_bulk_yield
-                             && cf_pair_owns(param.control.compaction_yp_pair, param.control.compaction_yp_pair_top,
-                                              (*var.is_top_elem)[e]))) {
+        if (has_plastic && !(param.mat.has_bulk_yield && param.control.compaction_yp_pair)) {
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
             const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], sref.rock.elev((*var.coord_e)[e]));
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
@@ -644,13 +657,13 @@ void Output::write_cf_budget(const Variables& var, double dt)
     step_prev_ = var.steps;
 
     // See the column note above: the latent heat never absorbed for the melt this run created.
-    const double melt_created = -(var.cf_budget[LED_BANDRELAX] + var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PLASTIC]
-                                  + var.cf_budget[LED_VOLADV] + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP]);
+    const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PLASTIC] + var.cf_budget[LED_VOLADV]
+                                  + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP] + var.cf_budget[LED_PINNED_TOP]);
     const double heat_melt_debit = cf_rho_f(param) * param.mat.extrusion_latent_heat
                                    * melt_created;
     // The companion boundary term: melt that left or entered without its enthalpy. The extruded
     // share is booked by the eruption credit, so it comes out (see the column note above).
-    const double melt_bnd = var.cf_budget[LED_DRAINED] + var.cf_budget[LED_PINNED] + var.cf_budget[LED_OUTFLUX_RAW]
+    const double melt_bnd = var.cf_budget[LED_PINNED] + var.cf_budget[LED_OUTFLUX_RAW]
                             - var.cf_melt_extruded;
     const double heat_melt_bnd = cf_rho_f(param) * param.mat.extrusion_latent_heat * melt_bnd;
 
@@ -660,9 +673,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "time[s]", 12, 6, var.time);
     cf_real(row, "dt[s]", 12, 4, dt);
     cf_int(row, "nsub", 6, var.cf_nsub);
-    cf_real(row, "melt_total", 14, 8, melt_total);
-    cf_real(row, "melt_drained", 14, 8, var.cf_budget[LED_DRAINED]);
-    cf_real(row, "melt_bandrelax", 14, 8, var.cf_budget[LED_BANDRELAX]);
+    cf_real(row, "led_total", 14, 8, melt_total);
     cf_real(row, "led_clamped", 14, 8, var.cf_budget[LED_CLAMPED]);
     cf_real(row, "led_pinned_base", 14, 8, var.cf_budget[LED_PINNED]);
     cf_real(row, "led_outflux", 14, 8, var.cf_budget[LED_OUTFLUX]);
@@ -702,6 +713,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "heat_melt_debit[J]", 14, 8, heat_melt_debit);
     cf_real(row, "heat_melt_bnd[J]", 14, 8, heat_melt_bnd);
     cf_real(row, "heat_adv[J]", 14, 8, var.cf_heat_adv);
+    cf_real(row, "led_pinned_top", 14, 8, var.cf_budget[LED_PINNED_TOP]);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -722,7 +734,14 @@ void Output::write_cf_budget(const Variables& var, double dt)
                 if (line[std::strlen(line) - 1] != '\n' && !std::feof(r))
                     die(EXIT_INTERNAL_ASSERT, "CF_LINE_MAX is smaller than a .compaction row; raise it");
                 int f_col;
-                if (line[0] == '#' || (std::sscanf(line, "%d", &f_col) == 1 && f_col < start_frame_))
+                if (line[0] == '#') {
+                    // A header from a different layout cannot head rows this build writes.
+                    // Drop everything and let the log restart empty (the original is already
+                    // preserved by rename_to_old_backup below).
+                    if (row.header != line) { kept_lines.clear(); break; }
+                    kept_lines.push_back(line);
+                }
+                else if (std::sscanf(line, "%d", &f_col) == 1 && f_col < start_frame_)
                     kept_lines.push_back(line);
             }
             std::fclose(r);
@@ -736,7 +755,17 @@ void Output::write_cf_budget(const Variables& var, double dt)
     }
 
     std::FILE* f;
-    if (frame == 0) {
+    // Header whenever the log starts EMPTY, not only at frame 0 (a restart at frame > 0 whose
+    // kept-lines rewrite left nothing behind): a headerless log can only be parsed by counting
+    // columns -- which stops being unique the moment a column is removed and another appended in
+    // the same change (the analysis reader).
+    long existing = 0;
+    if (std::FILE* probe = std::fopen(filename.c_str(), "r")) {
+        std::fseek(probe, 0, SEEK_END);
+        existing = std::ftell(probe);
+        std::fclose(probe);
+    }
+    if (frame == 0 || existing <= 0) {
         f = std::fopen(filename.c_str(), "w");
         if (f)
             std::fputs(row.header.c_str(), f);
@@ -1504,8 +1533,6 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // the (1-phi) P_e bias. Bump past 1 if the stored-stress meaning ever changes.
         bin.write_scalar(param_.control.compaction_yp_pair ? 1.0 : 0.0, "compaction_stress_conv");
         // Cumulative budget accumulators: true scalars.
-        bin.write_scalar(var.cf_budget[LED_DRAINED], "compaction_fluid_drained");
-        bin.write_scalar(var.cf_budget[LED_BANDRELAX], "compaction_fluid_bandrelax");
         bin.write_scalar(var.cf_budget[LED_CLAMPED], "compaction_fluid_clamped");
         bin.write_scalar(var.cf_budget[LED_PINNED], "compaction_fluid_pinned");
         bin.write_scalar(var.cf_budget[LED_OUTFLUX], "compaction_fluid_outflux");
@@ -1514,6 +1541,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
         bin.write_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
         bin.write_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
+        bin.write_scalar(var.cf_budget[LED_PINNED_TOP], "compaction_fluid_pinned_top");
         if (param_.bc.surface_extrusion) {
             bin.write_scalar(var.cf_melt_extruded, "compaction_fluid_extruded");
             bin.write_scalar(var.cf_depo_extruded, "compaction_deposit_extruded");

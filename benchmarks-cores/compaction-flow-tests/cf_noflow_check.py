@@ -45,6 +45,11 @@ JSON_MODE = os.environ.get('DES_JSON', '') == '1'
 # 2.5x headroom on the measured value; the spread/qx/phi invariants keep their pins.
 QZ_TOL = float(os.environ.get('DES_QZ_TOL', '1e-4'))
 SPREAD_TOL = float(os.environ.get('DES_SPREAD_TOL', '1e-3'))
+# RATCHET WATCH: qz_spread has risen monotonically across the compaction-flow condensation campaign --
+# 8.313e-4 (pre-hyperdiff) -> 8.369e-4 (post-sponge) -> 8.515e-4 (coeff_smooth removed), i.e.
+# 85% of budget. Unlike QZ_TOL above, this bound carries no margin derivation. If it ever FAILs,
+# check this series first: accumulated tolerance exhaustion and a real regression look identical
+# at the moment of the failure, and only the trend distinguishes them.
 QX_TOL = float(os.environ.get('DES_QX_TOL', '1e-3'))
 PHI_TOL = float(os.environ.get('DES_PHI_TOL', '1e-4'))
 

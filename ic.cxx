@@ -427,11 +427,11 @@ void initial_stress_state(const Param &param, const Variables &var,
 
     // Winkler + melt: ref_pressure is melt-BLIND (option 3 reads rho0[mattype_ref] only), but the
     // base traction it anchors subtracts the LIVE melt-weighted rho_eff (bc.cxx) -- a DC net
-    // UPWARD traction phi*(rho_s - rho_f)*g*L, 1.5 MPa at phi0 = 0.03 over 8 km = 47 m of uplift
-    // against the rho*g spring, driving an accelerating rigid-body rise. Anchor on the ACTUAL
-    // initial overburden. Gated on melt CONTENT, not the compaction-flow flag: rho_eff takes the mixture
-    // branch on (porosity_evolution_option = 3 || porosity > 0), so a frozen-in blob has the same bug.
-    // VALIDITY: a t=0 snapshot. Melt sources, surface_drain_efficiency and porosity_background_relax move
+    // UPWARD traction phi*(rho_s - rho_f)*g*L against the rho*g spring, driving an accelerating
+    // rigid-body rise. Anchor on the ACTUAL initial overburden. Gated on the melt mode
+    // (Param::porosity_is_melt()), not the compaction flow flag: rho_eff takes the mixture
+    // branch there, so a frozen-in blob needs the same anchor.
+    // VALIDITY: a t=0 snapshot. Melt sources and the phi pins move
     // sum(phi*vol) afterwards and the residual grows with that change; re-run, do not restart,
     // to pick it up (compensation_pressure is checkpointed).
     if (param.bc.has_winkler_foundation && param.porosity_is_melt()) {
