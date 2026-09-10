@@ -158,7 +158,7 @@ REJECTED = [
      append("[sim]\nderived_fields = [invariants, heatflux]"), EXIT_CONFIG_VALUE,
      "sim.derived_fields lists 'heatflux'"),
     ("derived-field name with an underscore",
-     append("[sim]\nderived_fields = [heat_flux]"), EXIT_CONFIG_VALUE, "must be a list"),
+     append("[sim]\nderived_fields = [heat_flux]"), EXIT_CONFIG_VALUE, "The names are"),
     ("list of only a comma",
      replace("rho0 = [1]", "rho0 = [,]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("empty bool",

@@ -14,6 +14,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "constants.hpp"
 #include "monitor.hpp"
 #include "barycentric-fn.hpp"
 #include "mpi_simulation.hpp"
@@ -719,6 +720,237 @@ void monitor_write_all_points(const Param& param, const Variables& var, MonitorM
         monitor_write_point_row(param, var, manager.points[i], kind);
 }
 
+
+// ---- on-screen status line ---------------------------------------------------------
+
+enum InfoField {
+    IF_STEP,
+    IF_TIME,
+    IF_DT,
+    IF_VMAX,
+    IF_VMAX_MAX,
+    IF_DT_MIN,
+    IF_MIN_Q,
+    IF_NELEM,
+    IF_NNODE,
+    IF_NREMESH,
+    IF_FRAME,
+    IF_WT,
+    IF_SPS,
+    IF_ETA
+};
+
+// A field whose subsystem is off is dropped with a warning rather than printed as a
+// meaningless constant.
+enum InfoGate {
+    GATE_NONE
+};
+
+struct InfoFieldSpec {
+    const char* name;
+    InfoField   id;
+    InfoGate    gate;
+};
+
+// THE catalog. Adding a screen field = one row here plus one case in emit_field();
+// the help text, the error message and the parser all read this table. The printed key
+// is the catalog name, so a screen line greps by the same string the cfg uses -- except
+// 'step', which prints 'Step' to keep the line's established format.
+const InfoFieldSpec kInfoFields[] = {
+    {"step",       IF_STEP,       GATE_NONE},
+    {"time",       IF_TIME,       GATE_NONE},
+    {"dt",         IF_DT,         GATE_NONE},
+    {"vmax",       IF_VMAX,       GATE_NONE},
+    {"vmax_max",   IF_VMAX_MAX,   GATE_NONE},
+    {"dt_min",     IF_DT_MIN,     GATE_NONE},
+    {"min_q",      IF_MIN_Q,      GATE_NONE},
+    {"nelem",      IF_NELEM,      GATE_NONE},
+    {"nnode",      IF_NNODE,      GATE_NONE},
+    {"nremesh",    IF_NREMESH,    GATE_NONE},
+    {"frame",      IF_FRAME,      GATE_NONE},
+    {"wt",         IF_WT,         GATE_NONE},
+    {"sps",        IF_SPS,        GATE_NONE},
+    {"eta",        IF_ETA,        GATE_NONE},
+};
+const std::size_t kNumInfoFields = std::size(kInfoFields);
+
+// One field's rendered text. The widest today is 24 chars ("dt_compaction = 1.65119e-01 yr");
+// 96 leaves room for a long name plus a %.5e value and a unit, and emit_field dies rather
+// than truncate if a future field outgrows it. The line itself is a std::string, so there
+// is no whole-line bound to keep in step with the catalog.
+const std::size_t kChunkMax = 96;
+
+const char* kLinePrefix = "              ";
+
+// Called from validate_parameters, so a gate may read only values Boost has already bound
+// and notify()'d. Fields filled LATER in validate_parameters (p.mat.rheol_type,
+// p.ic.melt_blob_background_mat, ...) are still unset here -- gate on the cfg string, or
+// move the call.
+bool gate_is_on(InfoGate g, const Param& param)
+{
+    switch (g) {
+    case GATE_NONE: return true;
+    }
+    return true;
+}
+
+const char* gate_reason(InfoGate g)
+{
+    switch (g) {
+    case GATE_NONE: return "";
+    }
+    return "";
+}
+
+// '[a, b, c]' -> tokens, whitespace-insensitive, trailing comma tolerated (the grammar
+// read_numbers() already accepts). '[]' is a legal empty list. Returns 0 on success.
+int read_names(const std::string& str, std::vector<std::string>& out)
+{
+    const std::size_t open = str.find_first_not_of(" \t");
+    const std::size_t close = str.find_last_not_of(" \t");
+    if (open == std::string::npos || str[open] != '[' || str[close] != ']' || close <= open)
+        return 1;
+
+    std::string tok;
+    for (std::size_t i = open + 1; i <= close; ++i) {
+        const char c = str[i];
+        if (c == ',' || i == close) {
+            const std::size_t b = tok.find_first_not_of(" \t");
+            if (b == std::string::npos) {
+                // An empty slot before a ',' is a hole ('[a,,b]', '[,a]'); before the
+                // closing ']' it is the empty list or a trailing comma, both legal.
+                if (c == ',') return 1;
+            } else {
+                out.push_back(tok.substr(b, tok.find_last_not_of(" \t") - b + 1));
+            }
+            tok.clear();
+        } else {
+            tok += c;
+        }
+    }
+    return 0;
+}
+
+double window_wall_seconds(const Variables& var, int64_t now_ns)
+{
+    return (now_ns - var.info_display_window.wall_ns) * 1e-9;
+}
+
+// Nanoseconds until the run's own stopping condition, extrapolating the rate measured over
+// this display window; -1 = cannot say. The time loop stops on EITHER limit, so take the
+// nearer estimate. Honest caveat: this is a linear extrapolation, so under a declining dt
+// it reads optimistic -- it is not an integral of the dt trend. sps, next to it, is exact.
+int64_t window_eta_ns(const Param& param, const Variables& var, int64_t now_ns)
+{
+    const double wall = window_wall_seconds(var, now_ns);
+    if (wall <= 0.0) return -1;
+
+    double best = -1.0;   // seconds
+
+    const double dtime = var.time - var.info_display_window.time;
+    if (param.sim.max_time_in_yr < std::numeric_limits<double>::max() && dtime > 0.0) {
+        const double left = param.sim.max_time_in_yr * YEAR2SEC - var.time;
+        if (left > 0.0) best = left / (dtime / wall);
+    }
+
+    const int dsteps = var.steps - var.info_display_window.step;
+    if (param.sim.max_steps < std::numeric_limits<int>::max() && dsteps > 0) {
+        const double left = param.sim.max_steps - var.steps;
+        if (left > 0.0) {
+            const double e = left / (dsteps / wall);
+            if (best < 0.0 || e < best) best = e;
+        }
+    }
+
+    if (best < 0.0) return -1;
+    // int64_t nanoseconds run out at ~292 yr, and the cast past that is undefined (it
+    // saturates to INT64_MAX on arm64 and wraps to INT64_MIN on x86-64). An eta that long
+    // is reachable here -- max_time_in_yr = 4e5 at a small dt is under 1 step/s -- and
+    // is not worth printing. The negated form also rejects inf and NaN.
+    if (! (best < static_cast<double>(std::numeric_limits<int64_t>::max()) * 1e-9))
+        return -1;
+    return static_cast<int64_t>(best * 1e9);
+}
+
+// The whole line is sampled AFTER the quality check, so on a step that remeshed (a quality
+// failure, or ic.has_initial_remeshing) dt, nelem, nnode and nremesh are the
+// POST-remesh values, while the .info/.compaction row for that frame was written before it. Both
+// are right at their own sampling point; do not read a mismatch there as an error.
+//
+// false = this field skips itself on this line (min_q outside a moving-mesh quality check).
+bool emit_field(char* buf, std::size_t n, InfoField id, const Param& param,
+                const Variables& var, const InfoDisplayContext& ctx, int64_t now_ns)
+{
+    int written = 0;
+    buf[0] = '\0';   // an id with no case below renders empty instead of reading garbage
+    switch (id) {
+    case IF_STEP:
+        written = std::snprintf(buf, n, "Step = %d", var.steps);
+        break;
+    case IF_TIME:
+        written = std::snprintf(buf, n, "time = %.5e yr", var.time / YEAR2SEC);
+        break;
+    case IF_DT:
+        written = std::snprintf(buf, n, "dt = %.5e yr", var.dt / YEAR2SEC);
+        break;
+    case IF_VMAX:
+        written = std::snprintf(buf, n, "vmax = %.5e m/s", var.max_global_vel_mag);
+        break;
+    case IF_VMAX_MAX:
+        written = std::snprintf(buf, n, "vmax_max = %.5e m/s", var.info_display_window.vmax_max);
+        break;
+    case IF_DT_MIN:
+        written = std::snprintf(buf, n, "dt_min = %.5e yr",
+                                var.info_display_window.dt_min / YEAR2SEC);
+        break;
+    case IF_MIN_Q:
+        if (! (param.control.has_moving_mesh && ctx.min_quality < 1.0)) return false;
+        written = std::snprintf(buf, n, "min_q = %.4f", ctx.min_quality);
+        break;
+    case IF_NELEM:
+        written = std::snprintf(buf, n, "nelem = %d", var.nelem);
+        break;
+    case IF_NNODE:
+        written = std::snprintf(buf, n, "nnode = %d", var.nnode);
+        break;
+    case IF_NREMESH:
+        // Counts this PROCESS, not the model history: nremesh is zeroed at startup and
+        // never checkpointed, so a restarted run begins again at 0.
+        written = std::snprintf(buf, n, "nremesh = %d", var.nremesh);
+        break;
+    case IF_FRAME:
+        written = std::snprintf(buf, n, "frame = %d", ctx.frame);
+        break;
+    case IF_WT: {
+        char t[32];
+        format_time_ns(t, sizeof(t), now_ns - var.func_time.start_time);
+        written = std::snprintf(buf, n, "wt = %s", t);
+        break;
+    }
+    case IF_SPS: {
+        const double wall = window_wall_seconds(var, now_ns);
+        if (wall <= 0.0) return false;
+        written = std::snprintf(buf, n, "sps = %.3g step/s",
+                                (var.steps - var.info_display_window.step) / wall);
+        break;
+    }
+    case IF_ETA: {
+        const int64_t eta_ns = window_eta_ns(param, var, now_ns);
+        if (eta_ns < 0) {
+            written = std::snprintf(buf, n, "eta = --:--:--");
+        } else {
+            char t[32];
+            format_time_ns(t, sizeof(t), eta_ns);
+            written = std::snprintf(buf, n, "eta = %s", t);
+        }
+        break;
+    }
+    }
+    if (written < 0 || written >= static_cast<int>(n))
+        die(EXIT_INTERNAL_ASSERT, "a status field overflows kChunkMax; raise it");
+    return true;
+}
+
 } // namespace
 
 void monitor_initialize(const Param& param, Variables& var, const MonitorCheckpoint& saved)
@@ -844,4 +1076,107 @@ void monitor_finalize()
     g_monitor.points.clear();
     g_monitor.last_written_step = std::numeric_limits<int>::min();
     g_monitor.initialized = false;
+}
+
+
+// ---- on-screen status line -----------------------------------------------------------
+
+std::string info_display_catalog()
+{
+    std::string s;
+    for (std::size_t i = 0; i < kNumInfoFields; ++i) {
+        if (i) s += ", ";
+        s += kInfoFields[i].name;
+    }
+    return s;
+}
+
+
+void info_display_parse(const std::string& spec, const Param& param, std::vector<int>& ids)
+{
+    std::vector<std::string> names;
+    if (read_names(spec, names)) {
+        die_error(EXIT_CONFIG_VALUE, "incorrect format for sim.info_display_fields,\n", "       must be "
+                  "'[name, name, ...]' or '[]'");
+    }
+    ids.clear();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        std::size_t f = 0;
+        for (; f < kNumInfoFields; ++f)
+            if (names[i] == kInfoFields[f].name) break;
+        if (f == kNumInfoFields) {
+            die_error(EXIT_CONFIG_VALUE, "sim.info_display_fields: unknown field '", names[i],
+                      "'.\n       Available: ", info_display_catalog());
+        }
+        // In the catalog but its subsystem is off: warn and drop, so one cfg fragment
+        // can be shared between runs that do and do not enable that subsystem.
+        if (! gate_is_on(kInfoFields[f].gate, param)) {
+            std::cerr << "Warning: sim.info_display_fields: '" << names[i]
+                      << "' dropped -- " << gate_reason(kInfoFields[f].gate) << ".\n";
+            continue;
+        }
+        ids.push_back(static_cast<int>(kInfoFields[f].id));
+    }
+}
+
+
+// NOT all at the same resolution. var.dt is current every step, so dt_min is a true
+// per-step extreme. var.max_global_vel_mag is written only
+// by compute_dt, which the main loop calls every slow_updates_interval (10) steps plus once
+// per remesh -- so vmax_max is a max over every tenth step and cannot see a spike shorter
+// than that.
+void info_display_accumulate(Variables& var)
+{
+    InfoDisplayWindow& w = var.info_display_window;
+    if (var.max_global_vel_mag > w.vmax_max) w.vmax_max = var.max_global_vel_mag;
+    if (var.dt < w.dt_min)                   w.dt_min = var.dt;
+}
+
+
+void info_display_window_reset(Variables& var, int64_t now_ns)
+{
+    InfoDisplayWindow& w = var.info_display_window;
+    w.wall_ns = now_ns;
+    w.step = var.steps;
+    w.time = var.time;
+    // Neutral extremes, NOT the closing sample: seeding from the current state would carry
+    // a spike that landed ON a display step into the next window as well, reporting it on
+    // two lines. info_display_line folds the current step in before rendering, so a printed
+    // dt_min is never the DBL_MAX seed.
+    w.vmax_max = 0.0;
+    w.dt_min = std::numeric_limits<double>::max();
+}
+
+
+void info_display_line(const Param& param, Variables& var,
+                       const InfoDisplayContext& ctx)
+{
+    const int64_t now_ns = get_nanoseconds();
+
+    // Fold this step in before rendering. The per-step hook runs before the quality check,
+    // so on a remesh step remesh()'s dt refresh would otherwise be missing here while the
+    // instantaneous dt field already shows it -- and dt_min could print above dt.
+    info_display_accumulate(var);
+
+    // Each field renders into its own buffer, so no field's format can leak into the
+    // next through the stream state.
+    std::string line;
+    bool first = true;
+
+    for (std::size_t i = 0; i < param.sim.info_display_field_ids.size(); ++i) {
+        char chunk[kChunkMax];
+        if (! emit_field(chunk, sizeof(chunk),
+                         static_cast<InfoField>(param.sim.info_display_field_ids[i]),
+                         param, var, ctx, now_ns))
+            continue;
+        if (first) line = kLinePrefix;
+        else       line += ", ";
+        line += chunk;
+        first = false;
+    }
+
+    // Every field skipped itself (or the list is empty): print nothing, not a bare indent.
+    if (! first) std::cout << line << "\n";
+
+    info_display_window_reset(var, now_ns);
 }

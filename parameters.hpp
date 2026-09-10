@@ -161,6 +161,8 @@ struct Sim {
     int hdf5_compression_level;
     int info_display_step_interval;
     bool has_runtime_info_display;
+    std::vector<int> info_display_field_ids;  // sim.info_display_fields resolved to catalog
+                                              // ids by info_display_parse(); print order
     bool is_outputting_averaged_fields;
     bool is_waiting_for_full_window;
     bool is_restarting;
@@ -1105,6 +1107,18 @@ struct SurfaceInfo {
 };
 
 
+// Per-display-window accumulators for the status line (sim.info_display_fields). Reset
+// every time a line prints, so a *_max / *_min field reports the interval that line covers
+// -- not the output frame. Display-only: nothing
+// here is checkpointed, so a restart simply starts a fresh window.
+struct InfoDisplayWindow {
+    int64_t wall_ns = 0;      // wall clock when this window opened
+    int     step = 0;         // var.steps  when this window opened
+    double  time = 0.0;       // var.time   when this window opened
+    double  vmax_max = 0.0;
+    double  dt_min = 0.0;
+};
+
 // Structures for model variables
 //
 class MatProps;
@@ -1170,6 +1184,7 @@ struct Variables {
     int nphasechange;
     int nsurface;
     int info_display_next_step;
+    InfoDisplayWindow info_display_window;
     Time func_time;
     Output *output = nullptr;
 

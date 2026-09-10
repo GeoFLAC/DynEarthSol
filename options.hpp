@@ -115,12 +115,13 @@ inline std::string trim(const std::string &s)
 
 // True if `v` is a list as the old parser read it: "[" elements "]", the elements
 // separated by commas, one trailing comma allowed, "[]" empty. An element is plain
-// text with no brackets, quotes or blanks, so the reader that converts it and the
-// text CLI11 would hand over agree. Anything else, such as "[[1]]", "[\"1\"]",
+// text (letters, digits, + - . _) with no brackets, quotes or blanks, so the reader
+// that converts it and the text CLI11 would hand over agree; a list of names, such as
+// sim.info_display_fields, is read the same way. Anything else, such as "[[1]]", "[\"1\"]",
 // "[1,,2]" or "[1 2]", was an error before and stays one.
 inline bool is_plain_item(const std::string &v)
 {
-    return ! v.empty() && v.find_first_not_of("0123456789+-.abcdefghijklmnopqrstuvwxyz"
+    return ! v.empty() && v.find_first_not_of("0123456789+-._abcdefghijklmnopqrstuvwxyz"
                                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string::npos;
 }
 
@@ -412,7 +413,7 @@ public:
                 if (! detail::is_plain_list(value) &&
                     ! (e->scalar_too && detail::is_plain_item(detail::unquoted(value))))
                     defer("option '" + key + "' must be a list written as '[d0, d1, ...]', "
-                          "each item of letters, digits, '+', '-' and '.'" +
+                          "each item of letters, digits, '+', '-', '.' and '_'" +
                           (e->scalar_too ? ", or one such item" : "") + ", got '" + value + "'");
             }
             else if (! value.empty() && value.front() == '[')

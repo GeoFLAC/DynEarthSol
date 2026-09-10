@@ -1687,6 +1687,10 @@ int main(int argc, const char* argv[])
               << param.sim.info_display_step_interval
               << " steps.\n";
 
+    // Open the first status-line window here, not at process start: the rate that feeds
+    // sps and eta must measure stepping, not initialisation.
+    info_display_window_reset(var, get_nanoseconds());
+
     // A run ends at sim.max_steps or on the first step past sim.max_time_in_yr; with
     // sim.is_waiting_for_full_window, on the first step from there on where a frame may come.
     // A restart from a run's last frame runs no step.
@@ -1890,6 +1894,8 @@ int main(int argc, const char* argv[])
 
         #pragma acc wait
 
+        info_display_accumulate(var);
+
 #ifdef NPROF_DETAIL
         nvtxRangePop();
 #endif
@@ -1932,21 +1938,14 @@ int main(int argc, const char* argv[])
 
             if (var.steps >= var.info_display_next_step) {
                 heat_report.warn(var.steps);
-                int64_t now_ns = get_nanoseconds();
-                std::cout << "              Step = " << var.steps
-                    << ", time = " << std::scientific << std::setprecision(5)
-                    << var.time / YEAR2SEC << " yr"
-                    << ", vmax = " << var.max_global_vel_mag << " m/s";
-                if (param.control.has_moving_mesh && min_quality < 1.0)
-                    std::cout << ", min_q = " << std::fixed << std::setprecision(4) << min_quality;
-                std::cout << ", wt = ";
-                print_time_ns(now_ns - var.func_time.start_time);
-                std::cout << "\n";
+                InfoDisplayContext ctx;
+                ctx.min_quality = min_quality;
+                ctx.frame = var.output->last_frame();
+                info_display_line(param, var, ctx);
 #ifdef HAS_GOSPL_CPP_INTERFACE
                 if (var.gospl_driver != nullptr)
                     var.gospl_driver->print_coupling_summary();
 #endif
-
 
                 var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
             }

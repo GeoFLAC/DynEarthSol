@@ -5,6 +5,7 @@
 #include "exit_codes.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <iostream>
 #include <vector>
 #include <utility>
@@ -397,13 +398,23 @@ private:
     bool exclusive_ = false;
 };
 
-static void print_time_ns(const int64_t duration) {
+// HHH:MM:SS.ffffff, the format of print_time_ns. Needed as a string so
+// the status line can be assembled with snprintf instead of leaking stream state.
+static void format_time_ns(char* buf, size_t n, const int64_t duration) {
     int hours = duration / (int64_t)3600000000000;
     int minutes = (duration % (int64_t)3600000000000) / (int64_t)60000000000;
     double seconds = (duration % (int64_t)60000000000) / 1e9;
-    std::cout << std::setw(3) << std::setfill('0') << hours << ":"
-    << std::setw(2) << std::setfill('0') << minutes << ":"
-    << std::setw(9) << std::fixed << std::setprecision(6) << std::setfill('0') << seconds;
+    std::snprintf(buf, n, "%03d:%02d:%09.6f", hours, minutes, seconds);
+}
+
+static void print_time_ns(const int64_t duration) {
+    char buf[32];
+    format_time_ns(buf, sizeof(buf), duration);
+    std::cout << buf;
+    // Deliberate: messages printed later (the remesh banner among them) set no format of
+    // their own and inherit the stream state left here; dropping it silently re-formats them.
+    // TODO: make those call sites format themselves, then drop this.
+    std::cout << std::fixed << std::setprecision(6) << std::setfill('0');
 }
 
 

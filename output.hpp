@@ -75,6 +75,9 @@ public:
            int start_frame);
     ~Output();
     void write(Variables& var);
+    // Index of the frame file most recently written. write_exact() runs before the time
+    // loop, so this is >= 0 by the time anything can ask.
+    int last_frame() const { return frame - 1; }
     // stage: where in its step the state is, which a restart from this frame resumes.
     void write_exact(Variables& var, CheckpointStage stage=checkpoint_regular);
     void write_exact_error(const Variables& var);

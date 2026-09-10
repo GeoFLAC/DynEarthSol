@@ -11,6 +11,7 @@
 #include "options.hpp"
 #include "parameters.hpp"
 #include "fields.hpp"
+#include "monitor.hpp"
 #include "matprops.hpp"
 #include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
@@ -70,6 +71,19 @@ static void declare_parameters(opt::Registry &cfg,
      *
      */
 
+    // Built from the field table so the help can never drift from the catalog.
+    const std::string info_fields_help =
+        "Which items the on-screen status line shows, and in which order:\n"
+        "  '[name, name, ...]', or '[]' to suppress the line.\n"
+        "Available: " + info_display_catalog() + "\n"
+        "  min_q appears only on a moving-mesh quality check that measured it.\n"
+        "  vmax_max and dt_min cover the interval since the PREVIOUS line,\n"
+        "  not the output frame -- they see spikes an instantaneous field misses. dt_min\n"
+        "  is a true per-step extreme; vmax_max samples only every tenth\n"
+        "  step, because that is how often vmax itself is recomputed.\n"
+        "  eta extrapolates that interval's rate linearly, so it reads optimistic while\n"
+        "  dt is falling; sps, beside it, is exact. '--:--:--' = no estimate.\n";
+
     cfg.add_options()
         ("fluid_source.num_wells", opt::value<int>(&p.bc.num_wells)->default_value(0),
          "Number of vertical rate-controlled wells. Requires control.has_hydraulic_diffusion.")
@@ -122,6 +136,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Print the .manifest's sections on screen at run start, one line each,\n"
          "[build] then [runtime]. On by default: it is the start-of-run report every\n"
          "run printed before this option. The .manifest is written regardless.")
+        ("sim.info_display_fields", opt::list()
+             ->default_value("[step, time, vmax, min_q, wt]"),
+         info_fields_help.c_str())
 
         ("sim.restarting_from_modelname", opt::value<std::string>(&p.sim.restarting_from_modelname),
          "Prefix of the frame files to restart from.")
@@ -2751,6 +2768,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                   << " (must be a multiple of quality_check_step_interval="
                   << q << ")\n";
     }
+
+    info_display_parse(vm.str("sim.info_display_fields"),
+                       p, p.sim.info_display_field_ids);
     if (p.sim.earthquake_output_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "sim.earthquake_output_step_interval must be >= 1.");
     }
