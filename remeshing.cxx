@@ -7422,8 +7422,9 @@ const double REG = 1e-6;
 void apply_stiffness(const Param &param, const Variables &var, const array_t &u,
                      const std::vector<char> &fixed, const array_t &diag, array_t &Ku, elem_cache &tmp)
 {
+    bool cflow = param.control.is_compaction_flow();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, u, tmp)
+    #pragma omp parallel for default(none) shared(var, u, tmp, cflow)
 #endif
     for (int e = 0; e < var.nelem; ++e) {
         double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
@@ -7436,7 +7437,8 @@ void apply_stiffness(const Param &param, const Variables &var, const array_t &u,
         double de[NSTR], s[NSTR];
         elem_strain(var, e, u, de);
         elastic_stress(projection_bulkm(var, e), var.mat->shearm(e), de, s);
-        const double vol = (*var.volume)[e];
+        // update_force weights the solid stress by (1 - phi) under compaction flow.
+        const double vol = (*var.volume)[e] * (cflow ? 1.0 - (*var.porosity)[e] : 1.0);
         ElemCacheAccessor t = tmp[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
 #ifdef THREED
@@ -7470,8 +7472,9 @@ void apply_stiffness(const Param &param, const Variables &var, const array_t &u,
 void stiffness_diagonal(const Param &param, const Variables &var, const std::vector<char> &fixed,
                         array_t &diag, elem_cache &tmp)
 {
+    bool cflow = param.control.is_compaction_flow();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, tmp)
+    #pragma omp parallel for default(none) shared(var, tmp, cflow)
 #endif
     for (int e = 0; e < var.nelem; ++e) {
         double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
@@ -7483,7 +7486,7 @@ void stiffness_diagonal(const Param &param, const Variables &var, const std::vec
         get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
         const double G = var.mat->shearm(e), l2g = projection_bulkm(var, e) + 4. / 3 * G;   // lambda + 2G
-        const double vol = (*var.volume)[e];
+        const double vol = (*var.volume)[e] * (cflow ? 1.0 - (*var.porosity)[e] : 1.0);
         ElemCacheAccessor t = tmp[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const double x2 = shpdx[i] * shpdx[i], y2 = shpdy[i] * shpdy[i], z2 = shpdz[i] * shpdz[i];
@@ -8241,9 +8244,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
     }
 
+
+    // Compaction-flow top pf Dirichlet first: SPR rebuilds fluid_pressure but does not re-pin the surface to
+    // hydrostatic (apply_pf_top_bc runs at the end of evolve_pore_pressure every step), and the
+    // yield return below reads fluid_pressure for its Terzaghi shift.
+    if (param.control.is_compaction_flow())
+        apply_pf_top_bc(param, var, *var.fluid_pressure);
     // The remapped stress must be admissible for the remapped plastic strain before the
     // projection equilibrates it (see return_remapped_stress_to_yield). After restore_side_fields
-    // (the incoming band's plastic strain is zeroed there). Compaction flow only, like the projection.
+    // (the incoming band's plastic strain is zeroed there) and the pf pin above. Compaction flow
+    // only, like the projection.
     if (param.control.is_compaction_flow()) {
         const int n_yield = return_remapped_stress_to_yield(param, var, *var.stress, *var.stressyy, *var.plstrain);
         if (n_yield > 0)
@@ -8257,19 +8267,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // step's update_stress / update_strain_rate (top of the loop) before any compaction-flow routine would
         // restore them, and with has_PT = no that pre-step solve is the only one.
 
-        // (1) Top pf Dirichlet: SPR rebuilds fluid_pressure but does not re-pin the surface to hydrostatic
-        // (apply_pf_top_bc runs at the end of evolve_pore_pressure every step).
-        apply_pf_top_bc(param, var, *var.fluid_pressure);
+        // (1) Top pf Dirichlet: applied above, before the yield return.
 
-        // (2) Top-surface cleanup: div(q) and compaction are interpolated across the remesh
-        // (nn_interpolate_elem_fields), so reset the top-row values to the "surface carries no
-        // compaction source" convention. This is defensive cleanup, NOT re-imposition of a
-        // per-step zeroing -- there is no per-step top-row divq zeroing (that approach was
-        // abandoned: it broke sum(div(q)*vol)=0 and leaked melt; see the compute_divq history
-        // note in compaction_flow.cxx). The interpolated top-row divq cannot inflate the surface: the
-        // first post-remesh update_stress skips the melt eigenstrain dv_fluid = -divq*dt on
-        // top-row elements (!is_top_elem, rheology.cxx), and compute_divq recomputes divq
-        // before evolve_pore_pressure reads it for the pf update.
+        // (2) Top row: div(q) and compaction are interpolated across the remesh; reset them to
+        // the "surface carries no compaction source" convention. Defensive only: no step zeroes
+        // the top-row divq (that breaks sum(div(q)*vol) = 0), update_stress skips the top row's
+        // melt eigenstrain (rheology.cxx), and compute_divq recomputes divq before the pf update.
         #pragma omp parallel for default(none) shared(var)
         for (int ti = 0; ti < var.ntop_elems; ++ti) {
             (*var.divq)[(*var.top_elems)[ti]] = 0.0;

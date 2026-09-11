@@ -3219,17 +3219,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 }
 
 // Post-remesh yield admissibility (remeshing.cxx remesh()): the stress and the plastic strain are
-// remapped by different operators (SPR / NN blend vs the volume-fraction average), so a rebuilt band
-// or surface element can arrive 10-40 % OUTSIDE the yield surface its own remapped plastic strain
-// (cohesion) allows. The first update_stress then returns it in ONE step -- 12-22 MPa per element on
-// the core-complex case, a force shock the stress projection had just removed -- and the whole
-// domain rings for ~1,500 steps (ex. 215). Return every element with a ZERO strain increment through
-// the rheology's own Mohr-Coulomb mapping; an admissible stress passes unchanged (the no-failure
-// branch writes the trial back verbatim), and plastic strain is NOT accumulated (the return is a remap
-// correction, not deformation).
-// Rate-and-state rheologies need the live slip rate for their friction and are left alone. For
-// rh_evp the return is applied unconditionally, where update_stress would let the maxwell branch
-// relax an over-yield stress viscously instead -- both are admissible states.
+// remapped by different operators (SPR / NN blend vs the volume-fraction average), so an element
+// can arrive OUTSIDE its yield surface, and the first update_stress returning it in ONE step is a
+// force shock that rings the domain. Return every element with a ZERO strain increment through the
+// rheology's own Mohr-Coulomb mapping: an admissible stress passes unchanged, plastic strain is NOT
+// accumulated, the compaction flow Terzaghi shift is update_stress's. Rate-and-state rheologies are left
+// alone (their friction needs the live slip rate); rh_evp is returned unconditionally.
 int return_remapped_stress_to_yield(const Param& param, const Variables& var,
                                     tensor_t& stress, double_vec& stressyy, const double_vec& plstrain)
 {
@@ -3248,6 +3243,9 @@ int return_remapped_stress_to_yield(const Param& param, const Variables& var,
         double s[NSTR];
         for (int i = 0; i < NSTR; ++i) s[i] = stress[e][i];
         double syy = var.mat->is_plane_strain ? stressyy[e] : 0.0;
+        const double pf_eff = param.control.is_compaction_flow() ? (*var.fluid_pressure)[e] : 0.0;
+        for (int i = 0; i < NDIMS; ++i) s[i] += pf_eff;
+        if (var.mat->is_plane_strain) syy += pf_eff;
         MatProps::StrengthPiece piece = var.mat->strength_here(e, plstrain[e]);
         // Return on the stored surface: plastic strain is not accumulated here, so the strength
         // stays at pls along the return (no slopes, no end of the piece).
@@ -3273,11 +3271,12 @@ int return_remapped_stress_to_yield(const Param& param, const Variables& var,
             continue;
         }
         if (failure_mode == 0) continue;
+        for (int i = 0; i < NDIMS; ++i) s[i] -= pf_eff;
         double moved = 0.0, mag = 0.0;
         for (int i = 0; i < NSTR; ++i) { moved += (s[i] - stress[e][i]) * (s[i] - stress[e][i]); mag += stress[e][i] * stress[e][i]; }
         if (moved > 1e-12 * mag) ++n_returned;   // count only a > 1 ppm relative change: an element ON the surface re-returns by round-off
         for (int i = 0; i < NSTR; ++i) stress[e][i] = s[i];
-        if (var.mat->is_plane_strain) stressyy[e] = syy;
+        if (var.mat->is_plane_strain) stressyy[e] = syy - pf_eff;
     }
     if (rejected_returns != 0)
         report_rejected_returns(var, rejected_returns, first_rejection, rejection_reasons);

@@ -1894,11 +1894,11 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
         // stress); only CHANGED elements take the SPR nodal average. No Deborah blend --
         // that weight is the solid Maxwell memory, not pf's (tau = S_f*zeta).
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, fluid_pressure, remesh_is_changed)
+        #pragma omp parallel for default(none) shared(param, var, fluid_pressure, contact, remesh_is_changed)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int e = 0; e < var.nelem; ++e) {
-            if ((*remesh_is_changed)[e] == 0) continue;
+            if ((*remesh_is_changed)[e] == 0 || contact[e]) continue;   // contact: NN pf
             ConstConnAccessor conn = (*var.connectivity)[e];
             double s_pf = 0.0;
             #pragma acc loop seq

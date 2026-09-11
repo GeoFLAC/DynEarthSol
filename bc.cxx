@@ -491,8 +491,9 @@ void relax_base_datum(const Param& param, const Variables& var)
     double inv_n = 1.0 / param.bc.datum_relax_steps;   // non-const: named in shared() (gcc-8)
     double zbase = -param.mesh.zlength;
     double band = param.bc.datum_relax_depth > 0 ? param.bc.datum_relax_depth : 3.0 * param.mesh.resolution;   // 0 = auto
+    bool cflow = param.control.is_compaction_flow();
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param, var, coord, dz, vol_before, touched, column, inv_n, zbase, band)
+    #pragma omp parallel default(none) shared(param, var, coord, dz, vol_before, touched, column, inv_n, zbase, band, cflow)
 #endif
     {
 #ifndef ACC
@@ -544,6 +545,7 @@ void relax_base_datum(const Param& param, const Variables& var)
             const double dp = ref_pressure(param, zc) - ref_pressure(param, zc - dzc);
             for (int i = 0; i < NDIMS; ++i) (*var.stress)[e][i] -= dp;
             if (var.mat->is_plane_strain) (*var.stressyy)[e] -= dp;
+            if (cflow) (*var.fluid_pressure)[e] += dp;   // fluid_pressure is compression-positive
         }
     }
 }
