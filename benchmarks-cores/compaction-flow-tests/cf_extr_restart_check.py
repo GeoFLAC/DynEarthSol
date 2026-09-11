@@ -29,10 +29,12 @@ I_CLAMPED, I_PINNED = 6, 7
 I_PLASTIC, I_VOLADV, I_SOURCE = 9, 10, 26
 I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 28, 29, 39
 I_PINNED_TOP = 46
-NCOL = 47                     # .compaction width. CAUTION: this assert is BLIND to a simultaneous
+NCOL = 49                     # .compaction width. CAUTION: this assert is BLIND to a simultaneous
                               # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
                               # -- the width is unchanged and only the NAMES moved. Check the
                               # index table above against the writer, not just this number.
+                              # 47 -> 49: sig_hg_max and n_hg (the NMD held-stress diagnostic)
+                              # were APPENDED, so every index above is unchanged.
 # heat_adv joins the list because its checkpoint chain is new and a
 # write-scope narrower than the read-scope resumes it silently at 0 -- the exact mistake this
 # check exists to catch. It is fed by update_temperature, not the eruption, so it is the

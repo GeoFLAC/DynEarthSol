@@ -571,6 +571,10 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // sum(w*dc/h) and sum(w) with w = the melt volume ABOVE the porosity floor.
     double dc_h_wsum = 0.0, dc_h_wacc = 0.0;
     long n_phi_bound = 0, n_dvf_sat = 0, n_pc_sat = 0, n_hf_cap = 0;
+    // NMD sub-patch penalty (control.nmd_stab_modulus): sigma_hg is force-only, so this column is
+    // the only place it shows. n_hg is the armed element count.
+    double sig_hg_max = 0.0;
+    long n_hg = 0;
     for (int e = 0; e < var.nelem; ++e) {
         const double phi = (*var.porosity)[e];
         const double pf = (*var.fluid_pressure)[e];
@@ -580,6 +584,21 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
         melt_total += phi * vol;
         vap_total  += (*var.cf_phi_vap)[e] * vol;
+
+        // Mirrors the update_force penalty exactly (fields.cxx): the ratio/absolute split and
+        // the dead band must never drift from it.
+        if (param.control.nmd_stab_modulus > 0) {
+            const double ex_hg = std::fabs((*var.vol_drift)[e])
+                               - param.control.nmd_stab_deadband;
+            if (ex_hg > 0) {
+                const double k_hg = (param.control.nmd_stab_modulus < 1.0)
+                    ? param.control.nmd_stab_modulus * var.mat->bulkm(e)
+                    : param.control.nmd_stab_modulus;
+                const double s_hg = k_hg * ex_hg;
+                if (s_hg > sig_hg_max) sig_hg_max = s_hg;
+                ++n_hg;
+            }
+        }
         if (phi < phi_min) phi_min = phi;
         if (phi > phi_max) phi_max = phi;
         if (pf < pf_min) pf_min = pf;
@@ -714,6 +733,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "heat_melt_bnd[J]", 14, 8, heat_melt_bnd);
     cf_real(row, "heat_adv[J]", 14, 8, var.cf_heat_adv);
     cf_real(row, "led_pinned_top", 14, 8, var.cf_budget[LED_PINNED_TOP]);
+    cf_real(row, "nmd_sig_max[Pa]", 14, 8, sig_hg_max);
+    cf_int(row, "nmd_n_armed", 8, n_hg);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the

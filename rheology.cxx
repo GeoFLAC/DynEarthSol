@@ -3247,7 +3247,9 @@ int return_remapped_stress_to_yield(const Param& param, const Variables& var,
         double s[NSTR];
         for (int i = 0; i < NSTR; ++i) s[i] = stress[e][i];
         double syy = var.mat->is_plane_strain ? stressyy[e] : 0.0;
-        const double pf_eff = param.control.is_compaction_flow() ? (*var.fluid_pressure)[e] : 0.0;
+        const bool cf_eff_stress = param.control.is_compaction_flow()
+                                  && !(cf_phi_c(param) > 0.0 && (*var.porosity)[e] <= cf_phi_c(param));
+        const double pf_eff = cf_eff_stress ? var.mat->failure_pressure_coeff(e) * (*var.fluid_pressure)[e] : 0.0;
         for (int i = 0; i < NDIMS; ++i) s[i] += pf_eff;
         if (var.mat->is_plane_strain) syy += pf_eff;
         MatProps::StrengthPiece piece = var.mat->strength_here(e, plstrain[e]);
