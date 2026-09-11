@@ -4602,6 +4602,12 @@ void restore_side_fields(const Param &param, Variables &var,
                 (*var.plstrain)[e] = 0.;
             (*var.delta_plstrain)[e] = 0.;
             if (averages) averages->plastic_strain_rate[e] = 0.;
+            // The NMD drift is derived from vol_ref, so the REFERENCE is what resets: it holds
+            // the intensive ratio here (converted before the interpolation), 1 = V_ref = V_new.
+            // The derived value is zeroed too: the post-remesh update_force (projection target,
+            // has_output_during_remeshing) reads it before the next step re-derives it.
+            (*var.vol_ref)[e] = 1.0;
+            (*var.vol_drift)[e] = 0.;
             for (int d = 0; d < NSTR; ++d)
                 (*var.strain)[e][d] = 0.;
             // radiogenic source of the recorded wall element at this position
@@ -7052,6 +7058,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     for (int e = 0; e < var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (*var.volume_old)[e] - 1.0;
 
+    // NMD reference volume (the V_ref rule, dynearthsol.cxx): extensive, so transfer the
+    // intensive ratio vol_ref/volume and rebuild it after compute_volume, the volume_old idiom.
+    // Discarding V_ref would release the held penalty stress in one step.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e = 0; e < var.nelem; ++e)
+        (*var.vol_ref)[e] /= (*var.volume)[e];
+
     // Superconvergent patch recovery for stress before remeshing -- but only where
     // an element can actually take the SPR average. A rheology with no viscous
     // component never relaxes stress, so its Maxwell time is infinite, De = inf and
@@ -7482,10 +7498,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
     renew(var.plstrain_remesh, *var.plstrain);
 
-    // Reset the NMD sub-patch drift: it measures drift of THIS geometry, which the remesh
-    // just rebuilt (also re-sizes the vector to the new nelem -- no remap by design).
-    delete var.vol_drift;
-    var.vol_drift = new double_vec(var.nelem, 0.0);
+    // The NMD state var.vol_ref crosses the remesh as the intensive ratio (converted above,
+    // rebuilt below): at arrest the penalty force balances its driver, so discarding it
+    // released that whole stress in one step. See doc/dev/nmd-subpatch-stabilization.md.
 
     validate_hydraulic_boundaries(param, var);
     place_sources(param, var, &sources);
@@ -7518,6 +7533,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     for (int e=0; e<var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
 
+    // NMD reference volume: ratio -> volume on the new mesh (see the conversion before the
+    // interpolation).
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e=0; e<var.nelem; ++e)
+        (*var.vol_ref)[e] *= (*var.volume)[e];
     #pragma acc wait
 
     {

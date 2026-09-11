@@ -1266,10 +1266,14 @@ struct Variables {
     // R2 baseline (mark_quiet_required): plstrain minus its growth since the last remesh, so a
     // fossil band stays frozen. Includes the prescribed weak zone (init, restart re-seed).
     double_vec *plstrain_remesh = nullptr;
-    // Accumulated sub-patch volumetric strain since the last remesh,
-    // integral of (element div v - edvoldt). Feeds the control.nmd_stab_modulus
-    // penalty in update_force; reset when remeshing rebuilds the geometry.
+    // Sub-patch volumetric drift, DERIVED every step as ln(V/V_ref) - Pi[ln(V/V_ref)];
+    // feeds the control.nmd_stab_modulus penalty in update_force. Lagged by one step;
+    // re-sized at a remesh by nn_interpolate_elem_fields, which is its only resize --
+    // reallocate_variables does not touch it, so that call must stay unconditional.
     double_vec *vol_drift = nullptr;
+    // The NMD state: the reference volume, checkpointed as "vol ref". It must follow every
+    // non-velocity mesh move (see the NMD drift block in the main loop of dynearthsol.cxx).
+    double_vec *vol_ref = nullptr;
     double_vec *stressyy = nullptr, *dpressure = nullptr, *viscosity = nullptr;
     double_vec *old_mean_stress = nullptr;
     double_vec *ntmp = nullptr;

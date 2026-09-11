@@ -20,10 +20,11 @@ void mpi_select_device();
 // World rank set by the MPI launcher, readable before MPI_Init; 0 if unknown.
 int mpi_launcher_rank();
 enum class MpiOp {
-    State, Temperature, PorePressure, PoreStart, Porosity, FluidStep, ShearHeat, StrainRate, Stress, Force, Velocity,
-    Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, Centroid, SmoothStrainRate, Mass, MassFixedHydraulics, TimeStep,
-    OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceTopography,
-    Remesh, PhaseChange, PrescribedSlip, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
+    State, Temperature, PorePressure, PoreStart, Porosity, FluidStep, ShearHeat, StrainRate, Stress, Force,
+    Velocity, Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, NmdDrift, Centroid, SmoothStrainRate, Mass,
+    MassFixedHydraulics, TimeStep, OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface,
+    SurfaceTopography, Remesh, PhaseChange, PrescribedSlip, Collect, Geometry, Boundary, Sample, Average,
+    Metrics, Report, Stop, Count
 };
 
 // Root keeps the global management/output mesh. Each compute rank, including

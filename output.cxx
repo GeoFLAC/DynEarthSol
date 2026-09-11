@@ -456,10 +456,19 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(*var.pending_plastic_pore_content, "pending plastic pore content");
     }
 
-    // NMD sub-patch drift state (control.nmd_stab_modulus): diagnostics + the Stage-4
-    // acceptance metric. Flag-gated so flag-off outputs stay byte-identical.
-    if (param_.control.nmd_stab_modulus > 0)
+    // NMD sub-patch drift state (control.nmd_stab_modulus): diagnostics and restart state.
+    // Flag-gated so flag-off outputs stay byte-identical.
+    if (param_.control.nmd_stab_modulus > 0) {
         bin.write_cell_array(*var.vol_drift, "vol drift");
+        // The two knobs that PRICE this state. vol_drift is meaningless without them:
+        // restarting with a different modulus or dead band re-prices (or dumps) the held
+        // penalty stress silently. Same flag gate, so flag-off output stays byte-identical.
+        bin.write_scalar(param_.control.nmd_stab_modulus, "nmd_stab_modulus");
+        bin.write_scalar(param_.control.nmd_stab_deadband, "nmd_stab_deadband");
+        // vol_drift above is DERIVED, so V_ref is the state that has to survive a restart
+        // (its rule: the drift block in dynearthsol.cxx).
+        bin.write_cell_array(*var.vol_ref, "vol ref");
+    }
 
     // The step's own values and the window's averages; a restart reads the increment, not this
     // rate. A fatal-error frame of init() may come before the step's dt; its rate is not finite.

@@ -352,6 +352,75 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 }
 
 
+void smooth_elem_field(const Variables &var, double_vec &efield,
+                       double_vec &ntmp, double_vec &etmp)
+{
+    const int mpi_ee = mpi_element_end(var), mpi_ne = mpi_node_end(var);
+    PROFILE_RANGE(__FUNCTION__);
+    // Volume-weighted lump of the element field onto the nodes (same as compute_dvoldt step 1).
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, efield, etmp) firstprivate(mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+    for (int e = 0; e < mpi_ee; ++e)
+        etmp[e] = efield[e] * (*var.volume)[e];
+    mpi_sync(var, etmp, MpiEntity::Element);
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, ntmp, etmp) firstprivate(mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ne)
+    for (int n = 0; n < mpi_ne; ++n) {
+        ntmp[n] = 0.0;
+        const int nsup = var.support.size(n);
+        const int* sup = var.support.patch(n);
+        for (int i = 0; i < nsup; ++i)
+            ntmp[n] += etmp[sup[i]];
+        ntmp[n] /= (*var.volume_n)[n];
+    }
+    mpi_sync(var, ntmp, MpiEntity::Node);
+
+    // Average the nodal values back onto the elements (same as compute_edvoldt), in place.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, efield, ntmp) firstprivate(mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+    for (int e = 0; e < mpi_ee; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double s = 0.0;
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            s += ntmp[conn[i]];
+        efield[e] = s / NODES_PER_ELEM;
+    }
+}
+
+// The NMD drift of the total form, d = ln(V/V_ref) - Pi[ln(V/V_ref)], with Pi = smooth_elem_field
+// (the rules: the drift block in dynearthsol.cxx). smooth_elem_field works in place, so the log
+// is recomputed rather than buffered -- cheaper than another per-element field.
+void update_nmd_drift(const Variables &var, double_vec &vol_drift)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::NmdDrift, var, 0.0)) return;
+#endif
+    const int mpi_ee = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vol_drift) firstprivate(mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+    for (int e = 0; e < mpi_ee; ++e)
+        vol_drift[e] = std::log((*var.volume)[e] / (*var.vol_ref)[e]);
+    smooth_elem_field(var, vol_drift, *var.ntmp, *var.etmp);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vol_drift) firstprivate(mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+    for (int e = 0; e < mpi_ee; ++e)
+        vol_drift[e] = std::log((*var.volume)[e] / (*var.vol_ref)[e]) - vol_drift[e];
+    mpi_sync(var, vol_drift, MpiEntity::Element);
+}
+
+
+
 void smooth_strain_rate(const Variables &var, tensor_t& strain_rate,
                         double_vec &ntmp, double_vec &etmp)
 {

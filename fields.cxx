@@ -96,7 +96,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.plstrain = new double_vec(e);
         var.delta_plstrain = new double_vec(e);
         var.plstrain_remesh = new double_vec(e);
-        var.vol_drift = new double_vec(e, 0.0); // NMD sub-patch volumetric drift since last remesh
+        var.vol_drift = new double_vec(e, 0.0); // NMD sub-patch volumetric drift, cumulative
+        var.vol_ref = new double_vec(e, 0.0);   // NMD reference volume, seeded from volume in init
         var.vel = new array_t(n, 0);
         var.strain = new tensor_t(e, 0);
         var.radiogenic_source = new double_vec(e, 0);
@@ -199,6 +200,9 @@ void reallocate_variables(const Param& param, Variables& var)
     // var.stress and var.stressyy are NOT reallocated here: the NN interpolation
     // already swapped in remapped copies sized to the new mesh, which
     // spr_node_to_elem reads before overwriting with the SPR average.
+
+    // var.vol_drift is NOT reallocated here: NN-remapped by nn_interpolate_elem_fields
+    // (its only resize). Re-adding a reset here releases the held penalty stress.
 
     // Must run AFTER remap_markers(), which deletes and recreates *var.elemmarkers:
     // MatProps binds it by REFERENCE and its constructor seeds the property-mean cache.

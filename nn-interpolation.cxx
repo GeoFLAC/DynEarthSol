@@ -1,6 +1,7 @@
 #include "iostream"
 #include <algorithm>
 #include <memory>
+#include <cmath>
 #include <numeric>
 #include <stdexcept>
 
@@ -528,7 +529,7 @@ namespace {
             delete var.surfinfo.edvacc_surf;
             var.surfinfo.edvacc_surf = new_edvacc_surf;
         } else {
-            const int e = var.nelem;
+            int e = var.nelem;   // named in shared(): non-const for gcc-8 (OpenMP 4.5)
 
             // pore_recovery is rebuilt from pore_dilation at the start of every
             // step (prepare_pore_recovery); reallocate_variables only resizes it.
@@ -620,6 +621,16 @@ namespace {
             double_vec *new_viscosity = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.viscosity, *new_viscosity, e);
 
+            // NMD sub-patch drift: DERIVED from vol_ref every step, so this remap only re-sizes
+            // it (the post-remesh frame shows the averaged value). UNCONDITIONAL: the only resize.
+            double_vec *new_vol_drift = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.vol_drift, *new_vol_drift, e);
+            // The NMD state: V_ref carried as the intensive ratio vol_ref/volume (remeshing.cxx
+            // converts before and rebuilds after), the volume_old idiom -- the penalty force
+            // BALANCES its driver, so discarding it releases that stress in one step (43.7 MPa
+            // measured). Also unconditional: the only thing that re-sizes vol_ref.
+            double_vec *new_vol_ref = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.vol_ref, *new_vol_ref, e);
             delete var.radiogenic_source;
             var.radiogenic_source = new_radiogenic_source;
 
@@ -646,6 +657,12 @@ namespace {
 
             rs.spr_blend_weight = std::move(new_blend_w);
             rs.spr_p_ref_old = std::move(new_p_ref_old);
+
+            delete var.vol_drift;
+            var.vol_drift = new_vol_drift;
+
+            delete var.vol_ref;
+            var.vol_ref = new_vol_ref;
 
             // The averaged fields, as the fields above; the plastic rate, as the plastic
             // increment, is 0 outside the old mesh. The averaged strain rate keeps its copy

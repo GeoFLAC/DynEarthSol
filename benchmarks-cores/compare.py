@@ -81,6 +81,23 @@ def read_data(des, frame):
     stuff.vz = np.array(velocity[:,-1])
     stuff.pls = des.read_field(frame,'plastic strain')
 
+    # NMD sub-patch drift (control.nmd_stab_modulus): flag-gated, and INDEPENDENT of
+    # compaction flow, so it is read outside the block above. It is now carried across a
+    # remesh, i.e. cross-remesh/cross-restart state -- without it a change confined to the
+    # drift transfer compares BIT-EXACT on every other field wherever the penalty is inert
+    # (|drift| under the dead band), which is most of the suite.
+    try:
+        stuff.vdrift = des.read_field(frame, 'vol drift')
+    except KeyError:
+        stuff.vdrift = np.zeros_like(stuff.pls)
+
+    # The melt-change remesh trigger baseline: checkpoint state that no kernel reads while the trigger is
+    # off, so only this row sees a restart that resets it. Zero on a frame without a checkpoint.
+    try:
+        stuff.phi_base = des.read_field(frame, 'phi_excess_remesh')
+    except KeyError:
+        stuff.phi_base = np.zeros_like(stuff.pls)
+
     stress = des.read_field(frame, 'stress')
     stuff.tI = first_invariant(stress)
     stuff.tII = second_invariant(stress)
@@ -168,6 +185,8 @@ def compare(old, new):
             (old.sII,    new.sII,    'Strain II'),
             (old.srI,    new.srI,    'S. rate I'),
             (old.srII,   new.srII,   'S. rate II'),
+            (old.vdrift, new.vdrift, 'NMDvol drift'),
+            (old.phi_base, new.phi_base, 'phi baseline'),
             (old.visc,   new.visc,   'Viscosity'),
             (old.m_x,    new.m_x,    'Marker X'),
             (old.m_z,    new.m_z,    'Marker Z'),

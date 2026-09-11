@@ -2402,12 +2402,47 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
     }
 }
 
+// apply_surface_dh's NMD V_ref bracket for a step that does not move the surface. (V_ref/V)*V
+// is not exact. MPI's idle surface step returns before this call, so an MPI run with NMD keeps
+// V_ref unreseated where a serial run takes this round-off.
+void reseat_top_vol_ref(const Variables& var)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i = 0; i < var.ntop_elems; ++i) {
+        const int e = (*var.top_elems)[i];
+        (*var.vol_ref)[e] /= compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    }
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i = 0; i < var.ntop_elems; ++i) {
+        const int e = (*var.top_elems)[i];
+        (*var.vol_ref)[e] *= compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    }
+}
+
 void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
 {
 #ifndef ACC
     #pragma omp parallel default(none) shared(var, coord)
 #endif
     {
+        // The NMD drift reads GEOMETRY (d = ln(V/V_ref) - Pi[..]), so dh must not enter it:
+        // V_ref absorbs the dh step, the volume_old idiom. Priced, the corner dh fed back
+        // through the diffusion stencil (26 m in 12 kyr, e-fold ~1 kyr). Options 11/101 move
+        // coord upstream of this bracket and stay priced.
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i = 0; i < var.ntop_elems; ++i) {
+            const int e = (*var.top_elems)[i];
+            (*var.vol_ref)[e] /= compute_volume(var.coord->view_const((*var.connectivity)[e]));
+        }
 #ifndef ACC
         #pragma omp for
 #endif
@@ -2419,6 +2454,14 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
             int nt = (*var.surfinfo.top_nodes)[i];
             coord[nt][NDIMS-1] += (*var.surfinfo.dh)[i];
             (*var.surfinfo.dhacc)[nt] += (*var.surfinfo.dh)[i];
+        }
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i = 0; i < var.ntop_elems; ++i) {
+            const int e = (*var.top_elems)[i];
+            (*var.vol_ref)[e] *= compute_volume(var.coord->view_const((*var.connectivity)[e]));
         }
 
         // update edvacc_surf of connected elements
@@ -2462,6 +2505,8 @@ void update_surface_topography(const Param& param, const Variables& var, array_t
 {
     compute_surface_dh(param, var, coord);
     if (param.control.surface_process_option == 0) {
+        // No top node moves, but the NMD V_ref bracket of apply_surface_dh keeps its round-off.
+        reseat_top_vol_ref(var);
         #pragma acc wait
         surfinfo.max_surf_vel = 0;
         return;

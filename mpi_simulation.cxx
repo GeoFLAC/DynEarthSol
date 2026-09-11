@@ -546,6 +546,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Dvoldt);
         OP_NAME(Edvoldt);
         OP_NAME(Nmd);
+        OP_NAME(NmdDrift);
         OP_NAME(Centroid);
         OP_NAME(SmoothStrainRate);
         OP_NAME(Mass);
@@ -1102,6 +1103,7 @@ struct MpiSimulation::Impl {
     Fields surface_element_fields(Variables& var) {
         Fields fields;
         fields.add(var.volume);
+        fields.add(var.vol_ref);
         fields.add(var.plstrain);
         fields.add(var.stress);
         fields.add(var.strain);
@@ -1376,6 +1378,9 @@ struct MpiSimulation::Impl {
             // Every local element, ghosts included: their nodes are all local.
             update_elem_centroid(var, *var.coord_e);
             break;
+        case MpiOp::NmdDrift:
+            update_nmd_drift(var, *var.vol_drift);
+            break;
         case MpiOp::Nmd:
             NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);
             break;
@@ -1441,14 +1446,18 @@ struct MpiSimulation::Impl {
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
-                Fields root_coord, local_coord;
+                Fields root_coord, local_coord, root_ref, local_ref;
                 local_coord.add(local.coord);
+                local_ref.add(local.vol_ref);
                 if (rank == 0) {
                     root_coord.add(master->coord);
+                    root_ref.add(master->vol_ref);
                     AccOffloadScope host(false);
                     update_surface_topography(param, *master, *master->coord, master->surfinfo);
                 }
                 scatter_rows(true, true, root_coord, local_coord);
+                // apply_surface_dh re-seats the NMD V_ref of the top elements it moves.
+                scatter_rows(false, true, root_ref, local_ref);
             } else {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment

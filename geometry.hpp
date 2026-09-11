@@ -210,6 +210,14 @@ void compute_spr_blend_weight(const Param& param, const Variables& var, RemeshSc
 void center_stress_to_ref(const Param& param, const Variables& var,
                           const SurfaceReference& surface, RemeshScratch& rs);
 
+// Nodal-mixed-discretization smoothing of an element-centered scalar field (anti-checkerboard /
+// anti-locking): volume-weighted lump element->node, then average node->element, in place. Same
+// operator as compute_dvoldt+compute_edvoldt / NMD_stress. ntmp (nnode) and etmp (nelem) are scratch.
+void smooth_elem_field(const Variables &var, double_vec &efield,
+                       double_vec &ntmp, double_vec &etmp);
+// The NMD drift of the total form, d = ln(V/V_ref) - smooth(ln(V/V_ref)), into vol_drift.
+void update_nmd_drift(const Variables &var, double_vec &vol_drift);
+
 // Smooth a tensor strain-rate field with the same NMD operator as smooth_elem_field,
 // applied per component. Used on the step right after a remesh (var.just_remeshed).
 void smooth_strain_rate(const Variables &var, tensor_t &strain_rate,

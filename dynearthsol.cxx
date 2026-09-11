@@ -172,6 +172,8 @@ void init(const Param& param, Variables& var)
     #pragma acc wait
 
     *var.volume_old = *var.volume;
+    // Seed of the NMD reference volume V_ref; the rule that moves it: the drift block in main().
+    *var.vol_ref = *var.volume;
     // Must precede apply_vbcs: it is the only writer of edge_vec/edge_slot, which
     // apply_vbcs reads for any node on two boundaries at once.
     create_boundary_normals(param, var, *var.bnormals, var.edge_vec, var.edge_slot);
@@ -749,12 +751,40 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
-        // NMD sub-patch drift (control.nmd_stab_modulus): lagged state, written to the
-        // save frame when the flag is on. Restore for bit-deterministic restart; a frame
-        // without it (older save, or written flag-off) restarts from zero = one
-        // remesh-equivalent reset of the drift clock.
-        if (param.control.nmd_stab_modulus > 0 && bin.has_array("vol drift"))
+        // NMD sub-patch drift (control.nmd_stab_modulus): the lagged derived value, written to
+        // the save frame when the penalty is on. Restored whenever the frame carries it so the
+        // first step is bit-deterministic (the state itself, V_ref, is read after
+        // compute_volume below); the knob check needs it in either case.
+        if (bin.has_array("vol drift")) {
             bin.read_array(*var.vol_drift, "vol drift");
+            // The drift is only meaningful with the knobs that PRICE it. Changing either
+            // across a restart re-prices (or, with the modulus off, dumps) the held penalty
+            // stress in one step. Warn, not die: modulus 0 is the documented way to reproduce
+            // runs without the penalty, and the deadband/modulus ablations need the switch. A
+            // frame without these scalars cannot be checked, so it is assumed unchanged.
+            double k_old = param.control.nmd_stab_modulus;
+            double e0_old = param.control.nmd_stab_deadband;
+            if (bin.has_array("nmd_stab_modulus"))
+                bin.read_scalar(k_old, "nmd_stab_modulus");
+            if (bin.has_array("nmd_stab_deadband"))
+                bin.read_scalar(e0_old, "nmd_stab_deadband");
+            if (k_old != param.control.nmd_stab_modulus ||
+                e0_old != param.control.nmd_stab_deadband) {
+                double dmax = 0.0;
+                for (int e = 0; e < var.nelem; ++e)
+                    dmax = std::max(dmax, std::fabs((*var.vol_drift)[e]));
+                const double e0_min = std::min(e0_old, param.control.nmd_stab_deadband);
+                if (dmax > e0_min)
+                    std::cerr << "Warning: restart changes the NMD penalty knobs against a "
+                              << "live drift state (max|vol_drift| = " << dmax
+                              << " > dead band " << e0_min << "). frame: modulus = " << k_old
+                              << ", deadband = " << e0_old << "; cfg: modulus = "
+                              << param.control.nmd_stab_modulus << ", deadband = "
+                              << param.control.nmd_stab_deadband << ". The held penalty "
+                              << "stress is re-priced in one step -- expect a velocity and "
+                              << "dt transient. Keep both knobs to continue the run faithfully.\n";
+            }
+        }
         // a checkpoint from a run without the damping has none: the mean then starts from vel
         if (var.vel_highpass_mean && bin.has_array("high-pass mean velocity")) {
             bin.read_array(*var.vel_highpass_mean, "high-pass mean velocity");
@@ -1039,6 +1069,23 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    // V_ref is the NMD drift's state (its rule: the drift block in main()); init()'s seed does not
+    // run on a restart. Reseating V_ref to the restart geometry releases the whole held penalty
+    // stress in one step, so a penalty-on frame with "vol drift" but no "vol ref" cannot restart
+    // with the penalty on (set nmd_stab_modulus = 0 to continue it). A frame written with the
+    // penalty off held nothing: the restart geometry is the reference, as init() would seed it.
+    if (param.control.nmd_stab_modulus > 0) {
+        if (bin.has_array("vol ref"))
+            bin.read_array(*var.vol_ref, "vol ref");
+        else if (bin.has_array("vol drift"))
+            die(EXIT_CONFIG, "restart frame carries \"vol drift\" but no \"vol ref\" (a penalty-on "
+                             "frame from before the NMD reference volume existed); it cannot "
+                             "restart with nmd_stab_modulus > 0");
+        else {
+            #pragma acc wait
+            *var.vol_ref = *var.volume;
+        }
+    }
     update_elem_centroid(var, *var.coord_e);
     // Source placement and the legacy inventory check read volumes on the host.
     const bool check_inventory = var.fluid_split && !bin.has_array("pore closure version") &&
@@ -1517,8 +1564,12 @@ int main(int argc, const char* argv[])
         init(param, var);
         var.info_display_next_step = param.sim.info_display_step_interval;
 
-        if (param.ic.isostasy_adjustment_time_in_yr > 0)
+        if (param.ic.isostasy_adjustment_time_in_yr > 0) {
             isostasy_adjustment(param, var);
+            // Re-seat the NMD V_ref on the settled mesh (the rule: the drift block below).
+            #pragma acc wait
+            *var.vol_ref = *var.volume;
+        }
 
         // Option 13: record the inflow walls' columns (detect_side_profile) after mesh and markers
         // exist and before the initial checkpoint. A restart reads the checkpointed ones instead.
@@ -1731,6 +1782,28 @@ int main(int argc, const char* argv[])
         if (!finite_density && param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
 
+        // NMD sub-patch drift (doc/dev/nmd-subpatch-stabilization.md): derived here, once per
+        // real step, from the geometry the previous step left (lagged one step: volume was last
+        // written at its end), BEFORE update_stress reads it through the penalty force.
+        // Computed above the PT/explicit split: PT trials read it through update_force too, and
+        // the geometry it reads does not move inside a PT solve.
+        if (param.control.nmd_stab_modulus > 0) {
+            // TOTAL form: d = ln(V/V_ref) - Pi[ln(V/V_ref)], where Pi is smooth_elem_field --
+            // the SAME element->node->element operator compute_dvoldt/compute_edvoldt apply
+            // to the rate. For a constant-strain simplex dV/dt = V*div(v), so ln(V/V_ref) IS
+            // the integral of trace(strain_rate), without the secular error of integrating it
+            // and evaluated on the CURRENT mesh (Hutter+2000, Joldes+2008 total hourglass
+            // control).
+            // V_ref RULE: reading geometry prices EVERY volume change since V_ref was seated, so
+            // V_ref must follow every non-velocity mesh move: re-seated after the pre-loop
+            // equilibrations, carried through a remesh as the intensive ratio, and scaled by
+            // V_after/V_before at the surface_processes dh (bc.cxx). Left priced, the dh of the
+            // free-surface corner feeds back through the diffusion stencil and grows exponentially.
+            // DEV(open, 2026-09-11): PT-iteration mesh moves (has_PT + has_moving_mesh) are still
+            //   priced: untested (commit "feat(nmd): carry the drift through a remesh; opt-in total drift form").
+            update_nmd_drift(var, *var.vol_drift);
+        }
+
         // Before the mechanics, whose update_stress() reads the eigenstrain, and after
         // refresh_elem_cache(), whose shear moduli the band's moment report reads.
         if (param.source.slip_option != 0)
@@ -1748,21 +1821,6 @@ int main(int argc, const char* argv[])
             }
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
-            // NMD sub-patch drift (doc/dev/nmd-subpatch-stabilization.md): integrate the
-            // volumetric strain the anti-locking correction removes (raw element trace minus
-            // edvoldt) BEFORE update_stress overwrites the element trace in place. Placed here
-            // (not in update_stress) so it advances exactly once per real step, and var.dt is
-            // the same dt update_coordinate will move the mesh by.
-            if (param.control.nmd_stab_modulus > 0) {
-    #ifndef ACC
-                #pragma omp parallel for default(none) shared(param, var)
-    #endif
-                #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-                for (int e = 0; e < var.nelem; ++e) {
-                    (*var.vol_drift)[e] += (trace((*var.strain_rate)[e])
-                                            - (*var.edvoldt)[e]) * var.dt;
-                }
-            }
             if (hydraulic_strain_form(param)) {
                 update_pore_pressure(param, var, *var.ppressure, *var.dppressure,
                     *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
