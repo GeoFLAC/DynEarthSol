@@ -55,4 +55,18 @@ void presubdivide_interface_edges(std::vector<double> &coord, std::vector<int> &
                                   bool verbose);
 #endif
 
+
+#include <vector>
+// fixed[n*NDIMS+d] = 1 where apply_vbcs overwrites the component regardless of its value (the
+// velocity-constrained DOFs). Used at remesh() entry to strip the wall REACTIONS from the
+// pre-remesh residual before it is interpolated: a new free node inside an old wall element
+// would otherwise inherit a share of a ~1e10 N/m reaction and the projection would make it.
+void constrained_dof_mask(const Param &param, const Variables &var, std::vector<char> &fixed);
+
+// control.remesh_stress_projection: after the stress remap of a remesh, add the linear-elastic
+// stress increment that returns the nodal force to r_target (the PRE-remesh residual carried
+// to the new mesh). Both residuals must be the UNDAMPED force (damping_option = 0): FLAC damping
+// is nonlinear in the force. Expects var.force to hold that force of the remapped stress on entry.
+void project_stress_to_equilibrium(const Param &param, Variables &var, const array_t &r_target);
+
 #endif

@@ -185,7 +185,15 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.dpressure, e, 0);
     renew(var.ref_pressure_e, e, 0);
     renew(var.viscosity, e,param.mat.visc_max);
-    renew(var.force, n, 0);
+
+    // control.remesh_stress_projection: barycentric_node_interpolation already sized force to
+    // n and filled it with the projection's target -- keep it.
+    if (param.control.remesh_stress_projection) {
+        if ((int)var.force->size() != n)
+            die(EXIT_INTERNAL_ASSERT, "remesh_stress_projection: var.force not resized by the nodal interpolation");
+    } else {
+        renew(var.force, n, 0);
+    }
 
     renew(var.force_residual, n, 0);
     if (param.control.has_PT) var.PT_force_residual_valid = false;

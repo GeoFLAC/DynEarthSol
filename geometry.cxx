@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <climits>
 #include <cmath>
+#include <vector>
 #include <limits>
 #include <iostream>
 #include <map>
@@ -1795,6 +1796,26 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
         }
     }
 
+    // Material contacts: the one-ring patch fit smears the P_e step across a contact (pf is
+    // continuous there, so P_e is the casualty). An element node-adjacent to another dominant
+    // material keeps its NN stress and pf. Needs the NEW mesh's elemmarkers and support:
+    // remap_markers and create_support precede this call. Single-material meshes: no contact.
+    std::vector<char> contact(var.nelem, 0);
+    {
+        std::vector<int> dom(var.nelem, 0);
+        for (int e = 0; e < var.nelem; ++e)
+            for (int m = 1; m < param.mat.nmat; ++m)
+                if ((*var.elemmarkers)[e][m] > (*var.elemmarkers)[e][dom[e]]) dom[e] = m;
+        for (int e = 0; e < var.nelem; ++e) {
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            for (int k = 0; k < NODES_PER_ELEM && !contact[e]; ++k) {
+                const int npatch = var.support.size(conn[k]);
+                const int *patch = var.support.patch(conn[k]);
+                for (int j = 0; j < npatch; ++j)
+                    if (dom[patch[j]] != dom[e]) { contact[e] = 1; break; }
+            }
+        }
+    }
     // Untouched elements (STRICTLY is_changed == 0: -1 = ACM-failed nearest-copy
     // is NOT an identity map) keep the pre-remesh stress verbatim (bit-exact), the
     // same treatment every other element field gets from inject_field; the remaining
@@ -1803,7 +1824,7 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
     // Runs after the surface fallback: where the fallback restored the NN stress
     // the blend is a no-op, never making a surface element less compressive again.
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn, \
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn, contact, \
             remesh_is_changed, spr_blend_weight)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
@@ -1817,7 +1838,7 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
                 (*stressyy)[e] = stressyy_nn[e];
         }
         else {
-            const double w = (*spr_blend_weight)[e];
+            const double w = contact[e] ? 1.0 : (*spr_blend_weight)[e];
             for (int d = 0; d < NSTR; ++d)
                 s[d] = w * s_nn[d] + (1.0 - w) * s[d];
             if (stressyy)

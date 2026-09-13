@@ -1440,6 +1440,7 @@ constexpr int NODE_RULE_CODES = 6;
 struct FreezeCounts {
     int n_r1_free  = 0;               // R1 repair: low-quality / tiny
     int n_r4_free  = 0;               // R4 side strip
+    int n_r2_nmd_held = 0;            // R2 suppressed: element carries the NMD arrest core
     int n_r5_free  = 0;               // R5 size recovery (fossil-fine / oversized)
     // Movable-NODE attribution by node_rule (R3 grades nodes, not elements, so it only shows here).
     int n_mv[NODE_RULE_CODES] = {};
@@ -1451,6 +1452,7 @@ struct FreezeMask {
     std::vector<char> node_movable;
     std::vector<char> node_rule;      // first rule that made the node movable (compute_active_mask)
     std::vector<char> elem_grade;     // ElemGrade
+    std::vector<char> nmd_held;       // 1 = carries the NMD arrest core: R2 and R5 leave it alone
     FreezeCounts counts;
 };
 
@@ -1505,6 +1507,22 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
     const double repair_vol = refine_floors(param.mesh).smallest_vol
                               * param.mesh.mmg_remesh_defensive_tiny_ratio;
     const double pls_thr = param.mesh.mmg_remesh_active_plstrain;
+    // control.nmd_stab_modulus: R2 must not SPLIT, and R5 must not free, an element carrying
+    // the arrest core of the held penalty: a split hands both children the parent's V_ref/V ratio,
+    // so each restarts at the parent's raw drift ln(V/V_ref), and two sub-patch modes cannot keep
+    // one arrest. Core = priced excess above half the peak AND
+    // above the dead band e0 (the resolved-transient noise scale, so a run whose drift barely
+    // clears e0 holds nothing). R1 and R8 still win; a held element beside an R1-freed neighbour
+    // is a hinge MMG may still split (limitation).
+    // DEV(provisional, 2026-09-13): the 0.5 rests on one case, where the ratcheting elements
+    //   sat at 93% of the peak and 15 of 5223 qualified (analysis/examples/207).
+    double nmd_core = -1.0;
+    if (param.control.nmd_stab_modulus > 0) {
+        double peak = 0.0;
+        for (int e = 0; e < nelem; ++e)
+            peak = std::max(peak, std::fabs((*var.vol_drift)[e]) - param.control.nmd_stab_deadband);
+        nmd_core = std::max(0.5 * peak, param.control.nmd_stab_deadband);
+    }
 
     // Marker-material bitmask per element (mattypes >= 63 share the top bit): two elements
     // are disjoint bodies iff the masks do not intersect; a markerless element counts as disjoint.
@@ -1524,7 +1542,13 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
 #endif
         const bool low_q = q < q_thr;
         const bool tiny  = (*var.volume)[e] < repair_vol;
-        const bool refine = ((*var.plstrain)[e] - (*var.plstrain_remesh)[e]) > pls_thr;
+        const bool grew = ((*var.plstrain)[e] - (*var.plstrain_remesh)[e]) > pls_thr;
+        // TODO: R2 keys on the plastic strain gained since the last remesh, not on its rate.
+        const bool core = nmd_core > 0.0 &&
+                          (std::fabs((*var.vol_drift)[e]) - param.control.nmd_stab_deadband) > nmd_core;
+        m.nmd_held[e] = core;
+        if (grew && core && !(low_q || tiny)) ++m.counts.n_r2_nmd_held;
+        const bool refine = grew && !core;
         // Distortion can require node motion. SPLIT alone can leave those nodes
         // pinned and push the repair to the quality gate's wider unfreeze.
         m.elem_grade[e] = (low_q || tiny) ? ELEM_FREE
@@ -1903,6 +1927,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
     int n_freed = 0, n_oversized = 0, n_top_skipped = 0, n_mat_skipped = 0, n_fixed_skipped = 0;
     for (int e = 0; e < nelem; ++e) {
         if (m.elem_grade[e] == ELEM_SPLIT) continue;   // R2 growing band: nodes stay pinned
+        if (m.nmd_held[e]) continue;                    // NMD arrest core: neither coarsen nor split
         ConstConnAccessor conn = connectivity[e];
         double ach = achievable[conn[0]], tgt = target_raw[conn[0]];
         for (int i = 1; i < NODES_PER_ELEM; ++i) {
@@ -1947,6 +1972,7 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     m.node_movable.assign(nnode, 0);
     m.node_rule.assign(nnode, 0);
     m.elem_grade.assign(nelem, ELEM_FROZEN);
+    m.nmd_held.assign(nelem, 0);
 
     rule_repair_and_refine(param, var, coord, connectivity, nelem, m);   // R1 + R2
 
@@ -2145,9 +2171,11 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
         if (extra_free)  { std::cout << sep << extra_free << " " << extra_label; }
         std::cout << note << ".\n";
     }
-    if (n_split)
-        std::cout << "      [freeze]   split: " << n_split
-                  << " R2 plastic-strain growth (refined in place, nodes pinned).\n";
+    if (n_split) {
+        std::cout << "      [freeze]   split: " << n_split << " R2 plastic-strain growth";
+        if (c.n_r2_nmd_held) std::cout << ", " << c.n_r2_nmd_held << " R2 held (NMD arrest core)";
+        std::cout << " (refined in place, nodes pinned).\n";
+    }
     const int n_movable = mnode - n_req_node;
     if (n_movable) {
         std::cout << "      [freeze]   nodes: " << n_movable << "/" << mnode << " movable --";
@@ -6970,6 +6998,308 @@ static void center_averaged_stress(const Variables &var, const RemeshScratch &rs
         for (int d = 0; d < NDIMS; ++d) stress[e][d] += p_ref[e];
 }
 
+// ---------------------------------------------------------------------------------------
+// control.remesh_stress_projection: after the stress remap, add the linear-elastic stress
+// increment that returns the new mesh's nodal force above its reference state to the
+// pre-remesh one, so the remap injects no force shock and a stress at its reference stays
+// there. Design and measurements: doc/dev/remesh-stress-projection.md.
+// ---------------------------------------------------------------------------------------
+namespace {
+
+// Linear-elastic strain of the nodal field u on element e (update_strain_rate's convention).
+void elem_strain(const Variables &var, int e, const array_t &u, double *de)
+{
+    double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+#ifdef THREED
+    double shpdy[NODES_PER_ELEM];
+    get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
+#else
+    get_local_shape_fn(var, e, shpdx, shpdz);
+#endif
+    ConstArrayIndirectAccessor v = u.view_const((*var.connectivity)[e]);
+    for (int i = 0; i < NSTR; ++i) de[i] = 0.0;
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+#ifdef THREED
+        de[0] += v[i][0] * shpdx[i];
+        de[1] += v[i][1] * shpdy[i];
+        de[2] += v[i][2] * shpdz[i];
+        de[3] += 0.5 * (v[i][0] * shpdy[i] + v[i][1] * shpdx[i]);
+        de[4] += 0.5 * (v[i][0] * shpdz[i] + v[i][2] * shpdx[i]);
+        de[5] += 0.5 * (v[i][1] * shpdz[i] + v[i][2] * shpdy[i]);
+#else
+        de[0] += v[i][0] * shpdx[i];
+        de[1] += v[i][1] * shpdz[i];
+        de[2] += 0.5 * (v[i][0] * shpdz[i] + v[i][1] * shpdx[i]);
+#endif
+    }
+}
+
+// sigma = C : de with the same isotropic law as rheology.cxx elastic().
+void elastic_stress(double bulkm, double shearm, const double *de, double *s)
+{
+    const double lambda = bulkm - 2. / 3 * shearm;
+    double tr = 0.0;
+    for (int i = 0; i < NDIMS; ++i) tr += de[i];
+    for (int i = 0; i < NDIMS; ++i) s[i] = 2 * shearm * de[i] + lambda * tr;
+    for (int i = NDIMS; i < NSTR; ++i) s[i] = 2 * shearm * de[i];
+}
+
+// Ku = the elastic internal force of u with update_force's sign flipped (force -= B^T sigma V):
+// exactly the force change a stress increment C:eps(u) produces, since the projection moves
+// stress, not nodes (so no traction term belongs here). K is symmetric positive SEMI-definite --
+// a rigid u strains nothing -- so a relative diagonal regularization REG makes it definite; the
+// rigid component of the solution then carries no stress. REG << remesh_projection_tol (1e-4)
+// keeps the regularization bias below the solve tolerance. Constrained DOFs are zeroed.
+const double REG = 1e-6;
+
+void apply_stiffness(const Param &param, const Variables &var, const array_t &u,
+                     const std::vector<char> &fixed, const array_t &diag, array_t &Ku, elem_cache &tmp)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, u, tmp)
+#endif
+    for (int e = 0; e < var.nelem; ++e) {
+        double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+#ifdef THREED
+        double shpdy[NODES_PER_ELEM];
+        get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
+#else
+        get_local_shape_fn(var, e, shpdx, shpdz);
+#endif
+        double de[NSTR], s[NSTR];
+        elem_strain(var, e, u, de);
+        elastic_stress(var.mat->bulkm(e), var.mat->shearm(e), de, s);
+        const double vol = (*var.volume)[e];
+        ElemCacheAccessor t = tmp[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+#ifdef THREED
+            t[i] = (s[0] * shpdx[i] + s[3] * shpdy[i] + s[4] * shpdz[i]) * vol;
+            t[i + NODES_PER_ELEM] = (s[3] * shpdx[i] + s[1] * shpdy[i] + s[5] * shpdz[i]) * vol;
+            t[i + NODES_PER_ELEM * 2] = (s[4] * shpdx[i] + s[5] * shpdy[i] + s[2] * shpdz[i]) * vol;
+#else
+            t[i] = (s[0] * shpdx[i] + s[2] * shpdz[i]) * vol;
+            t[i + NODES_PER_ELEM] = (s[2] * shpdx[i] + s[1] * shpdz[i]) * vol;
+#endif
+        }
+    }
+    double reg = REG;   // named in shared(): non-const for gcc-8 (OpenMP 4.5)
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, tmp, Ku, fixed, diag, u, reg)
+#endif
+    for (int n = 0; n < var.nnode; ++n) {
+        const int npatch = var.support.size(n);
+        const int *patch = var.support.patch(n);
+        const int *lpatch = var.support.local(n);
+        for (int j = 0; j < NDIMS; ++j) {
+            double acc = 0.0;
+            for (int k = 0; k < npatch; ++k)
+                acc += tmp[patch[k]][lpatch[k] + NODES_PER_ELEM * j];
+            Ku[n][j] = fixed[n * NDIMS + j] ? 0.0 : acc + reg * diag[n][j] * u[n][j];
+        }
+    }
+}
+
+// Jacobi preconditioner: diag(K_el), same assembly; the caller adds the REG share.
+void stiffness_diagonal(const Param &param, const Variables &var, const std::vector<char> &fixed,
+                        array_t &diag, elem_cache &tmp)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, tmp)
+#endif
+    for (int e = 0; e < var.nelem; ++e) {
+        double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+#ifdef THREED
+        double shpdy[NODES_PER_ELEM];
+        get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
+#else
+        double shpdy[NODES_PER_ELEM] = {0};
+        get_local_shape_fn(var, e, shpdx, shpdz);
+#endif
+        const double G = var.mat->shearm(e), l2g = var.mat->bulkm(e) + 4. / 3 * G;   // lambda + 2G
+        const double vol = (*var.volume)[e];
+        ElemCacheAccessor t = tmp[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const double x2 = shpdx[i] * shpdx[i], y2 = shpdy[i] * shpdy[i], z2 = shpdz[i] * shpdz[i];
+            t[i] = (l2g * x2 + G * (y2 + z2)) * vol;
+#ifdef THREED
+            t[i + NODES_PER_ELEM] = (l2g * y2 + G * (x2 + z2)) * vol;
+            t[i + NODES_PER_ELEM * 2] = (l2g * z2 + G * (x2 + y2)) * vol;
+#else
+            t[i + NODES_PER_ELEM] = (l2g * z2 + G * x2) * vol;
+#endif
+        }
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        const int npatch = var.support.size(n);
+        const int *patch = var.support.patch(n);
+        const int *lpatch = var.support.local(n);
+        for (int j = 0; j < NDIMS; ++j) {
+            double acc = 0.0;
+            for (int k = 0; k < npatch; ++k) acc += tmp[patch[k]][lpatch[k] + NODES_PER_ELEM * j];
+            diag[n][j] = fixed[n * NDIMS + j] ? 1.0 : acc;
+        }
+    }
+}
+
+double dot(const array_t &a, const array_t &b, int nn)
+{
+    double s = 0.0;
+    for (int n = 0; n < nn; ++n)
+        for (int j = 0; j < NDIMS; ++j) s += a[n][j] * b[n][j];
+    return s;
+}
+
+// The nodal force that the reference state balances on the current mesh: B*sigma_ref plus the
+// terms that scale with gravity (body force, water load, Winkler and side-wall support), i.e.
+// F(sigma_ref) - F_{g=0}(0). update_force is affine in the stress and every gravity term is
+// proportional to control.gravity (apply_stress_bcs returns at g = 0), so the terms that do not
+// read the stress or gravity (NMD penalty, -phi*Pf, sigma_c, Neumann loads) cancel and stay in the
+// projection. The elastic foundation (bc.has_elastic_foundation, not a gravity term) sits behind the
+// same gravity test in apply_stress_bcs, so it is removed too and its jump is not projected.
+// sigma_ref is the stress the remap centres on: -p_ref on the normal components, no
+// shear; with rs (new mesh) an untouched element keeps the old reference, as restore_stress_from_ref
+// does. The projection removes this force on the old mesh and adds it on the new one: it projects
+// only the stress above the reference, and a stress at its reference stays there
+// (check_topo_ref_pressure.py, remesh cases).
+void reference_force(const Param &param, Variables &var, const RemeshScratch *rs, array_t &out)
+{
+    // The remap also centres on the excess pore load, but only under hydraulic diffusion, which
+    // the projection refuses (remesh()).
+    assert(!param.control.has_hydraulic_diffusion);
+    assert(!rs || (rs->remesh_is_changed && rs->spr_p_ref_old));
+    SurfaceReference surface;
+    surface.build(param, var);
+    // Heap, like var.stress: update_force reads it inside an OpenACC kernel.
+    auto ref = std::make_unique<tensor_t>(var.nelem, 0);
+    auto zero = std::make_unique<tensor_t>(var.nelem, 0);
+    for (int e = 0; e < var.nelem; ++e) {
+        double p_ref;
+        if (rs && (*rs->remesh_is_changed)[e] == 0) {
+            p_ref = (*rs->spr_p_ref_old)[e];
+        } else {
+            const ConstConnAccessor conn = (*var.connectivity)[e];
+            double c[NDIMS] = {0.0};
+            for (int k = 0; k < NODES_PER_ELEM; ++k)
+                for (int d = 0; d < NDIMS; ++d) c[d] += (*var.coord)[conn[k]][d] / NODES_PER_ELEM;
+            p_ref = surface.pressure(param, c);
+        }
+        for (int d = 0; d < NDIMS; ++d) (*ref)[e][d] = -p_ref;
+    }
+    Param param_undamped = param;
+    param_undamped.control.damping_option = 0;
+    Param param_weightless = param_undamped;
+    param_weightless.control.gravity = 0;
+    array_t f0(var.nnode);
+    tensor_t *stress = var.stress;   // update_force reads var.stress
+    var.stress = ref.get();
+    update_force(param_undamped, var, out, *var.force_residual, *var.tmp_result);
+    var.stress = zero.get();
+    update_force(param_weightless, var, f0, *var.force_residual, *var.tmp_result);
+    var.stress = stress;
+    for (int n = 0; n < var.nnode; ++n)
+        for (int d = 0; d < NDIMS; ++d) out[n][d] -= f0[n][d];
+}
+
+} // anonymous namespace
+
+
+void constrained_dof_mask(const Param &param, const Variables &var, std::vector<char> &fixed)
+{
+    // Whatever apply_vbcs overwrites regardless of the input value. Exact for the axis-aligned
+    // boundaries; a slanted boundary (iboundn*) constrains a linear combination and the bottom
+    // shear zone scales a component -- neither is a constant the probe can see, so both are
+    // refused rather than mis-masked.
+    for (int i = iboundn0; i <= iboundn3; ++i)
+        if (var.bfacets[i] && !var.bfacets[i]->empty())
+            die(EXIT_CONFIG, "remesh_stress_projection: slanted (iboundn*) boundaries are not supported");
+    if (param.bc.bottom_shear_zone_thickness > 0)
+        die(EXIT_CONFIG, "remesh_stress_projection: bottom_shear_zone_thickness > 0 is not supported");
+    const int nn = var.nnode;
+    fixed.assign(nn * NDIMS, 0);
+    array_t p1(nn, 1.0), p2(nn, 2.0);
+    apply_vbcs(param, var, p1);
+    apply_vbcs(param, var, p2);
+    for (int n = 0; n < nn; ++n)
+        for (int j = 0; j < NDIMS; ++j)
+            fixed[n * NDIMS + j] = (p1[n][j] == p2[n][j]);
+}
+
+
+void project_stress_to_equilibrium(const Param &param, Variables &var, const array_t &r_target)
+{
+    const int nn = var.nnode;
+    #pragma acc wait
+
+    std::vector<char> fixed;
+    constrained_dof_mask(param, var, fixed);
+
+    // rhs = r_post - r_target: the force the remap created. K u = rhs, then sigma += C:eps(u).
+    array_t rhs(nn, 0.0), u(nn, 0.0), r(nn, 0.0), z(nn, 0.0), p(nn, 0.0), Ap(nn, 0.0), diag(nn, 1.0);
+    for (int n = 0; n < nn; ++n)
+        for (int j = 0; j < NDIMS; ++j)
+            rhs[n][j] = fixed[n * NDIMS + j] ? 0.0 : (*var.force)[n][j] - r_target[n][j];
+    elem_cache &tmp = *var.tmp_result;
+    stiffness_diagonal(param, var, fixed, diag, tmp);
+    for (int n = 0; n < nn; ++n)
+        for (int j = 0; j < NDIMS; ++j) {
+            if (!(diag[n][j] > 0.0))
+                die(EXIT_INTERNAL_ASSERT, "remesh_stress_projection: non-positive stiffness diagonal");
+        }
+
+    // Jacobi-preconditioned conjugate gradients.
+    const double rhs_norm = std::sqrt(dot(rhs, rhs, nn));
+    for (int n = 0; n < nn; ++n)
+        for (int j = 0; j < NDIMS; ++j) { r[n][j] = rhs[n][j]; z[n][j] = r[n][j] / ((1.0 + REG) * diag[n][j]); p[n][j] = z[n][j]; }
+    double rz = dot(r, z, nn), rnorm = rhs_norm;
+    int it = 0;
+    if (rhs_norm > 0.0) {
+        for (it = 1; it <= param.control.remesh_projection_max_iter; ++it) {
+            apply_stiffness(param, var, p, fixed, diag, Ap, tmp);
+            const double alpha = rz / dot(p, Ap, nn);
+            for (int n = 0; n < nn; ++n)
+                for (int j = 0; j < NDIMS; ++j) { u[n][j] += alpha * p[n][j]; r[n][j] -= alpha * Ap[n][j]; }
+            rnorm = std::sqrt(dot(r, r, nn));
+            if (rnorm <= param.control.remesh_projection_tol * rhs_norm) break;
+            for (int n = 0; n < nn; ++n)
+                for (int j = 0; j < NDIMS; ++j) z[n][j] = r[n][j] / ((1.0 + REG) * diag[n][j]);
+            const double rz_new = dot(r, z, nn), beta = rz_new / rz;
+            rz = rz_new;
+            for (int n = 0; n < nn; ++n)
+                for (int j = 0; j < NDIMS; ++j) p[n][j] = z[n][j] + beta * p[n][j];
+        }
+    }
+    if (rnorm > param.control.remesh_projection_tol * rhs_norm)
+        std::cerr << "Warning: remesh_stress_projection did not converge: |r|/|rhs| = "
+                  << rnorm / rhs_norm << " after " << param.control.remesh_projection_max_iter
+                  << " iterations; applying the partial correction.\n";
+
+    // sigma += C : eps(u); plane strain carries sigma_yy = lambda tr(eps) alongside.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var, u)
+#endif
+    for (int e = 0; e < var.nelem; ++e) {
+        double de[NSTR], s[NSTR];
+        elem_strain(var, e, u, de);
+        const double bulkm = var.mat->bulkm(e), shearm = var.mat->shearm(e);
+        elastic_stress(bulkm, shearm, de, s);
+        for (int i = 0; i < NSTR; ++i) (*var.stress)[e][i] += s[i];
+        if (param.mat.is_plane_strain) {
+            double tr = 0.0;
+            for (int i = 0; i < NDIMS; ++i) tr += de[i];
+            (*var.stressyy)[e] += (bulkm - 2. / 3 * shearm) * tr;
+        }
+    }
+    // The component sums of rhs: along a FREE rigid translation (e.g. z with both walls
+    // velocity-pinned in x) they are an external-load change no stress field can absorb and
+    // sit in the regularized rigid mode; along a constrained direction they are projectable.
+    double net[NDIMS] = {0.0};
+    for (int n = 0; n < nn; ++n)
+        for (int j = 0; j < NDIMS; ++j) net[j] += rhs[n][j];
+    std::cout << "    Stress projection: |r_post - r_pre| " << rhs_norm << " -> " << rnorm
+              << " (" << it << " PCG iterations, " << fixed.size() << " DOFs); component sums";
+    for (int j = 0; j < NDIMS; ++j) std::cout << " " << net[j];
+    std::cout << "\n";
+}
 
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
@@ -6996,6 +7326,32 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
+
+    // control.remesh_stress_projection: the target is the pre-remesh force residual WITHOUT the
+    // FLAC damping (nonlinear in the force), evaluated on the old mesh and carried across by
+    // barycentric_node_interpolation in var.force. A nodal force is extensive (a patch
+    // integral), so what is interpolated is the density force/volume_n; the hook below
+    // multiplies by the new volume_n.
+    if (param.control.remesh_stress_projection) {
+        // The remap also centres on the excess pore load of a hydraulic run, which the reference
+        // force does not carry.
+        if (param.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG, "remesh_stress_projection: has_hydraulic_diffusion is not supported");
+        // Only the part above the reference state is carried (reference_force).
+        array_t ref_force(var.nnode);
+        reference_force(param, var, nullptr, ref_force);
+        Param param_undamped = param;
+        param_undamped.control.damping_option = 0;
+        update_force(param_undamped, var, *var.force, *var.force_residual, *var.tmp_result);
+        // Velocity-constrained DOFs carry the wall REACTIONS (~1e10 N/m); strip them or the
+        // interpolation hands a share to new free nodes beside the wall.
+        std::vector<char> fixed;
+        constrained_dof_mask(param, var, fixed);
+        for (int n = 0; n < var.nnode; ++n)
+            for (int d = 0; d < NDIMS; ++d)
+                (*var.force)[n][d] = fixed[n * NDIMS + d] ? 0.0
+                    : ((*var.force)[n][d] - ref_force[n][d]) / (*var.volume_n)[n];
+    }
 
     SideInflowState side_inflow;
     // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
@@ -7658,6 +8014,27 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
     var.mass_vel_mag = var.max_global_vel_mag;   // record the cache this mass was built from
+    #pragma acc wait   // compute_mass's nodal gather is async; the hook reads volume_n on the host
+
+    if (param.control.remesh_stress_projection) {
+        // var.force holds the PRE-remesh residual DENSITY interpolated onto the new mesh
+        // (barycentric_node_interpolation, kept through reallocate_variables); volume_n is the
+        // new mesh's (compute_mass above). Recompute the undamped force of the remapped stress
+        // and project the stress so the two agree: the remesh then injects no force shock.
+        // The carried part is the residual above the old reference state; the target adds the
+        // new mesh's reference force back (reference_force).
+        array_t r_target(var.nnode);
+        reference_force(param, var, &rs, r_target);
+        for (int n = 0; n < var.nnode; ++n)
+            for (int d = 0; d < NDIMS; ++d) r_target[n][d] += (*var.force)[n][d] * (*var.volume_n)[n];
+        Param param_undamped = param;
+        param_undamped.control.damping_option = 0;
+        // TODO: the NMD penalty term of this force reads the vol_drift the remap injected. The next
+        // step derives it again from vol_ref (update_nmd_drift); on changed elements the two differ,
+        // so that part of the penalty force escapes the projection. Not measured.
+        update_force(param_undamped, var, *var.force, *var.force_residual, *var.tmp_result);
+        project_stress_to_equilibrium(param, var, r_target);
+    }
 
     if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
 
