@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <string>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -6999,8 +7000,8 @@ static void center_averaged_stress(const Variables &var, const RemeshScratch &rs
 }
 
 // ---------------------------------------------------------------------------------------
-// control.remesh_stress_projection: after the stress remap, add the linear-elastic stress
-// increment that returns the new mesh's nodal force above its reference state to the
+// Stress projection (always on): after the stress remap, add the linear-elastic
+// stress increment that returns the new mesh's nodal force above its reference state to the
 // pre-remesh one, so the remap injects no force shock and a stress at its reference stays
 // there. Design and measurements: doc/dev/remesh-stress-projection.md.
 // ---------------------------------------------------------------------------------------
@@ -7034,6 +7035,18 @@ void elem_strain(const Variables &var, int e, const array_t &u, double *de)
     }
 }
 
+// The projection's bulk modulus: the material's, capped at PROJ_KG_CAP times its shear modulus.
+// dsigma = C:eps(u) is the state the pseudo-dynamics would ring down to. For a near-incompressible
+// material the raw P1 volumetric term is the locking checkerboard DES's mixed discretization
+// smooths away, and Jacobi-PCG conditions as K/G. The cap bounds the condition number, leaves
+// rock (K/G < 3) exactly elastic, and still equilibrates: K only chooses the increment.
+const double PROJ_KG_CAP = 10.0;
+
+double projection_bulkm(const Variables &var, int e)
+{
+    return std::min(var.mat->bulkm(e), PROJ_KG_CAP * var.mat->shearm(e));
+}
+
 // sigma = C : de with the same isotropic law as rheology.cxx elastic().
 void elastic_stress(double bulkm, double shearm, const double *de, double *s)
 {
@@ -7046,10 +7059,11 @@ void elastic_stress(double bulkm, double shearm, const double *de, double *s)
 
 // Ku = the elastic internal force of u with update_force's sign flipped (force -= B^T sigma V):
 // exactly the force change a stress increment C:eps(u) produces, since the projection moves
-// stress, not nodes (so no traction term belongs here). K is symmetric positive SEMI-definite --
-// a rigid u strains nothing -- so a relative diagonal regularization REG makes it definite; the
-// rigid component of the solution then carries no stress. REG << remesh_projection_tol (1e-4)
-// keeps the regularization bias below the solve tolerance. Constrained DOFs are zeroed.
+// stress, not nodes (so no traction term belongs here). K is symmetric positive
+// SEMI-definite -- a rigid u strains nothing -- so a relative diagonal regularization REG makes it
+// definite; the rigid component of the solution then carries no stress. REG <<
+// remesh_projection_tol (1e-4) keeps the regularization bias below the solve tolerance.
+// Constrained DOFs are zeroed.
 const double REG = 1e-6;
 
 void apply_stiffness(const Param &param, const Variables &var, const array_t &u,
@@ -7068,7 +7082,7 @@ void apply_stiffness(const Param &param, const Variables &var, const array_t &u,
 #endif
         double de[NSTR], s[NSTR];
         elem_strain(var, e, u, de);
-        elastic_stress(var.mat->bulkm(e), var.mat->shearm(e), de, s);
+        elastic_stress(projection_bulkm(var, e), var.mat->shearm(e), de, s);
         const double vol = (*var.volume)[e];
         ElemCacheAccessor t = tmp[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -7115,7 +7129,7 @@ void stiffness_diagonal(const Param &param, const Variables &var, const std::vec
         double shpdy[NODES_PER_ELEM] = {0};
         get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
-        const double G = var.mat->shearm(e), l2g = var.mat->bulkm(e) + 4. / 3 * G;   // lambda + 2G
+        const double G = var.mat->shearm(e), l2g = projection_bulkm(var, e) + 4. / 3 * G;   // lambda + 2G
         const double vol = (*var.volume)[e];
         ElemCacheAccessor t = tmp[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -7149,6 +7163,36 @@ double dot(const array_t &a, const array_t &b, int nn)
     return s;
 }
 
+bool remesh_projection_supported(const Param &param, const Variables &var, std::string &why)
+{
+    // Master's force-balanced remap corrects the remapped stress itself (correct_remapped_stress);
+    // the projection on top of it breaks that remap's yield bound and its kept cells.
+    if (param.mesh.force_balanced_stress_remap) {
+        why = "mesh.force_balanced_stress_remap corrects the stress";
+        return false;
+    }
+    // Master owns the remap of a hydraulic run (fluid_remap). The projection breaks its uniform
+    // effective stress (check_fluid_remap.py, explicit-effective-stress: 3e-11 Pa off, 2.8e4 Pa on).
+    if (param.control.has_hydraulic_diffusion) {
+        why = "control.has_hydraulic_diffusion keeps master's remap";
+        return false;
+    }
+    // The constrained-DOF probe below is exact for the axis-aligned boundaries; a slanted
+    // boundary (iboundn*) constrains a linear combination and the bottom shear zone scales a
+    // component -- neither is a constant the probe can see, so the remesh skips the projection
+    // (and says so) rather than mis-mask.
+    for (int i = iboundn0; i <= iboundn3; ++i)
+        if (var.bfacets[i] && !var.bfacets[i]->empty()) {
+            why = "slanted (iboundn*) boundaries not supported";
+            return false;
+        }
+    if (param.bc.bottom_shear_zone_thickness > 0) {
+        why = "bottom_shear_zone_thickness > 0 not supported";
+        return false;
+    }
+    return true;
+}
+
 // The nodal force that the reference state balances on the current mesh: B*sigma_ref plus the
 // terms that scale with gravity (body force, water load, Winkler and side-wall support), i.e.
 // F(sigma_ref) - F_{g=0}(0). update_force is affine in the stress and every gravity term is
@@ -7163,8 +7207,8 @@ double dot(const array_t &a, const array_t &b, int nn)
 // (check_topo_ref_pressure.py, remesh cases).
 void reference_force(const Param &param, Variables &var, const RemeshScratch *rs, array_t &out)
 {
-    // The remap also centres on the excess pore load, but only under hydraulic diffusion, which
-    // the projection refuses (remesh()).
+    // The remap also centres on the excess pore load, but only under hydraulic diffusion, where
+    // the projection does not run (remesh_projection_supported).
     assert(!param.control.has_hydraulic_diffusion);
     assert(!rs || (rs->remesh_is_changed && rs->spr_p_ref_old));
     SurfaceReference surface;
@@ -7205,15 +7249,7 @@ void reference_force(const Param &param, Variables &var, const RemeshScratch *rs
 
 void constrained_dof_mask(const Param &param, const Variables &var, std::vector<char> &fixed)
 {
-    // Whatever apply_vbcs overwrites regardless of the input value. Exact for the axis-aligned
-    // boundaries; a slanted boundary (iboundn*) constrains a linear combination and the bottom
-    // shear zone scales a component -- neither is a constant the probe can see, so both are
-    // refused rather than mis-masked.
-    for (int i = iboundn0; i <= iboundn3; ++i)
-        if (var.bfacets[i] && !var.bfacets[i]->empty())
-            die(EXIT_CONFIG, "remesh_stress_projection: slanted (iboundn*) boundaries are not supported");
-    if (param.bc.bottom_shear_zone_thickness > 0)
-        die(EXIT_CONFIG, "remesh_stress_projection: bottom_shear_zone_thickness > 0 is not supported");
+    // Whatever apply_vbcs overwrites regardless of the input value (see remesh_projection_supported).
     const int nn = var.nnode;
     fixed.assign(nn * NDIMS, 0);
     array_t p1(nn, 1.0), p2(nn, 2.0);
@@ -7243,7 +7279,7 @@ void project_stress_to_equilibrium(const Param &param, Variables &var, const arr
     for (int n = 0; n < nn; ++n)
         for (int j = 0; j < NDIMS; ++j) {
             if (!(diag[n][j] > 0.0))
-                die(EXIT_INTERNAL_ASSERT, "remesh_stress_projection: non-positive stiffness diagonal");
+                die(EXIT_INTERNAL_ASSERT, "stress projection: non-positive stiffness diagonal");
         }
 
     // Jacobi-preconditioned conjugate gradients.
@@ -7269,7 +7305,7 @@ void project_stress_to_equilibrium(const Param &param, Variables &var, const arr
         }
     }
     if (rnorm > param.control.remesh_projection_tol * rhs_norm)
-        std::cerr << "Warning: remesh_stress_projection did not converge: |r|/|rhs| = "
+        std::cerr << "Warning: stress projection did not converge: |r|/|rhs| = "
                   << rnorm / rhs_norm << " after " << param.control.remesh_projection_max_iter
                   << " iterations; applying the partial correction.\n";
 
@@ -7280,7 +7316,7 @@ void project_stress_to_equilibrium(const Param &param, Variables &var, const arr
     for (int e = 0; e < var.nelem; ++e) {
         double de[NSTR], s[NSTR];
         elem_strain(var, e, u, de);
-        const double bulkm = var.mat->bulkm(e), shearm = var.mat->shearm(e);
+        const double bulkm = projection_bulkm(var, e), shearm = var.mat->shearm(e);
         elastic_stress(bulkm, shearm, de, s);
         for (int i = 0; i < NSTR; ++i) (*var.stress)[e][i] += s[i];
         if (param.mat.is_plane_strain) {
@@ -7293,12 +7329,20 @@ void project_stress_to_equilibrium(const Param &param, Variables &var, const arr
     // velocity-pinned in x) they are an external-load change no stress field can absorb and
     // sit in the regularized rigid mode; along a constrained direction they are projectable.
     double net[NDIMS] = {0.0};
-    for (int n = 0; n < nn; ++n)
-        for (int j = 0; j < NDIMS; ++j) net[j] += rhs[n][j];
+    // where the remap's imbalance sits: |rhs|^2 share on the base row, the top row, the rest
+    double sq_base = 0.0, sq_top = 0.0, sq_rest = 0.0;
+    for (int n = 0; n < nn; ++n) {
+        double sq = 0.0;
+        for (int j = 0; j < NDIMS; ++j) { net[j] += rhs[n][j]; sq += rhs[n][j] * rhs[n][j]; }
+        const uint flag = (*var.bcflag)[n];
+        if (flag & BOUNDZ0) sq_base += sq; else if (flag & BOUNDZ1) sq_top += sq; else sq_rest += sq;
+    }
+    const double sq_all = sq_base + sq_top + sq_rest + 1e-300;
     std::cout << "    Stress projection: |r_post - r_pre| " << rhs_norm << " -> " << rnorm
               << " (" << it << " PCG iterations, " << fixed.size() << " DOFs); component sums";
     for (int j = 0; j < NDIMS; ++j) std::cout << " " << net[j];
-    std::cout << "\n";
+    std::cout << "; |rhs|^2 share base " << sq_base / sq_all << " top " << sq_top / sq_all
+              << " interior " << sq_rest / sq_all << "\n";
 }
 
 void remesh(const Param &param, Variables &var, int bad_quality)
@@ -7327,16 +7371,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
-    // control.remesh_stress_projection: the target is the pre-remesh force residual WITHOUT the
-    // FLAC damping (nonlinear in the force), evaluated on the old mesh and carried across by
+    // Stress projection: the target is the pre-remesh force residual WITHOUT the FLAC damping
+    // (nonlinear in the force), evaluated on the old mesh and carried across by
     // barycentric_node_interpolation in var.force. A nodal force is extensive (a patch
     // integral), so what is interpolated is the density force/volume_n; the hook below
     // multiplies by the new volume_n.
-    if (param.control.remesh_stress_projection) {
-        // The remap also centres on the excess pore load of a hydraulic run, which the reference
-        // force does not carry.
-        if (param.control.has_hydraulic_diffusion)
-            die(EXIT_CONFIG, "remesh_stress_projection: has_hydraulic_diffusion is not supported");
+    std::string projection_skip_reason;
+    const bool project = remesh_projection_supported(param, var, projection_skip_reason);
+    if (!project)
+        std::cout << "    Stress projection skipped: " << projection_skip_reason << "\n";
+    if (project) {
         // Only the part above the reference state is carried (reference_force).
         array_t ref_force(var.nnode);
         reference_force(param, var, nullptr, ref_force);
@@ -7848,6 +7892,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
     }
 
+    // The remapped stress must be admissible for the remapped plastic strain before the
+    // projection equilibrates it (see return_remapped_stress_to_yield). After restore_side_fields
+    // (the incoming band's plastic strain is zeroed there).
+    {
+        const int n_yield = return_remapped_stress_to_yield(param, var, *var.stress, *var.stressyy, *var.plstrain);
+        if (n_yield > 0)
+            std::cout << "    Yield return after remap: " << n_yield << " of " << var.nelem
+                      << " elements sat outside their yield surface\n";
+    }
+
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
 
@@ -8016,7 +8070,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     var.mass_vel_mag = var.max_global_vel_mag;   // record the cache this mass was built from
     #pragma acc wait   // compute_mass's nodal gather is async; the hook reads volume_n on the host
 
-    if (param.control.remesh_stress_projection) {
+    if (project) {
         // var.force holds the PRE-remesh residual DENSITY interpolated onto the new mesh
         // (barycentric_node_interpolation, kept through reallocate_variables); volume_n is the
         // new mesh's (compute_mass above). Recompute the undamped force of the remapped stress
@@ -8042,12 +8096,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,
                                rs.stress_remap_platen_acceleration);
 
+    // var.force otherwise holds the projection's unprojected undamped residual (or, when the
+    // projection was skipped, the interpolated old force): the post-remesh frame and the monitor
+    // read force at this step. After every stress change of the remesh (the fluid restore, the
+    // stress correction), and after the coord0 reset above so the elastic foundation sees it.
+    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+
     if (param.sim.has_output_during_remeshing) {
-        // the following variables need to be re-computed only when we are
-        // outputing right after remeshing
+        // re-computed only when outputting right after remeshing
         update_strain_rate(var, *var.strain_rate);
         smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
-        update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
     }
 
     #pragma acc wait

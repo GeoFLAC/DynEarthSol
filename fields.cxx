@@ -186,14 +186,10 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.ref_pressure_e, e, 0);
     renew(var.viscosity, e,param.mat.visc_max);
 
-    // control.remesh_stress_projection: barycentric_node_interpolation already sized force to
-    // n and filled it with the projection's target -- keep it.
-    if (param.control.remesh_stress_projection) {
-        if ((int)var.force->size() != n)
-            die(EXIT_INTERNAL_ASSERT, "remesh_stress_projection: var.force not resized by the nodal interpolation");
-    } else {
-        renew(var.force, n, 0);
-    }
+    // barycentric_node_interpolation already sized force to n and filled it with the stress
+    // projection's target (the pre-remesh residual density) -- keep it.
+    if ((int)var.force->size() != n)
+        die(EXIT_INTERNAL_ASSERT, "stress projection: var.force not resized by the nodal interpolation");
 
     renew(var.force_residual, n, 0);
     if (param.control.has_PT) var.PT_force_residual_valid = false;
@@ -211,6 +207,8 @@ void reallocate_variables(const Param& param, Variables& var)
 
     // var.vol_drift is NOT reallocated here: NN-remapped by nn_interpolate_elem_fields
     // (its only resize). Re-adding a reset here releases the held penalty stress.
+    // In every run, not only under hydraulic diffusion: an element field must match the current mesh.
+    renew(var.old_mean_stress, var.nelem);
 
     // Must run AFTER remap_markers(), which deletes and recreates *var.elemmarkers:
     // MatProps binds it by REFERENCE and its constructor seeds the property-mean cache.

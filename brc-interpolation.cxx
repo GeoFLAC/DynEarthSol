@@ -539,13 +539,10 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
 
     array_t *new_vel = new array_t(n);
     interpolate_field(brc, el, old_connectivity, *var.vel, *new_vel, n);
-    // control.remesh_stress_projection: the pre-remesh force residual is the projection's target
-    // on the new mesh. update_force rewrites force every step, so this is inert otherwise.
-    array_t *new_force = nullptr;
-    if (param.control.remesh_stress_projection) {
-        new_force = new array_t(n);
-        interpolate_field(brc, el, old_connectivity, *var.force, *new_force, n);
-    }
+    // The pre-remesh force residual (density) is the stress projection's target on the new
+    // mesh; update_force rewrites force every step afterwards.
+    array_t *new_force = new array_t(n);
+    interpolate_field(brc, el, old_connectivity, *var.force, *new_force, n);
 
     // Running mean for control.highpass_damping_*, carried like vel so the filter keeps its state.
     array_t *new_vel_highpass_mean = nullptr;
@@ -603,8 +600,7 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
 
     delete var.vel;
     var.vel = new_vel;
-    if (new_force)
-        delete var.force;
+    delete var.force;
     var.force = new_force;
 
     if (var.vel_highpass_mean) {

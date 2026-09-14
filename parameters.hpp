@@ -261,9 +261,8 @@ struct Control {
                               // (DEFAULT 0.01 since 2026-08-22); >= 1 = absolute [Pa]. 0 = OFF.
     double nmd_stab_deadband; // |vol_drift| below this carries no penalty, so resolved
                               // volumetric transients (< ~1%) never feel it.
-    bool remesh_stress_projection;   // after a remesh, project the remapped stress back to the
-    double remesh_projection_tol;    //   pre-remesh force residual (stress_projection.cxx)
-    int remesh_projection_max_iter;
+    double remesh_projection_tol;    // post-remesh stress projection (remeshing.cxx, always on):
+    int remesh_projection_max_iter;  //   PCG stop / cap
     bool has_highpass_damping;
     double highpass_damping_rate;
     double highpass_averaging_time;

@@ -764,16 +764,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Dead band for the nmd_stab_modulus penalty: |vol_drift| below this carries no "
          "penalty, so resolved volumetric transients (compaction waves ~1e-2 strain) "
          "never feel it; only secular drift beyond it is priced.")
-        ("control.remesh_stress_projection", opt::value<bool>(&p.control.remesh_stress_projection)->default_value(false),
-         "After a remesh, add the linear-elastic stress increment that returns the nodal force "
-         "on the new mesh to the PRE-remesh residual (carried across by the nodal interpolation), "
-         "so the stress remap injects no force shock. Matrix-free Jacobi-PCG on the host.")
         ("control.remesh_projection_tol", opt::value<double>(&p.control.remesh_projection_tol)->default_value(1e-4),
          "Relative residual reduction the projection solve stops at: 1e-4 leaves the remap's "
          "force shock four decades below its size, under the damper's per-step change.")
         ("control.remesh_projection_max_iter", opt::value<int>(&p.control.remesh_projection_max_iter)->default_value(5000),
-         "Iteration cap of the projection solve, ~15-30x the 160-320 Jacobi-PCG iterations a "
-         "5400-DOF 2-D mesh needs; a miss is warned and the partial correction applied.")
+         "Iteration cap of the projection solve, ~15-35x the 150-360 Jacobi-PCG iterations of "
+         "2-D meshes of 830-5400 DOF; a miss is warned and the partial correction applied.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"

@@ -35,4 +35,8 @@ double project_to_yield(const MatProps::Strength &st, double *s, double *syy,
 // inner product, with eigenvalues in [0, 1].
 void apply_yield_derivative(const YieldProjection &lin, double *h, double *hyy);
 
+// Return remapped stresses that sit outside their yield surface (zero strain increment, no plastic
+// strain accumulated); returns how many elements were returned. Called once per remesh.
+int return_remapped_stress_to_yield(const Param& param, const Variables& var,
+                                    tensor_t& stress, double_vec& stressyy, const double_vec& plstrain);
 #endif
