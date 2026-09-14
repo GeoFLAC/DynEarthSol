@@ -149,6 +149,7 @@ void init(const Param& param, Variables& var)
     create_new_mesh(param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    create_datum_columns(param, var);
     validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
@@ -467,6 +468,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    create_datum_columns(param, var);
     validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
@@ -1900,6 +1902,7 @@ int main(int argc, const char* argv[])
         bool surface_material_changed = false;
         if (param.control.has_moving_mesh) {
             surface_material_changed = update_mesh(param, var, !finite_density);
+            relax_base_datum(param, var);
             dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
         }
         else if (!finite_density && update_inertia) {

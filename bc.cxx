@@ -467,6 +467,88 @@ bool side_wall_vbc_is_outflow(const BC &bc, int t, double time_in_yr)
     return side_wall_normal_speed(bc, t, time_in_yr) > 0.;
 }
 
+// Continuous datum reset (bc.datum_relax_steps = N > 0), called once per step after update_mesh:
+// each base node moves 1/N of its deflection back to z = -zlength, the nodes above it the same
+// fraction with a weight falling linearly from 1 at their column's base node to 0 at
+// bc.datum_relax_depth above it. The continuous replacement of flatten_bottom's snap
+// (doc/dev/winkler-datum-reset.md). Bookkeeping per moved element: (1) var.volume AND var.volume_old (update_mesh has already
+// swapped and recomputed them this step; the next update_stress reads dv = volume/volume_old - 1)
+// and the NMD reference volume are scaled by V_after/V_before, so neither dv nor the drift sees the
+// move while var.volume stays the true geometry; (2) the stress and pf shift by the
+// reference-pressure difference of the centroid move, the re-centring the remesh remap applies.
+// What it is NOT: the remesh remap re-interpolates every field at fixed physical positions and
+// deletes sub-floor material; here every field (T, plastic strain, deviatoric stress, phi, the
+// barycentric markers) rides with its node, i.e. material inside the band is displaced upward by
+// the base displacement times the weight. Confine that with bc.datum_relax_depth.
+void relax_base_datum(const Param& param, const Variables& var)
+{
+    if (!param.bc.has_winkler_foundation || param.bc.datum_relax_steps <= 0) return;
+    array_t& coord = *var.coord;
+    double_vec& dz = *var.ntmp;        // per-node shift
+    double_vec& vol_before = *var.etmp;
+    int_vec& touched = *var.etmp_int;
+    const int_vec& column = *var.datum_base_node;
+    double inv_n = 1.0 / param.bc.datum_relax_steps;   // non-const: named in shared() (gcc-8)
+    double zbase = -param.mesh.zlength;
+    double band = param.bc.datum_relax_depth > 0 ? param.bc.datum_relax_depth : 3.0 * param.mesh.resolution;   // 0 = auto
+#ifndef ACC
+    #pragma omp parallel default(none) shared(param, var, coord, dz, vol_before, touched, column, inv_n, zbase, band)
+#endif
+    {
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int n = 0; n < var.nnode; ++n) {
+            const double defl = coord[column[n]][NDIMS-1] - zbase;          // the base under this node
+            double w = 1.0 - (coord[n][NDIMS-1] - coord[column[n]][NDIMS-1]) / band;   // 1 at the column's base node, 0 at the band top and above
+            if (w < 0.0) w = 0.0;
+            dz[n] = -defl * w * inv_n;
+        }
+        // elements that move: volume before the shift
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int e = 0; e < var.nelem; ++e) {
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            int t = 0;
+            for (int k = 0; k < NODES_PER_ELEM; ++k)
+                if (dz[conn[k]] != 0.0) t = 1;
+            touched[e] = t;
+            if (t) vol_before[e] = compute_volume(coord.view_const(conn));
+        }
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int n = 0; n < var.nnode; ++n)
+            coord[n][NDIMS-1] += dz[n];
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int e = 0; e < var.nelem; ++e) {
+            if (!touched[e]) continue;
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            const double ratio = compute_volume(coord.view_const(conn)) / vol_before[e];
+            (*var.vol_ref)[e] *= ratio;
+            (*var.volume)[e] *= ratio;
+            (*var.volume_old)[e] *= ratio;
+            double dzc = 0.0, zc = 0.0;
+            for (int k = 0; k < NODES_PER_ELEM; ++k) { dzc += dz[conn[k]]; zc += coord[conn[k]][NDIMS-1]; }
+            dzc /= NODES_PER_ELEM; zc /= NODES_PER_ELEM;
+            // compression-negative stress: shallower centroid -> smaller reference pressure
+            // TODO: a raw-z difference; the remesh round trip shifts by SurfaceReference, which also
+            // carries the attenuated relief and the water term.
+            const double dp = ref_pressure(param, zc) - ref_pressure(param, zc - dzc);
+            for (int i = 0; i < NDIMS; ++i) (*var.stress)[e][i] -= dp;
+            if (var.mat->is_plane_strain) (*var.stressyy)[e] -= dp;
+        }
+    }
+}
+
+
 namespace {
 // What apply_vbcs does to one global component of a side wall or z side.
 enum { FREE, CONSTANT, PROFILED };  // PROFILED: a 2D normal value times the depth profile

@@ -1008,6 +1008,17 @@ static void declare_parameters(opt::Registry &cfg,
          "code becomes 0, and letters must give the normal as f.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
+        ("bc.datum_relax_steps", opt::value<int>(&p.bc.datum_relax_steps)->default_value(0),
+         "Continuous datum reset of the Winkler base: every step each base node moves 1/N of its "
+         "deflection back to z = -zlength, the column above following with a weight from 1 at "
+         "the base to 0 at bc.datum_relax_depth (a re-zoning: stress and pf shift by the "
+         "reference-pressure change), so a bottom-flattening remesh has nothing to snap "
+         "(doc/dev/winkler-datum-reset.md). Material in the band moves up with its nodes. 0 = "
+         "off. Requires bc.has_winkler_foundation and control.has_moving_mesh.")
+        ("bc.datum_relax_depth", opt::value<double>(&p.bc.datum_relax_depth)->default_value(0),
+         "Thickness [m] of the datum re-zoning band (weight 1 at the base, 0 at its top); 0 = 3 "
+         "x mesh.resolution, the best width on the core-complex case (a single row loses minl "
+         "and dt between remeshes; the whole column thins every row). Must be >= 0.")
 
         ("bc.has_elastic_foundation", opt::value<bool>(&p.bc.has_elastic_foundation)->default_value(false),
          "Using elastic foundation for the bottom boundary?")
@@ -2542,6 +2553,7 @@ static void check_mpi_support(const Param& p)
         {"control.porosity_evolution_option", p.control.porosity_evolution_option, 0, 2},
         {"mat.permeability_evolution_option", p.mat.permeability_evolution_option, 0, 2},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
+        {"bc.datum_relax_steps", p.bc.datum_relax_steps, 0, 0},
         {"slip_source.slip_option", p.source.slip_option, 0, 3},
     };
     for (const Checked& option : options) {
@@ -2661,6 +2673,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
     parse_point_source(vm,p,"heat_source",p.heat_point_sources,false);
+    if (p.bc.datum_relax_steps > 0 && (!p.bc.has_winkler_foundation || !p.control.has_moving_mesh))
+        die(EXIT_CONFIG_VALUE, "bc.datum_relax_steps > 0 needs bc.has_winkler_foundation = yes and "
+                               "control.has_moving_mesh = yes: the continuous datum reset relaxes the deflection "
+                               "of a moving Winkler base.");
+    if (p.bc.datum_relax_depth < 0)
+        die(EXIT_CONFIG_VALUE, "bc.datum_relax_depth must be >= 0 (0 = three element sizes).");
     std::cout << "Checking consistency of input parameters...\n";
 
     {

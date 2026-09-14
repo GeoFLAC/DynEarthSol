@@ -380,6 +380,12 @@ struct BC {
 
     double winkler_delta_rho;
     bool has_winkler_foundation;
+    int datum_relax_steps;   // continuous datum reset: base nodes move 1/N of their deflection back
+                             //   to -zlength every step (0 = off, the base only snaps at a remesh)
+    double datum_relax_depth;   // thickness [m] of the re-zoning band; 0 = three element sizes
+                                // DEV(provisional, 2026-09-14): the default rests on the
+                                //   core-complex case only (commit "feat: continuous datum
+                                //   reset of the Winkler base, bc.datum_relax_steps").
 
     double elastic_foundation_constant;
     bool has_elastic_foundation;
@@ -1247,6 +1253,9 @@ struct Variables {
 
     int_vec *top_elems = nullptr;   // create_top_elems fills it
     int ntop_elems;
+    int_vec *datum_base_node = nullptr;   // per node: the base (BOUNDZ0) node nearest in the horizontal -- the
+                                //   column it belongs to for bc.datum_relax_steps (mesh.cxx
+                                //   create_datum_columns, rebuilt at init/restart/remesh)
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()

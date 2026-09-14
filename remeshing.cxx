@@ -7878,6 +7878,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     validate_stress_remap_boundaries(param, var);
 
     create_top_elems(var);
+    delete var.datum_base_node;
+    create_datum_columns(param, var);
 
     update_surface_info(var, var.surfinfo);
 

@@ -3262,6 +3262,34 @@ void create_top_elems(Variables& var)
         var.top_elems->assign(telems.begin(), telems.end());
     else
         var.top_elems = new int_vec(telems.begin(), telems.end());
+}
+
+
+// bc.datum_relax_steps (bc.cxx relax_base_datum): every node re-zones with the base node under
+// it, weighted by depth, so bind each node to the horizontally nearest base node. Brute force:
+// nnode x nbase, once per mesh (init, restart, remesh); the base is a line (2-D) or a surface.
+void create_datum_columns(const Param& param, Variables& var)
+{
+    var.datum_base_node = new int_vec(var.nnode, -1);   // always allocated: remesh() deletes it
+    if (param.bc.datum_relax_steps <= 0) return;         // the O(nnode x nbase) search only when armed
+    const int_vec& bnodes = *var.bnodes[iboundz0];
+    int nb = static_cast<int>(bnodes.size());            // non-const: named in shared() (gcc-8)
+    if (nb == 0)
+        die(EXIT_INTERNAL_ASSERT, "create_datum_columns: no bottom boundary nodes on a Winkler base");
+    #pragma omp parallel for default(none) shared(var, bnodes, nb)
+    for (int n = 0; n < var.nnode; ++n) {
+        int best = bnodes[0];
+        double best_d2 = std::numeric_limits<double>::max();
+        for (int k = 0; k < nb; ++k) {
+            double d2 = 0.0;
+            for (int d = 0; d < NDIMS-1; ++d) {
+                const double dx = (*var.coord)[n][d] - (*var.coord)[bnodes[k]][d];
+                d2 += dx * dx;
+            }
+            if (d2 < best_d2) { best_d2 = d2; best = bnodes[k]; }
+        }
+        (*var.datum_base_node)[n] = best;
+    }
 
 }
 

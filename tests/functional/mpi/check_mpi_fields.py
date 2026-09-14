@@ -39,6 +39,7 @@ OUTSIDE = {
     # Compaction flow, thermal stress and the datum reset have no MPI kernels;
     # check_mpi_support (input.cxx) rejects them, so their fields stay on rank zero.
     "temperature_old": "thermal stress",
+    "datum_base_node": "datum reset",
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"
