@@ -2154,12 +2154,16 @@ double compute_dt(const Param& param, Variables& var)
     // rate like |div q|, so it must feed the same compaction_dphi_frac cap (same field as the
     // porosity/pf sources -- built through the one setup function).
     CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+    // rock-melt relaxation times [s]; non-const: gcc 8 rejects const in shared()
+    double rm_tau_m = param.bc.melt_time_in_yr * YEAR2SEC;
+    double rm_tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;
+    double phi_st = cf_storage_phi_floor(param, 0.0);   // the fluid row's floor: raw phi unless rock melting
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, msrc) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
+        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
@@ -2301,13 +2305,11 @@ double compute_dt(const Param& param, Variables& var)
                                                               param.mat.percolation_threshold_damaged,
                                                               (*var.cf_damage)[e]));
             if (k > 0.0) {
-                // Fixed-stress split (control.compaction_fixed_stress, legacy-only): the pf mass balance
-                // carries the stabilized storage S_eff = S_f + c/K, so the diffusion CFL uses
-                // it too (must stay consistent with evolve_pore_pressure or the subcycle
-                // count under-resolves the true D_h).
+                // Each storage must equal the one evolve_pore_pressure divides by, or the
+                // subcycle count under-resolves the true D_h.
                 double S_f;
                 if (param.control.compaction_yp_pair) {
-                    S_f = cf_storage_pair(phi, cf_beta_f(param),
+                    S_f = cf_storage_pair(std::max(phi, phi_st), cf_beta_f(param),
                                            var.mat->alpha_biot(e),
                                            var.mat->beta_mineral(e));
                     // Fixed-stress form (control.compaction_pair_fs_form): divq divides by
@@ -2372,14 +2374,22 @@ double compute_dt(const Param& param, Variables& var)
                     }
                     adphi += std::fabs(cf_melt_src(msrc, r2));
                 }
-                // Rock melting: evaluated FRESH from the current state (no cache, no lag).
+                const double dphi_cap = param.control.compaction_dphi_frac * param.ic.porosity_blob_background;
+                if (adphi > 0.0)
+                    dt_cf = std::min(dt_cf, dphi_cap / adphi);
+                // Rock melting: evaluated fresh (its pressure is the step-top ref_pressure_e). The
+                // step applies the frozen-rate increment A*(1 - exp(-dt/tau)), A = |rate|*tau, so
+                // the cap is dt <= -tau*ln(1 - cap/A) and none when A <= cap; bounding the raw
+                // rate instead sent dt_cf -> 0 as tau -> 0. Independent of the additive cap
+                // above, so both saturated in one element admit up to 2*cap.
                 if (param.control.has_rock_melting) {
                     double phi_eq, depl;
-                    adphi += std::fabs(cf_rock_melt_rate(param, var, e, phi_eq, depl));
+                    const double r = cf_rock_melt_rate(param, var, e, phi_eq, depl);
+                    const double tau = r > 0.0 ? rm_tau_m : rm_tau_f;
+                    const double A = std::fabs(r) * tau;
+                    if (A > dphi_cap)
+                        dt_cf = std::min(dt_cf, -tau * std::log(1.0 - dphi_cap / A));
                 }
-                if (adphi > 0.0)
-                    dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
-                                      * param.ic.porosity_blob_background / adphi);
             }
 
             // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): Courant
@@ -2604,11 +2614,11 @@ double compute_dt(const Param& param, Variables& var)
                 if (param.mat.frame_yield[m] > 0.0) frame_armed = true;
             if (frame_armed) {
                 double pwave_u_max = 0.0;
-                double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
-                #pragma omp parallel for default(none) shared(var, param, phi_eps) reduction(max:pwave_u_max)
+                double phi_uf = cf_storage_phi_floor(param, CF_PHI_EPS);   // non-const: named in shared() (gcc-8)
+                #pragma omp parallel for default(none) shared(var, param, phi_uf) reduction(max:pwave_u_max)
                 for (int e = 0; e < var.nelem; ++e) {
                     if (var.mat->frame_yield(e) <= 0.0) continue;
-                    const double phi_u = std::max((*var.porosity)[e], phi_eps);
+                    const double phi_u = std::max((*var.porosity)[e], phi_uf);
                     const double k_u = var.mat->bulkm(e)
                                      + 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
                                                               var.mat->alpha_biot(e),
@@ -2734,12 +2744,12 @@ void compute_mass(const Param &param, const Variables &var,
     var.mat->thermal_step_limit = 0;
     constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
-    double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
+    double phi_st = cf_storage_phi_floor(param, CF_PHI_EPS);   // non-const: named in shared() (gcc-8)
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, rho_cap, tmp_result, phi_eps) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, rho_cap, tmp_result, phi_st) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result, phi_eps) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result, phi_st) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
 #endif
     {
@@ -2783,7 +2793,7 @@ void compute_mass(const Param &param, const Variables &var,
                     // the run-2 fix plan), not a safety guarantee. Extending the
                     // mirror per-element is the structural fix; it changes every capped
                     // pair run's dt and is deferred with its arithmetic.
-                    const double phi_u = std::max((*var.porosity)[e], phi_eps);
+                    const double phi_u = std::max((*var.porosity)[e], phi_st);
                     bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
                                                       (*var.mat).alpha_biot(e),
                                                       (*var.mat).beta_mineral(e));
@@ -2792,7 +2802,7 @@ void compute_mass(const Param &param, const Variables &var,
                     // storage), matching apply_undrained_split's M_e exactly (raw phi,
                     // same floor) -- the old cf_storage_legacy read undersized K_u to
                     // ~2K where the physical value is ~K + 1/(phi*beta_f).
-                    const double phi_u = std::max((*var.porosity)[e], phi_eps);
+                    const double phi_u = std::max((*var.porosity)[e], phi_st);
                     bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
                                                       (*var.mat).alpha_biot(e),
                                                       (*var.mat).beta_mineral(e));

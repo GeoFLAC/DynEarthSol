@@ -357,18 +357,21 @@ For a release, the full auto-generated list of merged pull requests is in its
   `ic.gwb_fault_is_gaussian`, a Gaussian across each fault; `examples/gwb-*.cfg`
   show all three ([#117]).
 - `control.has_rock_melting`: two-phase runs melt and re-solidify rock by relaxing
-  the porosity toward the Katz et al. (2003) equilibrium melt fraction at the
-  element's solid pressure and temperature (`mat.rock_melt_tau_yr`,
-  `rock_melt_water_wt`, `rock_melt_cpx_modal`), mass-conserving through the
-  two-phase conversion source, and `mat.rock_melt_latent_heat` debits the
-  latent heat on the temperature field from the same rate
-  (`mat.rock_melt_tau_freeze_yr` gives consolidation its own relaxation time).
-  Markers carry their
-  depletion (`markerset.fmelt`; `mat.rock_melt_depletion`), so drained rock melts
-  less, and where melt consolidates new markers of `mat.mattype_solidified_melt`
-  are generated as an enriched source (`mat.rock_melt_solid_depletion`). The
-  `.compaction` log gains `melt_rock`, `heat_rock` and `n_solid_marker` columns and
-  frames the fields `rock melt phi_eq` / `rock melt rate` / `rock melt depletion`.
+  the melt mass fraction toward the Katz et al. (2003) equilibrium at the
+  element's solid pressure and temperature (`fluid_source.melt_time_in_yr`,
+  `mat.rock_melt_water_wt`, `rock_melt_cpx_modal`). The source is the solid volume
+  that vacates, in the conversion source's own convention, so the
+  porosity, the conjugate pore-pressure term, the latent heat
+  (`fluid_source.latent_heat`, debited from the same rate) and the marker
+  depletion all count one melted mass. Consolidation acts only where the fertile
+  rock is subsolidus, down to `fluid_source.melt_porosity_floor`, with its own relaxation
+  time `fluid_source.freeze_time_in_yr`; melt in transit above the solidus passes.
+  Markers carry their depletion (`markerset.fmelt`; `mat.rock_melt_depletion`),
+  so drained rock melts less, and each full marker-share of consolidated volume
+  becomes a new marker of `mat.mattype_solidified_melt`, an enriched source
+  (`mat.rock_melt_solid_depletion`). The `.compaction` log gains `led_rock` (solid
+  volume vacated), `heat_rock` and `mk_solid` columns and frames the fields
+  `rock melt phi_eq` / `rock melt rate` / `rock melt depletion` / `rock solid acc`.
 
 - The Docker images build `usemmg=1` and `hdf5=1` in the container, offline
   (`--network none`), and `docker run` mounts `./runs` for results, written as
@@ -1094,6 +1097,15 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A GoSPL-coupled run sent GoSPL velocities of hundreds of m/yr after a remesh
   that kept the surface node count, differencing unrelated nodes; the coupling
   after any remesh now uses the instantaneous velocity.
+- A bottom row without a thermal Dirichlet condition (`bc.has_bottom_temperature_bc = no`,
+  `vbc_z0` not 1 or 3) conducts again as zero-flux; the conduction loop had frozen it
+  at its initial value, while the latent-heat
+  corrections still moved it. One predicate now defines the temperature Dirichlet set
+  for conduction, both latent-heat projections, the extrusion deposit heat and the
+  remesh-time bottom reset. Migration: a cfg that relied on the frozen base (any
+  thermal run with `temperature_option = 4` and no bottom flag) restores it with
+  `bc.has_bottom_temperature_bc = yes`; the pin changes nothing at t = 0 for a
+  linear geotherm. The in-repo gate and two-phase-flow cfgs are migrated.
 - The thermal mass was built before the initial temperature was set, so thermal
   diffusion ran 5.4 % slow on hot silicate ([#96]).
 - A NaN velocity stops the run with exit code 50 instead of writing frames until

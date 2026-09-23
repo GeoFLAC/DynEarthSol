@@ -77,6 +77,14 @@ inline double cf_gate_floor(double phi_min, double phi_c, double phi_cd, double 
     return (c > phi_min) ? c : phi_min;
 }
 
+// The phi a storage phi*beta_f reads: rock freezing takes phi below mat.porosity_min, even to 0, so under
+// rock melting every storage site floors at max(porosity_min, CF_PHI_EPS); otherwise each site keeps its
+// own site_floor (the pair row is unfloored by design, Tier-2 R2-13 in input.cxx).
+inline double cf_storage_phi_floor(const Param& param, double site_floor)
+{
+    return param.control.has_rock_melting ? std::max(param.mat.porosity_min, CF_PHI_EPS) : site_floor;
+}
+
 // Fluid storage, PER FLUID-EQUATION MODE (Tier-1 Stage 2; Y&P 2015 eqs. 9-13, review F1/F2).
 // The pre-Stage-2 single form phi*beta_f + (1-phi)/K_drained matched NEITHER mode's law
 // (its comment called K_drained the grain modulus); the review's ALPHA-1/ALPHA-2 pair showed
@@ -227,14 +235,15 @@ struct CfMeltSrc {
 CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 
 // Rock melting (control.has_rock_melting; doc/dev/compaction-flow-melting.md): the
-// non-equilibrium rate Gamma_v = (phi_eq - phi)/tau [1/s] relaxing the porosity toward the
-// Katz (2003) equilibrium melt fraction of the element's fertile rock at its solid pressure (the
-// previous step's stress: the cache is built before update_stress) and this step's temperature
-// (melting.hpp). Consolidation is Gamma_v < 0, only where the fertile rock is subsolidus
-// (F = 0) and only down to fluid_source.melt_porosity_floor (a lid drained to k = 0 is a dead end); melt
-// in transit above the solidus passes. Rides the SAME two-sided socket
-// as the point source above (porosity slot 9 melt_rock + the conjugate pf term). A pure function
-// of the current state -- no lagged field -- so compute_dt evaluates it fresh for the
+// non-equilibrium rate Gamma_v = (F_e - m_e)*M/(rho_s*tau) [1/s] -- the SOLID VOLUME vacated per
+// unit volume and time (the socket convention) as the melt mass fraction m_e relaxes toward the
+// Katz (2003) equilibrium F_e of the element's fertile rock at its reference lithostat
+// (var.ref_pressure_e, control.ref_pressure_option) and this step's temperature
+// (melting.hpp; M = mixture mass per volume). Consolidation is Gamma_v < 0, only where the
+// fertile rock is subsolidus (F = 0) and only down to fluid_source.melt_porosity_floor (a lid drained to
+// k = 0 is a dead end); melt in transit above the solidus passes. Rides the SAME two-sided socket
+// as the point source above (porosity slot 9 melt_rock + the conjugate pf term). It keeps no
+// lagged state of its own (P is the step-top ref_pressure_e), so compute_dt evaluates it fresh for the
 // compaction_dphi_frac cap while the per-step cache var.rock_melt_rate feeds the pf/porosity kernels.
 #pragma acc routine seq
 double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq,

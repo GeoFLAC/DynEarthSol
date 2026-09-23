@@ -2030,12 +2030,12 @@ int main(int argc, const char* argv[])
         // Rock melting (control.has_rock_melting): the per-step rate cache and its latent heat sit
         // HERE, between the thermal step and the stress update, so the corrected temperature is
         // what viscosity and the thermal-stress increment see this step.
-        // The Katz pressure is then the previous step's solid stress -- a one-step lag,
-        // like divq. The cache is the EXACT frozen-target increment over the full step,
-        // (phi_eq - phi)*(1 - exp(-dt/tau))/dt, so tau <= dt cannot overshoot phi_eq (the raw
-        // (phi_eq - phi)/tau is forward Euler on a relaxation, and the compaction_dphi_frac cap bounds
-        // only dt_cf, which the auto-subcycle multiplies back); update_porosity integrates it in
-        // sub-dt pieces, compute_dt bounds with the raw rate.
+        // The Katz pressure is the reference lithostat refreshed at the top of this
+        // step. The cache is the frozen-rate increment over the full step,
+        // rate*(1 - exp(-dt/tau))*tau/dt, exact for a frozen rate, so tau <= dt cannot overshoot
+        // the equilibrium (the true e-fold of the melt mass fraction is tau*M/rho_f, since m_e
+        // moves rho_f/M per unit vacated volume); update_porosity integrates it in sub-dt pieces,
+        // compute_dt bounds the same closed-form increment.
         if (param.control.has_rock_melting) {
             double_vec& rate = *var.rock_melt_rate;
             double_vec& peq  = *var.rock_melt_phi_eq;

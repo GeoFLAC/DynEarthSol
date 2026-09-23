@@ -85,12 +85,10 @@ void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid
                      const SurfaceTopo* topo_cached)
 {
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
-    // has_topo_ref_pressure: hydrostatic head below the CURRENT surface, not the fixed datum
-    // (a raised surface element otherwise gets pinned to a NEGATIVE head). Inside the compaction flow
-    // block the caller passes the per-step var.surf_topo (mesh frozen within subcycles);
-    // the post-remesh call passes nullptr (var.surf_topo is stale there) and a LOCAL
-    // elev_only build is done instead -- a fluid-column head never needs the
-    // topo_ref_attenuation table.
+    // has_topo_ref_pressure: the head below the CURRENT surface (a raised element otherwise gets a
+    // NEGATIVE head). topo_cached = the per-step var.surf_topo inside the compaction-flow block; nullptr after
+    // a remesh (surf_topo is stale there on non-rock runs) builds a local elev_only one -- a fluid
+    // column never needs the topo_ref_attenuation table.
     SurfaceTopo topo_local;
     const bool local = !topo_cached;
     if (local) {
@@ -923,18 +921,17 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
     PROFILE_RANGE(__FUNCTION__);
     double beta_f = cf_beta_f(param);
     double dt = var.dt;
-    double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
+    double phi_st = cf_storage_phi_floor(param, CF_PHI_EPS);   // non-const: named in shared() (gcc-8)
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, dt, phi_eps)
+    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, dt, phi_st)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         if ((*var.is_top_elem)[e]) continue;
-        // Tier-2 T2X-10: M is the PHYSICAL Biot modulus = 1/(constant-strain storage) --
-        // the old cf_storage_legacy read gave K_u = 2K instead of ~41K (its alpha^2/K
-        // term does not belong in M). Raw phi here, pair storage in both places, floored
-        // identically -- the same convention as compute_mass's K_u companion.
-        const double phi = std::max((*var.porosity)[e], phi_eps);
+        // M is the PHYSICAL Biot modulus = 1/(constant-strain storage); an alpha^2/K term does
+        // not belong in M. Raw phi, pair storage, floored by cf_storage_phi_floor -- the same
+        // convention as compute_mass's K_u companion.
+        const double phi = std::max((*var.porosity)[e], phi_st);
         const double M_e = 1.0 / cf_storage_pair(phi, beta_f,
                                                   var.mat->alpha_biot(e),
                                                   var.mat->beta_mineral(e));
@@ -1032,6 +1029,7 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
     double inv_p_star = (p_star > 0.0) ? 1.0 / p_star : 0.0;
     double beta_f = cf_beta_f(param);
     bool yp_pair = param.control.compaction_yp_pair; // run-3 A3: Lambda_dil's storage per MODE
+    double phi_st = cf_storage_phi_floor(param, 0.0);   // raw phi unless rock melting; shared() (gcc-8)
     // This builds the UNGATED demand rate; the SUPPLY limit is applied IMPLICITLY inside
     // the pf update (evolve_pore_pressure): pf = C - A*g_fill(pf) with g_fill ramping to 0
     // at the fluid hydrostatic head, solved in closed form per element -- the suction can
@@ -1046,7 +1044,7 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
     double lam_max = 0.0;
     #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f, yp_pair) \
+        shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f, yp_pair, phi_st) \
         reduction(max:lam_max)
     #endif
     #pragma acc parallel loop gang vector reduction(max:lam_max) async
@@ -1059,14 +1057,14 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
         if (ramp <= 0.0) { rate[e] = 0.0; continue; }
         rate[e] = 2.0 * D * ramp * (dgamma / dt) * (1.0 - phi);
         // dphi_pl = rate*dt with dt cancelled; S_f on the element's OWN raw phi, the same phi
-        // the rate above uses.
+        // the rate above uses (floored under rock melting, as in the row).
         const double dphi_pl = 2.0 * D * ramp * (1.0 - phi) * dgamma;
         // Run-3 A3: the storage must follow the MODE the pf row will actually use
         // (Lambda_dil measures the suction this dphi would inject through 1/S_f), or the
         // metric misreports legacy runs by 1 + 1/(K*phi*beta_f). Mirrors the kernel's
         // per-mode selection in evolve_pore_pressure.
         const double S_dil = yp_pair
-            ? cf_storage_pair(phi, beta_f, var.mat->alpha_biot(e),
+            ? cf_storage_pair(std::max(phi, phi_st), beta_f, var.mat->alpha_biot(e),
                                var.mat->beta_mineral(e))
             : cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e),
                                  var.mat->bulkm(e));
@@ -1323,6 +1321,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
            ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
           / cf_rho_f(param) - 1.0
         : 0.0;
+    double phi_st = cf_storage_phi_floor(param, 0.0);   // raw phi unless rock melting; non-const for shared()
 
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
@@ -1337,7 +1336,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start)
+               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start, phi_st)
     #endif
     #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
     for (int e = 0; e < var.nelem; ++e) {
@@ -1419,13 +1418,11 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
             const double K_e   = var.mat->bulkm(e);
             // Pair storage (constant-strain 1/M; = phi*beta_f at alpha = 1).
             // The storage phi follows the closure convention (raw porosity, like
-            // zeta1/s_c); only the P_t/P_s boundary conversion above requires phi_pt.
-            // beta_s is DEAD when alpha >= 1 (cf_storage_pair drops it), and input.cxx
-            // hard-errors unless biot_coeff == 1.0 in a compaction-flow run -- so the uncached
-            // 1/harmonic_mean(bulk_modulus_s, elemmarkers[e]) was an eagerly evaluated
-            // unused argument on every element of every sweep. Bit-identical.
+            // zeta1/s_c; floored under rock melting); only the P_t/P_s conversion requires phi_pt.
+            // beta_s is dead when alpha >= 1 (cf_storage_pair drops it; input.cxx requires
+            // biot_coeff == 1.0 in a compaction-flow run), so beta_mineral is not evaluated then.
             const double alpha_e = var.mat->alpha_biot(e);
-            const double S_f   = cf_storage_pair(phi, beta_f, alpha_e,
+            const double S_f   = cf_storage_pair(std::max(phi, phi_st), beta_f, alpha_e,
                                                   (alpha_e >= 1.0) ? 0.0
                                                                    : var.mat->beta_mineral(e));
             const double zeta1 = (1.0 - phi) * (*var.zeta)[e];
@@ -1907,9 +1904,9 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // source.
         CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
         // Rock melting (control.has_rock_melting): the same porosity-side insertion from the
-        // per-step cache var.rock_melt_rate, booked to its own slot 9 (melt_rock).
+        // per-step cache var.rock_melt_rate, booked to its own slot LED_ROCK (led_rock).
         bool rock = param.control.has_rock_melting;   // non-const: gcc 8 rejects const in shared()
-        double clamped = 0.0;   // net melt removed by the phi bounds (negative = created at phi_min)
+        double clamped = 0.0;   // net melt removed by the phi bounds (negative = created); of the phase change only the phi >= 0 floor
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
         double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)
         double srced   = 0.0;   // net melt CREATED by the conversion source (stored negated)
@@ -1950,8 +1947,9 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                 dphi  += dsrc;
                 srced -= dsrc * (*var.volume)[e];
             }
+            double drk = 0.0;   // this (sub)step's rock melting (+) or freezing (-)
             if (rock) {
-                const double drk = (*var.rock_melt_rate)[e] * var.dt;
+                drk = (*var.rock_melt_rate)[e] * var.dt;
                 dphi   += drk;
                 rocked -= drk * (*var.volume)[e];
             }
@@ -1964,8 +1962,14 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             }
             double phi = porosity[e] + dphi;
             // double phi = porosity[e] + var.dt * (1.0 - porosity[e]) * (*var.edvoldt)[e];
-            if (phi < phi_min) { clamped -= (phi_min - phi) * (*var.volume)[e]; phi = phi_min; }
-            if (phi > phi_max) { clamped += (phi - phi_max) * (*var.volume)[e]; phi = phi_max; }
+            // The phi bounds clamp TRANSPORT: under rock melting they widen to include phi0 + drk, where
+            // melting or freezing alone would take the element, so transport may not push phi past it;
+            // phi >= 0 is the one hard floor (a stale freezing rate after transport drained the element).
+            const double phi_pc = porosity[e] + drk;
+            const double lo = rock ? std::max(std::min(phi_min, phi_pc), 0.0) : phi_min;
+            const double hi = rock ? std::max(phi_max, phi_pc) : phi_max;
+            if (phi < lo) { clamped -= (lo - phi) * (*var.volume)[e]; phi = lo; }
+            if (phi > hi) { clamped += (phi - hi) * (*var.volume)[e]; phi = hi; }
             porosity[e] = phi;
         }
         // Cumulative budget (modelname.compaction); var.dt is the SUB-step dt when subcycled, so the

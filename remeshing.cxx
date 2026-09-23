@@ -1146,26 +1146,17 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
 }
 
 
-// delta_c-LEGALITY refinement (mesh.mmg_dc_nodes > 0 && control.porosity_evolution_option = 3; PRD
-// doc/dev/compaction-flow-mesh-refinement.md). The compaction-flow compaction length
-// delta_c = sqrt(k(phi) * zeta_eff / eta_f) is a MOVING resolution target (it decays wherever
-// the surface drain depletes phi, and decompaction weakening shrinks it to delta_c/sqrt(R)
-// inside channels); below ~N_dc elements per delta_c the compaction physics is mesh-pinned
-// and the C1 yield avalanche returns (the 13-kyr stick-slip artifact). This context struct +
-// evaluator are the SINGLE SOURCE for the per-element delta_c and its target size
-//   h_t(e) = max( delta_c(e) / (N_dc * s),  h_floor ),   s = 1.5 headroom,
-//   h_floor = max(2*hmin, the metric floor, mesh.mmg_dc_min_size)   (never park on hmin:
-//             the tiny-element trigger fires there -- remesh storm)
-// consumed by build_metric_targets (=> R5 + the metric-size trigger), compute_metric_field's
-// nodal clamp, and rule R8. delta_c itself comes from the shared compaction_flow.hpp helpers
-// (cf_delta_c / cf_dc_elem_size), so the .compaction dc_h_min column is the acceptance metric.
-// phi is floored at mat.porosity_min before k(phi): the kernel clamps evolved phi there, so a
-// drained band sitting on the floor keeps its delta_c(phi_min) constraint instead of
-// dropping out through the percolation gate (PRD open question 1). Elements with k = 0 or
-// zeta = 0 after that floor have no compaction physics and get NO constraint (DBL_MAX).
-// The headroom s and the R5/trigger oversized ratio 2.0 bracket the maintained legality
-// band: refined to ~1.5*N_dc elements per delta_c, allowed to erode to ~0.75*N_dc before
-// the metric-size trigger re-fires.
+// delta_c-legality refinement (mesh.mmg_dc_nodes under compaction flow;
+// doc/dev/compaction-flow-mesh-refinement.md). The compaction length delta_c = sqrt(k(phi) zeta_eff/eta_f)
+// moves with phi and the decompaction weakening; below ~N_dc elements per delta_c the compaction
+// physics is mesh-pinned. THE delta_c TARGET RULE, read by every consumer (build_metric_targets,
+// hence R5 and metric_size_trigger; compute_metric_field's nodal clamp; R8):
+//   h_t(e)  = max(h_scale * delta_c(e) / (1.5 N_dc), h_floor),
+//   h_floor = max(2 hmin, mmg_metric_floor, mesh.mmg_dc_min_size)  (the tiny trigger fires on hmin)
+// Headroom 1.5 and the oversized ratio 2 keep ~0.75-1.5 N_dc elements per delta_c. h_scale >= 1 is
+// the element budget (mesh.mmg_dc_max_nelem, solved in compute_metric_field). phi is floored at
+// porosity_min before k(phi), so a drained band on the floor stays constrained; k = 0 or zeta = 0
+// gives no constraint (DBL_MAX). delta_c is compaction_flow.hpp's cf_delta_c (the .compaction res_dc_h_min).
 struct DcTargetCtx {
     bool on = false;
     double n_dc = 0.0, h_floor = 0.0;

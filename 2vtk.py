@@ -517,6 +517,8 @@ def process_single_frame(args):
         try:   # control.has_rock_melting only
             convert_field(des, frame, 'rock melt phi_eq', fvtu)
             convert_field(des, frame, 'rock melt rate', fvtu)
+            convert_field(des, frame, 'rock melt depletion', fvtu)
+            convert_field(des, frame, 'rock solid acc', fvtu)
         except KeyError:
             pass
         convert_optional_fields(des, frame, OPTIONAL_ELEM_FIELDS, fvtu)

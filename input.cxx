@@ -138,8 +138,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("fluid_source.gaussian_end_in_yr", opt::value<double>(&p.bc.gaussian_end_in_yr)->default_value(1.0e30),
          "Conversion source switches OFF at model time t1 [yr]. Default 1e30 (never).\n")
         ("fluid_source.melt_time_in_yr", opt::value<double>(&p.bc.melt_time_in_yr)->default_value(1.0e4),
-         "control.has_rock_melting: relaxation time [yr] of the porosity toward the Katz equilibrium "
-         "melt fraction, Gamma_v = (phi_eq - phi)/tau, integrated exactly per step so tau <= dt is "
+         "control.has_rock_melting: relaxation time [yr] of the melt mass fraction toward the Katz "
+         "equilibrium (Gamma_v = (F - m)*M/(rho_s*tau)), integrated exactly per step so tau <= dt is "
          "stable (tau -> 0 = equilibrium melting). Size it by the source-strength rule (total "
          "production a few x the background segregation through-flux at most; 1e6 in the shipped "
          "tiny pin). The 1e4 default is a placeholder with no derivation.\n")
@@ -148,7 +148,7 @@ static void declare_parameters(opt::Registry &cfg,
          "while melt_time_in_yr is used where phi_eq > phi (melting). Melting is supply-limited but melt "
          "entering subsolidus rock crystallises on the fast conductive timescale, so a shorter freezing "
          "time keeps risen melt from piling under the solidus. Consolidation acts only where the fertile "
-         "rock is subsolidus (F = 0) and only down to mat.porosity_min: melt in transit above the solidus "
+         "rock is subsolidus (F = 0) and only down to fluid_source.melt_porosity_floor: melt in transit above the solidus "
          "passes, and a lid that kept its connectivity floor still admits melt (drained to k = 0 it is a "
          "dead end that fills until it breaks). Size the source against the floor's Darcy throughput. "
          "<= 0 (default) = same as melt_time_in_yr.\n")
@@ -157,6 +157,11 @@ static void declare_parameters(opt::Registry &cfg,
          "frozen lid keeps its permeability and the melt below it is not dead-ended. Acts on the FREEZING "
          "sink only; unlike mat.porosity_min it fabricates no melt (a global clamp at the base is an "
          "unlimited reservoir -- measured). Must be < 1. Default 0 = freeze to zero.\n")
+        ("fluid_source.melt_porosity_ceiling", opt::value<double>(&p.bc.melt_porosity_ceiling)->default_value(1.0),
+         "control.has_rock_melting: melting stops at this porosity (the melting target is capped here; the "
+         "Katz excess stays solid, its latent heat unabsorbed). The phase change's own limit, as "
+         "fluid_source.melt_porosity_floor is for freezing: melting and freezing pass the transport bounds "
+         "mat.porosity_min/max. Must be in (melt_porosity_floor, 1]. Default 1 = the Katz equilibrium alone.\n")
         ("fluid_source.latent_heat", opt::value<double>(&p.bc.latent_heat)->default_value(4.0e5),
          "control.has_rock_melting: latent heat of fusion L [J/kg]. Each step the melted solid mass "
          "rho0[mattype_ref]*Gamma_v*dt absorbs L (consolidation releases it) as an element temperature "
@@ -1036,12 +1041,19 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.has_rock_melting", opt::value<bool>(&p.control.has_rock_melting)->default_value(false),
          "Rock melting through the compaction-flow conversion socket (doc/dev/compaction-flow-melting.md). "
-         "Each step the porosity relaxes toward the Katz et al. (2003) equilibrium melt fraction of the "
-         "element's fertile rock (marker share of mat.mattype_partial_melting_mantle) at its SOLID mean "
-         "stress and temperature: Gamma_v = (phi_eq - phi)/fluid_source.melt_time_in_yr, melting > 0 and "
-         "consolidation < 0, so decompression melts and compression or cooling freezes. Two-sided like "
-         "fluid_source.gaussian_rate (porosity slot melt_rock + the conjugate pf volume source), counted in "
-         "the compaction_dphi_frac dt cap. Requires porosity_evolution_option = 3.\n")
+         "Each step the melt mass fraction relaxes toward the Katz et al. (2003) equilibrium F of the "
+         "element's fertile rock (marker share of mat.mattype_partial_melting_mantle) at its reference "
+         "lithostatic pressure (control.ref_pressure_option: 0 = rho0[mattype_ref] at the reference "
+         "temperature, no thermal expansion; 3 = the linear-geotherm lithostat; the PREM options, kept only "
+         "with num_materials > 1, impose PREM's 1019/2548/2928 kg/m^3 ocean and crust) and temperature; "
+         "dynamic and compaction pressures do not enter, and with has_topo_ref_pressure = no the depth is "
+         "measured from the fixed z = 0 datum. The source is "
+         "the solid volume that vacates, Gamma_v = (F - m)*M/(rho_s*fluid_source.melt_time_in_yr) (M the mixture "
+         "mass per volume). Melting > 0 wherever the rock is below its equilibrium (heating, or "
+         "decompression as the reference depth shrinks); consolidation < 0 only where the fertile rock "
+         "is SUBSOLIDUS (F = 0), down to fluid_source.melt_porosity_floor -- melt in transit above the solidus "
+         "passes. Two-sided like fluid_source.gaussian_rate (porosity slot melt_rock + the conjugate pf volume "
+         "source), counted in the compaction_dphi_frac dt cap. Requires porosity_evolution_option = 3.\n")
 
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
@@ -1952,7 +1964,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Index of schist material. For mat.phase_change_option 3: mattype_metasediment dehydrates to this "
          "(Wei et al. 2004). Default -1 (unset); must be set while mat.has_sediment_metamorphism is on.")
         ("mat.mattype_extrusive", opt::value<int>(&p.mat.mattype_extrusive)->default_value(-1),
-         "Material of the extruded surface deposit (bc.surface_extrusion); -1 = mattype_sediment.\n")
+         "Material of the extruded surface deposit (bc.surface_extrusion); -1 = mattype_sediment. "
+         "With control.has_rock_melting and mat.rock_melt_depletion its markers carry "
+         "mat.rock_melt_solid_depletion, as consolidated melt does; otherwise D = 0.\n")
         ("mat.extrusion_spread", opt::value<double>(&p.mat.extrusion_spread)->default_value(0.0),
          "Lateral spreading of the extruded deposit (bc.surface_extrusion): the FRACTION of "
          "the deposit smoothed over the surface facet graph per sweep, in [0, 1]; 0 (default) = the "
@@ -2263,9 +2277,13 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.compaction_viscosity_exponent", opt::value<double>(&p.mat.compaction_viscosity_exponent)->default_value(0.0),
          "Compaction-flow compaction-viscosity porosity exponent m in zeta = r_zeta*eta*phi^-m_visc.\n")
         ("mat.porosity_min", opt::value<double>(&p.mat.porosity_min)->default_value(0.0),
-         "Compaction-flow porosity lower clamp in the porosity-evolution update. Default 0.\n")
+         "Compaction-flow porosity lower clamp on melt TRANSPORT in the porosity-evolution update. Rock "
+         "freezing (control.has_rock_melting) may take phi below it, to fluid_source.melt_porosity_floor; the "
+         "pair and undrained storage then keep this floor's phi*beta_f. Default 0.\n")
         ("mat.porosity_max", opt::value<double>(&p.mat.porosity_max)->default_value(1.0),
-         "Compaction-flow porosity upper clamp in the porosity-evolution update. Default 1.\n")
+         "Compaction-flow porosity upper clamp on melt TRANSPORT in the porosity-evolution update. Rock "
+         "melting (control.has_rock_melting) may take phi above it, toward the Katz equilibrium, up to "
+         "fluid_source.melt_porosity_ceiling. Default 1.\n")
         ("control.compaction_fixed_stress", opt::value<double>(&p.control.compaction_fixed_stress)->default_value(0.0),
          "Fixed-stress split coupling of pf to the solid stress "
          "(doc/dev/compaction-flow-yp-pair.md): c > 0 adds c*alpha^2/K to the pf "
@@ -2361,7 +2379,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Requires rock_melt_depletion.\n")
         ("mat.rock_melt_solid_depletion", opt::value<double>(&p.mat.rock_melt_solid_depletion)->default_value(-1.0),
          "control.has_rock_melting: depletion D given to a solidified-melt marker (and the floor when the "
-         "melt refreezes into the residue). Must be < 1. Negative = ENRICHED: its equilibrium is "
+         "melt refreezes into the residue); the extruded deposit's markers (bc.surface_extrusion) "
+         "carry it too. Must be < 1. Negative = ENRICHED: its equilibrium is "
          "F_eff = F*(1 - D), the peridotite solidus with (1 - D)x the productivity above it and nothing "
          "below it (default -1: 2x; a basalt is ~20x in its 1100-1200 C melting window, so -1 is "
          "conservative). Depleted residue (D > 0) melts on (F - D)/(1 - D).\n")
@@ -4272,7 +4291,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 // registered default -- error there. Seven shipped verification cfgs
                 // (cf-func/base-*, verify-t1/t1-v*) write 0.0 EXPLICITLY and ran clean
                 // historically (their phi never reached 0): an informed choice stays
-                // runnable, loudly.
+                // runnable, loudly. Exception: under control.has_rock_melting freezing may take phi
+                // below the transport floor, so every storage site floors at max(porosity_min, CF_PHI_EPS).
                 if ( p.mat.porosity_min <= 0.0 ) {
                     if ( vm.defaulted("mat.porosity_min") ) {
                         die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair with mat.porosity_min left at its "
@@ -4282,7 +4302,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                                   "accept the NaN hazard on a run whose phi provably stays positive.");
                     }
                     std::cerr << "Warning: control.compaction_yp_pair with an EXPLICIT mat.porosity_min = "
-                              << p.mat.porosity_min << " -- S_pair = phi*beta_f has no floor; "
+                              << p.mat.porosity_min << " -- S_pair = phi*beta_f has no floor (1e-8 under "
+                              << "control.has_rock_melting); "
                               << "if transport drives phi to 0 anywhere the run NaNs (Tier-2 "
                               << "R2-13).\n";
                 }
@@ -4312,11 +4333,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "control.compaction_fixed_stress and control.compaction_undrained (v1; composability deferred "
                               "until the pair is validated).");
                 }
-                // The pair's intrinsic-solid writeback P_s = pf + P_e/(1-phi) is singular at
-                // phi = 1, and update_porosity clamps phi AT porosity_max -- so the pair
-                // requires phi_max strictly below 1 (validated pair cfgs use <= 0.5). The
-                // Stage-2 pair storage (alpha - phi)*beta_s additionally goes NEGATIVE where
-                // phi exceeds alpha, so phi_max must stay below the smallest Biot alpha too.
+                // The pair's intrinsic-solid writeback P_s = pf + P_e/(1-phi) is singular at phi =
+                // 1, and melting may pass the transport bound porosity_max, so the pair requires
+                // phi_max < 1. The pair storage (alpha - phi)*beta_s goes negative where phi >
+                // alpha: phi_max must also stay below the smallest Biot alpha.
                 {
                     // p.mat.biot_coeff fills later in validate_parameters (get_numbers below): read
                     // a local copy; the member vector is empty here.
@@ -4534,10 +4554,23 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               p.bc.melt_time_in_yr, ".");
                 }
                 if ( p.bc.freeze_time_in_yr <= 0.0 )
-                    p.bc.freeze_time_in_yr = p.bc.melt_time_in_yr;            // default: one tau
+                    p.bc.freeze_time_in_yr = p.bc.melt_time_in_yr;          // default: one tau
+                // The Katz depletion increment divides by 1 - phi (melting.cxx): transport stays
+                // below 1.
+                if ( p.mat.porosity_max >= 1.0 ) {
+                    std::cerr << "Error: control.has_rock_melting needs mat.porosity_max < 1; got "
+                              << p.mat.porosity_max << ".\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
                 if ( p.bc.melt_porosity_floor < 0.0 || p.bc.melt_porosity_floor >= 1.0 ) {
                     die_error(EXIT_CONFIG_VALUE, "fluid_source.melt_porosity_floor must be in [0, 1); got ",
                               p.bc.melt_porosity_floor, ".");
+                }
+                if ( p.bc.melt_porosity_ceiling <= p.bc.melt_porosity_floor
+                     || p.bc.melt_porosity_ceiling > 1.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "fluid_source.melt_porosity_ceiling must be in "
+                              "(fluid_source.melt_porosity_floor = ", p.bc.melt_porosity_floor, ", 1]; got ",
+                              p.bc.melt_porosity_ceiling, ".");
                 }
                 if ( p.mat.rock_melt_cpx_modal < 0.0 || p.mat.rock_melt_cpx_modal > 1.0 ) {
                     std::cerr << "Error: mat.rock_melt_cpx_modal is a modal fraction in [0, 1]; got "

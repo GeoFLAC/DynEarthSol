@@ -114,4 +114,11 @@ inline double mass_to_volume_fraction(double F, double rho_s, double rho_f)
     return vf / (vf + vs);
 }
 
+// The inverse, porosity -> melt MASS fraction: F = phi*rho_f / ((1-phi)*rho_s + phi*rho_f).
+#pragma acc routine seq
+inline double volume_to_mass_fraction(double phi, double rho_s, double rho_f)
+{
+    return phi * rho_f / ((1.0 - phi) * rho_s + phi * rho_f);
+}
+
 #endif

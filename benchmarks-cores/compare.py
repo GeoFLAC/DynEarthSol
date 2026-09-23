@@ -104,6 +104,12 @@ def read_data(des, frame):
             stuff.dmg = des.read_field(frame, 'damage')
         except KeyError:
             stuff.dmg = np.zeros_like(stuff.phi)
+        # Rock melting (control.has_rock_melting + mattype_solidified_melt): the solidified volume
+        # not yet turned into a marker -- persistent restart state, zero when absent.
+        try:
+            stuff.acc = des.read_field(frame, 'rock solid acc')
+        except KeyError:
+            stuff.acc = np.zeros_like(stuff.phi)
     except KeyError:
         # No compaction flow fields; fill with zeros for comparison
         stuff.vd_x = np.zeros_like(stuff.vx)
@@ -114,6 +120,7 @@ def read_data(des, frame):
         stuff.phi = np.zeros_like(stuff.pls)
         stuff.vap = np.zeros_like(stuff.pls)
         stuff.dmg = np.zeros_like(stuff.pls)
+        stuff.acc = np.zeros_like(stuff.pls)
 
     # NMD sub-patch drift (control.nmd_stab_modulus): flag-gated, and INDEPENDENT of
     # compaction flow, so it is read outside the block above. It is now carried across a
@@ -151,6 +158,8 @@ def read_data(des, frame):
     stuff.m_id = marker_data[markersetname + '.id']
     stuff.m_mat = marker_data[markersetname + '.mattype']
     stuff.m_time = marker_data[markersetname + '.time']
+    # marker depletion D (rock melting); zero when the frame predates the field
+    stuff.m_fmelt = marker_data.get(markersetname + '.fmelt', np.zeros_like(stuff.m_time))
     return stuff
 
 
@@ -227,13 +236,15 @@ def compare(old, new):
             (old.phi,    new.phi,    'Porosity'),
             (old.vap,    new.vap,    'Vapour phi'),
             (old.dmg,    new.dmg,    'cf damage'),
+            (old.acc,    new.acc,    'R.solid acc'),
             (old.vdrift, new.vdrift, 'NMDvol drift'),
             (old.phi_base, new.phi_base, 'phi baseline'),
             (old.visc,   new.visc,   'Viscosity'),
             (old.m_x,    new.m_x,    'Marker X'),
             (old.m_z,    new.m_z,    'Marker Z'),
             (old.m_mat,  new.m_mat,  'Marker Mat'),
-            (old.m_time, new.m_time, 'Marker Time')]:
+            (old.m_time, new.m_time, 'Marker Time'),
+            (old.m_fmelt, new.m_fmelt, 'Marker D')]:
         f, nz = reldiff_and_show_msg(a, b, kind, size_width)
         n_fail += f; n_nonzero += nz
     return n_fail, n_nonzero

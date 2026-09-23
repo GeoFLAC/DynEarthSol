@@ -13,14 +13,18 @@
 // doc/dev/compaction-flow-melting.md): the Katz equilibrium rate, its latent heat, and the
 // marker-carried depletion. The porosity/pf plumbing they feed lives in compaction_flow.cxx.
 
-// See compaction_flow.hpp. Returns the RAW rate (phi_eq - phi)/tau; the per-step cache applies the exact
-// frozen-target factor (dynearthsol.cxx). P is the SOLID mean stress -tr(sigma)/NDIMS (compression-
-// positive, floored at 0, in GPa for Katz; the previous step's stress, since the cache is built
-// before update_stress), T the nodal mean. Per marker the equilibrium is that of its OWN rock,
-// with D the marker's depletion (mat.rock_melt_depletion) = melt PRODUCED from it (mass fraction
-// of the original rock). Only melt that has LEFT depletes the residue's target, so the extracted
-// part is D_x = max(D - m_e, 0) with m_e the element's present melt (mass fraction): melt kept
-// in place gives back the batch target F, drained melt lowers it.
+// Katz rock melting (doc/dev/compaction-flow-melting.md): the RAW non-equilibrium rate
+// Gamma_v = (F_e - m_e)*M/(rho_s*tau) [1/s], the solid volume vacated per unit volume and time (the
+// CfMeltSrc socket, slot LED_ROCK) as the melt mass fraction m_e relaxes toward the Katz (2003)
+// equilibrium F_e over tau (M = mixture mass per volume); the per-step cache applies the exact
+// frozen-target factor (dynearthsol.cxx). Consolidation (Gamma_v < 0) is in the body. P is the
+// element's reference lithostat (ref_pressure_e, control.ref_pressure_option, refreshed each step;
+// in GPa for Katz), T the nodal mean; with no lagged state, compute_dt can evaluate it fresh.
+// Per marker the equilibrium is that of its OWN rock, with D the marker's depletion
+// (mat.rock_melt_depletion) = melt PRODUCED from it (mass fraction of the original rock). Only melt
+// that has LEFT depletes the residue's target, so the extracted part is D_x = max(D - m_e, 0) with
+// m_e the element's present melt (mass fraction): melt kept in place gives back the batch target
+// F, drained melt lowers it.
 //   D >= 0 (residue):          F_eff = clip((F - D_x)/(1 - D_x))  -- fraction of the residue that
 //                              still melts; nothing once D_x reaches F
 //   D <  0 (solidified melt):  F_eff = clip(F*(1 - D))            -- an ENRICHED source: the same
@@ -38,8 +42,11 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     double T = 0.0;
     for (int i = 0; i < NODES_PER_ELEM; ++i) T += (*var.temperature)[conn[i]];
     T /= NODES_PER_ELEM;
-    ConstTensorAccessor s = (*var.stress)[e];
-    const double P_GPa = std::max(0.0, -trace(s) / NDIMS) * 1.0e-9;
+    // Not the stress-trace LEVEL: its volumetric part carries an element-scale strain mode the
+    // smoothed force balance never damps.
+    // DEV(tried, 2026-09-23): the trace read gave a 700 MPa spread in a 1-Myr viscous sill (commit
+    //   "fix: rock-melt conventions, clamps, Katz at the lithostat; deposits").
+    const double P_GPa = std::max(0.0, (*var.ref_pressure_e)[e]) * 1.0e-9;
     const double F = katz::melt_fraction(P_GPa, T, 0.01 * param.mat.rock_melt_water_wt,   // wt% -> mass fraction
                                          param.mat.rock_melt_cpx_modal);
     // front(), not [0]: in device code nvc++ 26.5 reads operator[] of a vector of pointers as the
@@ -50,7 +57,8 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     const int mt_sol  = param.mat.mattype_solidified_melt;
     const double rho_s = param.mat.rho0[param.mat.mattype_ref], rho_f = cf_rho_f(param);
     const double phi = (*var.porosity)[e];
-    const double m_e = phi * rho_f / (phi * rho_f + (1.0 - phi) * rho_s);   // present melt, mass fraction
+    const double M = (1.0 - phi) * rho_s + phi * rho_f;   // mixture mass per unit volume
+    const double m_e = phi * rho_f / M;                    // present melt, mass fraction
     double feff_sum = 0.0, dsum = 0.0;
     int nmelt = 0;
     for (std::size_t i = 0; i < mk.size(); ++i) {
@@ -69,9 +77,18 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     }
     depl = nmelt ? dsum / nmelt : 0.0;
     const double F_e = mk.empty() ? 0.0 : feff_sum / mk.size();
-    phi_eq = mass_to_volume_fraction(F_e, rho_s, rho_f);
-    if (phi_eq >= phi)   // melting: the residue is below its own equilibrium
-        return (phi_eq - phi) / (param.bc.melt_time_in_yr * YEAR2SEC);
+    phi_eq = mass_to_volume_fraction(F_e, rho_s, rho_f);   // diagnostic (rock melt phi_eq)
+    // The relaxation is on the melt MASS fraction, F_e - m_e: the mass to convert is (F_e - m_e)*M
+    // per unit volume, and the socket's rate is the SOLID VOLUME it vacates, /rho_s (the pf
+    // conjugate and the latent heat both read it in that convention). Relaxing the porosity to
+    // its volume-fraction target instead over-melts the solid by rho_s/rho_f wherever the matrix
+    // does not accommodate the melt's expansion.
+    const double conv = M / rho_s;   // mass fraction -> solid volume fraction vacated
+    // Melting stops at fluid_source.melt_porosity_ceiling (default 1 = the Katz equilibrium alone), the phase
+    // change's own limit, independent of the transport bounds; phi_eq stays the Katz value.
+    const double F_t = std::min(F_e, volume_to_mass_fraction(param.bc.melt_porosity_ceiling, rho_s, rho_f));
+    if (F_t >= m_e)   // melting: the residue is below its own equilibrium (capped at the ceiling)
+        return conv * (F_t - m_e) / (param.bc.melt_time_in_yr * YEAR2SEC);
     // Consolidation happens only where the rock is SUBSOLIDUS (fertile F = 0). Above the solidus
     // the excess over the residue's target is melt in transit, a liquid phase the residue's F_eff
     // says nothing about, and it passes: frozen, it would become enriched markers that raise the
@@ -84,9 +101,10 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     //   porosity_min floor made an unlimited base reservoir
     //   (doc/dev/compaction-flow.md, rock-freeze-subsolidus).
     if (F > 0.0) return 0.0;
-    const double target = std::max(phi_eq, param.bc.melt_porosity_floor);
-    if (phi <= target) return 0.0;
-    return (target - phi) / (param.bc.freeze_time_in_yr * YEAR2SEC);
+    // F = 0 here, so F_e = 0 and the floor is the target (as a melt mass fraction).
+    const double m_t = volume_to_mass_fraction(param.bc.melt_porosity_floor, rho_s, rho_f);
+    if (m_e <= m_t) return 0.0;
+    return conv * (m_t - m_e) / (param.bc.freeze_time_in_yr * YEAR2SEC);
 }
 
 
@@ -120,9 +138,9 @@ double apply_rock_melt_latent_heat(const Param& param, const Variables& var, dou
 
 // See compaction_flow.hpp. Runs once per mechanical step after the porosity update (var.dt = full
 // step), from the same cached rate. Melting (dphi > 0) depletes every meltable marker of the
-// element: the melt VOLUME dphi came from solid mass rho_f*dphi, i.e. the fraction
-// (rho_f/rho_s)*dphi/(1 - phi) of the present residue, which is (1 - D) of the marker's original
-// rock -- so dD_m = (rho_f/rho_s)*dphi/(1 - phi)*(1 - D_m), the unit F_eff consumes.
+// element: dphi is the SOLID volume vacated (the socket convention), i.e. the fraction
+// dphi/(1 - phi) of the present residue, which is (1 - D) of the marker's original rock -- so
+// dD_m = dphi/(1 - phi)*(1 - D_m), the unit F_eff consumes.
 // Consolidation (dphi < 0)
 // does not re-fertilise the residue: the solidified volume accumulates per element
 // (var.rock_solid_acc, a fraction of the element volume) and every full marker-share of it
@@ -133,6 +151,7 @@ double apply_rock_melt_latent_heat(const Param& param, const Variables& var, dou
 void update_rock_melt_depletion(const Param& param, Variables& var)
 {
     if (!param.mat.rock_melt_depletion) return;
+    #pragma acc wait   // host sweep: the cached rate and phi come from async device kernels
     MarkerSet& ms = *var.markersets[0];
     int_vec2D& mie = *var.markers_in_elem;
     int_vec2D& em  = *var.elemmarkers;
@@ -144,11 +163,10 @@ void update_rock_melt_depletion(const Param& param, Variables& var)
     int mt_sol  = param.mat.mattype_solidified_melt;
     double D_sol = param.mat.rock_melt_solid_depletion;
     double dt = var.dt;
-    double rf_rs = cf_rho_f(param) / param.mat.rho0[param.mat.mattype_ref];   // melt volume -> solid mass
     long created = 0;
     // Marker writes are per element (a marker belongs to one element), so the element loop is
     // race-free; the appends below are serial. Host-only marker sweep, hence no acc twin.
-    #pragma omp parallel for default(none) shared(var, ms, mie, rate, phi, acc, nnew, mt_fert, mt_sol, D_sol, dt, rf_rs) \
+    #pragma omp parallel for default(none) shared(var, ms, mie, rate, phi, acc, nnew, mt_fert, mt_sol, D_sol, dt) \
         reduction(+:created)
     for (int e = 0; e < var.nelem; ++e) {
         nnew[e] = 0;
@@ -156,9 +174,10 @@ void update_rock_melt_depletion(const Param& param, Variables& var)
         if (dphi == 0.0) continue;
         const int_vec& mk = mie[e];
         if (mk.empty()) continue;
-        // fraction of the PRESENT residue converted; phi <= porosity_max < 1, so the 1e-6 floor only
-        // guards the division and is never reached
-        const double dres = rf_rs * dphi / std::max(1.0 - phi[e], 1.0e-6);
+        // fraction of the PRESENT residue converted; phi < 1 (transport stays below porosity_max < 1,
+        // validated with has_rock_melting; melting below the Katz equilibrium short of the liquidus),
+        // so the 1e-6 floor only guards the division
+        const double dres = dphi / std::max(1.0 - phi[e], 1.0e-6);
         if (dphi > 0.0) {
             for (std::size_t i = 0; i < mk.size(); ++i) {
                 const int mt = ms.get_mattype(mk[i]);

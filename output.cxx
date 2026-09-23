@@ -396,13 +396,13 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // append-only rule below) = cumulative melt volume CREATED by the prescribed conversion
 // point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
 // convention like melt_plastic (melting accumulates negative); var.cf_budget[5].
-// melt_rock (appended LAST, after n_hg) = cumulative melt volume CREATED by rock melting
+// led_rock = cumulative SOLID volume vacated by rock melting
 // (control.has_rock_melting, Stage B of the same PRD; consolidation accumulates positive),
 // REMOVED-sign convention; var.cf_budget[LED_ROCK]. Left out of heat_melt_debit while
 // fluid_source.latent_heat > 0 (it then pays its own latent heat, below); with L = 0 it is
 // athermal like the other paths and stays in the debit.
-// heat_rock (appended after melt_rock) = cumulative latent heat applied by rock melting [J],
-// heating positive (melting negative); == L*rho0[mattype_ref]*melt_rock to round-off (the same
+// heat_rock = cumulative latent heat applied by rock melting [J],
+// heating positive (melting negative); == L*rho0[mattype_ref]*led_rock to round-off (the same
 // rate feeds both; the subcycle sums it in pieces), so the ratio of the two columns is a live
 // check of the energy/porosity pairing. Melt the phi clamps remove keeps its latent heat here
 // and is repriced in heat_melt_debit through led_clamped. var.cf_heat_rock; 0 when L = 0.
@@ -618,7 +618,11 @@ void Output::write_cf_budget(const Variables& var, double dt)
         if (std::abs(pc) > pc_absmax) pc_absmax = std::abs(pc);
         if (std::abs(divq) > divq_absmax) divq_absmax = std::abs(divq);
 
-        if (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps) ++n_phi_bound;
+        // Rock melting may leave phi past a bound with no limiter acting (frozen below phi_lo,
+        // melted past phi_hi): there count only the elements AT a bound.
+        if (param.control.has_rock_melting
+                ? (std::abs(phi - phi_lo) <= bound_eps || std::abs(phi - phi_hi) <= bound_eps)
+                : (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps)) ++n_phi_bound;
 
 
         // Re-derive the clamp/cap references exactly as the kernel does (compute_compaction /
@@ -688,6 +692,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     step_prev_ = var.steps;
 
     // See the column note above: the latent heat never absorbed for the melt this run created.
+    // LED_ROCK (led_rock) is SOLID volume vacated (not melt volume), so its own ledger prices it at rho_s*L
+    // (heat_rock); here, with L = 0, it is priced like the fluid columns.
     const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PLASTIC] + var.cf_budget[LED_VOLADV]
                                   + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP] + var.cf_budget[LED_PINNED_TOP]
                                   + (param.bc.latent_heat > 0.0 ? 0.0 : var.cf_budget[LED_ROCK]));

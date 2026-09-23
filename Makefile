@@ -702,6 +702,7 @@ INCS =	\
 	runtime_info.hpp \
 	sortindex.hpp \
 	compaction_flow.hpp \
+	melting.hpp \
 	unsaturated.hpp \
 	utils.hpp
 

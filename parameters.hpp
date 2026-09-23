@@ -353,9 +353,10 @@ struct Control {
 
 
     // Rock melting through the compaction-flow conversion socket (Stage B of
-    // doc/dev/compaction-flow-melting.md): the porosity relaxes toward the Katz (2003) equilibrium
-    // melt fraction of the fertile rock at the element's solid pressure and temperature,
-    // Gamma_v = (phi_eq - phi)/tau (melting > 0, consolidation < 0), booked to budget slot 9
+    // doc/dev/compaction-flow-melting.md): the melt mass fraction relaxes toward the Katz (2003)
+    // equilibrium of the fertile rock at the element's reference lithostat and temperature,
+    // Gamma_v = (F_e - m_e)*M/(rho_s*tau), solid volume vacated (melting > 0, consolidation < 0),
+    // booked to budget slot 9
     // with the conjugate pf volume source. Requires porosity_evolution_option = 3.
     bool has_rock_melting;
 
@@ -714,6 +715,8 @@ struct BC {
     double melt_porosity_floor;     // subsolidus consolidation stops at this porosity (freezing
                                     // only -- NOT a transport clamp): keeps a frozen lid permeable
                                     // so melt below it is not dead-ended. Default 0.
+    double melt_porosity_ceiling;   // melting stops at this porosity (the phase change's own limit,
+                                    // NOT a transport clamp). Default 1 = the Katz equilibrium alone.
     double latent_heat;             // latent heat of rock fusion [J/kg]; 0 = no thermal
                                     // feedback (bit-exact off). Default 4e5 (basalt).
     bool   fix_bottom_porosity;     // reservoir base: pin BOUNDZ0 elements' phi to phi0 every
@@ -1170,7 +1173,9 @@ struct Mat {
     int mattype_solidified_melt;    // material of the markers GENERATED where melt consolidates
                                     // (one per marker-share of solidified volume, genesis 5);
                                     // -1 (default) = none, the melt refreezes into the residue
-    double rock_melt_solid_depletion; // D given to a solidified-melt marker; < 0 = enriched
+    double rock_melt_solid_depletion; // D given to a solidified-melt marker and, with
+                                    // rock_melt_depletion, to the extruded deposit's markers;
+                                    // < 0 = enriched
                                     // source: (1 - D)x productivity above the solidus, nothing
                                     // below (default -1 = 2x)
     double fluid_conductivity;      // fluid thermal conductivity [W/m/K] (water 0.56; basaltic
@@ -1866,7 +1871,8 @@ struct Variables {
     // have been retired from the FRONT of this list (the bc.surface_drain_efficiency eruption drain, then the
     // mat.porosity_background_relax surface sponge), so these indices sit two lower than in any log or
     // comment written before those removals; the freed room is reused at the END by slot [8].
-    //   [0] porosity clamps at porosity_min/max (transport stage)
+    //   [0] porosity clamps at porosity_min/max (transport stage; under rock melting also the phi >= 0
+    //       floor of freezing, and an element the phase change moved outside the bounds is not pulled back)
     //   [1] bottom-reservoir phi pin (fix_bottom_porosity; negative when the reservoir feeds melt), and
     //       the remesh base re-seat (options 1/11/13): material refilled from below the restored base
     //   [2] net transport outflux dt*sum(divq*vol): melt leaving through the domain boundary --

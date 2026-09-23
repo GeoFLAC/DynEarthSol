@@ -231,8 +231,6 @@ restart-cmp:
 #      changed with zero gate coverage. Field-compare pins also freeze dt/nsub implicitly
 #      (a dt_compaction change shifts the substep sizes and the fields drift).
 #   6. Skempton undrained response (cf-skem below)
-#   8. Rock melting (test-cf-rockmelt-tiny): the Katz-equilibrium conversion source through
-#      the compaction-flow socket, pinned snapshot + restart determinism (budget slot 9 checkpointed).
 #   7. Reservoir base inflow (test-cf-basefeed-tiny): the ONLY case with
 #      fix_bottom_porosity = yes. That branch evaluates the permeability law on its own
 #      line, so before this case a change to it passed the whole gate unseen.
@@ -320,6 +318,25 @@ restart-cmp:
 #  22. Top-row mean stress (test-top-mean-stress-tiny, no compaction flow): uniform elastic shortening of a
 #      free-topped box without gravity. Compaction-flow-tests/top_mean_stress_check.py: the top row carries the interior's
 #      sxx (ratio 0.9998); it froze at +0.008 vs -98.2 MPa while correct_surface_element zeroed dv.
+#  23. Extruded deposit under rock melting (test-cf-extrude-rockmelt-tiny): the item-11 case with
+#      control.has_rock_melting armed but inert (melt_time_in_yr = 1e12 yr). Gated ANALYTICALLY by
+#      compaction-flow-tests/cf_extr_fmelt_check.py: every deposit marker carries mat.rock_melt_solid_depletion exactly
+#      (-0.7, not the default), every host marker stays fertile (measured 3.6e-9, tol 1e-6). No pin.
+#      The pre-change code seeded the same 18 deposit markers fertile: |D - D_sol| = 0.7.
+#      Scope: the seeding plumbing only. The deposit material is neither fertile nor solidified
+#      melt here, so its D is never read, and no sediment marker is seeded (the 0.0 of the
+#      sediment call is covered by reading, not by this item).
+#  24. Rock melting (test-cf-rockmelt-tiny, -L0, -solid): the Katz-equilibrium conversion source
+#      through the compaction-flow socket, pinned snapshots + restart determinism (budget slot 9
+#      checkpointed).
+#  25. Rock phase change vs the porosity clamp (test-cf-rockfreeze-tiny, -rockfreeze-pair-tiny,
+#      -rockmelt-ceiling-tiny): the melt is immobile (hydraulic_perm 1e-15), so the clamp must never act.
+#      compaction-flow-tests/cf_rock_clamp_check.py: freezing (floor 0) takes phi through porosity_min = 0.005 to ~1e-5 with
+#      led_clamped 0, under the viscous mode and under EVP + compaction_yp_pair; melting passes
+#      porosity_max = 0.1 and stops at melt_porosity_ceiling = 0.2 (Katz phi_eq ~0.3) without deleting melt;
+#      heat_rock == L rho_s melt_rock. The pair
+#      arm needs mat.cavitation: without it the suction of melt freezing in the rigid cold frame
+#      detonates the pair.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -393,7 +410,19 @@ cf-t0-run:
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny-L0.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-rockmelt-solid-tiny.cfg
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-rockmelt-solid-tiny.cfg
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-rockmelt-solid-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-cf-extrude-rockmelt-tiny.cfg
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-extrude-rockmelt-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_extr_fmelt_check.py
+	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-tiny.cfg
+	cd .. && DES_MODE=freeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
+	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-pair-tiny.cfg
+	cd .. && DES_MODE=freeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-pair-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
+	${MAKE} test CASE=compaction-flow-tests/test-cf-rockmelt-ceiling-tiny.cfg
+	cd .. && DES_MODE=melt DES_MODEL_PATH=benchmarks-cores/cf-rockmelt-ceiling-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

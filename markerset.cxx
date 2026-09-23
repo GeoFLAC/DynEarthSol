@@ -249,7 +249,8 @@ template
 void MarkerSet::append_marker<ConstShapefnAccessor>(ConstShapefnAccessor eta, int el, int mt , double ti, double z, double distance, double slope, int genesis );
 
 void MarkerSet::set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
-                                  int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+                                  int mattype, double fmelt, double_vec& edvacc, int_vec2D& elemmarkers,
+                                  int_vec2D& markers_in_elem)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
@@ -413,6 +414,7 @@ void MarkerSet::set_surface_marker(const Param& param, const Variables& var, con
 
         marker_data_all.emplace_back(data, elem, mattype, 
                 var.time / YEAR2SEC, depth, distance, slope, genesis);
+        marker_data_all.back().fmelt = fmelt;
     }
 
     append_markers(marker_data_all);

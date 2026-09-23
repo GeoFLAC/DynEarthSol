@@ -2820,6 +2820,10 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     // (non-const locals: g++ 8 rejects a const in shared(); the acc kernels take them firstprivate)
     bool extrude = param.bc.surface_extrusion;
     int mat_x = extrusive_material(param);
+    // Erupted melt solidifies like consolidated melt, so its markers carry the same depletion
+    // (rock_melt_solid_depletion, melting.cxx); 0 = fertile when either flag is off.
+    double fmelt_x = (param.control.has_rock_melting && param.mat.rock_melt_depletion)
+                     ? param.mat.rock_melt_solid_depletion : 0.0;
 
     if (extrude) {
         // ONE pass per top element (var.etmp holds its deposit volume, summed atomically above;
@@ -2930,11 +2934,11 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
                 (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
         }
         if (deposit_markers) {
-            markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
+            markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment, 0.0,
                                              edvacc, elemmarkers, markers_in_elem);
             // The extrusive deposit, with its own accumulator and material.
             if (extrude)
-                markersets[0]->set_surface_marker(param, var, volume, mat_x,
+                markersets[0]->set_surface_marker(param, var, volume, mat_x, fmelt_x,
                                                  *surfinfo.edvacc_extr, elemmarkers, markers_in_elem);
         }
     }
