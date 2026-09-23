@@ -2,6 +2,8 @@
 #define DYNEARTHSOL3D_FIELDS_HPP
 
 #include <cmath>
+#include "constants.hpp"
+#include "parameters.hpp"
 
 // Element shape gradients shared by field updates and the current-rate timestep bound.
 #ifdef THREED
@@ -54,6 +56,28 @@ inline void get_local_shape_fn(const Variables &var, int e,
     shpdz[2] = iv * (d[1][0] - d[0][0]);
 }
 #endif
+
+// The temperature field's Dirichlet set, defined ONCE: the sides with bc.tbc_* = 1 (by default
+// the top, at bc.surface_temperature) and the bottom row when it is pinned --
+// bc.has_bottom_temperature_bc, or the legacy vbc_z0 = 1/3 coupling (forced to 0 under the
+// Winkler foundation). A free base is zero-flux and conducts. Every writer of nodal temperature
+// (conduction, the latent-heat projections, the extrusion deposit heat) honours exactly this
+// set, so no correction can move a pinned row or be the only thing moving a free one. The
+// remesh-time bottom reset follows master's rule instead (every base node, remeshing_option 1/13).
+#pragma acc routine seq
+static inline bool is_temperature_dirichlet(const Param& param, uint bcflag)
+{
+    for (int i = 0; i < nbdrytypes_hydro; ++i)
+        if (param.bc.tbc[i] == 1 && (bcflag & (1u << i))) return true;
+    return (bcflag & BOUNDZ0) &&
+           (param.bc.has_bottom_temperature_bc || param.bc.vbc_z0 == 1 || param.bc.vbc_z0 == 3);
+}
+
+// Volume-weighted projection of an element temperature correction dT_e onto the nodes,
+// skipping is_temperature_dirichlet. Elements with dT_e == 0 contribute nothing, so a
+// correction confined to a few elements leaves the rest of the field untouched.
+void project_elem_dT_to_nodes(const Param& param, const Variables& var,
+                              const double_vec& dT_e, double_vec& temperature);
 
 // The same gradients as rows g[d][j] = dN_j/dx_d, for loops over the dimensions.
 #pragma acc routine seq

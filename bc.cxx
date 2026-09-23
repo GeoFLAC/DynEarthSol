@@ -14,6 +14,7 @@
 #include "hydraulics.hpp"
 #include "markerset.hpp"
 #include "barycentric-fn.hpp"
+#include "fields.hpp"
 #include "geometry.hpp"
 #include "utils.hpp"
 #ifdef HAS_GOSPL_CPP_INTERFACE

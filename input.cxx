@@ -929,7 +929,15 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.mantle_temperature", opt::value<double>(&p.bc.mantle_temperature)->default_value(1600),
          "Mantle temperature (in Kelvin)")
         ("bc.has_bottom_temperature_bc", opt::value<bool>(&p.bc.has_bottom_temperature_bc)->default_value(false),
-         "Fix bottom boundary temperature to bc.mantle_temperature (Dirichlet thermal BC, independent of vbc_z0)?")
+         "Fix bottom boundary temperature to bc.mantle_temperature (Dirichlet thermal BC)? Off, the base "
+         "follows bc.tbc_z0 (default: zero-flux; it conducts).\n"
+         "Migration (DEV, 2026-12-15): remeshing options 1 and 13 reset a zero-flux base to the bottom "
+         "temperature at every remesh (master's rule); the branch kept its remapped value.")
+        ("bc.hold_base_temperature", opt::value<bool>(&p.bc.hold_base_temperature)->default_value(false),
+         "Private. Hold the bottom boundary at its initial temperature (no conduction update there; "
+         "remeshing options 1 and 13 reset it as for bc.has_bottom_temperature_bc)?\n"
+         "Migration (DEV, 2026-12-15): vbc_z0 = 1 or 3 with the Winkler foundation off held the base "
+         "this way; master leaves that base free. Set this key to keep it held.")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
          "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
          "code becomes 0, and letters must give the normal as f.")
