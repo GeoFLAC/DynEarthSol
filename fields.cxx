@@ -108,6 +108,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_depo_extruded = 0.0;
     var.cf_heat_extruded = 0.0;
     var.cf_heat_adv = 0.0;
+    var.cf_heat_rock = 0.0;
     var.cf_extr_warned = false;
     var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
     var.cf_pt_resid_ps = -1.0;

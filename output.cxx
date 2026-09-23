@@ -398,7 +398,14 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // convention like melt_plastic (melting accumulates negative); var.cf_budget[5].
 // melt_rock (appended LAST, after n_hg) = cumulative melt volume CREATED by rock melting
 // (control.has_rock_melting, Stage B of the same PRD; consolidation accumulates positive),
-// REMOVED-sign convention; var.cf_budget[9]. Counted in heat_melt_debit with the others.
+// REMOVED-sign convention; var.cf_budget[LED_ROCK]. Left out of heat_melt_debit while
+// fluid_source.latent_heat > 0 (it then pays its own latent heat, below); with L = 0 it is
+// athermal like the other paths and stays in the debit.
+// heat_rock (appended after melt_rock) = cumulative latent heat applied by rock melting [J],
+// heating positive (melting negative); == L*rho0[mattype_ref]*melt_rock to round-off (the same
+// rate feeds both; the subcycle sums it in pieces), so the ratio of the two columns is a live
+// check of the energy/porosity pairing. Melt the phi clamps remove keeps its latent heat here
+// and is repriced in heat_melt_debit through melt_clamped. var.cf_heat_rock; 0 when L = 0.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -436,7 +443,8 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // i.e. the net melt CREATED DURING THE RUN by every non-conservative porosity path -- the
 // porosity clamps, plastic dilatancy, the advective-volume term, the prescribed conversion
 // source, the div(q) clip and the free-surface phi pin (removed-sign convention, so negating
-// gives created-positive;
+// gives created-positive; rock melting is EXCLUDED only while it pays its own latent heat, see
+// heat_rock);
 // a net REMOVAL therefore reads negative, the latent heat that freezing would have released and
 // nothing credited).
 // It is a FLOW, deliberately not including the melt the IC placed at t = 0. That stock is also
@@ -679,7 +687,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // See the column note above: the latent heat never absorbed for the melt this run created.
     const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PLASTIC] + var.cf_budget[LED_VOLADV]
                                   + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP] + var.cf_budget[LED_PINNED_TOP]
-                                  + var.cf_budget[LED_ROCK]);
+                                  + (param.bc.latent_heat > 0.0 ? 0.0 : var.cf_budget[LED_ROCK]));
     const double heat_melt_debit = cf_rho_f(param) * param.mat.extrusion_latent_heat
                                    * melt_created;
     // The companion boundary term: melt that left or entered without its enthalpy. The extruded
@@ -738,6 +746,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "nmd_sig_max[Pa]", 14, 8, sig_hg_max);
     cf_int(row, "nmd_n_armed", 8, n_hg);
     cf_real(row, "led_rock", 14, 8, var.cf_budget[LED_ROCK]);
+    cf_real(row, "heat_rock[J]", 14, 8, var.cf_heat_rock);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -1577,6 +1586,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // OUTSIDE the extrusion guard: update_temperature feeds these on any compaction-flow run, and a write
         // narrower than the read would silently resume them at 0 on a non-extrusion restart.
         bin.write_scalar(var.cf_heat_adv, "compaction_heat_adv");
+        bin.write_scalar(var.cf_heat_rock, "compaction_heat_rock");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

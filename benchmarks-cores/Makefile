@@ -391,6 +391,7 @@ cf-t0-run:
 		${PYTHON} benchmarks-cores/compaction-flow-tests/top_mean_stress_check.py
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny.cfg
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny-L0.cfg
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

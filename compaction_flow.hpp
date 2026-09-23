@@ -236,6 +236,13 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 #pragma acc routine seq
 double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq);
 
+// Latent heat of this step's rock melting (fluid_source.latent_heat): element correction
+// dT_e = -L*rho_s*Gamma_v*dt/(rho c)_mix from the SAME cached rate update_porosity integrated,
+// projected volume-weighted onto the nodes (project_elem_dT_to_nodes, so a pinned row keeps its
+// value). Returns the heat applied
+// [J], heating positive (melting < 0) -> var.cf_heat_rock / .compaction heat_rock.
+double apply_rock_melt_latent_heat(const Param& param, const Variables& var, double_vec& temperature);
+
 // r2 = squared distance from the element centroid to s.xc, from the caller (the centroid
 // accessor type differs between the plain and SYCL builds). Early-out beyond ~26 sigma (exp
 // argument < -700): this runs domain-wide per substep per PT sweep in evolve_pore_pressure.

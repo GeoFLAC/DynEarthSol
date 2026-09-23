@@ -709,6 +709,8 @@ struct BC {
     double melt_time_in_yr;         // control.has_rock_melting: relaxation time of phi toward
                                     // only -- NOT a transport clamp): keeps a frozen lid permeable
                                     // so melt below it is not dead-ended. Default 0.
+    double latent_heat;             // latent heat of rock fusion [J/kg]; 0 = no thermal
+                                    // feedback (bit-exact off). Default 4e5 (basalt).
     bool   fix_bottom_porosity;     // reservoir base: pin BOUNDZ0 elements' phi to phi0 every
                                     // step and open the base Darcy BC to a one-way inflow valve
     bool   fix_top_porosity;        // pin the BOUNDZ1-touching elements (var.top_elems) to phi0
@@ -1675,6 +1677,8 @@ struct Variables {
     // positive. Read the caveats in output.cxx's column note before using it as an energy
     // balance: it excludes the Dirichlet-adjacent share that never reaches the temperature field.
     double cf_heat_adv;       // cumulative melt-borne advective heat [J] -> .compaction heat_adv
+    double cf_heat_rock;      // cumulative rock-melting latent heat applied [J] (melting
+                               // negative) -> .compaction heat_rock; == L*rho_s*melt_rock by construction
     bool cf_extr_warned;      // NOT checkpointed -- re-warns once per restart.
                                // once-only warning: a top element with no node free to take the heat
     double l2_residual;

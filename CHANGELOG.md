@@ -360,8 +360,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   the porosity toward the Katz et al. (2003) equilibrium melt fraction at the
   element's solid pressure and temperature (`mat.rock_melt_tau_yr`,
   `rock_melt_water_wt`, `rock_melt_cpx_modal`), mass-conserving through the
-  two-phase conversion source; the `.compaction` log gains a `melt_rock` column and
-  frames the fields `rock melt phi_eq` / `rock melt rate`.
+  two-phase conversion source, and `mat.rock_melt_latent_heat` debits the
+  latent heat on the temperature field from the same rate; the `.compaction` log gains
+  `melt_rock` and `heat_rock` columns and frames the fields `rock melt phi_eq` /
+  `rock melt rate`.
 
 - The Docker images build `usemmg=1` and `hdf5=1` in the container, offline
   (`--network none`), and `docker run` mounts `./runs` for results, written as

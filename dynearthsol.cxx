@@ -1176,6 +1176,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             // OUTSIDE the surface_extrusion guard above: update_temperature feeds these on any
             // compaction-flow run.
             bin.read_scalar(var.cf_heat_adv, "compaction_heat_adv");
+            bin.read_scalar(var.cf_heat_rock, "compaction_heat_rock");
         }
     }
 
@@ -2136,8 +2137,8 @@ int main(int argc, const char* argv[])
                 if (param.control.has_rock_melting) {
                     double_vec& rate = *var.rock_melt_rate;
                     double_vec& peq  = *var.rock_melt_phi_eq;
-                    const double tau = param.bc.melt_time_in_yr * YEAR2SEC;
-                    const double fexact = -std::expm1(-var.dt / tau) * tau / var.dt;   // -> 1 as dt/tau -> 0
+                    double tau = param.bc.melt_time_in_yr * YEAR2SEC;     // non-const: gcc 8 shared()
+                    double fexact = -std::expm1(-var.dt / tau) * tau / var.dt;   // -> 1 as dt/tau -> 0
                     #ifndef ACC
                     #pragma omp parallel for default(none) shared(param, var, rate, peq, fexact)
                     #endif
@@ -2259,6 +2260,13 @@ int main(int argc, const char* argv[])
                         (*var.divq)[e] = divq_avg[e] * inv_nsub;
                 }
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
+                // Rock-melting latent heat (fluid_source.latent_heat > 0): debited on the temperature
+                // field from the same cached rate the porosity update just integrated, so the energy
+                // matches the melt created this step to round-off (var.dt is the full step here).
+                // It lands AFTER update_stress and before the next temperature_old snapshot, so
+                // has_thermal_stress never sees it -- validation forbids that combination.
+                if (param.control.has_rock_melting && param.bc.latent_heat > 0.0)
+                    var.cf_heat_rock += apply_rock_melt_latent_heat(param, var, *var.temperature);
                 if (param.sim.has_compaction_probe) {
                     #pragma acc wait   // host CSV writer reads element fields the chain kernels produce
                     write_cf_probe(param, var);

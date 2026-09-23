@@ -142,7 +142,14 @@ static void declare_parameters(opt::Registry &cfg,
          "melt fraction, Gamma_v = (phi_eq - phi)/tau, integrated exactly per step so tau <= dt is "
          "stable (tau -> 0 = equilibrium melting). Size it by the source-strength rule (total "
          "production a few x the background segregation through-flux at most; 1e6 in the shipped "
-         "tiny pin). The 1e4 default is a placeholder with no derivation.\n");
+         "tiny pin). The 1e4 default is a placeholder with no derivation.\n")
+        ("fluid_source.latent_heat", opt::value<double>(&p.bc.latent_heat)->default_value(4.0e5),
+         "control.has_rock_melting: latent heat of fusion L [J/kg]. Each step the melted solid mass "
+         "rho0[mattype_ref]*Gamma_v*dt absorbs L (consolidation releases it) as an element temperature "
+         "correction projected volume-weighted onto the nodes, booked in the .compaction heat_rock column "
+         "(== L*rho_s*melt_rock). Melting then cools the source and lowers phi_eq: the adiabatic "
+         "productivity feedback. Requires has_thermal_diffusion (a heat source). 0 = off, bit-exact. "
+         "Default 4e5 (basaltic melt, 3-5e5 J/kg).\n");
     cfg.add_options()
         ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
          "Prefix for the output files")
@@ -4497,8 +4504,17 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << p.mat.rock_melt_cpx_modal << ".\n";
                     die(EXIT_CONFIG_VALUE);
                 }
-                if ( p.mat.rock_melt_water_wt < 0.0 ) {
-                    std::cerr << "Error: mat.rock_melt_water_wt must be >= 0 (wt%).\n";
+                if ( p.mat.rock_melt_water_wt < 0.0 || p.bc.latent_heat < 0.0 ) {
+                    std::cerr << "Error: mat.rock_melt_water_wt (wt%) and fluid_source.latent_heat "
+                              << "(J/kg) must be >= 0.\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                // has_thermal_diffusion gates every heat SOURCE (the extrusion terms follow the
+                // same rule below); the latent sink is one.
+                if ( p.bc.latent_heat > 0.0 && !p.control.has_thermal_diffusion ) {
+                    std::cerr << "Error: fluid_source.latent_heat > 0 needs control.has_thermal_diffusion "
+                              << "= yes (that flag gates every heat source); set it to 0 for an athermal "
+                              << "rock-melting run.\n";
                     die(EXIT_CONFIG_VALUE);
                 }
                 if ( p.mat.nmat > 1 && vm.defaulted("mat.mattype_partial_melting_mantle") )

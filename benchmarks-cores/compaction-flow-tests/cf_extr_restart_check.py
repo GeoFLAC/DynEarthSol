@@ -29,15 +29,18 @@ I_CLAMPED, I_PINNED = 6, 7
 I_PLASTIC, I_VOLADV, I_SOURCE = 9, 10, 26
 I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 28, 29, 39
 I_PINNED_TOP = 46
-I_ROCK = 49                   # melt_rock (control.has_rock_melting), appended after n_hg
-NCOL = 50                     # .compaction width. CAUTION: this assert is BLIND to a simultaneous
+I_ROCK = 49                   # melt_rock (control.has_rock_melting), appended after n_hg; in the
+                              # created-melt identity only when heat_rock (index 50) is 0, i.e.
+                              # the run was athermal -- otherwise it pays its own latent heat
+I_HEAT_ROCK = 50
+NCOL = 51                     # .compaction width. CAUTION: this assert is BLIND to a simultaneous
                               # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
                               # -- the width is unchanged and only the NAMES moved. Check the
                               # index table above against the writer, not just this number.
                               # 47 -> 49: sig_hg_max and n_hg (the NMD held-stress diagnostic)
                               # were APPENDED, so every index above is unchanged.
-                              # 49 -> 50: melt_rock APPENDED (budget slot 9); indices unchanged,
-                              # and it joins the created-melt sum of the identity below.
+                              # 49 -> 50 -> 51: melt_rock then heat_rock APPENDED; indices
+                              # unchanged. melt_rock is excluded from the identity below.
 # heat_adv joins the list because its checkpoint chain is new and a
 # write-scope narrower than the read-scope resumes it silently at 0 -- the exact mistake this
 # check exists to catch. It is fed by update_temperature, not the eruption, so it is the
@@ -84,7 +87,8 @@ def check_derived(path):
     bad = []
     for r in rows_of(path):
         created = -(r[I_CLAMPED] + r[I_PLASTIC] + r[I_VOLADV]
-                    + r[I_SOURCE] + r[I_CLIP] + r[I_PINNED_TOP] + r[I_ROCK])
+                    + r[I_SOURCE] + r[I_CLIP] + r[I_PINNED_TOP]
+                    + (r[I_ROCK] if r[I_HEAT_ROCK] == 0.0 else 0.0))
         bnd_vol = r[I_PINNED] + r[I_OUTFLUX_RAW] - r[I_MELT_EXTR]
         debit, bnd = r[I_DEBIT], r[I_BND]
         if abs(created) < 1e-30 or abs(debit) < 1e-30:

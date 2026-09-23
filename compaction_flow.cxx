@@ -1154,6 +1154,34 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
 }
 
 
+// See compaction_flow.hpp. Runs once per mechanical step after the porosity update, with var.dt the
+// FULL step, so rate*dt equals the step's phi increment to round-off (the subcycle summed it in
+// nsub pieces). var.etmp is the element scratch. Non-const
+// locals: gcc 8 rejects const in shared().
+double apply_rock_melt_latent_heat(const Param& param, const Variables& var, double_vec& temperature)
+{
+    double L = param.bc.latent_heat;
+    double rho_s = param.mat.rho0[param.mat.mattype_ref];
+    double dt = var.dt;
+    double_vec& dT = *var.etmp;
+    double heat = 0.0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, dT, L, rho_s, dt) reduction(+:heat)
+#endif
+    #pragma acc parallel loop gang vector reduction(+:heat) async
+    for (int e = 0; e < var.nelem; ++e) {
+        const double dm = rho_s * (*var.rock_melt_rate)[e] * dt;   // solid mass melted [kg/m^3]
+        dT[e] = -L * dm / var.mat->rhocp_mix(e);
+        heat -= L * dm * (*var.volume)[e];
+    }
+    // A pinned row's share never
+    // reaches the field (same caveat as heat_adv).
+    project_elem_dT_to_nodes(param, var, dT, temperature);
+    #pragma acc wait   // the reduction is read on the host
+    return heat;
+}
+
+
 // Exact per-element solve of the pair's effective pressure under decompaction weakening
 // (the sigmoid g itself is cf_decomp_g in compaction_flow.hpp, shared with the .compaction writer).
 // (doc/dev/compaction-flow-yp-pair.md). With zeta_eff = zeta*g(P_e) the pair's
