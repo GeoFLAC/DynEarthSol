@@ -11,6 +11,7 @@
 #include "geometry.hpp"
 #include "fields.hpp"
 #include "compaction_flow.hpp"
+#include "melting.hpp"
 
 #ifdef NPROF
 #include <nvToolsExt.h>
@@ -1127,6 +1128,32 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time)
 }
 
 
+// See compaction_flow.hpp. Returns the RAW rate (phi_eq - phi)/tau; the per-step cache applies the exact
+// frozen-target factor (dynearthsol.cxx). P is the SOLID mean stress -tr(sigma)/NDIMS (compression-
+// positive, floored at 0, in GPa for Katz), so tectonic decompression melts and compression or cooling freezes;
+// T is the nodal mean. Fertility = the element's marker share of mattype_partial_melting_mantle.
+// Katz F is a MASS fraction; the porosity conversion uses rho0[mattype_ref] and melt_rho, the
+// same density pair the conjugate pf term's r_rho uses.
+double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq)
+{
+    ConstConnAccessor conn = (*var.connectivity)[e];
+    double T = 0.0;
+    for (int i = 0; i < NODES_PER_ELEM; ++i) T += (*var.temperature)[conn[i]];
+    T /= NODES_PER_ELEM;
+    ConstTensorAccessor s = (*var.stress)[e];
+    const double P_GPa = std::max(0.0, -trace(s) / NDIMS) * 1.0e-9;
+    const int_vec& em = (*var.elemmarkers)[e];
+    int ntot = 0;
+    for (int m = 0; m < param.mat.nmat; ++m) ntot += em[m];
+    const double fert = ntot > 0 ? double(em[param.mat.mattype_partial_melting_mantle]) / ntot : 0.0;
+    const double F = katz::melt_fraction(P_GPa, T, 0.01 * param.mat.rock_melt_water_wt,   // wt% -> mass fraction
+                                         param.mat.rock_melt_cpx_modal);
+    phi_eq = fert * mass_to_volume_fraction(F, param.mat.rho0[param.mat.mattype_ref],
+                                            cf_rho_f(param));
+    return (phi_eq - (*var.porosity)[e]) / (param.bc.melt_time_in_yr * YEAR2SEC);
+}
+
+
 // Exact per-element solve of the pair's effective pressure under decompaction weakening
 // (the sigmoid g itself is cf_decomp_g in compaction_flow.hpp, shared with the .compaction writer).
 // (doc/dev/compaction-flow-yp-pair.md). With zeta_eff = zeta*g(P_e) the pair's
@@ -1314,7 +1341,9 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // would double-count). rho_s is the REFERENCE density rho0[mattype_ref] -- a prescribed
     // test knob, deliberately not the local mixture rho.
     CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
-    double src_fac = msrc.on
+    // Rock melting (control.has_rock_melting) rides the same slot from its own per-step cache.
+    bool rock = param.control.has_rock_melting;   // non-const: gcc 8 rejects const in shared()
+    double src_fac = (msrc.on || rock)
         ? (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
            ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
           / cf_rho_f(param) - 1.0
@@ -1333,7 +1362,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start)
+               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start)
     #endif
     #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
     for (int e = 0; e < var.nelem; ++e) {
@@ -1353,6 +1382,8 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
         // pf form below (plain, pair fluid row, dilatancy closure) sees it without duplication.
         if (msrc.on)
             divq -= src_fac * (*var.cf_msrc_e)[e];   // per-step cache
+        if (rock)
+            divq -= src_fac * (*var.rock_melt_rate)[e];
         // Fluid storage is PER-MODE since Stage 2 (cf_storage_pair/_legacy, compaction_flow.hpp):
         // computed inside each branch below. The fixed-stress stabilizer (legacy-only; the
         // pair excludes it by validation) adds c/K to the LEGACY storage -- the
@@ -1900,10 +1931,14 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // (never one-sided). Applied per (sub)step with the current dt, like the dilatancy
         // source.
         CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
+        // Rock melting (control.has_rock_melting): the same porosity-side insertion from the
+        // per-step cache var.rock_melt_rate, booked to its own slot 9 (melt_rock).
+        bool rock = param.control.has_rock_melting;   // non-const: gcc 8 rejects const in shared()
         double clamped = 0.0;   // net melt removed by the phi bounds (negative = created at phi_min)
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
         double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)
         double srced   = 0.0;   // net melt CREATED by the conversion source (stored negated)
+        double rocked  = 0.0;   // net melt CREATED by rock melting (stored negated)
         // From the pf chain's per-element carriers (see parameters.hpp): the pre-smoothing div(q)
         // budget sums and evolve_pore_pressure's health counters, so those kernels need no wait.
         double divq_raw_sum = 0.0, divq_clip_sum = 0.0, deps_max = 0.0;
@@ -1912,11 +1947,11 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         const double_vec& drow = param.control.compaction_facet_gate ? *var.cf_divq_phi : *var.divq;
         #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(var, porosity, phi_min, phi_max, dilat, msrc, drow) \
-            reduction(+:clamped, outflux, dilated, srced, divq_raw_sum, divq_clip_sum) \
+            shared(var, porosity, phi_min, phi_max, dilat, msrc, drow, rock) \
+            reduction(+:clamped, outflux, dilated, srced, rocked, divq_raw_sum, divq_clip_sum) \
             reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max)
         #endif
-        #pragma acc parallel loop gang vector reduction(+:clamped, outflux, dilated, srced, divq_raw_sum, divq_clip_sum) \
+        #pragma acc parallel loop gang vector reduction(+:clamped, outflux, dilated, srced, rocked, divq_raw_sum, divq_clip_sum) \
             reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max) async
         for (int e = 0; e < var.nelem; ++e) {
             {
@@ -1939,6 +1974,11 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                 const double dsrc = (*var.cf_msrc_e)[e] * var.dt;   // per-step cache
                 dphi  += dsrc;
                 srced -= dsrc * (*var.volume)[e];
+            }
+            if (rock) {
+                const double drk = (*var.rock_melt_rate)[e] * var.dt;
+                dphi   += drk;
+                rocked -= drk * (*var.volume)[e];
             }
             if (dilat) {
                 // C3 v2: the EFFECTIVE rate (demand * g_fill from the implicit suction solve
@@ -1998,6 +2038,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         budget[LED_OUTFLUX] += outflux;
         budget[LED_PLASTIC] += dilated;
         budget[LED_SOURCE] += srced;
+        budget[LED_ROCK] += rocked;
         // Ledger split of [2] (Tier-1 review F8): the clip's domain source/sink [6] and the
         // pre-clip TRUE boundary outflux [7], from the sums compute_divq captured this
         // (sub)step. [2] stays the phi-update-consistent term (smoothed divq; the smoother is

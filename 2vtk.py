@@ -497,7 +497,6 @@ def process_single_frame(args):
         convert_field(des, frame, 'material', fvtu)
         convert_field(des, frame, 'viscosity', fvtu)
         convert_field(des, frame, 'deformation type', fvtu)
-        convert_optional_fields(des, frame, OPTIONAL_ELEM_FIELDS, fvtu)
         try:   # control.porosity_evolution_option = 3 only
             convert_field(des, frame, 'compaction pressure', fvtu)
         except KeyError:
@@ -515,6 +514,12 @@ def process_single_frame(args):
             convert_field(des, frame, 'fluid heat advection', fvtu)
         except KeyError:
             pass
+        try:   # control.has_rock_melting only
+            convert_field(des, frame, 'rock melt phi_eq', fvtu)
+            convert_field(des, frame, 'rock melt rate', fvtu)
+        except KeyError:
+            pass
+        convert_optional_fields(des, frame, OPTIONAL_ELEM_FIELDS, fvtu)
         
         # element number for debugging
         vtk_dataarray(fvtu, np.arange(nelem, dtype=np.int32), 'elem number')

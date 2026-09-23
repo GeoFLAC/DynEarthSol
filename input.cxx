@@ -136,7 +136,13 @@ static void declare_parameters(opt::Registry &cfg,
         ("fluid_source.gaussian_start_in_yr", opt::value<double>(&p.bc.gaussian_start_in_yr)->default_value(0.0),
          "Conversion source switches ON at model time t0 [yr]. Default 0.\n")
         ("fluid_source.gaussian_end_in_yr", opt::value<double>(&p.bc.gaussian_end_in_yr)->default_value(1.0e30),
-         "Conversion source switches OFF at model time t1 [yr]. Default 1e30 (never).\n");
+         "Conversion source switches OFF at model time t1 [yr]. Default 1e30 (never).\n")
+        ("fluid_source.melt_time_in_yr", opt::value<double>(&p.bc.melt_time_in_yr)->default_value(1.0e4),
+         "control.has_rock_melting: relaxation time [yr] of the porosity toward the Katz equilibrium "
+         "melt fraction, Gamma_v = (phi_eq - phi)/tau, integrated exactly per step so tau <= dt is "
+         "stable (tau -> 0 = equilibrium melting). Size it by the source-strength rule (total "
+         "production a few x the background segregation through-flux at most; 1e6 in the shipped "
+         "tiny pin). The 1e4 default is a placeholder with no derivation.\n");
     cfg.add_options()
         ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
          "Prefix for the output files")
@@ -1006,6 +1012,15 @@ static void declare_parameters(opt::Registry &cfg,
          "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
          "Check coupling accuracy during rapid transients by reducing the multiplier or timestep.")
 
+
+        ("control.has_rock_melting", opt::value<bool>(&p.control.has_rock_melting)->default_value(false),
+         "Rock melting through the compaction-flow conversion socket (doc/dev/compaction-flow-melting.md). "
+         "Each step the porosity relaxes toward the Katz et al. (2003) equilibrium melt fraction of the "
+         "element's fertile rock (marker share of mat.mattype_partial_melting_mantle) at its SOLID mean "
+         "stress and temperature: Gamma_v = (phi_eq - phi)/fluid_source.melt_time_in_yr, melting > 0 and "
+         "consolidation < 0, so decompression melts and compression or cooling freezes. Two-sided like "
+         "fluid_source.gaussian_rate (porosity slot melt_rock + the conjugate pf volume source), counted in "
+         "the compaction_dphi_frac dt cap. Requires porosity_evolution_option = 3.\n")
 
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
@@ -1882,7 +1897,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.mattype_depleted_mantle", opt::value<int>(&p.mat.mattype_depleted_mantle)->default_value(0),
          "Index of depleted mantle material. Unused: no phase change reads it.")
         ("mat.mattype_partial_melting_mantle", opt::value<int>(&p.mat.mattype_partial_melting_mantle)->default_value(0),
-         "Index of partial melting mantle material. Unused: no phase change reads it.")
+         "Index of the fertile (partially melting) mantle material for control.has_rock_melting: an "
+         "element's marker share of it scales its equilibrium melt fraction. Default 0.")
         ("mat.mattype_continental_crust", opt::value<int>(&p.mat.mattype_continental_crust)->default_value(-1),
          "Index of continental crust. Read only by the continental geotherm (ic.temperature_option 1), "
          "which needs it in [0, mat.num_materials). Default -1 (unset).")
@@ -2302,6 +2318,12 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
          "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
          "0.25-0.35). Default 0.30.\n")
+        ("mat.rock_melt_water_wt", opt::value<double>(&p.mat.rock_melt_water_wt)->default_value(0.0),
+         "control.has_rock_melting: bulk water content X_H2O [wt%] of the fertile rock (Katz 2003 "
+         "eqs. 15-18 solidus depression, D_H2O = 0.01). 0 (default) = anhydrous.\n")
+        ("mat.rock_melt_cpx_modal", opt::value<double>(&p.mat.rock_melt_cpx_modal)->default_value(0.15),
+         "control.has_rock_melting: modal clinopyroxene M_cpx of the fertile rock (Katz 2003 eqs. 6-7; "
+         "sets the cpx-out kink). Katz default 0.15.\n")
         ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(0.56),
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 0.56 (liquid water); basaltic melt ~1.5.\n")
@@ -3808,6 +3830,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die_error(EXIT_CONFIG_VALUE, "fluid_source.gaussian_rate requires control.porosity_evolution_option = 3 (the "
                       "source's porosity/pf plumbing lives in the compaction-flow update).");
         }
+        if ( p.control.has_rock_melting && !p.control.is_compaction_flow() ) {
+            std::cerr << "Error: control.has_rock_melting requires control.porosity_evolution_option = 3 "
+                      << "(it is a source in the compaction-flow porosity/pf update).\n";
+            die(EXIT_CONFIG_VALUE);
+        }
         if ( p.control.is_compaction_flow() &&
              p.control.has_hydraulic_diffusion ) {
             // Two pore-pressure systems: compaction-flow evolves fluid_pressure, the Biot path the nodal ppressure
@@ -4459,6 +4486,29 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained and control.compaction_fixed_stress are mutually "
                           "exclusive (alternative canonical splits of the same coupling; enabling both "
                           "double-counts the mechanical-strain transfer).");
+            }
+            if ( p.control.has_rock_melting ) {
+                if ( p.bc.melt_time_in_yr <= 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "fluid_source.melt_time_in_yr must be > 0; got ",
+                              p.bc.melt_time_in_yr, ".");
+                }
+                if ( p.mat.rock_melt_cpx_modal < 0.0 || p.mat.rock_melt_cpx_modal > 1.0 ) {
+                    std::cerr << "Error: mat.rock_melt_cpx_modal is a modal fraction in [0, 1]; got "
+                              << p.mat.rock_melt_cpx_modal << ".\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                if ( p.mat.rock_melt_water_wt < 0.0 ) {
+                    std::cerr << "Error: mat.rock_melt_water_wt must be >= 0 (wt%).\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                if ( p.mat.nmat > 1 && vm.defaulted("mat.mattype_partial_melting_mantle") )
+                    std::cerr << "WARNING: control.has_rock_melting with num_materials > 1 and "
+                              << "mat.mattype_partial_melting_mantle left at its default 0: only "
+                              << "material 0 is fertile, on a peridotite solidus.\n";
+                if ( p.control.compaction_dphi_frac <= 0.0 )
+                    std::cerr << "WARNING: control.has_rock_melting without control.compaction_dphi_frac > 0: "
+                              << "the melting rate is NOT folded into the adaptive dt "
+                              << "(recommended compaction_dphi_frac = 0.05).\n";
             }
             if ( p.bc.gaussian_rate != 0.0 ) {
                 if ( p.bc.gaussian_radius <= 0.0 ) {

@@ -231,6 +231,8 @@ restart-cmp:
 #      changed with zero gate coverage. Field-compare pins also freeze dt/nsub implicitly
 #      (a dt_compaction change shifts the substep sizes and the fields drift).
 #   6. Skempton undrained response (cf-skem below)
+#   8. Rock melting (test-cf-rockmelt-tiny): the Katz-equilibrium conversion source through
+#      the compaction-flow socket, pinned snapshot + restart determinism (budget slot 9 checkpointed).
 #   7. Reservoir base inflow (test-cf-basefeed-tiny): the ONLY case with
 #      fix_bottom_porosity = yes. That branch evaluates the permeability law on its own
 #      line, so before this case a change to it passed the whole gate unseen.
@@ -387,6 +389,8 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-top-mean-stress-tiny.cfg
 	cd .. && DES_MODEL_PATH=benchmarks-cores/top-mean-stress-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/top_mean_stress_check.py
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny.cfg
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-rockmelt-tiny.cfg
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

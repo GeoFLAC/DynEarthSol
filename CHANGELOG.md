@@ -356,6 +356,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   and a weak zone in the world's faults from it, uniform or, with
   `ic.gwb_fault_is_gaussian`, a Gaussian across each fault; `examples/gwb-*.cfg`
   show all three ([#117]).
+- `control.has_rock_melting`: two-phase runs melt and re-solidify rock by relaxing
+  the porosity toward the Katz et al. (2003) equilibrium melt fraction at the
+  element's solid pressure and temperature (`mat.rock_melt_tau_yr`,
+  `rock_melt_water_wt`, `rock_melt_cpx_modal`), mass-conserving through the
+  two-phase conversion source; the `.compaction` log gains a `melt_rock` column and
+  frames the fields `rock melt phi_eq` / `rock melt rate`.
 
 - The Docker images build `usemmg=1` and `hdf5=1` in the container, offline
   (`--network none`), and `docker run` mounts `./runs` for results, written as
@@ -724,6 +730,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
+- **Breaking.** An `elasto-visco-plastic` or `elasto-visco-plastic-rsf` element
+  whose Maxwell stress has the smaller second invariant but is outside the yield
+  surface, and whose plastic return is rejected, stops the run with exit 54; it
+  used to go on with the Maxwell stress ([#161]).
 - **Breaking.** A new run with `ic.temperature_option = 90` stops at startup
   (exit 11) with a message naming option 91; a restart, which takes its
   temperatures from the checkpoint, runs. Option 90 paired each line of

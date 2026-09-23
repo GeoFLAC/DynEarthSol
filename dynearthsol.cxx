@@ -1166,6 +1166,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
             bin.read_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
             bin.read_scalar(var.cf_budget[LED_PINNED_TOP], "compaction_fluid_pinned_top");
+            bin.read_scalar(var.cf_budget[LED_ROCK], "compaction_fluid_rock");
             // Written only while surface_extrusion is on: a restart that turns it on starts these at 0.
             if (param.bc.surface_extrusion && bin.has_array("compaction_fluid_extruded")) {
                 bin.read_scalar(var.cf_melt_extruded, "compaction_fluid_extruded");
@@ -2124,6 +2125,25 @@ int main(int argc, const char* argv[])
                         }
                         mse[e] = cf_melt_src(ms, r2);
                     }
+                }
+                // Per-STEP cache of the rock-melting rate (control.has_rock_melting): T, stress and
+                // phi are frozen through the subcycle, and the Katz inversion is not free. The cached
+                // rate is the EXACT frozen-target increment over the full step, (phi_eq - phi) *
+                // (1 - exp(-dt/tau)) / dt, so tau <= dt cannot overshoot phi_eq (the raw (phi_eq -
+                // phi)/tau is forward Euler on a relaxation, and the compaction_dphi_frac cap bounds only
+                // dt_cf, which the auto-subcycle multiplies back). Summed over the substeps it
+                // integrates to exactly that increment. compute_dt bounds with the raw rate.
+                if (param.control.has_rock_melting) {
+                    double_vec& rate = *var.rock_melt_rate;
+                    double_vec& peq  = *var.rock_melt_phi_eq;
+                    const double tau = param.bc.melt_time_in_yr * YEAR2SEC;
+                    const double fexact = -std::expm1(-var.dt / tau) * tau / var.dt;   // -> 1 as dt/tau -> 0
+                    #ifndef ACC
+                    #pragma omp parallel for default(none) shared(param, var, rate, peq, fexact)
+                    #endif
+                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+                    for (int e = 0; e < var.nelem; ++e)
+                        rate[e] = fexact * cf_rock_melt_rate(param, var, e, peq[e]);
                 }
                 // Per-STEP cache of the linear shape-function derivatives. The mesh is frozen
                 // through the subcycle, yet compute_darcy_flux and compute_divq each recomputed

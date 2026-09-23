@@ -396,6 +396,9 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // append-only rule below) = cumulative melt volume CREATED by the prescribed conversion
 // point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
 // convention like melt_plastic (melting accumulates negative); var.cf_budget[5].
+// melt_rock (appended LAST, after n_hg) = cumulative melt volume CREATED by rock melting
+// (control.has_rock_melting, Stage B of the same PRD; consolidation accumulates positive),
+// REMOVED-sign convention; var.cf_budget[9]. Counted in heat_melt_debit with the others.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -675,7 +678,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
     // See the column note above: the latent heat never absorbed for the melt this run created.
     const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PLASTIC] + var.cf_budget[LED_VOLADV]
-                                  + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP] + var.cf_budget[LED_PINNED_TOP]);
+                                  + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP] + var.cf_budget[LED_PINNED_TOP]
+                                  + var.cf_budget[LED_ROCK]);
     const double heat_melt_debit = cf_rho_f(param) * param.mat.extrusion_latent_heat
                                    * melt_created;
     // The companion boundary term: melt that left or entered without its enthalpy. The extruded
@@ -733,6 +737,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "led_pinned_top", 14, 8, var.cf_budget[LED_PINNED_TOP]);
     cf_real(row, "nmd_sig_max[Pa]", 14, 8, sig_hg_max);
     cf_int(row, "nmd_n_armed", 8, n_hg);
+    cf_real(row, "led_rock", 14, 8, var.cf_budget[LED_ROCK]);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -946,6 +951,14 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // into one residual with conduction and the other sources. Integrate it over frames for a
         // dT, remembering that conduction redistributes what it deposits.
         bin.write_cell_array(*var.cf_adv_heat_rate, "fluid heat advection");
+        // Rock melting (control.has_rock_melting): the equilibrium target and the rate that
+        // moved phi this step -- recomputed every step; a restart reads them back only for the frame
+        // written before a remesh on its first step. The cache is filled inside the step, so frame 0
+        // and the frame after a remesh (reallocate_variables zeroes it) carry zeros.
+        if (param_.control.has_rock_melting) {
+            bin.write_cell_array(*var.rock_melt_phi_eq, "rock melt phi_eq");
+            bin.write_cell_array(*var.rock_melt_rate, "rock melt rate");
+        }
         // Fixed-stress lagged trace (control.compaction_fixed_stress): lagged state like compaction --
         // written when the flag is on so restart resumes bit-deterministically.
         if (param_.control.compaction_fixed_stress > 0.0)
@@ -1555,6 +1568,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
         bin.write_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
         bin.write_scalar(var.cf_budget[LED_PINNED_TOP], "compaction_fluid_pinned_top");
+        bin.write_scalar(var.cf_budget[LED_ROCK], "compaction_fluid_rock");
         if (param_.bc.surface_extrusion) {
             bin.write_scalar(var.cf_melt_extruded, "compaction_fluid_extruded");
             bin.write_scalar(var.cf_depo_extruded, "compaction_deposit_extruded");

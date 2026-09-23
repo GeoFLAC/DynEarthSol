@@ -2372,6 +2372,11 @@ double compute_dt(const Param& param, Variables& var)
                     }
                     adphi += std::fabs(cf_melt_src(msrc, r2));
                 }
+                // Rock melting: evaluated FRESH from the current state (no cache, no lag).
+                if (param.control.has_rock_melting) {
+                    double phi_eq;
+                    adphi += std::fabs(cf_rock_melt_rate(param, var, e, phi_eq));
+                }
                 if (adphi > 0.0)
                     dt_cf = std::min(dt_cf, param.control.compaction_dphi_frac
                                       * param.ic.porosity_blob_background / adphi);

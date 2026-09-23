@@ -351,6 +351,13 @@ struct Control {
     bool has_shear_heating = false;
 
 
+    // Rock melting through the compaction-flow conversion socket (Stage B of
+    // doc/dev/compaction-flow-melting.md): the porosity relaxes toward the Katz (2003) equilibrium
+    // melt fraction of the fertile rock at the element's solid pressure and temperature,
+    // Gamma_v = (phi_eq - phi)/tau (melting > 0, consolidation < 0), booked to budget slot 9
+    // with the conjugate pf volume source. Requires porosity_evolution_option = 3.
+    bool has_rock_melting;
+
     // Compaction flow (McKenzie compaction) flow: introduces the element-centered pore-pressure
     // field var.fluid_pressure (hydrostatic IC), the buoyancy-driven Darcy segregation flux
     // (compute_darcy_flux), and the mixture-stress momentum coupling
@@ -699,6 +706,9 @@ struct BC {
     double gaussian_radius;         // Gaussian sigma as a fraction of zlength; default 0.05
     double gaussian_start_in_yr;    // source ON at model time t0 [yr]; default 0
     double gaussian_end_in_yr;      // source OFF at model time t1 [yr]; default 1e30 (never)
+    double melt_time_in_yr;         // control.has_rock_melting: relaxation time of phi toward
+                                    // only -- NOT a transport clamp): keeps a frozen lid permeable
+                                    // so melt below it is not dead-ended. Default 0.
     bool   fix_bottom_porosity;     // reservoir base: pin BOUNDZ0 elements' phi to phi0 every
                                     // step and open the base Darcy BC to a one-way inflow valve
     bool   fix_top_porosity;        // pin the BOUNDZ1-touching elements (var.top_elems) to phi0
@@ -1144,6 +1154,8 @@ struct Mat {
                                     // (run-2 R2-9); D-ladder/Lambda_dil recalibration = Tier-2.
     double dilatancy_porosity_limit;   // critical-state / disaggregation porosity for the D_eff ramp
                                     // (Keller 2013 disaggregation range 0.25-0.35). Default 0.30.
+    double rock_melt_water_wt;      // bulk water content X_H2O [wt%] of the fertile rock; 0 = dry
+    double rock_melt_cpx_modal;     // modal clinopyroxene M_cpx [-]; Katz default 0.15
     double fluid_conductivity;      // fluid thermal conductivity [W/m/K] (water 0.56; basaltic
                                     // melt ~1.5). Mixture k = (1-phi)k_s + phi k_f. Default 0.56.
 
@@ -1184,7 +1196,7 @@ enum RSFSlipRateProjectionOption {
 // Slots of Variables::cf_budget; each is one ledger column of the .compaction log.
 enum CfLedger {
     LED_CLAMPED, LED_PINNED, LED_OUTFLUX, LED_PLASTIC, LED_VOLADV, LED_SOURCE, LED_CLIP,
-    LED_OUTFLUX_RAW, LED_PINNED_TOP, N_CF_LEDGER
+    LED_OUTFLUX_RAW, LED_PINNED_TOP, LED_ROCK, N_CF_LEDGER
 };
 
 enum MassScalingReferenceSpeed {
@@ -1875,9 +1887,9 @@ struct Variables {
     // Closure: melt_total(t) + sum(budget) = melt_total(0) + residual, residual ~ remesh remap
     // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
     // Plain host array, NOT a managed vector: it is written on the host every pf substep, and a
-    // managed 9-double object shares its page with device-touched objects, so every write
+    // managed 10-double object shares its page with device-touched objects, so every write
     // migrated that page off the device and the next kernel pulled it back (nsys, 2026-09-06).
-    double cf_budget[9];
+    double cf_budget[10];
     // Per-element carriers from the pf chain to update_porosity's ONE reduction per (sub)step:
     // pre-smoothing div(q) raw and clipped (ledger slots LED_OUTFLUX_RAW and LED_CLIP; under control.compaction_facet_gate both hold the
     // applied divergence), and evolve_pore_pressure's health flags (CF_EV_* bits) and |deps_v^pl|.
@@ -1933,6 +1945,8 @@ struct Variables {
     // compaction-flow is off. cf_ten_max stays ZERO unless rheol_type & rh_plastic.
     double_vec *cf_ten_max = nullptr;   // MatProps::strength_here tension cutoff
     double_vec *cf_msrc_e = nullptr;    // Gaussian melt point source
+    double_vec *rock_melt_rate = nullptr;   // control.has_rock_melting: Gamma_v [1/s] (cf_rock_melt_rate)
+    double_vec *rock_melt_phi_eq = nullptr; // its equilibrium porosity target (diagnostic, output only)
     double_vec *cf_shpd = nullptr;      // get_local_shape_fn (NDIMS*NODES_PER_ELEM per elem)
     array_t    *cf_q_e = nullptr;
     // Substep-start total pressure P_t = -tr(sigma)/NDIMS for the Y&P pair under PT sweeps:

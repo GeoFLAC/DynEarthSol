@@ -95,7 +95,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_adv_heat_rate = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
-    for (int i = 0; i < 9; ++i) var.cf_budget[i] = 0.0;
+    for (int i = 0; i < 10; ++i) var.cf_budget[i] = 0.0;
     var.cf_nsub = 1;
     var.cf_nsub_demand = 0;
     var.cf_nsub_cap_warned = false;
@@ -133,6 +133,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         ? std::size_t(e) : 0;
     var.cf_ten_max   = new double_vec(ecf, 0.0);
     var.cf_msrc_e    = new double_vec(ecf, 0.0);
+    var.rock_melt_rate   = new double_vec(ecf, 0.0);
+    var.rock_melt_phi_eq = new double_vec(ecf, 0.0);
     var.cf_divq_raw  = new double_vec(ecf, 0.0);
     var.cf_divq_clip = new double_vec(ecf, 0.0);
     var.cf_divq_phi  = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
@@ -328,6 +330,8 @@ void reallocate_variables(const Param& param, Variables& var)
     var.cf_ten_max = new double_vec(ecf, 0.0);
     delete var.cf_msrc_e;
     var.cf_msrc_e = new double_vec(ecf, 0.0);
+    delete var.rock_melt_rate;   var.rock_melt_rate   = new double_vec(ecf, 0.0);
+    delete var.rock_melt_phi_eq; var.rock_melt_phi_eq = new double_vec(ecf, 0.0);
     delete var.cf_divq_raw;  var.cf_divq_raw  = new double_vec(ecf, 0.0);
     delete var.cf_divq_clip; var.cf_divq_clip = new double_vec(ecf, 0.0);
     delete var.cf_divq_phi;

@@ -226,6 +226,16 @@ struct CfMeltSrc {
 };
 CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 
+// Rock melting (control.has_rock_melting; doc/dev/compaction-flow-melting.md): the
+// non-equilibrium rate Gamma_v = (phi_eq - phi)/tau [1/s] relaxing the porosity toward the
+// Katz (2003) equilibrium melt fraction of the element's fertile rock at its solid pressure and
+// temperature (melting.hpp). Consolidation is Gamma_v < 0. Rides the SAME two-sided socket
+// as the point source above (porosity slot 9 melt_rock + the conjugate pf term). A pure function
+// of the current state -- no lagged field -- so compute_dt evaluates it fresh for the
+// compaction_dphi_frac cap while the per-step cache var.rock_melt_rate feeds the pf/porosity kernels.
+#pragma acc routine seq
+double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq);
+
 // r2 = squared distance from the element centroid to s.xc, from the caller (the centroid
 // accessor type differs between the plain and SYCL builds). Early-out beyond ~26 sigma (exp
 // argument < -700): this runs domain-wide per substep per PT sweep in evolve_pore_pressure.
