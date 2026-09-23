@@ -16,6 +16,7 @@ public:
     ~MarkerSet()
     {
         delete _slope;
+        delete _fmelt;
         delete _distance;
         delete _z;
         delete _time;
@@ -93,6 +94,9 @@ public:
     inline double get_slope(int m) const { return (*_slope)[m]; }
     inline void set_slope(const int m, const double s) { (*_slope)[m] = s; }
 
+    inline double get_fmelt(int m) const { return (*_fmelt)[m]; }
+    inline void set_fmelt(const int m, const double d) { (*_fmelt)[m] = d; }
+
     inline ConstShapefnAccessor get_eta(int m) const { return (*_eta)[m]; }
     inline void set_eta( const int i, const double r[NDIMS] );
 
@@ -137,12 +141,16 @@ private:
     double_vec *_distance;
     // Sedimentation: Slope of surface
     double_vec *_slope;
+    // Rock-melting depletion D: net melt extracted from this marker's rock (mass fraction);
+    // < 0 = enriched (a solidified-melt marker). 0 for everything else.
+    double_vec *_fmelt;
     // origin of markers:
     // 0: IC,
     // 1: remeshing replenishment,
     // 2: depositon,
     // 3: erosional replenishment with nn,
     // 4: erosional replenishment with interpolation
+    // 5: solidified melt (rock melting, mat.mattype_solidified_melt)
     int_vec *_genesis;
     // temporary storage
     double_vec *_tmp;

@@ -105,16 +105,17 @@ struct AppendMarkerData {
     double depth;
     double distance;
     double slope;
+    double fmelt;   // rock-melting depletion carried by the marker (0 = fertile)
     int genesis;
-    AppendMarkerData() : elem(-1), mattype(-1), time(0.0), depth(0.0), distance(0.0), slope(0.0), genesis(0) {
+    AppendMarkerData() : elem(-1), mattype(-1), time(0.0), depth(0.0), distance(0.0), slope(0.0), fmelt(0.0), genesis(0) {
         for (int i = 0; i < NODES_PER_ELEM; i++) eta[i] = 0.0;
     }
     AppendMarkerData(ConstShapefnAccessor e, int el, int mt, double t, double d, double dis, double s, int g)
-        : elem(el), mattype(mt), time(t), depth(d), distance(dis), slope(s), genesis(g) {
+        : elem(el), mattype(mt), time(t), depth(d), distance(dis), slope(s), fmelt(0.0), genesis(g) {
         for (int i = 0; i < NODES_PER_ELEM; i++) eta[i] = e[i];
     }
     AppendMarkerData(ConstElemCacheAccessor e, int el, int mt, double t, double d, double dis, double s, int g)
-        : elem(el), mattype(mt), time(t), depth(d), distance(dis), slope(s), genesis(g) {
+        : elem(el), mattype(mt), time(t), depth(d), distance(dis), slope(s), fmelt(0.0), genesis(g) {
         for (int i = 0; i < NODES_PER_ELEM; i++) eta[i] = e[i];
     }
 };
@@ -1158,6 +1159,16 @@ struct Mat {
                                     // (Keller 2013 disaggregation range 0.25-0.35). Default 0.30.
     double rock_melt_water_wt;      // bulk water content X_H2O [wt%] of the fertile rock; 0 = dry
     double rock_melt_cpx_modal;     // modal clinopyroxene M_cpx [-]; Katz default 0.15
+    bool rock_melt_depletion;       // markers carry their depletion D (melt produced, mass fraction
+                                    // of the original rock; < 0 = enriched); the EXTRACTED part
+                                    // D - m_e lowers the residue's target (melting.cxx), so
+                                    // drained rock melts less. Default yes; no = all fertile.
+    int mattype_solidified_melt;    // material of the markers GENERATED where melt consolidates
+                                    // (one per marker-share of solidified volume, genesis 5);
+                                    // -1 (default) = none, the melt refreezes into the residue
+    double rock_melt_solid_depletion; // D given to a solidified-melt marker; < 0 = enriched
+                                    // source: (1 - D)x productivity above the solidus, nothing
+                                    // below (default -1 = 2x)
     double fluid_conductivity;      // fluid thermal conductivity [W/m/K] (water 0.56; basaltic
                                     // melt ~1.5). Mixture k = (1-phi)k_s + phi k_f. Default 0.56.
 
@@ -1678,9 +1689,10 @@ struct Variables {
     // balance: it excludes the Dirichlet-adjacent share that never reaches the temperature field.
     double cf_heat_adv;       // cumulative melt-borne advective heat [J] -> .compaction heat_adv
     double cf_heat_rock;      // cumulative rock-melting latent heat applied [J] (melting
-                               // negative) -> .compaction heat_rock; == L*rho_s*melt_rock by construction
-    bool cf_extr_warned;      // NOT checkpointed -- re-warns once per restart.
-                               // once-only warning: a top element with no node free to take the heat
+                               // negative) -> .compaction heat_rock; == L*rho_s*led_rock by construction
+    long   cf_nsolid_markers; // cumulative solidified-melt markers generated -> .compaction mk_solid
+    bool cf_extr_warned;      // the once-only warning (a top element with no node free to take
+                               // the heat) fired; not checkpointed: it re-warns once per restart
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;
@@ -1951,6 +1963,9 @@ struct Variables {
     double_vec *cf_msrc_e = nullptr;    // Gaussian melt point source
     double_vec *rock_melt_rate = nullptr;   // control.has_rock_melting: Gamma_v [1/s] (cf_rock_melt_rate)
     double_vec *rock_melt_phi_eq = nullptr; // its equilibrium porosity target (diagnostic, output only)
+    double_vec *rock_melt_depl = nullptr;   // element mean marker depletion D (diagnostic, output only)
+    double_vec *rock_solid_acc = nullptr;   // solidified melt not yet turned into a marker, as a FRACTION of
+                                  // the element volume (persistent: NN-remapped, checkpointed)
     double_vec *cf_shpd = nullptr;      // get_local_shape_fn (NDIMS*NODES_PER_ELEM per elem)
     array_t    *cf_q_e = nullptr;
     // Substep-start total pressure P_t = -tr(sigma)/NDIMS for the Y&P pair under PT sweeps:

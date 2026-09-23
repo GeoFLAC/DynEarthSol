@@ -106,6 +106,7 @@ void MarkerSet::allocate_markerdata( const int max_markers )
     _z = new double_vec( max_markers );
     _distance = new double_vec( max_markers );
     _slope = new double_vec( max_markers );
+    _fmelt = new double_vec( max_markers, 0.0 );
     _genesis = new int_vec( max_markers );
     _tmp = new double_vec( max_markers );
 }
@@ -199,6 +200,7 @@ void MarkerSet::append_marker_at_i(AppendMarkerData &md, int idx, int last_id)
     (*_z)[m] = md.depth;
     (*_distance)[m] = md.distance;
     (*_slope)[m] = md.slope;
+    (*_fmelt)[m] = md.fmelt;
     (*_genesis)[m] = md.genesis;
 
 }
@@ -222,6 +224,7 @@ void MarkerSet::append_marker(T eta, int el, int mt , double ti, double z, doubl
     (*_z)[m] = z;
     (*_distance)[m] = distance;
     (*_slope)[m] = slope;
+    (*_fmelt)[m] = 0.0;   // fertile unless the caller sets a depletion afterwards
     (*_genesis)[m] = genesis;
 
     if(DEBUG > 1) {
@@ -784,6 +787,7 @@ void MarkerSet::remove_marker_data(int is, int ie)
     (*_z)[is] = (*_z)[ie];
     (*_distance)[is] = (*_distance)[ie];
     (*_slope)[is] = (*_slope)[ie];
+    (*_fmelt)[is] = (*_fmelt)[ie];
     (*_genesis)[is] = (*_genesis)[ie];
     (*_tmp)[is] = (*_tmp)[ie];
 }
@@ -814,6 +818,7 @@ void MarkerSet::resize( const int newsize )
         _z->resize( newsize );
         _distance->resize( newsize );
         _slope->resize( newsize );
+        _fmelt->resize( newsize, 0.0 );
         _genesis->resize( newsize );
         _tmp->resize( newsize );
     }
@@ -846,6 +851,9 @@ void MarkerSet::read_save_file(Variables &var, T &bin)
         bin.read_array(*_z, (_name + ".z").c_str(), _nmarkers);
         bin.read_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
         bin.read_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
+        // Rock-melting depletion; a frame without it leaves every marker fertile.
+        if (bin.has_array((_name + ".fmelt").c_str()))
+            bin.read_array(*_fmelt, (_name + ".fmelt").c_str(), _nmarkers);
         bin.read_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
     }
 }
@@ -866,6 +874,7 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
     bin.write_point_array(*_z, (_name + ".z").c_str());
     bin.write_point_array(*_distance, (_name + ".distance").c_str());
     bin.write_point_array(*_slope, (_name + ".slope").c_str());
+    bin.write_point_array(*_fmelt, (_name + ".fmelt").c_str());
 
     bin.write_point_array(*_genesis, (_name + ".genesis").c_str());
 
@@ -1076,6 +1085,19 @@ namespace {
     }
 
 
+    // Mean rock-melting depletion of the markers of material mt already in element e (0 when
+    // none): a replenished marker inherits its own lithology's depletion, not a cross-material
+    // average (one solidified marker at D = -1 must not make new peridotite "enriched").
+    double elem_mean_fmelt(const Variables &var, int e, int mt)
+    {
+        const int_vec& mk = (*var.markers_in_elem)[e];
+        double sum = 0.0;
+        int n = 0;
+        for (int m : mk)
+            if (var.markersets[0]->get_mattype(m) == mt) { sum += var.markersets[0]->get_fmelt(m); ++n; }
+        return n ? sum / n : 0.0;
+    }
+
     void replenish_markers_with_mattype_0(const Param& param, const Variables &var,
                                           int_pair_vec &unplenished_elems, int genesis)
     {
@@ -1088,6 +1110,8 @@ namespace {
                 const int mt = 0;
                 int seed = e + num_marker_in_elem + var.steps;
                 var.markersets[0]->append_random_marker_in_elem(e, mt, genesis, seed);
+                // Rock-melting depletion: the material's mean D in the element (elem_mean_fmelt).
+                var.markersets[0]->set_fmelt(var.markersets[0]->get_nmarkers()-1, elem_mean_fmelt(var, e, mt));
                 if (DEBUG) {
                     std::cout << "Add marker with mattype " << mt << " in element " << e << '\n';
                 }
@@ -1159,6 +1183,8 @@ namespace {
                 const int mt = upper - cpdf.begin();
                 int seed = e + num_marker_in_elem + var.steps;
                 var.markersets[0]->append_random_marker_in_elem(e, mt, genesis, seed);
+                // Rock-melting depletion: the material's mean D in the element (elem_mean_fmelt).
+                var.markersets[0]->set_fmelt(var.markersets[0]->get_nmarkers()-1, elem_mean_fmelt(var, e, mt));
                 if (DEBUG) {
                     std::cout << "Add marker with mattype " << mt << " in element " << e << '\n';
                 }
@@ -1370,6 +1396,7 @@ namespace {
                 }
 
                 marker_data_all[m_idx] = AppendMarkerData(etas[m_idx], e, mt, ti, 0., 0., 0., ge);
+                marker_data_all[m_idx].fmelt = ms.get_fmelt(m);   // depletion travels with the NN source
                 ++(*var.elemmarkers)[e][mt];
             }
         }
@@ -1443,6 +1470,7 @@ namespace {
                 }
 
                 ms.append_marker(eta, e, mt, ti, 0., 0., 0., ge);
+                ms.set_fmelt(ms.get_nmarkers()-1, elem_mean_fmelt(var, e, mt));   // rock-melting depletion
                 ++(*var.elemmarkers)[e][mt];
                 ++num_marker_in_elem;
             }

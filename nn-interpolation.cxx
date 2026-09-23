@@ -631,6 +631,9 @@ namespace {
                 new_porosity = new double_vec(e);
                 inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.porosity, *new_porosity, e);
             }
+            // Solidified-melt accumulator (rock melting): an intensive fraction, persistent state.
+            double_vec *new_rock_solid_acc = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.rock_solid_acc, *new_rock_solid_acc, e);
             double_vec *new_compaction = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.compaction, *new_compaction, e);
             double_vec *new_divq = new double_vec(e);
@@ -732,6 +735,8 @@ namespace {
                 delete var.porosity;
                 var.porosity = new_porosity;
             }
+            delete var.rock_solid_acc;
+            var.rock_solid_acc = new_rock_solid_acc;
             delete var.compaction;
             var.compaction = new_compaction;
             delete var.divq;

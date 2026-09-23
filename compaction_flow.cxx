@@ -11,7 +11,6 @@
 #include "geometry.hpp"
 #include "fields.hpp"
 #include "compaction_flow.hpp"
-#include "melting.hpp"
 
 #ifdef NPROF
 #include <nvToolsExt.h>
@@ -1128,58 +1127,6 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time)
 }
 
 
-// See compaction_flow.hpp. Returns the RAW rate (phi_eq - phi)/tau; the per-step cache applies the exact
-// frozen-target factor (dynearthsol.cxx). P is the SOLID mean stress -tr(sigma)/NDIMS (compression-
-// positive, floored at 0, in GPa for Katz), so tectonic decompression melts and compression or cooling freezes;
-// T is the nodal mean. Fertility = the element's marker share of mattype_partial_melting_mantle.
-// Katz F is a MASS fraction; the porosity conversion uses rho0[mattype_ref] and melt_rho, the
-// same density pair the conjugate pf term's r_rho uses.
-double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq)
-{
-    ConstConnAccessor conn = (*var.connectivity)[e];
-    double T = 0.0;
-    for (int i = 0; i < NODES_PER_ELEM; ++i) T += (*var.temperature)[conn[i]];
-    T /= NODES_PER_ELEM;
-    ConstTensorAccessor s = (*var.stress)[e];
-    const double P_GPa = std::max(0.0, -trace(s) / NDIMS) * 1.0e-9;
-    const int_vec& em = (*var.elemmarkers)[e];
-    int ntot = 0;
-    for (int m = 0; m < param.mat.nmat; ++m) ntot += em[m];
-    const double fert = ntot > 0 ? double(em[param.mat.mattype_partial_melting_mantle]) / ntot : 0.0;
-    const double F = katz::melt_fraction(P_GPa, T, 0.01 * param.mat.rock_melt_water_wt,   // wt% -> mass fraction
-                                         param.mat.rock_melt_cpx_modal);
-    phi_eq = fert * mass_to_volume_fraction(F, param.mat.rho0[param.mat.mattype_ref],
-                                            cf_rho_f(param));
-    return (phi_eq - (*var.porosity)[e]) / (param.bc.melt_time_in_yr * YEAR2SEC);
-}
-
-
-// See compaction_flow.hpp. Runs once per mechanical step after the porosity update, with var.dt the
-// FULL step, so rate*dt equals the step's phi increment to round-off (the subcycle summed it in
-// nsub pieces). var.etmp is the element scratch. Non-const
-// locals: gcc 8 rejects const in shared().
-double apply_rock_melt_latent_heat(const Param& param, const Variables& var, double_vec& temperature)
-{
-    double L = param.bc.latent_heat;
-    double rho_s = param.mat.rho0[param.mat.mattype_ref];
-    double dt = var.dt;
-    double_vec& dT = *var.etmp;
-    double heat = 0.0;
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dT, L, rho_s, dt) reduction(+:heat)
-#endif
-    #pragma acc parallel loop gang vector reduction(+:heat) async
-    for (int e = 0; e < var.nelem; ++e) {
-        const double dm = rho_s * (*var.rock_melt_rate)[e] * dt;   // solid mass melted [kg/m^3]
-        dT[e] = -L * dm / var.mat->rhocp_mix(e);
-        heat -= L * dm * (*var.volume)[e];
-    }
-    // A pinned row's share never
-    // reaches the field (same caveat as heat_adv).
-    project_elem_dT_to_nodes(param, var, dT, temperature);
-    #pragma acc wait   // the reduction is read on the host
-    return heat;
-}
 
 
 // Exact per-element solve of the pair's effective pressure under decompaction weakening

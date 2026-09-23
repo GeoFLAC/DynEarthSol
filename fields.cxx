@@ -109,6 +109,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_heat_extruded = 0.0;
     var.cf_heat_adv = 0.0;
     var.cf_heat_rock = 0.0;
+    var.cf_nsolid_markers = 0;
     var.cf_extr_warned = false;
     var.cf_pt_resid_pf = -1.0;   // -1 = no multi-sweep data (T2-S4 sentinel, never 0)
     var.cf_pt_resid_ps = -1.0;
@@ -136,6 +137,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_msrc_e    = new double_vec(ecf, 0.0);
     var.rock_melt_rate   = new double_vec(ecf, 0.0);
     var.rock_melt_phi_eq = new double_vec(ecf, 0.0);
+    var.rock_melt_depl   = new double_vec(ecf, 0.0);
+    var.rock_solid_acc   = new double_vec(e, 0.0);   // persistent: NN-remapped, not reset here
     var.cf_divq_raw  = new double_vec(ecf, 0.0);
     var.cf_divq_clip = new double_vec(ecf, 0.0);
     var.cf_divq_phi  = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
@@ -333,6 +336,8 @@ void reallocate_variables(const Param& param, Variables& var)
     var.cf_msrc_e = new double_vec(ecf, 0.0);
     delete var.rock_melt_rate;   var.rock_melt_rate   = new double_vec(ecf, 0.0);
     delete var.rock_melt_phi_eq; var.rock_melt_phi_eq = new double_vec(ecf, 0.0);
+    delete var.rock_melt_depl;   var.rock_melt_depl   = new double_vec(ecf, 0.0);
+    // var.rock_solid_acc is NOT reallocated here: NN-remapped like cf_phi_vap (persistent state).
     delete var.cf_divq_raw;  var.cf_divq_raw  = new double_vec(ecf, 0.0);
     delete var.cf_divq_clip; var.cf_divq_clip = new double_vec(ecf, 0.0);
     delete var.cf_divq_phi;

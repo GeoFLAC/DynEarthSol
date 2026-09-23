@@ -405,7 +405,10 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // heating positive (melting negative); == L*rho0[mattype_ref]*melt_rock to round-off (the same
 // rate feeds both; the subcycle sums it in pieces), so the ratio of the two columns is a live
 // check of the energy/porosity pairing. Melt the phi clamps remove keeps its latent heat here
-// and is repriced in heat_melt_debit through melt_clamped. var.cf_heat_rock; 0 when L = 0.
+// and is repriced in heat_melt_debit through led_clamped. var.cf_heat_rock; 0 when L = 0.
+// mk_solid = cumulative markers of mat.mattype_solidified_melt
+// generated where melt consolidated (one per marker-share of solidified volume); 0 when that
+// material is unset. var.cf_nsolid_markers.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -747,6 +750,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "nmd_n_armed", 8, n_hg);
     cf_real(row, "led_rock", 14, 8, var.cf_budget[LED_ROCK]);
     cf_real(row, "heat_rock[J]", 14, 8, var.cf_heat_rock);
+    cf_int(row, "mk_solid", 8, var.cf_nsolid_markers);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -967,6 +971,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         if (param_.control.has_rock_melting) {
             bin.write_cell_array(*var.rock_melt_phi_eq, "rock melt phi_eq");
             bin.write_cell_array(*var.rock_melt_rate, "rock melt rate");
+            bin.write_cell_array(*var.rock_melt_depl, "rock melt depletion");
+            // Solidified melt waiting to become a marker: persistent state, restored on restart.
+            if (param_.mat.mattype_solidified_melt >= 0)
+                bin.write_cell_array(*var.rock_solid_acc, "rock solid acc");
         }
         // Fixed-stress lagged trace (control.compaction_fixed_stress): lagged state like compaction --
         // written when the flag is on so restart resumes bit-deterministically.
@@ -1587,6 +1595,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // narrower than the read would silently resume them at 0 on a non-extrusion restart.
         bin.write_scalar(var.cf_heat_adv, "compaction_heat_adv");
         bin.write_scalar(var.cf_heat_rock, "compaction_heat_rock");
+        bin.write_scalar(static_cast<double>(var.cf_nsolid_markers), "compaction_nsolid_markers");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged

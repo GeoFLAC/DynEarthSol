@@ -33,14 +33,15 @@ I_ROCK = 49                   # melt_rock (control.has_rock_melting), appended a
                               # created-melt identity only when heat_rock (index 50) is 0, i.e.
                               # the run was athermal -- otherwise it pays its own latent heat
 I_HEAT_ROCK = 50
-NCOL = 51                     # .compaction width. CAUTION: this assert is BLIND to a simultaneous
+NCOL = 52                     # .compaction width (n_solid_marker appended after heat_rock). CAUTION: this
+                              # assert is BLIND to a simultaneous
                               # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
                               # -- the width is unchanged and only the NAMES moved. Check the
                               # index table above against the writer, not just this number.
                               # 47 -> 49: sig_hg_max and n_hg (the NMD held-stress diagnostic)
                               # were APPENDED, so every index above is unchanged.
-                              # 49 -> 50 -> 51: melt_rock then heat_rock APPENDED; indices
-                              # unchanged. melt_rock is excluded from the identity below.
+                              # 49 -> 50 -> 51 -> 52: melt_rock, heat_rock, n_solid_marker
+                              # APPENDED; indices unchanged.
 # heat_adv joins the list because its checkpoint chain is new and a
 # write-scope narrower than the read-scope resumes it silently at 0 -- the exact mistake this
 # check exists to catch. It is fed by update_temperature, not the eruption, so it is the

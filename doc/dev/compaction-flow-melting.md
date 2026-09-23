@@ -116,7 +116,7 @@ on the porosity change per (sub)step.
   for the frame written before a remesh on its first step; a frame without them leaves zeros.
 - `rock solid acc` is persistent: NN-remapped on remesh, restored on restart. The rate caches
   are per step: `reallocate_variables` zeroes them. The ledger scalars (`compaction_fluid_source`,
-  `compaction_fluid_rock`, `cf_heat_rock`, `compaction_nsolid_markers`) are checkpointed.
+  `compaction_fluid_rock`, `cf_heat_rock`, `cf_nsolid_markers`) are checkpointed.
 
 ## input-checks
 

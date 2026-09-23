@@ -2331,6 +2331,26 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.rock_melt_cpx_modal", opt::value<double>(&p.mat.rock_melt_cpx_modal)->default_value(0.15),
          "control.has_rock_melting: modal clinopyroxene M_cpx of the fertile rock (Katz 2003 eqs. 6-7; "
          "sets the cpx-out kink). Katz default 0.15.\n")
+        ("mat.rock_melt_depletion", opt::value<bool>(&p.mat.rock_melt_depletion)->default_value(true),
+         "control.has_rock_melting: markers carry their depletion D (melt PRODUCED from their rock, mass "
+         "fraction of the original rock; < 0 = enriched). Only melt that has left the element counts against "
+         "the residue: D_x = max(D - m_e, 0), m_e the element's present melt -- so melt kept in place gives the "
+         "batch target and drained rock melts less. Equilibria: residue (F - D_x)/(1 - D_x), enriched F*(1 - D). "
+         "Melt that arrived from other elements is booked as local (composition not tracked). "
+         "Frames write markerset.fmelt and the element mean as 'rock melt depletion'. no = every marker "
+         "stays fertile (Stage-1 physics). Default yes.\n")
+        ("mat.mattype_solidified_melt", opt::value<int>(&p.mat.mattype_solidified_melt)->default_value(-1),
+         "control.has_rock_melting: material of the markers GENERATED where melt consolidates -- the "
+         "solidified volume accumulates per element and every full marker-share of it becomes a new "
+         "marker of this type (genesis 5) carrying rock_melt_solid_depletion; the residue's markers keep "
+         "their depletion. -1 (default) = none: the melt refreezes into the residue (D decreases). "
+         "Requires rock_melt_depletion.\n")
+        ("mat.rock_melt_solid_depletion", opt::value<double>(&p.mat.rock_melt_solid_depletion)->default_value(-1.0),
+         "control.has_rock_melting: depletion D given to a solidified-melt marker (and the floor when the "
+         "melt refreezes into the residue). Must be < 1. Negative = ENRICHED: its equilibrium is "
+         "F_eff = F*(1 - D), the peridotite solidus with (1 - D)x the productivity above it and nothing "
+         "below it (default -1: 2x; a basalt is ~20x in its 1100-1200 C melting window, so -1 is "
+         "conservative). Depleted residue (D > 0) melts on (F - D)/(1 - D).\n")
         ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(0.56),
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 0.56 (liquid water); basaltic melt ~1.5.\n")
@@ -4517,10 +4537,30 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "rock-melting run.\n";
                     die(EXIT_CONFIG_VALUE);
                 }
+
                 if ( p.mat.nmat > 1 && vm.defaulted("mat.mattype_partial_melting_mantle") )
                     std::cerr << "WARNING: control.has_rock_melting with num_materials > 1 and "
                               << "mat.mattype_partial_melting_mantle left at its default 0: only "
                               << "material 0 is fertile, on a peridotite solidus.\n";
+                if ( p.mat.mattype_solidified_melt < -1 || p.mat.mattype_solidified_melt >= p.mat.nmat ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.mattype_solidified_melt must be -1 (off) or a "
+                              "material index in [0, num_materials-1]; got ", p.mat.mattype_solidified_melt,
+                              ".");
+                }
+                if ( p.mat.mattype_solidified_melt >= 0 && !p.mat.rock_melt_depletion ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.mattype_solidified_melt needs "
+                              "mat.rock_melt_depletion = yes (the solidified-melt markers are part of the "
+                              "depletion bookkeeping).");
+                }
+                if ( p.mat.mattype_solidified_melt == p.mat.mattype_partial_melting_mantle
+                     && p.mat.mattype_solidified_melt >= 0 )
+                    std::cerr << "WARNING: mat.mattype_solidified_melt equals mattype_partial_melting_mantle: "
+                              << "solidified melt is booked as fertile peridotite (only its depletion "
+                              << "differs).\n";
+                if ( p.mat.rock_melt_solid_depletion >= 1.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.rock_melt_solid_depletion must be < 1 (D = 1 is "
+                              "fully extracted rock); got ", p.mat.rock_melt_solid_depletion, ".");
+                }
                 if ( p.control.compaction_dphi_frac <= 0.0 )
                     std::cerr << "WARNING: control.has_rock_melting without control.compaction_dphi_frac > 0: "
                               << "the melting rate is NOT folded into the adaptive dt "

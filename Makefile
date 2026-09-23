@@ -649,6 +649,7 @@ SRCS =	\
 	rheology.cxx \
 	runtime_info.cxx \
 	compaction_flow.cxx \
+	melting.cxx \
 	utils.cxx \
 	markerset.cxx \
 	knn.cxx \

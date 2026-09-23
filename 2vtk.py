@@ -941,7 +941,7 @@ def output_vtp_file(des, frame, filename, markersetname, time_in_yr, step):
         vtk_dataarray(fvtp, marker_data[name], name)
         name = markersetname + '.id'
         vtk_dataarray(fvtp, marker_data[name], name)
-        for name in (markersetname + '.time',markersetname + '.z', markersetname + '.distance',markersetname+'.slope'):    
+        for name in (markersetname + '.time',markersetname + '.z', markersetname + '.distance',markersetname+'.slope',markersetname+'.fmelt'):    
             try:
                 vtk_dataarray(fvtp, marker_data[name], name)
             except:

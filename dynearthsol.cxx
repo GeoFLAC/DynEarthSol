@@ -1177,6 +1177,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             // compaction-flow run.
             bin.read_scalar(var.cf_heat_adv, "compaction_heat_adv");
             bin.read_scalar(var.cf_heat_rock, "compaction_heat_rock");
+            {
+                double n = 0.0;
+                bin.read_scalar(n, "compaction_nsolid_markers");
+                var.cf_nsolid_markers = static_cast<long>(n);
+            }
+            // Solidified melt not yet turned into a marker (rock melting): persistent element state.
+            if (param.control.has_rock_melting && param.mat.mattype_solidified_melt >= 0
+                && bin.has_array("rock solid acc"))
+                bin.read_array(*var.rock_solid_acc, "rock solid acc");
         }
     }
 
@@ -2017,6 +2026,35 @@ int main(int argc, const char* argv[])
                                                          heat_adv_dt));
             var.cf_heat_adv   += heat_adv_dt;
         }
+
+        // Rock melting (control.has_rock_melting): the per-step rate cache and its latent heat sit
+        // HERE, between the thermal step and the stress update, so the corrected temperature is
+        // what viscosity and the thermal-stress increment see this step.
+        // The Katz pressure is then the previous step's solid stress -- a one-step lag,
+        // like divq. The cache is the EXACT frozen-target increment over the full step,
+        // (phi_eq - phi)*(1 - exp(-dt/tau))/dt, so tau <= dt cannot overshoot phi_eq (the raw
+        // (phi_eq - phi)/tau is forward Euler on a relaxation, and the compaction_dphi_frac cap bounds
+        // only dt_cf, which the auto-subcycle multiplies back); update_porosity integrates it in
+        // sub-dt pieces, compute_dt bounds with the raw rate.
+        if (param.control.has_rock_melting) {
+            double_vec& rate = *var.rock_melt_rate;
+            double_vec& peq  = *var.rock_melt_phi_eq;
+            double tau = param.bc.melt_time_in_yr * YEAR2SEC;     // non-const: gcc 8 shared()
+            double fexact = -std::expm1(-var.dt / tau) * tau / var.dt;   // -> 1 as dt/tau -> 0
+            double_vec& depl = *var.rock_melt_depl;
+            #ifndef ACC
+            #pragma omp parallel for default(none) shared(param, var, rate, peq, depl, fexact)
+            #endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int e = 0; e < var.nelem; ++e)
+                rate[e] = fexact * cf_rock_melt_rate(param, var, e, peq[e], depl[e]);
+            // Latent heat (fluid_source.latent_heat > 0), debited from the same cached rate the
+            // porosity update integrates later this step, so the energy matches the melt created
+            // to round-off (var.dt is the full step throughout this section).
+            if (param.bc.latent_heat > 0.0)
+                var.cf_heat_rock += apply_rock_melt_latent_heat(param, var, *var.temperature);
+        }
+
         hydraulic_step.begin(param,var);
         const bool current_pressure = finite_density && !param.control.has_PT;
 
@@ -2127,28 +2165,8 @@ int main(int argc, const char* argv[])
                         mse[e] = cf_melt_src(ms, r2);
                     }
                 }
-                // Per-STEP cache of the rock-melting rate (control.has_rock_melting): T, stress and
-                // phi are frozen through the subcycle, and the Katz inversion is not free. The cached
-                // rate is the EXACT frozen-target increment over the full step, (phi_eq - phi) *
-                // (1 - exp(-dt/tau)) / dt, so tau <= dt cannot overshoot phi_eq (the raw (phi_eq -
-                // phi)/tau is forward Euler on a relaxation, and the compaction_dphi_frac cap bounds only
-                // dt_cf, which the auto-subcycle multiplies back). Summed over the substeps it
-                // integrates to exactly that increment. compute_dt bounds with the raw rate.
-                if (param.control.has_rock_melting) {
-                    double_vec& rate = *var.rock_melt_rate;
-                    double_vec& peq  = *var.rock_melt_phi_eq;
-                    double tau = param.bc.melt_time_in_yr * YEAR2SEC;     // non-const: gcc 8 shared()
-                    double fexact = -std::expm1(-var.dt / tau) * tau / var.dt;   // -> 1 as dt/tau -> 0
-                    #ifndef ACC
-                    #pragma omp parallel for default(none) shared(param, var, rate, peq, fexact)
-                    #endif
-                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-                    for (int e = 0; e < var.nelem; ++e)
-                        rate[e] = fexact * cf_rock_melt_rate(param, var, e, peq[e]);
-                }
-                // Per-STEP cache of the linear shape-function derivatives. The mesh is frozen
-                // through the subcycle, yet compute_darcy_flux and compute_divq each recomputed
-                // them per element per sweep (2*nsweeps*nsub = 228 times at nsub 38, sweeps 3).
+                // Per-STEP cache of the linear shape-function derivatives: the mesh is frozen
+                // through the subcycle, so compute_darcy_flux and compute_divq read it every sweep.
                 {
                     double_vec& shp = *var.cf_shpd;
                     #ifndef ACC
@@ -2260,13 +2278,10 @@ int main(int argc, const char* argv[])
                         (*var.divq)[e] = divq_avg[e] * inv_nsub;
                 }
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
-                // Rock-melting latent heat (fluid_source.latent_heat > 0): debited on the temperature
-                // field from the same cached rate the porosity update just integrated, so the energy
-                // matches the melt created this step to round-off (var.dt is the full step here).
-                // It lands AFTER update_stress and before the next temperature_old snapshot, so
-                // has_thermal_stress never sees it -- validation forbids that combination.
-                if (param.control.has_rock_melting && param.bc.latent_heat > 0.0)
-                    var.cf_heat_rock += apply_rock_melt_latent_heat(param, var, *var.temperature);
+                // Katz melting: marker depletion / solidified-melt markers from the increment the
+                // porosity update just integrated (var.dt is the full step again here).
+                if (param.control.has_rock_melting)
+                    update_rock_melt_depletion(param, var);
                 if (param.sim.has_compaction_probe) {
                     #pragma acc wait   // host CSV writer reads element fields the chain kernels produce
                     write_cf_probe(param, var);
