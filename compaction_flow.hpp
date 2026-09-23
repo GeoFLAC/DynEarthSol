@@ -22,8 +22,6 @@
 // lithostat off it): see compute_compaction.
 
 // Porosity floor for phi^-m_visc and q/phi divisions.
-// In an OpenMP default(none) loop write +CF_PHI_EPS where a reference would bind to it (std::max,
-// ?:): gcc does not predetermine a constexpr global there.
 constexpr double CF_PHI_EPS = 1.0e-8;
 
 // The compaction-flow fluid: master's per-material lists, one value for all materials under compaction flow

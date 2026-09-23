@@ -1139,8 +1139,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                         (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
                 }
             }
-            // Sealed-barrier relief valve: the solid row's tensile mark is read on the first
-            // chain after restart; older saves leave it zero (= sealed, the safe direction).
             // Cavitation void porosity: persistent state; older saves (or flag-off frames)
             // restart it from zero.
             if (param.mat.cavitation && bin.has_array("vapour porosity"))
@@ -1153,11 +1151,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 else
                     std::cerr << "Warning: the restart frame has no 'damage'; "
                               << "mat.damage_strain_scale starts from D = 0.\n";
-            }
-            if (param.mat.percolation_sealed && bin.has_array("cf solid row held")) {
-                bin.read_array(*var.etmp, "cf solid row held");
-                for (int e = 0; e < var.nelem; ++e)
-                    (*var.cf_solid_row)[4*e + 3] = (*var.etmp)[e];
             }
             bin.read_array(*var.phi_n, "phi_n");
             // Cumulative compaction-flow budget accumulators (see parameters.hpp).
@@ -2089,35 +2082,19 @@ int main(int argc, const char* argv[])
                 NMD_stress(param, var, *var.stress, *var.ntmp, *var.etmp,
                            param.mat.is_plane_strain ? var.stressyy : nullptr);
 
-            // Compaction flow (McKenzie compaction) flow, Step 2: compute the buoyancy-driven Darcy
-            // segregation flux from fluid_pressure. Runs after update_stress; read-only w.r.t. the
-            // mechanical solver (no momentum coupling yet). Mutually exclusive with the Biot
-            // has_hydraulic_diffusion path.
-            // Porosity (conservative melt transport, stiff-matrix limit): phi += -dt*div(q), i.e.
-            // Dphi/Dt = -div(q) from the smoothed, surface-conservative Darcy segregation-flux
-            // divergence (var.divq). Advanced ONCE per real step AFTER the PT loop, so div(q) is
-            // consistent with the CONVERGED pf/compaction state (prototype: porosity updates only on
-            // the non-pseudo step). pf above is already consistent with it. The older (1-phi)*div(v_s)
-            // solid-dilation form was dropped as non-conservative (it leaked melt).
-            // When the compaction-flow block subcycled (cf_nsub > 1), phi already advanced inside the subcycle
-            // loop together with pf -- skip the post-PT slot to avoid a double update.
-            //
-            // SUBCYCLING (control.compaction_substep_max != 1): the explicit pf update is CFL-limited at
-            // dt_cf = 0.5*h^2/D_h, often far below the Maxwell dt -- clamping the GLOBAL dt to it
-            // (legacy, compaction_substep_max = 1) runs the whole mechanical solver at the Darcy step.
-            // Instead, operator-split: freeze the solid state (stress -> P_s, edvoldt, viscosity,
-            // mesh) and advance the cheap compaction-flow system (Darcy flux -> compaction -> div(q) -> pf ->
-            // porosity) nsub times at dt/nsub <= dt_cf. The count AUTO-adapts each step to the
-            // ratio of the mechanical dt to the pf CFL, nsub = ceil(dt/(0.9*dt_cf)); with
-            // compaction_substep_max > 1 (default 2000, input.cxx) both nsub and the dt relaxation are
-            // capped at that value, with compaction_substep_max = 0 (explicit opt-in) it is uncapped and
-            // compute_dt drops dt_cf from the global min entirely. pf and phi advance TOGETHER inside the subcycle (required for
-            // porosity-wave propagation), so the porosity update moves here from its post-PT-loop
-            // slot -- legal because compaction-flow and has_PT are mutually exclusive (input.cxx).
+            // Compaction flow (McKenzie compaction) flow, after update_stress. Mutually exclusive with
+            // the Biot has_hydraulic_diffusion path and with has_PT (input.cxx). Porosity: update_porosity
+            // (transport, from the smoothed, surface-conservative var.divq) and, at the mesh move,
+            // cf_scale_porosity_by_volume.
+            // SUBCYCLING (cf_subcycle, compaction_flow.cxx): the explicit pf update is CFL-limited at
+            // dt_cf, often far below the Maxwell dt. The solid state (stress -> P_s, edvoldt,
+            // viscosity, mesh) is frozen and the compaction-flow chain (Darcy flux -> compaction -> div(q) ->
+            // pf -> porosity) advances nsub times at dt/nsub <= dt_cf, pf and phi together as
+            // porosity waves need. The cap: control.compaction_substep_max (see --help).
             // The solid melt eigenstrain dv_fluid = -divq*dt (rheology.cxx) consumes the subcycle
-            // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change (of
-            // the pf row; under control.compaction_facet_gate phi moves by cf_divq_phi, which differs in gated and
-            // near-ceiling elements).
+            // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change
+            // (of the pf row; under control.compaction_facet_gate phi moves by cf_divq_phi, which differs in
+            // and next to gated elements).
             cf_nsub = 1;
             if (param.control.is_compaction_flow()) {
                 // The compaction-flow chain is device kernels on the same queue as the stress/centroid/

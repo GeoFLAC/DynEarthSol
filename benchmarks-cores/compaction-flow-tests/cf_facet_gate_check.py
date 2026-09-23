@@ -1,7 +1,7 @@
 """Facet gate check (T0 regression: test-cf-facet-tiny.cfg, test-cf-facet-extrude-tiny.cfg).
 
 control.compaction_facet_gate gates the facet fluxes of the nodal Darcy scheme and smooths the porosity update
-among percolating elements only (doc/dev/compaction-flow-transport.md), so:
+among ungated, unlimited elements only (doc/dev/compaction-flow-transport.md), so:
 
     no gated element loses melt: between consecutive frames on an unchanged mesh, no element with
         phi <= DES_PHI_C - DES_PHI_MARGIN loses phi (boundary rows excluded: the base pin rewrites
@@ -11,7 +11,7 @@ among percolating elements only (doc/dev/compaction-flow-transport.md), so:
         them share a node with percolating melt,
         or the case tests nothing. The gate floor is phi_c only without damage (D = 0): a
         damaged element drains to its own lower floor, so this check does not apply there;
-    the phi_min clamp never fires: |d led_clamped| <= DES_CLAMP_TOL * led_total;
+    the phi_min clamp (nearly) never fires: |d led_clamped| <= DES_CLAMP_TOL * led_total;
     the ledger closes: |d led_total - booked| <= DES_CLOSE_TOL * led_total;
     DES_MODE=extrude also: the deposit is exactly the melt through the top facets,
         |d led_extruded - d led_outflux| <= DES_EXTR_TOL * d led_extruded (closed base, so the
@@ -23,7 +23,10 @@ DES_MODE=clamp checks the clamp alone, for the limiter cases (led_clamped is the
 negative, and phi_max removal, positive, so a case must drive only one bound). The positivity limiter's
 case remeshes every frame (no frame pairs) and its damaged elements drain to their own floors by design.
 With DES_PHI_MAX (the ceiling case) it also requires the initial maximum below the ceiling (a seed above
-it would be clamped at step 1 on any binary) and some later frame within 1e-5 of it, or it tests nothing.
+it would be clamped at step 1 on any binary) and some later frame within 1e-5 of it, or it tests nothing;
+DES_CLAMP_SIDE=max there lets the phi_max clamp remove what transport pushes past the ceiling (it is not
+conservative): the net d led_clamped >= -tolerance (creation cannot exceed the removal), and, as in the
+default mode, no gated element loses melt and enough of them border percolating melt.
 
 On the flag-off twin (cf-route-tiny-test, cf-extrude-tiny-test) the same check must FAIL: the soft
 trap drains sub-threshold elements, and the nodal extrusion matches the outflux only to ~1e-6.
@@ -56,6 +59,8 @@ EXTR_TOL = float(os.environ.get('DES_EXTR_TOL', '1e-8'))     # .compaction print
 MIN_EXTR = float(os.environ.get('DES_MIN_EXTR', '1.0'))      # m^2: the case must erupt
 MIN_TOP_GATED = int(os.environ.get('DES_MIN_TOP_GATED', '1'))
 PHI_MAX = float(os.environ['DES_PHI_MAX']) if os.environ.get('DES_PHI_MAX') else None
+CLAMP_SIDE = os.environ.get('DES_CLAMP_SIDE', 'both')   # 'max': phi_max removal allowed (ceiling case)
+assert CLAMP_SIDE in ('both', 'max'), CLAMP_SIDE
 BOUNDZ0, BOUNDZ1 = 16, 32
 SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip', 'melt_plastic',
          'led_voladv', 'led_source', 'led_pinned_top']
@@ -130,7 +135,11 @@ if MODE == 'extrude':
     checks['extrusion'] = abs(de - do) <= EXTR_TOL * abs(de)
     checks['top_teeth'] = top_gated >= MIN_TOP_GATED
 if MODE == 'clamp':
-    checks = {'clamp': checks['clamp']}
+    if CLAMP_SIDE == 'both':
+        checks = {'clamp': checks['clamp']}
+    else:
+        checks = {'clamp_net': delta['led_clamped'] >= -CLAMP_TOL * m0,
+                  'no_loss': checks['no_loss'], 'teeth': checks['teeth']}
     if PHI_MAX is not None:
         peaks = []
         for fb in frames:

@@ -959,15 +959,6 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // Plastic damage (mat.damage_strain_scale): persistent state, restored on restart.
         if (param_.mat.damage_strain_scale > 0.0)
             bin.write_cell_array(*var.cf_damage, "damage");
-        // Sealed-barrier relief valve reads the previous substep's solid row (slot 3 == 2.0)
-        // on the first chain of a step: lagged cross-step state, so checkpoint it when armed.
-        // Only slot 3 (held/tensile mark) is read across steps; it goes out as a per-element
-        // array via the etmp scratch.
-        if (param_.mat.percolation_sealed) {
-            double_vec& held = *var.etmp;
-            for (int e = 0; e < var.nelem; ++e) held[e] = (*var.cf_solid_row)[4*e + 3];
-            bin.write_cell_array(held, "cf solid row held");
-        }
     }
     if (var.shear_heating_rate) {
         bin.write_cell_array(*var.shear_heating_rate, "shear heating");

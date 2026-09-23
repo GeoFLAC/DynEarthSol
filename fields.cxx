@@ -137,7 +137,6 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_divq_clip = new double_vec(ecf, 0.0);
     var.cf_divq_phi  = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
     var.cf_facet_F   = new double_vec(param.control.compaction_facet_gate ? ecf*NODES_PER_ELEM : 0, 0.0);
-    var.cf_facet_beta = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
     var.cf_ev_flag   = new double_vec(ecf, 0.0);
     var.cf_ev_deps   = new double_vec(ecf, 0.0);
     var.cf_shpd      = new double_vec(ecf*NDIMS*NODES_PER_ELEM, 0.0);
@@ -145,7 +144,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     // Y&P pair: substep-start stress DIAGONALS (NDIMS per element) for the exact sweep restore.
     var.cf_stress_start = new double_vec(std::size_t(e)*NDIMS, 0.0);
     var.cf_solid_row    = new double_vec(std::size_t(e)*4, 0.0);
-    var.cf_gate_e       = new double_vec(e, 0.0);   // sealed-barrier or facet-gate phi-row mask
+    var.cf_gate_e       = new double_vec(e, 0.0);   // facet-gate phi-row mask
     var.cf_dphi_pl_rate = new double_vec(e, 0.0); // C3 dilatancy demand rate (per-step derived)
     var.cf_dphi_pl_eff  = new double_vec(e, 0.0); // C3 effective rate = demand*g_fill (per-substep)
     if (param.control.hydraulic_porosity_evolves())
@@ -335,8 +334,6 @@ void reallocate_variables(const Param& param, Variables& var)
     var.cf_divq_phi = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
     delete var.cf_facet_F;
     var.cf_facet_F = new double_vec(param.control.compaction_facet_gate ? ecf*NODES_PER_ELEM : 0, 0.0);
-    delete var.cf_facet_beta;
-    var.cf_facet_beta = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
     delete var.cf_ev_flag;   var.cf_ev_flag   = new double_vec(ecf, 0.0);
     delete var.cf_ev_deps;   var.cf_ev_deps   = new double_vec(ecf, 0.0);
     delete var.cf_shpd;

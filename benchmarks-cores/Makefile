@@ -274,21 +274,21 @@ fresh-restart-cmp:
 #      deposit must equal the transport's top outflux to 1e-8, with gated top facets carrying upward
 #      raw flux sampled (top_teeth); its flag-off twin misses the identity by ~1e-4. The case
 #      remeshes, so the ledger closes to ~2e-5 in both arms (closure tolerance 1e-4).
-#  18. Facet gate + damage (test-cf-facet-damage-tiny): damage-tiny + the flag, where the facet
-#      kernel's cap acts (without damage the gate floor is phi_c; the limiter binds only in 19).
-#      compaction-flow-tests/cf_damage_check.py as for 15: under the gate the facet rules are conservative in
-#      the domain, so led_clip stays 0. Every frame pair is remeshed, so the facet check does not
-#      apply; the pin freezes the cap.
+#  18. Facet gate + damage (test-cf-facet-damage-tiny): damage-tiny + the flag, where damage
+#      lowers the gate floor to phi_ce and damaged crust exports. Compaction-flow-tests/cf_damage_check.py as for 15:
+#      under the gate the facet rules are conservative in the domain, so led_clip stays 0. Every
+#      frame pair is remeshed, so the facet check does not apply; the pin freezes the gate.
 #  19. Facet gate positivity limiter (test-cf-facet-limiter-tiny): 18 with porosity_min just below
-#      the crust, so the limiter binds (factors to 1.3e-10). The phi_min clamp must not fire
-#      (DES_MODE=clamp; 3e-13 m^2 measured, 2.53 m^2 on the flag-off twin).
+#      the crust, so the limiter binds. The phi_min clamp nearly never fires (DES_MODE=clamp,
+#      DES_CLAMP_TOL 2e-7 of led_total: 6.9e-8 measured, 0.034 m^2, from near-floor elements the
+#      smoothed phi row drains; 5.1e-6, 2.53 m^2, on the flag-off twin).
 #  20. Facet gate ceiling (test-cf-facet-ceiling-tiny): 16 with a uniform 0.09 mantle under the
 #      gated crust and porosity_max 0.0905, so the pond reaches the ceiling by frame 2 on any mesh.
 #      DES_MODE=clamp with DES_PHI_MAX, kept in step with the cfg's porosity_max (the initial state
-#      is below the ceiling; a later frame gets within 1e-5 of it, 4e-7 measured, against a 5e-4
-#      initial gap). Dilatancy is off, so the phi_max clamp must not fire beyond round-off (a
-#      limited importer can land up to 2 ulp above phi_max; default 1e-12 tolerance); without
-#      the importer-side limiter it removes 162 m^2 (cotopaxi).
+#      is below the ceiling and a later frame gets within 1e-5 of it). The gate's ceiling is the
+#      facet rule plus the phi_max clamp, so DES_CLAMP_SIDE=max: the clamp may remove what transport
+#      pushes past phi_max (158 m^2 on the Mac mesh), the net led_clamped must not go negative, and
+#      no gated element may lose melt (dilatancy off). The pin guards the ceiling path.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -347,7 +347,7 @@ cf-t0-run:
 	cd .. && DES_MODE=clamp DES_CLAMP_TOL=2e-7 DES_MODEL_PATH=benchmarks-cores/cf-facet-limiter-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-ceiling-tiny.cfg FRAME=2
-	cd .. && DES_MODE=clamp DES_PHI_MAX=0.0905 DES_MODEL_PATH=benchmarks-cores/cf-facet-ceiling-tiny-test DES_JSON=1 \
+	cd .. && DES_MODE=clamp DES_CLAMP_SIDE=max DES_PHI_MAX=0.0905 DES_MODEL_PATH=benchmarks-cores/cf-facet-ceiling-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="

@@ -1057,22 +1057,15 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
-        ("control.compaction_facet_gate", opt::value<bool>(&p.control.compaction_facet_gate)->default_value(false),
-         "One-way percolation gate on the FACET fluxes of the nodal Darcy scheme "
-         "(doc/dev/compaction-flow-transport.md). The nodal div(q) is exactly a sum of "
-         "shared facet fluxes; a facet carries no melt out of an element at or below its gate "
-         "floor max(porosity_min, phi_ce), a sub-threshold exporter sends at most its own Darcy "
-         "flux and at most its melt above the floor per substep, an element takes in at most its "
-         "room below porosity_max per substep, and nothing enters one at it. The porosity update "
-         "smooths that divergence among percolating elements only (one near or at porosity_max "
-         "keeps its own), so gated rock (at or below its floor) never loses melt and the phi_min "
-         "clamp stops creating it through transport; the pore-pressure update keeps the plain "
-         "smoother (it couples undrained cells to their neighbours), which leaves a pressure leak "
-         "into gated cells (and, outside compaction_yp_pair, a solid-eigenstrain leak: the eigenstrain "
-         "reads the pressure row). With bc.surface_extrusion the deposit is the melt "
-         "through the same top facets. Requires percolation_threshold > 0 and porosity_min < "
-         "percolation_threshold (so not "
-         "with mesh.mmg_dc_nodes); exclusive with percolation_sealed. Default no (bit-exact).\n")
+        ("control.compaction_facet_gate", opt::value<bool>(&p.control.compaction_facet_gate)->default_value(true),
+         "One-way percolation gate on the facet fluxes of the nodal Darcy scheme "
+         "(doc/dev/compaction-flow-transport.md): no facet carries melt out of an "
+         "element at or below max(porosity_min, phi_ce), an exporter sends at most its melt above "
+         "porosity_min per substep, and nothing enters an element at porosity_max (whose clamp is "
+         "not conservative, .compaction led_clamped). The pf smoother still leaks pressure into gated "
+         "cells. Default yes where it applies (compaction flow, percolation_threshold > 0, "
+         "porosity_min below it; mesh.mmg_dc_nodes needs the reverse), off elsewhere, where an "
+         "explicit yes is an error. no = the routed clip (soft).\n")
         ("control.compaction_weakened_viscosity_floor", opt::value<double>(&p.control.compaction_weakened_viscosity_floor)->default_value(1e17),
          "Compaction-flow melt-weakened matrix shear-viscosity FLOOR [Pa s] (was a hard-coded "
          "1e17). Solver-stability floor (tau_Maxwell >> dt; must stay >> mat.fluid_visc), "
@@ -2225,34 +2218,13 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.fluid_pressure_floor", opt::value<double>(&p.mat.fluid_pressure_floor)->default_value(0.0),
          "Cavitation floor [Pa] for mat.cavitation: the fluid vapour pressure (0 for silicate "
          "melt; ~2e3 for water at 20 C).\n")
-        ("mat.percolation_sealed", opt::value<bool>(&p.mat.percolation_sealed)->default_value(false),
-         "Make the percolation threshold a SEALED barrier instead of the one-way trap "
-         "(doc/dev/compaction-flow-yp-pair.md): every node touching an element at or below "
-         "percolation_threshold carries zero Darcy flux, so a sub-threshold layer neither drives, "
-         "receives nor loses melt and keeps its pore pressure; melt arriving from a percolating "
-         "neighbour PONDS in that neighbour (conservative by construction -- the flux is zeroed "
-         "before the divergence is formed). The divq smoother runs on the "
-         "ungated set only, so gated elements stay FIXED. RELIEF: with compaction_yp_pair + "
-         "has_bulk_yield a barrier node opens while a supporting element sits on the C1 tensile "
-         "clamp (hydrofracture), and the barrier row may then gain melt (trap semantics); "
-         "otherwise the seal is absolute. EXPERIMENTAL: a sealed k = 0 layer over a fed melt "
-         "column is squeezed undrained and has detonated in every gate arm so far "
-         "(doc/dev/compaction-flow-yp-pair.md). Requires percolation_threshold > 0. Default no "
-         "(the one-way trap, bit-exact).\n")
         ("mat.damage_strain_scale", opt::value<double>(&p.mat.damage_strain_scale)->default_value(0.0),
          "Plastic-damage permeability (doc/dev/compaction-flow-transport.md): strain scale eps_D "
-         "of a healing damage field D in [0, 1] per element, updated once per mechanical step as "
-         "D <- 1 - (1 - D exp(-dt/tau_h)) exp(-delta_plstrain/eps_D). D lowers the percolation "
-         "threshold to phi_c - (phi_c - percolation_threshold_damaged) D in the Darcy permeability, "
-         "the one-way gate and its routed clip, the pf-diffusion CFL and the delta_c metrics, at "
-         "every phi (so damage also raises k above phi_c). Transport only: porosity, strength, the "
-         "C1 bound and the effective-stress yield shift keep the intact phi_c. Offline estimate on "
-         "saved frames (analysis/examples/236): 1e-3 opens the yielding lid over an intrusion within "
-         "~5 kyr of extension while far-field crust, which yields only in the onset transient, heals "
-         "shut. Requires "
-         "percolation_threshold > 0 and a plastic rheology; exclusive with percolation_sealed. Saved as "
-         "'damage'; a restart from a frame without it starts at D = 0. Default 0 = off "
-         "(bit-exact).\n")
+         "of a healing damage D in [0, 1], D <- 1 - (1 - D exp(-dt/tau_h)) "
+         "exp(-delta_plstrain/eps_D) per step. For transport only (permeability, gate, CFL, "
+         "delta_c) D lowers phi_c to phi_c - (phi_c - percolation_threshold_damaged) D. Requires "
+         "percolation_threshold > 0 and a plastic rheology. Saved as 'damage' (a frame without "
+         "it restarts at D = 0). Default 0 = off.\n")
         ("mat.damage_heal_time_in_yr", opt::value<double>(&p.mat.damage_heal_time_in_yr)->default_value(1e4),
          "Healing time tau_h [yr] of mat.damage_strain_scale: D decays as exp(-t/tau_h) while the "
          "element does not yield.\n")
@@ -3907,24 +3879,27 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "sample the same continuum seed. Reduce "
                           << "ic.porosity_blob_perturb_modes or refine.\n";
         }
-        // Retired-option derivations (2026-07-29): these Param fields no longer have a po
-        // binding, so set them UNCONDITIONALLY (compaction flow-off runs must not carry uninitialized
-        // bools even if today's kernels only read them under compaction flow-on). Rationale + the
-        // deprecation warnings live in the compaction-flow block below.
+        // Retired options: these Param fields have no po binding, so set them unconditionally (no
+        // uninitialized bools on compaction flow-off runs). Their warnings are in the compaction-flow block below.
         p.control.compaction_ps_from_ref = !p.control.compaction_yp_pair;
         p.control.compaction_divq_smooth = true;
+        // The facet gate defaults to on where it applies: a threshold with the floor below it
+        // (mmg_dc_nodes needs phi_min > phi_c). An explicit yes is checked in the compaction-flow block.
+        if ( vm.defaulted("control.compaction_facet_gate") ) {
+            p.control.compaction_facet_gate = p.control.is_compaction_flow()
+                                   && cf_phi_c(p) > 0.0
+                                   && p.mat.porosity_min < cf_phi_c(p);
+            if ( p.control.compaction_facet_gate )
+                std::cerr << "Note: control.compaction_facet_gate is on by default (percolation_threshold > 0). "
+                          << "Runs of this cfg on binaries from before the default changed used the "
+                          << "routed clip: set it to no to reproduce them.\n";
+        }
 
         if ( p.control.is_compaction_flow() ) {
-            // McKenzie compaction length: delta_c = sqrt(zeta * k / eta_f), where the bulk
-            // (compaction) viscosity zeta = r_zeta * eta_s * phi^-m_visc and the permeability
-            // k = perm0 * max(phi - phi_c, 0)^n_perm, both at the background porosity phi0. The melt
-            // segregation organises on the scale delta_c, so the mesh must resolve it (a few cells
-            // across) or the porosity wave is under-resolved and numerically smeared / unstable.
-            // Use the reference material's fixed viscosity mat.visc_fixed[mattype_ref] as eta_s,
-            // melt-weakened by exp(-porosity_weakening*phi0), to reproduce the run's ACTUAL background
-            // compaction length (matching background_compaction_length in compaction_flow.cxx and the value
-            // printed at startup). Note: unlike compaction_flow.cxx, this check does NOT fall back to
-            // visc_min when visc_fixed is 0.
+            // McKenzie compaction length at the background phi0: delta_c = sqrt(zeta*k/eta_f), with
+            // zeta = r_zeta*eta_s*phi^-m_visc and k = perm0*max(phi - phi_c, 0)^n_perm; the mesh
+            // must resolve it. eta_s and delta_c come from cf_background_eta_s and
+            // cf_delta_c_bg (compaction_flow.hpp), as in background_compaction_length.
             // Range-check phi_c BEFORE the phi0 guards below read it, so an out-of-range
             // value reports itself instead of surfacing as a confusing seeder error.
             if ( cf_phi_c(p) < 0.0
@@ -3961,11 +3936,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "surface.");
                 }
             }
-            if ( p.mat.percolation_sealed && cf_phi_c(p) <= 0.0 ) {
-                std::cerr << "Error: mat.percolation_sealed requires mat.percolation_threshold > 0 "
-                          << "(there is no barrier to seal at phi_c = 0).\n";
-                die(EXIT_CONFIG_VALUE);
-            }
             if ( p.control.compaction_facet_gate ) {
                 if ( cf_phi_c(p) <= 0.0 ) {
                     die_error(EXIT_CONFIG_VALUE, "control.compaction_facet_gate requires mat.percolation_threshold > 0 "
@@ -3979,12 +3949,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     die_error(EXIT_CONFIG_VALUE, "control.compaction_facet_gate requires mat.porosity_min < "
                               "mat.percolation_threshold (so it cannot run with mesh.mmg_dc_nodes, which "
                               "needs the reverse).");
-                }
-                if ( p.mat.percolation_sealed ) {
-                    std::cerr << "Error: control.compaction_facet_gate and mat.percolation_sealed are exclusive "
-                              << "(the sealed barrier zeroes nodal fluxes, the facet gate gates "
-                              << "facet fluxes).\n";
-                    die(EXIT_CONFIG_VALUE);
                 }
             }
             if ( p.mat.damage_strain_scale < 0.0 ) {
@@ -4006,14 +3970,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 if ( p.mat.damage_heal_time_in_yr <= 0.0 ) {
                     die_error(EXIT_CONFIG_VALUE, "mat.damage_heal_time_in_yr must be > 0; got ",
                               p.mat.damage_heal_time_in_yr, ".");
-                }
-                // The sealed barrier's relief valve already opens the lid on the C1 state: two
-                // valves for one process, and its node mask would zero the damaged flux anyway.
-                if ( p.mat.percolation_sealed ) {
-                    std::cerr << "Error: mat.damage_strain_scale and mat.percolation_sealed are exclusive "
-                              << "(damage opens the one-way trap; the sealed barrier has its own "
-                              << "C1 relief valve).\n";
-                    die(EXIT_CONFIG_VALUE);
                 }
             }
             // p.ic.porosity_blob_background_mat fills later in this function: validate a local copy.

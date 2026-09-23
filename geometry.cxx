@@ -426,16 +426,13 @@ void update_nmd_drift(const Variables &var, double_vec &vol_drift)
 
 void smooth_elem_field_masked(const Variables &var, double_vec &efield,
                               double_vec &ntmp, double_vec &etmp,
-                              const double_vec &gate, bool keep)
+                              const double_vec &gate)
 {
     PROFILE_RANGE(__FUNCTION__);
     // Same NMD operator as smooth_elem_field, restricted to the UNGATED set (gate[e] <= 0.5):
     // gated elements neither lend nor receive (lump weight 0, nodal volume rebuilt from the
-    // ungated support, result 0 on them). Conservative on the ungated set in the same sense
-    // as the unmasked operator (sum_n ntmp[n]*vol_n_masked[n] = sum_ungated(vol*efield)).
-    // The unmasked smoother hands a sealed percolation barrier ~1/3 of its neighbour's
-    // inflow, which would let a barrier that must stay FIXED gain melt (measured 17% of
-    // the arriving melt).
+    // ungated support) and keep their own value. Conservative on the ungated set in the same
+    // sense as the unmasked operator (sum_n ntmp[n]*vol_n_masked[n] = sum_ungated(vol*efield)).
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, efield, etmp, gate)
 #endif
@@ -458,17 +455,16 @@ void smooth_elem_field_masked(const Variables &var, double_vec &efield,
             v += (*var.volume)[e];
         }
         // volume_n is the PLAIN support volume sum (compute_mass), so the masked lump divides by
-        // the masked sum as-is (a /NODES_PER_ELEM here tripled the ungated field -- reviewer
-        // BLOCKER; every sealed arm run before this fix carried 3x melt transport).
+        // the masked sum as-is (no /NODES_PER_ELEM).
         ntmp[n] = (v > 0.0) ? s / v : 0.0;
     }
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, efield, ntmp, gate, keep)
+    #pragma omp parallel for default(none) shared(var, efield, ntmp, gate)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
-        if (gate[e] > 0.5) { if (!keep) efield[e] = 0.0; continue; }
+        if (gate[e] > 0.5) continue;
         ConstConnAccessor conn = (*var.connectivity)[e];
         double s = 0.0;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -2603,10 +2599,11 @@ double compute_dt(const Param& param, Variables& var)
                 if (param.mat.frame_yield[m] > 0.0) frame_armed = true;
             if (frame_armed) {
                 double pwave_u_max = 0.0;
-                #pragma omp parallel for default(none) shared(var, param) reduction(max:pwave_u_max)
+                double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
+                #pragma omp parallel for default(none) shared(var, param, phi_eps) reduction(max:pwave_u_max)
                 for (int e = 0; e < var.nelem; ++e) {
                     if (var.mat->frame_yield(e) <= 0.0) continue;
-                    const double phi_u = std::max((*var.porosity)[e], +CF_PHI_EPS);
+                    const double phi_u = std::max((*var.porosity)[e], phi_eps);
                     const double k_u = var.mat->bulkm(e)
                                      + 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
                                                               var.mat->alpha_biot(e),
@@ -2732,11 +2729,12 @@ void compute_mass(const Param &param, const Variables &var,
     var.mat->thermal_step_limit = 0;
     constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
+    double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, rho_cap, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, rho_cap, tmp_result, phi_eps) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result, phi_eps) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
 #endif
     {
@@ -2780,7 +2778,7 @@ void compute_mass(const Param &param, const Variables &var,
                     // the run-2 fix plan), not a safety guarantee. Extending the
                     // mirror per-element is the structural fix; it changes every capped
                     // pair run's dt and is deferred with its arithmetic.
-                    const double phi_u = std::max((*var.porosity)[e], +CF_PHI_EPS);
+                    const double phi_u = std::max((*var.porosity)[e], phi_eps);
                     bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
                                                       (*var.mat).alpha_biot(e),
                                                       (*var.mat).beta_mineral(e));
@@ -2789,7 +2787,7 @@ void compute_mass(const Param &param, const Variables &var,
                     // storage), matching apply_undrained_split's M_e exactly (raw phi,
                     // same floor) -- the old cf_storage_legacy read undersized K_u to
                     // ~2K where the physical value is ~K + 1/(phi*beta_f).
-                    const double phi_u = std::max((*var.porosity)[e], +CF_PHI_EPS);
+                    const double phi_u = std::max((*var.porosity)[e], phi_eps);
                     bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
                                                       (*var.mat).alpha_biot(e),
                                                       (*var.mat).beta_mineral(e));

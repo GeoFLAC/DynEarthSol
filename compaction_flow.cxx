@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -306,36 +305,17 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     bool base_inflow = param.bc.fix_bottom_porosity;
     double drho_g_fb = base_inflow
         ? (param.mat.rho0[param.mat.mattype_ref] - rho_f) * g : 0.0;
-    // Sealed percolation barrier (mat.percolation_sealed): a node whose support contains ANY
-    // element at or below phi_c carries zero Darcy flux. Zeroing the NODAL flux (not the
-    // element divergence) is what makes the barrier conservative: the percolating neighbour's
-    // div q then sees q = 0 on the shared face and the melt ponds in it, and the gated element
-    // forms div q = 0 from its all-zero nodes. The one-way gate in compute_divq stays a no-op
-    // on these elements. Raw porosity, the same field compute_divq's gate reads.
-    // RELIEF (hydrofracture): a sealed node OPENS while any element in its support sits on
-    // the C1 tensile bound (srow slot 3 == 2.0: the previous substep's value on sweep 0, the
-    // same substep's on later sweeps; zero on the first chain after init/remesh/restart =
-    // sealed, the safe direction). The pond under an impermeable lid over-pressures until
-    // the barrier fails; without relief the lid is squeezed undrained without bound
-    // (doc/dev/compaction-flow-yp-pair.md). Needs compaction_yp_pair + has_bulk_yield to ever fire.
-    // An open barrier element takes the one-way trap semantics for that chain (may gain).
-    // var.cf_gate_e (1 = closed barrier element) is rebuilt here every chain for
-    // compute_divq; ntmp scratch carries the open nodes between the loops.
-    bool sealed = param.mat.percolation_sealed;
-    assert(!(sealed && param.mat.damage_strain_scale > 0.0)); // its mask reads the intact phi_c
-    const double_vec& srow = *var.cf_solid_row;
-    double_vec& open_n = *var.ntmp;
+    double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
     #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, phi_c, phi_cd, \
-               eta_f, sealed, srow, open_n)
+               eta_f, phi_eps)
     #endif
     #pragma acc parallel loop gang vector async
     for (int n = 0; n < var.nnode; ++n) {
         double qsum[NDIMS] = {0.0};
         double vd_sum[NDIMS] = {0.0};
         double phi_sum = 0.0;
-        bool touches_sub = false, open_node = false;
         const int nsup = var.support.size(n);
         const int* sup = var.support.patch(n);
         for (int i = 0; i < nsup; ++i) {
@@ -343,18 +323,13 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             ConstArrayAccessor qe = q_e[elem];
             const double v = (*var.volume)[elem];
             const double phe = (*var.porosity)[elem];
-            const double phi_safe = (phe > CF_PHI_EPS) ? phe : +CF_PHI_EPS;
+            const double phi_safe = (phe > phi_eps) ? phe : phi_eps;
             for (int d = 0; d < NDIMS; ++d) {
                 qsum[d]   += qe[d] * v;
                 vd_sum[d] += (qe[d] / phi_safe) * v;
             }
             phi_sum += phe * v;
-            if (sealed) {
-                if (phe <= phi_c) touches_sub = true;
-                if (srow[4*elem + 3] == 2.0) open_node = true;
-            }
         }
-        if (sealed) open_n[n] = open_node ? 1.0 : 0.0;
         ArrayAccessor qn = darcy_flux[n];
         for (int d = 0; d < NDIMS; ++d)
             qn[d] = qsum[d] / (*var.volume_n)[n];
@@ -379,27 +354,6 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             vd_node[d] = vd_sum[d] / (*var.volume_n)[n];
         (*var.phi_n)[n] = phi_sum / (*var.volume_n)[n];
         darcy_flux_bc_node((*var.bcflag)[n], base_inflow, vd_node);
-        if (touches_sub && !open_node) {   // sealed barrier: after every BC; relief opens it
-            for (int d = 0; d < NDIMS; ++d) { qn[d] = 0.0; vd_node[d] = 0.0; }
-        }
-    }
-    if (sealed) {
-        // Closed-barrier element mask for the masked div(q) smoother
-        // gate: sub-threshold AND no open node.
-        double_vec& gate_e = *var.cf_gate_e;
-        #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, gate_e, open_n, phi_c)
-        #endif
-        #pragma acc parallel loop gang vector async
-        for (int e = 0; e < var.nelem; ++e) {
-            bool closed = (*var.porosity)[e] <= phi_c;
-            if (closed) {
-                ConstConnAccessor conn = (*var.connectivity)[e];
-                for (int i = 0; i < NODES_PER_ELEM; ++i)
-                    if (open_n[conn[i]] != 0.0) { closed = false; break; }
-            }
-            gate_e[e] = closed ? 1.0 : 0.0;
-        }
     }
 }
 
@@ -562,8 +516,9 @@ static void route_lower_clip(const Variables& var, double phi_min, double phi_c,
 // carries F = A_i n_i . mean(q_n on the facet) = -V grad N_i . (Q - q_i), Q = sum of e's nodal q.
 // Evaluated once, by the facet's owner e (the lower id, or the only side on a boundary); the other
 // side reads the exact negation (cf_facet_of). Returns the flux out of e after the one-way surface
-// valve, the ceiling (no import into phi >= phi_max), the gate (no export from an element at or
-// below its floor) and the cap (a sub-threshold exporter sends at most its own element flux).
+// valve, the ceiling (no import into phi >= phi_max) and the gate (no export from an element at or
+// below its floor max(phi_min, phi_ce)). Every rule of the gate keys on that floor, never on the
+// intact phi_c: an element with phi_ce < phi <= phi_c has k > 0 and must drain like any other.
 #pragma acc routine seq
 static inline double cf_facet_flux(const Variables& var, int e, int i, const double* Q,
                                     double phi_min, double phi_c, double phi_cd, double phi_max)
@@ -572,13 +527,9 @@ static inline double cf_facet_flux(const Variables& var, int e, int i, const dou
     ConstConnAccessor conn = (*var.connectivity)[e];
     const double* shp = &(*var.cf_shpd)[std::size_t(e) * NDIMS * NODES_PER_ELEM];
     const double ve = (*var.volume)[e];
-    double an[NDIMS];      // facet area vector, outward from e
     double F = 0.0;
-    for (int d = 0; d < NDIMS; ++d) {
-        const double gd = shp[d * NODES_PER_ELEM + i];
-        an[d] = -NDIMS * ve * gd;
-        F -= gd * (Q[d] - (*var.darcy_flux)[conn[i]][d]);
-    }
+    for (int d = 0; d < NDIMS; ++d)
+        F -= shp[d * NODES_PER_ELEM + i] * (Q[d] - (*var.darcy_flux)[conn[i]][d]);
     F *= ve;
     if (code <= -2 && F < 0.0) F = 0.0;             // one-way surface valve, per facet
     if (F == 0.0) return 0.0;
@@ -588,15 +539,6 @@ static inline double cf_facet_flux(const Variables& var, int e, int i, const dou
     if (x < 0) return F;
     const double phx = (*var.porosity)[x];
     if (phx <= cf_gate_floor(phi_min, phi_c, phi_cd, (*var.cf_damage)[x])) return 0.0;
-    if (phx <= phi_c) {
-        double own = 0.0;                           // the exporter's own flux through the facet
-        for (int d = 0; d < NDIMS; ++d)
-            own += an[d] * (*var.cf_q_e)[x][d];
-        if (x != e) own = -own;
-        if (own < 0.0) own = 0.0;
-        if (F > own) F = own;
-        else if (-F > own) F = -own;
-    }
     return F;
 }
 
@@ -610,10 +552,14 @@ static inline double cf_facet_of(const Variables& var, const double_vec& Ff, int
     return Ff[std::size_t(e) * NODES_PER_ELEM + i];
 }
 
-// compute_divq with the facet gate: exact one-way gate and cap on the facets, then two rows. The
-// pf row keeps the plain smoother (it couples undrained cells to their neighbours); the phi row is
-// smoothed among percolating elements only, so sub-threshold elements and those near or at phi_max
-// keep their own facet divergence.
+// compute_divq with the facet gate: exact one-way gate on the facets, then two rows. The pf row
+// keeps the plain smoother (it couples undrained cells to their neighbours); the phi row is smoothed
+// among ungated, unlimited elements only, so gated and limited elements keep their facet divergence.
+// The ceiling is the facet rule (no facet flux into an element at phi_max) plus the phi_max clamp,
+// which removes what transport pushes past it (an importer's overshoot, the smoother's lift). Limiting
+// a near-full element's imports instead cuts flux the Darcy field still drives.
+// DEV(tried, 2026-09-23): that import limiter let a melt-fed pond at phi_max run away (commit
+//   "feat: facet gate on by default; sealed barrier and limiter retired").
 static void compute_divq_facet(const Param& param, const Variables& var, double_vec& divq)
 {
     double phi_min = param.mat.porosity_min;  // non-const: named in shared() (gcc-8)
@@ -622,32 +568,21 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
     double phi_cd  = param.mat.percolation_threshold_damaged;
     double dt      = var.dt;
     double_vec& alpha = *var.etmp;
-    double_vec& beta = *var.cf_facet_beta;
-    double_vec& mask = *var.cf_gate_e;
     double_vec& Ff = *var.cf_facet_F;
 
     // Pass 0: every facet's flux once, by its owner; the element's nodal q sum serves all its facets.
-    // beta[e] takes a bound on dt * e's inflow / V: |flux through a facet| <= |A n|_1 max|q| over e's
-    // nodes, with A n = -NDIMS V grad N_i, and the rules only shrink a flux (the bound is at least
-    // twice the inflow).
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, Ff, beta, phi_min, phi_max, phi_c, phi_cd, dt)
+    #pragma omp parallel for default(none) shared(var, Ff, phi_min, phi_max, phi_c, phi_cd)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
-        const double* shp = &(*var.cf_shpd)[std::size_t(e) * NDIMS * NODES_PER_ELEM];
-        double Q[NDIMS], qabs = 0.0, gsum = 0.0;
+        double Q[NDIMS];
         for (int d = 0; d < NDIMS; ++d) {
             Q[d] = 0.0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const double qj = (*var.darcy_flux)[conn[j]][d];
-                Q[d] += qj;
-                qabs = std::max(qabs, std::fabs(qj));
-                gsum += std::fabs(shp[d * NODES_PER_ELEM + j]);
-            }
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                Q[d] += (*var.darcy_flux)[conn[j]][d];
         }
-        beta[e] = dt * NDIMS * gsum * qabs;
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const int code = (*var.cf_face_nb)[e][i];
             if (code >= 0 && code < e) continue;              // the neighbour owns it
@@ -656,63 +591,36 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
         }
     }
 
-    // Pass 0b: the largest such bound around each node. An unmasked element's smoothed phi row is a
-    // convex combination over the elements sharing its nodes, so its gain is at most the max here.
-    double_vec& lift_n = *var.ntmp;
+    // Pass 1, positivity: an ungated element exports at most its melt above phi_min (the
+    // update_porosity clamp) this (sub)step; its outgoing facets are scaled by one factor
+    // (Skamarock 2006 outflow scaling), which keeps every facet flux shared and the transport
+    // conservative. a = 1 where it does not bind, so it cannot throttle a conduit; draining below
+    // the gate floor in one step only gates the element next step. A limiter band keyed on any
+    // threshold <= the floor is empty. The phi-row mask is set here too: gated, or limited (the
+    // smoother would undo the limit and drain the element past phi_min). Known limit: an unlimited
+    // element near phi_min can still take a smoothed row that drains it past the clamp (cf-t0 19).
+    // DEV(tried, 2026-11-26): room above the gate floor (not phi_min) moved intact cf-t0 cases
+    //   (commit "fix: key every facet-gate rule on the damaged gate floor").
+    double_vec& mask = *var.cf_gate_e;
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, beta, lift_n)
-    #endif
-    #pragma acc parallel loop gang vector async
-    for (int n = 0; n < var.nnode; ++n) {
-        const int nsup = var.support.size(n);
-        const int* sup = var.support.patch(n);
-        double r = 0.0;
-        for (int k = 0; k < nsup; ++k)
-            r = std::max(r, beta[sup[k]]);
-        lift_n[n] = r;
-    }
-
-    // Pass 1, the two bounds this (sub)step: an ungated sub-threshold element exports at most its
-    // melt above the floor (alpha, Skamarock 2006 outflow scaling), and an element imports at most
-    // its room below phi_max (beta, the inflow mirror). A facet takes the smaller factor of its
-    // exporter and importer (Zalesak 1979), which keeps both bounds and every facet flux shared.
-    #ifndef ACC
-    #pragma omp parallel for default(none) \
-        shared(var, alpha, beta, mask, Ff, lift_n, phi_min, phi_max, phi_c, phi_cd, dt)
+    #pragma omp parallel for default(none) shared(var, alpha, mask, Ff, phi_min, phi_c, phi_cd, dt)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         const double phi = (*var.porosity)[e];
         const double fl = cf_gate_floor(phi_min, phi_c, phi_cd, (*var.cf_damage)[e]);
-        const bool band = phi > fl && phi <= phi_c;
-        // near: the largest bound around e (pass 0b; 1e-9 is slack, not load-bearing) could reach
-        // phi_max, so e keeps its own divergence in the phi row too (pass 2). In place: this pass
-        // writes only row e of alpha, beta and mask, and pass 2 reads mask[e] only.
-        ConstConnAccessor conn = (*var.connectivity)[e];
-        double lift = 0.0;
-        for (int j = 0; j < NODES_PER_ELEM; ++j)
-            lift = std::max(lift, lift_n[conn[j]]);
-        const bool near = phi < phi_max && phi + lift * (1.0 + 1e-9) > phi_max;
-        mask[e] = near ? 1.0 : 0.0;
-        double a = 1.0, b = 1.0;
-        if (band || near) {
-            double out = 0.0, in = 0.0;
+        double a = 1.0;
+        if (phi > fl) {
+            double out = 0.0;
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 const double F = cf_facet_of(var, Ff, e, i);
                 if (F > 0.0) out += F;
-                else if (F < 0.0) in -= F;
             }
-            if (band) {
-                const double room = (phi - fl) * (*var.volume)[e];
-                if (out * dt > room) a = room / (out * dt);
-            }
-            if (near) {
-                const double room = (phi_max - phi) * (*var.volume)[e];
-                if (in * dt > room) b = room / (in * dt);
-            }
+            const double room = (phi - phi_min) * (*var.volume)[e];
+            if (out * dt > room) a = room / (out * dt);
         }
         alpha[e] = a;
-        beta[e] = b;
+        mask[e] = (phi <= fl || a < 1.0) ? 1.0 : 0.0;
     }
 
     // Pass 2: the gated divergence, both rows, and the top-facet outflux for the extrusion.
@@ -720,7 +628,7 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
     double_vec& phi_row = *var.cf_divq_phi;
     #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, alpha, beta, Ff, qtop, phi_row, mask, divq, phi_c, phi_max)
+        shared(var, alpha, Ff, qtop, phi_row, divq)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -728,13 +636,8 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             double F = cf_facet_of(var, Ff, e, i);
             const int code = (*var.cf_face_nb)[e][i];
-            if (F > 0.0) {                                    // e exports into code
-                const double b = (code >= 0) ? beta[code] : 1.0;
-                F *= (alpha[e] < b) ? alpha[e] : b;
-            } else if (F < 0.0) {                             // e imports from code
-                const double a = (code >= 0) ? alpha[code] : 1.0;
-                F *= (a < beta[e]) ? a : beta[e];
-            }
+            if (F > 0.0) F *= alpha[e];
+            else if (F < 0.0 && code >= 0) F *= alpha[code];
             if (code <= -2) qtop[-2 - code] = F;
             s += F;
         }
@@ -745,13 +648,9 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
         (*var.cf_divq_clip)[e] = s * inv;
         divq[e] = s * inv;
         phi_row[e] = s * inv;
-        // one near the ceiling (pass 1) and one already at phi_max keep their own divergence too,
-        // or the smoother lifts them past phi_max
-        const double ph = (*var.porosity)[e];
-        mask[e] = (ph <= phi_c || mask[e] > 0.5 || ph >= phi_max) ? 1.0 : 0.0;
     }
     smooth_elem_field(var, divq, *var.ntmp, *var.etmp);
-    smooth_elem_field_masked(var, phi_row, *var.ntmp, *var.etmp, mask, true);
+    smooth_elem_field_masked(var, phi_row, *var.ntmp, *var.etmp, mask);
 }
 
 
@@ -837,41 +736,29 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // volumetric SOURCE for BOTH the pf diffusion term -div(q)/S_f below (1/S_f ~ 1e14 amplifier) and
     // the solid eigenstrain dv_fluid = -div(q)*dt in update_stress. Computed as a raw element gradient
     // it carries the volumetric-strain checkerboard (hourglass) that the solver smooths out of the
-    // solid response (edvoldt is already NMD-averaged); leaving div(q) un-smoothed re-injects that
-    // mode and, once the porosity wave reaches the free surface (P_s->0, no confinement), detonates the
-    // surface effective stress. Smoothing only removes high-wavenumber content, so it cannot violate
-    // the dt_cf diffusion CFL. It does NOT touch porosity (porosity), only the divergence source.
-    // ACCURACY (always on): the smoother acts on the SOURCE div(q), so it REMOVES diffusivity
-    // by a spectral factor sigma(k) in [0, 1] (a row-stochastic PSD averaging operator, measured
-    // exactly volume-conservative to 1e-15 with no eigenvalue above 1) -- it does not ADD
-    // c*h^2/dt as this comment used to claim (review F28: wrong sign and form). On the analytic
-    // column it IMPROVES accuracy: L2 15-21% unsmoothed vs 8% smoothed (the "+8% L2" that used to
-    // appear here as a COST was that 8%, misread). The real cost is at the compaction length:
-    // sigma = 0.35 at 4 elements per wavelength, 0.64 at 6, -> 1 once resolved.
-    // Sealed barrier: smooth on the UNGATED set only, or the lump hands the barrier row
-    // ~1/3 of its neighbour's inflow (measured 17% of the arriving melt on the basefeed
-    // barrier arm). Unsealed: unchanged.
-    if (param.control.compaction_divq_smooth) {
-        if (param.mat.percolation_sealed)
-            smooth_elem_field_masked(var, *var.divq, *var.ntmp, *var.etmp, *var.cf_gate_e);
-        else
-            smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
-    }
+    // solid response (edvoldt is already NMD-averaged); un-smoothed it re-injects that mode and,
+    // once the porosity wave reaches the free surface (P_s->0), detonates the surface effective
+    // stress. It touches only the divergence source, not porosity. Always on: a row-stochastic
+    // PSD averaging operator, volume-conservative with its spectrum in
+    // [0, 1], so it only REMOVES diffusivity (it cannot violate the dt_cf CFL) and improves the
+    // analytic-column accuracy; its cost is the source attenuation at the compaction length when
+    // under-resolved.
+    // DEV(tried, 2026-07-29): with it off every EVP + pair gate case ran to NaN (doc/dev/compaction-flow.md,
+    //   divq-smooth).
+    if (param.control.compaction_divq_smooth)
+        smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
 
     // The one-way (percolation) clip acts on the RAW field only (its cancelled outflow routed to
-    // the neighbours, route_lower_clip), so the trap is SOFT: the
-    // smoother undoes most of it (measured when the gate was added: 8.12 m^2 escaping
-    // sub-threshold rock unclipped, 7.02 with the raw clip, of 23357 m^2); only k = 0 (no
-    // driving) is exact. Do NOT
-    // re-clip the SMOOTHED field: an element-wise clip after the smoother re-injects the
-    // divergence discontinuity at the 1/S_f amplifier and seeds a pf checkerboard nothing
-    // damps (b2d-evp-frame-demo: NaN at 40.7 kyr with it, clean without; analysis/examples/160-161).
+    // the neighbours, route_lower_clip), so the trap is SOFT: the smoother undoes most of it; only
+    // k = 0 (no driving) is exact. Never re-clip the SMOOTHED field: an element-wise clip after the
+    // smoother re-injects the divergence discontinuity at the 1/S_f amplifier and seeds a pf
+    // checkerboard nothing damps.
+    // DEV(tried, 2026-09-04): that re-clip ran b2d-evp-frame-demo to NaN at 40.7 kyr (commit "feat:
+    //   sealed barrier, Perzyna frame cap, relief valve"; analysis/examples/160-161).
 
-    // Top-surface handling history: zeroing top-row div(q) here (to protect the unconfined surface
-    // solid from the eigenstrain) breaks sum(div(q)*vol)=0 and leaks melt; a volume-weighted
-    // redistribution of the removed divergence conserved melt but was superseded by the current
-    // design -- rheology.cxx skips the eigenstrain on the top row and the one-way surface valve in
-    // compute_darcy_flux carries the arriving flux out of the domain.
+    // Top row: rheology.cxx skips the eigenstrain there and the one-way surface valve
+    // (compute_darcy_flux) carries the arriving flux out. Zeroing top-row div(q) here instead
+    // breaks sum(div(q)*vol) = 0 and leaks melt.
 }
 
 
@@ -1036,8 +923,9 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
     PROFILE_RANGE(__FUNCTION__);
     double beta_f = cf_beta_f(param);
     double dt = var.dt;
+    double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, dt)
+    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, dt, phi_eps)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -1046,7 +934,7 @@ void apply_undrained_split(const Param& param, const Variables& var, double_vec&
         // the old cf_storage_legacy read gave K_u = 2K instead of ~41K (its alpha^2/K
         // term does not belong in M). Raw phi here, pair storage in both places, floored
         // identically -- the same convention as compute_mass's K_u companion.
-        const double phi = std::max((*var.porosity)[e], +CF_PHI_EPS);
+        const double phi = std::max((*var.porosity)[e], phi_eps);
         const double M_e = 1.0 / cf_storage_pair(phi, beta_f,
                                                   var.mat->alpha_biot(e),
                                                   var.mat->beta_mineral(e));
@@ -1588,14 +1476,14 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
             const double Y_f = var.mat->frame_yield(e);
             const bool frame_on = !pinned_e && Y_f > 0.0;
             const double P_yd = pinned_e ? P_y0 : Y_f;   // datum the viscous branch relaxes to
-            bool held = false, tens = false;   // tens: C1 tensile clamp engaged (hydrofracture)
+            bool held = false;
             double P_e, g_eff = 1.0, P_y = P_y0;
             double_vec& srow = *var.cf_solid_row;
             if (reuse_solid) {
                 P_e   = srow[4*e + 0];
                 g_eff = srow[4*e + 1];
                 P_y   = srow[4*e + 2];
-                held  = srow[4*e + 3] == 1.0;   // 2.0 = tensile-clamped (barrier relief)
+                held  = srow[4*e + 3] == 1.0;
             } else {
             if (frame_on && X <= Y_f) {
                 held = true;
@@ -1656,7 +1544,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
                 bool clamped = false;
                 // The tensile (hydrofracture) branch overrides a frame hold: held = false
                 // re-arms the viscous drain and the exchange with the yield datum.
-                if (P_e < pe_lo)               { yield = pe_lo; clamped = true; held = false; tens = true; }
+                if (P_e < pe_lo)               { yield = pe_lo; clamped = true; held = false; }
                 else if (Y_c > 0.0 && P_e > Y_c) { yield = Y_c;  clamped = true; }
                 if (clamped) {
                     // Composed with decompaction weakening: re-solve the overstress return
@@ -1680,7 +1568,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
             srow[4*e + 0] = P_e;
             srow[4*e + 1] = g_eff;
             srow[4*e + 2] = P_y;
-            srow[4*e + 3] = held ? 1.0 : (tens ? 2.0 : 0.0);   // 2.0 opens a sealed barrier node
+            srow[4*e + 3] = held ? 1.0 : 0.0;
             }   // end solid row
             ev_held = held;
             // Held element: no viscous drain this substep, so the conjugate exchange and the

@@ -1020,9 +1020,6 @@ struct Mat {
     bool cavitation;                // pore fluid cavitates: pf >= fluid_pressure_floor, the pore volume the
                                     // fluid cannot fill is booked as vapour porosity var.cf_phi_vap
     double fluid_pressure_floor;    // cavitation floor [Pa] (fluid vapour pressure; default 0)
-    bool percolation_sealed;           // SEALED barrier instead of the one-way gate: nodes touching a
-                                    // sub-threshold element carry zero Darcy flux, gated elements
-                                    // neither gain nor lose melt (doc/dev/compaction-flow-yp-pair.md)
     double damage_strain_scale;     // plastic-damage strain scale eps_D (0 = off): the healing field
                                     // var.cf_damage lowers phi_c in transport (cf_phi_c_eff)
     double damage_heal_time_in_yr;       // damage healing time tau_h [yr]
@@ -1883,15 +1880,12 @@ struct Variables {
     // applied divergence), and evolve_pore_pressure's health flags (CF_EV_* bits) and |deps_v^pl|.
     // A wait per producer kernel is what they replace.
     double_vec *cf_divq_raw = nullptr, *cf_divq_clip = nullptr;
-    // The three below are zero-length unless control.compaction_facet_gate.
+    // The two below are zero-length unless control.compaction_facet_gate.
     double_vec *cf_divq_phi = nullptr;       // control.compaction_facet_gate: the phi row's div(q) this substep (the facet
                                     // divergence, smoothed among the elements cf_gate_e does not keep)
     double_vec *cf_facet_F = nullptr;        // control.compaction_facet_gate: flux out of e through facet i at e*NODES_PER_ELEM+i,
-                                    // after valve/ceiling/gate/cap, before the limiters; written by pass 0
-                                    // for owned facets only, read via cf_facet_of; per-call scratch
-    double_vec *cf_facet_beta = nullptr;     // control.compaction_facet_gate: importer factor per element, per call (its inflow
-                                    // scaled to its room below porosity_max; 1 = unlimited); pass 0 parks
-                                    // a bound on dt*inflow/V here for pass 0b
+                                    // after valve/ceiling/gate, before the positivity limiter; written
+                                    // by pass 0 for owned facets only, read via cf_facet_of; per-call scratch
     double_vec *cf_ev_flag = nullptr, *cf_ev_deps = nullptr;
     // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
     //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
@@ -1943,10 +1937,9 @@ struct Variables {
     // refines the same substep instead of compounding (control.compaction_yp_pair && compaction_pt_sweeps > 1).
     double_vec *cf_stress_start = nullptr;   // pair: substep-start stress diagonals, NDIMS per element
     double_vec *cf_solid_row = nullptr;      // pair: substep-invariant solid row {P_e, g_eff, P_y, held}/element
-                                    // (held: 1 = frame cap hold, 2 = C1 tensile clamp -> barrier relief)
-    double_vec *cf_gate_e = nullptr;         // 1 = masked: sealed barrier (closed element, no open node) or,
-                                    // under control.compaction_facet_gate, the phi row's kept elements (phi <= phi_c,
-                                    // those near or at porosity_max)
+                                    // (held: 1 = frame cap hold)
+    double_vec *cf_gate_e = nullptr;         // 1 = kept out of the phi-row smoother under control.compaction_facet_gate
+                                    // (phi <= phi_c)
     // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3 v2), two fields:
     //   cf_dphi_pl_rate -- the DEMAND rate [1/s], built once per MECHANICAL step from this
     //     step's delta_plstrain (compute_dilatancy_source, compaction-flow block top, after update_stress);
