@@ -40,7 +40,7 @@ usempi = 0
 useexo = 0
 usegospl = 0
 usegwb = 0
-snapshot_diff = 0
+snapshot_diff = 1
 nofma = 0   # disable FMA instructions when using nvc++, may help if using mixed precision
 ## Every knob above but ndims and opt; the build.snapshot records those not at 0, in this
 ## order. The check below accepts only listed knobs, so a new one cannot be missed here.
@@ -1131,6 +1131,8 @@ endif
 	@# environment offers (the gospl env's VTK stops the configure), and DES links
 	@# none of them. A cache without a Makefile is another generator's (CMAKE_GENERATOR)
 	@# or a failed configure's, and cmake will not change a cached generator: it goes.
+	@# Position-independent: hosts whose g++ links PIE by default (Ubuntu 22.04) reject a
+	@# non-PIC static libmmg2d with "relocation R_X86_64_32S ... recompile with -fPIE".
 	@if [ ! -f "mmg/build/Makefile" ]; then \
 		command -v cmake >/dev/null || { \
 			echo "Missing: cmake, which configures the mmg submodule."; \
@@ -1139,7 +1141,8 @@ endif
 		echo "   Configuring MMG..."; \
 		cd mmg/build && rm -f CMakeCache.txt && CFLAGS="" CXXFLAGS="" LDFLAGS="" \
 		  cmake -G "Unix Makefiles" -DCMAKE_C_COMPILER="$(MMG_CC)" -DCMAKE_CXX_COMPILER="$(MMG_CXX)" \
-		        -DUSE_SCOTCH=OFF -DUSE_ELAS=OFF -DUSE_VTK=OFF ..; \
+		        -DUSE_SCOTCH=OFF -DUSE_ELAS=OFF -DUSE_VTK=OFF \
+		        -DCMAKE_POSITION_INDEPENDENT_CODE=ON ..; \
 	fi
 	@# The revision IN the archive, stamped only when it is built: the archive is reused
 	@# while the checkout drifts, and one built without a stamp claims no revision. It builds

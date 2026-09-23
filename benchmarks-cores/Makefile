@@ -30,6 +30,10 @@
 #                     Requires is_restarting / restarting_from_frame /
 #                     restarting_from_modelname to be present in CASE.
 #   store             Move current output into orig-<CASE>/ (called by 'set').
+#   pins              Which build made each pin, from the .manifest in every orig-<CASE>/
+#                     (rev, vs-HEAD, state_time, threads, end_time); PIN=<substring> filters.
+#                     Read it BEFORE re-pinning a drifted case: a pin from a commit that is
+#                     not in HEAD's history is what a drift has to be classified against.
 #   job               Run in the background; copy config with a timestamped name.
 #   cmpjob            Compare orig-job/ against ~/data/jobs/<CASE>/ (Form 2 compare).
 #   vtk               Convert current output to VTK via 2vtk.py.
@@ -65,7 +69,7 @@ endif
 # Reject a knob this Makefile does not know: a misspelled CASES= would otherwise
 # benchmark the default case and report a plausible-looking time.
 KNOWN_VARS = CASE FRAME OMP NDIMS ACC DEBUG NSYS VTK INDIR EXE NUM TFLAG \
-             ORIG CURR KERNEL
+             ORIG CURR KERNEL PIN
 CMDLINE_VARS = $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v))),$(v)))
 UNKNOWN_VARS = $(filter-out $(KNOWN_VARS),$(CMDLINE_VARS))
 ifneq ($(UNKNOWN_VARS),)
@@ -150,6 +154,9 @@ set:
 	${RUN_TEST}
 	${MAKE} store
 
+pins:
+	@./pins.sh ${PIN}
+
 detect-orig:
 	$(if $(wildcard ${ORIG}),,$(error Error: Original results directory '${ORIG}' doesn't exist. Please run 'make set' first.))
 
@@ -203,4 +210,4 @@ cmpjob:
 vtk:
 	python ../2vtk.py -m  ${MODELNAME}
 
-.PHONY: all set cmp store test job fresh-restart-cmp
+.PHONY: all set cmp store pins test job fresh-restart-cmp
