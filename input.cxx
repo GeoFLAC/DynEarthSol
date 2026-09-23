@@ -143,6 +143,20 @@ static void declare_parameters(opt::Registry &cfg,
          "stable (tau -> 0 = equilibrium melting). Size it by the source-strength rule (total "
          "production a few x the background segregation through-flux at most; 1e6 in the shipped "
          "tiny pin). The 1e4 default is a placeholder with no derivation.\n")
+        ("fluid_source.freeze_time_in_yr", opt::value<double>(&p.bc.freeze_time_in_yr)->default_value(0.0),
+         "control.has_rock_melting: relaxation time [yr] used where phi_eq < phi (freezing / consolidation), "
+         "while melt_time_in_yr is used where phi_eq > phi (melting). Melting is supply-limited but melt "
+         "entering subsolidus rock crystallises on the fast conductive timescale, so a shorter freezing "
+         "time keeps risen melt from piling under the solidus. Consolidation acts only where the fertile "
+         "rock is subsolidus (F = 0) and only down to mat.porosity_min: melt in transit above the solidus "
+         "passes, and a lid that kept its connectivity floor still admits melt (drained to k = 0 it is a "
+         "dead end that fills until it breaks). Size the source against the floor's Darcy throughput. "
+         "<= 0 (default) = same as melt_time_in_yr.\n")
+        ("fluid_source.melt_porosity_floor", opt::value<double>(&p.bc.melt_porosity_floor)->default_value(0.0),
+         "control.has_rock_melting: subsolidus consolidation freezes melt only down to this porosity, so a "
+         "frozen lid keeps its permeability and the melt below it is not dead-ended. Acts on the FREEZING "
+         "sink only; unlike mat.porosity_min it fabricates no melt (a global clamp at the base is an "
+         "unlimited reservoir -- measured). Must be < 1. Default 0 = freeze to zero.\n")
         ("fluid_source.latent_heat", opt::value<double>(&p.bc.latent_heat)->default_value(4.0e5),
          "control.has_rock_melting: latent heat of fusion L [J/kg]. Each step the melted solid mass "
          "rho0[mattype_ref]*Gamma_v*dt absorbs L (consolidation releases it) as an element temperature "
@@ -4518,6 +4532,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 if ( p.bc.melt_time_in_yr <= 0.0 ) {
                     die_error(EXIT_CONFIG_VALUE, "fluid_source.melt_time_in_yr must be > 0; got ",
                               p.bc.melt_time_in_yr, ".");
+                }
+                if ( p.bc.freeze_time_in_yr <= 0.0 )
+                    p.bc.freeze_time_in_yr = p.bc.melt_time_in_yr;            // default: one tau
+                if ( p.bc.melt_porosity_floor < 0.0 || p.bc.melt_porosity_floor >= 1.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "fluid_source.melt_porosity_floor must be in [0, 1); got ",
+                              p.bc.melt_porosity_floor, ".");
                 }
                 if ( p.mat.rock_melt_cpx_modal < 0.0 || p.mat.rock_melt_cpx_modal > 1.0 ) {
                     std::cerr << "Error: mat.rock_melt_cpx_modal is a modal fraction in [0, 1]; got "

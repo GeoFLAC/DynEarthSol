@@ -70,7 +70,23 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     depl = nmelt ? dsum / nmelt : 0.0;
     const double F_e = mk.empty() ? 0.0 : feff_sum / mk.size();
     phi_eq = mass_to_volume_fraction(F_e, rho_s, rho_f);
-    return (phi_eq - phi) / (param.bc.melt_time_in_yr * YEAR2SEC);
+    if (phi_eq >= phi)   // melting: the residue is below its own equilibrium
+        return (phi_eq - phi) / (param.bc.melt_time_in_yr * YEAR2SEC);
+    // Consolidation happens only where the rock is SUBSOLIDUS (fertile F = 0). Above the solidus
+    // the excess over the residue's target is melt in transit, a liquid phase the residue's F_eff
+    // says nothing about, and it passes: frozen, it would become enriched markers that raise the
+    // target, re-melt and freeze again. Subsolidus, the melt freezes down to
+    // fluid_source.melt_porosity_floor, not to zero: a lid drained to k = 0 admits no melt, and the last
+    // element below it becomes a dead end that fills until it breaks. The floor acts on THIS sink
+    // only, not through the transport clamp porosity_min. The supply the lid can pass, ~q(floor),
+    // is what the source must be sized against.
+    // DEV(tried, 2026-09-23): freezing above the solidus ran away; a zero floor dead-ended; the
+    //   porosity_min floor made an unlimited base reservoir
+    //   (doc/dev/compaction-flow.md, rock-freeze-subsolidus).
+    if (F > 0.0) return 0.0;
+    const double target = std::max(phi_eq, param.bc.melt_porosity_floor);
+    if (phi <= target) return 0.0;
+    return (target - phi) / (param.bc.freeze_time_in_yr * YEAR2SEC);
 }
 
 

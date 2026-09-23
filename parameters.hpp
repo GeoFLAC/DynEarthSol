@@ -708,6 +708,10 @@ struct BC {
     double gaussian_start_in_yr;    // source ON at model time t0 [yr]; default 0
     double gaussian_end_in_yr;      // source OFF at model time t1 [yr]; default 1e30 (never)
     double melt_time_in_yr;         // control.has_rock_melting: relaxation time of phi toward
+                                    // the Katz equilibrium [yr] where phi_eq > phi (melting); default 1e4
+    double freeze_time_in_yr;       // relaxation time where phi_eq < phi (freezing/consolidation)
+                                    // [yr]; <= 0 (default) = same as melt_time_in_yr
+    double melt_porosity_floor;     // subsolidus consolidation stops at this porosity (freezing
                                     // only -- NOT a transport clamp): keeps a frozen lid permeable
                                     // so melt below it is not dead-ended. Default 0.
     double latent_heat;             // latent heat of rock fusion [J/kg]; 0 = no thermal

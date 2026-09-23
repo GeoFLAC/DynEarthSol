@@ -361,7 +361,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   element's solid pressure and temperature (`mat.rock_melt_tau_yr`,
   `rock_melt_water_wt`, `rock_melt_cpx_modal`), mass-conserving through the
   two-phase conversion source, and `mat.rock_melt_latent_heat` debits the
-  latent heat on the temperature field from the same rate. Markers carry their
+  latent heat on the temperature field from the same rate
+  (`mat.rock_melt_tau_freeze_yr` gives consolidation its own relaxation time).
+  Markers carry their
   depletion (`markerset.fmelt`; `mat.rock_melt_depletion`), so drained rock melts
   less, and where melt consolidates new markers of `mat.mattype_solidified_melt`
   are generated as an enriched source (`mat.rock_melt_solid_depletion`). The

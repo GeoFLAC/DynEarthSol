@@ -2039,15 +2039,19 @@ int main(int argc, const char* argv[])
         if (param.control.has_rock_melting) {
             double_vec& rate = *var.rock_melt_rate;
             double_vec& peq  = *var.rock_melt_phi_eq;
-            double tau = param.bc.melt_time_in_yr * YEAR2SEC;     // non-const: gcc 8 shared()
-            double fexact = -std::expm1(-var.dt / tau) * tau / var.dt;   // -> 1 as dt/tau -> 0
+            double tau_m = param.bc.melt_time_in_yr * YEAR2SEC;            // non-const: gcc 8 shared()
+            double tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;          // = tau_m unless set
+            double fm = -std::expm1(-var.dt / tau_m) * tau_m / var.dt;    // -> 1 as dt/tau -> 0
+            double ff = -std::expm1(-var.dt / tau_f) * tau_f / var.dt;
             double_vec& depl = *var.rock_melt_depl;
             #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, var, rate, peq, depl, fexact)
+            #pragma omp parallel for default(none) shared(param, var, rate, peq, depl, fm, ff)
             #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-            for (int e = 0; e < var.nelem; ++e)
-                rate[e] = fexact * cf_rock_melt_rate(param, var, e, peq[e], depl[e]);
+            for (int e = 0; e < var.nelem; ++e) {
+                const double r = cf_rock_melt_rate(param, var, e, peq[e], depl[e]);
+                rate[e] = r * (r > 0.0 ? fm : ff);   // the raw rate already carries the branch's tau
+            }
             // Latent heat (fluid_source.latent_heat > 0), debited from the same cached rate the
             // porosity update integrates later this step, so the energy matches the melt created
             // to round-off (var.dt is the full step throughout this section).
