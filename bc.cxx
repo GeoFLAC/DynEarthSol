@@ -2379,6 +2379,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
         (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
+        (*var.cf_damage)[e] /= rdv;   // fresh sediment is undamaged, as it is unstrained
         if (var.plastic_pore_content) {
             (*var.plastic_pore_content)[e] /= rdv;
             (*var.pending_plastic_pore_content)[e] /= rdv;

@@ -2223,6 +2223,27 @@ static void declare_parameters(opt::Registry &cfg,
          "column is squeezed undrained and has detonated in every gate arm so far "
          "(doc/dev/compaction-flow-yp-pair.md). Requires percolation_threshold > 0. Default no "
          "(the one-way trap, bit-exact).\n")
+        ("mat.damage_strain_scale", opt::value<double>(&p.mat.damage_strain_scale)->default_value(0.0),
+         "Plastic-damage permeability (doc/dev/compaction-flow-transport.md): strain scale eps_D "
+         "of a healing damage field D in [0, 1] per element, updated once per mechanical step as "
+         "D <- 1 - (1 - D exp(-dt/tau_h)) exp(-delta_plstrain/eps_D). D lowers the percolation "
+         "threshold to phi_c - (phi_c - percolation_threshold_damaged) D in the Darcy permeability, "
+         "the one-way gate and its routed clip, the pf-diffusion CFL and the delta_c metrics, at "
+         "every phi (so damage also raises k above phi_c). Transport only: porosity, strength, the "
+         "C1 bound and the effective-stress yield shift keep the intact phi_c. Offline estimate on "
+         "saved frames (analysis/examples/236): 1e-3 opens the yielding lid over an intrusion within "
+         "~5 kyr of extension while far-field crust, which yields only in the onset transient, heals "
+         "shut. Requires "
+         "percolation_threshold > 0 and a plastic rheology; exclusive with percolation_sealed. Saved as "
+         "'damage'; a restart from a frame without it starts at D = 0. Default 0 = off "
+         "(bit-exact).\n")
+        ("mat.damage_heal_time_in_yr", opt::value<double>(&p.mat.damage_heal_time_in_yr)->default_value(1e4),
+         "Healing time tau_h [yr] of mat.damage_strain_scale: D decays as exp(-t/tau_h) while the "
+         "element does not yield.\n")
+        ("mat.percolation_threshold_damaged", opt::value<double>(&p.mat.percolation_threshold_damaged)->default_value(1e-3),
+         "Percolation threshold at full damage (D = 1) for mat.damage_strain_scale. 1e-3 is the volume "
+         "fraction at which dilatant crack porosity percolates in salt (Peach & Spiers 1996); 0 "
+         "removes the threshold outright (Li et al. 2023). Must be in [0, percolation_threshold).\n")
         ("mat.compaction_viscosity_ratio", opt::value<double>(&p.mat.compaction_viscosity_ratio)->default_value(1e3),
          "Compaction-flow bulk/shear viscosity ratio; compaction viscosity zeta = r_zeta*eta*phi^-m_visc. "
          "NOTE the default 1e3 is a DELIBERATE numerical departure: Y&P 2015 Eq. 24 derives the "
@@ -3929,9 +3950,36 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "(there is no barrier to seal at phi_c = 0).\n";
                 die(EXIT_CONFIG_VALUE);
             }
-            // p.ic.porosity_blob_background_mat fills ~1000 lines later in this function, so
-            // validate a local copy (the biot_coeff / frame_yield idiom; reviewer MAJOR --
-            // the first version iterated an empty vector and accepted 0.9 against phi_max 0.5).
+            if ( p.mat.damage_strain_scale < 0.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.damage_strain_scale must be >= 0 (0 = off); got ",
+                          p.mat.damage_strain_scale, ".");
+            }
+            if ( p.mat.damage_strain_scale > 0.0 ) {
+                if ( cf_phi_c(p) <= 0.0 ) {
+                    std::cerr << "Error: mat.damage_strain_scale requires mat.percolation_threshold > 0 "
+                              << "(damage lowers the percolation threshold; there is none).\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+                if ( p.mat.percolation_threshold_damaged < 0.0
+                     || p.mat.percolation_threshold_damaged >= cf_phi_c(p) ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.percolation_threshold_damaged must be in [0, "
+                              "mat.percolation_threshold = ", cf_phi_c(p), "); got ",
+                              p.mat.percolation_threshold_damaged, ".");
+                }
+                if ( p.mat.damage_heal_time_in_yr <= 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "mat.damage_heal_time_in_yr must be > 0; got ",
+                              p.mat.damage_heal_time_in_yr, ".");
+                }
+                // The sealed barrier's relief valve already opens the lid on the C1 state: two
+                // valves for one process, and its node mask would zero the damaged flux anyway.
+                if ( p.mat.percolation_sealed ) {
+                    std::cerr << "Error: mat.damage_strain_scale and mat.percolation_sealed are exclusive "
+                              << "(damage opens the one-way trap; the sealed barrier has its own "
+                              << "C1 relief valve).\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+            }
+            // p.ic.porosity_blob_background_mat fills later in this function: validate a local copy.
             {
                 std::string bs = vm.str("ic.porosity_blob_background_mat");
                 bs.erase(std::remove_if(bs.begin(), bs.end(), ::isspace), bs.end());
@@ -4119,7 +4167,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "melt-free deposit scales the top element's phi by (V-dV)/V to conserve "
                               << "melt VOLUME, and the pin undoes exactly that, so it acts as a melt "
                               << "SOURCE here and part of what it manufactures is re-erupted into "
-                              << "permanent solid deposit. The .compaction melt_pinned_top column measures the "
+                              << "permanent solid deposit. The .compaction led_pinned_top column measures the "
                               << "cost per run; a negative value is fabricated melt.\n";
                 if ( !p.control.has_moving_mesh ) {
                     std::cerr << "Error: bc.surface_extrusion needs surface_processes every step; "
@@ -4638,6 +4686,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
+            else if ( p.mat.damage_strain_scale != 0.0 )     orphan = "mat.damage_strain_scale";
             else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";
             else if ( p.bc.fix_top_porosity )           orphan = "bc.fix_top_porosity";
             else if ( p.bc.surface_extrusion )  orphan = "bc.surface_extrusion";
@@ -4850,6 +4899,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
 
         // Rheology-aware compaction-flow notices (rheol_type is only assigned just above).
+        if (p.control.is_compaction_flow()
+            && p.mat.damage_strain_scale > 0.0
+            && !(p.mat.rheol_type & MatProps::rh_plastic)) {
+            die_error(EXIT_CONFIG_VALUE, "mat.damage_strain_scale requires a plastic rheology (the damage grows "
+                      "with the plastic strain increment).");
+        }
         if (p.control.is_compaction_flow()) {
             if (p.mat.rheol_type & MatProps::rh_plastic) {
                 // The hydrofracture pf cap margin is ten_max = min(max_tension,

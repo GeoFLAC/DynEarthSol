@@ -255,10 +255,16 @@ fresh-restart-cmp:
 #      7.0e-6. Verified in 3-D off-gate too (4649 nodes: IC 1.7e-16, drift 1.5e-12).
 #  14. Free-surface phi pin (test-cf-toppin-tiny): basefeed-tiny with bc.fix_top_porosity = yes.
 #      The only case that arms the top pin, so it is the only cover for budget slot [8], the
-#      .compaction melt_pinned_top column and the bcflag & BOUNDZ1 element selection. It also pins the
+#      .compaction led_pinned_top column and the bcflag & BOUNDZ1 element selection. It also pins the
 #      two-boundary SIGN split that motivated a separate slot: at frame 2 the base pin is a
-#      sink (melt_pinned +2.32e2) while the top pin is a SOURCE (melt_pinned_top -2.24e1),
+#      sink (led_pinned_base +2.32e2) while the top pin is a SOURCE (led_pinned_top -2.24e1),
 #      refilling a band the upward segregation had drained below phi0.
+#  15. Plastic-damage permeability (test-cf-damage-tiny): route-tiny + 1 cm/yr per-side
+#      extension, forced remeshes and mat.damage_strain_scale armed with scaled eps_D/tau_h. The only
+#      case that arms damage. Compaction-flow-tests/cf_damage_check.py checks D against its growth law, healing, opened
+#      sub-threshold elements, Darcy flux where the intact threshold allows none (proof the kernels
+#      read D), the base inflow following D (the pin/outflux ratio was 21.6 while it did not), a
+#      remesh, and melt_clip at round-off; its fresh-restart-cmp covers 'damage'.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -292,6 +298,14 @@ cf-t0-run:
 		cf-extrude-therm-test.compaction
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-2mat-tiny.cfg FRAME=6
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-advonly-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-route-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_route_clip_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-damage-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

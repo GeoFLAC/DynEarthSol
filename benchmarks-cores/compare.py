@@ -99,6 +99,11 @@ def read_data(des, frame):
             stuff.vap = des.read_field(frame, 'vapour porosity')
         except KeyError:
             stuff.vap = np.zeros_like(stuff.phi)
+        # Plastic damage (mat.damage_strain_scale): flag-gated persistent state, zero when absent.
+        try:
+            stuff.dmg = des.read_field(frame, 'damage')
+        except KeyError:
+            stuff.dmg = np.zeros_like(stuff.phi)
     except KeyError:
         # No compaction flow fields; fill with zeros for comparison
         stuff.vd_x = np.zeros_like(stuff.vx)
@@ -108,6 +113,7 @@ def read_data(des, frame):
         stuff.pf = np.zeros_like(stuff.pls)
         stuff.phi = np.zeros_like(stuff.pls)
         stuff.vap = np.zeros_like(stuff.pls)
+        stuff.dmg = np.zeros_like(stuff.pls)
 
     # NMD sub-patch drift (control.nmd_stab_modulus): flag-gated, and INDEPENDENT of
     # compaction flow, so it is read outside the block above. It is now carried across a
@@ -220,6 +226,7 @@ def compare(old, new):
             (old.pf,     new.pf,     'P.Fluid elem'),
             (old.phi,    new.phi,    'Porosity'),
             (old.vap,    new.vap,    'Vapour phi'),
+            (old.dmg,    new.dmg,    'cf damage'),
             (old.vdrift, new.vdrift, 'NMDvol drift'),
             (old.phi_base, new.phi_base, 'phi baseline'),
             (old.visc,   new.visc,   'Viscosity'),

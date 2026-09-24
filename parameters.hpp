@@ -1021,6 +1021,10 @@ struct Mat {
     bool percolation_sealed;           // SEALED barrier instead of the one-way gate: nodes touching a
                                     // sub-threshold element carry zero Darcy flux, gated elements
                                     // neither gain nor lose melt (doc/dev/compaction-flow-yp-pair.md)
+    double damage_strain_scale;     // plastic-damage strain scale eps_D (0 = off): the healing field
+                                    // var.cf_damage lowers phi_c in transport (cf_phi_c_eff)
+    double damage_heal_time_in_yr;       // damage healing time tau_h [yr]
+    double percolation_threshold_damaged; // percolation threshold at full damage, D = 1
     double compaction_viscosity_ratio; // bulk/shear viscosity ratio; zeta = r_zeta*eta_s*phi^-m_visc
     double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
     double porosity_min;            // porosity lower clamp for the evolution update
@@ -1898,6 +1902,10 @@ struct Variables {
                                     // volume the fluid could not fill at pf = fluid_pressure_floor. Persistent
                                     // state: NN-remapped like fluid_pressure, saved/restored with the frame.
     double_vec *cf_phi_vap_start = nullptr;  // frozen substep-start copy for the PT sweeps (like cf_pf_start)
+    double_vec *cf_damage = nullptr;         // mat.damage_strain_scale: plastic damage D in [0, 1] per element,
+                                    // written by update_cf_damage, read via cf_phi_c_eff by the
+                                    // transport kernels. Persistent state: NN-remapped, zeroed and
+                                    // diluted by deposition like plstrain, saved with the frame.
     // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, written-back P_s^{k-1});
     // same lifetime as cf_pf_start. Dedicated: etmp/tmp_result are clobbered by the chain.
     double_vec *cf_pf_prev = nullptr;

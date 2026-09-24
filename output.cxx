@@ -363,7 +363,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // transport outflux respectively; var.cf_budget[0..2]),
 // melt_plastic (cumulative melt CREATED (negative, removed-sign convention) by the plastic
 // dilatancy source under mat.dilatancy_porosity_coeff, Stage C3; var.cf_budget[3]),
-// melt_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
+// led_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
 // matrix compaction/dilation that the stiff-matrix transport drops -- attribution only, no
 // phi change; dominates closure in vigorous-drain regimes; var.cf_budget[4]),
 // (two columns have been REMOVED from the front of this row -- melt_drained with the
@@ -420,7 +420,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // melt_clip / melt_outflux_raw (appended together, Tier-1 review F8): the ledger split of
 // melt_outflux. melt_outflux_raw = cumulative dt*sum(divq_raw*vol) BEFORE the porosity-bound
 // clip -- for the continuous nodal q the interior facet contributions cancel exactly, so this
-// is the true boundary flux integral. melt_clip = cumulative dt*sum((divq_clipped -
+// is the true boundary flux integral. led_clip = cumulative dt*sum((divq_clipped -
 // divq_raw)*vol), the melt the clip creates/removes in the DOMAIN (removed-sign convention:
 // clip-created melt accumulates negative, like melt_plastic). Identity: melt_outflux ==
 // melt_outflux_raw + melt_clip (the NMD smoother is conservative); an honest closure uses
@@ -441,18 +441,18 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // It is a FLOW, deliberately not including the melt the IC placed at t = 0. That stock is also
 // unpaid, and it is usually far larger -- on the tiny silicate case it is ~175x the whole
 // eruption credit -- but it is a stock, not a flow, and mixing the two makes the column
-// uninterpretable. Read it off the existing columns instead: melt_total on the FIRST row, times
+// uninterpretable. Read it off the existing columns instead: led_total on the FIRST row, times
 // melt_rho * extrusion_latent_heat.
-// [6] melt_clip is melt CREATED IN-DOMAIN by the div(q) porosity-bound clip, so it is counted HERE
-// and not in the boundary column: [2] == [7] + [6], and parameters.hpp's own contract is "the
-// honest closure uses [7] with [6] as its own ledger line". Excluded: [7] is a REMOVAL through the
-// boundaries, and [2] would double-count [6].
-// [8] melt_pinned_top is INCLUDED here, the OPPOSITE of the bottom pin [1] below, and the asymmetry
-// is the point: the base is a sealed wall, so [1] is exactly what the facet flux could not supply
+// LED_CLIP led_clip is melt CREATED IN-DOMAIN by the div(q) porosity-bound clip, so it is counted HERE
+// and not in the boundary column: LED_OUTFLUX == LED_OUTFLUX_RAW + LED_CLIP, and parameters.hpp's own contract is "the
+// honest closure uses LED_OUTFLUX_RAW with LED_CLIP as its own ledger line". Excluded: LED_OUTFLUX_RAW is a REMOVAL through the
+// boundaries, and LED_OUTFLUX would double-count LED_CLIP.
+// LED_PINNED_TOP led_pinned_top is INCLUDED here, the OPPOSITE of the bottom pin LED_PINNED below, and the asymmetry
+// is the point: the base is a sealed wall, so LED_PINNED is exactly what the facet flux could not supply
 // and belongs with the boundary; the top face is an unconditional one-way valve whose whole
 // throughput LED_OUTFLUX_RAW already books, so the pin's overwrite lands afterwards on melt that never crossed
 // anything -- an in-domain fabrication (or deletion), which is what this column measures.
-// [4] melt_voladv is INCLUDED, on the criterion the column is built on -- melt volume appearing
+// LED_VOLADV led_voladv is INCLUDED, on the criterion the column is built on -- melt volume appearing
 // with no flux and no absorbed L. compaction_flow.cxx's own Stage 2b header settles it: the transport
 // Dphi/Dt = -div(q) DROPS the -phi*div(v_s) term, so sum(phi*vol) really does change by
 // sum(phi*dvol) with nothing crossing a facet. It is not a reconciliation term for a conserving
@@ -464,7 +464,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // numbers describe a configuration that no longer exists. One
 // caveat from Stage 2b: a remesh rebuilds volume_old, so its tick there is meaningless and the
 // cumulative column inherits that.
-// [1] melt_pinned is EXCLUDED from the debit and counted with the BOUNDARY term instead. The
+// LED_PINNED led_pinned_base is EXCLUDED from the debit and counted with the BOUNDARY term instead. The
 // fix_bottom_porosity pin is a Dirichlet condition on the bottom row -- the same object as a fixed
 // bottom temperature -- so the melt it supplies enters from below the domain and brings its latent
 // inventory with it. Being applied cell-centred rather than as a facet flux changes where the
@@ -482,7 +482,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // SCOPE: in-domain porosity creation only. The companion column heat_melt_bnd covers the other
 // flow, melt crossing a boundary.
 // heat_melt_bnd = melt_rho * mat.extrusion_latent_heat
-//                 * ( melt_pinned + melt_outflux_raw - melt_extruded )
+//                 * ( led_pinned_base + led_outflux_raw - led_extruded )
 // This is the PROVENANCE of the eruption credit, not a second error term -- a distinction worth
 // stating because it is easy to get backwards. Latent heat is conserved as long as every L released
 // was previously absorbed somewhere in the accounted system. Melt imported across a boundary brings
@@ -510,7 +510,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // across the base beyond what erupted -- and is legitimate. 2-D case: heat_melt_bnd is -0.001x, so
 // nothing came in; the erupted melt was drawn down from the melt the IC placed at t = 0, whose L
 // was never absorbed, so that credit IS fabricated. That initial stock is the third term and it
-// needs no column: melt_total on the FIRST row times melt_rho * extrusion_latent_heat (175x the
+// needs no column: led_total on the FIRST row times melt_rho * extrusion_latent_heat (175x the
 // credit in 2-D, 300x in 3-D).
 // BOTH ARE DIAGNOSTICS, not corrections: nothing subtracts either from var.temperature.
 // heat_adv is the ENERGY ledger, [J], heating positive: the domain- and time-integral of the
@@ -955,6 +955,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // Cavitation void porosity (mat.cavitation): persistent state, restored on restart.
         if (param_.mat.cavitation)
             bin.write_cell_array(*var.cf_phi_vap, "vapour porosity");
+        // Plastic damage (mat.damage_strain_scale): persistent state, restored on restart.
+        if (param_.mat.damage_strain_scale > 0.0)
+            bin.write_cell_array(*var.cf_damage, "damage");
         // Sealed-barrier relief valve reads the previous substep's solid row (slot 3 == 2.0)
         // on the first chain of a step: lagged cross-step state, so checkpoint it when armed.
         // Only slot 3 (held/tensile mark) is read across steps; it goes out as a per-element

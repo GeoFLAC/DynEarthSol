@@ -44,15 +44,11 @@ inline double cf_n_perm(const Param& p) { return p.mat.permeability_exponent[0];
 #pragma acc routine seq
 inline double cf_phi_c(const Param& p)  { return p.mat.percolation_threshold[0]; }
 
-// Permeability k(phi) = perm0 * max(phi - phi_c, 0)^n_perm, phi_c = mat.percolation_threshold.
-// Cubic fast path: n_perm = 3 is the standard (and hot) case; pow with a double exponent is
-// ~20x the cost of two multiplies and this runs per element per (sub)step. Returns 0 at/below
-// the percolation threshold, where the melt is disconnected and cannot drive Darcy flux; the
-// conjugate one-way gate that also forbids such an element to LOSE melt lives in compute_divq.
-// Every element-loop evaluation goes through here; an inline perm0*pow(phi, n) ignores
-// phi_c. TWO deliberate twins keep std::pow for bit-identity with the pre-threshold
-// baselines (the cubic fast path differs from pow by 1 ulp): cf_delta_c_bg and the
-// reservoir base-inflow BC in compute_darcy_flux. Change the law in all three or none.
+// Permeability k(phi) = perm0 * max(phi - phi_c, 0)^n_perm, phi_c = mat.percolation_threshold: 0 at
+// or below the threshold, where the melt is disconnected (compute_divq holds the one-way gate).
+// The n_perm = 3 fast path saves a pow (~20x two multiplies) in this per-element, per-substep call.
+// Two twins keep std::pow for bit-identity with the pre-threshold baselines (1 ulp apart):
+// cf_delta_c_bg (intact phi_c) and the base-inflow BC in compute_darcy_flux. Change all three.
 #pragma acc routine seq
 inline double cf_permeability(double phi, double perm0, double n_perm, double phi_c)
 {
@@ -61,6 +57,26 @@ inline double cf_permeability(double phi, double perm0, double n_perm, double ph
     const double kphi = (n_perm == 3.0) ? eff_phi * eff_phi * eff_phi
                                         : std::pow(eff_phi, n_perm);
     return perm0 * kphi;
+}
+
+// Damage-lowered percolation threshold phi_ce = phi_c - (phi_c - phi_cd) * D, with D the plastic
+// damage var.cf_damage (mat.damage_strain_scale). Every TRANSPORT reader of phi_c goes through it:
+// Darcy k, the base-inflow twin (support-averaged D), the one-way gate and routed clip, dt_cf
+// and the delta_c metrics. D = 0 returns phi_c bit for bit, so undamaged elements and damage-off
+// runs keep the intact threshold.
+#pragma acc routine seq
+inline double cf_phi_c_eff(double phi_c, double phi_cd, double damage)
+{
+    return phi_c - (phi_c - phi_cd) * damage;
+}
+
+// One-way gate floor max(phi_min, phi_ce): at or below it an element may only GAIN melt
+// (compute_divq and its routed clip, which must agree element by element).
+#pragma acc routine seq
+inline double cf_gate_floor(double phi_min, double phi_c, double phi_cd, double damage)
+{
+    const double c = cf_phi_c_eff(phi_c, phi_cd, damage);
+    return (c > phi_min) ? c : phi_min;
 }
 
 // Fluid storage, PER FLUID-EQUATION MODE (Tier-1 Stage 2; Y&P 2015 eqs. 9-13, review F1/F2).
@@ -372,6 +388,10 @@ void cf_coupled_sweeps(const Param& param, const Variables& var);
 // into var.cf_lam_dil_max for the .compaction lam_dil_max health column; see the definition in
 // compaction_flow.cxx for why this replaced the per-step delta_plstrain stderr warning.
 double compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate);
+
+// Plastic damage D (mat.damage_strain_scale): once per mechanical step, from this step's
+// delta_plstrain and the mechanical dt. No-op when off.
+void update_cf_damage(const Param& param, const Variables& var);
 
 // Porosity (conservative MELT transport, stiff-matrix / magma-dynamics limit):
 //   Dphi/Dt = -div(q)   (+ Gamma/rho_s once melt production is added)

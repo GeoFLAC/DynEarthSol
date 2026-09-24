@@ -123,6 +123,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_pf_start = new double_vec(e, 0.0);
     var.cf_phi_vap       = new double_vec(e, 0.0);   // cavitation void porosity (persistent)
     var.cf_phi_vap_start = new double_vec(e, 0.0);
+    var.cf_damage        = new double_vec(e, 0.0);   // plastic damage D (persistent, like plstrain)
     var.cf_pf_prev  = new double_vec(e, 0.0);  // pre-final-sweep iterates (T2-S4 residual)
     var.cf_ps_prev  = new double_vec(e, 0.0);
     var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache

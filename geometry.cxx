@@ -2301,7 +2301,9 @@ double compute_dt(const Param& param, Variables& var)
         if (param.control.is_compaction_flow()) {
             const double phi = (*var.porosity)[e];
             const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param),
-                                                cf_phi_c(param));
+                                                cf_phi_c_eff(cf_phi_c(param),
+                                                              param.mat.percolation_threshold_damaged,
+                                                              (*var.cf_damage)[e]));
             if (k > 0.0) {
                 // Fixed-stress split (control.compaction_fixed_stress, legacy-only): the pf mass balance
                 // carries the stabilized storage S_eff = S_f + c/K, so the diffusion CFL uses
@@ -2341,12 +2343,12 @@ double compute_dt(const Param& param, Variables& var)
 
             // The two limiters below are OUTSIDE the k > 0 test on purpose: they bound the
             // porosity RATE and the melt-borne heat Courant number, both of which read the
-            // lagged div(q) / darcy_flux, not k. A sub-threshold element (k = 0 under
-            // mat.percolation_threshold) still RECEIVES melt, so it still needs both bounds --
+            // lagged div(q) / darcy_flux, not k. A sub-threshold element (k = 0 below its
+            // cf_phi_c_eff threshold) still RECEIVES melt, so it still needs both bounds --
             // and it is exactly the element the one-way gate forces to accumulate.
 
-            // Porosity-rate limit (control.compaction_dphi_frac > 0; Stage C2 prerequisite, the
-            // YPW-code rule dt = frac*phi0/max|dphi/dt| with Dphi/Dt = -div q here).
+            // Porosity-rate limit (control.compaction_dphi_frac > 0; the YPW-code rule
+            // dt = frac*phi0/max|dphi/dt| with Dphi/Dt = -div q here).
             // Folded into dt_cf, NOT the global dt: the porosity transport runs once per
             // pf subcycle, so the auto subcycle count enforces the per-substep cap. div q
             // is the previous compaction-flow pass's value (compute_dt runs before the compaction-flow block) --

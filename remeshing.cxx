@@ -1169,7 +1169,7 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
 struct DcTargetCtx {
     bool on = false;
     double n_dc = 0.0, h_floor = 0.0;
-    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0, phi_c = 0.0;
+    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0, phi_c = 0.0, phi_cd = 0.0;
     bool decomp = false;
     double dw_invR = 1.0, dw_lam = 0.0;
     double h_scale = 1.0;   // budget-guard relaxation (var.mmg_metric_scale, >= 1)
@@ -1189,6 +1189,7 @@ static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
     c.n_perm  = cf_n_perm(param);
     c.phi_min = param.mat.porosity_min;
     c.phi_c   = cf_phi_c(param);
+    c.phi_cd  = param.mat.percolation_threshold_damaged;
     c.h_scale = var.mmg_metric_scale;
     c.decomp  = param.mat.decompaction_weakening > 1.0;
     if (c.decomp) {
@@ -1207,12 +1208,11 @@ static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
 // remesh() before the remap; never after reallocate_variables, which zeroes var.zeta.
 static double dc_elem(const DcTargetCtx &c, const Variables &var, int e)
 {
-    // NOTE: the phi floor keeps the drained band constrained ONLY while
-    // percolation_threshold < porosity_min: at or above the floor, k(phi_min) = 0 silently
-    // drops the band's constraint. input.cxx errors on that combination when the metric
-    // is armed (mmg_dc_nodes > 0), which is what keeps this floor meaningful.
+    // The floor constrains the band only while percolation_threshold < porosity_min (else
+    // k(phi_min) = 0); input.cxx rejects the reverse when mmg_dc_nodes > 0.
     const double phi = std::max((*var.porosity)[e], c.phi_min);
-    const double k = cf_permeability(phi, c.perm0, c.n_perm, c.phi_c);
+    const double k = cf_permeability(phi, c.perm0, c.n_perm,
+                                      cf_phi_c_eff(c.phi_c, c.phi_cd, (*var.cf_damage)[e]));
     const double zeta = (*var.zeta)[e];
     if (k <= 0.0 || zeta <= 0.0) return 0.0;
     double g_eff = 1.0;
@@ -4984,10 +4984,9 @@ void restore_side_fields(const Param &param, Variables &var,
                 (*var.plstrain)[e] = 0.;
             (*var.delta_plstrain)[e] = 0.;
             if (averages) averages->plastic_strain_rate[e] = 0.;
-            // The NMD drift is derived from vol_ref, so the REFERENCE is what resets: it holds
-            // the intensive ratio here (converted before the interpolation), 1 = V_ref = V_new.
-            // The derived value is zeroed too: the post-remesh update_force (projection target,
-            // has_output_during_remeshing) reads it before the next step re-derives it.
+            (*var.cf_damage)[e] = 0.;   // and no damage history (mat.damage_strain_scale)
+            // NMD: reset the reference (here the intensive ratio, 1 = V_ref = V_new). The derived
+            // drift is zeroed too: the post-remesh update_force reads it before the next step.
             (*var.vol_ref)[e] = 1.0;
             (*var.vol_drift)[e] = 0.;
             for (int d = 0; d < NSTR; ++d)

@@ -649,17 +649,20 @@ namespace {
             // through like fluid_pressure (untouched elements verbatim).
             double_vec *new_phi_vap = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.cf_phi_vap, *new_phi_vap, e);
-
-            // NMD sub-patch drift: DERIVED from vol_ref every step, so this remap only re-sizes
-            // it (the post-remesh frame shows the averaged value). UNCONDITIONAL: the only resize.
+            // Plastic damage (mat.damage_strain_scale): carried and zeroed exactly like plstrain, so
+            // D <= 1 - exp(-plstrain/eps_D) survives the remap (both maps are convex).
+            double_vec *new_damage = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.cf_damage, *new_damage, e);
+            boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_damage, e);
+            // NMD sub-patch drift: derived from vol_ref every step; this remap only resizes it.
+            // Keep it unconditional: it is the only resize.
             double_vec *new_vol_drift = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.vol_drift, *new_vol_drift, e);
-            // The NMD state: V_ref carried as the intensive ratio vol_ref/volume (remeshing.cxx
-            // converts before and rebuilds after), the volume_old idiom -- the penalty force
-            // BALANCES its driver, so discarding it releases that stress in one step (43.7 MPa
-            // measured). Also unconditional: the only thing that re-sizes vol_ref.
+            // The NMD V_ref, carried as the intensive ratio vol_ref/volume (remesh() converts it).
+            // Unconditional: the only resize of vol_ref.
             double_vec *new_vol_ref = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.vol_ref, *new_vol_ref, e);
+
             delete var.radiogenic_source;
             var.radiogenic_source = new_radiogenic_source;
 
@@ -692,6 +695,9 @@ namespace {
 
             delete var.cf_phi_vap;
             var.cf_phi_vap = new_phi_vap;
+
+            delete var.cf_damage;
+            var.cf_damage = new_damage;
 
             delete var.vol_drift;
             var.vol_drift = new_vol_drift;

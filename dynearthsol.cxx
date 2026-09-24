@@ -1143,6 +1143,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             // restart it from zero.
             if (param.mat.cavitation && bin.has_array("vapour porosity"))
                 bin.read_array(*var.cf_phi_vap, "vapour porosity");
+            // Plastic damage: persistent state. A frame without it (damage was off) starts the
+            // damage history here, which a run that carried D all along would not.
+            if (param.mat.damage_strain_scale > 0.0) {
+                if (bin.has_array("damage"))
+                    bin.read_array(*var.cf_damage, "damage");
+                else
+                    std::cerr << "Warning: the restart frame has no 'damage'; "
+                              << "mat.damage_strain_scale starts from D = 0.\n";
+            }
             if (param.mat.percolation_sealed && bin.has_array("cf solid row held")) {
                 bin.read_array(*var.etmp, "cf solid row held");
                 for (int e = 0; e < var.nelem; ++e)
@@ -2154,10 +2163,12 @@ int main(int argc, const char* argv[])
     #endif
                     }
                 }
+                // Plastic damage (mat.damage_strain_scale): this step's delta_plstrain with the MECHANICAL
+                // dt, so before the subcycle divides var.dt; the transport chain reads it frozen.
+                update_cf_damage(param, var);
                 // Per-STEP cache of the plastic tension cutoff ten_max (MatProps::strength_here):
-                // plstrain and elemmarkers are FROZEN through the whole subcycle, so the
-                // 2 sin + 1 tan + 1 sqrt it costs was being recomputed nsub*nsweeps times per
-                // element (114x at nsub 38, sweeps 3) for a value that cannot change.
+                // plstrain and elemmarkers are FROZEN through the whole subcycle, so its
+                // 2 sin + 1 tan + 1 sqrt are not recomputed every substep and sweep.
                 // Both consumers (the bulk-yield datum and the hydrofracture cap) sit behind
                 // rh_plastic, so the cache stays zero otherwise -- assert rather than defend.
                 assert(!param.mat.has_bulk_yield
