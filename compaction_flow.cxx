@@ -612,7 +612,8 @@ static inline double cf_facet_of(const Variables& var, const double_vec& Ff, int
 
 // compute_divq with the facet gate: exact one-way gate and cap on the facets, then two rows. The
 // pf row keeps the plain smoother (it couples undrained cells to their neighbours); the phi row is
-// smoothed among percolating elements only, so sub-threshold elements keep their facet divergence.
+// smoothed among percolating elements only, so sub-threshold elements and those near or at phi_max
+// keep their own facet divergence.
 static void compute_divq_facet(const Param& param, const Variables& var, double_vec& divq)
 {
     double phi_min = param.mat.porosity_min;  // non-const: named in shared() (gcc-8)
@@ -621,21 +622,32 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
     double phi_cd  = param.mat.percolation_threshold_damaged;
     double dt      = var.dt;
     double_vec& alpha = *var.etmp;
+    double_vec& beta = *var.cf_facet_beta;
+    double_vec& mask = *var.cf_gate_e;
     double_vec& Ff = *var.cf_facet_F;
 
     // Pass 0: every facet's flux once, by its owner; the element's nodal q sum serves all its facets.
+    // beta[e] takes a bound on dt * e's inflow / V: |flux through a facet| <= |A n|_1 max|q| over e's
+    // nodes, with A n = -NDIMS V grad N_i, and the rules only shrink a flux (the bound is at least
+    // twice the inflow).
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, Ff, phi_min, phi_max, phi_c, phi_cd)
+    #pragma omp parallel for default(none) shared(var, Ff, beta, phi_min, phi_max, phi_c, phi_cd, dt)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
-        double Q[NDIMS];
+        const double* shp = &(*var.cf_shpd)[std::size_t(e) * NDIMS * NODES_PER_ELEM];
+        double Q[NDIMS], qabs = 0.0, gsum = 0.0;
         for (int d = 0; d < NDIMS; ++d) {
             Q[d] = 0.0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j)
-                Q[d] += (*var.darcy_flux)[conn[j]][d];
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const double qj = (*var.darcy_flux)[conn[j]][d];
+                Q[d] += qj;
+                qabs = std::max(qabs, std::fabs(qj));
+                gsum += std::fabs(shp[d * NODES_PER_ELEM + j]);
+            }
         }
+        beta[e] = dt * NDIMS * gsum * qabs;
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const int code = (*var.cf_face_nb)[e][i];
             if (code >= 0 && code < e) continue;              // the neighbour owns it
@@ -644,36 +656,71 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
         }
     }
 
-    // Pass 1, positivity: an ungated sub-threshold element exports at most its melt above the
-    // floor this (sub)step; its outgoing facets are scaled by one factor (Skamarock 2006 outflow
-    // scaling), which keeps every facet flux shared and the transport conservative.
+    // Pass 0b: the largest such bound around each node. An unmasked element's smoothed phi row is a
+    // convex combination over the elements sharing its nodes, so its gain is at most the max here.
+    double_vec& lift_n = *var.ntmp;
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, alpha, Ff, phi_min, phi_c, phi_cd, dt)
+    #pragma omp parallel for default(none) shared(var, beta, lift_n)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int n = 0; n < var.nnode; ++n) {
+        const int nsup = var.support.size(n);
+        const int* sup = var.support.patch(n);
+        double r = 0.0;
+        for (int k = 0; k < nsup; ++k)
+            r = std::max(r, beta[sup[k]]);
+        lift_n[n] = r;
+    }
+
+    // Pass 1, the two bounds this (sub)step: an ungated sub-threshold element exports at most its
+    // melt above the floor (alpha, Skamarock 2006 outflow scaling), and an element imports at most
+    // its room below phi_max (beta, the inflow mirror). A facet takes the smaller factor of its
+    // exporter and importer (Zalesak 1979), which keeps both bounds and every facet flux shared.
+    #ifndef ACC
+    #pragma omp parallel for default(none) \
+        shared(var, alpha, beta, mask, Ff, lift_n, phi_min, phi_max, phi_c, phi_cd, dt)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         const double phi = (*var.porosity)[e];
         const double fl = cf_gate_floor(phi_min, phi_c, phi_cd, (*var.cf_damage)[e]);
-        double a = 1.0;
-        if (phi > fl && phi <= phi_c) {
-            double out = 0.0;
+        const bool band = phi > fl && phi <= phi_c;
+        // near: the largest bound around e (pass 0b; 1e-9 is slack, not load-bearing) could reach
+        // phi_max, so e keeps its own divergence in the phi row too (pass 2). In place: this pass
+        // writes only row e of alpha, beta and mask, and pass 2 reads mask[e] only.
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double lift = 0.0;
+        for (int j = 0; j < NODES_PER_ELEM; ++j)
+            lift = std::max(lift, lift_n[conn[j]]);
+        const bool near = phi < phi_max && phi + lift * (1.0 + 1e-9) > phi_max;
+        mask[e] = near ? 1.0 : 0.0;
+        double a = 1.0, b = 1.0;
+        if (band || near) {
+            double out = 0.0, in = 0.0;
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 const double F = cf_facet_of(var, Ff, e, i);
                 if (F > 0.0) out += F;
+                else if (F < 0.0) in -= F;
             }
-            const double room = (phi - fl) * (*var.volume)[e];
-            if (out * dt > room) a = room / (out * dt);
+            if (band) {
+                const double room = (phi - fl) * (*var.volume)[e];
+                if (out * dt > room) a = room / (out * dt);
+            }
+            if (near) {
+                const double room = (phi_max - phi) * (*var.volume)[e];
+                if (in * dt > room) b = room / (in * dt);
+            }
         }
         alpha[e] = a;
+        beta[e] = b;
     }
 
     // Pass 2: the gated divergence, both rows, and the top-facet outflux for the extrusion.
     double_vec& qtop = *var.surfinfo.cf_qtop;
     double_vec& phi_row = *var.cf_divq_phi;
-    double_vec& mask = *var.cf_gate_e;
     #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, alpha, Ff, qtop, phi_row, mask, divq, phi_c)
+        shared(var, alpha, beta, Ff, qtop, phi_row, mask, divq, phi_c, phi_max)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -681,8 +728,13 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             double F = cf_facet_of(var, Ff, e, i);
             const int code = (*var.cf_face_nb)[e][i];
-            if (F > 0.0) F *= alpha[e];
-            else if (F < 0.0 && code >= 0) F *= alpha[code];
+            if (F > 0.0) {                                    // e exports into code
+                const double b = (code >= 0) ? beta[code] : 1.0;
+                F *= (alpha[e] < b) ? alpha[e] : b;
+            } else if (F < 0.0) {                             // e imports from code
+                const double a = (code >= 0) ? alpha[code] : 1.0;
+                F *= (a < beta[e]) ? a : beta[e];
+            }
             if (code <= -2) qtop[-2 - code] = F;
             s += F;
         }
@@ -693,7 +745,10 @@ static void compute_divq_facet(const Param& param, const Variables& var, double_
         (*var.cf_divq_clip)[e] = s * inv;
         divq[e] = s * inv;
         phi_row[e] = s * inv;
-        mask[e] = ((*var.porosity)[e] <= phi_c) ? 1.0 : 0.0;
+        // one near the ceiling (pass 1) and one already at phi_max keep their own divergence too,
+        // or the smoother lifts them past phi_max
+        const double ph = (*var.porosity)[e];
+        mask[e] = (ph <= phi_c || mask[e] > 0.5 || ph >= phi_max) ? 1.0 : 0.0;
     }
     smooth_elem_field(var, divq, *var.ntmp, *var.etmp);
     smooth_elem_field_masked(var, phi_row, *var.ntmp, *var.etmp, mask, true);

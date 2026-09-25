@@ -2115,7 +2115,9 @@ int main(int argc, const char* argv[])
             // porosity-wave propagation), so the porosity update moves here from its post-PT-loop
             // slot -- legal because compaction-flow and has_PT are mutually exclusive (input.cxx).
             // The solid melt eigenstrain dv_fluid = -divq*dt (rheology.cxx) consumes the subcycle
-            // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change.
+            // time-AVERAGED div(q), so divq*dt still equals the accumulated subcycle volume change (of
+            // the pf row; under control.compaction_facet_gate phi moves by cf_divq_phi, which differs in gated and
+            // near-ceiling elements).
             cf_nsub = 1;
             if (param.control.is_compaction_flow()) {
                 // The compaction-flow chain is device kernels on the same queue as the stress/centroid/

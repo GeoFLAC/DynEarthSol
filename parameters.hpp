@@ -1822,9 +1822,9 @@ struct Variables {
     // frozen during PT); read by evolve_pore_pressure (-div(q)/S_f) and update_stress
     // (dv_fluid = -div(q)*dt).
     double_vec *divq = nullptr;
-    // Scratch accumulator for the subcycle-time-averaged div(q) (control.compaction_substep_max > 1): the
-    // solid eigenstrain dv_fluid = -divq*dt (rheology.cxx) must see the AVERAGE over the pf/porosity
-    // substeps so divq*dt equals the accumulated subcycle volume change. Not carried across remesh.
+    // Subcycle-time average of div(q) (compaction_substep_max > 1), so the eigenstrain divq*dt equals the
+    // accumulated subcycle volume change of the pf row (under control.compaction_facet_gate phi moves by
+    // cf_divq_phi). Not carried across a remesh.
     double_vec *divq_avg = nullptr;
     // Melt-borne advective source power density [W/m^3], heating positive: -rho_f*cp_f*(q.grad T)
     // as update_temperature assembles it (fields.cxx); not a local heating rate. Diagnostic, not
@@ -1878,22 +1878,20 @@ struct Variables {
     // managed 9-double object shares its page with device-touched objects, so every write
     // migrated that page off the device and the next kernel pulled it back (nsys, 2026-09-06).
     double cf_budget[9];
-    // Per-(sub)step div(q) flux sums captured by compute_divq for budget slots [6]/[7]
-    // (overwritten each call, integrated with the sub-dt in update_porosity):
-    //   [0] = sum(divq_raw*vol)  (pre-clip; the true boundary flux integral; post-rule under
-    //         control.compaction_facet_gate)
-    //   [1] = sum((divq_clipped - divq_raw)*vol)  (clip rate, removed-sign convention; 0 under
-    //         control.compaction_facet_gate)
-    // Recomputed before every consumer -- not checkpointed.
     // Per-element carriers from the pf chain to update_porosity's ONE reduction per (sub)step:
-    // pre-smoothing div(q) raw and clipped (budget slots 6/7), and evolve_pore_pressure's health
-    // flags (CF_EV_* bits) and |deps_v^pl|. A wait per producer kernel is what they replace.
+    // pre-smoothing div(q) raw and clipped (ledger slots LED_OUTFLUX_RAW and LED_CLIP; under control.compaction_facet_gate both hold the
+    // applied divergence), and evolve_pore_pressure's health flags (CF_EV_* bits) and |deps_v^pl|.
+    // A wait per producer kernel is what they replace.
     double_vec *cf_divq_raw = nullptr, *cf_divq_clip = nullptr;
+    // The three below are zero-length unless control.compaction_facet_gate.
     double_vec *cf_divq_phi = nullptr;       // control.compaction_facet_gate: the phi row's div(q) this substep (the facet
-                                    // divergence smoothed among percolating elements only)
+                                    // divergence, smoothed among the elements cf_gate_e does not keep)
     double_vec *cf_facet_F = nullptr;        // control.compaction_facet_gate: flux out of e through facet i at e*NODES_PER_ELEM+i,
-                                    // after valve/ceiling/gate/cap, before the limiter; written by pass 0
+                                    // after valve/ceiling/gate/cap, before the limiters; written by pass 0
                                     // for owned facets only, read via cf_facet_of; per-call scratch
+    double_vec *cf_facet_beta = nullptr;     // control.compaction_facet_gate: importer factor per element, per call (its inflow
+                                    // scaled to its room below porosity_max; 1 = unlimited); pass 0 parks
+                                    // a bound on dt*inflow/V here for pass 0b
     double_vec *cf_ev_flag = nullptr, *cf_ev_deps = nullptr;
     // Compaction-flow compaction (element-centered, recomputed each step in compaction_flow.cxx):
     //   zeta        = compaction (bulk) viscosity = r_zeta*eta*phi^-m_visc [Pa s]
@@ -1947,7 +1945,8 @@ struct Variables {
     double_vec *cf_solid_row = nullptr;      // pair: substep-invariant solid row {P_e, g_eff, P_y, held}/element
                                     // (held: 1 = frame cap hold, 2 = C1 tensile clamp -> barrier relief)
     double_vec *cf_gate_e = nullptr;         // 1 = masked: sealed barrier (closed element, no open node) or,
-                                    // under control.compaction_facet_gate, the phi row's phi <= phi_c elements
+                                    // under control.compaction_facet_gate, the phi row's kept elements (phi <= phi_c,
+                                    // those near or at porosity_max)
     // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3 v2), two fields:
     //   cf_dphi_pl_rate -- the DEMAND rate [1/s], built once per MECHANICAL step from this
     //     step's delta_plstrain (compute_dilatancy_source, compaction-flow block top, after update_stress);

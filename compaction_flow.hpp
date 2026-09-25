@@ -334,6 +334,9 @@ void compute_darcy_flux(const Param& param, const Variables& var,
 void compute_compaction(const Param& param, const Variables& var,
                         double_vec& zeta, double_vec& compaction, double_vec& pf_target);
 
+// Element div(q) with the one-way percolation gate. Both paths borrow var.etmp and var.ntmp, so
+// divq must not alias either. Under control.compaction_facet_gate it also writes cf_divq_phi (the phi
+// row), cf_divq_raw/clip (the applied divergence), surfinfo.cf_qtop and cf_gate_e.
 void compute_divq(const Param& param, const Variables& var, double_vec& divq);
 
 
@@ -393,17 +396,9 @@ double compute_dilatancy_source(const Param& param, const Variables& var, double
 // delta_plstrain and the mechanical dt. No-op when off.
 void update_cf_damage(const Param& param, const Variables& var);
 
-// Porosity (conservative MELT transport, stiff-matrix / magma-dynamics limit):
-//   Dphi/Dt = -div(q)   (+ Gamma/rho_s once melt production is added)
-// With var.divq = div(q):  porosity[e] -= dt*divq[e], clamped to [porosity_min, porosity_max].
-// The DES mesh moves nearly incompressibly (div(v_mix) ~ 0), so melt content evolves purely by the
-// Darcy-flux divergence. With sum(div(q)*vol)=0 (no-flux box, conservative surface treatment in
-// evolve_pore_pressure) this conserves total melt exactly. The solid-dilation form (1-phi)*div(v_s)
-// and the naive flux form -phi*div(v_s)-div(q) both leaked, because their div(v_s) weighting is not
-// cancelled by an (absent) advective volume change. Must run AFTER evolve_pore_pressure (needs the
-// current, surface-conservative div(q)). The solid dilation div(v_s) (formerly passed as edvoldt)
-// is no longer consumed and was removed from the signature (commit acc8fc0). Run once per real step
-// (or once per compaction-flow subcycle when control.compaction_substep_max > 1, see dynearthsol.cxx).
+// Porosity (conservative melt transport, stiff-matrix limit): Dphi/Dt = -div(q) + Gamma_v, clamped
+// to [porosity_min, porosity_max] (under control.compaction_facet_gate the phi row cf_divq_phi). Run after
+// evolve_pore_pressure, whose div(q) it reads.
 //
 // Stages: PHI_TRANSPORT advances with pf every subcycle; PHI_REGULARIZE runs once per mechanical
 // step with the FULL dt, and must: its stage 2b differences var.volume against var.volume_old,

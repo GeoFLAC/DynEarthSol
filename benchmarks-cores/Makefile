@@ -282,6 +282,13 @@ fresh-restart-cmp:
 #  19. Facet gate positivity limiter (test-cf-facet-limiter-tiny): 18 with porosity_min just below
 #      the crust, so the limiter binds (factors to 1.3e-10). The phi_min clamp must not fire
 #      (DES_MODE=clamp; 3e-13 m^2 measured, 2.53 m^2 on the flag-off twin).
+#  20. Facet gate ceiling (test-cf-facet-ceiling-tiny): 16 with a uniform 0.09 mantle under the
+#      gated crust and porosity_max 0.0905, so the pond reaches the ceiling by frame 2 on any mesh.
+#      DES_MODE=clamp with DES_PHI_MAX, kept in step with the cfg's porosity_max (the initial state
+#      is below the ceiling; a later frame gets within 1e-5 of it, 4e-7 measured, against a 5e-4
+#      initial gap). Dilatancy is off, so the phi_max clamp must not fire beyond round-off (a
+#      limited importer can land up to 2 ulp above phi_max; default 1e-12 tolerance); without
+#      the importer-side limiter it removes 162 m^2 (cotopaxi).
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -338,6 +345,9 @@ cf-t0-run:
 	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-limiter-tiny.cfg FRAME=2
 	cd .. && DES_MODE=clamp DES_CLAMP_TOL=2e-7 DES_MODEL_PATH=benchmarks-cores/cf-facet-limiter-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-ceiling-tiny.cfg FRAME=2
+	cd .. && DES_MODE=clamp DES_PHI_MAX=0.0905 DES_MODEL_PATH=benchmarks-cores/cf-facet-ceiling-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="

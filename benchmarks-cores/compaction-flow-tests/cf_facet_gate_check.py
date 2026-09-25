@@ -19,8 +19,11 @@ among percolating elements only (doc/dev/compaction-flow-transport.md), so:
         >= DES_MIN_TOP_GATED frame samples of a gated top element whose top facet carries upward
         raw flux -- where a deposit booked before the gate would differ from the transport (2-D).
 
-DES_MODE=clamp checks the clamp alone, for the positivity limiter's case: it remeshes every frame (no
-frame pairs), and its damaged elements drain to their own floors by design.
+DES_MODE=clamp checks the clamp alone, for the limiter cases (led_clamped is the net of phi_min creation,
+negative, and phi_max removal, positive, so a case must drive only one bound). The positivity limiter's
+case remeshes every frame (no frame pairs) and its damaged elements drain to their own floors by design.
+With DES_PHI_MAX (the ceiling case) it also requires the initial maximum below the ceiling (a seed above
+it would be clamped at step 1 on any binary) and some later frame within 1e-5 of it, or it tests nothing.
 
 On the flag-off twin (cf-route-tiny-test, cf-extrude-tiny-test) the same check must FAIL: the soft
 trap drains sub-threshold elements, and the nodal extrusion matches the outflux only to ~1e-6.
@@ -52,6 +55,7 @@ EXTR_TOL = float(os.environ.get('DES_EXTR_TOL', '1e-8'))     # .compaction print
                                                              # ~1e-4 (7.8e-5 to 1.4e-4 by host)
 MIN_EXTR = float(os.environ.get('DES_MIN_EXTR', '1.0'))      # m^2: the case must erupt
 MIN_TOP_GATED = int(os.environ.get('DES_MIN_TOP_GATED', '1'))
+PHI_MAX = float(os.environ['DES_PHI_MAX']) if os.environ.get('DES_PHI_MAX') else None
 BOUNDZ0, BOUNDZ1 = 16, 32
 SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip', 'melt_plastic',
          'led_voladv', 'led_source', 'led_pinned_top']
@@ -127,6 +131,14 @@ if MODE == 'extrude':
     checks['top_teeth'] = top_gated >= MIN_TOP_GATED
 if MODE == 'clamp':
     checks = {'clamp': checks['clamp']}
+    if PHI_MAX is not None:
+        peaks = []
+        for fb in frames:
+            with h5py.File(fb, 'r') as f:
+                peaks.append(float(f['melt fraction'][:].max()))
+        res.update(phi_peak_first=peaks[0], phi_peak_later=max(peaks[1:]))
+        checks['ceiling_valid'] = peaks[0] <= PHI_MAX
+        checks['ceiling_teeth'] = max(peaks[1:]) >= PHI_MAX - 1e-5
 res['checks'] = checks
 res['pass'] = all(checks.values())
 
