@@ -22,6 +22,7 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo);
 void index_surface(const Variables& var, SurfaceInfo& surfinfo);
 void create_support(Variables& var);
 void create_neighbor(Variables& var);
+void create_face_neighbors(Variables& var);
 void create_elemmarkers(const Param&, Variables&);
 void create_markers(const Param&, Variables&);
 void create_new_mesh(const Param&, Variables&);

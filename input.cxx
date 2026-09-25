@@ -1057,6 +1057,19 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
+        ("control.compaction_facet_gate", opt::value<bool>(&p.control.compaction_facet_gate)->default_value(false),
+         "One-way percolation gate on the FACET fluxes of the nodal Darcy scheme "
+         "(doc/dev/compaction-flow-transport.md). The nodal div(q) is exactly a sum of "
+         "shared facet fluxes; a facet carries no melt out of an element at or below its gate "
+         "floor max(porosity_min, phi_ce), a sub-threshold exporter sends at most its own Darcy "
+         "flux and at most its melt above the floor per substep, and nothing enters an element "
+         "at porosity_max. The porosity update smooths that divergence among percolating "
+         "elements only, so gated rock (at or below its floor) never loses melt and the phi_min "
+         "clamp stops creating it; the pore-pressure update keeps the plain smoother (it couples "
+         "undrained cells to their neighbours), which leaves a pressure-only leak into gated "
+         "cells. With bc.surface_extrusion the deposit is the melt through the same top "
+         "facets. Requires percolation_threshold > 0 and porosity_min < percolation_threshold (so not "
+         "with mesh.mmg_dc_nodes); exclusive with percolation_sealed. Default no (bit-exact).\n")
         ("control.compaction_weakened_viscosity_floor", opt::value<double>(&p.control.compaction_weakened_viscosity_floor)->default_value(1e17),
          "Compaction-flow melt-weakened matrix shear-viscosity FLOOR [Pa s] (was a hard-coded "
          "1e17). Solver-stability floor (tau_Maxwell >> dt; must stay >> mat.fluid_visc), "
@@ -3950,6 +3963,27 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "(there is no barrier to seal at phi_c = 0).\n";
                 die(EXIT_CONFIG_VALUE);
             }
+            if ( p.control.compaction_facet_gate ) {
+                if ( cf_phi_c(p) <= 0.0 ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_facet_gate requires mat.percolation_threshold > 0 "
+                              "(there is no gate at phi_c = 0).");
+                }
+                // at phi_min >= phi_c the gate floor is phi_min, above phi_c
+                // DEV(open, 2026-11-26): the phi-row mask now holds every gated element, so this check (and its
+                //   bar on mmg_dc_nodes) may be unneeded; untested (commit "fix: key every facet-gate rule on
+                //   the damaged gate floor").
+                if ( p.mat.porosity_min >= cf_phi_c(p) ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_facet_gate requires mat.porosity_min < "
+                              "mat.percolation_threshold (so it cannot run with mesh.mmg_dc_nodes, which "
+                              "needs the reverse).");
+                }
+                if ( p.mat.percolation_sealed ) {
+                    std::cerr << "Error: control.compaction_facet_gate and mat.percolation_sealed are exclusive "
+                              << "(the sealed barrier zeroes nodal fluxes, the facet gate gates "
+                              << "facet fluxes).\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+            }
             if ( p.mat.damage_strain_scale < 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "mat.damage_strain_scale must be >= 0 (0 = off); got ",
                           p.mat.damage_strain_scale, ".");
@@ -4687,6 +4721,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
             else if ( p.mat.damage_strain_scale != 0.0 )     orphan = "mat.damage_strain_scale";
+            else if ( p.control.compaction_facet_gate )            orphan = "control.compaction_facet_gate";
             else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";
             else if ( p.bc.fix_top_porosity )           orphan = "bc.fix_top_porosity";
             else if ( p.bc.surface_extrusion )  orphan = "bc.surface_extrusion";

@@ -417,8 +417,8 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 //  (c) weight-sum 0 => 0, the same "no data" sentinel res_dc_h_min uses (it also occurs at frame 0,
 //      before var.zeta is filled), so consumers must mask res_dc_h_melt > 0 rather than reading 0
 //      as maximally illegal.
-// melt_clip / melt_outflux_raw (appended together, Tier-1 review F8): the ledger split of
-// melt_outflux. melt_outflux_raw = cumulative dt*sum(divq_raw*vol) BEFORE the porosity-bound
+// led_clip / led_outflux_raw: the ledger split of
+// led_outflux. led_outflux_raw = cumulative dt*sum(divq_raw*vol) BEFORE the porosity-bound
 // clip -- for the continuous nodal q the interior facet contributions cancel exactly, so this
 // is the true boundary flux integral. led_clip = cumulative dt*sum((divq_clipped -
 // divq_raw)*vol), the melt the clip creates/removes in the DOMAIN (removed-sign convention:
@@ -426,7 +426,8 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // melt_outflux_raw + melt_clip (the NMD smoother is conservative); an honest closure uses
 // melt_outflux_raw as the boundary term and melt_clip as its own line -- the pre-split
 // closure was an algebraic identity in divq and could not detect the clip even in principle.
-// var.cf_budget[6] and [7].
+// Under control.compaction_facet_gate the facet rules are conservative in the domain: led_clip stays 0 and
+// led_outflux_raw is the gated boundary flux. var.cf_budget[LED_CLIP] and [LED_OUTFLUX_RAW].
 // heat_melt_debit = the OTHER SIDE of heat_extruded. The eruption heat credits
 // (erupted melt mass)*L when melt crystallises at the surface; nothing in the compaction-flow system
 // ever debits the latent heat that creating that melt would have absorbed, because the fluid
@@ -502,7 +503,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // column. That remains an open gap.
 // PRECISION: when essentially the whole outflux erupts, this is a small difference of two large
 // nearly-equal numbers (2-D case: 5.17696e4 - 5.17696e4). The column is computed in double, so read
-// it from the column; recomputing it from the 9-figure printed melt_outflux and melt_extruded loses
+// it from the column; recomputing it from the 9-figure printed led_outflux and led_extruded loses
 // about three digits.
 // Both companion columns use the extrusion's own L so all three are commensurate.
 // Reading the three together tells you where the eruption heat came from. 3-D smoke case:

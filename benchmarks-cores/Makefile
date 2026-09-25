@@ -265,6 +265,23 @@ fresh-restart-cmp:
 #      sub-threshold elements, Darcy flux where the intact threshold allows none (proof the kernels
 #      read D), the base inflow following D (the pin/outflux ratio was 21.6 while it did not), a
 #      remesh, and melt_clip at round-off; its fresh-restart-cmp covers 'damage'.
+#  16. Facet gate (test-cf-facet-tiny): route-tiny + control.compaction_facet_gate. Compaction-flow-tests/cf_facet_gate_check.py
+#      requires that no sub-threshold element loses melt, that the phi_min clamp never fires and
+#      that the ledger closes; on route-tiny's own (flag-off) output the same check fails (the soft
+#      trap). Its fresh-restart-cmp covers the facet table rebuilt at restart.
+#  17. Facet gate + extrusion (test-cf-facet-extrude-tiny): extrude-tiny with the flag, phi_c above
+#      the background and a blob erupting through it, so gated top elements flank the vent. The
+#      deposit must equal the transport's top outflux to 1e-8, with gated top facets carrying upward
+#      raw flux sampled (top_teeth); its flag-off twin misses the identity by ~1e-4. The case
+#      remeshes, so the ledger closes to ~2e-5 in both arms (closure tolerance 1e-4).
+#  18. Facet gate + damage (test-cf-facet-damage-tiny): damage-tiny + the flag, where the facet
+#      kernel's cap acts (without damage the gate floor is phi_c; the limiter binds only in 19).
+#      compaction-flow-tests/cf_damage_check.py as for 15: under the gate the facet rules are conservative in
+#      the domain, so led_clip stays 0. Every frame pair is remeshed, so the facet check does not
+#      apply; the pin freezes the cap.
+#  19. Facet gate positivity limiter (test-cf-facet-limiter-tiny): 18 with porosity_min just below
+#      the crust, so the limiter binds (factors to 1.3e-10). The phi_min clamp must not fire
+#      (DES_MODE=clamp; 3e-13 m^2 measured, 2.53 m^2 on the flag-off twin).
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -306,8 +323,34 @@ cf-t0-run:
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-damage-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
 	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
+	cd .. && DES_MODE=extrude DES_PHI_C=0.035 DES_CLOSE_TOL=1e-4 DES_JSON=1 \
+		DES_MODEL_PATH=benchmarks-cores/cf-facet-extrude-tiny-test \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-damage-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-limiter-tiny.cfg FRAME=2
+	cd .. && DES_MODE=clamp DES_CLAMP_TOL=2e-7 DES_MODEL_PATH=benchmarks-cores/cf-facet-limiter-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
+
+# Facet gate in 3-D (control.compaction_facet_gate): not in cf-t0, which runs 2-D only. Needs dynearthsol3d;
+# pin once with 'make set CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3'. The checker must also FAIL on
+# the same cfg with the flag off (the soft trap), which is how its teeth were verified. The 3-D
+# ledger closes to ~2e-6 with the flag off too, hence the closure tolerance.
+cf-facet-3d:
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3
+	cd .. && DES_PHI_C=0.04 DES_CLOSE_TOL=1e-5 DES_MODEL_PATH=benchmarks-cores/cf-facet-3d-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3
 
 # Skempton undrained-response check (Tier-2 plan section 2b): B discriminates the three
 # pair states in one number -- 0 (conjugate exchange missing), 0.526 (old storage), 0.909
@@ -353,4 +396,4 @@ cmpjob:
 vtk:
 	${PYTHON} ../2vtk.py -m  ${MODELNAME}
 
-.PHONY: all set cmp store pins test job fresh-restart-cmp cf-t0 cf-skem
+.PHONY: all set cmp store pins test job fresh-restart-cmp cf-t0 cf-skem cf-facet-3d

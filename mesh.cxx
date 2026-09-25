@@ -3363,6 +3363,7 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
 
     renew(surfinfo.spread_dv, ntop,0.);
     renew(surfinfo.spread_wf, etop,0.);
+    renew(surfinfo.cf_qtop, etop,0.);
 
     renew(surfinfo.total_dx, var.nnode,0.);
     renew(surfinfo.total_slope, var.nnode,0.);
@@ -3465,6 +3466,7 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
 
     surfinfo.spread_dv = new double_vec(ntop,0.);
     surfinfo.spread_wf = new double_vec(etop,0.);
+    surfinfo.cf_qtop = new double_vec(etop,0.);
 
     surfinfo.src_locs = new double_vec(2,0.);
 
@@ -3621,6 +3623,76 @@ void create_support(Variables& var)
     }
     var.support.rebind();
 
+}
+
+// Facet adjacency for control.compaction_facet_gate: for facet i of element e (NODE_OF_FACET[i], the facet
+// opposite node i), the element across it and that element's local index of the same facet.
+// Boundary facets store -1, top facets -2 - s with s their index in bfacets[iboundz1] (the
+// surfinfo top-facet order). Each element fills its own row: deterministic, no atomics.
+void create_face_neighbors(Variables& var)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    renew(var.cf_face_nb, var.nelem);
+    renew(var.cf_face_loc, var.nelem);
+
+    #pragma omp parallel for default(none) shared(var, NODE_OF_FACET)
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        for (int i = 0; i < FACETS_PER_ELEM; ++i) {
+            // the neighbour is the other element of the first facet node's support that holds
+            // every facet node; its one remaining node names its local facet index
+            const int n0 = conn[NODE_OF_FACET[i][0]];
+            const int nsup = var.support.size(n0);
+            const int* sup = var.support.patch(n0);
+            int nb = -1, loc = -1;
+            for (int s = 0; s < nsup && nb < 0; ++s) {
+                const int o = sup[s];
+                if (o == e) continue;
+                ConstConnAccessor c2 = (*var.connectivity)[o];
+                int hits = 0, miss = -1;
+                for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                    bool in = false;
+                    for (int k = 0; k < NODES_PER_FACET; ++k)
+                        if (c2[j] == conn[NODE_OF_FACET[i][k]]) in = true;
+                    if (in) ++hits;
+                    else miss = j;
+                }
+                if (hits == NODES_PER_FACET) { nb = o; loc = miss; }
+            }
+            (*var.cf_face_nb)[e][i] = nb;
+            (*var.cf_face_loc)[e][i] = loc;
+        }
+    }
+
+    const int_pair_vec& top = *var.bfacets[iboundz1];
+    for (std::size_t s = 0; s < top.size(); ++s) {
+        int& code = (*var.cf_face_nb)[top[s].first][top[s].second];
+        if (code != -1) {
+            die_error(EXIT_INTERNAL_ASSERT, "create_face_neighbors: top facet ", s, " (element ",
+                      top[s].first, ", facet ", top[s].second, ") has a neighbour ", code, ".");
+        }
+        code = -2 - int(s);
+    }
+
+    // Invariants: the table is symmetric, and it has as many boundary facets as the bfacets lists.
+    std::size_t nbnd = 0, nlisted = 0;
+    for (int e = 0; e < var.nelem; ++e) {
+        for (int i = 0; i < FACETS_PER_ELEM; ++i) {
+            const int nb = (*var.cf_face_nb)[e][i];
+            if (nb < 0) { ++nbnd; continue; }
+            const int loc = (*var.cf_face_loc)[e][i];
+            if ((*var.cf_face_nb)[nb][loc] != e || (*var.cf_face_loc)[nb][loc] != i) {
+                die_error(EXIT_INTERNAL_ASSERT, "create_face_neighbors: element ", e, " facet ", i, " -> ",
+                          nb, "/", loc, " is not mutual.");
+            }
+        }
+    }
+    for (int k = 0; k < nbdrytypes; ++k)
+        nlisted += var.bfacets[k]->size();
+    if (nbnd != nlisted) {
+        die_error(EXIT_INTERNAL_ASSERT, "create_face_neighbors: ", nbnd, " facets without a neighbour but ",
+                  nlisted, " boundary facets in bfacets.");
+    }
 }
 
 // Currently unused: all three call sites are commented out, so var.neighbor /

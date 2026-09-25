@@ -2505,6 +2505,34 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
     // A vesicular deposit is expressed as a low-rho0 material, NOT as a void factor here -- the
     // model has no void field for the deposit, so dividing by (1 - phi_v) would create mass.
     double ratio = extrude ? cf_rho_f(param) / param.mat.rho0[mat_x] : 0.0;
+    if (extrude && param.control.compaction_facet_gate) {
+        // update_porosity booked melt VOLUME per top node from the gated top-facet fluxes. Turn
+        // it into a height with the node's horizontal share, the same base the ledger below
+        // multiplies back (the node raise is vertical, so the base is unchanged by then): the
+        // deposit is then exactly the melt the transport released.
+        int nbad = 0;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) reduction(+:nbad)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nbad) async
+        for (int i = 0; i < var.surfinfo.ntop; ++i) {
+            const int nsup = var.surfinfo.support_surf.size(i);
+            const int* sup = var.surfinfo.support_surf.patch(i);
+            double A = 0.;
+            for (int k = 0; k < nsup; ++k) {
+                ConstArrayIndirectAccessor cs = var.coord->view_const((*var.connectivity_surface)[sup[k]]);
+                A += compute_area_facet(cs) / NDIMS;
+            }
+            double& h = (*var.surfinfo.hmelt_extr)[(*var.surfinfo.top_nodes)[i]];
+            if (A > 0.) h /= A;
+            else if (h > 0.) ++nbad;
+        }
+        #pragma acc wait   // nbad is read on the host next
+        if (nbad > 0) {
+            die_error(EXIT_INTERNAL_ASSERT, nbad, " top node(s) erupted melt but have no horizontal "
+                      "surface share (every adjacent top facet is vertical).");
+        }
+    }
     if (extrude) {
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, ratio)

@@ -8057,6 +8057,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }
 
         create_support(var);
+        if (param.control.compaction_facet_gate) create_face_neighbors(var);
         // delete var.neighbor;
         // delete var.contact;
         // delete var.ctmp;

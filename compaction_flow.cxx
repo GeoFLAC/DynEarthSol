@@ -557,6 +557,149 @@ static void route_lower_clip(const Variables& var, double phi_min, double phi_c,
 }
 
 
+// Facet gate (control.compaction_facet_gate; doc/dev/compaction-flow-transport.md). The P1 divergence of the
+// nodal Darcy flux is exactly a sum of conservative facet fluxes: facet i of e (opposite node i)
+// carries F = A_i n_i . mean(q_n on the facet) = -V grad N_i . (Q - q_i), Q = sum of e's nodal q.
+// Evaluated once, by the facet's owner e (the lower id, or the only side on a boundary); the other
+// side reads the exact negation (cf_facet_of). Returns the flux out of e after the one-way surface
+// valve, the ceiling (no import into phi >= phi_max), the gate (no export from an element at or
+// below its floor) and the cap (a sub-threshold exporter sends at most its own element flux).
+#pragma acc routine seq
+static inline double cf_facet_flux(const Variables& var, int e, int i, const double* Q,
+                                    double phi_min, double phi_c, double phi_cd, double phi_max)
+{
+    const int code = (*var.cf_face_nb)[e][i];
+    ConstConnAccessor conn = (*var.connectivity)[e];
+    const double* shp = &(*var.cf_shpd)[std::size_t(e) * NDIMS * NODES_PER_ELEM];
+    const double ve = (*var.volume)[e];
+    double an[NDIMS];      // facet area vector, outward from e
+    double F = 0.0;
+    for (int d = 0; d < NDIMS; ++d) {
+        const double gd = shp[d * NODES_PER_ELEM + i];
+        an[d] = -NDIMS * ve * gd;
+        F -= gd * (Q[d] - (*var.darcy_flux)[conn[i]][d]);
+    }
+    F *= ve;
+    if (code <= -2 && F < 0.0) F = 0.0;             // one-way surface valve, per facet
+    if (F == 0.0) return 0.0;
+    const int x = (F > 0.0) ? e : code;             // exporter; < 0 = inflow through a boundary
+    const int y = (F > 0.0) ? code : e;             // importer; < 0 = outflow through a boundary
+    if (y >= 0 && (*var.porosity)[y] >= phi_max) return 0.0;
+    if (x < 0) return F;
+    const double phx = (*var.porosity)[x];
+    if (phx <= cf_gate_floor(phi_min, phi_c, phi_cd, (*var.cf_damage)[x])) return 0.0;
+    if (phx <= phi_c) {
+        double own = 0.0;                           // the exporter's own flux through the facet
+        for (int d = 0; d < NDIMS; ++d)
+            own += an[d] * (*var.cf_q_e)[x][d];
+        if (x != e) own = -own;
+        if (own < 0.0) own = 0.0;
+        if (F > own) F = own;
+        else if (-F > own) F = -own;
+    }
+    return F;
+}
+
+// The flux out of e through its facet i, from the owner's stored value.
+#pragma acc routine seq
+static inline double cf_facet_of(const Variables& var, const double_vec& Ff, int e, int i)
+{
+    const int code = (*var.cf_face_nb)[e][i];
+    if (code >= 0 && code < e)
+        return -Ff[std::size_t(code) * NODES_PER_ELEM + (*var.cf_face_loc)[e][i]];
+    return Ff[std::size_t(e) * NODES_PER_ELEM + i];
+}
+
+// compute_divq with the facet gate: exact one-way gate and cap on the facets, then two rows. The
+// pf row keeps the plain smoother (it couples undrained cells to their neighbours); the phi row is
+// smoothed among percolating elements only, so sub-threshold elements keep their facet divergence.
+static void compute_divq_facet(const Param& param, const Variables& var, double_vec& divq)
+{
+    double phi_min = param.mat.porosity_min;  // non-const: named in shared() (gcc-8)
+    double phi_max = param.mat.porosity_max;
+    double phi_c   = cf_phi_c(param);
+    double phi_cd  = param.mat.percolation_threshold_damaged;
+    double dt      = var.dt;
+    double_vec& alpha = *var.etmp;
+    double_vec& Ff = *var.cf_facet_F;
+
+    // Pass 0: every facet's flux once, by its owner; the element's nodal q sum serves all its facets.
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, Ff, phi_min, phi_max, phi_c, phi_cd)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double Q[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) {
+            Q[d] = 0.0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                Q[d] += (*var.darcy_flux)[conn[j]][d];
+        }
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const int code = (*var.cf_face_nb)[e][i];
+            if (code >= 0 && code < e) continue;              // the neighbour owns it
+            Ff[std::size_t(e) * NODES_PER_ELEM + i] =
+                cf_facet_flux(var, e, i, Q, phi_min, phi_c, phi_cd, phi_max);
+        }
+    }
+
+    // Pass 1, positivity: an ungated sub-threshold element exports at most its melt above the
+    // floor this (sub)step; its outgoing facets are scaled by one factor (Skamarock 2006 outflow
+    // scaling), which keeps every facet flux shared and the transport conservative.
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, alpha, Ff, phi_min, phi_c, phi_cd, dt)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e) {
+        const double phi = (*var.porosity)[e];
+        const double fl = cf_gate_floor(phi_min, phi_c, phi_cd, (*var.cf_damage)[e]);
+        double a = 1.0;
+        if (phi > fl && phi <= phi_c) {
+            double out = 0.0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                const double F = cf_facet_of(var, Ff, e, i);
+                if (F > 0.0) out += F;
+            }
+            const double room = (phi - fl) * (*var.volume)[e];
+            if (out * dt > room) a = room / (out * dt);
+        }
+        alpha[e] = a;
+    }
+
+    // Pass 2: the gated divergence, both rows, and the top-facet outflux for the extrusion.
+    double_vec& qtop = *var.surfinfo.cf_qtop;
+    double_vec& phi_row = *var.cf_divq_phi;
+    double_vec& mask = *var.cf_gate_e;
+    #ifndef ACC
+    #pragma omp parallel for default(none) \
+        shared(var, alpha, Ff, qtop, phi_row, mask, divq, phi_c)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e) {
+        double s = 0.0;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            double F = cf_facet_of(var, Ff, e, i);
+            const int code = (*var.cf_face_nb)[e][i];
+            if (F > 0.0) F *= alpha[e];
+            else if (F < 0.0 && code >= 0) F *= alpha[code];
+            if (code <= -2) qtop[-2 - code] = F;
+            s += F;
+        }
+        const double inv = 1.0 / (*var.volume)[e];
+        // ledger: interior facet changes cancel pairwise, so the rules create no melt in the
+        // domain -- led_clip stays 0 and led_outflux_raw is the gated boundary flux
+        (*var.cf_divq_raw)[e]  = s * inv;
+        (*var.cf_divq_clip)[e] = s * inv;
+        divq[e] = s * inv;
+        phi_row[e] = s * inv;
+        mask[e] = ((*var.porosity)[e] <= phi_c) ? 1.0 : 0.0;
+    }
+    smooth_elem_field(var, divq, *var.ntmp, *var.etmp);
+    smooth_elem_field_masked(var, phi_row, *var.ntmp, *var.etmp, mask, true);
+}
+
+
 // The element divergence of the nodal Darcy flux (the pf source), with the porosity-bound clip, the
 // routed lower clip and the NMD smoother; under control.compaction_facet_gate, compute_divq_facet. The plain
 // path writes var.divq itself (every caller passes divq = var.divq). Both paths borrow var.etmp and
@@ -564,6 +707,10 @@ static void route_lower_clip(const Variables& var, double phi_min, double phi_c,
 void compute_divq(const Param& param, const Variables& var, double_vec& divq)
 {
     PROFILE_RANGE(__FUNCTION__);
+    if (param.control.compaction_facet_gate) {
+        compute_divq_facet(param, var, divq);
+        return;
+    }
     double phi_min = param.mat.porosity_min;  // non-const: named in shared() (gcc-8)
     double phi_max = param.mat.porosity_max;
     // ONE-WAY (percolation) gate, folded into the same lower clip as the phi_min bound: an
@@ -1818,9 +1965,11 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // budget sums and evolve_pore_pressure's health counters, so those kernels need no wait.
         double divq_raw_sum = 0.0, divq_clip_sum = 0.0, deps_max = 0.0;
         int ny_clamp = 0, n_noconv = 0, n_nonmono = 0, n_hold = 0, n_cavit = 0;
+        // the facet gate's phi row (compute_divq_facet); otherwise the one smoothed divergence
+        const double_vec& drow = param.control.compaction_facet_gate ? *var.cf_divq_phi : *var.divq;
         #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(var, porosity, phi_min, phi_max, dilat, msrc) \
+            shared(var, porosity, phi_min, phi_max, dilat, msrc, drow) \
             reduction(+:clamped, outflux, dilated, srced, divq_raw_sum, divq_clip_sum) \
             reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max)
         #endif
@@ -1841,7 +1990,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                 const double dv = (*var.cf_ev_deps)[e];
                 if (dv > deps_max) deps_max = dv;
             }
-            double dphi = -var.dt * (*var.divq)[e];
+            double dphi = -var.dt * drow[e];
             outflux -= dphi * (*var.volume)[e];
             if (msrc.on) {
                 const double dsrc = (*var.cf_msrc_e)[e] * var.dt;   // per-step cache
@@ -1869,7 +2018,27 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // valve (upward only), vertical component (flat-surface approximation).
         // surface_processes converts it to a solid deposit thickness at the end of the step.
         // Sits after the acc wait above: darcy_flux is written by an async kernel.
-        if (param.bc.surface_extrusion) {
+        if (param.bc.surface_extrusion && param.control.compaction_facet_gate) {
+            // Facet gate: melt VOLUME per top node, a 1/NDIMS share of each adjacent top facet's
+            // gated outflux -- exactly what the transport released. surface_processes converts
+            // it to a height with the node's horizontal share, the base its ledger reads.
+            double_vec& hm = *var.surfinfo.hmelt_extr;
+            const double_vec& qtop = *var.surfinfo.cf_qtop;
+            double sdt = var.dt;
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var, hm, qtop, sdt)
+#endif
+            #pragma acc parallel loop gang vector async
+            for (int i = 0; i < var.surfinfo.ntop; ++i) {
+                const int nsup = var.surfinfo.support_surf.size(i);
+                const int* sup = var.surfinfo.support_surf.patch(i);
+                double s = 0.0;
+                for (int k = 0; k < nsup; ++k)
+                    s += qtop[sup[k]];
+                hm[(*var.surfinfo.top_nodes)[i]] += sdt * s / NDIMS;
+            }
+        }
+        else if (param.bc.surface_extrusion) {
             double_vec& hm = *var.surfinfo.hmelt_extr;
             double sdt = var.dt;
 #ifndef ACC

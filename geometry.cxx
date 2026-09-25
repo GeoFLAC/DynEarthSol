@@ -426,7 +426,7 @@ void update_nmd_drift(const Variables &var, double_vec &vol_drift)
 
 void smooth_elem_field_masked(const Variables &var, double_vec &efield,
                               double_vec &ntmp, double_vec &etmp,
-                              const double_vec &gate)
+                              const double_vec &gate, bool keep)
 {
     PROFILE_RANGE(__FUNCTION__);
     // Same NMD operator as smooth_elem_field, restricted to the UNGATED set (gate[e] <= 0.5):
@@ -464,11 +464,11 @@ void smooth_elem_field_masked(const Variables &var, double_vec &efield,
     }
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, efield, ntmp, gate)
+    #pragma omp parallel for default(none) shared(var, efield, ntmp, gate, keep)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
-        if (gate[e] > 0.5) { efield[e] = 0.0; continue; }
+        if (gate[e] > 0.5) { if (!keep) efield[e] = 0.0; continue; }
         ConstConnAccessor conn = (*var.connectivity)[e];
         double s = 0.0;
         for (int i = 0; i < NODES_PER_ELEM; ++i)

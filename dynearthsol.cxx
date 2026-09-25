@@ -194,6 +194,7 @@ void init(const Param& param, Variables& var)
     validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
+    if (param.control.compaction_facet_gate) create_face_neighbors(var);
     // create_neighbor(var);
     create_elemmarkers(param, var);
     create_markers(param, var);
@@ -576,6 +577,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
+    if (param.control.compaction_facet_gate) create_face_neighbors(var);
     // create_neighbor(var);
     create_elemmarkers(param, var);
 
