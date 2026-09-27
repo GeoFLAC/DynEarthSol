@@ -1467,27 +1467,12 @@ static void declare_parameters(opt::Registry &cfg,
          "~10*delta_c depletion layer upward from the base. Its free-surface mirror is "
          "bc.fix_top_porosity. false = sealed no-flux base. Default false.\n")
         ("bc.fix_top_porosity", opt::value<bool>(&p.bc.fix_top_porosity)->default_value(false),
-         "Compaction-flow fixed-porosity FREE-SURFACE band: if true, pin the free-surface band elements' phi to "
-         "the background phi0 (or the element's material value under ic.porosity_blob_background_mat) every "
-         "(sub)step -- exactly var.top_elems, the nodal support of the BOUNDZ1 nodes, the same elements "
-         "that carry the hydrostatic pf pin and, under control.compaction_yp_pair, the pair's pinned fluid row. "
-         "It is the MIRROR of bc.fix_bottom_porosity clause (a) and NOTHING ELSE: that flag needs a second "
-         "clause because the base is otherwise a sealed no-flux wall, whereas the top face is a one-way "
-         "OUTFLOW valve unconditionally, so the boundary transport a top pin needs already exists. "
-         "NON-CONSERVATIVE: what the pin deletes or supplies is booked to .compaction melt_pinned_top "
-         "(removed-sign: positive = deleted, negative = manufactured) and counted in heat_melt_debit, NOT "
-         "heat_melt_bnd -- nothing crossed a boundary to produce it. WHICH SIGN it takes is the case's, "
-         "not the flag's: read the column. "
-         "NOT A DROP-IN REPLACEMENT for the retired mat.porosity_background_relax sponge -- it is strictly "
-         "stronger. The sponge tapered to zero at the band's inner edge; a hard pin is a one-cell step "
-         "there, and holding the band flat is itself measurable as a lateral-variance step across one "
-         "element row. "
-         "WARNING with bc.surface_extrusion: the deposit is melt-free, so the extrusion scales "
-         "the top element's phi by (V-dV)/V to conserve melt VOLUME, and this pin undoes exactly that -- "
-         "re-manufacturing melt the deposit had accounted for. "
-         "WARNING when the pinned background is at or below mat.percolation_threshold (possible per material "
-         "via ic.porosity_blob_background_mat): k(phi0) = 0 makes the band an IMPERMEABLE LID that an arriving "
-         "melt column piles up beneath, and the surface valve has nothing to pass. Default false.\n");
+         "Compaction-flow fixed-porosity free-surface band: pin the phi of var.top_elems (the support "
+         "of the BOUNDZ1 nodes) to the background phi0 (or its material value) every (sub)step, "
+         "clause (a) of bc.fix_bottom_porosity. Not conservative: booked to .compaction led_pinned_top "
+         "(positive = deleted) and heat_melt_debit. It undoes the melt volume "
+         "bc.surface_extrusion keeps, and a background at or below "
+         "mat.percolation_threshold makes the band an impermeable lid. Default false.\n");
 
     cfg.add_options()
         ("ic.mattype_option", opt::value<int>(&p.ic.mattype_option)->default_value(0),
@@ -3814,8 +3799,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         if ( p.control.is_compaction_flow() &&
              p.control.has_PT ) {
-            std::cerr << "Error: control.porosity_evolution_option = 3 and control.has_PT cannot be both true.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 3 cannot be combined with "
+                      "control.has_PT (the compaction-flow chain runs in the explicit step only, which the PT "
+                      "step replaces).");
         }
         if ( !p.control.is_compaction_flow() &&
              p.bc.gaussian_rate != 0.0 ) {
@@ -4157,16 +4143,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( p.bc.surface_extrusion ) {
                 if ( p.bc.fix_top_porosity )
                     std::cerr << "Warning: bc.fix_top_porosity with bc.surface_extrusion. The "
-                              << "melt-free deposit scales the top element's phi by (V-dV)/V to conserve "
-                              << "melt VOLUME, and the pin undoes exactly that, so it acts as a melt "
-                              << "SOURCE here and part of what it manufactures is re-erupted into "
+                              << "extrusion keeps each growing top element's melt VOLUME across the surface move "
+                              << "(the deposit is melt-free), and the pin undoes exactly that, so it acts "
+                              << "as a melt SOURCE here and part of what it manufactures is re-erupted into "
                               << "permanent solid deposit. The .compaction led_pinned_top column measures the "
                               << "cost per run; a negative value is fabricated melt.\n";
                 if ( !p.control.has_moving_mesh ) {
-                    std::cerr << "Error: bc.surface_extrusion needs surface_processes every step; "
-                              << "control.has_moving_mesh = no skips it (the "
-                              << "erupted melt would accumulate unconverted).\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE, "bc.surface_extrusion needs surface_processes "
+                              "every step; control.has_moving_mesh = no skips it (the erupted melt would "
+                              "accumulate unconverted).");
                 }
                 const int mx = p.mat.mattype_extrusive >= 0 ? p.mat.mattype_extrusive : p.mat.mattype_sediment;
                 if ( mx < 0 || mx >= p.mat.nmat ) {

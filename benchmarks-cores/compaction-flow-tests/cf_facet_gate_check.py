@@ -51,8 +51,8 @@ PHI_MARGIN = float(os.environ.get('DES_PHI_MARGIN', '1e-6'))
 MIN_BORDER = int(os.environ.get('DES_MIN_BORDER', '3'))   # teeth: facet-tiny has 52
 LOSS_TOL = float(os.environ.get('DES_LOSS_TOL', '1e-14'))    # phi round-off; the gate gives 0 exactly
 CLAMP_TOL = float(os.environ.get('DES_CLAMP_TOL', '1e-12'))  # x led_total; the gate gives 0 exactly
-CLOSE_TOL = float(os.environ.get('DES_CLOSE_TOL', '1e-6'))   # facet-tiny closes to 7e-8; remeshing
-                                                             # and 3-D cases close to ~1e-5 either way
+CLOSE_TOL = float(os.environ.get('DES_CLOSE_TOL', '1e-6'))   # facet-tiny closes to ~1.5e-7, facet-
+                                                             # extrude ~1e-8; 3-D ~1e-5 (not re-measured)
 EXTR_TOL = float(os.environ.get('DES_EXTR_TOL', '1e-8'))     # .compaction prints 9 digits (1.6e-9 at 6e4
                                                              # m^2); case 17's flag-off twin misses by
                                                              # ~1e-4 (7.8e-5 to 1.4e-4 by host)

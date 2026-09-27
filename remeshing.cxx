@@ -7685,6 +7685,35 @@ void project_stress_to_equilibrium(const Param &param, Variables &var, const arr
               << " interior " << sq_rest / sq_all << "\n";
 }
 
+// Melt the base re-seat adds: flatten_bottom (remeshing_option 1/13) puts every bottom node back at
+// z = -zlength, and the remap fills the volume between with the bottom row's phi. Per bottom facet of
+// the old mesh: horizontal area x mean height above -zlength (exact for a planar facet; negative where
+// the base sank) x its element's phi. Not option 2: new_bottom moves only the corners on the MMG path.
+static double base_reseat_melt(const Param& param, const Variables& var)
+{
+    int nf = static_cast<int>(var.bfacets[iboundz0]->size());   // non-const: g++ 8 rejects a const in shared()
+    double zl = param.mesh.zlength;
+    double melt = 0.;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, nf, zl, NODE_OF_FACET) reduction(+:melt)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:melt) async
+    for (int n = 0; n < nf; ++n) {
+        const int e = (*var.bfacets[iboundz0])[n].first;
+        const int f = (*var.bfacets[iboundz0])[n].second;
+        int idx[NODES_PER_FACET];
+        double h = 0.;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            idx[j] = (*var.connectivity)[e][NODE_OF_FACET[f][j]];
+            h += (*var.coord)[idx[j]][NDIMS-1] + zl;
+        }
+        melt += (*var.porosity)[e] * compute_area_facet(var.coord->view_const(idx)) * h / NODES_PER_FACET;
+    }
+    #pragma acc wait   // reduction result is read on the host next
+    return melt;
+}
+
+
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
     ScopedTimer timer(var.func_time.remesh_time);
@@ -7707,6 +7736,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         var.fluid_pressure_consumed = false;
     }
     ContentRemap fluid_remap(param,var);
+
+    // The base re-seat refills the base from below at the reservoir's phi: book its melt with the
+    // bottom pin's boundary term (.compaction slot LED_PINNED, led_pinned_base), removed-sign.
+    const int ro = param.mesh.remeshing_option;
+    if (param.control.is_compaction_flow() &&
+        (ro == 1 || ro == 13)) {
+        const double m = base_reseat_melt(param, var);
+        var.cf_budget[LED_PINNED] -= m;
+        std::cout << "  Base re-seat: " << m << " m^" << NDIMS << " of melt booked in led_pinned_base\n";
+    }
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";

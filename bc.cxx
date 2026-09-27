@@ -2299,6 +2299,10 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     double *pore_volume_fractions)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    bool extrude = param.bc.surface_extrusion;            // non-const: g++ 8 rejects a const in shared()
+    // Non-const as extrude above. Its fields stay on rank zero under MPI.
+    bool cflow = param.control.is_compaction_flow();
+    double voladv = 0.;   // .compaction ledger slot LED_VOLADV (led_voladv) of the top elements, removed-sign
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
@@ -2313,12 +2317,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const double sea_level = param.control.surf_base_level;
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
 #ifndef ACC
-    #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
+    #pragma omp parallel for default(none) reduction(+:voladv) \
+        shared(var, volume, stress, strain, strain_rate, plstrain, extrude, cflow, pore_volume_fractions) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:voladv) async \
         deviceptr(pore_volume_fractions) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
@@ -2331,6 +2335,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         // volume_old then carries the previous volume, scaled by that growth.
         double rdv =  new_volumes / (*var.volume_old)[e];
         (*var.volume_old)[e] = volume[e] * rdv;
+        const double melt_prev = cflow ? (*var.porosity)[e] * volume[e] : 0.0;
         volume[e] = new_volumes;
         // Only volume added by the surface process contributes new pores and sediment.
         const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
@@ -2369,6 +2374,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
                 }
             }
         }
+        // An extruded deposit carries no melt: dilute by the growth. Erosion (rdv < 1) keeps the
+        // element's state, so it takes melt with the solid.
+        if (extrude && rdv > 1.0) (*var.porosity)[e] /= rdv;
+        // update_porosity's attribution (its STAGE 2b) skips the top elements: book their melt
+        // change here
+        if (cflow) voladv -= (*var.porosity)[e] * new_volumes - melt_prev;
         if (rdv <= 1.0) continue;
 
         // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
@@ -2379,7 +2390,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
         (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
-        (*var.cf_damage)[e] /= rdv;   // fresh sediment is undamaged, as it is unstrained
+        if (cflow) (*var.cf_damage)[e] /= rdv;
         if (var.plastic_pore_content) {
             (*var.plastic_pore_content)[e] /= rdv;
             (*var.pending_plastic_pore_content)[e] /= rdv;
@@ -2415,6 +2426,9 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
         if (plane_strain) (*var.stressyy)[e] -= shift;
     }
+    #pragma acc wait   // the async reduction writes voladv, a local: wait before it goes out of scope
+    if (param.control.is_compaction_flow())
+        const_cast<Variables&>(var).cf_budget[LED_VOLADV] += voladv;
 
 }
 
@@ -2494,10 +2508,10 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
 
     // Surface extrusion (bc.surface_extrusion): the melt height erupted this step
     // (surfinfo.hmelt_extr, filled per pf substep in update_porosity) becomes a solid deposit
-    // dh_extr = h_melt*(rho_f/rho_dep)/(1-phi_v), added to dh so the existing chain moves the
-    // nodes and corrects elements/markers. hmelt_extr is overwritten with dh_extr here and
-    // zeroed after the facet loop; edvacc_surf receives dh - dh_extr (sediment only),
-    // edvacc_extr the extrusive share (its own material in set_surface_marker below).
+    // dh_extr = h_melt*rho_f/rho_dep, added to dh so the existing chain moves the nodes and
+    // corrects elements/markers. hmelt_extr is overwritten with dh_extr here and zeroed after
+    // the facet loop; edvacc_surf receives dh - dh_extr (sediment only), edvacc_extr the
+    // extrusive share (its own material in set_surface_marker below), erosion netted from it first.
     // (non-const locals: g++ 8 rejects a const in shared(); the acc kernels take them firstprivate)
     bool extrude = param.bc.surface_extrusion;
     int mat_x = extrusive_material(param);
@@ -2650,13 +2664,12 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
     double depo = 0.;   // extrusive solid volume added this step (ledger)
 
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var, coord, extrude, depo)
+    #pragma omp parallel default(none) \
+        shared(var, coord, extrude, depo)
 #endif
     {
-        // The NMD drift reads GEOMETRY (d = ln(V/V_ref) - Pi[..]), so dh must not enter it:
-        // V_ref absorbs the dh step, the volume_old idiom. Priced, the corner dh fed back
-        // through the diffusion stencil (26 m in 12 kyr, e-fold ~1 kyr). Options 11/101 move
-        // coord upstream of this bracket and stay priced.
+        // NMD V_ref absorbs the dh step, the volume_old idiom (the rule: the drift block in
+        // dynearthsol.cxx). Options 11/101 move coord upstream of this bracket and stay priced.
 #ifndef ACC
         #pragma omp for
 #endif
@@ -2713,7 +2726,17 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
             (*var.surfinfo.edvacc_surf)[i] += (dh_e - dh_x) * base / NDIMS;
             if (extrude) {
                 const double dV = dh_x * base / NDIMS;
-                (*var.surfinfo.edvacc_extr)[i] += dV;
+                double& acc_x = (*var.surfinfo.edvacc_extr)[i];
+                double& acc_s = (*var.surfinfo.edvacc_surf)[i];
+                acc_x += dV;
+                // Erosion (acc_s < 0) removes the fresh deposit first, so markers follow the facet's
+                // NET growth as sediment's do. Gross booking compounds through set_surface_marker's
+                // V/n: where erosion keeps V from growing, n/V grows exponentially.
+                if (acc_s < 0.) {
+                    const double t = std::min(acc_x, -acc_s);
+                    acc_x -= t;
+                    acc_s += t;
+                }
                 depo += dV;
                 // An element can own TWO top facets (a spike in 2D, two BOUNDZ1 faces in 3D), so
                 // sum atomically and do the per-element work once, below.
@@ -2787,7 +2810,10 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
                              var.steps % param.mesh.quality_check_step_interval == 0;
     // Without a surface process no top node moves and the correction changes nothing, but on a
     // marker step it puts the volume at the present coordinates in volume for the marker updates.
-    const bool correct = topography_active || marker_step;
+    // Compaction flow books the melt change of the top elements (correct_surface_element) in
+    // each step.
+    const bool correct = topography_active || marker_step ||
+                         param.control.is_compaction_flow();
     if (correct) save_surface_element_volumes(var, *var.volume_old);
     update_surface_topography(param, var, coord, surfinfo);
 
@@ -2796,14 +2822,11 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     int mat_x = extrusive_material(param);
 
     if (extrude) {
-        // ONE pass per top element (var.etmp holds its deposit volume, summed atomically above):
-        //  phi -- the deposit is melt-free, so phi*(V - dV)/V keeps the element's melt VOLUME.
-        //         Scaling by correct_surface_element's rdv instead would divide out the step's whole
-        //         mechanical volume change: an unbooked melt sink on every growing top element.
-        //  heat -- the erupted mass releases mat.extrusion_latent_heat and equilibrates from
-        //         mat.extrusion_temperature to the element's own T. etmp is left holding that
-        //         element's per-node energy share for the nodal gather below. Both terms are
-        //         identically 0 at the defaults (latent 0, temperature < 0 = arrives at the host T).
+        // ONE pass per top element (var.etmp holds its deposit volume, summed atomically above;
+        // correct_surface_element, below, makes the deposit melt-free): the erupted mass releases
+        // mat.extrusion_latent_heat and equilibrates from mat.extrusion_temperature to the
+        // element's own T. etmp is left holding that element's per-node energy share for the
+        // nodal gather below. Identically 0 at the defaults (latent 0, temperature < 0 = host T).
         double t_dep = param.mat.extrusion_temperature;
         double lat   = param.mat.extrusion_latent_heat;
         double rho_x = param.mat.rho0[mat_x];
@@ -2823,20 +2846,14 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
             const int e = (*var.top_elems)[i];
             const double dV = (*var.etmp)[e];
             (*var.etmp)[e] = 0.;              // reused below as the per-node energy share
-            if (dV <= 0.) continue;
-            const double V = compute_volume(var.coord->view_const((*var.connectivity)[e]));
-            // The deposit is melt-free, so phi loses the deposit's share of the element. dV >= V
-            // needs a deposit thicker than the element's own height; the limit is phi -> 0, and
-            // leaving phi untouched there inflated the melt volume with no ledger slot.
-            (*var.porosity)[e] *= std::max(0., (V - dV) / V);
-            if (!thermal) continue;
+            if (dV <= 0. || !thermal) continue;
             ConstConnAccessor conn = (*var.connectivity)[e];
             // Te is the mean over the nodes the energy is DELIVERED to, not over all of them.
-            // Averaging the pinned nodes in too made the source non-saturating: with 2 of 3 nodes
-            // held at bc.surface_temperature the sensible term vanished only at
-            // T_free = 3*t_dep - 2*T_s (4473 K for 1673 against 273), so the deposit kept
-            // injecting at full strength however hot the receiving node got -- a max-principle
-            // violation. Referencing the receiving nodes makes it vanish at t_dep.
+            // Averaging the pinned nodes in too makes the source non-saturating: with 2 of 3 nodes
+            // held at bc.surface_temperature the sensible term vanishes only at
+            // T_free = 3*t_dep - 2*T_s, so the deposit keeps injecting however hot the receiving
+            // node gets -- a max-principle violation. Referencing the receiving nodes makes it
+            // vanish at t_dep.
             double Te = 0.;
             int m = 0;
             for (int j=0;j<NODES_PER_ELEM;j++) {

@@ -1766,6 +1766,8 @@ struct Variables {
     int_pair_vec *contact = nullptr; // contact elements for each element
     double_vec *ctmp = nullptr; // temporary array for contact elements
 
+    // volume/volume_old - 1 is the last move's MECHANICAL volume increment: a top element's
+    // volume_old carries its previous volume through the surface move (surface_processes)
     double_vec *volume = nullptr, *volume_old = nullptr, *volume_n = nullptr;
     // Element centroid coordinates (nelem x NDIMS). Updated ONCE per time step by
     // update_elem_centroid() at the very beginning of the main loop (and after remeshing),
@@ -1833,7 +1835,8 @@ struct Variables {
     // mat.porosity_background_relax surface sponge), so these indices sit two lower than in any log or
     // comment written before those removals; the freed room is reused at the END by slot [8].
     //   [0] porosity clamps at porosity_min/max (transport stage)
-    //   [1] bottom-reservoir phi pin (fix_bottom_porosity; negative when the reservoir feeds melt)
+    //   [1] bottom-reservoir phi pin (fix_bottom_porosity; negative when the reservoir feeds melt), and
+    //       the remesh base re-seat (options 1/11/13): material refilled from below the restored base
     //   [2] net transport outflux dt*sum(divq*vol): melt leaving through the domain boundary --
     //       dominated by the top one-way Darcy valve passing the background segregation flux
     //       (~w0*phi0 per unit width from t=0); also carries the imposed reservoir base influx

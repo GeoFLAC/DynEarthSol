@@ -1879,7 +1879,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // (STAGE 3, default OFF) is the only survivor of that family, and it INHERITS their failure
     // modes rather than escaping them: holding the band flat is itself a one-cell step at the
     // band's inner edge (the sponge at least tapered), under bc.surface_extrusion it
-    // re-manufactures the melt the melt-free deposit's (V-dV)/V dilution removed, and a pin target
+    // re-manufactures the melt the melt-free deposit's dilution removed, and a pin target
     // at or below the element's threshold (cf_phi_c_eff) gives k = 0 and seals the surface
     // valve. It is a boundary condition someone opts into, not a default correction -- read the
     // melt_pinned_top ledger column, not the flag, and do not make any of this unconditional again.
@@ -2087,12 +2087,13 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // led_total = sum(phi*vol) also changes by sum(phi*dvol) when the matrix compacts or
     // dilates -- the term the stiff-matrix transport Dphi/Dt = -div(q) deliberately drops
     // (STAGE 1 header). In quiet runs it is hourglass noise, but under vigorous drainage the
-    // matrix compacts by ~the erupted melt volume and the closure ledger drifts by
-    // ~phi*dV/M0 (measured -1.8% on the R=50 chimney, 84% of it this term -- C4 audit,
-    // 2026-07-29). Attribute it to budget slot 4 with the REMOVED-sign convention so the
-    // closure gate stays meaningful in vigorous regimes. Bookkeeping only -- phi is NOT
-    // modified. Note remesh steps rebuild volume/volume_old, so the tick across a remesh is
-    // meaningless there (remap already breaks exact closure across remeshes).
+    // matrix compacts by ~the erupted melt volume and the closure ledger drifts by ~phi*dV/M0
+    // (-1.8% on the R=50 chimney, most of it this term). Attribute it to ledger slot LED_VOLADV
+    // with the REMOVED-sign convention so the closure gate stays meaningful in vigorous regimes.
+    // Bookkeeping only -- phi is NOT modified. Remesh steps rebuild volume/volume_old, so the tick
+    // across a remesh is meaningless (remap already breaks exact closure; remesh books the base
+    // re-seat in LED_PINNED). Top elements are skipped: correct_surface_element books their whole
+    // change in the step of the move.
     {
         double voladv = 0.0;
         #ifndef ACC
@@ -2100,7 +2101,8 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         #endif
         #pragma acc parallel loop gang vector reduction(+:voladv) async
         for (int e = 0; e < var.nelem; ++e)
-            voladv -= porosity[e] * ((*var.volume)[e] - (*var.volume_old)[e]);
+            if (!(*var.is_top_elem)[e])
+                voladv -= porosity[e] * ((*var.volume)[e] - (*var.volume_old)[e]);
         #pragma acc wait   // reduction result is read on the host next
         budget[LED_VOLADV] += voladv;
     }

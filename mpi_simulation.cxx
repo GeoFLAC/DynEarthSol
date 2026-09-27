@@ -1485,6 +1485,7 @@ struct MpiSimulation::Impl {
                 if (param.mesh.remeshing_option == 13) gather_strip_coordinates();
             }
             correct_surface();
+            restore_top_volumes(var, *var.volume);
             break;
         case MpiOp::Surface: {
             // Between mesh checks, diffusion and deposition touch only the top strip.

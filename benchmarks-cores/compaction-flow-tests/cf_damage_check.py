@@ -14,12 +14,15 @@ phi_ce = phi_c - (phi_c - phi_cd) D. At the last frame:
         measured 34);
     the KERNEL used D:      >= DES_MIN_FLUX_SUB nodes whose whole support has phi <= phi_c carry
         Darcy flux, which the intact threshold makes exactly 0 (measured 30 of 41, 0 of 41 off);
-    the base inflow follows D: |d melt_pinned| <= DES_PIN_RATIO * |d melt_outflux_raw| (default 3;
-        measured 0.84, 1.00 with damage off, 21.6 when the inflow kept the intact threshold);
+    the base inflow follows D: |d led_pinned_base| <= DES_PIN_RATIO * |d led_outflux_raw| (default 6;
+        measured 2.64 -- 0.81 before led_pinned_base also booked the remesh base re-seat, ~2.3x the pin's
+        own inflow here -- and 21.6 when the inflow kept the intact threshold);
     the case remeshed:      the frame-1 and last-frame connectivities differ;
     the routed clip stays conservative: |d led_clip| <= DES_CLIP_TOL * led_total (default 1e-12,
         the route-clip check's; measured 5e-22).
-Ledger closure is NOT checked: it fails at ~1e-4 on this extending case with damage off too.
+Ledger closure is NOT checked: each of the 29 forced remeshes moves +-5..174 m^2 through the
+nearest-neighbour remap of phi, netting +2.3e-4 of led_total (9.9e-4 before the base re-seat,
+~77 % of that net, was booked in led_pinned_base).
 
 Run from the DynEarthSol/ root with a python carrying h5py+numpy:
     DES_MODEL_PATH=benchmarks-cores/cf-damage-tiny-test python benchmarks-cores/compaction-flow-tests/cf_damage_check.py
@@ -41,7 +44,7 @@ EPS_D = float(os.environ.get('DES_EPS_D', '2e-4'))
 MIN_OPEN = int(os.environ.get('DES_MIN_OPEN', '3'))
 MIN_HEALED = int(os.environ.get('DES_MIN_HEALED', '3'))
 MIN_FLUX_SUB = int(os.environ.get('DES_MIN_FLUX_SUB', '3'))
-PIN_RATIO = float(os.environ.get('DES_PIN_RATIO', '3'))
+PIN_RATIO = float(os.environ.get('DES_PIN_RATIO', '6'))
 TOP = 32      # BOUNDZ1 bit of bcflag (constants.hpp)
 CLIP_TOL = float(os.environ.get('DES_CLIP_TOL', '1e-12'))
 BOUND_TOL = 1e-12

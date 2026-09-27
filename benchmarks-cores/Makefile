@@ -272,8 +272,8 @@ fresh-restart-cmp:
 #  17. Facet gate + extrusion (test-cf-facet-extrude-tiny): extrude-tiny with the flag, phi_c above
 #      the background and a blob erupting through it, so gated top elements flank the vent. The
 #      deposit must equal the transport's top outflux to 1e-8, with gated top facets carrying upward
-#      raw flux sampled (top_teeth); its flag-off twin misses the identity by ~1e-4. The case
-#      remeshes, so the ledger closes to ~2e-5 in both arms (closure tolerance 1e-4).
+#      raw flux sampled (top_teeth); its flag-off twin misses the identity by ~1e-4. The ledger
+#      closes to ~1.5e-8, 65x inside the checker's default tolerance (1e-6).
 #  18. Facet gate + damage (test-cf-facet-damage-tiny): damage-tiny + the flag, where damage
 #      lowers the gate floor to phi_ce and damaged crust exports. Compaction-flow-tests/cf_damage_check.py as for 15:
 #      under the gate the facet rules are conservative in the domain, so led_clip stays 0. Every
@@ -289,6 +289,16 @@ fresh-restart-cmp:
 #      facet rule plus the phi_max clamp, so DES_CLAMP_SIDE=max: the clamp may remove what transport
 #      pushes past phi_max (158 m^2 on the Mac mesh), the net led_clamped must not go negative, and
 #      no gated element may lose melt (dilatancy off). The pin guards the ceiling path.
+#  21. Extrusion under erosion (test-cf-extrude-erode-tiny): a sustained source feeds one vent
+#      that 10x surface diffusion erodes ~as fast as lava lands (the c22pwsrc0r50v025 condition).
+#      compaction-flow-tests/cf_extrude_erode_check.py: deposited markers track the deposit (0.94 of its volume at the
+#      initial density; 1.82 when the extrusive balance booked the gross deposit), the vent does
+#      not densify (1.09x vs 1.84x) and the ledger closes at every frame (worst -5.9e-7; -1.46e-3
+#      with the per-deposit (V-dV)/V dilution). Erosion here takes melt with the solid (booked).
+#      Nodal-flux path, no facet gate; its fresh-restart-cmp restarts at 4 kyr.
+#  22. Top-row mean stress (test-top-mean-stress-tiny, no compaction flow): uniform elastic shortening of a
+#      free-topped box without gravity. Compaction-flow-tests/top_mean_stress_check.py: the top row carries the interior's
+#      sxx (ratio 0.9998); it froze at +0.008 vs -98.2 MPa while correct_surface_element zeroed dv.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:
@@ -321,6 +331,10 @@ cf-t0-run:
 		orig-compaction-flow-tests/test-cf-extrude-therm-tiny-frc.cfg/cf-extrude-therm-test.compaction \
 		cf-extrude-therm-test.compaction
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-2mat-tiny.cfg FRAME=6
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-extrude-erode-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_extrude_erode_check.py
+	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-advonly-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-route-tiny-test DES_JSON=1 \
@@ -335,7 +349,7 @@ cf-t0-run:
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
-	cd .. && DES_MODE=extrude DES_PHI_C=0.035 DES_CLOSE_TOL=1e-4 DES_JSON=1 \
+	cd .. && DES_MODE=extrude DES_PHI_C=0.035 DES_JSON=1 \
 		DES_MODEL_PATH=benchmarks-cores/cf-facet-extrude-tiny-test \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
@@ -349,13 +363,17 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-ceiling-tiny.cfg FRAME=2
 	cd .. && DES_MODE=clamp DES_CLAMP_SIDE=max DES_PHI_MAX=0.0905 DES_MODEL_PATH=benchmarks-cores/cf-facet-ceiling-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
+	${MAKE} cmp CASE=compaction-flow-tests/test-top-mean-stress-tiny.cfg
+	cd .. && DES_MODEL_PATH=benchmarks-cores/top-mean-stress-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/top_mean_stress_check.py
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 
 # Facet gate in 3-D (control.compaction_facet_gate): not in cf-t0, which runs 2-D only. Needs dynearthsol3d;
 # pin once with 'make set CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3'. The checker must also FAIL on
 # the same cfg with the flag off (the soft trap), which is how its teeth were verified. The 3-D
-# ledger closes to ~2e-6 with the flag off too, hence the closure tolerance.
+# ledger closed to ~2e-6 with the flag off too, hence the closure tolerance (measured before the top
+# elements' led_voladv share was booked; not re-measured).
 cf-facet-3d:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3
 	cd .. && DES_PHI_C=0.04 DES_CLOSE_TOL=1e-5 DES_MODEL_PATH=benchmarks-cores/cf-facet-3d-tiny-test DES_JSON=1 \

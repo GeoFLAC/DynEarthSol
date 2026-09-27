@@ -358,23 +358,20 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 }
 
 // Compaction-flow budget/diagnostics: one line per output frame -> modelname.compaction.
-// Columns: frame, step, time, dt, nsub, melt_total (sum phi*vol), melt_clamped, melt_pinned,
-// melt_outflux (cumulative melt volume removed by the porosity clamps, the bottom-phi pin, and net
-// transport outflux respectively; var.cf_budget[0..2]),
+// Columns: frame, step, time, dt, nsub, led_total (sum phi*vol), led_clamped, led_pinned_base,
+// led_outflux (cumulative melt volume removed by the porosity clamps, the bottom-phi pin plus the
+// remesh base re-seat (remeshing.cxx base_reseat_melt; material refilled from below the restored
+// base), and net transport outflux respectively; var.cf_budget[0..2]),
 // melt_plastic (cumulative melt CREATED (negative, removed-sign convention) by the plastic
 // dilatancy source under mat.dilatancy_porosity_coeff, Stage C3; var.cf_budget[3]),
 // led_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
 // matrix compaction/dilation that the stiff-matrix transport drops -- attribution only, no
-// phi change; dominates closure in vigorous-drain regimes; var.cf_budget[4]),
-// (two columns have been REMOVED from the front of this row -- melt_drained with the
-// bc.surface_drain_efficiency eruption drain, then melt_bandrelax with the mat.porosity_background_relax sponge --
-// so every budget index here sits two below any pre-removal log or comment. The width happens to
-// be 47 both before and after the second removal, because melt_pinned_top was appended in the
-// same change: the analysis reader therefore reads the '#' header when a log has one and only falls
-// back to the column count when it does not), phi_min/max,
-// pf_min/max [Pa], |P_c|_max [Pa], |div q|_max [1/s],
-// |v_d|_max [m/s], then LIMITER-SATURATION counts (elements currently AT each limiter):
-// n_phi_bound (phi at porosity_min/max), n_dvf_sat (|div(q)*dt| >= compaction_eigenstrain_max, the eigenstrain-
+// phi change; dominates closure in vigorous-drain regimes; var.cf_budget[LED_VOLADV]. Its top-element
+// share, booked in correct_surface_element, also carries their constant-phi surface moves: every one
+// without extrusion, the shrinking ones with it), st_phi_min/max,
+// st_pf_min/max [Pa], st_pc_absmax [Pa], st_divq_absmax [1/s],
+// st_vd_absmax [m/s], then LIMITER-SATURATION counts (elements currently AT each limiter):
+// lim_phi_bound (phi at porosity_min/max), lim_dvf_sat (|div(q)*dt| >= compaction_eigenstrain_max, the eigenstrain-
 // clamp threshold; counted over ALL elements, whereas the clamp itself is applied off the top row),
 // lim_pc_sat (|P_c| at the compaction_pc_limit_ratio clamp), lim_hf_cap (pf at the hydrofracture cap;
 // plastic rheologies only), lim_bulk_yield (elements the bulk yield surface clamped in the last
