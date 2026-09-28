@@ -2246,16 +2246,13 @@ static void declare_parameters(opt::Registry &cfg,
          "25.\n")
 
         // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3)
-        ("mat.cavitation", opt::value<bool>(&p.mat.cavitation)->default_value(false),
-         "Compaction-flow cavitation floor: the pore fluid pressure cannot fall below mat.fluid_pressure_floor "
-         "(its vapour pressure). The pore volume the liquid cannot fill is booked as VAPOUR "
-         "porosity (save-frame field 'vapour porosity', .compaction columns n_cavit / vap_total) and must "
-         "close before pf rises off the floor again. P_e is untouched: the total pressure follows "
-         "the fluid down to the floor and the momentum balance reloads the frame over later steps "
-         "(the drained limit, reached by strain). Without it a sealed element "
-         "(phi <= percolation_threshold, k = 0) that dilates under doming reaches pf = -1/(phi*beta_f) "
-         "x strain, measured -45 MPa (Neuzil & Pollock 1983 unloading underpressure; real fluids "
-         "vaporise near 0, Brantut 2020). Default off (bit-exact).\n")
+        ("mat.cavitation", opt::value<bool>(&p.mat.cavitation)->default_value(true),
+         "Compaction-flow cavitation floor: pf cannot fall below mat.fluid_pressure_floor (the vapour "
+         "pressure); the unfilled pore volume is booked as vapour porosity ('vapour porosity', "
+         ".compaction lim_cavit / st_vap_total) and must close before pf rises. Without it a sealed "
+         "dilating element reaches pf = -1/(phi*beta_f) x strain (Neuzil & Pollock 1983; real "
+         "fluids vaporise near 0, Brantut 2020). Default yes; left at the default it is off for "
+         "gravity-free runs, control.compaction_pair_fs_form and runs without compaction flow.\n")
         ("mat.fluid_pressure_floor", opt::value<double>(&p.mat.fluid_pressure_floor)->default_value(0.0),
          "Cavitation floor [Pa] for mat.cavitation: the fluid vapour pressure (0 for silicate "
          "melt; ~2e3 for water at 20 C).\n")
@@ -3971,6 +3968,17 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 std::cerr << "Note: control.compaction_facet_gate is on by default (percolation_threshold > 0). "
                           << "Runs of this cfg on binaries from before the default changed used the "
                           << "routed clip: set it to no to reproduce them.\n";
+        }
+        // The vapour floor is an ABSOLUTE-pressure law: under gravity pf carries the lithostat and a
+        // liquid cannot hold tension (freezing shrinkage detonates the pair without it). Gravity-free
+        // benchmarks read pf as a perturbation from 0, and the fs form has no void conversion.
+        if ( vm.defaulted("mat.cavitation") ) {
+            p.mat.cavitation = p.control.is_compaction_flow() && p.control.gravity > 0.0
+                                   && !p.control.compaction_pair_fs_form;
+            if ( p.mat.cavitation )
+                std::cerr << "Note: mat.cavitation is on by default (compaction flow under gravity). "
+                          << "Runs of this cfg on binaries from before the default changed had no vapour "
+                          << "floor: set it to no to reproduce them.\n";
         }
 
         if ( p.control.is_compaction_flow() ) {

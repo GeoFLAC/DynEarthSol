@@ -1139,10 +1139,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                         (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
                 }
             }
-            // Cavitation void porosity: persistent state; older saves (or flag-off frames)
-            // restart it from zero.
-            if (param.mat.cavitation && bin.has_array("vapour porosity"))
-                bin.read_array(*var.cf_phi_vap, "vapour porosity");
+            // Cavitation void porosity: persistent state. A frame without it (the floor was off) starts
+            // the floor here, with no void, which a run that had it all along would not.
+            if (param.mat.cavitation) {
+                if (bin.has_array("vapour porosity"))
+                    bin.read_array(*var.cf_phi_vap, "vapour porosity");
+                else
+                    std::cerr << "Warning: the restart frame has no 'vapour porosity'; "
+                              << "mat.cavitation starts its floor here with no void.\n";
+            }
             // Plastic damage: persistent state. A frame without it (damage was off) starts the
             // damage history here, which a run that carried D all along would not.
             if (param.mat.damage_strain_scale > 0.0) {

@@ -1040,7 +1040,8 @@ struct Mat {
     // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3).
     // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
     bool cavitation;                // pore fluid cavitates: pf >= fluid_pressure_floor, the pore volume the
-                                    // fluid cannot fill is booked as vapour porosity var.cf_phi_vap
+                                    // fluid cannot fill is booked as vapour porosity var.cf_phi_vap;
+                                    // default on; a defaulted flag is resolved in validate_parameters
     double fluid_pressure_floor;    // cavitation floor [Pa] (fluid vapour pressure; default 0)
     double damage_strain_scale;     // plastic-damage strain scale eps_D (0 = off): the healing field
                                     // var.cf_damage lowers phi_c in transport (cf_phi_c_eff)

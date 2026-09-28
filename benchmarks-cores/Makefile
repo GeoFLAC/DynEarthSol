@@ -234,9 +234,10 @@ restart-cmp:
 #   7. Reservoir base inflow (test-cf-basefeed-tiny): the ONLY case with
 #      fix_bottom_porosity = yes. That branch evaluates the permeability law on its own
 #      line, so before this case a change to it passed the whole gate unseen.
-#   8. Cavitation floor (test-cf-cavit-tiny): kitchen sink + mat.cavitation with the
-#      floor set above the shallow pf so the clamp/void/writeback path fires; its
-#      restart check proves the 'vapour porosity' state is checkpointed.
+#   8. Cavitation floor (test-cf-cavit-tiny, -cavit-legacy-tiny): kitchen sink + mat.cavitation with
+#      the floor set above the shallow pf so the clamp/void/writeback path fires; its
+#      restart check proves the 'vapour porosity' state is checkpointed. The legacy twin runs
+#      the pair off with the flag at its default (on under gravity): the non-pair branch binds.
 #   9. Surface extrusion (test-cf-extrude-tiny): visco-tiny + bc.surface_extrusion --
 #      erupted melt becomes a surface deposit (node uplift, edvacc_extr, extrusive markers);
 #      its restart check covers the 'dv surface extr' checkpoint.
@@ -336,8 +337,8 @@ restart-cmp:
 #      porosity_max = 0.1 and stops at melt_porosity_ceiling = 0.2 (Katz phi_eq ~0.3) without deleting melt;
 #      heat_rock == L rho_s melt_rock. With fluid_source.has_freezing = no (-rockfreeze-off-tiny) the
 #      same column keeps phi 0.03 and melt_rock stays 0. The pair
-#      arm needs mat.cavitation: without it the suction of melt freezing in the rigid cold frame
-#      detonates the pair.
+#      arm relies on the default mat.cavitation (on under gravity): without it the suction of melt
+#      freezing in the rigid cold frame detonates the pair.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:

@@ -8308,6 +8308,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         for (int ti = 0; ti < var.ntop_elems; ++ti) {
             (*var.divq)[(*var.top_elems)[ti]] = 0.0;
             (*var.compaction)[(*var.top_elems)[ti]] = 0.0;
+            (*var.cf_phi_vap)[(*var.top_elems)[ti]] = 0.0;   // the top row never cavitates: a remapped void would never close
         }
         // (3) Solid-velocity BC: every step ends with apply_vbcs(vel_s). The next step's
         // update_strain_rate reads the interpolated vel_s at the top of the loop, before any vbcs, so
