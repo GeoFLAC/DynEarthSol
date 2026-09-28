@@ -31,6 +31,8 @@
 #   fresh-restart-cmp Full determinism check: fresh run → checkpoint → restart → diff.
 #                     Requires is_restarting / restarting_from_frame /
 #                     restarting_from_modelname to be present in CASE.
+#   restart-cmp       The same check on the output a 'make cmp' of CASE just left here, so the
+#                     fresh run is not repeated (CASE must start fresh).
 #   store             Move current output into orig-<CASE>/ (called by 'set').
 #   pins              Which build made each pin, from the .manifest in every orig-<CASE>/
 #                     (rev, vs-HEAD, state_time, threads, end_time); PIN=<substring> filters.
@@ -202,11 +204,28 @@ fresh-restart-cmp:
 	${MAKE} CASE=${FRC_CASE}
 	rm -f ${FRC_CASE}
 
+# The same check on the output 'make cmp CASE=<same>' just left here (cmp's .info copy names the case):
+# it moves to orig-<FRC_CASE>/ and the restart from its checkpoint is compared there, with no second
+# fresh run. Valid only when CASE starts fresh, which is what the fresh run of fresh-restart-cmp forces.
+CMP_INFO = $(wildcard ${MODELNAME}.*.${CASENAME}.${OMP}.info)
+restart-cmp:
+	$(if $(strip $(IS_RESTART_EXISTS)),,$(error Error: 'sim.is_restarting' does not exist in ${CASE}...))
+	$(if $(strip $(RESTART_FRAME)),,$(error Error: 'sim.restarting_from_frame' is not set in ${CASE}...))
+	$(if $(strip $(MODELNAME_EXISTS)),,$(error Error: 'sim.restarting_from_modelname' does not exist in ${CASE}...))
+	$(if $(filter yes,$(IS_RESTARTING)),$(error Error: restart-cmp reuses a fresh run, but ${CASE} has is_restarting = yes; use fresh-restart-cmp))
+	$(if $(strip $(CMP_INFO)),,$(error Error: no output of 'make cmp CASE=${CASE}' here; run it first or use fresh-restart-cmp))
+	@sed 's|^[[:space:]\#]*is_restarting[[:space:]]*=.*|is_restarting = yes|' ${CASE} > ${FRC_CASE}
+	@sed 's|^[[:space:]\#]*restarting_from_modelname[[:space:]]*=.*|restarting_from_modelname = orig-${FRC_CASE}/${MODELNAME}|' ${FRC_CASE} > ${FRC_CASE}.tmp
+	@mv ${FRC_CASE}.tmp ${FRC_CASE}
+	${MAKE} store CASE=${FRC_CASE}
+	${MAKE} CASE=${FRC_CASE}
+	rm -f ${FRC_CASE}
+
 # Compaction flow T0 regression gate (run before every commit touching compaction_flow/rheology/fields):
 #   1. flag-off bit-identity      (non-compaction-flow cfg must be untouched by compaction flow-gated code)
 #   2. Compaction-flow snapshot regression    (validated viscous solitary-wave family, tiny)
 #   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits (legacy; ~4.4 digits at the compaction_solid_vel_state default))
-#   4. restart determinism        (fresh -> checkpoint -> restart -> bit-identical)
+#   4. restart determinism        (the case run -> checkpoint -> restart -> bit-identical)
 #   5. coverage pins (run-3 Stage 0): fixed-stress, undrained, and the pair kitchen sink
 #      (bulk_yield + decompaction + dilatancy) -- the knobs the Tier-1/2 remediation
 #      changed with zero gate coverage. Field-compare pins also freeze dt/nsub implicitly
@@ -217,16 +236,16 @@ fresh-restart-cmp:
 #      line, so before this case a change to it passed the whole gate unseen.
 #   8. Cavitation floor (test-cf-cavit-tiny): kitchen sink + mat.cavitation with the
 #      floor set above the shallow pf so the clamp/void/writeback path fires; its
-#      fresh-restart-cmp proves the 'vapour porosity' state is checkpointed.
+#      restart check proves the 'vapour porosity' state is checkpointed.
 #   9. Surface extrusion (test-cf-extrude-tiny): visco-tiny + bc.surface_extrusion --
 #      erupted melt becomes a surface deposit (node uplift, edvacc_extr, extrusive markers);
-#      its fresh-restart-cmp covers the 'dv surface extr' checkpoint.
+#      its restart check covers the 'dv surface extr' checkpoint.
 #  10. Extrusion HEAT + SPREADING (test-cf-extrude-therm-tiny): the same case with
 #      mat.extrusion_latent_heat, mat.extrusion_temperature and mat.extrusion_spread armed --
 #      the parent case pins the inert defaults of all three, so both branches are covered.
 #      Energy closure is checked by analysis/examples/167 against a disarmed twin; the
 #      spreading operator's volume conservation by analysis/examples/168; the gather's
-#      normalization by analysis/examples/172. Its fresh-restart-cmp covers the temperature
+#      normalization by analysis/examples/172. Its restart check covers the temperature
 #      field resuming under armed heat terms, and compaction-flow-tests/cf_extr_restart_check.py covers the three
 #      checkpointed LEDGER scalars, which compare.py cannot see: they are accumulators with no
 #      feedback into any field, so losing their restart read leaves every field bit-exact.
@@ -264,16 +283,16 @@ fresh-restart-cmp:
 #      case that arms damage. Compaction-flow-tests/cf_damage_check.py checks D against its growth law, healing, opened
 #      sub-threshold elements, Darcy flux where the intact threshold allows none (proof the kernels
 #      read D), the base inflow following D (the pin/outflux ratio was 21.6 while it did not), a
-#      remesh, and melt_clip at round-off; its fresh-restart-cmp covers 'damage'.
+#      remesh, and led_clip at round-off; its restart check covers 'damage'.
 #  16. Facet gate (test-cf-facet-tiny): route-tiny + control.compaction_facet_gate. Compaction-flow-tests/cf_facet_gate_check.py
 #      requires that no sub-threshold element loses melt, that the phi_min clamp never fires and
 #      that the ledger closes; on route-tiny's own (flag-off) output the same check fails (the soft
-#      trap). Its fresh-restart-cmp covers the facet table rebuilt at restart.
+#      trap). Its restart check covers the facet table rebuilt at restart.
 #  17. Facet gate + extrusion (test-cf-facet-extrude-tiny): extrude-tiny with the flag, phi_c above
 #      the background and a blob erupting through it, so gated top elements flank the vent. The
 #      deposit must equal the transport's top outflux to 1e-8, with gated top facets carrying upward
 #      raw flux sampled (top_teeth); its flag-off twin misses the identity by ~1e-4. The ledger
-#      closes to ~1.5e-8, 65x inside the checker's default tolerance (1e-6).
+#      closes to ~1.9e-8, 50x inside the checker's default tolerance (1e-6).
 #  18. Facet gate + damage (test-cf-facet-damage-tiny): damage-tiny + the flag, where damage
 #      lowers the gate floor to phi_ce and damaged crust exports. Compaction-flow-tests/cf_damage_check.py as for 15:
 #      under the gate the facet rules are conservative in the domain, so led_clip stays 0. Every
@@ -295,7 +314,7 @@ fresh-restart-cmp:
 #      initial density; 1.82 when the extrusive balance booked the gross deposit), the vent does
 #      not densify (1.09x vs 1.84x) and the ledger closes at every frame (worst -5.9e-7; -1.46e-3
 #      with the per-deposit (V-dV)/V dilution). Erosion here takes melt with the solid (booked).
-#      Nodal-flux path, no facet gate; its fresh-restart-cmp restarts at 4 kyr.
+#      Nodal-flux path, no facet gate; its restart check restarts at 4 kyr.
 #  22. Top-row mean stress (test-top-mean-stress-tiny, no compaction flow): uniform elastic shortening of a
 #      free-topped box without gravity. Compaction-flow-tests/top_mean_stress_check.py: the top row carries the interior's
 #      sxx (ratio 0.9998); it froze at +0.008 vs -98.2 MPa while correct_surface_element zeroed dv.
@@ -322,11 +341,13 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-basefeed-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-toppin-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-therm-tiny.cfg FRAME=6
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-extrude-therm-tiny.cfg FRAME=6
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-extrude-therm-tiny.cfg FRAME=6
 	${PYTHON} ./compaction-flow-tests/cf_extr_restart_check.py \
 		orig-compaction-flow-tests/test-cf-extrude-therm-tiny-frc.cfg/cf-extrude-therm-test.compaction \
 		cf-extrude-therm-test.compaction
@@ -334,29 +355,29 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-extrude-erode-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_extrude_erode_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-advonly-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-route-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_route_clip_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-damage-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
 	cd .. && DES_MODE=extrude DES_PHI_C=0.035 DES_JSON=1 \
 		DES_MODEL_PATH=benchmarks-cores/cf-facet-extrude-tiny-test \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-damage-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-limiter-tiny.cfg FRAME=2
 	cd .. && DES_MODE=clamp DES_CLAMP_TOL=2e-7 DES_MODEL_PATH=benchmarks-cores/cf-facet-limiter-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
@@ -378,7 +399,7 @@ cf-facet-3d:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3
 	cd .. && DES_PHI_C=0.04 DES_CLOSE_TOL=1e-5 DES_MODEL_PATH=benchmarks-cores/cf-facet-3d-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
-	${MAKE} fresh-restart-cmp CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-3d-tiny.cfg NDIMS=3
 
 # Skempton undrained-response check (Tier-2 plan section 2b): B discriminates the three
 # pair states in one number -- 0 (conjugate exchange missing), 0.526 (old storage), 0.909
@@ -387,8 +408,8 @@ cf-facet-3d:
 # alpha = 1 Gassmann value via benchmarks-cores/compaction-flow-tests/cf_skempton_probe.py (DES_GATE=1).
 cf-skem:
 	rm -f cf-skem-pair.* cf-skem-legacy.*
-	OMP_NUM_THREADS=6 ../dynearthsol2d compaction-flow-tests/cf-skem-pair.cfg
-	OMP_NUM_THREADS=6 ../dynearthsol2d benchmark-tier1-review/cf-skem-legacy.cfg
+	OMP_NUM_THREADS=6 ${EXE} compaction-flow-tests/cf-skem-pair.cfg
+	OMP_NUM_THREADS=6 ${EXE} benchmark-tier1-review/cf-skem-legacy.cfg
 	cd .. && DES_RUN_DIR=benchmarks-cores DES_GATE=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_skempton_probe.py
 
@@ -424,4 +445,4 @@ cmpjob:
 vtk:
 	${PYTHON} ../2vtk.py -m  ${MODELNAME}
 
-.PHONY: all set cmp store pins test job fresh-restart-cmp cf-t0 cf-skem cf-facet-3d
+.PHONY: all set cmp store pins test job fresh-restart-cmp restart-cmp cf-t0 cf-t0-run cf-skem cf-facet-3d
