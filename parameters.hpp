@@ -710,6 +710,8 @@ struct BC {
     double gaussian_end_in_yr;      // source OFF at model time t1 [yr]; default 1e30 (never)
     double melt_time_in_yr;         // control.has_rock_melting: relaxation time of phi toward
                                     // the Katz equilibrium [yr] where phi_eq > phi (melting); default 1e4
+    bool has_freezing;              // subsolidus melt freezes (consolidation branch); no = melting
+                                    // only, the freezing knobs below are inert. Default yes.
     double freeze_time_in_yr;       // relaxation time where phi_eq < phi (freezing/consolidation)
                                     // [yr]; <= 0 (default) = same as melt_time_in_yr
     double melt_porosity_floor;     // subsolidus consolidation stops at this porosity (freezing

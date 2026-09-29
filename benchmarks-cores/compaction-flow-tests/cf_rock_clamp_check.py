@@ -12,7 +12,9 @@ Rock melting and freezing move phi through the porosity update, but the clamp to
     exceeds the transport ceiling porosity_max = 0.1 and the phase-change ceiling melt_porosity_ceiling =
     0.2. Melting must carry every element past 0.1 to min(phi_eq, 0.2) (phi_eq = the saved 'rock melt
     phi_eq'); a transport clamp holds it AT 0.1 and deletes the excess.
-Both: melt_clamped (budget slot 0) stays at round-off, and heat_rock == L*rho_s*melt_rock (the
+  DES_MODE=nofreeze (test-cf-rockfreeze-off-tiny): the freeze case with fluid_source.has_freezing = no. The
+    column keeps phi 0.03 (drift = the immobile melt's transport, ~1e-7) and led_rock stays exactly 0.
+All: led_clamped (budget slot 0) stays at round-off, and heat_rock == L*rho_s*led_rock (the
 latent heat matches the melt the phase change actually moved).
 
 Usage (from the repo root):
@@ -20,7 +22,7 @@ Usage (from the repo root):
     DES_JSON=1 python benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 
 DES_JSON=1 writes benchmarks-cores/cf_rock_clamp_check_<modelname>.json and exits 0/1.
-Param overrides (defaults = the cfg values): DES_PHI_MIN, DES_PHI_MAX, DES_PHI_CEIL, DES_L, DES_RHO.
+Param overrides (defaults = the cfg values): DES_PHI_MIN, DES_PHI_MAX, DES_PHI_CEIL, DES_PHI0, DES_L, DES_RHO.
 """
 import glob
 import json
@@ -37,6 +39,7 @@ JSON_MODE = os.environ.get('DES_JSON', '') == '1'
 PHI_MIN = float(os.environ.get('DES_PHI_MIN', '0.005'))   # mat.porosity_min of the freeze cases
 PHI_MAX = float(os.environ.get('DES_PHI_MAX', '0.1'))     # mat.porosity_max of the melt case
 PHI_CEIL = float(os.environ.get('DES_PHI_CEIL', '0.2'))   # fluid_source.melt_porosity_ceiling of the melt case
+PHI0 = float(os.environ.get('DES_PHI0', '0.03'))          # ic.porosity_blob_background of the nofreeze case
 L = float(os.environ.get('DES_L', '4e5'))                 # fluid_source.latent_heat (default)
 RHO_S = float(os.environ.get('DES_RHO', '3300'))          # rho0[mattype_ref]
 CLAMP_TOL = 1.0e-9     # |led_clamped| / melt_total(0): the transport of an immobile melt, round-off
@@ -44,6 +47,7 @@ HEAT_TOL = 1.0e-8      # relative latent-heat identity: the heat is booked at th
                        # volume, the melt at the substeps', and the mesh moves in between (measured
                        # 1.3e-9 to 3.2e-9 on these cases, before and after the clamp change)
 FREEZE_FRAC = 0.1      # freeze: max phi <= 0.1*porosity_min, 60x above the analytic 8.4e-6
+DRIFT_TOL = 1.0e-6     # nofreeze: max |phi/phi0 - 1|, transport of an immobile melt (measured 8e-8)
 EQ_FRAC = 1.0e-3       # melt: within 1e-3 of min(phi_eq, ceiling); analytic 0.85*exp(-t/(tau*M/rho_f)) = 1.75e-4 at 2 kyr
 
 
@@ -74,8 +78,11 @@ def main():
         target = np.minimum(phi_eq, PHI_CEIL)
         checks.append(('phi_under_porosity_max_rel', float(max(PHI_MAX - phi.min(), 0.0) / PHI_MAX), 0.0))
         checks.append(('phi_target_gap_rel', float(np.max(np.abs(target - phi) / target)), EQ_FRAC))
+    elif MODE == 'nofreeze':
+        checks.append(('phi_drift_rel', float(np.max(np.abs(phi / PHI0 - 1.0))), DRIFT_TOL))
+        checks.append(('melt_rock_rel', float(abs(b['led_rock'][-1]) / m0), 0.0))
     else:
-        sys.exit(f'unknown DES_MODE {MODE!r} (freeze or melt)')
+        sys.exit(f'unknown DES_MODE {MODE!r} (freeze, nofreeze or melt)')
 
     ok = True
     print(f'rock phase-change clamp check ({MODE}): {os.path.basename(files[-1])}, {phi.size} elements, '

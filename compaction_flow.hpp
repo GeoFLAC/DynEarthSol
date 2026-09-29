@@ -239,9 +239,10 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 // unit volume and time (the socket convention) as the melt mass fraction m_e relaxes toward the
 // Katz (2003) equilibrium F_e of the element's fertile rock at its reference lithostat
 // (var.ref_pressure_e, control.ref_pressure_option) and this step's temperature
-// (melting.hpp; M = mixture mass per volume). Consolidation is Gamma_v < 0, only where the
-// fertile rock is subsolidus (F = 0) and only down to fluid_source.melt_porosity_floor (a lid drained to
-// k = 0 is a dead end); melt in transit above the solidus passes. Rides the SAME two-sided socket
+// (melting.hpp; M = mixture mass per volume). Consolidation is Gamma_v < 0 (off with
+// fluid_source.has_freezing = no), only where the fertile rock is subsolidus (F = 0) and only down to
+// fluid_source.melt_porosity_floor (a lid drained to k = 0 is a dead end); melt in transit above the
+// solidus passes. Rides the SAME two-sided socket
 // as the point source above (porosity slot 9 melt_rock + the conjugate pf term). It keeps no
 // lagged state of its own (P is the step-top ref_pressure_e), so compute_dt evaluates it fresh for the
 // compaction_dphi_frac cap while the per-step cache var.rock_melt_rate feeds the pf/porosity kernels.

@@ -89,6 +89,7 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     const double F_t = std::min(F_e, volume_to_mass_fraction(param.bc.melt_porosity_ceiling, rho_s, rho_f));
     if (F_t >= m_e)   // melting: the residue is below its own equilibrium (capped at the ceiling)
         return conv * (F_t - m_e) / (param.bc.melt_time_in_yr * YEAR2SEC);
+    if (!param.bc.has_freezing) return 0.0;       // melting only: the melt never consolidates
     // Consolidation happens only where the rock is SUBSOLIDUS (fertile F = 0). Above the solidus
     // the excess over the residue's target is melt in transit, a liquid phase the residue's F_eff
     // says nothing about, and it passes: frozen, it would become enriched markers that raise the

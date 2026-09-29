@@ -334,7 +334,8 @@ restart-cmp:
 #      compaction-flow-tests/cf_rock_clamp_check.py: freezing (floor 0) takes phi through porosity_min = 0.005 to ~1e-5 with
 #      led_clamped 0, under the viscous mode and under EVP + compaction_yp_pair; melting passes
 #      porosity_max = 0.1 and stops at melt_porosity_ceiling = 0.2 (Katz phi_eq ~0.3) without deleting melt;
-#      heat_rock == L rho_s melt_rock. The pair
+#      heat_rock == L rho_s melt_rock. With fluid_source.has_freezing = no (-rockfreeze-off-tiny) the
+#      same column keeps phi 0.03 and melt_rock stays 0. The pair
 #      arm needs mat.cavitation: without it the suction of melt freezing in the rigid cold frame
 #      detonates the pair.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
@@ -419,6 +420,9 @@ cf-t0-run:
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-pair-tiny.cfg
 	cd .. && DES_MODE=freeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-pair-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
+	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-off-tiny.cfg
+	cd .. && DES_MODE=nofreeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-off-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockmelt-ceiling-tiny.cfg
 	cd .. && DES_MODE=melt DES_MODEL_PATH=benchmarks-cores/cf-rockmelt-ceiling-test DES_JSON=1 \

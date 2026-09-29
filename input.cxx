@@ -143,6 +143,11 @@ static void declare_parameters(opt::Registry &cfg,
          "stable (tau -> 0 = equilibrium melting). Size it by the source-strength rule (total "
          "production a few x the background segregation through-flux at most; 1e6 in the shipped "
          "tiny pin). The 1e4 default is a placeholder with no derivation.\n")
+        ("fluid_source.has_freezing", opt::value<bool>(&p.bc.has_freezing)->default_value(true),
+         "control.has_rock_melting: melt in subsolidus rock freezes (consolidation, Gamma_v < 0). no = "
+         "melting only: risen melt stays liquid wherever it goes and fluid_source.freeze_time_in_yr, "
+         "fluid_source.melt_porosity_floor and mat.mattype_solidified_melt are inert. Default yes = the previous behaviour, "
+         "archived cfgs unchanged.\n")
         ("fluid_source.freeze_time_in_yr", opt::value<double>(&p.bc.freeze_time_in_yr)->default_value(0.0),
          "control.has_rock_melting: relaxation time [yr] used where phi_eq < phi (freezing / consolidation), "
          "while melt_time_in_yr is used where phi_eq > phi (melting). Melting is supply-limited but melt "
