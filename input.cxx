@@ -1177,8 +1177,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.compaction_pt_tol", opt::value<double>(&p.control.compaction_pt_tol)->default_value(0.05),
          "PT-sweep residual WARNING threshold (Tier-2 T2-S4): the .compaction pt_resid_pf column is "
          "the last-sweep fixed-point residual ||pf^k - pf^(k-1)||/||pf^k - pf^0|| (max over a "
-         "frame's substeps; -1 = no multi-sweep data). One stderr line per FRAME when exceeded; "
-         "telemetry only, never changes dt or the sweep count. 0 disables. Default 0.05 "
+         "frame's substeps; -1 = no multi-sweep data). One stderr line per FRAME when exceeded. "
+         "Never changes the GLOBAL dt or the sweep count; with control.compaction_cfl_factor > 1 it also "
+         "triggers that factor's residual guard, which sets the subcycle count. 0 disables both. "
+         "Default 0.05 "
          "(heuristic, untuned -- an order above the converged production residual, an order "
          "below the 0.196 a non-contracting split reads).\n")
         ("control.compaction_eigenstrain_max", opt::value<double>(&p.control.compaction_eigenstrain_max)->default_value(1.0e-3),
@@ -1196,12 +1198,28 @@ static void declare_parameters(opt::Registry &cfg,
          "(R = 50 chimney, 2026-07-29: ~42,000 substeps/step at startup -> NaN at step 10 -- the "
          "frozen-solid operator splitting breaks long before that). "
          "1 = legacy behavior, dt_compaction clamps the global dt (no subcycling). "
-         ">1 = auto with a CAP: the global dt may grow only up to compaction_substep_max*dt_compaction and "
+         ">1 = auto with a CAP: the global dt may grow only up to compaction_substep_max*dt_compaction (the "
+         "pointwise dt_compaction, unscaled by control.compaction_cfl_factor) and "
          "nsub <= compaction_substep_max; the DEFAULT is 2000 (validated on the R = 50 chimney series; "
          "clamps dt instead of skipping work, so the cap costs nothing when it never binds). "
          "During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
          "frozen (operator splitting; valid when dt_compaction << the solid timescale) and the solid melt "
-         "eigenstrain uses the subcycle-time-averaged div(q).\n");
+         "eigenstrain uses the subcycle-time-averaged div(q).\n")
+        ("control.compaction_cfl_factor", opt::value<double>(&p.control.compaction_cfl_factor)->default_value(1.0),
+         "Multiplier on the pointwise pf-diffusion bound 0.5*h^2/D_h in the compaction-flow substep limit "
+         "dt_compaction: it changes only the subcycle COUNT. The global-dt ceiling of compaction_substep_max >= 1 "
+         "keeps the unscaled bound (so the factor does nothing in legacy mode 1), and the "
+         "porosity-rate caps are not scaled (they exist only with compaction_dphi_frac > 0). The pf row "
+         "averages three times (the psi and q projections, the NMD smoother); its linearized "
+         "3-sweep stability limit measured 9-28x the bound in 2D with compaction_yp_pair and "
+         "compaction_dphi_frac = 0.05 (rm-evp-f0, low-phi-layers-evp-2d frames). GUARD: with "
+         "compaction_pt_sweeps > 1 and compaction_pt_tol > 0, at every dt refresh (10 steps) the factor in use "
+         "(.compaction cfl_eff_min) halves toward 1 when the PT-sweep residual since the last refresh "
+         "exceeded compaction_pt_tol, and grows 1.25x below compaction_pt_tol/4. Default 1 (bit-exact with the "
+         "pointwise bound); opt in per cfg, validated on 2-D EVP pair runs with compaction_pt_sweeps >= 3 and "
+         "compaction_dphi_frac > 0. Unguarded, 4 took rm-evp-f0 to 55 kyr in 6 min against 19 at 1, phi "
+         "within 2.5e-4 of the factor-1 run over 50-52 kyr; guarded, its 75-80 kyr drainage "
+         "transient took 12.7 min against 18.3 at 1. Must be >= 1.\n");
 
     const char *thermal_boundary_help = "Thermal boundary: 0 insulated, 1 fixed temperature.";
     const char *thermal_value_help = "Fixed boundary temperature in K; defaults to surface_temperature (mantle_temperature at z0). "
@@ -4209,9 +4227,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           ".");
             }
             if ( p.control.compaction_pt_tol < 0.0 ) {
-                std::cerr << "Error: control.compaction_pt_tol must be >= 0 (0 disables the warning); got "
-                          << p.control.compaction_pt_tol << ".\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pt_tol must be >= 0 (0 disables the warning and the "
+                          "compaction_cfl_factor guard); got ", p.control.compaction_pt_tol, ".");
             }
             // Porosity bounds: a negative floor is unphysical, and an inverted [min, max] makes
             // every element out of bounds in the div(q) clip and the update_porosity clamp.
@@ -4367,14 +4384,23 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     }
                 }
             }
-            // Biot alpha under compaction-flow must be EXACTLY 1 (run-2 R2-8): only the storage
-            // helpers honour a general alpha -- the pair kernel's closed form assumes a
-            // pf-independent P_e (the solid row would gain a (1-alpha)dp_f/dt term), the
-            // conjugate exchange coefficient is 1/K not alpha/K, the compaction-flow effective-stress
-            // yield shift is plain Terzaghi (rheology.cxx), and the legacy Skempton seed
-            // carries an alpha = 1 storage (ic.cxx). Allowing alpha < 1 here builds a
-            // silent mixed-convention model; reject it until alpha is threaded everywhere.
-            // (local read -- see the note above on validate_parameters' fill order.)
+            // control.compaction_cfl_factor: below the pair block so compaction_pt_sweeps is final for the guard checks.
+            if ( p.control.compaction_cfl_factor < 1.0 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_cfl_factor must be >= 1 (it relaxes the pointwise "
+                          "bound; tighten dt with control.dt_fraction); got ", p.control.compaction_cfl_factor, ".");
+            }
+            if ( p.control.compaction_cfl_factor > 8.0 )
+                std::cerr << "Warning: control.compaction_cfl_factor = " << p.control.compaction_cfl_factor
+                          << " is above 8, the largest factor run; the measured linear limit was "
+                          << "9-28x (2D, compaction_yp_pair, 3 sweeps).\n";
+            if ( p.control.compaction_cfl_factor > 1.0 && (p.control.compaction_pt_sweeps < 2 || p.control.compaction_pt_tol <= 0.0) )
+                std::cerr << "Warning: control.compaction_cfl_factor = " << p.control.compaction_cfl_factor
+                          << " runs UNGUARDED: the residual guard needs compaction_pt_sweeps > 1 and "
+                          << "compaction_pt_tol > 0. Watch pf_min/pf_max and |divq|max in the .compaction log.\n";
+            // Biot alpha under compaction-flow must be exactly 1: only the storage helpers honour a general
+            // alpha. The pair kernel's closed form assumes a pf-independent P_e, the conjugate
+            // exchange is 1/K (not alpha/K) and the Skempton seed stores alpha = 1 (ic.cxx).
+            // Local read: p.mat.biot_coeff fills late.
             {
                 double_vec biot_local;
                 get_numbers(vm, "mat.biot_coeff", biot_local, p.mat.nmat, "mat.num_materials", true);

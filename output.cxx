@@ -409,6 +409,8 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // mk_solid = cumulative markers of mat.mattype_solidified_melt
 // generated where melt consolidated (one per marker-share of solidified volume); 0 when that
 // material is unset. var.cf_nsolid_markers.
+// sol_cfl_eff_fmin = the smallest control.compaction_cfl_factor the residual
+// guard put in use since the last frame; equals compaction_cfl_factor when the guard never acted.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -757,6 +759,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "led_rock", 14, 8, var.cf_budget[LED_ROCK]);
     cf_real(row, "heat_rock[J]", 14, 8, var.cf_heat_rock);
     cf_int(row, "mk_solid", 8, var.cf_nsolid_markers);
+    cf_real(row, "sol_cfl_eff_fmin", 10, 4, var.cf_cfl_eff_min);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -1139,6 +1142,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // X8 lesson: 0 is a plausible residual and must stay unambiguous).
         const_cast<Variables&>(var).cf_pt_resid_pf = -1.0;
         const_cast<Variables&>(var).cf_pt_resid_ps = -1.0;
+        const_cast<Variables&>(var).cf_cfl_eff_min = var.cf_cfl_eff;
         const_cast<Variables&>(var).cf_nsolve_noconv = 0;
         const_cast<Variables&>(var).cf_nsolve_nonmono = 0;
     }
@@ -1562,13 +1566,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_cell_array(*var.stressyy, "stressyy");
     if (param_.control.is_compaction_flow()) {
         bin.write_cell_array(*var.divq, "divq");
-        // dt_cf: LAGGED state like dt itself -- compute_dt runs only every
-        // slow_updates_interval steps in the main loop (remeshing also refreshes it via its
-        // unconditional compute_dt call), while the mesh advances every step, so at an arbitrary
-        // checkpoint step the value in use generally came from an older mesh configuration and
-        // cannot be exactly recomputed at restart. It sizes the compaction-flow subcycle count; restoring it inexactly
-        // changes the first restarted step's subcycling (caught by fresh-restart-cmp).
+        // dt_cf: lagged state, checkpointed (its parameters.hpp field).
         bin.write_scalar(var.dt_cf, "dt_compaction");
+        // control.compaction_cfl_factor guard state: lagged too (updated only at the compute_dt refresh).
+        bin.write_scalar(var.cf_cfl_eff, "compaction_cfl_eff");
+        bin.write_scalar(var.cf_pt_resid_win, "compaction_pt_resid_win");
         // Nodal porosity: ONE-STEP-LAGGED state -- the bottom-reservoir Darcy influx
         // (compute_darcy_flux) consumes phi_n BEFORE the same pass recomputes it, and the
         // projection source (porosity) has already been advanced by update_porosity,

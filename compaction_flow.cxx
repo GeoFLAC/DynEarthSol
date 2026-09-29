@@ -781,6 +781,23 @@ void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_
 }
 
 
+void update_cf_cfl_guard(const Param& param, Variables& var)
+{
+    // Halve the effective factor when the window's PT-sweep residual passed compaction_pt_tol, grow it
+    // 1.25x below tol/4; within [1, factor]. The residual scales ~ factor^(sweeps-1), so a growth
+    // g with g^(sweeps-1) < 4 stays inside the [tol/4, tol] band (1.25: up to 7 sweeps; untuned).
+    const double r = var.cf_pt_resid_win;
+    var.cf_pt_resid_win = 0.0;
+    const double f = param.control.compaction_cfl_factor, tol = param.control.compaction_pt_tol;
+    if (f <= 1.0 || param.control.compaction_pt_sweeps < 2 || tol <= 0.0) return;
+    if (r > tol)
+        var.cf_cfl_eff = std::max(1.0, 0.5 * var.cf_cfl_eff);
+    else if (r < 0.25 * tol)
+        var.cf_cfl_eff = std::min(f, 1.25 * var.cf_cfl_eff);
+    var.cf_cfl_eff_min = std::min(var.cf_cfl_eff_min, var.cf_cfl_eff);
+}
+
+
 void cf_coupled_sweeps(const Param& param, const Variables& var)
 {
     // One compaction flow (sub)step of the coupled {darcy flux -> compaction -> div q -> pf} sequence,
@@ -897,6 +914,7 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
         Variables& mvar = const_cast<Variables&>(var);
         mvar.cf_pt_resid_pf = std::max(var.cf_pt_resid_pf, r_pf);
         mvar.cf_pt_resid_ps = std::max(var.cf_pt_resid_ps, r_ps);
+        mvar.cf_pt_resid_win = std::max(var.cf_pt_resid_win, std::max(r_pf, r_ps));
     }
 }
 

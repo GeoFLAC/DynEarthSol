@@ -339,6 +339,9 @@ restart-cmp:
 #      same column keeps phi 0.03 and melt_rock stays 0. The pair
 #      arm relies on the default mat.cavitation (on under gravity): without it the suction of melt
 #      freezing in the rigid cold frame detonates the pair.
+#  26. The relaxed pf-diffusion bound (test-cf-kitchen-f4-tiny): kitchen-tiny with
+#      control.compaction_cfl_factor = 4 (default 1). Pins the factor and its residual guard on the pair
+#      (nsub 40 -> 10 at frame 2); the other pair cases run the default pointwise bound.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 cf-t0:

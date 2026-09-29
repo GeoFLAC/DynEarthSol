@@ -403,18 +403,12 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
                           bool reuse_solid = false);
 
 // One coupled compaction flow (sub)step {darcy flux -> compaction -> div q -> pf}, refined by damped
-// fixed-point sweeps when control.compaction_pt_sweeps > 1 (omega = control.compaction_pt_relax) -- the damped
-// pseudo-transient iteration of Rass, Duretz & Podladchikov (2019, Geophys. J. Int.
-// 218:1591-1616; accelerated variant: Rass et al. 2022, Geosci. Model Dev. 15:5757-5786)
-// specialized to a fixed sweep count: each sweep
-// re-evaluates flux/compaction/divq at the latest pf iterate but advances pf and P_c from the
-// FROZEN substep-start state, closing the single-pass operator-split lag within the step.
-// Stage-3 prerequisite (doc/dev/compaction-flow-yp-pair.md): the viscoelastic
-// effective-pressure pair is supercritical as a one-pass IMEX and needs the converged coupling.
-// The caller advances porosity once afterwards, with the converged div q. sweeps = 1 is
-// bit-exact legacy behavior. Returns the LAST pf pass's bulk-yield clamp count (see
-// evolve_pore_pressure).
+// fixed-point sweeps when control.compaction_pt_sweeps > 1: the pseudo-transient iteration of Rass, Duretz &
+// Podladchikov (2019, GJI 218:1591) at a fixed sweep count. The caller then advances porosity.
 void cf_coupled_sweeps(const Param& param, const Variables& var);
+// control.compaction_cfl_factor residual guard: adjusts var.cf_cfl_eff from the PT-sweep residual since the
+// last call. Called only at the main loop's compute_dt refresh (restart and remesh must not advance it).
+void update_cf_cfl_guard(const Param& param, Variables& var);
 
 // Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills
 // var.cf_dphi_pl_rate from this step's delta_plstrain. Call ONCE per mechanical step at

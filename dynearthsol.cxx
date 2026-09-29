@@ -1120,6 +1120,16 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.divq, "divq");
             // dt_cf: lagged state, restored, not recomputed (its parameters.hpp field).
             bin.read_scalar(var.dt_cf, "dt_compaction");
+            // control.compaction_cfl_factor guard state, lagged like dt_cf. A cfg that lowers the factor
+            // shrinks the restored substep limit with it (conservative: the porosity caps shrink too).
+            bin.read_scalar(var.cf_cfl_eff, "compaction_cfl_eff");
+            bin.read_scalar(var.cf_pt_resid_win, "compaction_pt_resid_win");
+            if (var.cf_cfl_eff > param.control.compaction_cfl_factor) {
+                if (var.dt_cf < std::numeric_limits<double>::max())
+                    var.dt_cf *= param.control.compaction_cfl_factor / var.cf_cfl_eff;
+                var.cf_cfl_eff = param.control.compaction_cfl_factor;
+            }
+            var.cf_cfl_eff_min = var.cf_cfl_eff;
             // Segregation state consumed by the first restarted step BEFORE it is recomputed:
             // vel_s feeds update_strain_rate / update_coordinate (the solid-velocity split --
             // leaving it zero freezes the mesh and zeroes the strain rate for one step), and
@@ -2468,12 +2478,15 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
+        if (slow_step && param.control.is_compaction_flow())
+            update_cf_cfl_guard(param, var);
         // Sediment can introduce a faster Maxwell mode between slow updates.
         const bool new_ti_limit = surface_material_changed && param.control.fixed_dt == 0 &&
             param.mat.rheol_type == MatProps::rh_maxwell &&
             (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
-        if ((slow_step || new_ti_limit) && !dt_chosen)
+        if ((slow_step || new_ti_limit) && !dt_chosen) {
             var.dt = compute_dt(param, var);
+        }
 
         #pragma acc wait
 

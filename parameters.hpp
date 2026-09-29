@@ -407,9 +407,9 @@ struct Control {
                                     // residual ||pf^k - pf^{k-1}|| / ||pf^k - pf^0|| (max over
                                     // the substeps of a frame). When > tol the .compaction writer
                                     // prints ONE stderr line per frame (never per step -- the
-                                    // Peclet/Lambda_dil flood lesson). Telemetry only: does
-                                    // NOT change dt or the sweep count. 0 disables. Default
-                                    // 0.05.
+                                    // Peclet/Lambda_dil flood lesson). Never changes the global
+                                    // dt or the sweep count; also the compaction_cfl_factor guard's
+                                    // trigger. 0 disables both. Default 0.05.
     bool   compaction_yp_pair;      // Yarushina-Podladchikov visco-elastic effective-pressure PAIR
                                     // FREE-SURFACE BAND (var.is_top_elem = the nodal support of
                                     // every BOUNDZ1 node, ~2 element rows): the pair owns it too,
@@ -446,6 +446,7 @@ struct Control {
                                        //   validated cfgs and fixes").
     int    compaction_substep_max;  // pf/porosity subcycles per mechanical step: 0 = uncapped auto,
                                     // 1 = legacy (dt_cf clamps the global dt), > 1 = capped auto
+    double compaction_cfl_factor;   // multiplier on the pointwise pf-diffusion bound 0.5*h^2/D_h in the
                                     // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
                                     // (default 1; guarded by compaction_pt_tol when > 1)
     bool   compaction_ps_from_ref;         // source of the solid pressure P_s the FLUID coupling reads (pf_target,
@@ -1639,8 +1640,8 @@ struct Variables {
     double dt;
     double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
     double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
-    double dt_cf;       // explicit pf-diffusion CFL limit from compute_dt (compaction flow); sizes the
-                         // compaction-flow subcycle count when control.compaction_substep_max > 1
+    double dt_cf;       // explicit pf-diffusion CFL limit from compute_dt (compaction flow, times
+                         // control.compaction_cfl_factor); sizes the compaction-flow subcycle count
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
     int cf_nsub_demand; // UNCAPPED subcycle demand ceil(dt/(0.9*dt_cf)), running MAX since the
@@ -1661,6 +1662,9 @@ struct Variables {
                              // sentinel, never 0, which is a plausible residual
     double cf_pt_resid_ps;  // same for the written-back stress trace P_s, pair mode only (a
                              // legitimate 0 on non-pair multi-sweep runs)
+    double cf_cfl_eff;      // control.compaction_cfl_factor after the residual guard; LAGGED (checkpointed)
+    double cf_pt_resid_win; // max PT-sweep residual since the last guard update; LAGGED (checkpointed)
+    double cf_cfl_eff_min;  // min of cf_cfl_eff since the last .compaction frame (.compaction cfl_eff_min)
     int cf_nsolve_nonmono;  // decomp_pe_solve solves whose residual changes sign more than once
                              // on the bracket: max per-(sub)step count since the last .compaction
                              // frame; nonzero = the tensile datum drove the solve past its

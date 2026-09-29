@@ -171,7 +171,7 @@ bound stays at or above `dt / n_t`:
     h_f = sqrt(2 * D_h * dt / (n_t * s)) / height_per_edge,   cap = max(1, (h0 / h_f)^NDIMS)
 
 `D_h = (k/eta_f)/S_f` is `cf_pf_diffusivity`, the bound `compute_dt` reads. `s` is the solver's
-unit: `compaction_aa_max_cfl` (anderson, must be > 0) or `var.compaction_cfl_eff` (picard). A cost guard, not
+unit: `compaction_aa_max_cfl` (anderson, must be > 0) or `var.cf_cfl_eff` (picard). A cost guard, not
 physics: it never coarsens, and a `[nsub-floor]` line counts the elements it holds.
 - What it does not bound: `n_t` is the count of an equilateral element at the floor. Flatter
   elements, elements refined before, and base-size elements can need more. The rate half of the

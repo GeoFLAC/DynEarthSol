@@ -2120,6 +2120,7 @@ double compute_dt(const Param& param, Variables& var)
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
+    double dt_cf_ceil = std::numeric_limits<double>::max();   // the same with the unscaled diffusion bound
     // RETIRED limit (see the note at its old arming site): no longer reduced over elements
     // nor entered into the dt min -- only printed, so the dt-dump column layout holds.
     const double dt_pe_retired = std::numeric_limits<double>::max();
@@ -2158,15 +2159,16 @@ double compute_dt(const Param& param, Variables& var)
     double rm_tau_m = param.bc.melt_time_in_yr * YEAR2SEC;
     double rm_tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;
     double phi_st = cf_storage_phi_floor(param, 0.0);   // the fluid row's floor: raw phi unless rock melting
+    double cfl_f = var.cf_cfl_eff;   // control.compaction_cfl_factor after the residual guard
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_ceil, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
+        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st, cfl_f) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_ceil, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2335,8 +2337,12 @@ double compute_dt(const Param& param, Variables& var)
                                              var.mat->bulkm(e));
                 }
                 const double D_h = (k / cf_eta_f(param)) / S_f;
-                if (D_h > 0.0)
-                    dt_cf = std::min(dt_cf, 0.5 * minh * minh / D_h);
+                // control.compaction_cfl_factor scales only the substep bound; dt_cf_ceil keeps the unscaled
+                // one for the global dt, and the porosity-rate caps below feed both unscaled.
+                if (D_h > 0.0) {
+                    dt_cf = std::min(dt_cf, cfl_f * 0.5 * minh * minh / D_h);
+                    dt_cf_ceil = std::min(dt_cf_ceil, 0.5 * minh * minh / D_h);
+                }
             }
 
             // The two limiters below are OUTSIDE the k > 0 test on purpose: they bound the
@@ -2375,8 +2381,10 @@ double compute_dt(const Param& param, Variables& var)
                     adphi += std::fabs(cf_melt_src(msrc, r2));
                 }
                 const double dphi_cap = param.control.compaction_dphi_frac * param.ic.porosity_blob_background;
-                if (adphi > 0.0)
+                if (adphi > 0.0) {
                     dt_cf = std::min(dt_cf, dphi_cap / adphi);
+                    dt_cf_ceil = std::min(dt_cf_ceil, dphi_cap / adphi);
+                }
                 // Rock melting: evaluated fresh (its pressure is the step-top ref_pressure_e). The
                 // step applies the frozen-rate increment A*(1 - exp(-dt/tau)), A = |rate|*tau, so
                 // the cap is dt <= -tau*ln(1 - cap/A) and none when A <= cap; bounding the raw
@@ -2387,8 +2395,11 @@ double compute_dt(const Param& param, Variables& var)
                     const double r = cf_rock_melt_rate(param, var, e, phi_eq, depl);
                     const double tau = r > 0.0 ? rm_tau_m : rm_tau_f;
                     const double A = std::fabs(r) * tau;
-                    if (A > dphi_cap)
-                        dt_cf = std::min(dt_cf, -tau * std::log(1.0 - dphi_cap / A));
+                    if (A > dphi_cap) {
+                        const double dt_rm = -tau * std::log(1.0 - dphi_cap / A);
+                        dt_cf = std::min(dt_cf, dt_rm);
+                        dt_cf_ceil = std::min(dt_cf_ceil, dt_rm);
+                    }
                 }
             }
 
@@ -2651,22 +2662,19 @@ double compute_dt(const Param& param, Variables& var)
     // Combine dt calculations and incorporate the hydraulic limits + dt_cf.
     // compaction-flow subcycling (control.compaction_substep_max): the pf/porosity system subcycles at dt/nsub inside one
     // mechanical step (dynearthsol.cxx), so the pf CFL need not clamp the GLOBAL dt.
-    //   0 (AUTO, default): dt_cf drops out of the global min entirely -- dt is set by the other
+    //   0 (uncapped auto): dt_cf drops out of the global min entirely -- dt is set by the other
     //     limiters and the subcycle count adapts each step to the ratio nsub = ceil(dt/(0.9*dt_cf)).
-    //   1 (legacy): dt_cf clamps the global dt, no subcycling.
-    //   >1 (capped auto): dt may grow only up to compaction_substep_max*dt_cf, keeping
-    //     nsub <= compaction_substep_max with each substep <= dt_cf.
-    // The raw per-substep limit is kept in var.dt_cf to size the subcycle count.
+    //   1 (legacy): dt_cf_ceil clamps the global dt, no subcycling.
+    //   >1 (capped auto): dt may grow only up to compaction_substep_max*dt_cf_ceil, keeping
+    //     nsub <= compaction_substep_max with each substep <= dt_cf (= dt_cf_ceil at the default factor).
+    // The raw per-substep limit is kept in var.dt_cf to size the subcycle count; the global
+    // ceiling is built from dt_cf_ceil, so control.compaction_cfl_factor never lengthens the step.
     var.dt_cf = dt_cf;
-    double dt_cf_eff = dt_cf;
+    double dt_cf_eff = dt_cf_ceil;
     if (param.control.compaction_substep_max == 0)
         dt_cf_eff = std::numeric_limits<double>::max();
-    else if (param.control.compaction_substep_max > 1 && dt_cf < std::numeric_limits<double>::max())
-        dt_cf_eff = dt_cf * param.control.compaction_substep_max;
-    // dt_cf_pe is RETIRED (see the note at its arming site above) -- it stays MAX and is
-    // kept in the min() and the dump line only so the dt-dump column layout is stable.
-    // When it was live it clamped the GLOBAL dt (the divq->eigenstrain->stress->pf loop
-    // closed once per mechanical step, so subcycling the pf diffusion could not relax it).
+    else if (param.control.compaction_substep_max > 1 && dt_cf_ceil < std::numeric_limits<double>::max())
+        dt_cf_eff = dt_cf_ceil * param.control.compaction_substep_max;
     // dt_viscous: the explicit limit of 2*eta*edot on the pseudo-mass (rho as compute_mass builds it,
     // h = MIN ALTITUDE). It gives amplify*dt*lambda = (lambda*h^2/nu) / (2*NDIMS) against the
     // instability at 2; control.dt_fraction < 1 widens the margin. amplify = the damping gain on an
