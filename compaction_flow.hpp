@@ -2,16 +2,11 @@
 #define DYNEARTHSOL3D_COMPACTION_FLOW_HPP
 
 #include <cmath>
+#include <limits>
 
 // ---- compaction-flow constitutive closures (single source) --------------------------------------------
-// STRESS CONVENTION (Tier-1 Stage 1): var.stress is the INTRINSIC SOLID stress everywhere,
-// compaction-flow on or off, pair or legacy. Mixture quantities are derived at the consumer:
-// update_force's split sigma_mix = (1-phi)*sigma - phi*Pf*I delivers the total stress to
-// momentum; P_t = (1-phi)*P_s + phi*P_f and P_e = P_t - P_f = (1-phi)*(P_s - P_f). The Y&P
-// pair kernel works internally in (P_t, P_e) and converts at its read/writeback boundary
-// (evolve_pore_pressure). Under a hydrostatic P_f the equilibrium intrinsic solid pressure
-// is EXACTLY the solid-density lithostat rho_s*g*z = ref_pressure -- the identity that makes
-// the analytic reference the right anchor for P_s consumers.
+// var.stress is the intrinsic solid stress, compaction-flow on or off: the pair converts to its (P_t, P_e)
+// only at its read/write-back in evolve_pore_pressure (compaction_flow.cxx), where the convention lives.
 //
 // Phi-explicit compaction flow (McKenzie) closure kernels, as free functions. They
 // take phi, not an element index, because input.cxx validation and background_compaction_length
@@ -409,6 +404,24 @@ void cf_coupled_sweeps(const Param& param, const Variables& var);
 // control.compaction_cfl_factor residual guard: adjusts var.cf_cfl_eff from the PT-sweep residual since the
 // last call. Called only at the main loop's compute_dt refresh (restart and remesh must not advance it).
 void update_cf_cfl_guard(const Param& param, Variables& var);
+// The guard's growth band and the adaptive sweeps' stop, as a fraction of control.compaction_pt_tol: one number,
+// because the stop must land inside the band or the guard would halve a converged substep's factor.
+constexpr double CF_PT_TOL_GROW = 0.25;
+
+// Substeps that keep each one 10% under the bound dt_lim: ceil(dt/(0.9 dt_lim)), 1 without a bound.
+inline int cf_substep_need(double dt, double dt_lim)
+{
+    if (!(dt_lim > 0.0 && dt_lim < std::numeric_limits<double>::max())) return 1;
+    const int n = (int) std::ceil(dt / (0.9 * dt_lim));
+    return n < 1 ? 1 : n;
+}
+// The main loop's substep count: cf_substep_need, 1 under control.compaction_substep_max = 1, capped by
+// compaction_substep_max > 1 with the uncapped demand logged (.compaction sol_nsub_demand_fmax) and one warning.
+int cf_substep_count(const Param& param, Variables& var, double dt, double dt_lim);
+// The compaction flow (sub)cycle of one mechanical step: nsub substeps of {pf sweeps (cf_coupled_sweeps), porosity
+// transport}, the regularization once at the full dt, div q averaged over the substeps; nsub = 1 is the
+// legacy single pass.
+void cf_subcycle(const Param& param, Variables& var, int nsub);
 
 // Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills
 // var.cf_dphi_pl_rate from this step's delta_plstrain. Call ONCE per mechanical step at

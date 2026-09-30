@@ -132,7 +132,7 @@ YES when the check holds from physics or an identity, independent of this branch
 
 | # | Case cfg | Covers | Check | Assertion and tolerance | Up |
 |---|---|---|---|---|---|
-| 27 | `test-cf-aa-tiny.cfg` | `control.compaction_pressure_solver = anderson` on the cavitation kitchen sink, `compaction_substep_max = 16`; checkpointed `dt_compaction_diff`/`dt_compaction_rate` | pin F2 +R | bit-exact vs pin and across restart | NO |
+| 27 | `test-cf-aa-tiny.cfg` | `control.compaction_pressure_solver = anderson` on the cavitation kitchen sink, `compaction_substep_max = 16`; checkpointed `dt_cf_diff`/`dt_cf_rate` | pin F2 +R | bit-exact vs pin and across restart | NO |
 | 27 | `test-cf-aa-fb-tiny.cfg` | `compaction_aa_maxit = 1` on basefeed-tiny: every substep restored and redone by Picard | run to end; `compare.py` vs the basefeed-tiny pin F2; `cf_aa_counters_check.py` | fields equal to the Picard pin (<= 1e-8). `.compaction`, each window: aa-fb: `sol_aa_solves_fcount >= steps`, `sol_aa_iters_mean == 1`, `fallback == solves`, `fb_substeps >= fallback`; aa-tiny: `1 <= iters_mean <= sol_sweeps_fmax`, `fallback <= solves`, and `iters_mean > 1` on some row | NO |
 | 12 | `test-cf-advonly-tiny.cfg` | melt-borne heat with `control.has_thermal_diffusion = no`: `update_temperature` assembles the advection term alone | pin F4 | bit-exact vs pin | NO |
 

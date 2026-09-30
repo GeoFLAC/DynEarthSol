@@ -104,7 +104,7 @@ phi_ce = phi_c - (phi_c - phi_cd) D                       (cf_phi_c_eff)
   Darcy flow.
 - Stale substep limit: `compute_dt` refreshes `dt_cf` every 10 steps, and `k` can rise by
   `k_a^dD` inside that window. `update_cf_damage` returns the largest `k_a^dD` of the step, and
-  the main loop divides `var.dt_cf` and `var.dt_compaction_diff` by it. No new state. It is
+  the main loop divides `var.dt_cf` and `var.dt_cf_diff` by it. No new state. It is
   conservative: the maxima of different elements multiply.
 - First model test: `benchmarks-cores/compaction-flow/lpl-rifting-evp-ka10-2d.cfg` (k_a = 10,
   a test value; its header has the comparison).

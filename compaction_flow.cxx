@@ -783,20 +783,96 @@ void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_
 
 void update_cf_cfl_guard(const Param& param, Variables& var)
 {
-    // Halve the effective factor when the window's PT-sweep residual passed compaction_pt_tol, grow it
-    // 1.25x below tol/4; within [1, factor]. The residual scales ~ factor^(sweeps-1), so a growth
-    // g with g^(sweeps-1) < 4 stays inside the [tol/4, tol] band (1.25: up to 7 sweeps; untuned).
+    // Outside the band [tol*CF_PT_TOL_GROW, tol], move the factor in use to where the window's
+    // worst residual would sit at tol/2: r ~ factor^(n-1), so f_new = f (tol/2 / r)^(1/(n-1)), n the
+    // sweep cap (the worst substep ran to it whenever r > tol). At most 2x per refresh, within [1, factor].
     const double r = var.cf_pt_resid_win;
     var.cf_pt_resid_win = 0.0;
     const double f = param.control.compaction_cfl_factor, tol = param.control.compaction_pt_tol;
     if (f <= 1.0 || param.control.compaction_pt_sweeps < 2 || tol <= 0.0) return;
-    if (r > tol)
-        var.cf_cfl_eff = std::max(1.0, 0.5 * var.cf_cfl_eff);
-    else if (r < 0.25 * tol)
-        var.cf_cfl_eff = std::min(f, 1.25 * var.cf_cfl_eff);
+    if (r > tol || (r > 0.0 && r < CF_PT_TOL_GROW * tol)) {
+        const int n = std::max(param.control.compaction_pt_sweeps_max, param.control.compaction_pt_sweeps);
+        double g = std::pow(0.5 * tol / r, 1.0 / (n - 1));
+        g = std::min(2.0, std::max(0.5, g));
+        var.cf_cfl_eff = std::min(f, std::max(1.0, g * var.cf_cfl_eff));
+    }
     var.cf_cfl_eff_min = std::min(var.cf_cfl_eff_min, var.cf_cfl_eff);
 }
 
+
+// Freeze the substep start the sweeps advance from: pf, the cavitation void, and under the Y&P pair the
+// stress DIAGONALS. evolve_pore_pressure advances the stress TRACE, so the substep-start stress is
+// restored before each re-sweep (restore_stress_diagonals), letting every sweep refine the SAME
+// step. The NDIMS DIAGONALS are saved (not just their mean) so the restore is a plain
+// assignment: adding back a correction ds = target - trace(s)/NDIMS returns to the target only
+// up to rounding, which reaches P_e through X = P_e_old - K*dvol and breaks the bit-exact
+// sweep invariance of the solid row (evolve_pore_pressure's reuse_solid). Only the pair's
+// uniform diagonal shift writes stress inside the loop, so the deviator is untouched.
+// compute_compaction is SUBSTEP-invariant, so it runs once here instead of once per sweep:
+// zeta reads the frozen viscosity and porosity, the P_c relaxation reads the frozen
+// edvoldt and bulkm from the same Pc_old, and the P_s it reads is the substep-start trace
+// that the restore reproduces exactly.
+static void freeze_substep_start(const Param& param, const Variables& var)
+{
+    copy_elem_field(var, *var.fluid_pressure, *var.cf_pf_start);
+    if (param.mat.cavitation)
+        copy_elem_field(var, *var.cf_phi_vap, *var.cf_phi_vap_start);   // same freezing rule for the void state
+    compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
+    if (param.control.compaction_yp_pair) {
+        double_vec& sd_start = *var.cf_stress_start;
+        #ifndef ACC
+        #pragma omp parallel for default(none) shared(var, sd_start)
+        #endif
+        #pragma acc parallel loop gang vector async
+        for (int e = 0; e < var.nelem; ++e) {
+            ConstTensorAccessor s = (*var.stress)[e];
+            for (int d = 0; d < NDIMS; ++d) sd_start[e*NDIMS + d] = s[d];
+        }
+    }
+}
+
+// The pair's stress diagonals back to the substep start (see freeze_substep_start).
+static void restore_stress_diagonals(const Variables& var)
+{
+    const double_vec& sd_start = *var.cf_stress_start;
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, sd_start)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e) {
+        TensorAccessor s = (*var.stress)[e];
+        for (int d = 0; d < NDIMS; ++d) s[d] = sd_start[e*NDIMS + d];
+    }
+}
+
+// ||pf^k - pf^{k-1}||^2 and ||pf^k - pf^0||^2 over the elements; with_ps adds the pair's
+// written-back trace P_s against its snapshot (taken before every sweep it is needed for).
+static void sweep_residual_sums(const Variables& var, const double_vec& pf, const double_vec& pf_start,
+                                bool with_ps, double& num_pf, double& den_pf,
+                                double& num_ps, double& den_ps)
+{
+    const double_vec& pfp = *var.cf_pf_prev;
+    const double_vec& psp = *var.cf_ps_prev;
+    const double_vec& sd0 = *var.cf_stress_start;   // substep-start diagonals
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, pf, pf_start, pfp, psp, sd0, with_ps) \
+        reduction(+:num_pf, den_pf, num_ps, den_ps)
+    #endif
+    #pragma acc parallel loop gang vector reduction(+:num_pf, den_pf, num_ps, den_ps) async
+    for (int e = 0; e < var.nelem; ++e) {
+        const double dpf1 = pf[e] - pfp[e],      dpf0 = pf[e] - pf_start[e];
+        num_pf += dpf1 * dpf1;  den_pf += dpf0 * dpf0;
+        if (with_ps) {
+            const double ps_k = -trace((*var.stress)[e]) / NDIMS;
+            double tr0 = 0.0;
+            for (int d = 0; d < NDIMS; ++d) tr0 += sd0[e*NDIMS + d];
+            const double ps_0 = -tr0 / NDIMS;
+            const double dps1 = ps_k - psp[e],   dps0 = ps_k - ps_0;
+            num_ps += dps1 * dps1;  den_ps += dps0 * dps0;
+        }
+    }
+    #pragma acc wait   // reduction result is read on the host next
+}
 
 void cf_coupled_sweeps(const Param& param, const Variables& var)
 {
@@ -821,33 +897,24 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
     const double omega = param.control.compaction_pt_relax;
     double_vec& pf       = *var.fluid_pressure;
     double_vec& pf_start = *var.cf_pf_start;
-    copy_elem_field(var, pf, pf_start);            // frozen substep-start state
-    if (param.mat.cavitation)
-        copy_elem_field(var, *var.cf_phi_vap, *var.cf_phi_vap_start);   // same freezing rule for the void state
-    compute_compaction(param, var, *var.zeta, *var.compaction, *var.pf_target);
+    freeze_substep_start(param, var);
     bool yp_pair = param.control.compaction_yp_pair;
-    // Y&P pair: evolve_pore_pressure also advances the stress TRACE; freeze the substep-start
-    if (yp_pair) {
-        double_vec& sd_start = *var.cf_stress_start;
-        #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, sd_start)
-        #endif
-        #pragma acc parallel loop gang vector async
-        for (int e = 0; e < var.nelem; ++e) {
-            ConstTensorAccessor s = (*var.stress)[e];
-            for (int d = 0; d < NDIMS; ++d) sd_start[e*NDIMS + d] = s[d];
-        }
-    }
-    for (int k = 0; k < nsweeps; ++k) {
-        if (k == nsweeps - 1) {
-            // T2-S4 residual instrument (run-3 Stage 0 repurpose): snapshot the
-            // pre-final-sweep ITERATED quantities. pf holds pf^{k-1}. The second residual
-            // is on the WRITTEN-BACK stress trace P_s^{k-1} = pf^{k-1} + P_e/(1-phi) --
-            // NOT on P_c: run 3 proved P_c is not part of the iterated fixed point
-            // (pt_resid_pc read exactly 0.0 on nine pair runs; two review rounds'
-            // "converged" rested on that dead null). It is now computed once per substep.
+    // Residuals: pf^{k-1} is snapshotted before every sweep k >= 1, so the contraction
+    // ratio d_k/d_{k-1} of the final two sweeps (sol_mu) comes with the last-sweep residual. The
+    // second residual is on the WRITTEN-BACK trace P_s^{k-1} (P_c is frozen for the substep, not
+    // part of the iterated fixed point), snapshotted before the final sweep -- before every sweep
+    // when that sweep is not known in advance (adaptive).
+    // control.compaction_pt_sweeps_max: sweep past nsweeps while the residual is >= the guard's growth band
+    // CF_PT_TOL_GROW * compaction_pt_tol, so a stiff substep converges and a quiet one pays nothing extra.
+    const int nmax = std::max(param.control.compaction_pt_sweeps_max, nsweeps);
+    const bool adaptive = nmax > nsweeps;
+    const double r_stop = CF_PT_TOL_GROW * param.control.compaction_pt_tol;
+    double d_prev = 0.0, d_cur = 0.0, r_pf = 0.0, r_ps = 0.0;
+    int ndone = 0;
+    for (int k = 0; k < nmax; ++k) {
+        if (k >= 1) {
             copy_elem_field(var, pf, *var.cf_pf_prev);
-            if (yp_pair) {
+            if (yp_pair && (adaptive || k == nmax - 1)) {
                 double_vec& ps_prev = *var.cf_ps_prev;
                 #ifndef ACC
                 #pragma omp parallel for default(none) shared(var, ps_prev)
@@ -857,19 +924,8 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
                     ps_prev[e] = -trace((*var.stress)[e]) / NDIMS;
             }
         }
-        if (k > 0) {
-            if (yp_pair) {
-                const double_vec& sd_start = *var.cf_stress_start;
-                #ifndef ACC
-                #pragma omp parallel for default(none) shared(var, sd_start)
-                #endif
-                #pragma acc parallel loop gang vector async
-                for (int e = 0; e < var.nelem; ++e) {
-                    TensorAccessor s = (*var.stress)[e];
-                    for (int d = 0; d < NDIMS; ++d) s[d] = sd_start[e*NDIMS + d];
-                }
-            }
-        }
+        if (k > 0 && yp_pair)
+            restore_stress_diagonals(var);
         compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d);
         compute_divq(param, var, *var.divq);
         // The damping blend pf^k = (1-omega)*pf^{k-1} + omega*F(pf^{k-1}) lives INSIDE the
@@ -880,42 +936,92 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
         // reuse_solid from the second sweep on: the solid row is substep-invariant (see
         // the note at its guard), so only sweep 0 runs the Newton and the bulk-yield clamp.
         evolve_pore_pressure(param, var, pf, &pf_start, (k == 0) ? 1.0 : omega, /*reuse_solid=*/k > 0);
-    }
-    // T2-S4 (run-3 form): last-sweep fixed-point residual r = ||x^k - x^{k-1}|| / ||x^k - x^0||
-    // for pf and for the written-back trace P_s (pair only; the legacy writeback never
-    // touches the trace, so its ps residual is LEGITIMATELY zero -- the pre-registered
-    // zero case). Read-only; running MAX since the last .compaction frame (writer resets;
-    // const_cast is the writer's own precedent). denominator == 0 reports 0.
-    {
-        double num_pf = 0.0, den_pf = 0.0, num_ps = 0.0, den_ps = 0.0;
-        const double_vec& pfp = *var.cf_pf_prev;
-        const double_vec& psp = *var.cf_ps_prev;
-        const double_vec& sd0 = *var.cf_stress_start;   // substep-start diagonals
-        #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, pf, pf_start, pfp, psp, sd0, yp_pair) \
-            reduction(+:num_pf, den_pf, num_ps, den_ps)
-        #endif
-        #pragma acc parallel loop gang vector reduction(+:num_pf, den_pf, num_ps, den_ps) async
-        for (int e = 0; e < var.nelem; ++e) {
-            const double dpf1 = pf[e] - pfp[e],      dpf0 = pf[e] - pf_start[e];
-            num_pf += dpf1 * dpf1;  den_pf += dpf0 * dpf0;
-            if (yp_pair) {
-                const double ps_k = -trace((*var.stress)[e]) / NDIMS;
-                double tr0 = 0.0;
-                for (int d = 0; d < NDIMS; ++d) tr0 += sd0[e*NDIMS + d];
-                const double ps_0 = -tr0 / NDIMS;
-                const double dps1 = ps_k - psp[e],   dps0 = ps_k - ps_0;
-                num_ps += dps1 * dps1;  den_ps += dps0 * dps0;
+        if (k >= 1) {
+            const bool fixed_last = (k == nmax - 1);
+            double num_pf = 0.0, den_pf = 0.0, num_ps = 0.0, den_ps = 0.0;
+            sweep_residual_sums(var, pf, pf_start, yp_pair && (adaptive || fixed_last),
+                                num_pf, den_pf, num_ps, den_ps);
+            d_prev = d_cur;  d_cur = num_pf;
+            // r = ||x^k - x^{k-1}|| / ||x^k - x^0||; denominator == 0 reports 0 (no pair: no P_s)
+            const double rk_pf = (den_pf > 0.0) ? std::sqrt(num_pf / den_pf) : 0.0;
+            const double rk_ps = (den_ps > 0.0) ? std::sqrt(num_ps / den_ps) : 0.0;
+            const bool converged = adaptive && k + 1 >= nsweeps && std::max(rk_pf, rk_ps) < r_stop;
+            if (fixed_last || converged) {
+                r_pf = rk_pf;  r_ps = rk_ps;  ndone = k + 1;
+                if (converged) break;
             }
         }
-        #pragma acc wait   // reduction result is read on the host next
-        const double r_pf = (den_pf > 0.0) ? std::sqrt(num_pf / den_pf) : 0.0;
-        const double r_ps = (den_ps > 0.0) ? std::sqrt(num_ps / den_ps) : 0.0;
-        Variables& mvar = const_cast<Variables&>(var);
-        mvar.cf_pt_resid_pf = std::max(var.cf_pt_resid_pf, r_pf);
-        mvar.cf_pt_resid_ps = std::max(var.cf_pt_resid_ps, r_ps);
-        mvar.cf_pt_resid_win = std::max(var.cf_pt_resid_win, std::max(r_pf, r_ps));
     }
+    // Running MAX since the last .compaction frame (the writer resets; const_cast is its precedent).
+    Variables& mvar = const_cast<Variables&>(var);
+    mvar.cf_nsweeps_max = std::max(var.cf_nsweeps_max, ndone);
+    if (r_pf > var.cf_pt_resid_pf)   // the contraction ratio of the frame's worst substep
+        mvar.cf_mu_rmax = (ndone >= 3 && d_prev > 0.0) ? std::sqrt(d_cur / d_prev) : -1.0;
+    mvar.cf_pt_resid_pf = std::max(var.cf_pt_resid_pf, r_pf);
+    mvar.cf_pt_resid_ps = std::max(var.cf_pt_resid_ps, r_ps);
+    mvar.cf_pt_resid_win = std::max({var.cf_pt_resid_win, r_pf, r_ps});
+}
+
+int cf_substep_count(const Param& param, Variables& var, double dt, double dt_lim)
+{
+    if (param.control.compaction_substep_max == 1)
+        return 1;
+    int nsub = cf_substep_need(dt, dt_lim);
+    // Cap truncation must be OBSERVABLE: a pinned nsub silently runs the pf row above its
+    // own bound. Log the uncapped demand (.compaction sol_nsub_demand_fmax column) and warn once.
+    if (nsub > var.cf_nsub_demand) var.cf_nsub_demand = nsub;
+    if (param.control.compaction_substep_max > 1 && nsub > param.control.compaction_substep_max) {
+        if (!var.cf_nsub_cap_warned) {
+            std::cerr << "Warning: compaction_substep_max = " << param.control.compaction_substep_max
+                      << " truncates the pf subcycle (demand " << nsub << " at step " << var.steps
+                      << ") -- the pore-pressure row is integrating above its own bound. Watch the "
+                      << ".compaction sol_nsub_demand_fmax column; raise control.compaction_substep_max to honor it.\n";
+            var.cf_nsub_cap_warned = true;
+        }
+        nsub = param.control.compaction_substep_max;
+    }
+    return nsub;
+}
+
+void cf_subcycle(const Param& param, Variables& var, int nsub)
+{
+    if (nsub == 1) {
+        // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
+        // cf_coupled_sweeps = the {flux -> compaction -> divq -> pf} sequence, with
+        // damped fixed-point refinement when control.compaction_pt_sweeps > 1.
+        cf_coupled_sweeps(param, var);
+        update_porosity(param, var, *var.porosity);
+        return;
+    }
+    const double dt_full = var.dt;
+    var.dt = dt_full / nsub;   // every compaction-flow kernel reads var.dt internally
+    double_vec& divq_avg = *var.divq_avg;
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, divq_avg)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e) divq_avg[e] = 0.0;
+    for (int s = 0; s < nsub; ++s) {
+        cf_coupled_sweeps(param, var);   // last substep wins
+        // Transport stages only; the once-per-mechanical-step stages (advective-
+        // volume attribution, band relax) run below with the full dt.
+        update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
+        #ifndef ACC
+        #pragma omp parallel for default(none) shared(var, divq_avg)
+        #endif
+        #pragma acc parallel loop gang vector async
+        for (int e = 0; e < var.nelem; ++e)
+            divq_avg[e] += (*var.divq)[e];
+    }
+    var.dt = dt_full;
+    update_porosity(param, var, *var.porosity, PHI_REGULARIZE);
+    double inv_nsub = 1.0 / nsub;
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, divq_avg, inv_nsub)
+    #endif
+    #pragma acc parallel loop gang vector async
+    for (int e = 0; e < var.nelem; ++e)
+        (*var.divq)[e] = divq_avg[e] * inv_nsub;
 }
 
 

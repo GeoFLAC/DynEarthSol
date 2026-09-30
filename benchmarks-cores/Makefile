@@ -344,6 +344,10 @@ restart-cmp:
 #      (nsub 40 -> 10 at frame 2); the other pair cases run the default pointwise bound.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
+# A drifted case: 'make pins PIN=<case>' names the build that made its pin; classify the drift
+# (intended / round-off / unexplained) against that commit, then 'make set CASE=<case>' re-pins.
+# cf-t0 runs 2-D cases only: NDIMS=2 on the sub-make's command line reaches every nested make,
+# so a 3-D default elsewhere cannot pick dynearthsol3d against the 2-D pins.
 cf-t0:
 	${MAKE} cf-t0-run NDIMS=2
 

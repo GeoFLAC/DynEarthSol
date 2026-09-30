@@ -255,11 +255,11 @@ double compute_dt(const Param& param, Variables& var);
 // same pseudo wave speed that defines the inertial density, or the CFL breaks.
 //
 // Two velocity scales feed the formulas:
-//  - vel_bc: caller's boundary-velocity scale. The consumers historically differ
-//    here — compute_dt folds in the surface-process velocity, compute_mass
-//    receives var.max_vbc_val — so it is passed in per caller.
-//  - vel_global: var.max_global_vel_mag — max nodal velocity magnitude, floored
-//    by control.vbc_fallback (see find_max_vbc). Must be up to date when called.
+//  - vel_bc: caller's boundary-velocity scale. compute_dt folds in the
+//    surface-process velocity, compute_mass receives var.max_vbc_val.
+//  - vel_global: var.max_global_vel_mag — max element-mean velocity magnitude (the SOLID
+//    velocity vel_s under compaction flow with compaction_solid_vel_state), floored by
+//    control.vbc_fallback (see find_max_vbc). Must be up to date when called.
 //
 // Pure function of scalars (no Variables) so the CFL invariant is unit-testable:
 // see tests.cxx:test_mass_scaling().

@@ -411,6 +411,11 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // material is unset. var.cf_nsolid_markers.
 // sol_cfl_eff_fmin = the smallest control.compaction_cfl_factor the residual
 // guard put in use since the last frame; equals compaction_cfl_factor when the guard never acted.
+// sol_mu = the PT sweeps' contraction ratio ||pf^k - pf^{k-1}|| /
+// ||pf^{k-1} - pf^{k-2}|| at the final sweep of the substep that set sol_pt_resid_pf_fmax this frame; the
+// residual after n sweeps is ~ mu^(n-1) (1-mu)/(1-mu^n). -1 with fewer than 3 sweeps. var.cf_mu_rmax.
+// n_sweeps (appended after mu_rmax) = the most PT sweeps any substep took since the last frame: compaction_pt_sweeps
+// unless control.compaction_pt_sweeps_max is set, 0 on the legacy single pass. var.cf_nsweeps_max.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -760,6 +765,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "heat_rock[J]", 14, 8, var.cf_heat_rock);
     cf_int(row, "mk_solid", 8, var.cf_nsolid_markers);
     cf_real(row, "sol_cfl_eff_fmin", 10, 4, var.cf_cfl_eff_min);
+    cf_real(row, "sol_mu", 10, 4, var.cf_mu_rmax);
+    cf_int(row, "sol_sweeps_fmax", 8, var.cf_nsweeps_max);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -1143,6 +1150,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         const_cast<Variables&>(var).cf_pt_resid_pf = -1.0;
         const_cast<Variables&>(var).cf_pt_resid_ps = -1.0;
         const_cast<Variables&>(var).cf_cfl_eff_min = var.cf_cfl_eff;
+        const_cast<Variables&>(var).cf_mu_rmax = -1.0;
+        const_cast<Variables&>(var).cf_nsweeps_max = 0;
         const_cast<Variables&>(var).cf_nsolve_noconv = 0;
         const_cast<Variables&>(var).cf_nsolve_nonmono = 0;
     }
@@ -1571,6 +1580,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // control.compaction_cfl_factor guard state: lagged too (updated only at the compute_dt refresh).
         bin.write_scalar(var.cf_cfl_eff, "compaction_cfl_eff");
         bin.write_scalar(var.cf_pt_resid_win, "compaction_pt_resid_win");
+        // The two halves of dt_cf (compute_dt), lagged with it.
+        bin.write_scalar(var.dt_cf_diff, "dt_compaction_diff");
+        bin.write_scalar(var.dt_cf_rate, "dt_compaction_rate");
         // Nodal porosity: ONE-STEP-LAGGED state -- the bottom-reservoir Darcy influx
         // (compute_darcy_flux) consumes phi_n BEFORE the same pass recomputes it, and the
         // projection source (porosity) has already been advanced by update_porosity,

@@ -389,6 +389,8 @@ struct Control {
     double compaction_pc_limit_ratio; // compaction-pressure limit: |P_c| <= compaction_pc_limit_ratio*max(|P_s|,compaction_pc_limit_floor)
     double compaction_pc_limit_floor; // floor [Pa] on |P_s| in the P_c clamp (0 = off)
                                       // resistance survives at the free surface where P_s->0 (0 = off)
+    int    compaction_pt_sweeps_max; // adaptive sweeps: after compaction_pt_sweeps, keep sweeping while the
+                                    // residual is >= compaction_pt_tol/4, up to this count. 0 = fixed count.
     int    compaction_pt_sweeps;    // damped fixed-point (pseudo-transient) sweeps of the coupled
                                     // {darcy flux -> compaction -> div q -> pf} sequence per compaction flow
                                     // (sub)step, iterating FROM the frozen substep-start pf/P_c so the
@@ -1642,6 +1644,9 @@ struct Variables {
     double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
     double dt_cf;       // explicit pf-diffusion CFL limit from compute_dt (compaction flow, times
                          // control.compaction_cfl_factor); sizes the compaction-flow subcycle count
+    double dt_cf_diff;  // its halves: the pointwise diffusion bound min 0.5*h^2/D_h (unscaled) and the
+    double dt_cf_rate;  // porosity-rate / rock-melt caps, dt_cf = min(factor*diff, rate); LAGGED like
+                         // dt_cf (checkpointed).
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
     int cf_nsub_demand; // UNCAPPED subcycle demand ceil(dt/(0.9*dt_cf)), running MAX since the
@@ -1664,7 +1669,12 @@ struct Variables {
                              // legitimate 0 on non-pair multi-sweep runs)
     double cf_cfl_eff;      // control.compaction_cfl_factor after the residual guard; LAGGED (checkpointed)
     double cf_pt_resid_win; // max PT-sweep residual since the last guard update; LAGGED (checkpointed)
-    double cf_cfl_eff_min;  // min of cf_cfl_eff since the last .compaction frame (.compaction cfl_eff_min)
+    double cf_cfl_eff_min;  // min of cf_cfl_eff since the last .compaction frame (.compaction sol_cfl_eff_fmin)
+    int    cf_nsweeps_max;   // most PT sweeps any substep took since the last .compaction frame (.compaction sol_sweeps_fmax;
+                              // 0 on the legacy single pass)
+    double cf_mu_rmax;      // PT-sweep contraction ||pf^k - pf^{k-1}|| / ||pf^{k-1} - pf^{k-2}|| of the
+                             // final sweep AT the substep that set cf_pt_resid_pf this frame (a frame max
+                             // of mu alone is dominated by near-converged substeps); -1 = no estimate
     int cf_nsolve_nonmono;  // decomp_pe_solve solves whose residual changes sign more than once
                              // on the bracket: max per-(sub)step count since the last .compaction
                              // frame; nonzero = the tensile datum drove the solve past its

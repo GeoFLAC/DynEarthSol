@@ -116,6 +116,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_cfl_eff = param.control.compaction_cfl_factor; // restart overwrites it from the checkpoint
     var.cf_pt_resid_win = 0.0;
     var.cf_cfl_eff_min = param.control.compaction_cfl_factor;
+    var.cf_mu_rmax = -1.0;
+    var.cf_nsweeps_max = 0;
     var.cf_nsolve_noconv = 0;    // M3b decomp-solve non-convergence counter
     var.cf_nsolve_nonmono = 0;   // run-3 A2-M3B non-monotone-root counter
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated

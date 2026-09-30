@@ -78,6 +78,7 @@ void init_var(const Param& param, Variables& var)
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
     var.dt_cf = std::numeric_limits<double>::max();   // set by compute_dt when compaction-flow is on
+    var.dt_cf_diff = var.dt_cf_rate = var.dt_cf;
     var.mass_vel_mag = 0.0;   // set at every compute_mass call site (see parameters.hpp)
     var.dt_elastic_ref = 0.0;   // control.dt_collapse_factor: unchecked until an interval closes
     var.dt_elastic_win_min = std::numeric_limits<double>::max();
@@ -1130,6 +1131,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.cf_cfl_eff = param.control.compaction_cfl_factor;
             }
             var.cf_cfl_eff_min = var.cf_cfl_eff;
+            // The two halves of dt_cf, lagged with it.
+            bin.read_scalar(var.dt_cf_diff, "dt_compaction_diff");
+            bin.read_scalar(var.dt_cf_rate, "dt_compaction_rate");
             // Segregation state consumed by the first restarted step BEFORE it is recomputed:
             // vel_s feeds update_strain_rate / update_coordinate (the solid-velocity split --
             // leaving it zero freezes the mesh and zeroes the strain rate for one step), and
@@ -2238,64 +2242,9 @@ int main(int argc, const char* argv[])
                 var.cf_lam_dil_max = std::max(var.cf_lam_dil_max,
                                                compute_dilatancy_source(param, var,
                                                                         *var.cf_dphi_pl_rate));
-                if (param.control.compaction_substep_max != 1 && var.dt_cf > 0.0 &&
-                    var.dt_cf < std::numeric_limits<double>::max()) {
-                    cf_nsub = (int) std::ceil(var.dt / (0.9 * var.dt_cf));
-                    if (cf_nsub < 1) cf_nsub = 1;
-                    // Cap truncation must be OBSERVABLE (run-5 F7): a pinned nsub silently runs the
-                    // pf row above its own CFL. Log the uncapped demand (.compaction nsub_demand column)
-                    // and warn once.
-                    if (cf_nsub > var.cf_nsub_demand) var.cf_nsub_demand = cf_nsub;
-                    if (param.control.compaction_substep_max > 1 && cf_nsub > param.control.compaction_substep_max) {
-                        if (!var.cf_nsub_cap_warned) {
-                            std::cerr << "WARNING: compaction_substep_max = " << param.control.compaction_substep_max
-                                      << " truncates the pf subcycle (demand " << cf_nsub
-                                      << " at step " << var.steps
-                                      << ") -- the pore-pressure row is integrating above its own "
-                                      << "CFL. Watch the .compaction nsub_demand column; raise "
-                                      << "control.compaction_substep_max to honor it.\n";
-                            var.cf_nsub_cap_warned = true;
-                        }
-                        cf_nsub = param.control.compaction_substep_max;
-                    }
-                }
-                if (cf_nsub == 1) {
-                    // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
-                    // cf_coupled_sweeps = the {flux -> compaction -> divq -> pf} sequence, with
-                    // damped fixed-point refinement when control.compaction_pt_sweeps > 1.
-                    cf_coupled_sweeps(param, var);
-                    update_porosity(param, var, *var.porosity);
-                } else {
-                    const double dt_full = var.dt;
-                    var.dt = dt_full / cf_nsub;   // every compaction-flow kernel reads var.dt internally
-                    double_vec& divq_avg = *var.divq_avg;
-    #ifndef ACC
-                    #pragma omp parallel for default(none) shared(var, divq_avg)
-    #endif
-                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-                    for (int e = 0; e < var.nelem; ++e) divq_avg[e] = 0.0;
-                    for (int s = 0; s < cf_nsub; ++s) {
-                        cf_coupled_sweeps(param, var);   // last substep wins
-                        // Transport stages only; the once-per-mechanical-step stages (advective-
-                        // volume attribution, band relax) run below with the full dt.
-                        update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
-                        #ifndef ACC
-                        #pragma omp parallel for default(none) shared(var, divq_avg)
-                        #endif
-                        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-                        for (int e = 0; e < var.nelem; ++e)
-                            divq_avg[e] += (*var.divq)[e];
-                    }
-                    var.dt = dt_full;
-                    update_porosity(param, var, *var.porosity, PHI_REGULARIZE);
-                    double inv_nsub = 1.0 / cf_nsub;
-                    #ifndef ACC
-                    #pragma omp parallel for default(none) shared(var, divq_avg, inv_nsub)
-                    #endif
-                    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-                    for (int e = 0; e < var.nelem; ++e)
-                        (*var.divq)[e] = divq_avg[e] * inv_nsub;
-                }
+                // Substep count from the pointwise pf CFL and the compaction flow (sub)cycle (compaction_flow.cxx).
+                cf_nsub = cf_substep_count(param, var, var.dt, var.dt_cf);
+                cf_subcycle(param, var, cf_nsub);
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
                 // Katz melting: marker depletion / solidified-melt markers from the increment the
                 // porosity update just integrated (var.dt is the full step again here).

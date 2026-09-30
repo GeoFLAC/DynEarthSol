@@ -1169,20 +1169,22 @@ static void declare_parameters(opt::Registry &cfg,
          "the single-pass operator-split lag is closed within the step (prerequisite for the "
          "viscoelastic effective-pressure pair, Stage 3 of the trace-stabilization PRD). 1 (default) "
          "= the legacy single pass, bit-exact.\n")
+        ("control.compaction_pt_sweeps_max", opt::value<int>(&p.control.compaction_pt_sweeps_max)->default_value(0),
+         "Adaptive PT sweeps: after compaction_pt_sweeps sweeps, keep sweeping while the fixed-point "
+         "residual (max of pf and P_s) is >= compaction_pt_tol/4, up to this count, so a stiff split (a "
+         "pond at porosity_max) converges at no cost elsewhere. Must be 0 (the fixed count, "
+         "default) or >= compaction_pt_sweeps, with compaction_pt_sweeps >= 2 and compaction_pt_tol > 0.\n")
         ("control.compaction_pt_relax", opt::value<double>(&p.control.compaction_pt_relax)->default_value(1.0),
          "Damping factor omega in (0, 1] of the PT-sweep iterate, pf^k = (1-omega)*pf^(k-1) + "
          "omega*F(pf^(k-1)). Default 1 (undamped: the iteration is monotone, so damping only "
          "slows it). Set < 1 only for a configuration whose sweep does not contract. Migration "
          "(DEV, 2026-07-28): the default was 0.7.\n")
         ("control.compaction_pt_tol", opt::value<double>(&p.control.compaction_pt_tol)->default_value(0.05),
-         "PT-sweep residual WARNING threshold (Tier-2 T2-S4): the .compaction pt_resid_pf column is "
-         "the last-sweep fixed-point residual ||pf^k - pf^(k-1)||/||pf^k - pf^0|| (max over a "
-         "frame's substeps; -1 = no multi-sweep data). One stderr line per FRAME when exceeded. "
-         "Never changes the GLOBAL dt or the sweep count; with control.compaction_cfl_factor > 1 it also "
-         "triggers that factor's residual guard, which sets the subcycle count. 0 disables both. "
-         "Default 0.05 "
-         "(heuristic, untuned -- an order above the converged production residual, an order "
-         "below the 0.196 a non-contracting split reads).\n")
+         "PT-sweep residual tolerance. The .compaction sol_pt_resid_pf_fmax column is the last-sweep "
+         "residual ||pf^k - pf^(k-1)||/||pf^k - pf^0|| (max over a frame; -1 = no multi-sweep "
+         "data); above this, one stderr line per frame. It never changes dt, but sets the stops "
+         "of compaction_pt_sweeps_max and the Anderson solver and the compaction_cfl_factor guard; 0 disables "
+         "the warning and the guard. Default 0.05 (heuristic).\n")
         ("control.compaction_eigenstrain_max", opt::value<double>(&p.control.compaction_eigenstrain_max)->default_value(1.0e-3),
          "Compaction-flow clamp on the per-step melt-migration eigenstrain |dv_fluid| = |div(q)*dt| applied to "
          "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
@@ -1214,8 +1216,9 @@ static void declare_parameters(opt::Registry &cfg,
          "3-sweep stability limit measured 9-28x the bound in 2D with compaction_yp_pair and "
          "compaction_dphi_frac = 0.05 (rm-evp-f0, low-phi-layers-evp-2d frames). GUARD: with "
          "compaction_pt_sweeps > 1 and compaction_pt_tol > 0, at every dt refresh (10 steps) the factor in use "
-         "(.compaction cfl_eff_min) halves toward 1 when the PT-sweep residual since the last refresh "
-         "exceeded compaction_pt_tol, and grows 1.25x below compaction_pt_tol/4. Default 1 (bit-exact with the "
+         "(.compaction cfl_eff_min) is set to where the PT-sweep residual since the last refresh would sit "
+         "at compaction_pt_tol/2 (r ~ factor^(sweeps-1)) whenever it left the band [tol/4, tol], at most 2x "
+         "per refresh, within [1, factor]. Default 1 (bit-exact with the "
          "pointwise bound); opt in per cfg, validated on 2-D EVP pair runs with compaction_pt_sweeps >= 3 and "
          "compaction_dphi_frac > 0. Unguarded, 4 took rm-evp-f0 to 55 kyr in 6 min against 19 at 1, phi "
          "within 2.5e-4 of the factor-1 run over 50-52 kyr; guarded, its 75-80 kyr drainage "
@@ -4384,7 +4387,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     }
                 }
             }
-            // control.compaction_cfl_factor: below the pair block so compaction_pt_sweeps is final for the guard checks.
+            // control.compaction_cfl_factor and compaction_pt_sweeps_max: below the pair block so compaction_pt_sweeps is final.
+            if ( p.control.compaction_pt_sweeps_max < 0
+                 || (p.control.compaction_pt_sweeps_max > 0 && (p.control.compaction_pt_sweeps_max < p.control.compaction_pt_sweeps
+                                                     || p.control.compaction_pt_sweeps < 2 || p.control.compaction_pt_tol <= 0.0)) ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pt_sweeps_max must be 0 (fixed count) or >= "
+                          "compaction_pt_sweeps, with compaction_pt_sweeps >= 2 and compaction_pt_tol > 0; got ",
+                          p.control.compaction_pt_sweeps_max, " with compaction_pt_sweeps ", p.control.compaction_pt_sweeps, ".");
+            }
             if ( p.control.compaction_cfl_factor < 1.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_cfl_factor must be >= 1 (it relaxes the pointwise "
                           "bound; tighten dt with control.dt_fraction); got ", p.control.compaction_cfl_factor, ".");

@@ -2119,10 +2119,11 @@ double compute_dt(const Param& param, Variables& var)
     double hydro_wave_floor = std::numeric_limits<double>::max();
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
-    double dt_cf = std::numeric_limits<double>::max();   // compaction flow (McKenzie) pf-diffusion limit
-    double dt_cf_ceil = std::numeric_limits<double>::max();   // the same with the unscaled diffusion bound
-    // RETIRED limit (see the note at its old arming site): no longer reduced over elements
-    // nor entered into the dt min -- only printed, so the dt-dump column layout holds.
+    // Compaction flow (McKenzie) pf limits, reduced separately and combined below the loop (min is exact):
+    double dt_cf = std::numeric_limits<double>::max();        // diffusion bound x the guarded factor
+    double dt_cf_diff = std::numeric_limits<double>::max();   // diffusion bound 0.5*h^2/D_h, unscaled
+    double dt_cf_rate = std::numeric_limits<double>::max();   // porosity-rate and rock-melt caps
+    // Retired pf-coupling limit: always DBL_MAX, printed only so the dt-dump column layout holds.
     const double dt_pe_retired = std::numeric_limits<double>::max();
     double dt_tadv = std::numeric_limits<double>::max();   // compaction-flow thermal-advection Courant (GLOBAL dt)
     double minl = std::numeric_limits<double>::max();
@@ -2160,15 +2161,21 @@ double compute_dt(const Param& param, Variables& var)
     double rm_tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;
     double phi_st = cf_storage_phi_floor(param, 0.0);   // the fluid row's floor: raw phi unless rock melting
     double cfl_f = var.cf_cfl_eff;   // control.compaction_cfl_factor after the residual guard
+    // The pseudo-mass CFL bounds the SOLID momentum integration: under compaction_solid_vel_state vel_s is
+    // the integrated state and the field the mesh moves with. The mixture adds phi_n*v_d, whose
+    // explicit terms dt_cf and dt_tadv bound separately; read here, a melt burst would shrink dt
+    // and lighten the solid pseudo-mass.
+    const array_t* vel_cfl = (param.control.is_compaction_flow() && param.control.compaction_solid_vel_state)
+                           ? var.vel_s : var.vel;
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_ceil, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_diff, dt_cf_rate, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st, cfl_f) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
+        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st, cfl_f, vel_cfl) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_ceil, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_diff, dt_cf_rate, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2178,7 +2185,7 @@ double compute_dt(const Param& param, Variables& var)
         int n2 = (*var.connectivity)[e][2];
 
         // Mean of the element's nodal velocities
-        ConstArrayIndirectAccessor v = var.vel->view_const((*var.connectivity)[e]);
+        ConstArrayIndirectAccessor v = vel_cfl->view_const((*var.connectivity)[e]);
         double weight = 1.0 / NODES_PER_ELEM; 
 
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -2337,11 +2344,11 @@ double compute_dt(const Param& param, Variables& var)
                                              var.mat->bulkm(e));
                 }
                 const double D_h = (k / cf_eta_f(param)) / S_f;
-                // control.compaction_cfl_factor scales only the substep bound; dt_cf_ceil keeps the unscaled
-                // one for the global dt, and the porosity-rate caps below feed both unscaled.
+                // control.compaction_cfl_factor scales only the substep bound; the unscaled one feeds the
+                // global ceiling, and the porosity-rate caps below are unscaled.
                 if (D_h > 0.0) {
                     dt_cf = std::min(dt_cf, cfl_f * 0.5 * minh * minh / D_h);
-                    dt_cf_ceil = std::min(dt_cf_ceil, 0.5 * minh * minh / D_h);
+                    dt_cf_diff = std::min(dt_cf_diff, 0.5 * minh * minh / D_h);
                 }
             }
 
@@ -2381,10 +2388,8 @@ double compute_dt(const Param& param, Variables& var)
                     adphi += std::fabs(cf_melt_src(msrc, r2));
                 }
                 const double dphi_cap = param.control.compaction_dphi_frac * param.ic.porosity_blob_background;
-                if (adphi > 0.0) {
-                    dt_cf = std::min(dt_cf, dphi_cap / adphi);
-                    dt_cf_ceil = std::min(dt_cf_ceil, dphi_cap / adphi);
-                }
+                if (adphi > 0.0)
+                    dt_cf_rate = std::min(dt_cf_rate, dphi_cap / adphi);
                 // Rock melting: evaluated fresh (its pressure is the step-top ref_pressure_e). The
                 // step applies the frozen-rate increment A*(1 - exp(-dt/tau)), A = |rate|*tau, so
                 // the cap is dt <= -tau*ln(1 - cap/A) and none when A <= cap; bounding the raw
@@ -2397,8 +2402,7 @@ double compute_dt(const Param& param, Variables& var)
                     const double A = std::fabs(r) * tau;
                     if (A > dphi_cap) {
                         const double dt_rm = -tau * std::log(1.0 - dphi_cap / A);
-                        dt_cf = std::min(dt_cf, dt_rm);
-                        dt_cf_ceil = std::min(dt_cf_ceil, dt_rm);
+                        dt_cf_rate = std::min(dt_cf_rate, dt_rm);
                     }
                 }
             }
@@ -2669,7 +2673,11 @@ double compute_dt(const Param& param, Variables& var)
     //     nsub <= compaction_substep_max with each substep <= dt_cf (= dt_cf_ceil at the default factor).
     // The raw per-substep limit is kept in var.dt_cf to size the subcycle count; the global
     // ceiling is built from dt_cf_ceil, so control.compaction_cfl_factor never lengthens the step.
+    dt_cf = std::min(dt_cf, dt_cf_rate);
     var.dt_cf = dt_cf;
+    var.dt_cf_diff = dt_cf_diff;
+    var.dt_cf_rate = dt_cf_rate;
+    const double dt_cf_ceil = std::min(dt_cf_diff, dt_cf_rate);
     double dt_cf_eff = dt_cf_ceil;
     if (param.control.compaction_substep_max == 0)
         dt_cf_eff = std::numeric_limits<double>::max();

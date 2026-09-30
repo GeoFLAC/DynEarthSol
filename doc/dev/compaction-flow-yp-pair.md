@@ -146,7 +146,7 @@ sets the factor in use (`sol_cfl_eff_fmin`).
 backward-Euler step of the pair's pf row. Anderson acceleration (Walker & Ni 2011) runs on
 the same sweep map `F(x)`, evaluated undamped. Depth 10 (`CF_AA_DEPTH`); a column whose
 Cholesky pivot falls below `1e-10` of its diagonal is dropped with every older one. The
-mixing `beta = 1/(1 + dt/dt_compaction_diff)` damps the update. The solve stops at `k >= 1` when
+mixing `beta = 1/(1 + dt/dt_cf_diff)` damps the update. The solve stops at `k >= 1` when
 `||F(x_k) - x_k|| < compaction_pt_tol/4 * ||F(x_k) - pf_start||`. `compaction_aa_max_cfl` times the
 pointwise diffusion bound and the porosity-rate caps size the substeps. After
 `compaction_aa_maxit` evaluations (default 100) or a non-finite residual, the substep start is
