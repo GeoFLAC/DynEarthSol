@@ -449,8 +449,10 @@ struct Control {
     int    compaction_substep_max;  // pf/porosity subcycles per mechanical step: 0 = uncapped auto,
                                     // 1 = legacy (dt_cf clamps the global dt), > 1 = capped auto
     double compaction_cfl_factor;   // multiplier on the pointwise pf-diffusion bound 0.5*h^2/D_h in the
-                                    // substep limit dt_cf only; 1 = the pointwise bound, bit-exact
-                                    // (default 1; guarded by compaction_pt_tol when > 1)
+                                    // substep limit dt_cf only; 1 = the pointwise bound
+    int    compaction_pressure_solver; // control.compaction_pressure_solver: cf_pf_picard (default) or cf_pf_anderson
+    double compaction_aa_max_cfl;   // anderson: cap the BE substep at this multiple of 0.5*h^2/D_h (0 = none)
+    int    compaction_aa_maxit;     // anderson: iterations before the substep is redone by the Picard path
     bool   compaction_ps_from_ref;         // source of the solid pressure P_s the FLUID coupling reads (pf_target,
                                     // P_c clamp, hydrofracture cap): true = the K-free analytic reference
                                     // lithostat var.ref_pressure_e; false = the live element stress trace
@@ -1227,6 +1229,11 @@ enum CfLedger {
     LED_OUTFLUX_RAW, LED_PINNED_TOP, LED_ROCK, N_CF_LEDGER
 };
 
+enum CfPfSolver {
+    cf_pf_picard = 0,
+    cf_pf_anderson = 1
+};
+
 enum MassScalingReferenceSpeed {
     mass_scaling_speed_shear = 0,
     mass_scaling_speed_bulk = 1
@@ -1642,11 +1649,14 @@ struct Variables {
     double dt;
     double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
     double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
-    double dt_cf;       // explicit pf-diffusion CFL limit from compute_dt (compaction flow, times
-                         // control.compaction_cfl_factor); sizes the compaction-flow subcycle count
+    double dt_cf;       // pf-diffusion substep limit [s] from compute_dt (compaction flow); sizes
+                         // the compaction-flow subcycle count. LAGGED like dt: compute_dt refreshes it
+                         // every slow_updates_interval steps and at each remesh, so a
+                         // checkpoint restores it (never recomputed) for a bit-exact restart
     double dt_cf_diff;  // its halves: the pointwise diffusion bound min 0.5*h^2/D_h (unscaled) and the
     double dt_cf_rate;  // porosity-rate / rock-melt caps, dt_cf = min(factor*diff, rate); LAGGED like
-                         // dt_cf (checkpointed).
+                         // dt_cf (checkpointed). The Anderson path sizes its substeps from them.
+    int cf_aa_nfallback; // Anderson substeps redone by the Picard path since the last .compaction frame
     int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
                          // the main loop, written to modelname.compaction)
     int cf_nsub_demand; // UNCAPPED subcycle demand ceil(dt/(0.9*dt_cf)), running MAX since the
@@ -1974,10 +1984,18 @@ struct Variables {
                                     // written by update_cf_damage, read via cf_phi_c_eff by the
                                     // transport kernels. Persistent state: NN-remapped, zeroed and
                                     // diluted by deposition like plstrain, saved with the frame.
-    // Pre-final-sweep iterates for the T2-S4 residual (pf^{k-1}, written-back P_s^{k-1});
-    // same lifetime as cf_pf_start. Dedicated: etmp/tmp_result are clobbered by the chain.
+    // Pre-final-sweep iterates (pf^{k-1}, written-back P_s^{k-1}) for the PT residual; same
+    // lifetime as cf_pf_start. Dedicated: etmp/tmp_result are clobbered by the chain.
     double_vec *cf_pf_prev = nullptr;
     double_vec *cf_ps_prev = nullptr;
+    // Anderson solver scratch (control.compaction_pressure_solver = anderson; sized 0 otherwise), one substep's life:
+    // the residual and damped-image rings (2*CF_AA_SLOTS element vectors), the current iterate, and the
+    // substep-start var.compaction (compute_compaction advances it) and nodal var.phi_n (the base influx
+    // reads it lagged) for a fallback to start over from.
+    double_vec *cf_aa_hist = nullptr;
+    double_vec *cf_aa_x = nullptr;
+    double_vec *cf_aa_pc0 = nullptr;
+    double_vec *cf_aa_phin0 = nullptr;
     // Per-step cached nodal reference head (build_cf_psi_ref) + per-chain Darcy scratch
     // hoisted out of compute_darcy_flux (the subcycled/swept path must not allocate).
     double_vec *cf_psi_ref_n = nullptr;

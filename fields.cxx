@@ -12,8 +12,8 @@
 #include "mpi_simulation.hpp"
 #include "hydraulics.hpp"
 #include "utils.hpp"
-#include "point_sources.hpp"
 #include "compaction_flow.hpp"
+#include "point_sources.hpp"
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -118,6 +118,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_cfl_eff_min = param.control.compaction_cfl_factor;
     var.cf_mu_rmax = -1.0;
     var.cf_nsweeps_max = 0;
+    var.cf_aa_nfallback = 0;
     var.cf_nsolve_noconv = 0;    // M3b decomp-solve non-convergence counter
     var.cf_nsolve_nonmono = 0;   // run-3 A2-M3B non-monotone-root counter
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
@@ -129,8 +130,13 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_phi_vap       = new double_vec(e, 0.0);   // cavitation void porosity (persistent)
     var.cf_phi_vap_start = new double_vec(e, 0.0);
     var.cf_damage        = new double_vec(e, 0.0);   // plastic damage D (persistent, like plstrain)
-    var.cf_pf_prev  = new double_vec(e, 0.0);  // pre-final-sweep iterates (T2-S4 residual)
+    var.cf_pf_prev  = new double_vec(e, 0.0);  // pre-final-sweep iterates (PT-sweep residual)
     var.cf_ps_prev  = new double_vec(e, 0.0);
+    const std::size_t eaa = (param.control.compaction_pressure_solver == cf_pf_anderson) ? std::size_t(e) : 0;
+    var.cf_aa_hist  = new double_vec(2 * CF_AA_SLOTS * eaa, 0.0);   // Anderson scratch (one substep)
+    var.cf_aa_x     = new double_vec(eaa, 0.0);
+    var.cf_aa_pc0   = new double_vec(eaa, 0.0);
+    var.cf_aa_phin0 = new double_vec(eaa ? std::size_t(n) : 0, 0.0);
     var.cf_psi_ref_n = new double_vec(n, 0.0);  // per-step nodal reference head cache
     var.cf_psi_n     = new double_vec(n, 0.0);  // per-chain Darcy scratch (see compaction_flow.cxx)
     var.cf_psi_e     = new double_vec(e, 0.0);
@@ -327,12 +333,14 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.cf_phi_vap_start, var.nelem, 0.0);
     renew(var.cf_pf_prev, var.nelem, 0.0);
     renew(var.cf_ps_prev, var.nelem, 0.0);
-    delete var.cf_psi_ref_n;
-    var.cf_psi_ref_n = new double_vec(var.nnode, 0.0);
-    delete var.cf_psi_n;
-    var.cf_psi_n = new double_vec(var.nnode, 0.0);
-    delete var.cf_psi_e;
-    var.cf_psi_e = new double_vec(var.nelem, 0.0);
+    const std::size_t eaa = (param.control.compaction_pressure_solver == cf_pf_anderson) ? std::size_t(var.nelem) : 0;
+    renew(var.cf_aa_hist, 2 * CF_AA_SLOTS * eaa, 0.0);
+    renew(var.cf_aa_x, eaa, 0.0);
+    renew(var.cf_aa_pc0, eaa, 0.0);
+    renew(var.cf_aa_phin0, eaa ? std::size_t(var.nnode) : 0, 0.0);
+    renew(var.cf_psi_ref_n, var.nnode, 0.0);
+    renew(var.cf_psi_n, var.nnode, 0.0);
+    renew(var.cf_psi_e, var.nelem, 0.0);
     const std::size_t ecf = param.control.is_compaction_flow()
         ? std::size_t(var.nelem) : 0;
     delete var.cf_ten_max;

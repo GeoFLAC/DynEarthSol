@@ -415,7 +415,10 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // ||pf^{k-1} - pf^{k-2}|| at the final sweep of the substep that set sol_pt_resid_pf_fmax this frame; the
 // residual after n sweeps is ~ mu^(n-1) (1-mu)/(1-mu^n). -1 with fewer than 3 sweeps. var.cf_mu_rmax.
 // n_sweeps (appended after mu_rmax) = the most PT sweeps any substep took since the last frame: compaction_pt_sweeps
-// unless control.compaction_pt_sweeps_max is set, 0 on the legacy single pass. var.cf_nsweeps_max.
+// unless control.compaction_pt_sweeps_max is set, 0 on the legacy single pass; Anderson iterations under
+// control.compaction_pressure_solver = anderson. var.cf_nsweeps_max.
+// n_aa_fallback (appended after n_sweeps) = Anderson substeps since the last frame that did not converge
+// and were redone by the Picard path; 0 under picard. var.cf_aa_nfallback.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -767,6 +770,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "sol_cfl_eff_fmin", 10, 4, var.cf_cfl_eff_min);
     cf_real(row, "sol_mu", 10, 4, var.cf_mu_rmax);
     cf_int(row, "sol_sweeps_fmax", 8, var.cf_nsweeps_max);
+    cf_int(row, "sol_aa_fallback_fcount", 8, var.cf_aa_nfallback);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the
@@ -1152,6 +1156,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         const_cast<Variables&>(var).cf_cfl_eff_min = var.cf_cfl_eff;
         const_cast<Variables&>(var).cf_mu_rmax = -1.0;
         const_cast<Variables&>(var).cf_nsweeps_max = 0;
+        const_cast<Variables&>(var).cf_aa_nfallback = 0;
         const_cast<Variables&>(var).cf_nsolve_noconv = 0;
         const_cast<Variables&>(var).cf_nsolve_nonmono = 0;
     }
@@ -1580,7 +1585,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         // control.compaction_cfl_factor guard state: lagged too (updated only at the compute_dt refresh).
         bin.write_scalar(var.cf_cfl_eff, "compaction_cfl_eff");
         bin.write_scalar(var.cf_pt_resid_win, "compaction_pt_resid_win");
-        // The two halves of dt_cf (compute_dt), lagged with it.
+        // The two halves of dt_cf (compute_dt), lagged with it: the Anderson path sizes its substeps from them.
         bin.write_scalar(var.dt_cf_diff, "dt_compaction_diff");
         bin.write_scalar(var.dt_cf_rate, "dt_compaction_rate");
         // Nodal porosity: ONE-STEP-LAGGED state -- the bottom-reservoir Darcy influx

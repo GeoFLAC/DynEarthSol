@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_COMPACTION_FLOW_HPP
 #define DYNEARTHSOL3D_COMPACTION_FLOW_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -408,6 +409,30 @@ void update_cf_cfl_guard(const Param& param, Variables& var);
 // because the stop must land inside the band or the guard would halve a converged substep's factor.
 constexpr double CF_PT_TOL_GROW = 0.25;
 
+// control.compaction_pressure_solver = anderson: each substep is ONE backward-Euler step of the pf row, solved by
+// Anderson acceleration (Walker & Ni 2011) of the same sweep map the Picard path iterates, so the
+// pointwise diffusion CFL no longer sizes the substeps. Each history slot is one named reduction.
+// Drop ratio: the pivot is sin^2 of a column's angle to the newer ones, so 1e-10 keeps
+// cond(A) <= ~1e10. The iteration cap is control.compaction_aa_maxit.
+// DEV(provisional, 2026-10-01): depth 10 and drop 1e-10 rest on the analysis/examples/289
+//   prototype on four saved frames only (doc/dev/compaction-flow.md, anderson-depth).
+constexpr int    CF_AA_DEPTH = 10;
+constexpr int    CF_AA_SLOTS = CF_AA_DEPTH + 1;
+constexpr double CF_AA_DROP  = 1.0e-10;
+// The Anderson substep bound: the porosity-rate / rock-melt caps, and control.compaction_aa_max_cfl times the
+// pointwise diffusion bound when that is set (compute_dt's two halves, var.dt_cf_diff/_rate).
+inline double cf_aa_dt_limit(const Param& param, double dt_diff, double dt_rate)
+{
+    return (param.control.compaction_aa_max_cfl > 0.0) ? std::min(dt_rate, param.control.compaction_aa_max_cfl * dt_diff)
+                                            : dt_rate;
+}
+// The per-substep bound of the configured pf solver: the Picard sweeps' var.dt_cf, or the Anderson
+// bound. One owner for the subcycle count and the restart dt clamp.
+inline double cf_substep_limit(const Param& param, const Variables& var)
+{
+    return (param.control.compaction_pressure_solver == cf_pf_anderson)
+         ? cf_aa_dt_limit(param, var.dt_cf_diff, var.dt_cf_rate) : var.dt_cf;
+}
 // Substeps that keep each one 10% under the bound dt_lim: ceil(dt/(0.9 dt_lim)), 1 without a bound.
 inline int cf_substep_need(double dt, double dt_lim)
 {
@@ -418,9 +443,10 @@ inline int cf_substep_need(double dt, double dt_lim)
 // The main loop's substep count: cf_substep_need, 1 under control.compaction_substep_max = 1, capped by
 // compaction_substep_max > 1 with the uncapped demand logged (.compaction sol_nsub_demand_fmax) and one warning.
 int cf_substep_count(const Param& param, Variables& var, double dt, double dt_lim);
-// The compaction flow (sub)cycle of one mechanical step: nsub substeps of {pf sweeps (cf_coupled_sweeps), porosity
-// transport}, the regularization once at the full dt, div q averaged over the substeps; nsub = 1 is the
-// legacy single pass.
+// The compaction flow (sub)cycle of one mechanical step: nsub substeps of {pf solve, porosity transport}, the
+// regularization once at the full dt, div q averaged over the substeps. The pf solve is the Picard sweeps
+// (cf_coupled_sweeps; nsub = 1 is the legacy single pass) or one Anderson solve, a substep it cannot
+// converge redone by the sweeps at var.dt_cf (.compaction n_aa_fallback).
 void cf_subcycle(const Param& param, Variables& var, int nsub);
 
 // Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills

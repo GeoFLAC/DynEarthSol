@@ -2344,8 +2344,8 @@ double compute_dt(const Param& param, Variables& var)
                                              var.mat->bulkm(e));
                 }
                 const double D_h = (k / cf_eta_f(param)) / S_f;
-                // control.compaction_cfl_factor scales only the substep bound; the unscaled one feeds the
-                // global ceiling, and the porosity-rate caps below are unscaled.
+                // control.compaction_cfl_factor scales only the Picard substep bound; the unscaled one feeds
+                // the global ceiling and the Anderson path's mixing.
                 if (D_h > 0.0) {
                     dt_cf = std::min(dt_cf, cfl_f * 0.5 * minh * minh / D_h);
                     dt_cf_diff = std::min(dt_cf_diff, 0.5 * minh * minh / D_h);
@@ -2659,7 +2659,7 @@ double compute_dt(const Param& param, Variables& var)
     if (param.control.dt_collapse_factor > 0 && param.control.is_quasi_static &&
         param.control.strain_inert > 0 && !param.control.use_global_velocity_scaling) {
         if (dt_elastic > 0 && dt_elastic * param.control.dt_collapse_factor < var.dt_elastic_ref)
-            die_dt_collapse(param, var, *var.vel, dt_elastic, minl);
+            die_dt_collapse(param, var, *vel_cfl, dt_elastic, minl);
         var.dt_elastic_win_min = std::min(var.dt_elastic_win_min, dt_elastic);
     }
 
@@ -2669,15 +2669,18 @@ double compute_dt(const Param& param, Variables& var)
     //   0 (uncapped auto): dt_cf drops out of the global min entirely -- dt is set by the other
     //     limiters and the subcycle count adapts each step to the ratio nsub = ceil(dt/(0.9*dt_cf)).
     //   1 (legacy): dt_cf_ceil clamps the global dt, no subcycling.
-    //   >1 (capped auto): dt may grow only up to compaction_substep_max*dt_cf_ceil, keeping
+    //   >1 (capped auto, the default): dt may grow only up to compaction_substep_max*dt_cf_ceil, keeping
     //     nsub <= compaction_substep_max with each substep <= dt_cf (= dt_cf_ceil at the default factor).
     // The raw per-substep limit is kept in var.dt_cf to size the subcycle count; the global
-    // ceiling is built from dt_cf_ceil, so control.compaction_cfl_factor never lengthens the step.
+    // ceiling is built from dt_cf_ceil, so control.compaction_cfl_factor never lengthens the step. Under
+    // control.compaction_pressure_solver = anderson the substep unit is the Anderson bound (no diffusion limit).
     dt_cf = std::min(dt_cf, dt_cf_rate);
     var.dt_cf = dt_cf;
     var.dt_cf_diff = dt_cf_diff;
     var.dt_cf_rate = dt_cf_rate;
-    const double dt_cf_ceil = std::min(dt_cf_diff, dt_cf_rate);
+    const double dt_cf_ceil = (param.control.compaction_pressure_solver == cf_pf_anderson)
+                             ? cf_aa_dt_limit(param, dt_cf_diff, dt_cf_rate)
+                             : std::min(dt_cf_diff, dt_cf_rate);
     double dt_cf_eff = dt_cf_ceil;
     if (param.control.compaction_substep_max == 0)
         dt_cf_eff = std::numeric_limits<double>::max();

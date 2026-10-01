@@ -1500,22 +1500,18 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         var.max_global_vel_mag = vel_cache;
     }
 
-    // Run-3 B4: the restored dt was legal under the CHECKPOINTED run's subcycle policy.
-    // A restart cfg that lowers compaction_substep_max (e.g. to 1, the legacy no-subcycle
-    // semantics) keeps that dt until the next compute_dt refresh, so the first pf
-    // substeps run at up to nsub_checkpointed x their legal size (measured: a probe
-    // excess spiking 6e5 -> 1.8e8 Pa on the terz2 restart). Clamp dt to the CURRENT
-    // policy's bound. Bit-exact for same-cfg restarts FROM CHECKPOINTS CARRYING THE
-    // dt_cf SCALAR (the modern format): the checkpointed (dt, dt_cf) pair comes from
-    // one compute_dt invocation, so the continuous run's dt already satisfied this same
-    // bound and min() is inert. On the pre-scalar fallback path above, dt_cf is
-    // RECOMPUTED on the restored state and can be smaller than the checkpoint-era value
-    // -- the clamp may fire on such old checkpoints, which only makes that documented
-    // approximation safer (reviewer NIT).
+    // A restart with a smaller compaction_substep_max clamps the restored dt to the current bound:
+    // that dt was legal under the checkpointed subcycle policy, and until the next compute_dt
+    // refresh the first pf substeps would run at up to nsub_checkpointed x their legal size.
+    // Inert on a same-cfg restart from a checkpoint with dt_cf (one compute_dt made the pair);
+    // on the fallback path above it may fire.
+    // The unit is the configured solver's substep bound (the main loop's count; under anderson also
+    // compute_dt's ceiling): the Picard dt_cf would clamp a legal Anderson dt.
+    const double dt_unit = param.control.is_compaction_flow() ? cf_substep_limit(param, var) : 0.0;
     if (param.control.is_compaction_flow() && param.control.compaction_substep_max != 0
-        && var.dt_cf > 0.0 && var.dt_cf < std::numeric_limits<double>::max()) {
+        && dt_unit > 0.0 && dt_unit < std::numeric_limits<double>::max()) {
         const int nsub_max = std::max(param.control.compaction_substep_max, 1);
-        const double dt_bound = nsub_max * var.dt_cf * param.control.dt_fraction;
+        const double dt_bound = nsub_max * dt_unit * param.control.dt_fraction;
         if (var.dt > dt_bound) {
             std::cout << "  restart dt clamped to the current subcycle policy: "
                       << var.dt << " -> " << dt_bound << " s (compaction_substep_max = "
@@ -2242,8 +2238,9 @@ int main(int argc, const char* argv[])
                 var.cf_lam_dil_max = std::max(var.cf_lam_dil_max,
                                                compute_dilatancy_source(param, var,
                                                                         *var.cf_dphi_pl_rate));
-                // Substep count from the pointwise pf CFL and the compaction flow (sub)cycle (compaction_flow.cxx).
-                cf_nsub = cf_substep_count(param, var, var.dt, var.dt_cf);
+                // Substep count from the configured pf solver's bound (cf_substep_limit, compaction_flow.hpp):
+                // the Picard sweeps' pointwise pf CFL, or the Anderson solve's porosity-rate cap.
+                cf_nsub = cf_substep_count(param, var, var.dt, cf_substep_limit(param, var));
                 cf_subcycle(param, var, cf_nsub);
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
                 // Katz melting: marker depletion / solidified-melt markers from the increment the

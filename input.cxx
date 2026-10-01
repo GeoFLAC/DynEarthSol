@@ -1201,28 +1201,42 @@ static void declare_parameters(opt::Registry &cfg,
          "frozen-solid operator splitting breaks long before that). "
          "1 = legacy behavior, dt_compaction clamps the global dt (no subcycling). "
          ">1 = auto with a CAP: the global dt may grow only up to compaction_substep_max*dt_compaction (the "
-         "pointwise dt_compaction, unscaled by control.compaction_cfl_factor) and "
-         "nsub <= compaction_substep_max; the DEFAULT is 2000 (validated on the R = 50 chimney series; "
+         "pointwise dt_compaction, unscaled by control.compaction_cfl_factor; the Anderson bound under "
+         "control.compaction_pressure_solver = anderson) and nsub <= compaction_substep_max; the DEFAULT is 2000 (validated on the R = 50 chimney series; "
          "clamps dt instead of skipping work, so the cap costs nothing when it never binds). "
          "During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
          "frozen (operator splitting; valid when dt_compaction << the solid timescale) and the solid melt "
          "eigenstrain uses the subcycle-time-averaged div(q).\n")
         ("control.compaction_cfl_factor", opt::value<double>(&p.control.compaction_cfl_factor)->default_value(1.0),
-         "Multiplier on the pointwise pf-diffusion bound 0.5*h^2/D_h in the compaction-flow substep limit "
-         "dt_compaction: it changes only the subcycle COUNT. The global-dt ceiling of compaction_substep_max >= 1 "
-         "keeps the unscaled bound (so the factor does nothing in legacy mode 1), and the "
-         "porosity-rate caps are not scaled (they exist only with compaction_dphi_frac > 0). The pf row "
-         "averages three times (the psi and q projections, the NMD smoother); its linearized "
-         "3-sweep stability limit measured 9-28x the bound in 2D with compaction_yp_pair and "
-         "compaction_dphi_frac = 0.05 (rm-evp-f0, low-phi-layers-evp-2d frames). GUARD: with "
-         "compaction_pt_sweeps > 1 and compaction_pt_tol > 0, at every dt refresh (10 steps) the factor in use "
-         "(.compaction cfl_eff_min) is set to where the PT-sweep residual since the last refresh would sit "
-         "at compaction_pt_tol/2 (r ~ factor^(sweeps-1)) whenever it left the band [tol/4, tol], at most 2x "
-         "per refresh, within [1, factor]. Default 1 (bit-exact with the "
-         "pointwise bound); opt in per cfg, validated on 2-D EVP pair runs with compaction_pt_sweeps >= 3 and "
-         "compaction_dphi_frac > 0. Unguarded, 4 took rm-evp-f0 to 55 kyr in 6 min against 19 at 1, phi "
-         "within 2.5e-4 of the factor-1 run over 50-52 kyr; guarded, its 75-80 kyr drainage "
-         "transient took 12.7 min against 18.3 at 1. Must be >= 1.\n");
+         "Multiplier on the pointwise pf-diffusion bound 0.5*h^2/D_h in dt_compaction: it changes only "
+         "the subcycle count, not the compaction_substep_max ceiling or the compaction_dphi_frac caps. The "
+         "linearized 3-sweep limit is 9-28x the bound (2D, compaction_yp_pair, rm-evp-f0 frames). Guard "
+         "(compaction_pt_sweeps > 1, compaction_pt_tol > 0): each dt refresh moves the factor in use (.compaction "
+         "sol_cfl_eff_fmin), at most 2x and within [1, factor], to put the PT residual at "
+         "compaction_pt_tol/2 once it leaves [tol/4, tol]; unguarded, a factor > 1 warns. Default 1; "
+         "validated on 2-D EVP pair runs with compaction_pt_sweeps >= 3 and compaction_dphi_frac > 0. Must be "
+         ">= 1; above 8 warns.\n")
+        ("control.compaction_pressure_solver", opt::value<std::string>()->default_value("picard"),
+         "Pore-pressure solver per compaction-flow substep. picard (default): compaction_pt_sweeps fixed-point "
+         "sweeps, substeps at the pointwise diffusion CFL times compaction_cfl_factor. anderson: one "
+         "backward-Euler step per substep, solved by Anderson acceleration (depth 10) of the "
+         "sweep map and stopped at compaction_pt_tol/4 of the pf increment, substeps capped by "
+         "control.compaction_aa_max_cfl and the porosity-rate caps; a substep that misses control.compaction_aa_maxit "
+         "is redone by Picard (.compaction sol_aa_fallback_fcount). anderson requires compaction_yp_pair, "
+         "compaction_pt_tol > 0, compaction_pair_fs_form = no, and compaction_aa_max_cfl > 0 or compaction_dphi_frac > 0.\n")
+        ("control.compaction_aa_max_cfl", opt::value<double>(&p.control.compaction_aa_max_cfl)->default_value(4.0),
+         "Anderson path: cap each backward-Euler substep at this multiple of the pointwise "
+         "diffusion bound 0.5*h^2/D_h. Longer steps lag fast pf transients and need more "
+         "iterations. Default 4: on c22pwsrc0facet it keeps the trends of Picard at "
+         "compaction_cfl_factor 4 at about its cost; larger caps run faster but shift the vapour peak "
+         "and the extrusion onset. 0 = no cap (requires compaction_dphi_frac > 0; a fallback then takes "
+         "up to dt/dt_compaction Picard sub-substeps). Must be >= 0.\n")
+        ("control.compaction_aa_maxit", opt::value<int>(&p.control.compaction_aa_maxit)->default_value(100),
+         "Anderson path: map evaluations before a non-converged substep is redone by the Picard "
+         "path. The default 100 is an order above the counts at the default cap (<= 6 on "
+         "c22pwsrc0facet); stiff uncapped substeps take ~100. Must be >= 1; 1 sends every "
+         "substep to Picard (a test).\n")
+;
 
     const char *thermal_boundary_help = "Thermal boundary: 0 insulated, 1 fixed temperature.";
     const char *thermal_value_help = "Fixed boundary temperature in K; defaults to surface_temperature (mantle_temperature at z0). "
@@ -4002,6 +4016,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "floor: set it to no to reproduce them.\n";
         }
 
+        {
+            const std::string str = vm.str("control.compaction_pressure_solver");
+            if (str == "picard")        p.control.compaction_pressure_solver = cf_pf_picard;
+            else if (str == "anderson") p.control.compaction_pressure_solver = cf_pf_anderson;
+            else {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pressure_solver must be 'picard' or 'anderson', not '", str,
+                          "'");
+            }
+        }
+
         if ( p.control.is_compaction_flow() ) {
             // McKenzie compaction length at the background phi0: delta_c = sqrt(zeta*k/eta_f), with
             // zeta = r_zeta*eta_s*phi^-m_visc and k = perm0*max(phi - phi_c, 0)^n_perm; the mesh
@@ -4394,6 +4418,21 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_pt_sweeps_max must be 0 (fixed count) or >= "
                           "compaction_pt_sweeps, with compaction_pt_sweeps >= 2 and compaction_pt_tol > 0; got ",
                           p.control.compaction_pt_sweeps_max, " with compaction_pt_sweeps ", p.control.compaction_pt_sweeps, ".");
+            }
+            // Anderson iterates the PAIR's sweep map (pf the only iterate, the solid row frozen) and
+            // stops on compaction_pt_tol; the fs-form row reads the previous iterate inside the row.
+            // With neither cap nothing bounds the BE substep (convergence and the explicit porosity step).
+            if ( p.control.compaction_pressure_solver == cf_pf_anderson
+                 && (!p.control.compaction_yp_pair || p.control.compaction_pt_tol <= 0.0 || p.control.compaction_pair_fs_form
+                     || (p.control.compaction_aa_max_cfl == 0.0 && p.control.compaction_dphi_frac <= 0.0)) ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_pressure_solver = anderson requires control.compaction_yp_pair = yes, "
+                          "compaction_pt_tol > 0, compaction_pair_fs_form = no, and compaction_aa_max_cfl > 0 or compaction_dphi_frac "
+                          "> 0.");
+            }
+            if ( p.control.compaction_aa_max_cfl < 0.0 || p.control.compaction_aa_maxit < 1 ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_aa_max_cfl must be >= 0 (0 = no diffusion cap) and "
+                          "control.compaction_aa_maxit >= 1; got ", p.control.compaction_aa_max_cfl, " and ", p.control.compaction_aa_maxit,
+                          ".");
             }
             if ( p.control.compaction_cfl_factor < 1.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_cfl_factor must be >= 1 (it relaxes the pointwise "

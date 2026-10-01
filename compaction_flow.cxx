@@ -29,6 +29,16 @@ static void copy_elem_field(const Variables& var, const double_vec& src, double_
     for (int e = 0; e < var.nelem; ++e) dst[e] = src[e];
 }
 
+// The nodal twin of copy_elem_field.
+static void copy_node_field(const Variables& var, const double_vec& src, double_vec& dst)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, src, dst)
+#endif
+    #pragma acc parallel loop gang vector async
+    for (int n = 0; n < var.nnode; ++n) dst[n] = src[n];
+}
+
 // No-flux (impermeable) boundary condition for a nodal segregation field (segregation velocity or the
 // projected flux): zero the boundary-normal component at domain boundary nodes (axis-aligned
 // faces). Without it the pore fluid is unconstrained at the free surface / side walls, so the
@@ -962,6 +972,160 @@ void cf_coupled_sweeps(const Param& param, const Variables& var)
     mvar.cf_pt_resid_win = std::max({var.cf_pt_resid_win, r_pf, r_ps});
 }
 
+
+// Anderson weights over the history ord[0..nv-1] (ring slots, oldest first; ord[nv-1] = the newest
+// iterate): gamma minimizes ||f_k - sum_a gamma_a (f_{a+1} - f_a)|| (Walker & Ni 2011), through the
+// normal equations of the differences built from the raw residual Gram G, by Cholesky with the NEWEST
+// difference first. The first pivot below CF_AA_DROP of its diagonal drops that column and every
+// older one (a near-collinear history). alpha (per history entry, summing to 1) gives
+// x_{k+1} = sum_i alpha_i g_i.
+static void anderson_weights(const double G[][CF_AA_SLOTS], const int ord[], int nv, double alpha[])
+{
+    const int nd = nv - 1, k = ord[nd];
+    double A[CF_AA_DEPTH][CF_AA_DEPTH], R[CF_AA_DEPTH][CF_AA_DEPTH], y[CF_AA_DEPTH];
+    for (int p = 0; p < nd; ++p) {   // column p = the difference f_{a+1} - f_a, a = nd-1-p
+        const int p0 = ord[nd - 1 - p], p1 = ord[nd - p];
+        y[p] = G[p1][k] - G[p0][k];
+        for (int q = 0; q < nd; ++q) {
+            const int q0 = ord[nd - 1 - q], q1 = ord[nd - q];
+            A[p][q] = G[p1][q1] - G[p1][q0] - G[p0][q1] + G[p0][q0];
+        }
+    }
+    int keep = nd;
+    for (int p = 0; p < nd; ++p) {
+        double v = A[p][p];
+        for (int i = 0; i < p; ++i) v -= R[i][p] * R[i][p];
+        if (!(v > CF_AA_DROP * A[p][p])) { keep = p; break; }
+        R[p][p] = std::sqrt(v);
+        for (int q = p + 1; q < nd; ++q) {
+            double w = A[p][q];
+            for (int i = 0; i < p; ++i) w -= R[i][p] * R[i][q];
+            R[p][q] = w / R[p][p];
+        }
+    }
+    for (int p = 0; p < keep; ++p) {         // R^T z = y, in place
+        for (int i = 0; i < p; ++i) y[p] -= R[i][p] * y[i];
+        y[p] /= R[p][p];
+    }
+    for (int p = keep - 1; p >= 0; --p) {    // R gamma = z, in place
+        for (int q = p + 1; q < keep; ++q) y[p] -= R[p][q] * y[q];
+        y[p] /= R[p][p];
+    }
+    // gamma_a = y[nd-1-a] where kept, else 0; the coefficient of g_i is [i == nd] + gamma_i - gamma_{i-1}.
+    for (int i = 0; i <= nd; ++i) {
+        const double g_i  = (i < nd && nd - 1 - i < keep) ? y[nd - 1 - i] : 0.0;
+        const double g_im = (i > 0 && nd - i < keep) ? y[nd - i] : 0.0;
+        alpha[i] = (i == nd ? 1.0 : 0.0) + g_i - g_im;
+    }
+}
+
+// ONE backward-Euler substep of the pair's pf row (control.compaction_pressure_solver = anderson): Anderson acceleration
+// of the sweep map F(x) = pf after {darcy flux -> div q -> evolve} at the iterate x, from the frozen
+// substep start -- the map the Picard sweeps iterate. F is evaluated UNDAMPED, so the accepted state is
+// a plain sweep image (pf, trace writeback, void and flags consistent); the mixing beta = 1/(1 + dt/
+// dt_diff) damps the update instead (the pointwise bound over-estimates the spectral radius, so the
+// damped map contracts; analysis/examples/289). Stops at ||F(x_k) - x_k|| < compaction_pt_tol/4 of
+// ||F(x_k) - pf_start||, k >= 1. After control.compaction_aa_maxit evaluations, or on a non-finite residual, the
+// substep start is restored (pf, void, stress diagonals, compaction) and false is returned.
+static bool cf_anderson_sweeps(const Param& param, const Variables& var)
+{
+    PROFILE_RANGE(__FUNCTION__);
+    double_vec& pf = *var.fluid_pressure;
+    const double_vec& pf_start = *var.cf_pf_start;
+    double_vec& xk = *var.cf_aa_x;
+    double_vec& hist = *var.cf_aa_hist;   // f slots 0..CF_AA_SLOTS-1, then the damped images g = x + beta*f
+    copy_elem_field(var, *var.compaction, *var.cf_aa_pc0);   // compute_compaction advances it
+    copy_node_field(var, *var.phi_n, *var.cf_aa_phin0);      // every darcy pass rewrites it
+    freeze_substep_start(param, var);
+    const double dt_diff = var.dt_cf_diff;
+    double beta = (dt_diff < std::numeric_limits<double>::max()) ? 1.0 / (1.0 + var.dt / dt_diff) : 1.0;
+    const double r_stop = CF_PT_TOL_GROW * param.control.compaction_pt_tol;
+    const int maxit = param.control.compaction_aa_maxit;
+    std::size_t ne = var.nelem;                         // non-const: named in shared() (gcc 8)
+    std::size_t gofs = std::size_t(CF_AA_SLOTS) * ne;  // first g slot
+    double gram[CF_AA_SLOTS][CF_AA_SLOTS], alpha[CF_AA_SLOTS], wslot[CF_AA_SLOTS];
+    int ord[CF_AA_SLOTS];
+    double r = 0.0;
+    bool ok = false;
+    int k = 0;
+    for (; k < maxit; ++k) {
+        int s = k % CF_AA_SLOTS, nv = std::min(k + 1, CF_AA_SLOTS);
+        if (k > 0)
+            restore_stress_diagonals(var);
+        compute_darcy_flux(param, var, *var.darcy_flux, *var.vel_d);
+        compute_divq(param, var, *var.divq);
+        evolve_pore_pressure(param, var, pf, &pf_start, 1.0, /*reuse_solid=*/k > 0);
+        // f_k = F(x_k) - x_k into slot s and g_k into its image slot; the Gram row <f_k, f_j> over the
+        // nv filled slots (named scalars: device reductions); dz = ||F(x_k) - pf_start||^2.
+        const double_vec& x = (k == 0) ? pf_start : xk;
+        double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0,
+               d8 = 0.0, d9 = 0.0, d10 = 0.0, dz = 0.0;
+        static_assert(CF_AA_SLOTS == 11, "the Gram row below names one reduction per slot");
+        #ifndef ACC
+        #pragma omp parallel for default(none) shared(pf, pf_start, x, hist, s, nv, ne, gofs, beta) \
+            reduction(+:d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, dz)
+        #endif
+        #pragma acc parallel loop gang vector reduction(+:d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, dz) async
+        for (std::size_t e = 0; e < ne; ++e) {
+            const double fe = pf[e] - x[e];
+            hist[s*ne + e] = fe;
+            hist[gofs + s*ne + e] = x[e] + beta * fe;
+            const double dze = pf[e] - pf_start[e];
+            dz += dze * dze;
+            d0 += fe * hist[e];
+            if (nv > 1) d1 += fe * hist[ne + e];
+            if (nv > 2) d2 += fe * hist[2*ne + e];
+            if (nv > 3) d3 += fe * hist[3*ne + e];
+            if (nv > 4) d4 += fe * hist[4*ne + e];
+            if (nv > 5) d5 += fe * hist[5*ne + e];
+            if (nv > 6) d6 += fe * hist[6*ne + e];
+            if (nv > 7) d7 += fe * hist[7*ne + e];
+            if (nv > 8) d8 += fe * hist[8*ne + e];
+            if (nv > 9) d9 += fe * hist[9*ne + e];
+            if (nv > 10) d10 += fe * hist[10*ne + e];
+        }
+        #pragma acc wait   // the Gram row is read on the host next
+        const double drow[CF_AA_SLOTS] = {d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10};
+        for (int j = 0; j < nv; ++j) gram[s][j] = gram[j][s] = drow[j];
+        if (!std::isfinite(gram[s][s]) || !std::isfinite(dz)) break;   // a non-finite map value
+        r = (dz > 0.0) ? std::sqrt(gram[s][s] / dz) : 0.0;
+        if (k >= 1 && r < r_stop) { ok = true; break; }
+        if (k + 1 == maxit) break;
+        for (int i = 0; i < nv; ++i) ord[i] = (s - nv + 1 + i + CF_AA_SLOTS) % CF_AA_SLOTS;
+        anderson_weights(gram, ord, nv, alpha);
+        for (int j = 0; j < CF_AA_SLOTS; ++j) wslot[j] = 0.0;
+        for (int i = 0; i < nv; ++i) wslot[ord[i]] = alpha[i];
+        // x_{k+1} = sum_j w_j g_j: the next iterate, in pf (read by the next map evaluation) and xk.
+        #ifndef ACC
+        #pragma omp parallel for default(none) shared(pf, xk, hist, wslot, nv, ne, gofs)
+        #endif
+        #pragma acc parallel loop gang vector async copyin(wslot[0:CF_AA_SLOTS])
+        for (std::size_t e = 0; e < ne; ++e) {
+            double xe = 0.0;
+            #pragma acc loop seq
+            for (int j = 0; j < nv; ++j) xe += wslot[j] * hist[gofs + j*ne + e];
+            pf[e] = xe;
+            xk[e] = xe;
+        }
+    }
+    // Running MAX since the last .compaction frame (the writer resets; const_cast is its precedent).
+    Variables& mvar = const_cast<Variables&>(var);
+    mvar.cf_nsweeps_max = std::max(var.cf_nsweeps_max, k + 1);   // map evaluations
+    if (ok && r > var.cf_pt_resid_pf) {
+        mvar.cf_pt_resid_pf = r;
+        mvar.cf_mu_rmax = -1.0;   // no sweep contraction ratio on this path
+    }
+    if (!ok) {
+        copy_elem_field(var, pf_start, pf);
+        if (param.mat.cavitation)
+            copy_elem_field(var, *var.cf_phi_vap_start, *var.cf_phi_vap);
+        restore_stress_diagonals(var);
+        copy_elem_field(var, *var.cf_aa_pc0, *var.compaction);
+        copy_node_field(var, *var.cf_aa_phin0, *var.phi_n);
+    }
+    return ok;
+}
+
 int cf_substep_count(const Param& param, Variables& var, double dt, double dt_lim)
 {
     if (param.control.compaction_substep_max == 1)
@@ -983,10 +1147,14 @@ int cf_substep_count(const Param& param, Variables& var, double dt, double dt_li
     return nsub;
 }
 
+// The compaction flow (sub)cycle of one mechanical step: nsub substeps of {pf solve, porosity transport}, the
+// regularization once at the full dt, div q averaged over the substeps. The pf solve is the Picard
+// sweeps (cf_coupled_sweeps) or one Anderson solve.
 void cf_subcycle(const Param& param, Variables& var, int nsub)
 {
-    if (nsub == 1) {
-        // Single-pass path (legacy, bit-identical): porosity stays in its post-PT slot.
+    const bool aa = param.control.compaction_pressure_solver == cf_pf_anderson;
+    if (!aa && nsub == 1) {
+        // Single-pass path (legacy, bit-identical): one sweep, then the full-dt porosity update.
         // cf_coupled_sweeps = the {flux -> compaction -> divq -> pf} sequence, with
         // damped fixed-point refinement when control.compaction_pt_sweeps > 1.
         cf_coupled_sweeps(param, var);
@@ -994,7 +1162,6 @@ void cf_subcycle(const Param& param, Variables& var, int nsub)
         return;
     }
     const double dt_full = var.dt;
-    var.dt = dt_full / nsub;   // every compaction-flow kernel reads var.dt internally
     double_vec& divq_avg = *var.divq_avg;
     #ifndef ACC
     #pragma omp parallel for default(none) shared(var, divq_avg)
@@ -1002,16 +1169,32 @@ void cf_subcycle(const Param& param, Variables& var, int nsub)
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) divq_avg[e] = 0.0;
     for (int s = 0; s < nsub; ++s) {
-        cf_coupled_sweeps(param, var);   // last substep wins
-        // Transport stages only; the once-per-mechanical-step stages (advective-
-        // volume attribution, band relax) run below with the full dt.
-        update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
-        #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, divq_avg)
-        #endif
-        #pragma acc parallel loop gang vector async
-        for (int e = 0; e < var.nelem; ++e)
-            divq_avg[e] += (*var.divq)[e];
+        var.dt = dt_full / nsub;   // every compaction-flow kernel reads var.dt internally
+        // Anderson: one backward-Euler solve; a substep it cannot converge is redone by the sweeps
+        // in m sub-substeps at their own bound, each weighted 1/m in the average. m is not capped by
+        // compaction_substep_max (that cap is tied to the Picard dt only through compute_dt's ceiling);
+        // it is <= ceil(compaction_aa_max_cfl) when the cap is set.
+        const bool solved = aa && cf_anderson_sweeps(param, var);
+        int m = 1;
+        if (aa && !solved) {
+            ++var.cf_aa_nfallback;
+            m = cf_substep_need(var.dt, var.dt_cf);
+            var.dt /= m;
+        }
+        double w = 1.0 / m;   // 1 exactly on the Picard path: the sum stays bit-identical
+        for (int j = 0; j < m; ++j) {
+            if (!solved)
+                cf_coupled_sweeps(param, var);   // last substep wins
+            // Transport stages only; the once-per-mechanical-step stage (advective-
+            // volume attribution) runs below with the full dt.
+            update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
+            #ifndef ACC
+            #pragma omp parallel for default(none) shared(var, divq_avg, w)
+            #endif
+            #pragma acc parallel loop gang vector async
+            for (int e = 0; e < var.nelem; ++e)
+                divq_avg[e] += w * (*var.divq)[e];
+        }
     }
     var.dt = dt_full;
     update_porosity(param, var, *var.porosity, PHI_REGULARIZE);

@@ -342,6 +342,11 @@ restart-cmp:
 #  26. The relaxed pf-diffusion bound (test-cf-kitchen-f4-tiny): kitchen-tiny with
 #      control.compaction_cfl_factor = 4 (default 1). Pins the factor and its residual guard on the pair
 #      (nsub 40 -> 10 at frame 2); the other pair cases run the default pointwise bound.
+#  27. The Anderson pf solver (control.compaction_pressure_solver = anderson): test-cf-aa-tiny = the cavitation
+#      kitchen sink with one backward-Euler solve per substep (pinned + restart determinism of the
+#      checkpointed dt_compaction halves, at compaction_substep_max = 16 so the restart dt clamp must use the Anderson
+#      bound); test-cf-aa-fb-tiny = basefeed-tiny with compaction_aa_maxit = 1, every substep restored (base
+#      influx phi_n included) and redone by the Picard path, compared against the basefeed-tiny pin itself.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 # A drifted case: 'make pins PIN=<case>' names the build that made its pin; classify the drift
@@ -435,6 +440,10 @@ cf-t0-run:
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockmelt-ceiling-tiny.cfg
 	cd .. && DES_MODE=melt DES_MODEL_PATH=benchmarks-cores/cf-rockmelt-ceiling-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-aa-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-aa-tiny.cfg FRAME=2
+	${MAKE} test CASE=compaction-flow-tests/test-cf-aa-fb-tiny.cfg
+	${PYTHON} ./compare.py orig-compaction-flow-tests/test-cf-basefeed-tiny.cfg/cf-basefeed-tiny-test cf-aa-fb-tiny-test 2
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

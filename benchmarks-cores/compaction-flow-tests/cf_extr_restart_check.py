@@ -33,7 +33,7 @@ I_ROCK = 49                   # melt_rock (control.has_rock_melting), appended a
                               # created-melt identity only when heat_rock (index 50) is 0, i.e.
                               # the run was athermal -- otherwise it pays its own latent heat
 I_HEAT_ROCK = 50
-NCOL = 55                     # .compaction width (n_sweeps appended after mu_rmax). CAUTION: this
+NCOL = 56                     # .compaction width (n_aa_fallback appended after n_sweeps). CAUTION: this
                               # assert is BLIND to a simultaneous
                               # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
                               # -- the width is unchanged and only the NAMES moved. Check the

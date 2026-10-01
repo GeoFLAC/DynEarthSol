@@ -133,6 +133,12 @@ datum chatters; `dynearthsol.cxx` warns (`doc/dev/compaction-flow.md`, bulk-yiel
 
 ## 5. PT sweeps and the Anderson solver
 
+**Picard sweeps** (`cf_coupled_sweeps`, the default `compaction_pressure_solver = picard`). Each
+sweep runs `compute_darcy_flux -> compute_divq -> evolve_pore_pressure` at the latest pf
+iterate, but always advances from the frozen substep start (`pf_base`). So `n` sweeps
+converge one step; they do not advance time `n` times. `compute_compaction` runs once per
+substep, in `freeze_substep_start`. This is the pseudo-transient practice of Räss, Duretz
+& Podladchikov (2019) at a fixed count.
 
 Sweep 0 is undamped; later sweeps blend with `omega = compaction_pt_relax` (default 1). The
 residual is `r = ||x^k - x^(k-1)|| / ||x^k - x^0||`, for pf and for the written-back `P_s`.
