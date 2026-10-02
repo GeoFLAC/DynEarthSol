@@ -246,6 +246,8 @@ struct Control {
                           //   Keeps rho_inert from exploding (freezing the
                           //   convection bootstrap) when the true velocity is tiny.
                           //   Scoped to strain_inert; distinct from vbc_fallback
+    double dt_collapse_factor;  // strain_inert runaway guard: die when dt_elastic falls this many
+                          //   times below the previous output interval's minimum; 0 = off
     double dt_fraction;
     double fixed_dt;
     double damping_factor;
@@ -1177,17 +1179,13 @@ struct Variables {
 
     double max_vbc_val;
     double max_global_vel_mag;
-    double mass_vel_mag;    // the max_global_vel_mag value the CURRENT mass arrays were built
-                            // from. The live mass LAGS the velocity cache: update_mesh rebuilds
-                            // mass BEFORE the every-slow_updates_interval compute_dt refreshes
-                            // max_global_vel_mag in the same step, so at a checkpoint the mass
-                            // in use was built from a cache value up to 10 steps older than the
-                            // checkpointed max_global_vel_mag. Recorded at every compute_mass
-                            // call site and checkpointed so restart() can rebuild the mass
-                            // BIT-EXACTLY (rebuilding from the fresh cache made fresh-vs-restart
-                            // diverge whenever vmax was evolving across the phase gap -- found
-                            // 2026-07-28 on the yp_pair EVP benchmarks; quiescent windows and
-                            // near-floor vmax masked it everywhere else).
+    double mass_vel_mag;    // the max_global_vel_mag the current mass arrays were built from. The
+                            // mass lags the velocity cache (update_mesh rebuilds it before
+                            // compute_dt refreshes max_global_vel_mag), so it is checkpointed for
+                            // restart() to rebuild the mass bit-exactly
+    double dt_elastic_ref;      // control.dt_collapse_factor: the previous output interval's smallest
+    double dt_elastic_win_min;  // dt_elastic (0 = none closed yet) and this interval's running minimum;
+                                // not checkpointed, so the first interval after a restart is unchecked
     double global_dt_min;
     double compensation_pressure;
     double bottom_temperature;

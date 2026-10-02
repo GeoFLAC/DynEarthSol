@@ -676,6 +676,15 @@ static void declare_parameters(opt::Registry &cfg,
          "velocity is tiny, so convection can start. Only with strain_inert > 0; must exceed\n"
          "control.vbc_fallback. dt_elastic uses the same floored velocity; dt_advection and the\n"
          "xReyn cap keep the true one.\n")
+        ("control.dt_collapse_factor", opt::value<double>(&p.control.dt_collapse_factor)->default_value(1e25),
+         "Quasi-static strain_inert runs: stop with an error, writing the state, when dt_elastic\n"
+         "falls this many times below the smallest dt_elastic of the previous output interval: a\n"
+         "force that motion does not relax runs the pseudo-mass (~1/vmax^2) away into NaN. A\n"
+         "local slip that stops by itself also dips dt, because the mass follows the GLOBAL vmax:\n"
+         "3.7e5x (test-cf-rockfreeze-pair-tiny) and ~1e20x (a softening shear zone that slips\n"
+         "~65 m), both recovering. The default sits above them. Use output_time_interval_in_yr;\n"
+         "with output_step_interval it may never trip. 0 = off; the first interval after a start\n"
+         "or restart is not checked.\n")
 
         ("control.damping_option", opt::value<int>(&p.control.damping_option)->default_value(1),
          "How to damp the elastic wave?\n"
@@ -3139,6 +3148,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die_error(EXIT_CONFIG_VALUE, "control.strain_inert and control.xReyn must be >= 0 (0 = "
                       "disabled).");
         }
+        if ( p.control.dt_collapse_factor != 0 && !(p.control.dt_collapse_factor > 1) )
+            die(EXIT_CONFIG_VALUE, "control.dt_collapse_factor must be 0 (off) or > 1.");
         if ( p.control.strain_inert > 0 && p.control.use_global_velocity_scaling ) {
             std::cerr << "Warning: control.strain_inert is ignored when "
                       << "control.use_global_velocity_scaling is on -- the global-velocity "

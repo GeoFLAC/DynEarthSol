@@ -71,6 +71,8 @@ void init_var(const Param& param, Variables& var)
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
     var.mass_vel_mag = 0.0;   // set at every compute_mass call site (see parameters.hpp)
+    var.dt_elastic_ref = 0.0;   // control.dt_collapse_factor: unchecked until an interval closes
+    var.dt_elastic_win_min = std::numeric_limits<double>::max();
 
     for (int i=0;i<nbdrytypes;++i)
         var.bfacets[i] = new int_pair_vec;
@@ -1875,6 +1877,11 @@ int main(int argc, const char* argv[])
                         (var.steps - var.output_start_step) / param.sim.output_step_interval + 1));
                 var.output_next_regular_frame = following;
                 var.output->write(var);
+                // control.dt_collapse_factor: this interval's smallest dt_elastic is the next one's
+                // reference (an interval without a compute_dt keeps the old one).
+                if (var.dt_elastic_win_min < std::numeric_limits<double>::max())
+                    var.dt_elastic_ref = var.dt_elastic_win_min;
+                var.dt_elastic_win_min = std::numeric_limits<double>::max();
 
                 next_regular_frame = following;
                 var.reference_frame_time = var.output_start_time +

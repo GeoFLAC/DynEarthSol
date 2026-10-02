@@ -1775,6 +1775,41 @@ MassScaling compute_mass_scaling(const Param& param, double visc_min,
 }
 
 
+// control.dt_collapse_factor tripped: name the fastest element (compute_dt's vmax is an element-centroid
+// speed), write the still-finite state and stop. Failure path only, so the serial scan is fine.
+[[noreturn]] static void die_dt_collapse(const Param& param, Variables& var, const array_t& vel,
+                                         double dt_elastic, double minl)
+{
+    int emax = 0;
+    double v2max = -1.0;
+    for (int e = 0; e < var.nelem; ++e) {
+        double v2 = 0.0;
+        for (int d = 0; d < NDIMS; ++d) {
+            double vd = 0.0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) vd += vel[(*var.connectivity)[e][j]][d];
+            vd /= NODES_PER_ELEM;
+            v2 += vd * vd;
+        }
+        if (v2 > v2max) { v2max = v2; emax = e; }
+    }
+    double xc[NDIMS] = {0.0};
+    for (int j = 0; j < NODES_PER_ELEM; ++j)
+        for (int d = 0; d < NDIMS; ++d)
+            xc[d] += (*var.coord)[(*var.connectivity)[emax][j]][d] / NODES_PER_ELEM;
+    std::cerr << "Error: dt_elastic collapsed at step " << var.steps << " (t = " << var.time / YEAR2SEC
+              << " yr): " << dt_elastic << " s, more than control.dt_collapse_factor = "
+              << param.control.dt_collapse_factor << " times below the previous output interval's minimum "
+              << var.dt_elastic_ref << " s.\n"
+              << "  vmax = " << var.max_global_vel_mag << " m/s, fastest element " << emax << " at (";
+    for (int d = 0; d < NDIMS; ++d) std::cerr << (d ? ", " : "") << xc[d];
+    std::cerr << "); min element height " << minl << " m.\n"
+              << "  The strain_inert pseudo-mass scales as 1/vmax^2, so a force that motion does not relax\n"
+              << "  accelerates without bound: look for a failing block or an open void near that element.\n"
+              << "  Writing the current state; control.dt_collapse_factor = 0 disables this check.\n";
+    var.output->write_exact_error(var);
+    die(EXIT_RUNTIME_NAN);
+}
+
 double compute_dt(const Param& param, Variables& var)
 {
     const bool fixed_step = param.control.fixed_dt != 0;
@@ -1813,6 +1848,14 @@ double compute_dt(const Param& param, Variables& var)
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double minl = std::numeric_limits<double>::max();
+    // rheology_type = viscous: its stress 2*eta*edot has no elastic bound, so the pseudo-mass
+    // Courant dt does not cover it -- dt_viscous does, from these two element minima.
+    const bool viscous_only = param.mat.rheol_type == MatProps::rh_viscous &&
+                              param.control.is_quasi_static &&
+                              !param.control.use_global_velocity_scaling;
+    const double shear_share = (param.control.strain_inert > 0) ? 4.0 / 3.0 : 0.0;
+    double visc_mod_h2 = std::numeric_limits<double>::max();   // min of modulus*h^2/eta
+    double visc_h2 = std::numeric_limits<double>::max();       // min of h^2/eta
     const bool uses_rsf_state_step_limit =
         (param.mat.rheol_type & MatProps::rh_rsf) &&
         param.mat.state_var_model == 1 &&
@@ -1832,12 +1875,12 @@ double compute_dt(const Param& param, Variables& var)
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
+        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -1955,6 +1998,14 @@ double compute_dt(const Param& param, Variables& var)
             ? var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) /
               hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
         hydro_diffusivity = std::max(hydro_diffusivity, diffusivity);
+
+        // The drained modulus: the undrained K_u that compute_mass may use only adds mass.
+        if (viscous_only) {
+            const double h2_eta = minh * minh / var.mat->visc(e);
+            visc_mod_h2 = std::min(visc_mod_h2,
+                                   (var.mat->bulkm(e) + shear_share * var.mat->shearm(e)) * h2_eta);
+            visc_h2 = std::min(visc_h2, h2_eta);
+        }
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
@@ -2024,11 +2075,13 @@ double compute_dt(const Param& param, Variables& var)
     if (var.mpi && var.mpi->in_kernel()) {
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
-                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection};
+                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection,
+                               visc_mod_h2, visc_h2};
             var.mpi->minimum(limits, std::size(limits));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; dt_hydro_wave=limits[5];
             hydro_wave_length=limits[6]; hydro_wave_floor=limits[7]; dt_thermal_advection=limits[8];
+            visc_mod_h2=limits[9]; visc_h2=limits[10];
         }
         double maxima[] = {global_max_vem, hydro_diffusivity};
         var.mpi->maximum(maxima, fixed_step ? 1 : 2);
@@ -2129,13 +2182,38 @@ double compute_dt(const Param& param, Variables& var)
     if (uses_ti)
         dt_elastic = std::min(dt_elastic, global_dt_min);
 #endif
+    // control.dt_collapse_factor (analysis examples/294): measured against the previous output interval's
+    // minimum, so a run's own gradual change never trips it; dt_elastic <= 0 is left to the dt <= 0 dump.
+    if (param.control.dt_collapse_factor > 0 && param.control.is_quasi_static &&
+        param.control.strain_inert > 0 && !param.control.use_global_velocity_scaling) {
+        if (dt_elastic > 0 && dt_elastic * param.control.dt_collapse_factor < var.dt_elastic_ref)
+            die_dt_collapse(param, var, *var.vel, dt_elastic, minl);
+        var.dt_elastic_win_min = std::min(var.dt_elastic_win_min, dt_elastic);
+    }
+
+    // dt_viscous: the explicit limit of 2*eta*edot on the pseudo-mass (rho as compute_mass builds it,
+    // h = MIN ALTITUDE). It gives amplify*dt*lambda = (lambda*h^2/nu) / (2*NDIMS); lambda*h^2/nu measured
+    // 2.6-7.8 on DES meshes when the limit was written (the cases were not recorded), so at the top of that
+    // range the product is 1.95 in 2D and 1.3 in 3D against the instability at 2: the 2D margin is thin, and
+    // control.dt_fraction < 1 is what widens it. amplify = the damping gain on an opposing force
+    // (fields.cxx apply_damping).
+    double dt_viscous = std::numeric_limits<double>::max();
+    if (viscous_only) {
+        double rho_h2_eta = visc_mod_h2 / (scaling.speed_mass * scaling.speed_mass);
+        if (scaling.rho_cap > 0) rho_h2_eta = std::min(rho_h2_eta, scaling.rho_cap * visc_h2);
+        const int opt = param.control.damping_option;
+        const double d = param.control.damping_factor;
+        const double amplify = (opt == 1 || opt == 4) ? 1 + d : (opt == 3) ? 2 - d : 1;
+        dt_viscous = rho_h2_eta / (2 * NDIMS * amplify);
+    }
     // The step is the smallest of the limits, times dt_fraction.
     const double dt_hydro_diffusion = hydro_diffusivity > 0
         ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
     const double dt_hydro_global = hydro_diffusivity > 0
         ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection,
+                          dt_viscous}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
