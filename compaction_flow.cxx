@@ -10,6 +10,7 @@
 #include "utils.hpp"
 #include "geometry.hpp"
 #include "fields.hpp"
+#include "output.hpp"
 #include "compaction_flow.hpp"
 
 #ifdef NPROF
@@ -1604,9 +1605,10 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // pressure by the suction the vapour cannot transmit and the momentum balance loads
     // the frame over the following steps (drained limit reached by strain, never by a
     // pressure transfer). Cures the 1/(phi beta_f) suction of a sealed dilating element
-    // (measured -45 MPa; Neuzil & Pollock 1983 unloading underpressure, Brantut 2020
-    // vaporisation cap). Flag off: bit-exact.
+    // (-45 MPa without it; Neuzil & Pollock 1983 unloading underpressure, Brantut 2020
+    // vaporisation cap).
     bool cavit = param.mat.cavitation;
+    bool vfs = param.control.compaction_cavitation_finite_strain; // finite-strain void (pair branch only, validated)
     double pf_floor = param.mat.fluid_pressure_floor;
     double_vec& phi_vap = *var.cf_phi_vap;
     const double_vec& vap_start = pf_base ? *var.cf_phi_vap_start : *var.cf_phi_vap;
@@ -1685,7 +1687,7 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, pf_floor, phi_vap, vap_start, phi_st)
+               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st)
     #endif
     #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
     for (int e = 0; e < var.nelem; ++e) {
@@ -2013,7 +2015,16 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
                 const double head = pf_unc - pf_floor;               // >0: fluid above the floor
                 const double vap0 = vap_start[e];
                 double vap = vap0 - S_f * head;                      // void after this substep (fs_form rejected by validation)
-                if (vap > 0.0) pf_new = pf_floor;                    // void open: liquid at vapour pressure
+                if (vfs && vap0 > 0.0) {
+                    // Finite strain: an open void gains what the solid fraction loses to the dilation, (1 - phi
+                    // - vap0)*dvol/(1 + dvol), not dvol, so phi + vap < 1 (update_porosity checks). An opening substep
+                    // books the small-strain void (pf continuous); corr = 0 gives the flag-off expressions exactly.
+                    const double corr = dvol * (phi + vap0 + dvol) / (1.0 + dvol);
+                    vap -= corr;
+                    if (vap > 0.0) pf_new = pf_floor;
+                    else { vap = 0.0; pf_new = pf_unc - (vap0 - corr) / S_f; }
+                }
+                else if (vap > 0.0) pf_new = pf_floor;               // void open: liquid at vapour pressure
                 else { vap = 0.0; pf_new = pf_unc - vap0 / S_f; }    // void closed: the rest pressurises
                 phi_vap[e] = vap;
                 ev_cavit = vap > 0.0;
@@ -2262,18 +2273,19 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         double rocked  = 0.0;   // net melt CREATED by rock melting (stored negated)
         // From the pf chain's per-element carriers (see parameters.hpp): the pre-smoothing div(q)
         // budget sums and evolve_pore_pressure's health counters, so those kernels need no wait.
-        double divq_raw_sum = 0.0, divq_clip_sum = 0.0, deps_max = 0.0;
-        int ny_clamp = 0, n_noconv = 0, n_nonmono = 0, n_hold = 0, n_cavit = 0;
+        double divq_raw_sum = 0.0, divq_clip_sum = 0.0, deps_max = 0.0, fill_max = 0.0;
+        int ny_clamp = 0, n_noconv = 0, n_nonmono = 0, n_hold = 0, n_cavit = 0, n_overfull = 0;
+        bool vfs = param.control.compaction_cavitation_finite_strain; // checks phi + vap <= 1; non-const: gcc 8 rejects const in shared()
         // the facet gate's phi row (compute_divq_facet); otherwise the one smoothed divergence
         const double_vec& drow = param.control.compaction_facet_gate ? *var.cf_divq_phi : *var.divq;
         #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(var, porosity, phi_min, phi_max, dilat, msrc, drow, rock) \
+            shared(var, porosity, phi_min, phi_max, dilat, msrc, drow, rock, vfs) \
             reduction(+:clamped, outflux, dilated, srced, rocked, divq_raw_sum, divq_clip_sum) \
-            reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max)
+            reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit, n_overfull) reduction(max:deps_max, fill_max)
         #endif
         #pragma acc parallel loop gang vector reduction(+:clamped, outflux, dilated, srced, rocked, divq_raw_sum, divq_clip_sum) \
-            reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit) reduction(max:deps_max) async
+            reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit, n_overfull) reduction(max:deps_max, fill_max) async
         for (int e = 0; e < var.nelem; ++e) {
             {
                 const double vol = (*var.volume)[e];
@@ -2320,10 +2332,31 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             if (phi < lo) { clamped -= (lo - phi) * (*var.volume)[e]; phi = lo; }
             if (phi > hi) { clamped += (phi - hi) * (*var.volume)[e]; phi = hi; }
             porosity[e] = phi;
+            if (vfs) {
+                const double fill = phi + (*var.cf_phi_vap)[e];
+                if (fill > 1.0 + 1e-12) ++n_overfull;   // 1e-12: round-off slack
+                if (fill > fill_max) fill_max = fill;
+            }
         }
         // Cumulative budget (modelname.compaction); var.dt is the SUB-step dt when subcycled, so the
         // accumulation integrates correctly across subcycles.
         #pragma acc wait   // reduction result is read on the host next
+        if (n_overfull > 0) {
+            int ew = 0;   // serial argmax: this path ends the run
+            for (int e = 1; e < var.nelem; ++e)
+                if (porosity[e] + (*var.cf_phi_vap)[e] > porosity[ew] + (*var.cf_phi_vap)[ew]) ew = e;
+            std::cerr << "Error: melt fraction + vapour porosity exceeds 1 in " << n_overfull << " element(s) at step "
+                      << var.steps << " (t = " << var.time / YEAR2SEC << " yr) with control.compaction_cavitation_finite_strain"
+                      << " = yes; the worst, element " << ew << " at (";
+            for (int d = 0; d < NDIMS; ++d)
+                std::cerr << (*var.coord_e)[ew][d] << (d + 1 < NDIMS ? ", " : "");
+            std::cerr << "), has phi " << porosity[ew] << " and vap " << (*var.cf_phi_vap)[ew] << ".\n"
+                      << "  The finite-strain void keeps the sum below 1, so another phi or void source broke it: the "
+                      << "facet gate moves phi and the void with different div(q) rows, the phi_min clamp, void-unaware "
+                      << "melting, or a restart from a flag-off state already above 1. Writing the current state.\n";
+            var.output->write_exact_error(var);
+            die(EXIT_INTERNAL_ASSERT);
+        }
         // Surface extrusion (bc.surface_extrusion): the melt height leaving through
         // the free surface this substep, per top node -- the nodal Darcy flux after the one-way
         // valve (upward only), vertical component (flat-surface approximation).

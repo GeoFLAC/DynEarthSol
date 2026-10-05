@@ -194,6 +194,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.plstrain = new double_vec(e);
         var.delta_plstrain = new double_vec(e);
         var.plstrain_remesh = new double_vec(e);
+        var.phi_excess_remesh = new double_vec(e);
         var.vol_drift = new double_vec(e, 0.0); // NMD sub-patch volumetric drift, cumulative
         var.vol_ref = new double_vec(e, 0.0);   // NMD reference volume, seeded from volume in init
         var.vel = new array_t(n, 0);
@@ -379,7 +380,8 @@ void reallocate_variables(const Param& param, Variables& var)
     delete var.cf_dphi_pl_eff;
     var.cf_dphi_pl_eff = new double_vec(var.nelem, 0.0);
 
-    // In every run, not only under hydraulic diffusion: an element field must match the current mesh.
+    // In every run, not only under hydraulic diffusion: an element field must match the current mesh
+    // (the initial melt refinement re-runs the lithostat IC, which writes it, after a remesh).
     renew(var.old_mean_stress, var.nelem);
 
     // Must run AFTER remap_markers(), which deletes and recreates *var.elemmarkers:

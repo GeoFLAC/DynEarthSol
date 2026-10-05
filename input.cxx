@@ -616,23 +616,18 @@ static void declare_parameters(opt::Registry &cfg,
          "0 disables all three; otherwise must be finite and > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
         ("mesh.mmg_size_trigger_frac", opt::value<double>(&p.mesh.mmg_size_trigger_frac)->default_value(0.0),
-         "Metric-size remesh trigger: fire a remesh (return code 4, consulted only when "
-         "the quality/distortion/tiny checks pass) when the count of elements larger than "
-         "mmg_size_trigger_ratio times their own metric target exceeds max(32, frac * nelem). The "
-         "target is the same reconstruction R5 size recovery uses (init size hint x plastic-strain "
-         "refinement x side-wall clamp x floor), so the fired remesh removes the firing set "
-         "(minus R5's protected populations -- top-surface contact elements are excluded from "
-         "the count for that reason). Guards: a 5-quality-check-interval holdoff, and a "
-         "progress guard that suppresses "
-         "the trigger (with one loud warning) when a fired remesh failed to shrink the violation "
-         "count by 30% -- locally unreachable targets must not cause remesh storms. "
-         "0 (default) = off, bit-exact.")
+         "Metric-size remesh trigger: fire a remesh (return code 4, only when the quality, "
+         "distortion and tiny checks pass) when more than max(32, frac * nelem) elements exceed "
+         "mmg_size_trigger_ratio x their metric target, the target R5 size recovery uses; a "
+         "top-surface element counts only where R8 or R9 can split it. Guards: the holdoff "
+         "mmg_size_trigger_holdoff_yr (at least 5 quality-check intervals), and a progress guard "
+         "that suppresses the trigger, with one warning, while a fired remesh left more than 70% "
+         "of its count. 0 (default) = off.")
         ("mesh.mmg_size_trigger_ratio", opt::value<double>(&p.mesh.mmg_size_trigger_ratio)->default_value(2.0),
-         "Oversized threshold for mmg_size_trigger_frac: an element counts when its size exceeds "
-         "ratio x its nodal metric target. Default 2.0 = R5's oversized-split threshold (the "
-         "trigger fires exactly when R5 has work to do). Must be >= 1.5: below that, MMG's "
-         "output scatter plus hgrad slack around a fresh remesh re-cross the threshold "
-         "immediately (remesh storm).")
+         "Oversized threshold of mmg_size_trigger_frac and of R9 (mmg_metric_refine_phi): an "
+         "element counts when its size exceeds ratio x its nodal metric target. The default 2.0 "
+         "is R5's oversized-split threshold. Must be >= 1.5 when either is on: below that, MMG's "
+         "output scatter around a fresh remesh re-crosses it at once (remesh storm).")
         ("mesh.mmg_size_trigger_holdoff_yr", opt::value<double>(&p.mesh.mmg_size_trigger_holdoff_yr)->default_value(3000.0),
          "Minimum model time [yr] between any remesh and a metric-size or melt-change trigger "
          "fire. A stability floor: each remesh leaves a stress-recovery transient that heals "
@@ -731,6 +726,35 @@ static void declare_parameters(opt::Registry &cfg,
          "the current plastic strain. The record is checkpointed: with no, a restart that lowers "
          "mmg_metric_refine_coeff (even to 0) keeps the sizes recorded before it, and a restart that "
          "switches from yes to no holds from the last remesh's targets.")
+        ("mesh.mmg_metric_refine_phi", opt::value<bool>(&p.mesh.mmg_metric_refine_phi)->default_value(false),
+         "Melt-fraction refinement of the MMG metric: an element's target volume is divided by "
+         "max(1 + mmg_metric_refine_coeff*plastic_strain, 1 + mmg_metric_phi_coeff*max(phi - "
+         "phi_c, 0)), phi_c = mat.percolation_threshold. R9 splits an element larger than "
+         "mmg_size_trigger_ratio x its melt target in place, the free-surface band included; R5 "
+         "coarsens it back when the melt leaves (not in the band). Arm mmg_size_trigger_frac for "
+         "the mesh to follow moving melt. Default no.")
+        ("mesh.mmg_metric_phi_coeff", opt::value<double>(&p.mesh.mmg_metric_phi_coeff)->default_value(20.0),
+         "Strength of mmg_metric_refine_phi: the target element volume shrinks by 1 + coeff*max(phi - phi_c, "
+         "0), the edge by its NDIMS-th root; an edge ratio r at melt fraction phi needs coeff = "
+         "(r^NDIMS - 1)/(phi - phi_c). Refinement starts where the target is mmg_size_trigger_ratio finer "
+         "than the element, phi - phi_c >= (ratio^NDIMS - 1)/coeff: 0.15 in 2D and 0.35 in 3D at the "
+         "defaults, so set coeff for the melt you want resolved. Unbudgeted: the melt region's element "
+         "count grows by up to 1 + coeff*(porosity_max - phi_c). Default 20, a 2D heuristic (2.1x finer "
+         "edges at phi - phi_c = 0.18).")
+        ("mesh.mmg_remesh_phi_trigger", opt::value<bool>(&p.mesh.mmg_remesh_phi_trigger)->default_value(false),
+         "Melt-change remesh trigger (requires mmg_metric_refine_phi, control.has_moving_mesh and "
+         "meshing_elem_shape = 0): fire a remesh (return code 5, after the quality and metric-size checks) "
+         "when any element's melt excess max(phi - phi_c, 0) differs from its value at the last remesh by "
+         "more than mmg_remesh_phi_buffer, no sooner than mmg_size_trigger_holdoff_yr after the last remesh. "
+         "A fresh start first refines the initial mesh to the melt (up to 3 R9 remeshes at t = 0, the "
+         "initial conditions re-evaluated on the refined mesh), so the trigger only has to follow melt "
+         "changes; turned on at a restart, it follows them from the last remesh or restart. Default no.")
+        ("mesh.mmg_remesh_phi_buffer", opt::value<double>(&p.mesh.mmg_remesh_phi_buffer)->default_value(0.05),
+         "Sensitivity of mmg_remesh_phi_trigger: a remesh fires once any element's melt excess "
+         "moved by more than this. R9 refines at an excess of (mmg_size_trigger_ratio^NDIMS - "
+         "1)/mmg_metric_phi_coeff (0.15 in 2D at the defaults); the default 0.05, a third of "
+         "that, is a guess. A smaller value follows the melt sooner but fires more remeshes that "
+         "keep the mesh. Must be > 0.")
         ("mesh.mmg_aniso_wall_ratio", opt::value<double>(&p.mesh.mmg_aniso_wall_ratio)->default_value(0.0),
          "Anisotropic MMG metric at inflow restored side walls (remeshing_option 13). 0 (default): "
          "off, isotropic. >= 1: aspect ratio; the inflow-wall elements are coarsened by this factor "
@@ -930,7 +954,9 @@ static void declare_parameters(opt::Registry &cfg,
          "sinks from the first step under a mean rock elevation above z = 0, or under more water\n"
          "than that column carries.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
-         "If use Nodal Mixed Discretization For Stress")
+         "If use Nodal Mixed Discretization For Stress. Under control.compaction_yp_pair set no: the pair already "
+         "averages the volumetric strain, and the mixing only spreads the plastic trace returns, which "
+         "pump compression into voided lid elements (doc/dev/compaction-flow-cavitation.md).")
         ("control.iterative_return_mapping_option",
          opt::value<int>(&p.control.iterative_return_mapping_option)->default_value(0),
          "Strength used by the Mohr-Coulomb return mapping when the friction or\n"
@@ -1114,6 +1140,12 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
+        ("control.compaction_cavitation_finite_strain", opt::value<bool>(&p.control.compaction_cavitation_finite_strain)->default_value(false),
+         "Finite-strain cavitation void (doc/dev/compaction-flow-cavitation.md): an open void gains what the "
+         "solid fraction loses to the element's dilation, (1 - phi - vap)*dvol/(1 + dvol), instead of "
+         "dvol, so the solid fraction follows the kernel's dilation to O(dvol^2) per substep and phi + vap "
+         "stays below 1 (checked: a violation stops the run). Off, the small-strain void can pass 1 (1.98 "
+         "in run-nan-rmf0/rmf0-armC2). Needs mat.cavitation and control.compaction_yp_pair. Default no.\n")
         ("control.compaction_facet_gate", opt::value<bool>(&p.control.compaction_facet_gate)->default_value(true),
          "One-way percolation gate on the facet fluxes of the nodal Darcy scheme "
          "(doc/dev/compaction-flow-transport.md): no facet carries melt out of an "
@@ -2398,6 +2430,16 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
          "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
          "0.25-0.35). Default 0.30.\n")
+        ("mat.rock_melt_freeze_dT", opt::value<double>(&p.mat.rock_melt_freeze_dT)->default_value(0.0),
+         "control.has_rock_melting: the melt's own solidus, as an offset [K] BELOW the dry Katz (2003) eq. 4 "
+         "peridotite solidus Ts(P). Consolidation acts only where the fertile rock is subsolidus (F = 0) AND "
+         "T < Ts(P) - dT; between the two the risen melt stays liquid and passes, so a magma can "
+         "intrude/extrude through colder crust. One composition for all melt, unchanged by consolidation. "
+         "With rock_melt_water_wt > 0 the rock's F = 0 already means T < Tws (the water-depressed solidus), "
+         "so the freeze temperature is min(Tws, Ts - dT) and a dT below the local water depression is inert. "
+         "A dry tholeiite solidus (~1050-1100 degC at 1 atm, ~125 degC/GPa; Yoder & Tilley 1962) lies within "
+         "~50 K of Ts, a few wt% water lowers it by > 250 K (the melt itself is not tracked). Must be >= 0. "
+         "Default 0 = freeze at the peridotite solidus (the previous behaviour).\n")
         ("mat.rock_melt_water_wt", opt::value<double>(&p.mat.rock_melt_water_wt)->default_value(0.0),
          "control.has_rock_melting: bulk water content X_H2O [wt%] of the fertile rock (Katz 2003 "
          "eqs. 15-18 solidus depression, D_H2O = 0.01). 0 (default) = anhydrous.\n")
@@ -3482,6 +3524,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                   "mesh.mmg_metric_refine_coeff must be finite and non-negative "
                      "(0 disables plastic-strain refinement).");
     }
+    if (p.mesh.mmg_metric_phi_coeff < 0) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_metric_phi_coeff must be non-negative.");
+    }
+    if (p.mesh.mmg_metric_refine_phi && p.mesh.mmg_metric_phi_coeff == 0)
+        std::cerr << "Warning: mesh.mmg_metric_refine_phi with mmg_metric_phi_coeff = 0 has no effect.\n";
+    if (p.mesh.mmg_remesh_phi_trigger && !p.mesh.mmg_metric_refine_phi)
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_phi_trigger needs mesh.mmg_metric_refine_phi = yes: the "
+            "remesh it fires refines through the melt target.");
+    if (p.mesh.mmg_remesh_phi_trigger && (!p.control.has_moving_mesh || p.mesh.meshing_elem_shape != 0))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_phi_trigger needs control.has_moving_mesh = yes and "
+            "mesh.meshing_elem_shape = 0: only an MMG remesh refines to the melt.");
+    if (p.mesh.mmg_remesh_phi_buffer <= 0)
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_phi_buffer must be > 0.");
 
     // ratio < 1 puts MMG's floor below the trigger: a just-remeshed element re-triggers at once.
     if (!(p.mesh.mmg_remesh_defensive_tiny_ratio >= 1.0 &&
@@ -3534,12 +3589,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.mmg_size_trigger_holdoff_yr < 0.0) {
         die_error(EXIT_CONFIG_VALUE, "mesh.mmg_size_trigger_holdoff_yr must be >= 0.");
     }
-    if (p.mesh.mmg_size_trigger_frac > 0.0 && p.mesh.mmg_size_trigger_ratio < 1.5) {
+    if ((p.mesh.mmg_size_trigger_frac > 0.0 || p.mesh.mmg_metric_refine_phi)   // R9 splits on this ratio too
+        && p.mesh.mmg_size_trigger_ratio < 1.5) {
         // Below ~1.5 the trigger sits inside MMG's own output scatter + hgrad slack: a fresh
         // remesh re-crosses the threshold immediately and the trigger saws (remesh storm).
-        std::cerr << "Error: mesh.mmg_size_trigger_ratio must be >= 1.5; got "
-                  << p.mesh.mmg_size_trigger_ratio << ".\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_size_trigger_ratio must be >= 1.5 (it sets the metric-size "
+                  "trigger and R9's melt split under mmg_metric_refine_phi); got ",
+                  p.mesh.mmg_size_trigger_ratio, ".");
     }
     if (p.mesh.mmg_dc_nodes < 0.0) {
         die_error(EXIT_CONFIG_VALUE, "mesh.mmg_dc_nodes must be >= 0 (0 = off).");
@@ -4433,6 +4489,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "compaction_pt_tol > 0, compaction_pair_fs_form = no, and compaction_aa_max_cfl > 0 or compaction_dphi_frac "
                           "> 0.");
             }
+            if ( p.control.compaction_cavitation_finite_strain && (!p.mat.cavitation || !p.control.compaction_yp_pair) ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_cavitation_finite_strain requires mat.cavitation "
+                          "= yes and control.compaction_yp_pair = yes (the legacy row keeps the small-strain void).");
+            }
             if ( p.control.compaction_aa_max_cfl < 0.0 || p.control.compaction_aa_maxit < 1 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_aa_max_cfl must be >= 0 (0 = no diffusion cap) and "
                           "control.compaction_aa_maxit >= 1; got ", p.control.compaction_aa_max_cfl, " and ", p.control.compaction_aa_maxit,
@@ -4669,9 +4729,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << p.mat.rock_melt_cpx_modal << ".\n";
                     die(EXIT_CONFIG_VALUE);
                 }
-                if ( p.mat.rock_melt_water_wt < 0.0 || p.bc.latent_heat < 0.0 ) {
-                    std::cerr << "Error: mat.rock_melt_water_wt (wt%) and fluid_source.latent_heat "
-                              << "(J/kg) must be >= 0.\n";
+                if ( p.mat.rock_melt_water_wt < 0.0 || p.bc.latent_heat < 0.0
+                     || p.mat.rock_melt_freeze_dT < 0.0 ) {
+                    std::cerr << "Error: mat.rock_melt_water_wt (wt%), fluid_source.latent_heat "
+                              << "(J/kg) and mat.rock_melt_freeze_dT (K) must be >= 0.\n";
                     die(EXIT_CONFIG_VALUE);
                 }
                 // has_thermal_diffusion gates every heat SOURCE (the extrusion terms follow the
@@ -4915,6 +4976,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
+            else if ( p.control.compaction_cavitation_finite_strain ) orphan = "control.compaction_cavitation_finite_strain";
             else if ( p.mat.damage_strain_scale != 0.0 )     orphan = "mat.damage_strain_scale";
             else if ( p.control.compaction_facet_gate )            orphan = "control.compaction_facet_gate";
             else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";

@@ -335,8 +335,10 @@ restart-cmp:
 #      compaction-flow-tests/cf_rock_clamp_check.py: freezing (floor 0) takes phi through porosity_min = 0.005 to ~1e-5 with
 #      led_clamped 0, under the viscous mode and under EVP + compaction_yp_pair; melting passes
 #      porosity_max = 0.1 and stops at melt_porosity_ceiling = 0.2 (Katz phi_eq ~0.3) without deleting melt;
-#      heat_rock == L rho_s melt_rock. With fluid_source.has_freezing = no (-rockfreeze-off-tiny) the
-#      same column keeps phi 0.03 and melt_rock stays 0. The pair
+#      heat_rock == L rho_s led_rock. With fluid_source.has_freezing = no (-rockfreeze-off-tiny) the
+#      same column keeps phi 0.03 and led_rock stays 0, and so does mat.rock_melt_freeze_dT = 1200
+#      (-rockfreeze-dT-tiny: the melt's own solidus Ts - dT below the coldest node; dT = 0 is the
+#      freeze case, an intermediate dT freezes only above the Ts - dT isotherm, analysis/examples/317). The pair
 #      arm relies on the default mat.cavitation (on under gravity): without it the suction of melt
 #      freezing in the rigid cold frame detonates the pair.
 #  26. The relaxed pf-diffusion bound (test-cf-kitchen-f4-tiny): kitchen-tiny with
@@ -349,6 +351,11 @@ restart-cmp:
 #      influx phi_n included) and redone by the Picard path, compared against the basefeed-tiny pin itself;
 #      compaction-flow-tests/cf_aa_counters_check.py gates the .compaction Anderson work columns on it (maxit 1 fixes them exactly)
 #      and, for converged solves, on test-cf-aa-tiny's fresh run.
+#  28. Melt refinement at init and the melt-change trigger (mesh.mmg_remesh_phi_trigger):
+#      test-cf-phi-init-on/-off-tiny run one step on the near-surface blob, refined to the melt at t = 0
+#      or not; compaction-flow-tests/cf_phi_init_check.py: the refined start holds a fresh start's ICs (T bitwise where x is,
+#      no shear stress, melt = the Gaussian IC). test-cf-phi-trigger-tiny pins the trigger path (fires
+#      at 3.2 and 7.0 kyr) + restart determinism across the second fire (the checkpointed baseline).
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 # A drifted case: 'make pins PIN=<case>' names the build that made its pin; classify the drift
@@ -379,6 +386,10 @@ cf-t0-run:
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
 	${MAKE} restart-cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
+	${MAKE} test CASE=compaction-flow-tests/test-cf-void-fs-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-cf-void-fs-tiny-back.cfg
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-void-fs-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_void_fs_check.py
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-extrude-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-therm-tiny.cfg FRAME=6
@@ -439,6 +450,9 @@ cf-t0-run:
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-off-tiny.cfg
 	cd .. && DES_MODE=nofreeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-off-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
+	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-dT-tiny.cfg
+	cd .. && DES_MODE=nofreeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-dT-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockmelt-ceiling-tiny.cfg
 	cd .. && DES_MODE=melt DES_MODEL_PATH=benchmarks-cores/cf-rockmelt-ceiling-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
@@ -447,6 +461,11 @@ cf-t0-run:
 	${MAKE} test CASE=compaction-flow-tests/test-cf-aa-fb-tiny.cfg
 	${PYTHON} ./compare.py orig-compaction-flow-tests/test-cf-basefeed-tiny.cfg/cf-basefeed-tiny-test cf-aa-fb-tiny-test 2
 	${PYTHON} ./compaction-flow-tests/cf_aa_counters_check.py cf-aa-fb-tiny-test.compaction orig-compaction-flow-tests/test-cf-aa-tiny-frc.cfg/cf-aa-tiny-test.compaction
+	${MAKE} test CASE=compaction-flow-tests/test-cf-phi-init-on-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-cf-phi-init-off-tiny.cfg
+	${PYTHON} ./compaction-flow-tests/cf_phi_init_check.py cf-phi-init-on-test cf-phi-init-off-test compaction-flow-tests/test-cf-phi-init-on-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-phi-trigger-tiny.cfg FRAME=7
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-phi-trigger-tiny.cfg FRAME=7
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

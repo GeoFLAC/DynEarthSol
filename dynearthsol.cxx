@@ -182,6 +182,11 @@ void init_var(const Param& param, Variables& var)
 }
 
 
+// Defined after init().
+static void init_fields(const Param& param, Variables& var);
+static void refine_initial_mesh_to_melt(const Param& param, Variables& var);
+
+
 void init(const Param& param, Variables& var)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -226,6 +231,42 @@ void init(const Param& param, Variables& var)
         adjust_mixture_velocity(var, *var.vel);
     } else
         apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
+    // compute_dt and compute_mass run at the END of init_fields(): they read rho(e), a function of
+    // var.temperature, elemmarkers and var.porosity, which the initial_* calls there are the
+    // first to write.
+    init_fields(param, var);
+
+    // After compute_mass: it fills var.volume_n, which this divides by.
+    initialize_elem_size_n(var, *var.init_elem_size_n);
+    // No refinement reached yet; the wait covers initialize_elem_size_n's async node kernel.
+    #pragma acc wait
+    *var.refined_elem_size_n = *var.init_elem_size_n;
+    if (param.mesh.mmg_remesh_phi_trigger)
+        refine_initial_mesh_to_melt(param, var);   // its melt targets scale the size hint frozen above
+    gwb_release();   // the initial fields are set: nothing queries the world after this
+    snapshot_melt_excess(param, var);
+
+    report_mesh_info(var, "initial");
+}
+
+
+// The field initial conditions on the current mesh, temperature through mass. Re-runnable: the initial melt
+// refinement calls it again on the refined mesh at t = 0, so it first returns to the fresh allocation (a no-op
+// there) every field the ICs read before writing or write only in part: temperature_option 0's diffusivity
+// reads element 0's T and phi, the gravity lithostat writes only the normal stress and strain components,
+// option 3 accumulates the radiogenic source, the weak zone writes plstrain only inside the zone, and the
+// viscosity (and step 1's shear heating) reads the strain rate a remesh with output recomputes.
+static void init_fields(const Param& param, Variables& var)
+{
+    std::fill(var.temperature->begin(), var.temperature->end(), 0.0);
+    if (param.porosity_is_melt()) std::fill(var.porosity->begin(), var.porosity->end(), 0.0);
+    std::fill_n(var.stress->data(), var.stress->num_elements(), 0.0);
+    std::fill_n(var.strain->data(), var.strain->num_elements(), 0.0);
+    std::fill(var.stressyy->begin(), var.stressyy->end(), 0.0);
+    std::fill_n(var.strain_rate->data(), var.strain_rate->num_elements(), 0.0);
+    std::fill(var.radiogenic_source->begin(), var.radiogenic_source->end(), 0.0);
+    std::fill(var.plstrain->begin(), var.plstrain->end(), 0.0);
+
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
     validate_temperature_bcs(param, var, var.temperature);
@@ -241,8 +282,10 @@ void init(const Param& param, Variables& var)
         update_ref_pressure_e(param, var, surface, *var.ref_pressure_e);
         // A free-normal side wall is supported by the reference the interior starts on, kept
         // under gravity whether or not a wall is free, as a restart may free one.
-        if (param.control.gravity != 0)
+        if (param.control.gravity != 0) {
+            delete var.side_reference;   // init_fields reruns after the initial melt refinement
             var.side_reference = new SurfaceReference(std::move(surface));
+        }
     }
     // Optional Gaussian melt-fraction blob (circle/sphere) IC; self-gated on porosity_blob_amplitude.
     initial_porosity_blob(param, var, *var.porosity);
@@ -308,7 +351,6 @@ void init(const Param& param, Variables& var)
         initial_friction_coeff(param, var, *var.dyn_fric_coeff);
         initial_state_variable(param, var, *var.state_variable);
     }
-    gwb_release();   // the initial fields are set: nothing queries the world after this
 
     // init viscosity
     #pragma omp parallel for default(none) shared(var)
@@ -327,15 +369,29 @@ void init(const Param& param, Variables& var)
     var.last_step_dt = var.dt;
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
     var.mass_vel_mag = var.max_global_vel_mag;   // record the cache this mass was built from
+}
 
-    // After compute_mass: it fills var.volume_n, which this divides by.
-    initialize_elem_size_n(var, *var.init_elem_size_n);
-    // No refinement reached yet; the wait covers initialize_elem_size_n's async node kernel.
-    #pragma acc wait
-    *var.refined_elem_size_n = *var.init_elem_size_n;
 
-    report_mesh_info(var, "initial");
-
+// mesh.mmg_remesh_phi_trigger: start the run on the melt-refined mesh, so the trigger only has to follow melt
+// CHANGES. Each pass remeshes (R9 splits every element larger than mmg_size_trigger_ratio x its melt target) and
+// re-runs the field ICs on the new mesh: t = 0 has no history to carry, and the remesh copied the coarse melt
+// into the split elements. The IC re-evaluated on finer elements can lift a rim element over the onset, hence
+// more than one pass; 3 is a guess (the smoke needed one). A pass that does not make the size trigger's headway
+// (REMESH_PROGRESS_FRAC) ends it: the target is locally unreachable.
+static void refine_initial_mesh_to_melt(const Param& param, Variables& var)
+{
+    int n_last = 0;
+    for (int pass = 1; pass <= 3; ++pass) {
+        const int n = count_melt_oversized(param, var);
+        if (n == 0 || (pass > 1 && n > REMESH_PROGRESS_FRAC * n_last)) break;
+        std::cout << "Initial melt refinement, pass " << pass << ": " << n << " element(s) larger than "
+                  << param.mesh.mmg_size_trigger_ratio << "x their melt target.\n";
+        remesh(param, var, 5);
+        #pragma acc wait
+        init_fields(param, var);   // also re-takes the R2 baseline from the re-evaluated weak zone
+        n_last = n;
+    }
+    var.just_remeshed = false;   // the ICs were re-run, not interpolated: step 1 as after a fresh start
 }
 
 
@@ -1208,6 +1264,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
+    // The melt-change trigger baseline, restored whatever the trigger setting: a restart that turns the
+    // trigger on must see the melt change since the last remesh, not since an earlier restart.
+    bin.read_array(*var.phi_excess_remesh, "phi_excess_remesh");
+
     // Restored side-wall columns and wall shifts (remeshing_option 13, SideProfile); no record = no
     // column and no shift at the checkpoint. remesh()'s side-profile lifecycle handles a side that
     // changed at the restart. A restart without option 13 drops them: nothing would erase them,
@@ -1673,10 +1733,12 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
     {
         int quality_is_bad, bad_quality_index;
         quality_is_bad = bad_mesh_quality(param, var, bad_quality_index, min_quality);
-        // Metric-size trigger (return code 4) is consulted LAST: correctness
-        // triggers (quality/distortion/tiny) always win over size conformity.
+        // The fidelity triggers, metric-size (return code 4) then melt-change (5), are
+        // consulted LAST: correctness triggers (quality/distortion/tiny) always win.
         if (!quality_is_bad && metric_size_trigger(param, var))
             quality_is_bad = 4;
+        if (!quality_is_bad && phi_change_trigger(param, var))
+            quality_is_bad = 5;
         if (quality_is_bad) {
             if (param.sim.has_output_during_remeshing && !resumes_before_remesh) {
                 var.output->write_exact(var, checkpoint_before_remesh);

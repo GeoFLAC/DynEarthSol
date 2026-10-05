@@ -246,6 +246,11 @@ struct Mesh {
     double mmg_init_coarsening_factor;
     double mmg_metric_refine_coeff;
     bool mmg_metric_refine_recover;
+    bool mmg_metric_refine_phi;     // refine the metric by the melt fraction above phi_c (R9 splits, surface included)
+    double mmg_metric_phi_coeff;    // its strength: target volume / (1 + coeff*max(phi - phi_c, 0))
+    bool mmg_remesh_phi_trigger;    // remesh (code 5) when the melt excess moved > buffer since the last remesh;
+                                    // a fresh start melt-refines the initial mesh (needs mmg_metric_refine_phi)
+    double mmg_remesh_phi_buffer;   // its sensitivity: the change of max(phi - phi_c, 0) that fires (> 0)
     bool use_mmg_init;
     double mmg_aniso_wall_ratio;
 
@@ -382,6 +387,8 @@ struct Control {
     int rsf_slip_rate_projection_option;
     double rsf_dtheta_max;
 
+    bool compaction_cavitation_finite_strain; // the open void gains what the solid fraction loses to the
+                                    // dilation, so phi + vap <= 1 holds (checked); pair only, default off
     bool compaction_facet_gate;     // one-way gate on the facet fluxes of the nodal Darcy scheme
                                     // (var.cf_face_nb); doc/dev/compaction-flow-transport.md
     double compaction_weakened_viscosity_floor; // floor [Pa s] on the melt-weakened matrix shear viscosity; it
@@ -1172,6 +1179,7 @@ struct Mat {
                                     // (run-2 R2-9); D-ladder/Lambda_dil recalibration = Tier-2.
     double dilatancy_porosity_limit;   // critical-state / disaggregation porosity for the D_eff ramp
                                     // (Keller 2013 disaggregation range 0.25-0.35). Default 0.30.
+    double rock_melt_freeze_dT;     // the melt's own solidus [K] below the dry Katz solidus Ts(P)
     double rock_melt_water_wt;      // bulk water content X_H2O [wt%] of the fertile rock; 0 = dry
     double rock_melt_cpx_modal;     // modal clinopyroxene M_cpx [-]; Katz default 0.15
     bool rock_melt_depletion;       // markers carry their depletion D (melt produced, mass fraction
@@ -1852,6 +1860,8 @@ struct Variables {
     // R2 baseline (mark_quiet_required): plstrain minus its growth since the last remesh, so a
     // fossil band stays frozen. Includes the prescribed weak zone (init, restart re-seed).
     double_vec *plstrain_remesh = nullptr;
+    // max(phi - phi_c_eff, 0) at the last remesh (and at init): the mesh.mmg_remesh_phi_trigger baseline.
+    double_vec *phi_excess_remesh = nullptr;
     // Sub-patch volumetric drift, DERIVED every step as ln(V/V_ref) - Pi[ln(V/V_ref)];
     // feeds the control.nmd_stab_modulus penalty in update_force. Lagged by one step;
     // re-sized at a remesh by nn_interpolate_elem_fields, which is its only resize --

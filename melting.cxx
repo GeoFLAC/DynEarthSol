@@ -101,7 +101,10 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     // DEV(tried, 2026-09-23): freezing above the solidus ran away; a zero floor dead-ended; the
     //   porosity_min floor made an unlimited base reservoir
     //   (doc/dev/compaction-flow.md, rock-freeze-subsolidus).
+    // The melt's own solidus is mat.rock_melt_freeze_dT below the dry Katz one (a basalt freezes
+    // colder than the peridotite it left starts to melt): between the two it stays liquid too.
     if (F > 0.0) return 0.0;
+    if (T >= katz::solidus(P_GPa) + 273.15 - param.mat.rock_melt_freeze_dT) return 0.0;
     // F = 0 here, so F_e = 0 and the floor is the target (as a melt mass fraction).
     const double m_t = volume_to_mass_fraction(param.bc.melt_porosity_floor, rho_s, rho_f);
     if (m_e <= m_t) return 0.0;

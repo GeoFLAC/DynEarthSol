@@ -11,8 +11,8 @@ on 2026-09-23; none of the 100–240 kyr runs has been completed from these file
 |-----|------|----------|----------|---------------|----------|
 | `column-solitary-viscous-2d` | 1-D column, RK4 exact | viscous | legacy | c = 6.046 w0 = 101.1 km/Myr | 98–100 % (the reference arm) |
 | `blob-solitary-viscous-2d` | radial Gaussian, σ = 400 m | viscous | legacy | same d = 1 line | 0.85–0.91 × (d = 2 blob; precedent 84.7 %) |
-| `blob-solitary-maxwell-2d` | radial Gaussian | maxwell | Y&P pair, 3 sweeps | pair law c = 5.395 w0 = 90.2 km/Myr | 0.85–0.91 × (precedent 83.5 %) |
-| `blob-solitary-evp-2d` | radial Gaussian | elasto-visco-plastic | pair + C1 bulk yield + C3 dilatancy + cavitation | pair law (reference line only) | near the maxwell twin; read `.compaction` n_bulk_yield / melt_plastic |
+| `blob-solitary-maxwell-2d` | radial Gaussian | maxwell | Y&P pair, anderson pf solver, no cap | pair law c = 5.395 w0 = 90.2 km/Myr | 0.85–0.91 × (precedent 83.5 %) |
+| `blob-solitary-evp-2d` | radial Gaussian | elasto-visco-plastic | pair (anderson, no cap) + C1 bulk yield + C3 dilatancy + cavitation | pair law (reference line only) | near the maxwell twin; read `.compaction` n_bulk_yield / melt_plastic |
 | `low-phi-layers-evp-2d` | radial Gaussian in a 2–5 km mantle under a φ = 0.01 crust | EVP, 2 materials | pair + C1/C3 + frame yield 50 MPa (crust) + φ_c = 0.02 | not a speed test | pond under the lid, trap-gate infiltration front |
 
 Rules that the headers spell out and that are easy to get wrong:
@@ -35,5 +35,10 @@ Run one case (always cap at 6 threads):
 ```bash
 cd benchmarks-cores/compaction flow-flow && OMP_NUM_THREADS=6 ../../dynearthsol2d column-solitary-viscous-2d.cfg
 ```
+
+The two pair arms run the Anderson pf solver uncapped (`compaction_pressure_solver = anderson`, `compaction_aa_max_cfl = 0`):
+measured against Picard on both rheologies over 40 kyr, the wave is unchanged and the run is 20x cheaper
+(`aa-solitary/REPORT.md`; the sweep's arms and Picard twins are the `aa-solitary/sw-*` cfgs). The viscous
+arms cannot use it (anderson needs the pair, the pair rejects `rheology_type = viscous`).
 
 Frame-0 check of the five seeds and probe positions: `analysis/examples/231_two_phase_flow_cfg_set_ic.py`.
