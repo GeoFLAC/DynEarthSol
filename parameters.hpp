@@ -387,8 +387,11 @@ struct Control {
     int rsf_slip_rate_projection_option;
     double rsf_dtheta_max;
 
-    bool compaction_cavitation_finite_strain; // the open void gains what the solid fraction loses to the
-                                    // dilation, so phi + vap <= 1 holds (checked); pair only, default off
+    // compaction flow (porosity_evolution_option = 3)
+    bool compaction_cavitation_finite_strain; // the void gains the solid fraction's dilation loss;
+                                    // a defaulted flag is resolved in validate_parameters
+    bool compaction_cavitation_nmd_exclude; // a voided or dry tension-cutoff element is out of the NMD average;
+                                    // a defaulted flag is resolved in validate_parameters
     bool compaction_facet_gate;     // one-way gate on the facet fluxes of the nodal Darcy scheme
                                     // (var.cf_face_nb); doc/dev/compaction-flow-transport.md
     double compaction_weakened_viscosity_floor; // floor [Pa s] on the melt-weakened matrix shear viscosity; it
@@ -1051,10 +1054,9 @@ struct Mat {
 
     // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3).
     // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
-    bool cavitation;                // pore fluid cavitates: pf >= fluid_pressure_floor, the pore volume the
-                                    // fluid cannot fill is booked as vapour porosity var.cf_phi_vap;
-                                    // default on; a defaulted flag is resolved in validate_parameters
-    double fluid_pressure_floor;    // cavitation floor [Pa] (fluid vapour pressure; default 0)
+    bool cavitation;                // pf >= fluid_pressure_floor; the void goes to var.cf_phi_vap;
+                                    // a defaulted flag is resolved in validate_parameters
+    double fluid_pressure_floor;    // cavitation floor [Pa] (fluid vapour pressure)
     double damage_strain_scale;     // plastic-damage strain scale eps_D (0 = off): the healing field
                                     // var.cf_damage lowers phi_c in transport (cf_phi_c_eff)
     double damage_heal_time_in_yr;       // damage healing time tau_h [yr]

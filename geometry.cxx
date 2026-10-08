@@ -526,6 +526,19 @@ void smooth_strain_rate(const Variables &var, tensor_t& strain_rate,
 }
 
 
+// The N2 mask of NMD_stress: an element with an open void, or a DRY element (phi < porosity_min) whose plastic return
+// ended on the tension cutoff (deform_type 3, set by update_stress this step). Only freezing (fluid_source.melting_law)
+// takes phi below porosity_min, and there the compaction viscosity sits at its cap: a dry element cannot relax an
+// increment NMD lends it, so a dry cutoff hinge loads the dry roof beside it until the roof fails.
+// DEV(open, 2026-12-01): one rift arm still fails deep after a remesh with this rule; 3D untested; a +10 %
+//   shallow-melt shift is unattributed (doc/dev/compaction-flow-cavitation.md, known-limits).
+#pragma acc routine seq
+static inline bool nmd_excluded(const Variables &var, int e, double phi_min)
+{
+    return (*var.cf_phi_vap)[e] > 0.0 || ((*var.deform_type)[e] == 3 && (*var.porosity)[e] < phi_min);
+}
+
+
 void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, double_vec &dp_nd,
                 double_vec &etmp, double_vec *stressyy)
 {
@@ -538,28 +551,44 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
     PROFILE_RANGE(__FUNCTION__);
     // dp_nd is the pressure change, weighted by the element volume,
     // lumped onto the nodes.
+    //
+    // control.compaction_cavitation_nmd_exclude (N2, doc/dev/compaction-flow-cavitation.md): an element with an open void, or a dry
+    // element on the tension cutoff (nmd_excluded), neither lends nor receives. Tension-cutoff returns then
+    // do not pump compression into a voided element, and a dry cutoff hinge does not pump it into the dry
+    // roof beside it, which has no compaction path to relax it. Wet cutoff elements still take part. A
+    // node touching an excluded element averages over the other elements only (conservative on that set,
+    // as smooth_elem_field_masked); every other node keeps the plain sum.
+    bool n2 = param.control.compaction_cavitation_nmd_exclude; // non-const: gcc 8 rejects const in shared()
+    double phi_min = param.mat.porosity_min;          // non-const: named in shared() (gcc 8)
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,etmp) firstprivate(mpi_eb,mpi_ee)
+    #pragma omp parallel for default(none) shared(var,etmp,n2,phi_min) firstprivate(mpi_eb,mpi_ee)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee;e++) {
-        etmp[e] = (*var.dpressure)[e] * (*var.volume)[e];
+        etmp[e] = (n2 && nmd_excluded(var, e, phi_min)) ? 0.0 : (*var.dpressure)[e] * (*var.volume)[e];
     }
 
     mpi_sync(var, etmp, MpiEntity::Element);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,dp_nd,etmp) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for default(none) shared(var,dp_nd,etmp,n2,phi_min) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int n=mpi_nb; n<mpi_ne;n++) {
         const int npatch = var.support.size(n);
         const int* patch = var.support.patch(n);
-        double acc = 0;
-        for (int i=0; i<npatch; ++i)
-            acc += etmp[patch[i]];
-        dp_nd[n] = acc / (*var.volume_n)[n];
+        double acc = 0, vopen = 0;
+        bool touched = false;
+        for (int i=0; i<npatch; ++i) {
+            const int e = patch[i];
+            acc += etmp[e];
+            if (n2) {
+                if (nmd_excluded(var, e, phi_min)) touched = true;
+                else vopen += (*var.volume)[e];
+            }
+        }
+        dp_nd[n] = touched ? (vopen > 0.0 ? acc / vopen : 0.0) : acc / (*var.volume_n)[n];
     }
 
     // Pair-owned elements take the mean write; safe only with control.compaction_solid_vel_state. The
@@ -571,12 +600,13 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
     mpi_sync(var, dp_nd, MpiEntity::Node);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy) \
+    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy, n2, phi_min) \
         firstprivate(mpi_eb,mpi_ee)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
+        if (n2 && nmd_excluded(var, e, phi_min)) continue;   // N2: keeps its own increment
         ConstConnAccessor conn = (*var.connectivity)[e];
         double dp = 0;
         for (int i=0; i<NODES_PER_ELEM; ++i) {

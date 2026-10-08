@@ -238,6 +238,14 @@ restart-cmp:
 #      the floor set above the shallow pf so the clamp/void/writeback path fires; its
 #      restart check proves the 'vapour porosity' state is checkpointed. The legacy twin runs
 #      the pair off with the flag at its default (on under gravity): the non-pair branch binds.
+#      test-cf-cavit-n2-tiny = a pulled-apart cavit-tiny with a tension cutoff below the MC apex: the cutoff
+#      fires beside dilation voids, and control.compaction_cavitation_nmd_exclude (N2) keeps the voided elements out of
+#      the NMD averaging; pinned + restart determinism; compaction-flow-tests/cf_nmd_void_check.py: its voids open, tensile
+#      returns (deformation type 3) sit beside them, and frame 2 differs from a switch-off twin run here
+#      (the case with the switch sed'ed off).
+#      test-cf-cavit-n2-dry-tiny = the same with a cold top and Katz freezing: the top freezes below
+#      porosity_min, so dry void-free cutoff elements leave NMD by N2's dry rule alone; pinned + restart
+#      determinism; compaction-flow-tests/cf_nmd_void_check.py --dry asserts that they exist.
 #   9. Surface extrusion (test-cf-extrude-tiny): visco-tiny + bc.surface_extrusion --
 #      erupted melt becomes a surface deposit (node uplift, edvacc_extr, extrusive markers);
 #      its restart check covers the 'dv surface extr' checkpoint.
@@ -386,6 +394,17 @@ cf-t0-run:
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
 	${MAKE} restart-cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-n2-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-n2-tiny.cfg FRAME=2
+	sed -e 's|^compaction_cavitation_nmd_exclude = yes|compaction_cavitation_nmd_exclude = no|' \
+	    -e 's|^modelname = cf-cavit-n2-tiny-test|modelname = cf-cavit-n2off-tiny-test|' \
+	    compaction-flow-tests/test-cf-cavit-n2-tiny.cfg > compaction-flow-tests/test-cf-cavit-n2off-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-cf-cavit-n2off-tiny.cfg
+	rm -f compaction-flow-tests/test-cf-cavit-n2off-tiny.cfg
+	${PYTHON} ./compaction-flow-tests/cf_nmd_void_check.py cf-cavit-n2off-tiny-test orig-compaction-flow-tests/test-cf-cavit-n2-tiny-frc.cfg/cf-cavit-n2-tiny-test 2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-n2-dry-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-n2-dry-tiny.cfg FRAME=2
+	${PYTHON} ./compaction-flow-tests/cf_nmd_void_check.py --dry orig-compaction-flow-tests/test-cf-cavit-n2-dry-tiny-frc.cfg/cf-cavit-n2-dry-tiny-test 2
 	${MAKE} test CASE=compaction-flow-tests/test-cf-void-fs-tiny.cfg
 	${MAKE} test CASE=compaction-flow-tests/test-cf-void-fs-tiny-back.cfg
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-void-fs-tiny-test DES_JSON=1 \

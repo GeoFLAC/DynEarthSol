@@ -954,9 +954,11 @@ static void declare_parameters(opt::Registry &cfg,
          "sinks from the first step under a mean rock elevation above z = 0, or under more water\n"
          "than that column carries.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
-         "If use Nodal Mixed Discretization For Stress. Under control.compaction_yp_pair set no: the pair already "
-         "averages the volumetric strain, and the mixing only spreads the plastic trace returns, which "
-         "pump compression into voided lid elements (doc/dev/compaction-flow-cavitation.md).")
+         "If use Nodal Mixed Discretization For Stress. Under control.compaction_yp_pair the mixing only spreads the "
+         "plastic trace returns, which pump compression into voided lid elements and, from a dry "
+         "tension-cutoff hinge, into the dry roof beside it: control.compaction_cavitation_nmd_exclude (on by default "
+         "in a cavitating pair) stops that; turning the mixing off instead changes every yielding element "
+         "(doc/dev/compaction-flow-cavitation.md).")
         ("control.iterative_return_mapping_option",
          opt::value<int>(&p.control.iterative_return_mapping_option)->default_value(0),
          "Strength used by the Mohr-Coulomb return mapping when the friction or\n"
@@ -1140,12 +1142,23 @@ static void declare_parameters(opt::Registry &cfg,
          "dt <= f D_c / V and dt <= f theta over all elements. The two bounds limit\n"
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
-        ("control.compaction_cavitation_finite_strain", opt::value<bool>(&p.control.compaction_cavitation_finite_strain)->default_value(false),
+        ("control.compaction_cavitation_finite_strain", opt::value<bool>(&p.control.compaction_cavitation_finite_strain)->default_value(true),
          "Finite-strain cavitation void (doc/dev/compaction-flow-cavitation.md): an open void gains what the "
          "solid fraction loses to the element's dilation, (1 - phi - vap)*dvol/(1 + dvol), instead of "
          "dvol, so the solid fraction follows the kernel's dilation to O(dvol^2) per substep and phi + vap "
          "stays below 1 (checked: a violation stops the run). Off, the small-strain void can pass 1 (1.98 "
-         "in run-nan-rmf0/rmf0-armC2). Needs mat.cavitation and control.compaction_yp_pair. Default no.\n")
+         "in run-nan-rmf0/rmf0-armC2). Needs mat.cavitation and control.compaction_yp_pair. Default: on in a "
+         "cavitating pair (both on), off elsewhere.\n")
+        ("control.compaction_cavitation_nmd_exclude", opt::value<bool>(&p.control.compaction_cavitation_nmd_exclude)->default_value(true),
+         "Voided and dry tension-cutoff elements leave the NMD stress averaging "
+         "(doc/dev/compaction-flow-cavitation.md): an element with an open void, or a dry one (melt fraction "
+         "below mat.porosity_min) whose plastic return ended on the tension cutoff (deformation type 3), "
+         "neither lends nor receives the patch-averaged pressure increment. Tension-cutoff returns then do "
+         "not pump compression into a void, nor from a dry hinge into the dry roof beside it, which cannot "
+         "relax it by compaction. Wet tension-cutoff elements still take part. Only freezing "
+         "(fluid_source.melting_law) takes phi below mat.porosity_min; without it the dry rule never fires. "
+         "Requires mat.cavitation, control.compaction_yp_pair and control.is_using_mixed_stress. "
+         "Default: on where all three are on.\n")
         ("control.compaction_facet_gate", opt::value<bool>(&p.control.compaction_facet_gate)->default_value(true),
          "One-way percolation gate on the facet fluxes of the nodal Darcy scheme "
          "(doc/dev/compaction-flow-transport.md): no facet carries melt out of an "
@@ -4075,6 +4088,29 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "Runs of this cfg on binaries from before the default changed had no vapour "
                           << "floor: set it to no to reproduce them.\n";
         }
+        // The finite-strain void (G2) and the NMD mask (N2) default to on in a cavitating pair, N2
+        // where the mixing it masks is on: validated together (rmf0-s2n2). G2 with the mixing and
+        // no mask ran away (the warning below).
+        if ( vm.defaulted("control.compaction_cavitation_finite_strain") ) {
+            p.control.compaction_cavitation_finite_strain = p.mat.cavitation && p.control.compaction_yp_pair;
+            if ( p.control.compaction_cavitation_finite_strain )
+                std::cerr << "Note: control.compaction_cavitation_finite_strain is on by default (a cavitating pair). Runs "
+                          << "of this cfg on binaries from before the default changed kept the small-strain "
+                          << "void: set it to no to reproduce them.\n";
+        }
+        if ( vm.defaulted("control.compaction_cavitation_nmd_exclude") ) {
+            p.control.compaction_cavitation_nmd_exclude = p.mat.cavitation && p.control.compaction_yp_pair
+                                               && p.control.is_using_mixed_stress;
+            if ( p.control.compaction_cavitation_nmd_exclude )
+                std::cerr << "Note: control.compaction_cavitation_nmd_exclude is on by default (a cavitating pair with "
+                          << "mixed stress). Runs of this cfg on binaries from before the default changed "
+                          << "averaged the voided elements too: set it to no to reproduce them.\n";
+        }
+        else if ( p.control.compaction_cavitation_finite_strain && p.control.is_using_mixed_stress
+                  && !p.control.compaction_cavitation_nmd_exclude )
+            std::cerr << "Warning: control.compaction_cavitation_finite_strain with mixed stress but without "
+                      << "control.compaction_cavitation_nmd_exclude ran away 57 kyr before the run with neither "
+                      << "(rm-evp-f0, rmf0-s2g2).\n";
 
         {
             const std::string str = vm.str("control.compaction_pressure_solver");
@@ -4493,6 +4529,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_cavitation_finite_strain requires mat.cavitation "
                           "= yes and control.compaction_yp_pair = yes (the legacy row keeps the small-strain void).");
             }
+            if ( p.control.compaction_cavitation_nmd_exclude
+                 && (!p.mat.cavitation || !p.control.compaction_yp_pair || !p.control.is_using_mixed_stress) )
+                die(EXIT_CONFIG_VALUE, "control.compaction_cavitation_nmd_exclude requires mat.cavitation = yes, "
+                    "control.compaction_yp_pair = yes and control.is_using_mixed_stress = yes (it masks the voided "
+                    "and dry tension-cutoff elements out of that averaging).");
             if ( p.control.compaction_aa_max_cfl < 0.0 || p.control.compaction_aa_maxit < 1 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_aa_max_cfl must be >= 0 (0 = no diffusion cap) and "
                           "control.compaction_aa_maxit >= 1; got ", p.control.compaction_aa_max_cfl, " and ", p.control.compaction_aa_maxit,
@@ -4977,6 +5018,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
             else if ( p.control.compaction_cavitation_finite_strain ) orphan = "control.compaction_cavitation_finite_strain";
+            else if ( p.control.compaction_cavitation_nmd_exclude ) orphan = "control.compaction_cavitation_nmd_exclude";
             else if ( p.mat.damage_strain_scale != 0.0 )     orphan = "mat.damage_strain_scale";
             else if ( p.control.compaction_facet_gate )            orphan = "control.compaction_facet_gate";
             else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";

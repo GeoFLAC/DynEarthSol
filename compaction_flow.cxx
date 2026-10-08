@@ -2353,7 +2353,8 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             std::cerr << "), has phi " << porosity[ew] << " and vap " << (*var.cf_phi_vap)[ew] << ".\n"
                       << "  The finite-strain void keeps the sum below 1, so another phi or void source broke it: the "
                       << "facet gate moves phi and the void with different div(q) rows, the phi_min clamp, void-unaware "
-                      << "melting, or a restart from a flag-off state already above 1. Writing the current state.\n";
+                      << "melting, or a restart from a flag-off state already above 1 (continue such a run with "
+                      << "control.compaction_cavitation_finite_strain = no). Writing the current state.\n";
             var.output->write_exact_error(var);
             die(EXIT_INTERNAL_ASSERT);
         }
