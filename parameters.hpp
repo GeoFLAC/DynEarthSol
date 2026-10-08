@@ -248,6 +248,7 @@ struct Mesh {
     bool mmg_metric_refine_recover;
     bool mmg_metric_refine_phi;     // refine the metric by the melt fraction above phi_c (R9 splits, surface included)
     double mmg_metric_phi_coeff;    // its strength: target volume / (1 + coeff*max(phi - phi_c, 0))
+    bool mmg_metric_phi_sealed;     // connected melt in a sealed host (background < phi_c) refines at the cap excess
     bool mmg_remesh_phi_trigger;    // remesh (code 5) when the melt excess moved > buffer since the last remesh;
                                     // a fresh start melt-refines the initial mesh (needs mmg_metric_refine_phi)
     double mmg_remesh_phi_buffer;   // its sensitivity: the change of max(phi - phi_c, 0) that fires (> 0)
@@ -1052,13 +1053,15 @@ struct Mat {
     // Two-regime melt rheology (PDF §4) + effective density (PDF §5)
     double porosity_weakening;      // melt-weakening coefficient (framework branch)
 
-    // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3).
-    // Mirror the 1-D prototype TwoPhaseFlowModel.py. Single-material scalars.
+    // Compaction flow (McKenzie compaction) flow material parameters (control.porosity_evolution_option = 3);
+    // single-material scalars, after the 1-D prototype TwoPhaseFlowModel.py. The
+    // fluid and the permeability law are the hydraulic lists (cf_rho_f, compaction_flow.hpp).
+    // Each option's rule is its --help text.
     bool cavitation;                // pf >= fluid_pressure_floor; the void goes to var.cf_phi_vap;
                                     // a defaulted flag is resolved in validate_parameters
     double fluid_pressure_floor;    // cavitation floor [Pa] (fluid vapour pressure)
-    double damage_strain_scale;     // plastic-damage strain scale eps_D (0 = off): the healing field
-                                    // var.cf_damage lowers phi_c in transport (cf_phi_c_eff)
+    double damage_strain_scale;     // plastic-damage strain scale eps_D (0 = off): var.cf_damage
+                                    // lowers phi_c in transport (cf_phi_c_eff)
     double damage_heal_time_in_yr;       // damage healing time tau_h [yr]
     double percolation_threshold_damaged; // percolation threshold at full damage, D = 1
     double compaction_viscosity_ratio; // bulk/shear viscosity ratio; zeta = r_zeta*eta_s*phi^-m_visc
@@ -1184,20 +1187,13 @@ struct Mat {
     double rock_melt_freeze_dT;     // the melt's own solidus [K] below the dry Katz solidus Ts(P)
     double rock_melt_water_wt;      // bulk water content X_H2O [wt%] of the fertile rock; 0 = dry
     double rock_melt_cpx_modal;     // modal clinopyroxene M_cpx [-]; Katz default 0.15
-    bool rock_melt_depletion;       // markers carry their depletion D (melt produced, mass fraction
-                                    // of the original rock; < 0 = enriched); the EXTRACTED part
-                                    // D - m_e lowers the residue's target (melting.cxx), so
-                                    // drained rock melts less. Default yes; no = all fertile.
-    int mattype_solidified_melt;    // material of the markers GENERATED where melt consolidates
-                                    // (one per marker-share of solidified volume, genesis 5);
-                                    // -1 (default) = none, the melt refreezes into the residue
-    double rock_melt_solid_depletion; // D given to a solidified-melt marker and, with
-                                    // rock_melt_depletion, to the extruded deposit's markers;
-                                    // < 0 = enriched
-                                    // source: (1 - D)x productivity above the solidus, nothing
-                                    // below (default -1 = 2x)
-    double fluid_conductivity;      // fluid thermal conductivity [W/m/K] (water 0.56; basaltic
-                                    // melt ~1.5). Mixture k = (1-phi)k_s + phi k_f. Default 0.56.
+    bool rock_melt_depletion;       // markers carry their depletion D; the extracted part D - m_e
+                                    // lowers the residue's target (melting.cxx)
+    int mattype_solidified_melt;    // material of the markers generated where melt consolidates
+                                    // (genesis 5); -1 = none, the melt refreezes into the residue
+    double rock_melt_solid_depletion; // D [-] of a solidified-melt marker and of the deposit's
+                                    // markers; < 0 = enriched
+    double fluid_conductivity;      // fluid conductivity [W/m/K]; k_mix = (1-phi)k_s + phi k_f
 
     // rate-and-state friction parameters
     double_vec direct_a;

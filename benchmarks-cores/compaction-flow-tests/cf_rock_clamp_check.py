@@ -16,6 +16,10 @@ Rock melting and freezing move phi through the porosity update, but the clamp to
     column keeps phi 0.03 (drift = the immobile melt's transport, ~1e-7) and led_rock stays exactly 0.
 All: led_clamped (budget slot 0) stays at round-off, and heat_rock == L*rho_s*led_rock (the
 latent heat matches the melt the phase change actually moved).
+DES_CB_TOL [Pa] (the pair freeze case): the rms over the deeper half of the element pressure minus its
+node-averaged part stays below it in every frame from CB_T_MIN on. Without compute_dt's Courant bound on the
+xReyn-capped K_u mass this checkerboard comes and goes (1.7, 13.5, 17 MPa at 1, 1.5, 2 kyr on gcc; 0.8 MPa
+with the bound) and ran the FMA GPU build away (analysis/examples/333).
 
 Usage (from the repo root):
     DES_MODE=freeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-test \\
@@ -40,6 +44,8 @@ PHI_MIN = float(os.environ.get('DES_PHI_MIN', '0.005'))   # mat.porosity_min of 
 PHI_MAX = float(os.environ.get('DES_PHI_MAX', '0.1'))     # mat.porosity_max of the melt case
 PHI_CEIL = float(os.environ.get('DES_PHI_CEIL', '0.2'))   # fluid_source.melt_porosity_ceiling of the melt case
 PHI0 = float(os.environ.get('DES_PHI0', '0.03'))          # ic.porosity_blob_background of the nofreeze case
+CB_TOL = float(os.environ.get('DES_CB_TOL', '0'))         # deep checkerboard rms [Pa]; 0 = not checked
+CB_T_MIN = 1.0e3       # yr: skips the early transient (7-11 MPa at 250-500 yr in every arm, the fix included)
 L = float(os.environ.get('DES_L', '4e5'))                 # fluid_source.latent_heat (default)
 RHO_S = float(os.environ.get('DES_RHO', '3300'))          # rho0[mattype_ref]
 CLAMP_TOL = 1.0e-9     # |led_clamped| / melt_total(0): the transport of an immobile melt, round-off
@@ -59,6 +65,32 @@ def read_compaction(path):
     return {n: rows[:, i] for i, n in enumerate(names)}
 
 
+def deep_checkerboard_rms(g):
+    """rms over the deeper half of the element pressure minus the mean of its node averages (the P0 mode
+    the nodal operators cannot see)."""
+    X = g['Points'][:]
+    nodes = int(g['Offsets'][1] - g['Offsets'][0])
+    c = g['Connectivity'][:].reshape(-1, nodes)
+    z = X[:, nodes - 2]                    # the vertical axis: column 1 in 2-D, 2 in 3-D
+    P = -g['CellData/stress'][:, :nodes - 1].mean(axis=1)
+    s, k = np.zeros(len(X)), np.zeros(len(X))
+    np.add.at(s, c.ravel(), np.repeat(P, nodes))
+    np.add.at(k, c.ravel(), 1.0)
+    cb = P - (s / k)[c].mean(axis=1)
+    deep = z[c].mean(axis=1) < 0.5 * (z.min() + z.max())
+    return float(np.sqrt((cb[deep] ** 2).mean()))
+
+
+def deep_checkerboard_max(files):
+    vals = []
+    for p in files:
+        with h5py.File(p, 'r') as h:
+            if float(h['time_yr'][0]) >= CB_T_MIN:
+                vals.append(deep_checkerboard_rms(h['VTKHDF/Assembly/grid/grid']))
+    assert vals, f'no frame at t >= {CB_T_MIN:g} yr for the DES_CB_TOL check'
+    return max(vals)
+
+
 def main():
     files = sorted(glob.glob(MODEL + '.save.*.vtkhdf'))
     if not files:
@@ -67,6 +99,7 @@ def main():
         cd = h['VTKHDF/Assembly/grid/grid/CellData']
         phi = cd['melt fraction'][:]
         phi_eq = cd['rock melt phi_eq'][:]
+    cb_rms = deep_checkerboard_max(files) if CB_TOL > 0 else 0.0
     b = read_compaction(MODEL + '.compaction')
     m0 = b['led_total'][0]
     checks = [('melt_clamped_rel', float(abs(b['led_clamped'][-1]) / m0), CLAMP_TOL),
@@ -74,6 +107,8 @@ def main():
                                           / max(abs(b['heat_rock'][-1]), 1e-300)), HEAT_TOL)]
     if MODE == 'freeze':
         checks.append(('phi_max_over_phi_min', float(phi.max() / PHI_MIN), FREEZE_FRAC))
+        if CB_TOL > 0:
+            checks.append(('deep_checkerboard_rms', cb_rms, CB_TOL))
     elif MODE == 'melt':
         target = np.minimum(phi_eq, PHI_CEIL)
         checks.append(('phi_under_porosity_max_rel', float(max(PHI_MAX - phi.min(), 0.0) / PHI_MAX), 0.0))

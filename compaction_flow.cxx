@@ -2193,24 +2193,10 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
 }
 
 
-// Background porosity of element e: the per-material value (ic.porosity_blob_background_mat, by
-// dominant marker material -- the same rule initial_melt_blob seeds with) or the scalar phi0.
-#pragma acc routine seq
-static inline double bg_phi_elem(const Variables& var, const double_vec& bg_mat, double phi0, int e)
-{
-    if (bg_mat.empty()) return phi0;
-    const int_vec& cnt = (*var.elemmarkers)[e];
-    int best = 0;   // first maximum, as std::max_element (device-callable loop form)
-    for (std::size_t m = 1; m < cnt.size(); ++m)
-        if (cnt[m] > cnt[best]) best = (int)m;
-    return bg_mat[best];
-}
-
-// Advance the element melt fraction phi. Called after the PT loop (see the caller in
-// dynearthsol.cxx): once per step in the single-pass path, and under compaction-flow subcycling the
-// PHI_TRANSPORT pass runs once per subcycle while PHI_REGULARIZE runs once per mechanical step.
-// The old solid-dilation form (1-phi)*edvoldt is retained only as the commented-out reference on
-// the phi line below (edvoldt is no longer a parameter of this function).
+// Advance the element melt fraction phi, after evolve_pore_pressure (it needs the current div(q)).
+// PHI_TRANSPORT (stage 1 transport, stage 2 base pin, stage 3 surface pin) advances with pf every
+// (sub)step; PHI_REGULARIZE (stage 2b, the advective-volume attribution) runs once per mechanical
+// step with the FULL dt (cf_subcycle).
 void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
                      int stages)
 {
@@ -2439,7 +2425,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                 ConstConnAccessor conn = (*var.connectivity)[e];
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
                     if ((*var.bcflag)[conn[i]] & BOUNDZ0) {
-                        const double phi_e = bg_phi_elem(var, bg_mat, phi_bg, e);
+                        const double phi_e = cf_bg_phi_elem(var, bg_mat, phi_bg, e);
                         pinned += (porosity[e] - phi_e) * (*var.volume)[e];
                         porosity[e] = phi_e;
                         break;
@@ -2467,7 +2453,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                 ConstConnAccessor conn = (*var.connectivity)[e];
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
                     if ((*var.bcflag)[conn[i]] & BOUNDZ1) {
-                        const double phi_e = bg_phi_elem(var, bg_mat, phi_bg, e);
+                        const double phi_e = cf_bg_phi_elem(var, bg_mat, phi_bg, e);
                         pinned_top += (porosity[e] - phi_e) * (*var.volume)[e];
                         porosity[e] = phi_e;
                         break;

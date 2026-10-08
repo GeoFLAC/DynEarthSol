@@ -630,6 +630,7 @@ namespace {
             if (rs.remap_porosity) {
                 new_porosity = new double_vec(e);
                 inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.porosity, *new_porosity, e);
+                boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_porosity, e);
             }
             // Solidified-melt accumulator (rock melting): an intensive fraction, persistent state.
             double_vec *new_rock_solid_acc = new double_vec(e);

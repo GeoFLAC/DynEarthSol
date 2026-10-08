@@ -734,21 +734,24 @@ static void declare_parameters(opt::Registry &cfg,
          "coarsens it back when the melt leaves (not in the band). Arm mmg_size_trigger_frac for "
          "the mesh to follow moving melt. Default no.")
         ("mesh.mmg_metric_phi_coeff", opt::value<double>(&p.mesh.mmg_metric_phi_coeff)->default_value(20.0),
-         "Strength of mmg_metric_refine_phi: the target element volume shrinks by 1 + coeff*max(phi - phi_c, "
-         "0), the edge by its NDIMS-th root; an edge ratio r at melt fraction phi needs coeff = "
-         "(r^NDIMS - 1)/(phi - phi_c). Refinement starts where the target is mmg_size_trigger_ratio finer "
-         "than the element, phi - phi_c >= (ratio^NDIMS - 1)/coeff: 0.15 in 2D and 0.35 in 3D at the "
-         "defaults, so set coeff for the melt you want resolved. Unbudgeted: the melt region's element "
-         "count grows by up to 1 + coeff*(porosity_max - phi_c). Default 20, a 2D heuristic (2.1x finer "
-         "edges at phi - phi_c = 0.18).")
+         "Strength of mmg_metric_refine_phi: the target element volume shrinks by 1 + "
+         "coeff*max(phi - phi_c, 0). Refinement starts at phi - phi_c >= "
+         "(mmg_size_trigger_ratio^NDIMS - 1)/coeff: 0.15 in 2D and 0.35 in 3D at the defaults. "
+         "Unbudgeted: the melt region's element count grows by up to 1 + coeff*(porosity_max - "
+         "phi_c). Default 20, a 2D heuristic.")
+        ("mesh.mmg_metric_phi_sealed", opt::value<bool>(&p.mesh.mmg_metric_phi_sealed)->default_value(false),
+         "With mmg_metric_refine_phi: connected melt in an element whose background melt "
+         "(ic.porosity_blob_background_mat, else ic.porosity_blob_background) is below phi_c -- a "
+         "channel through sealed rock -- refines at the full excess porosity_max - phi_c "
+         "(unbudgeted). Damage that lowers phi_c below the background unseals a host; with no "
+         "background set all are sealed. Pair it with mmg_size_trigger_frac. Default no.")
         ("mesh.mmg_remesh_phi_trigger", opt::value<bool>(&p.mesh.mmg_remesh_phi_trigger)->default_value(false),
-         "Melt-change remesh trigger (requires mmg_metric_refine_phi, control.has_moving_mesh and "
-         "meshing_elem_shape = 0): fire a remesh (return code 5, after the quality and metric-size checks) "
-         "when any element's melt excess max(phi - phi_c, 0) differs from its value at the last remesh by "
-         "more than mmg_remesh_phi_buffer, no sooner than mmg_size_trigger_holdoff_yr after the last remesh. "
-         "A fresh start first refines the initial mesh to the melt (up to 3 R9 remeshes at t = 0, the "
-         "initial conditions re-evaluated on the refined mesh), so the trigger only has to follow melt "
-         "changes; turned on at a restart, it follows them from the last remesh or restart. Default no.")
+         "Melt-change remesh trigger: fire a remesh (return code 5) when any element's melt "
+         "excess max(phi - phi_c, 0) moved by more than mmg_remesh_phi_buffer since the last "
+         "remesh, no sooner than mmg_size_trigger_holdoff_yr. A fresh start first refines the "
+         "initial mesh to the melt (up to 3 R9 remeshes at t = 0, the initial conditions "
+         "re-evaluated). Requires mmg_metric_refine_phi, control.has_moving_mesh and "
+         "meshing_elem_shape = 0. Default no.")
         ("mesh.mmg_remesh_phi_buffer", opt::value<double>(&p.mesh.mmg_remesh_phi_buffer)->default_value(0.05),
          "Sensitivity of mmg_remesh_phi_trigger: a remesh fires once any element's melt excess "
          "moved by more than this. R9 refines at an excess of (mmg_size_trigger_ratio^NDIMS - "
@@ -2355,11 +2358,10 @@ static void declare_parameters(opt::Registry &cfg,
          "fraction at which dilatant crack porosity percolates in salt (Peach & Spiers 1996); 0 "
          "removes the threshold outright (Li et al. 2023). Must be in [0, percolation_threshold).\n")
         ("mat.compaction_viscosity_ratio", opt::value<double>(&p.mat.compaction_viscosity_ratio)->default_value(1e3),
-         "Compaction-flow bulk/shear viscosity ratio; compaction viscosity zeta = r_zeta*eta*phi^-m_visc. "
-         "NOTE the default 1e3 is a DELIBERATE numerical departure: Y&P 2015 Eq. 24 derives the "
-         "prefactor as 2m/(m+1) in {1, 4/3} (cylindrical/spherical pores), and most validated cfgs "
-         "override to 1e0. delta_c ~ sqrt(zeta), so omitting the knob gets a ~30x larger "
-         "compaction length than the anchor's.\n")
+         "Compaction-flow bulk/shear viscosity ratio: zeta = r_zeta*eta*phi^-m_visc. The default 1e3 "
+         "is a numerical choice; Y&P 2015 Eq. 24 gives 2m/(m+1) in {1, 4/3}, and most validated "
+         "cfgs use 1. delta_c ~ sqrt(zeta), so the default gives a ~30x larger compaction "
+         "length.\n")
         ("mat.compaction_viscosity_exponent", opt::value<double>(&p.mat.compaction_viscosity_exponent)->default_value(0.0),
          "Compaction-flow compaction-viscosity porosity exponent m in zeta = r_zeta*eta*phi^-m_visc.\n")
         ("mat.porosity_min", opt::value<double>(&p.mat.porosity_min)->default_value(0.0),
@@ -2480,9 +2482,9 @@ static void declare_parameters(opt::Registry &cfg,
          "F_eff = F*(1 - D), the peridotite solidus with (1 - D)x the productivity above it and nothing "
          "below it (default -1: 2x; a basalt is ~20x in its 1100-1200 C melting window, so -1 is "
          "conservative). Depleted residue (D > 0) melts on (F - D)/(1 - D).\n")
-        ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(0.56),
+        ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(1.5),
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
-         "Default 0.56 (liquid water); basaltic melt ~1.5.\n")
+         "Default 1.5 (basaltic melt); liquid water 0.56.\n")
         ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
          "Undrained split of the compaction-flow coupling (the explicit-FLAC architecture): pf "
          "co-updates with the volumetric strain once per step (dpf = -M*edvoldt*dt, M = 1/S_f) "
@@ -3545,6 +3547,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.mmg_remesh_phi_trigger && !p.mesh.mmg_metric_refine_phi)
         die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_phi_trigger needs mesh.mmg_metric_refine_phi = yes: the "
             "remesh it fires refines through the melt target.");
+    if (p.mesh.mmg_metric_phi_sealed && !p.mesh.mmg_metric_refine_phi)
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_metric_phi_sealed needs mesh.mmg_metric_refine_phi = yes.");
     if (p.mesh.mmg_remesh_phi_trigger && (!p.control.has_moving_mesh || p.mesh.meshing_elem_shape != 0))
         die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_phi_trigger needs control.has_moving_mesh = yes and "
             "mesh.meshing_elem_shape = 0: only an MMG remesh refines to the melt.");
@@ -5654,6 +5658,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (s != "[]" && !s.empty())
                 get_numbers(vm, "ic.porosity_blob_background_mat", p.ic.porosity_blob_background_mat,
                             p.mat.nmat, "mat.num_materials", true);
+        }
+        // mesh.mmg_metric_phi_sealed: damage only lowers phi_c, so a material whose background is not below the
+        // intact percolation_threshold is never a sealed host.
+        if (p.mesh.mmg_metric_phi_sealed) {
+            const std::vector<double>& bg = p.ic.porosity_blob_background_mat;
+            const double bg_min = bg.empty() ? p.ic.porosity_blob_background : *std::min_element(bg.begin(), bg.end());
+            if (bg_min >= cf_phi_c(p))
+                die(EXIT_CONFIG_VALUE, "mesh.mmg_metric_phi_sealed: no material is a sealed host -- the lowest "
+                    "background melt (ic.porosity_blob_background_mat, else ic.porosity_blob_background) is not below "
+                    "mat.percolation_threshold.");
         }
 
         // Hydraulic parameters

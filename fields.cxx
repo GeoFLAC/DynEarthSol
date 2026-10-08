@@ -663,9 +663,10 @@ static void temperature_step(const Param &param, const Variables &var,
     // compaction-flow thermal advection (doc/dev/compaction-flow-thermal.md): the melt moves relative
     // to the Lagrangian mesh with the Darcy flux q and carries sensible heat the mesh frame
     // does not see -- the advection source -rho_f*cp_f*(q . grad T) is assembled below like
-    // the other element sources. pe_max tracks the cell Peclet of the centered scheme.
-    // UNCONDITIONAL under compaction flow: the melt moves relative to the Lagrangian mesh and
-    // carries sensible heat whether or not a flag says so. has_thermal_diffusion does not gate
+    // the other element sources, gated at the percolation floor and streamline-upwinded (see
+    // the element loop). res_pe_fmax tracks the cell Peclet of the centered term (the advective
+    // Courant number when conduction is off).
+    // UNCONDITIONAL under compaction flow: has_thermal_diffusion does not gate
     // it -- with that flag off this function still runs and assembles the advection term ALONE
     // (cond == false below). What the flag still gates is conduction and every heat SOURCE
     // (radiogenic and the extrusion heat in bc.cxx); validate_parameters
@@ -741,9 +742,31 @@ static void temperature_step(const Param &param, const Variables &var,
             // shape functions (constant per element). Sign: q.gradT > 0 (melt flowing
             // toward hot) locally cools => enters tr[] with +, matching the source
             // convention above (tr positive = cooling; T -= dt*tr/tmass).
-            double adv_rh = 0;
-            (*var.cf_adv_heat_rate)[e] = 0.0;   // else a stale rate survives wherever cf_adv is off
-            if (cf_adv) {
+            // Two rules on the centered term (doc/dev/compaction-flow-thermal.md):
+            //  GATE -- an element at or below its percolation floor (cf_gate_floor, the transport's
+            //  own one-way gate) holds disconnected melt with k = 0: no melt moves through it, and
+            //  the nodal q it sees is its neighbours' projected flux, so it gets no melt-borne heat.
+            //  Not handled: the sensible enthalpy of melt a sub-threshold element IMPORTS through the
+            //  one-way gate -- transient for a lid that fills once (a few K), a standing loss where
+            //  rock freezing holds an element at the floor against a steady import.
+            //  STREAMLINE UPWIND (Brooks & Hughes 1982) -- the element's advective power is shared
+            //  among its nodes as 1/N + su_i with su_i = tau (v . grad N_i), tau = xi h / (2|v|),
+            //  xi = coth(a) - 1/a, a = |v| h / (2 kappa) the element Peclet, v = rhocf q / rhocp the
+            //  thermal transport speed. rhocf/rhocp cancels: su_i = xi h (q . grad N_i) / (2|q|).
+            //  Sum_i grad N_i = 0, so the shares still sum to the centered power (rate field and
+            //  ledger unchanged); the shift to the downstream nodes is the streamline artificial
+            //  diffusivity xi |v| h / 2, which holds the effective streamline Peclet near 2 where
+            //  the centered scheme alone would disperse. h is the isotropic element size, not the
+            //  length along q, so off-axis flow is over-diffused by up to the aspect ratio's root.
+            //  No dt limit of its own: dt_tadv (compute_dt) also bounds this explicit diffusion
+            //  as long as h <= 2 minh, i.e. element aspect ratio <~ 4.
+            double adv_pw = 0.0;                 // rhocf * (q . grad T) * vol: advective power, cooling-positive
+            double su[NODES_PER_ELEM] = {0.0};   // streamline-upwind shift of each node's share
+            if (cf_adv) (*var.cf_adv_heat_rate)[e] = 0.0;   // else a stale rate survives wherever the term is off
+            if (cf_adv && (*var.porosity)[e] > cf_gate_floor(param.mat.porosity_min,
+                                                                    cf_phi_c(param),
+                                                                    param.mat.percolation_threshold_damaged,
+                                                                    (*var.cf_damage)[e])) {
                 double gT[NDIMS] = {0.}, qe[NDIMS] = {0.};
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
                     gT[0] += shpdx[j] * temperature[conn[j]];
@@ -761,16 +784,14 @@ static void temperature_step(const Param &param, const Variables &var,
                     q2  += qe[d] * qe[d];
                 }
                 const double rhocf = cf_rho_f(param) * cf_cp_f(param);
-                adv_rh = rhocf * qdT * (*var.volume)[e] / NODES_PER_ELEM;
-                // Diagnostics. adv_rh enters tr with a PLUS and tr positive means cooling, so the
-                // heating power density is -rhocf*qdT (the volume cancels against the /NODES_PER_ELEM
-                // share summed over the element's nodes). Upward q on a downward-increasing T gives
+                adv_pw = rhocf * qdT * (*var.volume)[e];
+                // Diagnostics. adv_pw enters tr with a PLUS and tr positive means cooling, so the
+                // heating power density is -rhocf*qdT. Upward q on a downward-increasing T gives
                 // qdT < 0, hence warming -- the sign is not free to choose, see parameters.hpp.
                 (*var.cf_adv_heat_rate)[e] = -rhocf * qdT;
-                // Same quantity as the rate field, times the volume -- and formed undivided, for
-                // the (x/3)*3 != x reason above. The rate field and this ledger are therefore the
-                // SAME expression by construction; keep them that way.
-                p_adv += -rhocf * qdT * (*var.volume)[e];
+                // Same quantity as the rate field, times the volume. The rate field and this ledger
+                // are the SAME expression by construction; keep them that way.
+                p_adv += -adv_pw;
                 // cell Peclet of the centered scheme: Pe_h = v_T*h/kappa_mix,
                 // v_T = rhocf*|q|/rhocp_mix, kappa_mix = k_mix/rhocp_mix
                 // => Pe_h = rhocf*|q|*h / k_mix (rhocp cancels).
@@ -779,8 +800,11 @@ static void temperature_step(const Param &param, const Variables &var,
 #else
                 const double h_e = std::sqrt(2.0 * (*var.volume)[e]);
 #endif
+                // k_eff: the conductivity the element Peclet is judged against -- the physical
+                // mixture k, or in advection-only mode the artificial one set below (a = 1 exactly).
+                double k_eff = cond ? var.mat->k(e) : 0.0;
                 if (cond) {
-                    const double pe = rhocf * std::sqrt(q2) * h_e / var.mat->k(e);
+                    const double pe = rhocf * std::sqrt(q2) * h_e / k_eff;
                     if (pe > pe_max) pe_max = pe;
                 } else {
                     // ADVECTION-ONLY mode. Centered advection with forward Euler and no
@@ -791,7 +815,8 @@ static void temperature_step(const Param &param, const Variables &var,
                     // equivalent conductivity is exactly rhocf*|q|*h/2: that is the centered +
                     // kappa_art == first-order upwind equivalence, and it makes Pe_h == 2, the
                     // criterion the conduction-on path is judged against.
-                    kv = rhocf * std::sqrt(q2) * h_e * 0.5 * (*var.volume)[e];
+                    k_eff = rhocf * std::sqrt(q2) * h_e * 0.5;
+                    kv = k_eff * (*var.volume)[e];
                     // res_pe_fmax would now read exactly 2 by construction. Report the advective
                     // COURANT number instead -- the quantity that governs accuracy once the
                     // scheme is upwind-equivalent. NOTE the column carries two different
@@ -800,6 +825,22 @@ static void temperature_step(const Param &param, const Variables &var,
                     const double c_adv = rhocf * std::sqrt(q2) / var.mat->rhocp_mix(e)
                                          * var.dt / h_e;
                     if (c_adv > pe_max) pe_max = c_adv;
+                }
+                if (q2 > 0.0) {
+                    const double qn = std::sqrt(q2);
+                    const double a = 0.5 * rhocf * qn * h_e / k_eff;
+                    // coth(a) - 1/a; below 1e-3 the series' first term a/3 (truncation a^2/15 <= 7e-8
+                    // relative), where the difference of two ~1/a terms loses ~3 digits
+                    const double xi = (a < 1e-3) ? a / 3.0 : 1.0 / std::tanh(a) - 1.0 / a;
+                    const double f = 0.5 * xi * h_e / qn;
+                    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                        double qdN = qe[0] * shpdx[i];
+#ifdef THREED
+                        qdN += qe[1] * shpdy[i];
+#endif
+                        qdN += qe[NDIMS-1] * shpdz[i];
+                        su[i] = f * qdN;
+                    }
                 }
             }
 
@@ -824,7 +865,8 @@ static void temperature_step(const Param &param, const Variables &var,
                                 shpdz[i] * shpdz[j]) * temperature[conn[j]];
 #endif
                 }
-                tr[i] = diffusion * kv - rh;
+                tr[i] = diffusion * kv - rh
+                        + adv_pw * (1.0 / NODES_PER_ELEM + su[i]);
             }
         }
 
@@ -966,26 +1008,20 @@ double update_temperature(const Param &param, const Variables &var,
     if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(), var.pending_shear_heat->end(), 0.0);
 
     const bool cf_adv = param.control.is_compaction_flow();
-    // Centered-scheme health guard (PRD sec 2.4): beyond Pe_h ~ 2 the physical diffusion
-    // no longer damps the dispersive mode of the Galerkin advection term. The designed
-    // exit is streamline-upwind sampling of the q.gradT evaluation point (Stage 2).
-    // THROTTLED to at most one line per 1000 steps: a vigorous run can exceed the
-    // threshold for tens of thousands of consecutive steps (measured: 46,621 lines =
-    // 9.6 MB of log on the Stage-3 rock feedback run), which buries everything else.
-    // 1000 is short enough to still catch the startup transient (~2400 steps there).
-    // No static/global state (DEVELOPING conventions) -- var.steps is the clock.
-    // The per-frame value goes to the .compaction `pe_max` column (the DES idiom for a
-    // health metric -- see n_hf_cap / dc_h_min). stderr gets only a RARE nudge:
-    // a vigorous run can exceed the threshold for tens of thousands of consecutive
-    // steps (measured: 46,621 lines = 9.6 MB on the Stage-3 rock feedback run), and
-    // a per-step warning buries every other message. No static/global state
-    // (DEVELOPING conventions) -- var.steps is the clock.
-    // pe_max is reduced by the async kernel above: drain before the host reads it (and before
-    // the automatic goes out of scope at return).
+    // Centered-scheme health read-out (doc/dev/compaction-flow-thermal.md section 4): res_pe_fmax is the element Peclet of the
+    // centered term BEFORE the streamline-upwind shares, i.e. the a the SU factor xi(a) is computed
+    // from; past ~2 the SU redistribution is what holds the scheme monotone along the streamline,
+    // and cross-stream it still rides on the physical conduction alone. The per-frame value goes to
+    // the .compaction `res_pe_fmax` column (the DES idiom for a health metric -- see lim_hf_cap /
+    // res_dc_h_min). stderr gets only a RARE nudge, one line per 100k steps: a vigorous run can
+    // exceed the threshold for tens of thousands of consecutive steps, and a per-step warning
+    // buries every other message. No static/global state -- var.steps is the clock.
+    // pe_max is reduced by the async kernel above: drain before the host reads it (and before the
+    // automatic goes out of scope at return).
     #pragma acc wait
     if (cf_adv && pe_max > 2.0 && var.steps % 100000 == 0)
         std::fprintf(stderr, "Warning: melt-borne-heat cell Peclet = %.2f > 2 at "
-                     "step %d -- centered advection under-diffused; watch the pe_max "
+                     "step %d -- streamline upwinding is carrying the term; watch the res_pe_fmax "
                      "column in %s.compaction (this nudge prints at most every 100k steps).\n",
                      pe_max, var.steps, param.sim.modelname.c_str());
 

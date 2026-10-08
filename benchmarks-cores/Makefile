@@ -348,7 +348,10 @@ restart-cmp:
 #      (-rockfreeze-dT-tiny: the melt's own solidus Ts - dT below the coldest node; dT = 0 is the
 #      freeze case, an intermediate dT freezes only above the Ts - dT isotherm, analysis/examples/317). The pair
 #      arm relies on the default mat.cavitation (on under gravity): without it the suction of melt
-#      freezing in the rigid cold frame detonates the pair.
+#      freezing in the rigid cold frame detonates the pair. It also guards compute_dt's Courant bound on
+#      the xReyn-capped K_u mass: DES_CB_TOL = 5 MPa on the deep-half element pressure checkerboard over
+#      the frames from 1 kyr (cured <= ~1 MPa on gcc and nvc++; without the bound 1.7, 13.5 and 17 MPa
+#      at 1, 1.5 and 2 kyr on gcc, and the FMA GPU build ran away; analysis/examples/333).
 #  26. The relaxed pf-diffusion bound (test-cf-kitchen-f4-tiny): kitchen-tiny with
 #      control.compaction_cfl_factor = 4 (default 1). Pins the factor and its residual guard on the pair
 #      (nsub 40 -> 10 at frame 2); the other pair cases run the default pointwise bound.
@@ -364,6 +367,9 @@ restart-cmp:
 #      or not; compaction-flow-tests/cf_phi_init_check.py: the refined start holds a fresh start's ICs (T bitwise where x is,
 #      no shear stress, melt = the Gaussian IC). test-cf-phi-trigger-tiny pins the trigger path (fires
 #      at 3.2 and 7.0 kyr) + restart determinism across the second fire (the checkpointed baseline).
+#      test-cf-phi-sealed-tiny pins mesh.mmg_metric_phi_sealed: test-cf-damage-tiny (crust 0.01 < phi_c 0.02 <
+#      mantle 0.03, damage on) at coeff 20, where the linear rule never splits -- 55 R9 splits, all crust melt,
+#      against 0 with the switch off.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 # A drifted case: 'make pins PIN=<case>' names the build that made its pin; classify the drift
@@ -464,7 +470,7 @@ cf-t0-run:
 	cd .. && DES_MODE=freeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-pair-tiny.cfg
-	cd .. && DES_MODE=freeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-pair-test DES_JSON=1 \
+	cd .. && DES_MODE=freeze DES_CB_TOL=5e6 DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-pair-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_rock_clamp_check.py
 	${MAKE} test CASE=compaction-flow-tests/test-cf-rockfreeze-off-tiny.cfg
 	cd .. && DES_MODE=nofreeze DES_MODEL_PATH=benchmarks-cores/cf-rockfreeze-off-test DES_JSON=1 \
@@ -485,6 +491,8 @@ cf-t0-run:
 	${PYTHON} ./compaction-flow-tests/cf_phi_init_check.py cf-phi-init-on-test cf-phi-init-off-test compaction-flow-tests/test-cf-phi-init-on-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-phi-trigger-tiny.cfg FRAME=7
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-phi-trigger-tiny.cfg FRAME=7
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-phi-sealed-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-phi-sealed-tiny.cfg FRAME=2
 	${MAKE} cf-skem
 	@echo "=== cf-t0 gate PASSED ==="
 

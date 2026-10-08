@@ -1126,14 +1126,20 @@ int first_folded_element(int nelem, const Measure &measure)
 
 } // anonymous namespace
 
-// Melt above the percolation threshold, max(phi - phi_c, 0), phi_c the damage-lowered threshold like every
-// transport reader (cf_phi_c_eff; D = 0 gives the intact one): the melt refinement degree
+// The percolation threshold of element e, damage-lowered like every transport reader's (cf_phi_c_eff; D = 0
+// gives the intact one).
+static double melt_phi_c(const Param &param, const Variables &var, int e)
+{
+    return cf_phi_c_eff(cf_phi_c(param), param.mat.percolation_threshold_damaged,
+                         (*var.cf_damage)[e]);
+}
+
+// Melt above the percolation threshold, max(phi - phi_c, 0): the melt refinement degree
 // (mesh.mmg_metric_refine_phi) and what mesh.mmg_remesh_phi_trigger watches.
 static double melt_excess(const Param &param, const Variables &var, int e)
 {
-    const double phi_c = cf_phi_c_eff(cf_phi_c(param), param.mat.percolation_threshold_damaged,
-                                       (*var.cf_damage)[e]);
-    return std::max((*var.porosity)[e] - phi_c, 0.0);
+    if (!param.porosity_is_melt()) return 0.0;
+    return std::max((*var.porosity)[e] - melt_phi_c(param, var, e), 0.0);
 }
 
 // A node's plastic-strain size target: init_elem_size_n * (patch-volume-weighted mean of
@@ -1238,10 +1244,20 @@ static double dc_target_size(const DcTargetCtx &c, const Variables &var, int e)
 
 
 
-// Melt refinement factor of element e (mesh.mmg_metric_refine_phi): 1 + coeff * melt_excess.
+// Melt refinement factor of element e (mesh.mmg_metric_refine_phi): 1 + coeff * melt_excess. Under
+// mesh.mmg_metric_phi_sealed, connected melt whose host is sealed (its material's background below phi_c) takes
+// the cap excess porosity_max - phi_c at any phi: a channel through impermeable rock, such as an eruption path
+// through a lid, refines fully even where coeff * excess stays below R9's onset ratio^NDIMS - 1
+// (doc/dev/compaction-flow-mesh-refinement.md).
 static double phi_refine_factor(const Param &param, const Variables &var, int e)
 {
-    return 1.0 + param.mesh.mmg_metric_phi_coeff * melt_excess(param, var, e);
+    double g = melt_excess(param, var, e);
+    if (param.mesh.mmg_metric_phi_sealed && g > 0.0) {
+        const double phi_c = melt_phi_c(param, var, e);
+        if (cf_bg_phi_elem(var, param.ic.porosity_blob_background_mat, param.ic.porosity_blob_background, e) < phi_c)
+            g = std::max(g, param.mat.porosity_max - phi_c);
+    }
+    return 1.0 + param.mesh.mmg_metric_phi_coeff * g;
 }
 
 // Metric refinement factor F_e (target volume / F_e, edge / F_e^(1/NDIMS)): the stronger of the

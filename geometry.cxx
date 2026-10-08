@@ -73,6 +73,24 @@ static inline double mass_scaling_modulus(
         mat.bulkm(e) : mat.shearm(e);
 }
 
+// Bulk modulus of the inertial pseudo-density, read by compute_mass and compute_dt's Reynolds-cap
+// bound, so dt stays the Courant dt of the assembled mass. The pair and the undrained split respond
+// undrained within a mechanical step, so there it is K_u = K + 1/S_pair (FLAC's apparent modulus,
+// Itasca FLAC3D theory, fluid-mechanical interaction); with alpha = 1, K_u - K =
+// 1/(max(phi, phi_st) beta_f) has no fixed bound; phi_st = cf_storage_phi_floor(.., CF_PHI_EPS).
+#pragma acc routine seq
+static inline double inertial_bulkm(const Param& param, const Variables& var, int e, double phi_st)
+{
+    double k, shear;
+    var.mat->elastic_moduli(e, k, shear);   // the drained frame's modulus where it evolves
+    if (param.control.is_compaction_flow() && (param.control.compaction_yp_pair || param.control.compaction_undrained)) {
+        const double phi_u = std::max((*var.porosity)[e], phi_st);
+        k += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param), var.mat->alpha_biot(e),
+                                    var.mat->beta_mineral(e));
+    }
+    return k;
+}
+
 /* Given two points, returns the distance^2 */
 #pragma acc routine seq
 template <typename T>
@@ -2190,6 +2208,9 @@ double compute_dt(const Param& param, Variables& var)
     double rm_tau_m = param.bc.melt_time_in_yr * YEAR2SEC;
     double rm_tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;
     double phi_st = cf_storage_phi_floor(param, 0.0);   // the fluid row's floor: raw phi unless rock melting
+    double phi_st_m = cf_storage_phi_floor(param, CF_PHI_EPS);   // the inertial mass's floor (compute_mass)
+    // min over elements of h / sqrt(inertial pwave): the Reynolds-cap Courant bound below the loop
+    double minh_pw = std::numeric_limits<double>::max();
     double cfl_f = var.cf_cfl_eff;   // control.compaction_cfl_factor after the residual guard
     // The pseudo-mass CFL bounds the SOLID momentum integration: under compaction_solid_vel_state vel_s is
     // the integrated state and the field the mesh moves with. The mixture adds phi_n*v_d, whose
@@ -2200,12 +2221,12 @@ double compute_dt(const Param& param, Variables& var)
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_diff, dt_cf_rate, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma omp parallel for reduction(min:minl, minh_pw, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_diff, dt_cf_rate, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st, cfl_f, vel_cfl) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
+        default(none) shared(param, var, msrc, rm_tau_m, rm_tau_f, phi_st, phi_st_m, cfl_f, vel_cfl) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,viscous_only,shear_share)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_diff, dt_cf_rate, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, minh_pw, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, dt_cf, dt_cf_diff, dt_cf_rate, dt_tadv, global_dt_min, visc_mod_h2, visc_h2) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2461,26 +2482,10 @@ double compute_dt(const Param& param, Variables& var)
                 if (v_T > 0.0)
                     dt_tadv = std::min(dt_tadv, 0.5 * minh / v_T);
             }
-
-            // Poroelastic-coupling stability limit (INCREMENTAL rheologies only; the pure
-            // viscous branch takes P_s from ref_pressure, so its stress never feeds pf).
-            // The operator-split closes a once-per-MECHANICAL-step feedback loop:
-            //   div(q) --(eigenstrain dv_fluid = -divq*dt, x K in the stress update)-->
-            //   mean stress --(P_s -> pf_target, implicit relax r/(1+r))--> pf
-            //   --(Darcy, ~k/(eta_f h^2) per Pa)--> div(q).
-            // Per-step gain g = [K*k/(eta_f h^2)] * dt * min(1, dt/tau), tau = S_f*zeta.
-            // With g > 1 the loop doubles-or-worse each step regardless of the pf-diffusion
-            // CFL or subcycling (the eigenstrain is applied once per mechanical step) --
-            // observed as ~50x/step divq growth on the maxwell De->0 cfg with the viscous-
-            // penalty K = 1e13. Enforce g <= CF_PE_GAIN by clamping the GLOBAL dt (this
-            // limit is NOT subcyclable, unlike dt_cf).
-            // dt_cf_pe RETIRED (Tier-1 Stage 5): its arming condition
-            // (!ps_from_ref && !yp_pair) became unreachable when ps_from_ref was
-            // derived as !yp_pair (the 2026-07-29 knob retirement). The variable and
-            // its printout slots are kept so the dt-limiter dump format (and its
-            // parsers) stay stable; it is always DBL_MAX now.
         }
         minl = std::min(minl, minh);
+        minh_pw = std::min(minh_pw, minh / std::sqrt(inertial_bulkm(param, var, e, phi_st_m)
+                                                     + 4.0/3.0 * shearm));
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
 
@@ -2645,47 +2650,26 @@ double compute_dt(const Param& param, Variables& var)
     if (scaling.rho_cap > 0) {
         int mref = param.mat.mattype_ref;
         double pwave_ref = param.mat.bulk_modulus[mref] + 4.0/3.0 * param.mat.shear_modulus[mref];
-        // Frame cap (mat.frame_yield > 0, doc/dev/compaction-flow-yp-pair.md): a HELD pair
-        // element is elastic-UNDRAINED (K_u = K + 1/S_pair, no viscous drain to damp it) and its
-        // pseudo-mass is xReyn-capped (compute_mass), so its pseudo wave speed is
-        // sqrt(pwave_u/rho_cap), not the drained mirror below. On frame-ARMED elements the
-        // mirror reads the same K_u compute_mass builds; every other element keeps the drained
-        // reference (bit-exact for runs without a frame yield). Measurements: PRD 8b.
-        double pwave_mirror = pwave_ref;
-        if (param.control.is_compaction_flow() &&
-        param.control.compaction_yp_pair) {
-            bool frame_armed = false;
-            for (std::size_t m = 0; m < param.mat.frame_yield.size(); ++m)
-                if (param.mat.frame_yield[m] > 0.0) frame_armed = true;
-            if (frame_armed) {
-                double pwave_u_max = 0.0;
-                double phi_uf = cf_storage_phi_floor(param, CF_PHI_EPS);   // non-const: named in shared() (gcc-8)
-                #pragma omp parallel for default(none) shared(var, param, phi_uf) reduction(max:pwave_u_max)
-                for (int e = 0; e < var.nelem; ++e) {
-                    if (var.mat->frame_yield(e) <= 0.0) continue;
-                    const double phi_u = std::max((*var.porosity)[e], phi_uf);
-                    const double k_u = var.mat->bulkm(e)
-                                     + 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
-                                                              var.mat->alpha_biot(e),
-                                                              var.mat->beta_mineral(e));
-                    pwave_u_max = std::max(pwave_u_max, k_u + 4.0/3.0 * var.mat->shearm(e));
-                }
-                pwave_mirror = std::max(pwave_mirror, pwave_u_max);
-            }
-        }
-        double rho_inert  = pwave_mirror / (scaling.speed_mass * scaling.speed_mass);
+        double rho_inert  = pwave_ref / (scaling.speed_mass * scaling.speed_mass);
         if (rho_inert > scaling.rho_cap) {
-            double vel_sound2 = std::sqrt(pwave_mirror / scaling.rho_cap);
+            double vel_sound2 = std::sqrt(pwave_ref / scaling.rho_cap);
             dt_elastic = std::min(dt_elastic, 0.5 * minl / vel_sound2);
         }
+        // Under the pair and the undrained split the mass is built from K_u (inertial_bulkm), so a
+        // capped element's pseudo wave speed is sqrt(pwave_u/rho_cap): the drained mirror above
+        // leaves a CFL excess of up to sqrt(pwave_u/pwave_ref), which grows an element pressure
+        // checkerboard. On the strain_inert path this bound is exact; on uncapped paths it only
+        // shrinks dt.
+        if (param.control.is_compaction_flow() && (param.control.compaction_yp_pair || param.control.compaction_undrained))
+            dt_elastic = std::min(dt_elastic, 0.5 * std::sqrt(scaling.rho_cap) * minh_pw);
     }
 
 #ifndef ACC
     if (uses_ti)
         dt_elastic = std::min(dt_elastic, global_dt_min);
 #endif
-    // control.dt_collapse_factor (analysis examples/294): measured against the previous output interval's
-    // minimum, so a run's own gradual change never trips it; dt_elastic <= 0 is left to the dt <= 0 dump.
+    // control.dt_collapse_factor: measured against the previous output interval's minimum, so a
+    // run's own gradual change never trips it; dt_elastic <= 0 is left to the dt <= 0 dump.
     if (param.control.dt_collapse_factor > 0 && param.control.is_quasi_static &&
         param.control.strain_inert > 0 && !param.control.use_global_velocity_scaling) {
         if (dt_elastic > 0 && dt_elastic * param.control.dt_collapse_factor < var.dt_elastic_ref)
@@ -2812,51 +2796,10 @@ void compute_mass(const Param &param, const Variables &var,
             var.mat->elastic_moduli(e,bulk,shear);
             double rho;
 
-            // Undrained split (control.compaction_undrained): the pf co-update stiffens the volumetric
-            // response to the UNDRAINED modulus K_u = K + M (M = 1/S_f, Biot modulus), so the
-            // quasi-static pseudo-mass must be built from K_u (FLAC's apparent-modulus rule,
-            // Itasca FLAC3D theory docs, fluid-mechanical interaction) or
-            // the explicit mechanics loses its CFL margin exactly where the coupling is strong.
-            // Only the inertial pseudo-density below uses K_u; the thermal/hydraulic/Young
-            // masses keep the drained K.
-            double bulkm_u = bulk;
-            if (param.control.is_compaction_flow()) {
-                if (param.control.compaction_yp_pair) {
-                    // Pair mode responds UNDRAINED within a mechanical step: the fluid row
-                    // returns pf_new = pf0 - (dt*divq + dvol)/S_pair exactly (run-2 review
-                    // section 5, branch-independent), so where drainage is slow the momentum
-                    // loop integrates K_u = K + 1/S_pair -- up to ~40x K on the acceptance
-                    // cfgs, and growing as phi localizes downward (run-2 R2-4). phi is read
-                    // at mass-build time (stale between remeshes like every mass input).
-                    // RUN-3 MEASUREMENT: on all shipped pair cfgs the xReyn cap ALREADY
-                    // binds 72-135x at the DRAINED modulus at step 0, so min(rho, rho_cap)
-                    // = rho_cap before and after this augmentation -- the K_u mass is
-                    // CAPPED-INERT there (E3's null explained); it acts only where the cap
-                    // is off or slack. The xReyn rho-cap below bounds the MASS on the
-                    // phi -> 0 tail, but
-                    // where it binds the local pseudo wave speed exceeds what compute_dt's
-                    // Reynolds mirror assumes (that mirror reads the DRAINED mattype_ref
-                    // pwave): capped pair elements carry a CFL excess of
-                    // sqrt(pwave_u/pwave_ref), ~3-5x at production phi and larger toward
-                    // the floor -- a KNOWN OPEN HAZARD (run-2 reviewer MAJOR, recorded in
-                    // the run-2 fix plan), not a safety guarantee. Extending the
-                    // mirror per-element is the structural fix; it changes every capped
-                    // pair run's dt and is deferred with its arithmetic.
-                    const double phi_u = std::max((*var.porosity)[e], phi_st);
-                    bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
-                                                      (*var.mat).alpha_biot(e),
-                                                      (*var.mat).beta_mineral(e));
-                } else if (param.control.compaction_undrained) {
-                    // Tier-2 T2X-10: the PHYSICAL Biot modulus M = 1/(constant-strain
-                    // storage), matching apply_undrained_split's M_e exactly (raw phi,
-                    // same floor) -- the old cf_storage_legacy read undersized K_u to
-                    // ~2K where the physical value is ~K + 1/(phi*beta_f).
-                    const double phi_u = std::max((*var.porosity)[e], phi_st);
-                    bulkm_u += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param),
-                                                      (*var.mat).alpha_biot(e),
-                                                      (*var.mat).beta_mineral(e));
-                }
-            }
+            // The inertial modulus (inertial_bulkm), the physical Biot modulus of
+            // apply_undrained_split's M_e. Only the inertial pseudo-density uses it; the thermal,
+            // hydraulic and Young masses keep the drained K.
+            const double bulkm_u = inertial_bulkm(param, var, e, phi_st);
 
             if (param.control.is_quasi_static) {
                 if (param.control.use_global_velocity_scaling) {

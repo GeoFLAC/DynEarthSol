@@ -81,22 +81,27 @@ inline double cf_storage_phi_floor(const Param& param, double site_floor)
     return param.control.has_rock_melting ? std::max(param.mat.porosity_min, CF_PHI_EPS) : site_floor;
 }
 
-// Fluid storage, PER FLUID-EQUATION MODE (Tier-1 Stage 2; Y&P 2015 eqs. 9-13, review F1/F2).
-// The pre-Stage-2 single form phi*beta_f + (1-phi)/K_drained matched NEITHER mode's law
-// (its comment called K_drained the grain modulus); the review's ALPHA-1/ALPHA-2 pair showed
-// the honest coefficient is mode-dependent:
-//
-//  - PAIR (compaction_yp_pair): the true Biot CONSTANT-STRAIN storage 1/M = phi*beta_f +
-//    (alpha - phi)*beta_s, with alpha = mat.biot_coeff and beta_s = 1/mat.bulk_modulus_s
-//    (MatProps::beta_mineral). alpha = 1 DECLARES incompressible grains, so the grain term
-//    is dropped identically there (beta_s is irrelevant by definition of the limit --
-//    passing the registered 37 GPa grain default through (1-phi)*beta_s would contradict
-//    the declared alpha and dominate phi*beta_f). Frame elasticity reaches the fluid row
-//    ONLY through the conjugate (1/K)dPe/dt exchange in evolve_pore_pressure -- never
-//    through storage (Y&P eq. 10; the missing term was review F2).
-//  - LEGACY relaxation path: the CONSTANT-TOTAL-STRESS storage S_sigma = phi*beta_f +
-//    alpha^2/K_drained, at G << K the Terzaghi consolidation storage: the right coefficient for a
-//    pf equation with no explicit solid-coupling term.
+// Background porosity of element e: the per-material value (ic.porosity_blob_background_mat, by
+// dominant marker material, the rule initial_porosity_blob seeds with) or the scalar phi0.
+#pragma acc routine seq
+inline double cf_bg_phi_elem(const Variables& var, const double_vec& bg_mat, double phi0, int e)
+{
+    if (bg_mat.empty()) return phi0;
+    const int_vec& cnt = (*var.elemmarkers)[e];
+    int best = 0;   // first maximum, as std::max_element (device-callable loop form)
+    for (std::size_t m = 1; m < cnt.size(); ++m)
+        if (cnt[m] > cnt[best]) best = (int)m;
+    return bg_mat[best];
+}
+
+// Fluid storage per fluid-equation mode (Yarushina & Podladchikov 2015, eqs. 9-13):
+//  - PAIR (compaction_yp_pair): the Biot CONSTANT-STRAIN storage 1/M, hydraulic_inverse_biot_modulus.
+//    Compaction flow requires alpha = 1 and keeps the single zero grain_compressibility, so
+//    1/M = phi*beta_f. Frame elasticity reaches the fluid row only through the conjugate
+//    (1/K) dP_e/dt exchange (evolve_pore_pressure).
+//  - LEGACY relaxation path: the CONSTANT-TOTAL-STRESS storage S_sigma = 1/M + alpha^2/K_drained,
+//    at G << K the Terzaghi consolidation storage: the right coefficient for a pf equation with
+//    no explicit solid-coupling term.
 #pragma acc routine seq
 inline double cf_storage_pair(double phi, double beta_f, double alpha, double beta_s)
 {
