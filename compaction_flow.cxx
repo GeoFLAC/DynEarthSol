@@ -1058,13 +1058,10 @@ static bool cf_anderson_sweeps(const Param& param, const Variables& var)
         // f_k = F(x_k) - x_k into slot s and g_k into its image slot; the Gram row <f_k, f_j> over the
         // nv filled slots (named scalars: device reductions); dz = ||F(x_k) - pf_start||^2.
         const double_vec& x = (k == 0) ? pf_start : xk;
+        static_assert(CF_AA_SLOTS == 11, "the Gram row below names one reduction per slot");
+#ifdef ACC
         double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0,
                d8 = 0.0, d9 = 0.0, d10 = 0.0, dz = 0.0;
-        static_assert(CF_AA_SLOTS == 11, "the Gram row below names one reduction per slot");
-        #ifndef ACC
-        #pragma omp parallel for default(none) shared(pf, pf_start, x, hist, s, nv, ne, gofs, beta) \
-            reduction(+:d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, dz)
-        #endif
         #pragma acc parallel loop gang vector reduction(+:d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, dz) async
         for (std::size_t e = 0; e < ne; ++e) {
             const double fe = pf[e] - x[e];
@@ -1086,6 +1083,45 @@ static bool cf_anderson_sweeps(const Param& param, const Variables& var)
         }
         #pragma acc wait   // the Gram row is read on the host next
         const double drow[CF_AA_SLOTS] = {d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10};
+#else
+        // Host: fixed element blocks, each summed in element order, then the block sums in block order,
+        // so the row has the same bits at any thread count and under any OpenMP runtime. A reduction
+        // clause leaves the combine order to the runtime (libgomp adds the thread partials in arrival
+        // order), and through the weights the row sets the next iterate. The block body is the device
+        // loop's, line for line (named scalars stay in registers): keep the two in step.
+        double part[CF_AA_NBLK][CF_AA_SLOTS + 1];
+        #pragma omp parallel for default(none) shared(pf, pf_start, x, hist, s, nv, ne, gofs, beta, part)
+        for (int b = 0; b < CF_AA_NBLK; ++b) {
+            const std::size_t e0 = ne * b / CF_AA_NBLK, e1 = ne * (b + 1) / CF_AA_NBLK;
+            double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0,
+                   d8 = 0.0, d9 = 0.0, d10 = 0.0, dz = 0.0;
+            for (std::size_t e = e0; e < e1; ++e) {
+                const double fe = pf[e] - x[e];
+                hist[s*ne + e] = fe;
+                hist[gofs + s*ne + e] = x[e] + beta * fe;
+                const double dze = pf[e] - pf_start[e];
+                dz += dze * dze;
+                d0 += fe * hist[e];
+                if (nv > 1) d1 += fe * hist[ne + e];
+                if (nv > 2) d2 += fe * hist[2*ne + e];
+                if (nv > 3) d3 += fe * hist[3*ne + e];
+                if (nv > 4) d4 += fe * hist[4*ne + e];
+                if (nv > 5) d5 += fe * hist[5*ne + e];
+                if (nv > 6) d6 += fe * hist[6*ne + e];
+                if (nv > 7) d7 += fe * hist[7*ne + e];
+                if (nv > 8) d8 += fe * hist[8*ne + e];
+                if (nv > 9) d9 += fe * hist[9*ne + e];
+                if (nv > 10) d10 += fe * hist[10*ne + e];
+            }
+            const double sum[CF_AA_SLOTS + 1] = {d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, dz};
+            for (int j = 0; j <= CF_AA_SLOTS; ++j) part[b][j] = sum[j];
+        }
+        double drow[CF_AA_SLOTS + 1] = {};   // the Gram row, then dz
+        for (int b = 0; b < CF_AA_NBLK; ++b) {
+            for (int j = 0; j <= CF_AA_SLOTS; ++j) drow[j] += part[b][j];
+        }
+        const double dz = drow[CF_AA_SLOTS];
+#endif
         for (int j = 0; j < nv; ++j) gram[s][j] = gram[j][s] = drow[j];
         if (!std::isfinite(gram[s][s]) || !std::isfinite(dz)) break;   // a non-finite map value
         r = (dz > 0.0) ? std::sqrt(gram[s][s] / dz) : 0.0;
@@ -1111,6 +1147,10 @@ static bool cf_anderson_sweeps(const Param& param, const Variables& var)
     // Running MAX since the last .compaction frame (the writer resets; const_cast is its precedent).
     Variables& mvar = const_cast<Variables&>(var);
     mvar.cf_nsweeps_max = std::max(var.cf_nsweeps_max, k + 1);   // map evaluations
+    // The work totals (never reset) and the status line's max (it folds and clears it).
+    mvar.cf_aa_iters_total += k + 1;
+    ++mvar.cf_aa_solves_total;
+    mvar.cf_aa_iters_pending_max = std::max(var.cf_aa_iters_pending_max, k + 1);
     if (ok && r > var.cf_pt_resid_pf) {
         mvar.cf_pt_resid_pf = r;
         mvar.cf_mu_rmax = -1.0;   // no sweep contraction ratio on this path
@@ -1180,6 +1220,8 @@ void cf_subcycle(const Param& param, Variables& var, int nsub)
             ++var.cf_aa_nfallback;
             m = cf_substep_need(var.dt, var.dt_cf);
             var.dt /= m;
+            ++var.cf_aa_fallback_total;
+            var.cf_aa_fb_substeps_total += m;
         }
         double w = 1.0 / m;   // 1 exactly on the Picard path: the sum stays bit-identical
         for (int j = 0; j < m; ++j) {

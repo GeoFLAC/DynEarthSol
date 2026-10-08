@@ -743,7 +743,11 @@ enum InfoField {
     IF_CF_NSUB_MAX,
     IF_CF_NYIELD,
     IF_CF_NHOLD,
-    IF_CF_NCAVIT
+    IF_CF_NCAVIT,
+    IF_CF_AA_ITERS_MEAN,
+    IF_CF_AA_ITERS_MAX,
+    IF_CF_AA_FALLBACK,
+    IF_CF_AA_FB_M
 };
 
 // A field whose subsystem is off is dropped with a warning rather than printed as a
@@ -784,6 +788,10 @@ const InfoFieldSpec kInfoFields[] = {
     {"compaction_nyield", IF_CF_NYIELD, GATE_CF},
     {"compaction_nhold",  IF_CF_NHOLD,  GATE_CF},
     {"compaction_ncavit", IF_CF_NCAVIT, GATE_CF},
+    {"compaction_aa_iters_mean", IF_CF_AA_ITERS_MEAN, GATE_CF},
+    {"compaction_aa_iters_max",  IF_CF_AA_ITERS_MAX,  GATE_CF},
+    {"compaction_aa_fallback",   IF_CF_AA_FALLBACK,   GATE_CF},
+    {"compaction_aa_fb_m",       IF_CF_AA_FB_M,       GATE_CF},
 };
 const std::size_t kNumInfoFields = std::size(kInfoFields);
 
@@ -960,6 +968,35 @@ bool emit_field(char* buf, std::size_t n, InfoField id, const Param& param,
     case IF_CF_NCAVIT:
         written = std::snprintf(buf, n, "compaction_ncavit = %d", var.cf_ncavit);
         break;
+    // The Anderson fields cover the window since the previous line, as differences of the running
+    // totals; a mean is '--' when its denominator is 0 (the Picard solver, or no failed solve).
+    case IF_CF_AA_ITERS_MEAN: {
+        const InfoDisplayWindow& w = var.info_display_window;
+        const int64_t ns = var.cf_aa_solves_total - w.aa_solves0;
+        if (ns > 0)
+            written = std::snprintf(buf, n, "compaction_aa_iters_mean = %.1f",
+                                    double(var.cf_aa_iters_total - w.aa_iters0) / ns);
+        else
+            written = std::snprintf(buf, n, "compaction_aa_iters_mean = --");
+        break;
+    }
+    case IF_CF_AA_ITERS_MAX:
+        written = std::snprintf(buf, n, "compaction_aa_iters_max = %d", var.info_display_window.cf_aa_iters_max);
+        break;
+    case IF_CF_AA_FALLBACK:
+        written = std::snprintf(buf, n, "compaction_aa_fallback = %lld",
+                                (long long)(var.cf_aa_fallback_total - var.info_display_window.aa_fallback0));
+        break;
+    case IF_CF_AA_FB_M: {
+        const InfoDisplayWindow& w = var.info_display_window;
+        const int64_t nf = var.cf_aa_fallback_total - w.aa_fallback0;
+        if (nf > 0)
+            written = std::snprintf(buf, n, "compaction_aa_fb_m = %.1f",
+                                    double(var.cf_aa_fb_substeps_total - w.aa_fb_substeps0) / nf);
+        else
+            written = std::snprintf(buf, n, "compaction_aa_fb_m = --");
+        break;
+    }
     case IF_WT: {
         char t[32];
         format_time_ns(t, sizeof(t), now_ns - var.func_time.start_time);
@@ -1159,17 +1196,19 @@ void info_display_parse(const std::string& spec, const Param& param, std::vector
 }
 
 
-// NOT all three at the same resolution. var.dt and var.cf_nsub are current every step, so
-// dt_min and cf_nsub_max are true per-step extremes. var.max_global_vel_mag is written only
-// by compute_dt, which the main loop calls every slow_updates_interval (10) steps plus once
-// per remesh -- so vmax_max is a max over every tenth step and cannot see a spike shorter
-// than that.
+// NOT all at the same resolution. var.dt and var.cf_nsub are current every step, so
+// dt_min and cf_nsub_max are true per-step extremes, and cf_aa_iters_max a true per-solve one.
+// var.max_global_vel_mag is written only by compute_dt, which the main loop calls every
+// slow_updates_interval (10) steps plus once per remesh -- so vmax_max is a max over every
+// tenth step and cannot see a spike shorter than that.
 void info_display_accumulate(Variables& var)
 {
     InfoDisplayWindow& w = var.info_display_window;
     if (var.max_global_vel_mag > w.vmax_max) w.vmax_max = var.max_global_vel_mag;
     if (var.dt < w.dt_min)                   w.dt_min = var.dt;
     if (var.cf_nsub > w.cf_nsub_max)       w.cf_nsub_max = var.cf_nsub;
+    if (var.cf_aa_iters_pending_max > w.cf_aa_iters_max) w.cf_aa_iters_max = var.cf_aa_iters_pending_max;
+    var.cf_aa_iters_pending_max = 0;        // folded: the status line is its only consumer
 }
 
 
@@ -1186,6 +1225,11 @@ void info_display_window_reset(Variables& var, int64_t now_ns)
     w.vmax_max = 0.0;
     w.dt_min = std::numeric_limits<double>::max();
     w.cf_nsub_max = 0;
+    w.cf_aa_iters_max = 0;
+    w.aa_iters0 = var.cf_aa_iters_total;
+    w.aa_solves0 = var.cf_aa_solves_total;
+    w.aa_fallback0 = var.cf_aa_fallback_total;
+    w.aa_fb_substeps0 = var.cf_aa_fb_substeps_total;
 }
 
 

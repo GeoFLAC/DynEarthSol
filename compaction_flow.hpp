@@ -419,6 +419,10 @@ constexpr double CF_PT_TOL_GROW = 0.25;
 constexpr int    CF_AA_DEPTH = 10;
 constexpr int    CF_AA_SLOTS = CF_AA_DEPTH + 1;
 constexpr double CF_AA_DROP  = 1.0e-10;
+// The host sums the Gram row over this many fixed element blocks in a fixed order, which pins its bits
+// (another count moves the result at round-off). A count, not a size, so the partial sums fit a stack
+// array; 256 leaves >= 4 blocks per thread up to 64 threads (static-schedule imbalance <= one block in 4).
+constexpr int    CF_AA_NBLK  = 256;
 // The Anderson substep bound: the porosity-rate / rock-melt caps, and control.compaction_aa_max_cfl times the
 // pointwise diffusion bound when that is set (compute_dt's two halves, var.dt_cf_diff/_rate).
 inline double cf_aa_dt_limit(const Param& param, double dt_diff, double dt_rate)
@@ -445,8 +449,8 @@ inline int cf_substep_need(double dt, double dt_lim)
 int cf_substep_count(const Param& param, Variables& var, double dt, double dt_lim);
 // The compaction flow (sub)cycle of one mechanical step: nsub substeps of {pf solve, porosity transport}, the
 // regularization once at the full dt, div q averaged over the substeps. The pf solve is the Picard sweeps
-// (cf_coupled_sweeps; nsub = 1 is the legacy single pass) or one Anderson solve, a substep it cannot
-// converge redone by the sweeps at var.dt_cf (.compaction n_aa_fallback).
+// (cf_coupled_sweeps; nsub = 1 is the single pass) or one Anderson solve; a substep that does not
+// converge is redone by the sweeps at var.dt_cf (.compaction sol_aa_fallback_fcount).
 void cf_subcycle(const Param& param, Variables& var, int nsub);
 
 // Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills

@@ -119,8 +119,13 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_mu_rmax = -1.0;
     var.cf_nsweeps_max = 0;
     var.cf_aa_nfallback = 0;
-    var.cf_nsolve_noconv = 0;    // M3b decomp-solve non-convergence counter
-    var.cf_nsolve_nonmono = 0;   // run-3 A2-M3B non-monotone-root counter
+    var.cf_aa_iters_total = 0;
+    var.cf_aa_solves_total = 0;
+    var.cf_aa_fallback_total = 0;
+    var.cf_aa_fb_substeps_total = 0;
+    var.cf_aa_iters_pending_max = 0;
+    var.cf_nsolve_noconv = 0;    // decomp-solve non-convergence counter
+    var.cf_nsolve_nonmono = 0;   // decomp-solve non-monotone-root counter
     // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
     // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
     // of every remesh (see remeshing.cxx) and reallocated in reset (below).

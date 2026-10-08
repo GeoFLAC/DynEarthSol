@@ -1601,6 +1601,9 @@ struct InfoDisplayWindow {
     double  vmax_max = 0.0;
     double  dt_min = 0.0;
     int     cf_nsub_max = 0;
+    int     cf_aa_iters_max = 0;     // longest Anderson solve in the window
+    // the Anderson running totals when the window opened: its means and counts are differences
+    int64_t aa_iters0 = 0, aa_solves0 = 0, aa_fallback0 = 0, aa_fb_substeps0 = 0;
 };
 
 // Structures for model variables
@@ -1657,14 +1660,17 @@ struct Variables {
     double dt_cf_rate;  // porosity-rate / rock-melt caps, dt_cf = min(factor*diff, rate); LAGGED like
                          // dt_cf (checkpointed). The Anderson path sizes its substeps from them.
     int cf_aa_nfallback; // Anderson substeps redone by the Picard path since the last .compaction frame
-    int cf_nsub;        // compaction-flow subcycle count actually used in the last step (diagnostics; set in
-                         // the main loop, written to modelname.compaction)
-    int cf_nsub_demand; // UNCAPPED subcycle demand ceil(dt/(0.9*dt_cf)), running MAX since the
-                         // last .compaction frame (reset by the writer, like cf_pe_max). > nsub means
-                         // control.compaction_substep_max truncated it and the pf row ran above its own CFL
-                         // -- invisible before this column (run-5 F7: every pair arm reviewed sat
-                         // pinned at the 2000 cap, ~2x over the limit, and nobody could tell).
-                         // 0 under compaction_substep_max = 1 (legacy mode computes no demand).
+    // Anderson solver work as RUNNING TOTALS of this process (never reset, not checkpointed): the status
+    // line and the .compaction each keep their own snapshot and report the difference over their own window.
+    int64_t cf_aa_iters_total;        // map evaluations, all Anderson solves
+    int64_t cf_aa_solves_total;       // Anderson solves (substeps attempted)
+    int64_t cf_aa_fallback_total;     // of those, redone by the Picard path
+    int64_t cf_aa_fb_substeps_total;  // Picard sub-substeps those redos ran
+    int     cf_aa_iters_pending_max;  // longest solve since the status line last folded it in
+    int cf_nsub;        // compaction-flow subcycle count of the last step (set in the main loop; .compaction)
+    int cf_nsub_demand; // uncapped demand ceil(dt/(0.9*dt_cf)), running max since the last .compaction
+                         // frame (reset by the writer); > nsub means compaction_substep_max truncated it
+                         // and the pf row ran above its CFL. 0 under compaction_substep_max = 1
     bool cf_nsub_cap_warned; // the one-time stderr warning for the truncation has fired
     int cf_nyield;      // elements clamped by the bulk yield surface in the last pf update (last
                          // substep/sweep; set in evolve_pore_pressure; .compaction)

@@ -414,11 +414,16 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // sol_mu = the PT sweeps' contraction ratio ||pf^k - pf^{k-1}|| /
 // ||pf^{k-1} - pf^{k-2}|| at the final sweep of the substep that set sol_pt_resid_pf_fmax this frame; the
 // residual after n sweeps is ~ mu^(n-1) (1-mu)/(1-mu^n). -1 with fewer than 3 sweeps. var.cf_mu_rmax.
-// n_sweeps (appended after mu_rmax) = the most PT sweeps any substep took since the last frame: compaction_pt_sweeps
+// sol_sweeps_fmax = the most PT sweeps any substep took since the last frame: compaction_pt_sweeps
 // unless control.compaction_pt_sweeps_max is set, 0 on the legacy single pass; Anderson iterations under
 // control.compaction_pressure_solver = anderson. var.cf_nsweeps_max.
-// n_aa_fallback (appended after n_sweeps) = Anderson substeps since the last frame that did not converge
+// sol_aa_fallback_fcount = Anderson substeps since the last frame that did not converge
 // and were redone by the Picard path; 0 under picard. var.cf_aa_nfallback.
+// sol_aa_solves_fcount, sol_aa_iters_mean, sol_aa_fb_substeps_fcount = the Anderson solves since the last
+// frame, their mean map evaluations (-1 with none), and the Picard sub-substeps the redone ones ran
+// (/ sol_aa_fallback_fcount = the mean redo count): the solver's work (sol_sweeps_fmax is a max, saturated at
+// control.compaction_aa_maxit by one failed solve). Differences of the var.cf_aa_*_total running totals, which
+// are per process: the first row of a restarted run reads 0, -1, 0.
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -700,6 +705,13 @@ void Output::write_cf_budget(const Variables& var, double dt)
         pc_efold_step = std::log(pc_absmax / pc_prev_absmax_) / (var.steps - step_prev_);
     pc_prev_absmax_ = pc_absmax;
     step_prev_ = var.steps;
+    const long long aa_solves = var.cf_aa_solves_total - aa_solves_prev_;
+    const double aa_iters_mean = aa_solves > 0
+        ? double(var.cf_aa_iters_total - aa_iters_prev_) / aa_solves : -1.0;
+    const long long aa_fb_substeps = var.cf_aa_fb_substeps_total - aa_fb_substeps_prev_;
+    aa_iters_prev_ = var.cf_aa_iters_total;
+    aa_solves_prev_ = var.cf_aa_solves_total;
+    aa_fb_substeps_prev_ = var.cf_aa_fb_substeps_total;
 
     // See the column note above: the latent heat never absorbed for the melt this run created.
     // LED_ROCK (led_rock) is SOLID volume vacated (not melt volume), so its own ledger prices it at rho_s*L
@@ -771,6 +783,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "sol_mu", 10, 4, var.cf_mu_rmax);
     cf_int(row, "sol_sweeps_fmax", 8, var.cf_nsweeps_max);
     cf_int(row, "sol_aa_fallback_fcount", 8, var.cf_aa_nfallback);
+    cf_int(row, "sol_aa_solves_fcount", 8, aa_solves);
+    cf_real(row, "sol_aa_iters_mean", 10, 4, aa_iters_mean);
+    cf_int(row, "sol_aa_fb_substeps_fcount", 8, aa_fb_substeps);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the

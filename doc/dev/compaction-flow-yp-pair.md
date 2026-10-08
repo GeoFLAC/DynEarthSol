@@ -160,7 +160,7 @@ restored (pf, void, diagonals, `P_c`, `phi_n`), and Picard redoes the substep in
 `m = ceil(dt/(0.9 dt_cf))` parts. The host sums the Gram row over 256 fixed element
 blocks in fixed order, so the iterate does not depend on the thread count. Counters:
 `.compaction` `sol_aa_solves_fcount`, `sol_aa_iters_mean`, `sol_aa_fallback_fcount`,
-`sol_aa_fb_substeps_fcount`; status line `compaction_aa_iters_mean`, `compaction_aa_iters_max`,
+`sol_aa_fb_substeps_fcount`; status line `compaction_aa_iters_mean`, `cf_aa_iters_max`,
 `compaction_aa_fallback`, `compaction_aa_fb_m`. Depth and drop tolerance are provisional
 (`doc/dev/compaction-flow.md`, anderson-depth).
 

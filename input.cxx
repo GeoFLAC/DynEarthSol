@@ -84,6 +84,10 @@ static void declare_parameters(opt::Registry &cfg,
         "  not the output frame -- they see spikes an instantaneous field misses. dt_min\n"
         "  and compaction_nsub_max are true per-step extremes; vmax_max samples only every tenth\n"
         "  step, because that is how often vmax itself is recomputed.\n"
+        "  compaction_aa_* (control.compaction_pressure_solver = anderson) cover that interval too: the mean and the\n"
+        "  most iterations per Anderson solve, the solves redone by the Picard path, and the\n"
+        "  mean Picard sub-substeps per redo -- the solver's work, which compaction_nsub (1 when the\n"
+        "  Anderson CFL is uncapped) cannot show; '--' = no solve to average over.\n"
         "  eta extrapolates that interval's rate linearly, so it reads optimistic while\n"
         "  dt is falling; sps, beside it, is exact. '--:--:--' = no estimate.\n";
 
