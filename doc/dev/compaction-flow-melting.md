@@ -73,7 +73,7 @@ rate `Gamma_v`, no thermodynamics, no latent heat.
 
 The main loop evaluates the law once per mechanical step, after `update_temperature` and
 before the stress update, so viscosity and the thermal-stress increment see the corrected
-temperature. `cf_melt_rate` is the ONE dispatcher (katz); the cache and `compute_dt`
+temperature. `cf_melt_rate` is the ONE dispatcher; the cache and `compute_dt`
 both call it.
 
     rate_e = Gamma_v,raw * (1 - exp(-dt/tau)) * tau/dt       (tau_m if Gamma_v > 0, else tau_f)

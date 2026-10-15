@@ -1665,8 +1665,8 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // would double-count). rho_s is the REFERENCE density rho0[mattype_ref] -- a prescribed
     // test knob, deliberately not the local mixture rho.
     CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
-    // Rock melting (control.has_rock_melting) rides the same slot from its own per-step cache.
-    bool rock = param.control.has_rock_melting;   // non-const: gcc 8 rejects const in shared()
+    // Rock melting (fluid_source.melting_law) rides the same slot from its own per-step cache.
+    bool rock = param.bc.melting_law != cf_melting_off;        // non-const: gcc 8 rejects const in shared()
     double src_fac = (msrc.on || rock)
         ? (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
            ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
@@ -2249,9 +2249,9 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         // (never one-sided). Applied per (sub)step with the current dt, like the dilatancy
         // source.
         CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
-        // Rock melting (control.has_rock_melting): the same porosity-side insertion from the
+        // Rock melting (fluid_source.melting_law): the same porosity-side insertion from the
         // per-step cache var.rock_melt_rate, booked to its own slot LED_ROCK (led_rock).
-        bool rock = param.control.has_rock_melting;   // non-const: gcc 8 rejects const in shared()
+        bool rock = param.bc.melting_law != cf_melting_off;        // non-const: gcc 8 rejects const in shared()
         double clamped = 0.0;   // net melt removed by the phi bounds (negative = created); of the phase change only the phi >= 0 floor
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
         double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)

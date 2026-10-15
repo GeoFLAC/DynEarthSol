@@ -104,7 +104,7 @@ def read_data(des, frame):
             stuff.dmg = des.read_field(frame, 'damage')
         except KeyError:
             stuff.dmg = np.zeros_like(stuff.phi)
-        # Rock melting (control.has_rock_melting + mattype_solidified_melt): the solidified volume
+        # Rock melting (fluid_source.melting_law + mattype_solidified_melt): the solidified volume
         # not yet turned into a marker -- persistent restart state, zero when absent.
         try:
             stuff.acc = des.read_field(frame, 'rock solid acc')

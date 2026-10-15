@@ -328,7 +328,7 @@ restart-cmp:
 #      free-topped box without gravity. Compaction-flow-tests/top_mean_stress_check.py: the top row carries the interior's
 #      sxx (ratio 0.9998); it froze at +0.008 vs -98.2 MPa while correct_surface_element zeroed dv.
 #  23. Extruded deposit under rock melting (test-cf-extrude-rockmelt-tiny): the item-11 case with
-#      control.has_rock_melting armed but inert (melt_time_in_yr = 1e12 yr). Gated ANALYTICALLY by
+#      fluid_source.melting_law armed but inert (melt_time_in_yr = 1e12 yr). Gated ANALYTICALLY by
 #      compaction-flow-tests/cf_extr_fmelt_check.py: every deposit marker carries mat.rock_melt_solid_depletion exactly
 #      (-0.7, not the default), every host marker stays fertile (measured 3.6e-9, tol 1e-6). No pin.
 #      The pre-change code seeded the same 18 deposit markers fertile: |D - D_sol| = 0.7.

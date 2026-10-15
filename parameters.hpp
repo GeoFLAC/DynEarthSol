@@ -357,22 +357,6 @@ struct Control {
     bool has_thermal_pressurization;
     bool has_shear_heating = false;
 
-
-    // Rock melting through the compaction-flow conversion socket (Stage B of
-    // doc/dev/compaction-flow-melting.md): the melt mass fraction relaxes toward the Katz (2003)
-    // equilibrium of the fertile rock at the element's reference lithostat and temperature,
-    // Gamma_v = (F_e - m_e)*M/(rho_s*tau), solid volume vacated (melting > 0, consolidation < 0),
-    // booked to budget slot 9
-    // with the conjugate pf volume source. Requires porosity_evolution_option = 3.
-    bool has_rock_melting;
-
-    // Compaction flow (McKenzie compaction) flow: introduces the element-centered pore-pressure
-    // field var.fluid_pressure (hydrostatic IC), the buoyancy-driven Darcy segregation flux
-    // (compute_darcy_flux), and the mixture-stress momentum coupling
-    // sigma_mix = (1-phi)*sigma - phi*Pf plus compaction resistance in update_force. Default
-    // off → no effect on existing runs. Mutually exclusive with the Biot
-    // has_hydraulic_diffusion path.
-
     bool has_PT;
     bool PT_use_running_scale;
     int PT_max_iter;
@@ -708,15 +692,13 @@ struct BC {
     // compaction flow (porosity_evolution_option = 3)
     bool surface_extrusion;     // erupted melt (surface Darcy outflux) becomes a solid surface deposit
                               // through the sediment chain (doc/dev/compaction-flow-boundaries.md)
-    double gaussian_rate;           // prescribed solid<->fluid conversion POINT SOURCE (Stage A of
-                                    // doc/dev/compaction-flow-melting.md; test harness, no
-                                    // thermodynamics): peak volumetric conversion rate Gamma_v
-                                    // [1/s] of a Gaussian ball (melting > 0, freezing < 0).
-                                    // Two-sided by construction (see CfMeltSrc, compaction_flow.hpp):
-                                    // porosity source Gamma_v (budget slot 5) + conjugate pf
-                                    // source Gamma_v*(r_rho - 1)/S_f, r_rho = rho0[mattype_ref]/
-                                    // melt_rho. Also caps dt through the compaction_dphi_frac limiter.
-                                    // 0 (default) = off, bit-exact.
+    // fluid_source.melting_law (CfMelting): the melting law of the compaction-flow conversion socket
+    // (melting.cxx; doc/dev/compaction-flow-melting.md). katz: relaxation toward the Katz (2003)
+    // equilibrium, Gamma_v = (F_e - m_e)*M/(rho_s*tau), ledger slot LED_ROCK.
+    // Requires compaction flow.
+    int melting_law;
+    double gaussian_rate;           // peak conversion rate Gamma_v [1/s] of the Gaussian source
+                                    // (CfMeltSrc, compaction_flow.hpp; melting > 0); 0 = off
     double gaussian_x;              // source center x as a fraction of xlength [0,1]; default 0.5
     double gaussian_y;              // source center y as a fraction of ylength (3D); default 0.5
     double gaussian_z;              // source center z as a fraction of zlength FROM THE BOTTOM
@@ -724,19 +706,13 @@ struct BC {
     double gaussian_radius;         // Gaussian sigma as a fraction of zlength; default 0.05
     double gaussian_start_in_yr;    // source ON at model time t0 [yr]; default 0
     double gaussian_end_in_yr;      // source OFF at model time t1 [yr]; default 1e30 (never)
-    double melt_time_in_yr;         // control.has_rock_melting: relaxation time of phi toward
-                                    // the Katz equilibrium [yr] where phi_eq > phi (melting); default 1e4
-    bool has_freezing;              // subsolidus melt freezes (consolidation branch); no = melting
-                                    // only, the freezing knobs below are inert. Default yes.
-    double freeze_time_in_yr;       // relaxation time where phi_eq < phi (freezing/consolidation)
-                                    // [yr]; <= 0 (default) = same as melt_time_in_yr
-    double melt_porosity_floor;     // subsolidus consolidation stops at this porosity (freezing
-                                    // only -- NOT a transport clamp): keeps a frozen lid permeable
-                                    // so melt below it is not dead-ended. Default 0.
-    double melt_porosity_ceiling;   // melting stops at this porosity (the phase change's own limit,
-                                    // NOT a transport clamp). Default 1 = the Katz equilibrium alone.
-    double latent_heat;             // latent heat of rock fusion [J/kg]; 0 = no thermal
-                                    // feedback (bit-exact off). Default 4e5 (basalt).
+    double melt_time_in_yr;         // fluid_source.melting_law: relaxation time [yr] of phi toward
+                                    // the law's equilibrium where phi_eq > phi (melting)
+    bool has_freezing;              // melt freezes (katz: subsolidus consolidation)
+    double freeze_time_in_yr;       // relaxation time [yr] where phi_eq < phi; <= 0 = tau_yr
+    double melt_porosity_floor;     // freezing stops at this porosity (not a transport clamp)
+    double melt_porosity_ceiling;   // melting stops at this porosity (not a transport clamp)
+    double latent_heat;             // latent heat of fusion [J/kg]; katz: 0 = no thermal feedback
     bool   fix_bottom_porosity;     // reservoir base: pin BOUNDZ0 elements' phi to phi0 every
                                     // step and open the base Darcy BC to a one-way inflow valve
     bool   fix_top_porosity;        // pin the BOUNDZ1-touching elements (var.top_elems) to phi0
@@ -937,7 +913,7 @@ struct Mat {
     int mattype_ref;
     int mattype_mantle;
     int mattype_depleted_mantle;
-    int mattype_partial_melting_mantle;
+    int mattype_meltable;
     int mattype_continental_crust;
     int mattype_sediment;
     int mattype_extrusive;          // material of the extruded surface deposit (-1 = mattype_sediment)
@@ -1238,6 +1214,11 @@ enum CfLedger {
 enum CfPfSolver {
     cf_pf_picard = 0,
     cf_pf_anderson = 1
+};
+
+enum CfMelting {
+    cf_melting_off = 0,
+    cf_melting_katz = 1
 };
 
 enum MassScalingReferenceSpeed {
@@ -2020,7 +2001,7 @@ struct Variables {
     // compaction-flow is off. cf_ten_max stays ZERO unless rheol_type & rh_plastic.
     double_vec *cf_ten_max = nullptr;   // MatProps::strength_here tension cutoff
     double_vec *cf_msrc_e = nullptr;    // Gaussian melt point source
-    double_vec *rock_melt_rate = nullptr;   // control.has_rock_melting: Gamma_v [1/s] (cf_rock_melt_rate)
+    double_vec *rock_melt_rate = nullptr;   // fluid_source.melting_law: Gamma_v [1/s] (cf_melt_rate)
     double_vec *rock_melt_phi_eq = nullptr; // its equilibrium porosity target (diagnostic, output only)
     double_vec *rock_melt_depl = nullptr;   // element mean marker depletion D (diagnostic, output only)
     double_vec *rock_solid_acc = nullptr;   // solidified melt not yet turned into a marker, as a FRACTION of

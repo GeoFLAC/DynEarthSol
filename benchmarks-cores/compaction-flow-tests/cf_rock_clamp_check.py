@@ -1,4 +1,4 @@
-"""Phase change vs the porosity clamp (control.has_rock_melting): analytic.
+"""Phase change vs the porosity clamp (fluid_source.melting_law): analytic.
 
 Rock melting and freezing move phi through the porosity update, but the clamp to
 [mat.porosity_min, mat.porosity_max] belongs to melt TRANSPORT. With the melt immobile

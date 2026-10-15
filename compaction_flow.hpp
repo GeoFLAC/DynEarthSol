@@ -73,12 +73,13 @@ inline double cf_gate_floor(double phi_min, double phi_c, double phi_cd, double 
     return (c > phi_min) ? c : phi_min;
 }
 
-// The phi a storage phi*beta_f reads: rock freezing takes phi below mat.porosity_min, even to 0, so under
-// rock melting every storage site floors at max(porosity_min, CF_PHI_EPS); otherwise each site keeps its
-// own site_floor (the pair row is unfloored by design, Tier-2 R2-13 in input.cxx).
+// The phi a storage phi*beta_f reads: freezing takes phi below mat.porosity_min, even to 0, so under
+// fluid_source.melting_law every storage site floors at max(porosity_min, CF_PHI_EPS); otherwise each
+// site keeps its own site_floor (the pair row is unfloored by design; see input.cxx).
 inline double cf_storage_phi_floor(const Param& param, double site_floor)
 {
-    return param.control.has_rock_melting ? std::max(param.mat.porosity_min, CF_PHI_EPS) : site_floor;
+    return (param.bc.melting_law != cf_melting_off)
+        ? std::max(param.mat.porosity_min, CF_PHI_EPS) : site_floor;
 }
 
 // Background porosity of element e: the per-material value (ic.porosity_blob_background_mat, by
@@ -235,7 +236,7 @@ struct CfMeltSrc {
 };
 CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 
-// Rock melting (control.has_rock_melting; doc/dev/compaction-flow-melting.md): the
+// Rock melting (fluid_source.melting_law; doc/dev/compaction-flow-melting.md): the
 // non-equilibrium rate Gamma_v = (F_e - m_e)*M/(rho_s*tau) [1/s] -- the SOLID VOLUME vacated per
 // unit volume and time (the socket convention) as the melt mass fraction m_e relaxes toward the
 // Katz (2003) equilibrium F_e of the element's fertile rock at its reference lithostat
@@ -250,6 +251,11 @@ CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 #pragma acc routine seq
 double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq,
                           double& depl);
+
+// The socket's rate under fluid_source.melting_law (katz): the ONE entry
+// of the per-step cache (dynearthsol.cxx) and compute_dt's compaction_dphi_frac cap.
+#pragma acc routine seq
+double cf_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq, double& depl);
 
 // Marker-carried depletion (mat.rock_melt_depletion), once per step after the porosity update:
 // melting depletes the meltable markers, consolidation appends mat.mattype_solidified_melt markers,

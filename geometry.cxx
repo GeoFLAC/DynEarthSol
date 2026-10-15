@@ -2441,14 +2441,14 @@ double compute_dt(const Param& param, Variables& var)
                 const double dphi_cap = param.control.compaction_dphi_frac * param.ic.porosity_blob_background;
                 if (adphi > 0.0)
                     dt_cf_rate = std::min(dt_cf_rate, dphi_cap / adphi);
-                // Rock melting: evaluated fresh (its pressure is the step-top ref_pressure_e). The
+                // Melting (cf_melt_rate): evaluated fresh (its pressure is the step-top ref_pressure_e). The
                 // step applies the frozen-rate increment A*(1 - exp(-dt/tau)), A = |rate|*tau, so
                 // the cap is dt <= -tau*ln(1 - cap/A) and none when A <= cap; bounding the raw
                 // rate instead sent dt_cf -> 0 as tau -> 0. Independent of the additive cap
                 // above, so both saturated in one element admit up to 2*cap.
-                if (param.control.has_rock_melting) {
+                if (param.bc.melting_law != cf_melting_off) {
                     double phi_eq, depl;
-                    const double r = cf_rock_melt_rate(param, var, e, phi_eq, depl);
+                    const double r = cf_melt_rate(param, var, e, phi_eq, depl);
                     const double tau = r > 0.0 ? rm_tau_m : rm_tau_f;
                     const double A = std::fabs(r) * tau;
                     if (A > dphi_cap) {

@@ -397,7 +397,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
 // convention like melt_plastic (melting accumulates negative); var.cf_budget[5].
 // led_rock = cumulative SOLID volume vacated by rock melting
-// (control.has_rock_melting, Stage B of the same PRD; consolidation accumulates positive),
+// (fluid_source.melting_law, Stage B of the same PRD; consolidation accumulates positive),
 // REMOVED-sign convention; var.cf_budget[LED_ROCK]. Left out of heat_melt_debit while
 // fluid_source.latent_heat > 0 (it then pays its own latent heat, below); with L = 0 it is
 // athermal like the other paths and stays in the debit.
@@ -635,7 +635,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
 
         // Rock melting may leave phi past a bound with no limiter acting (frozen below phi_lo,
         // melted past phi_hi): there count only the elements AT a bound.
-        if (param.control.has_rock_melting
+        if ((param.bc.melting_law != cf_melting_off)
                 ? (std::abs(phi - phi_lo) <= bound_eps || std::abs(phi - phi_hi) <= bound_eps)
                 : (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps)) ++n_phi_bound;
 
@@ -999,16 +999,16 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // into one residual with conduction and the other sources. Integrate it over frames for a
         // dT, remembering that conduction redistributes what it deposits.
         bin.write_cell_array(*var.cf_adv_heat_rate, "fluid heat advection");
-        // Rock melting (control.has_rock_melting): the equilibrium target and the rate that
+        // Rock melting (fluid_source.melting_law): the equilibrium target and the rate that
         // moved phi this step -- recomputed every step; a restart reads them back only for the frame
         // written before a remesh on its first step. The cache is filled inside the step, so frame 0
         // and the frame after a remesh (reallocate_variables zeroes it) carry zeros.
-        if (param_.control.has_rock_melting) {
+        if (param_.bc.melting_law != cf_melting_off) {
             bin.write_cell_array(*var.rock_melt_phi_eq, "rock melt phi_eq");
             bin.write_cell_array(*var.rock_melt_rate, "rock melt rate");
             bin.write_cell_array(*var.rock_melt_depl, "rock melt depletion");
             // Solidified melt waiting to become a marker: persistent state, restored on restart.
-            if (param_.mat.mattype_solidified_melt >= 0)
+            if (param_.bc.melting_law == cf_melting_katz && param_.mat.mattype_solidified_melt >= 0)
                 bin.write_cell_array(*var.rock_solid_acc, "rock solid acc");
         }
         // Fixed-stress lagged trace (control.compaction_fixed_stress): lagged state like compaction --

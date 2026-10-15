@@ -9,9 +9,10 @@
 #include "compaction_flow.hpp"
 #include "melting.hpp"
 
-// Rock melting through the compaction-flow conversion socket (control.has_rock_melting; Stage B of
-// doc/dev/compaction-flow-melting.md): the Katz equilibrium rate, its latent heat, and the
-// marker-carried depletion. The porosity/pf plumbing they feed lives in compaction_flow.cxx.
+// Melting through the compaction-flow conversion socket (fluid_source.melting_law; Stage B of
+// doc/dev/compaction-flow-melting.md): the Katz equilibrium rate (katz),
+// its dispatch, the latent heat, and the Katz marker-carried depletion. The porosity/pf plumbing
+// they feed lives in compaction_flow.cxx.
 
 // Katz rock melting (doc/dev/compaction-flow-melting.md): the RAW non-equilibrium rate
 // Gamma_v = (F_e - m_e)*M/(rho_s*tau) [1/s], the solid volume vacated per unit volume and time (the
@@ -53,7 +54,7 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
     // buffer's own address (25.7 is right).
     const MarkerSet& ms = *var.markersets.front();
     const int_vec& mk = (*var.markers_in_elem)[e];
-    const int mt_fert = param.mat.mattype_partial_melting_mantle;
+    const int mt_fert = param.mat.mattype_meltable;
     const int mt_sol  = param.mat.mattype_solidified_melt;
     const double rho_s = param.mat.rho0[param.mat.mattype_ref], rho_f = cf_rho_f(param);
     const double phi = (*var.porosity)[e];
@@ -112,9 +113,19 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
 }
 
 
-// See compaction_flow.hpp. Runs once per mechanical step right after update_temperature (before the
-// stress update), with var.dt the FULL step, so rate*dt equals the phi increment the subcycle
-// will sum in nsub pieces, to round-off. var.etmp is the element scratch.
+// See compaction_flow.hpp. The per-step cache var.rock_melt_rate feeds the porosity kernel and the legacy
+// pf row; the pair's pf row reads its NMD-smoothed copy var.rock_melt_rate_nmd (same integral).
+double cf_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq, double& depl)
+{
+    return cf_rock_melt_rate(param, var, e, phi_eq, depl);
+}
+
+
+// See compaction_flow.hpp. Element heat density dH = -L*rho_s*Gamma_v*dt , from the cached
+// rate update_porosity integrates later in
+// the step. Runs once per mechanical step right after update_temperature (before the stress
+// update), with var.dt the FULL step, so rate*dt equals the phi increment the subcycle will sum
+// in nsub pieces, to round-off. var.etmp is the element scratch.
 // Non-const locals: gcc 8 rejects const in shared().
 double apply_rock_melt_latent_heat(const Param& param, const Variables& var, double_vec& temperature)
 {
@@ -124,7 +135,7 @@ double apply_rock_melt_latent_heat(const Param& param, const Variables& var, dou
     double_vec& dT = *var.etmp;
     double heat = 0.0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dT, L, rho_s, dt) reduction(+:heat)
+    #pragma omp parallel for default(none) shared(param, var, dT, L, rho_s, dt) reduction(+:heat)
 #endif
     #pragma acc parallel loop gang vector reduction(+:heat) async
     for (int e = 0; e < var.nelem; ++e) {
@@ -163,7 +174,7 @@ void update_rock_melt_depletion(const Param& param, Variables& var)
     const double_vec& phi  = *var.porosity;
     double_vec& acc = *var.rock_solid_acc;
     int_vec& nnew = *var.etmp_int;   // markers to append per element (scratch)
-    int mt_fert = param.mat.mattype_partial_melting_mantle;
+    int mt_fert = param.mat.mattype_meltable;
     int mt_sol  = param.mat.mattype_solidified_melt;
     double D_sol = param.mat.rock_melt_solid_depletion;
     double dt = var.dt;
@@ -179,7 +190,7 @@ void update_rock_melt_depletion(const Param& param, Variables& var)
         const int_vec& mk = mie[e];
         if (mk.empty()) continue;
         // fraction of the PRESENT residue converted; phi < 1 (transport stays below porosity_max < 1,
-        // validated with has_rock_melting; melting below the Katz equilibrium short of the liquidus),
+        // validated under fluid_source.melting_law; melting below the Katz equilibrium short of the liquidus),
         // so the 1e-6 floor only guards the division
         const double dres = dphi / std::max(1.0 - phi[e], 1.0e-6);
         if (dphi > 0.0) {

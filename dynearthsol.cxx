@@ -1258,7 +1258,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.cf_nsolid_markers = static_cast<long>(n);
             }
             // Solidified melt not yet turned into a marker (rock melting): persistent element state.
-            if (param.control.has_rock_melting && param.mat.mattype_solidified_melt >= 0
+            if (param.bc.melting_law == cf_melting_katz && param.mat.mattype_solidified_melt >= 0
                 && bin.has_array("rock solid acc"))
                 bin.read_array(*var.rock_solid_acc, "rock solid acc");
         }
@@ -2104,20 +2104,20 @@ int main(int argc, const char* argv[])
             var.cf_heat_adv   += heat_adv_dt;
         }
 
-        // Rock melting (control.has_rock_melting): the per-step rate cache and its latent heat sit
-        // HERE, between the thermal step and the stress update, so the corrected temperature is
-        // what viscosity and the thermal-stress increment see this step.
-        // The Katz pressure is the reference lithostat refreshed at the top of this
-        // step. The cache is the frozen-rate increment over the full step,
-        // rate*(1 - exp(-dt/tau))*tau/dt, exact for a frozen rate, so tau <= dt cannot overshoot
-        // the equilibrium (the true e-fold of the melt mass fraction is tau*M/rho_f, since m_e
-        // moves rho_f/M per unit vacated volume); update_porosity integrates it in sub-dt pieces,
+        // Melting (fluid_source.melting_law = katz, through cf_melt_rate): the per-step rate cache
+        // and its latent heat sit HERE, between the thermal step and the stress update, so the
+        // corrected temperature is what viscosity and the thermal-stress increment see this step.
+        // The melting pressure (Katz F) is the reference
+        // lithostat refreshed at the top of this step. The cache is the frozen-rate increment over
+        // the full step, rate*(1 - exp(-dt/tau))*tau/dt, exact for a frozen rate, so tau <= dt cannot
+        // overshoot the equilibrium (katz: the true e-fold of the melt mass fraction is tau*M/rho_f,
+        // since m_e moves rho_f/M per unit vacated volume); update_porosity integrates it in sub-dt pieces,
         // compute_dt bounds the same closed-form increment.
-        if (param.control.has_rock_melting) {
+        if (param.bc.melting_law != cf_melting_off) {
             double_vec& rate = *var.rock_melt_rate;
             double_vec& peq  = *var.rock_melt_phi_eq;
-            double tau_m = param.bc.melt_time_in_yr * YEAR2SEC;            // non-const: gcc 8 shared()
-            double tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;          // = tau_m unless set
+            const double tau_m = param.bc.melt_time_in_yr * YEAR2SEC;
+            const double tau_f = param.bc.freeze_time_in_yr * YEAR2SEC;         // = tau_m unless set
             double fm = -std::expm1(-var.dt / tau_m) * tau_m / var.dt;    // -> 1 as dt/tau -> 0
             double ff = -std::expm1(-var.dt / tau_f) * tau_f / var.dt;
             double_vec& depl = *var.rock_melt_depl;
@@ -2126,7 +2126,7 @@ int main(int argc, const char* argv[])
             #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int e = 0; e < var.nelem; ++e) {
-                const double r = cf_rock_melt_rate(param, var, e, peq[e], depl[e]);
+                const double r = cf_melt_rate(param, var, e, peq[e], depl[e]);
                 rate[e] = r * (r > 0.0 ? fm : ff);   // the raw rate already carries the branch's tau
             }
             // Latent heat (fluid_source.latent_heat > 0), debited from the same cached rate the
@@ -2307,7 +2307,7 @@ int main(int argc, const char* argv[])
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
                 // Katz melting: marker depletion / solidified-melt markers from the increment the
                 // porosity update just integrated (var.dt is the full step again here).
-                if (param.control.has_rock_melting)
+                if (param.bc.melting_law == cf_melting_katz)
                     update_rock_melt_depletion(param, var);
                 if (param.sim.has_compaction_probe) {
                     #pragma acc wait   // host CSV writer reads element fields the chain kernels produce

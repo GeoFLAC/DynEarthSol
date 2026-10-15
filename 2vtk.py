@@ -514,7 +514,7 @@ def process_single_frame(args):
             convert_field(des, frame, 'fluid heat advection', fvtu)
         except KeyError:
             pass
-        try:   # control.has_rock_melting only
+        try:   # fluid_source.melting_law only
             convert_field(des, frame, 'rock melt phi_eq', fvtu)
             convert_field(des, frame, 'rock melt rate', fvtu)
             convert_field(des, frame, 'rock melt depletion', fvtu)

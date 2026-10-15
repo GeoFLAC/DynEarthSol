@@ -2822,7 +2822,7 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     int mat_x = extrusive_material(param);
     // Erupted melt solidifies like consolidated melt, so its markers carry the same depletion
     // (rock_melt_solid_depletion, melting.cxx); 0 = fertile when either flag is off.
-    double fmelt_x = (param.control.has_rock_melting && param.mat.rock_melt_depletion)
+    double fmelt_x = (param.bc.melting_law == cf_melting_katz && param.mat.rock_melt_depletion)
                      ? param.mat.rock_melt_solid_depletion : 0.0;
 
     if (extrude) {

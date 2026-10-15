@@ -356,7 +356,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   and a weak zone in the world's faults from it, uniform or, with
   `ic.gwb_fault_is_gaussian`, a Gaussian across each fault; `examples/gwb-*.cfg`
   show all three ([#117]).
-- `control.has_rock_melting`: two-phase runs melt and re-solidify rock by relaxing
+- `fluid_source.melting_law = katz`: compaction-flow runs melt and re-solidify rock by relaxing
   the melt mass fraction toward the Katz et al. (2003) equilibrium at the
   element's solid pressure and temperature (`fluid_source.melt_time_in_yr`,
   `mat.rock_melt_water_wt`, `rock_melt_cpx_modal`). The source is the solid volume

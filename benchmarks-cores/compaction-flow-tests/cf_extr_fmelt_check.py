@@ -1,4 +1,4 @@
-"""Extruded-deposit depletion check (bc.surface_extrusion + control.has_rock_melting): analytic.
+"""Extruded-deposit depletion check (bc.surface_extrusion + fluid_source.melting_law): analytic.
 
 Erupted melt solidifies like consolidated melt, so every marker the deposit seeds (genesis 2,
 mat.mattype_extrusive) must carry mat.rock_melt_solid_depletion EXACTLY -- the value is copied, not

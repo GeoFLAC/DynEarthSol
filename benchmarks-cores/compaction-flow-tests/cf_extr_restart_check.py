@@ -29,7 +29,7 @@ I_CLAMPED, I_PINNED = 6, 7
 I_PLASTIC, I_VOLADV, I_SOURCE = 9, 10, 26
 I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 28, 29, 39
 I_PINNED_TOP = 46
-I_ROCK = 49                   # melt_rock (control.has_rock_melting), appended after n_hg; in the
+I_ROCK = 49                   # melt_rock (fluid_source.melting_law), appended after n_hg; in the
                               # created-melt identity only when heat_rock (index 50) is 0, i.e.
                               # the run was athermal -- otherwise it pays its own latent heat
 I_HEAT_ROCK = 50
