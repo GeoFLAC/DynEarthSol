@@ -2438,14 +2438,16 @@ double compute_dt(const Param& param, Variables& var)
                     }
                     adphi += std::fabs(cf_melt_src(msrc, r2));
                 }
-                const double dphi_cap = param.control.compaction_dphi_frac * param.ic.porosity_blob_background;
+                const double dphi_cap = cf_dphi_cap(param);
                 if (adphi > 0.0)
                     dt_cf_rate = std::min(dt_cf_rate, dphi_cap / adphi);
                 // Melting (cf_melt_rate): evaluated fresh (its pressure is the step-top ref_pressure_e). The
                 // step applies the frozen-rate increment A*(1 - exp(-dt/tau)), A = |rate|*tau, so
-                // the cap is dt <= -tau*ln(1 - cap/A) and none when A <= cap; bounding the raw
-                // rate instead sent dt_cf -> 0 as tau -> 0. Independent of the additive cap
-                // above, so both saturated in one element admit up to 2*cap.
+                // the cap is dt <= -tau*ln(1 - cap/A) and none when A <= cap; a bound on the raw
+                // rate would send dt_cf -> 0 as tau -> 0. Independent of the additive cap
+                // above, so both saturated in one element admit up to 2*cap. Katz takes it as a
+                // substep bound, so at tau <~ dt it shrinks the substeps to ~tau (cf-t0 Katz
+                // cfgs run tau down to 10 yr; doc/dev/compaction-flow-melting.md).
                 if (param.bc.melting_law != cf_melting_off) {
                     double phi_eq, depl;
                     const double r = cf_melt_rate(param, var, e, phi_eq, depl);

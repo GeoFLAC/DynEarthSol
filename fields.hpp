@@ -57,10 +57,17 @@ inline void get_local_shape_fn(const Variables &var, int e,
 }
 #endif
 
+// The base holds its temperature under bc.has_bottom_temperature_bc (at mantle_temperature) or
+// bc.hold_base_temperature (at its initial value); otherwise bc.tbc_z0 decides.
+#pragma acc routine seq
+static inline bool is_held_base_temperature(const Param& param, uint bcflag)
+{
+    return (bcflag & BOUNDZ0) &&
+           (param.bc.has_bottom_temperature_bc || param.bc.hold_base_temperature);
+}
+
 // The temperature field's Dirichlet set, defined ONCE: the sides with bc.tbc_* = 1 (by default
-// the top, at bc.surface_temperature) and the bottom row when it is pinned --
-// bc.has_bottom_temperature_bc, or the legacy vbc_z0 = 1/3 coupling (forced to 0 under the
-// Winkler foundation). A free base is zero-flux and conducts. Every writer of nodal temperature
+// the top, at bc.surface_temperature) and the held base. Every writer of nodal temperature
 // (conduction, the latent-heat projections, the extrusion deposit heat) honours exactly this
 // set, so no correction can move a pinned row or be the only thing moving a free one. The
 // remesh-time bottom reset follows master's rule instead (every base node, remeshing_option 1/13).
@@ -69,15 +76,16 @@ static inline bool is_temperature_dirichlet(const Param& param, uint bcflag)
 {
     for (int i = 0; i < nbdrytypes_hydro; ++i)
         if (param.bc.tbc[i] == 1 && (bcflag & (1u << i))) return true;
-    return (bcflag & BOUNDZ0) &&
-           (param.bc.has_bottom_temperature_bc || param.bc.vbc_z0 == 1 || param.bc.vbc_z0 == 3);
+    return is_held_base_temperature(param, bcflag);
 }
 
-// Volume-weighted projection of an element temperature correction dT_e onto the nodes,
-// skipping is_temperature_dirichlet. Elements with dT_e == 0 contribute nothing, so a
-// correction confined to a few elements leaves the rest of the field untouched.
-void project_elem_dT_to_nodes(const Param& param, const Variables& var,
-                              const double_vec& dT_e, double_vec& temperature);
+// Deposits an element heat density dH [J/m^3] on the nodes, skipping is_temperature_dirichlet:
+// each node takes its 1/N share of every support element's dH*V through its own heat capacity,
+// dT_n = sum dH V / (N tmass_n), so sum_n tmass_n T_n, the energy conduction integrates, gains exactly
+// sum dH V nfree/N. Elements with dH == 0 contribute nothing, so a correction confined to a few
+// elements leaves the rest of the field untouched.
+void project_elem_heat_to_nodes(const Param& param, const Variables& var,
+                                const double_vec& dH, double_vec& temperature);
 
 // The same gradients as rows g[d][j] = dN_j/dx_d, for loops over the dimensions.
 #pragma acc routine seq
@@ -147,6 +155,13 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report);
 double update_temperature(const Param &param, const Variables &var,
     double_vec &temperature, elem_cache& tmp_result,
                           double &heat_adv_dt);
+// The same step without the ledgers.
+inline double update_temperature(const Param &param, const Variables &var,
+                                 double_vec &temperature, elem_cache& tmp_result)
+{
+    double heat_adv_dt = 0;
+    return update_temperature(param, var, temperature, tmp_result, heat_adv_dt);
+}
 // Check shared Dirichlet nodes. Set their temperatures only when a field is supplied.
 void validate_temperature_bcs(const Param &param, const Variables &var, double_vec *temperature = nullptr);
 #pragma acc routine seq

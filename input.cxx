@@ -161,11 +161,11 @@ static void declare_parameters(opt::Registry &cfg,
         ("fluid_source.gaussian_end_in_yr", opt::value<double>(&p.bc.gaussian_end_in_yr)->default_value(1.0e30),
          "Conversion source switches OFF at model time t1 [yr]. Default 1e30 (never).\n")
         ("fluid_source.melt_time_in_yr", opt::value<double>(&p.bc.melt_time_in_yr)->default_value(1.0e4),
-         "fluid_source.melting_law: relaxation time [yr] of melting toward the law's equilibrium (katz: "
-         "Gamma_v = (F - m)*M/(rho_s*tau)), integrated exactly per step "
-         "so tau <= dt is stable (tau -> 0 = equilibrium melting). Size it by the source-strength rule (total "
-         "production a few x the background segregation through-flux at most; 1e6 in the Katz "
-         "tiny pin). The 1e4 default is a Katz placeholder with no derivation.\n")
+         "fluid_source.melting_law: relaxation time [yr] of melting toward the law's equilibrium "
+         "(katz: Gamma_v = (F - m)*M/(rho_s*tau)), integrated "
+         "exactly, so tau <= dt is stable (tau -> 0 = equilibrium melting). Keep total "
+         "production at most a few x the background segregation flux (1e6 in the Katz tiny pin). "
+         "The 1e4 default is a Katz placeholder.\n")
         ("fluid_source.has_freezing", opt::value<bool>(&p.bc.has_freezing)->default_value(true),
          "fluid_source.melting_law: melt freezes (katz: consolidation in subsolidus rock). "
          "no = melting only; fluid_source.freeze_time_in_yr, fluid_source.melt_porosity_floor and "
@@ -187,13 +187,10 @@ static void declare_parameters(opt::Registry &cfg,
          "melting and freezing pass the transport bounds "
          "mat.porosity_min/max. Must be in (melt_porosity_floor, 1]. Default 1 = the law's equilibrium alone.\n")
         ("fluid_source.latent_heat", opt::value<double>(&p.bc.latent_heat)->default_value(4.0e5),
-         "fluid_source.melting_law: latent heat of fusion L [J/kg]. Each step the melted solid mass "
-         "rho0[mattype_ref]*Gamma_v*dt absorbs L (consolidation releases it) as an element temperature "
-         "correction projected volume-weighted onto the nodes, booked in the .compaction heat_rock column "
-         "(== L*rho_s*melt_rock). Melting then cools the source (katz: and lowers phi_eq, the adiabatic "
-         "productivity feedback). Requires has_thermal_diffusion (a heat source). 0 = off, bit-exact. "
-         "Default 4e5 (basaltic melt, "
-         "3-5e5 J/kg).\n");
+         "fluid_source.melting_law: latent heat of fusion L [J/kg]: the melted mass "
+         "rho0[mattype_ref]*Gamma_v*dt absorbs L (freezing releases it) through the nodes' heat "
+         "capacity, booked in .compaction heat_rock (== L*rho_s*led_rock), so melting cools the source. "
+         "Requires has_thermal_diffusion. 0 = off. Default 4e5 (basaltic melt, 3-5e5 J/kg).\n");
     cfg.add_options()
         ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
          "Prefix for the output files")
@@ -1213,14 +1210,12 @@ static void declare_parameters(opt::Registry &cfg,
          "pore_collapse_yield = 0 (echoed at init). Default false (off, bit-exact).\n")
         ("control.compaction_dphi_frac", opt::value<double>(&p.control.compaction_dphi_frac)->default_value(0.0),
          "Porosity-rate adaptive dt (YPW-code rule): cap the per-(sub)step porosity change at "
-         "frac*phi0 by folding dt <= frac*phi0/|div q| into the subcyclable dt_compaction. Prerequisite "
-         "for decompaction_weakening (recommended 0.05). 0 (default) = off, bit-exact.\n")
+         "frac*phi0 by folding dt <= frac*phi0/|div q| into dt_compaction. Required by "
+         "decompaction_weakening (0.05 recommended). 0 (default) = off.\n")
         ("control.compaction_pt_sweeps", opt::value<int>(&p.control.compaction_pt_sweeps)->default_value(1),
-         "Damped fixed-point (pseudo-transient) sweeps of the coupled {darcy flux -> compaction -> "
-         "div q -> pf} sequence per compaction flow (sub)step, iterating from the frozen substep-start pf/P_c so "
-         "the single-pass operator-split lag is closed within the step (prerequisite for the "
-         "viscoelastic effective-pressure pair, Stage 3 of the trace-stabilization PRD). 1 (default) "
-         "= the legacy single pass, bit-exact.\n")
+         "Fixed-point (pseudo-transient) sweeps of the coupled {Darcy flux -> compaction -> div "
+         "q -> pf} sequence per compaction flow (sub)step, iterated from the substep-start pf/P_c to close "
+         "the operator-split lag. compaction_yp_pair needs >= 2. 1 (default) = a single pass.\n")
         ("control.compaction_pt_sweeps_max", opt::value<int>(&p.control.compaction_pt_sweeps_max)->default_value(0),
          "Adaptive PT sweeps: after compaction_pt_sweeps sweeps, keep sweeping while the fixed-point "
          "residual (max of pf and P_s) is >= compaction_pt_tol/4, up to this count, so a stiff split (a "
@@ -1256,6 +1251,7 @@ static void declare_parameters(opt::Registry &cfg,
          "pointwise dt_compaction, unscaled by control.compaction_cfl_factor; the Anderson bound under "
          "control.compaction_pressure_solver = anderson) and nsub <= compaction_substep_max; the DEFAULT is 2000 (validated on the R = 50 chimney series; "
          "clamps dt instead of skipping work, so the cap costs nothing when it never binds). "
+         ""
          "During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
          "frozen (operator splitting; valid when dt_compaction << the solid timescale) and the solid melt "
          "eigenstrain uses the subcycle-time-averaged div(q).\n")
@@ -2474,12 +2470,11 @@ static void declare_parameters(opt::Registry &cfg,
          "carrying rock_melt_solid_depletion. -1 (default) = none: the melt refreezes into the "
          "residue (D decreases). Requires rock_melt_depletion.\n")
         ("mat.rock_melt_solid_depletion", opt::value<double>(&p.mat.rock_melt_solid_depletion)->default_value(-1.0),
-         "fluid_source.melting_law = katz: depletion D given to a solidified-melt marker (and the floor when the "
-         "melt refreezes into the residue); the extruded deposit's markers (bc.surface_extrusion) "
-         "carry it too. Must be < 1. Negative = ENRICHED: its equilibrium is "
-         "F_eff = F*(1 - D), the peridotite solidus with (1 - D)x the productivity above it and nothing "
-         "below it (default -1: 2x; a basalt is ~20x in its 1100-1200 C melting window, so -1 is "
-         "conservative). Depleted residue (D > 0) melts on (F - D)/(1 - D).\n")
+         "fluid_source.melting_law = katz: depletion D of a solidified-melt marker (and the floor "
+         "when melt refreezes into the residue), also given to the extruded deposit's markers. "
+         "Must be < 1. Negative = enriched: equilibrium F*(1 - D), (1 - D)x the peridotite "
+         "productivity above its solidus (default -1: 2x; a basalt is ~20x in its 1100-1200 C "
+         "window). D > 0 melts on (F - D)/(1 - D).\n")
         ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(1.5),
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 1.5 (basaltic melt); liquid water 0.56.\n")
@@ -4789,7 +4784,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "material 0 melts.\n";
                 if ( p.control.compaction_dphi_frac <= 0.0 )
                     std::cerr << "Warning: fluid_source.melting_law without control.compaction_dphi_frac > 0: "
-                              << "the melting rate is NOT folded into the adaptive dt "
+                              << "the melting rate is NOT capped in the adaptive dt "
                               << "(recommended compaction_dphi_frac = 0.05).\n";
             }
             if ( p.bc.melting_law == cf_melting_katz ) {

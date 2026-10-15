@@ -257,16 +257,21 @@ double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double
 #pragma acc routine seq
 double cf_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq, double& depl);
 
+// The compaction_dphi_frac porosity change allowed per (sub)step: frac x the background porosity.
+#pragma acc routine seq
+inline double cf_dphi_cap(const Param& param)
+{
+    return param.control.compaction_dphi_frac * param.ic.porosity_blob_background;
+}
+
 // Marker-carried depletion (mat.rock_melt_depletion), once per step after the porosity update:
 // melting depletes the meltable markers, consolidation appends mat.mattype_solidified_melt markers,
 // counted into var.cf_nsolid_markers (.compaction mk_solid).
 void update_rock_melt_depletion(const Param& param, Variables& var);
 
-// Latent heat of this step's melting (fluid_source.latent_heat): element correction
-// dT_e = -L*rho_s*Gamma_v*dt/(rho c)_mix
-// from the SAME cached rate update_porosity integrates later in the step, projected
-// volume-weighted onto the nodes (project_elem_dT_to_nodes, so a pinned row keeps its value). Returns
-// the heat applied [J], heating positive (melting < 0) -> var.cf_heat_rock / .compaction heat_rock.
+// Latent heat of this step's melting (fluid_source.latent_heat) from the cached rate, deposited on
+// the nodes of temperature. Returns the heat applied [J], heating positive (melting < 0), for
+// var.cf_heat_rock (.compaction heat_rock).
 double apply_rock_melt_latent_heat(const Param& param, const Variables& var, double_vec& temperature);
 
 // r2 = squared distance from the element centroid to s.xc, from the caller (the centroid
@@ -434,7 +439,7 @@ constexpr double CF_AA_DROP  = 1.0e-10;
 // (another count moves the result at round-off). A count, not a size, so the partial sums fit a stack
 // array; 256 leaves >= 4 blocks per thread up to 64 threads (static-schedule imbalance <= one block in 4).
 constexpr int    CF_AA_NBLK  = 256;
-// The Anderson substep bound: the porosity-rate / rock-melt caps, and control.compaction_aa_max_cfl times the
+// The Anderson substep bound: the porosity-rate / Katz melting caps, and control.compaction_aa_max_cfl times the
 // pointwise diffusion bound when that is set (compute_dt's two halves, var.dt_cf_diff/_rate).
 inline double cf_aa_dt_limit(const Param& param, double dt_diff, double dt_rate)
 {
@@ -447,13 +452,6 @@ inline double cf_substep_limit(const Param& param, const Variables& var)
 {
     return (param.control.compaction_pressure_solver == cf_pf_anderson)
          ? cf_aa_dt_limit(param, var.dt_cf_diff, var.dt_cf_rate) : var.dt_cf;
-}
-// Substeps that keep each one 10% under the bound dt_lim: ceil(dt/(0.9 dt_lim)), 1 without a bound.
-inline int cf_substep_need(double dt, double dt_lim)
-{
-    if (!(dt_lim > 0.0 && dt_lim < std::numeric_limits<double>::max())) return 1;
-    const int n = (int) std::ceil(dt / (0.9 * dt_lim));
-    return n < 1 ? 1 : n;
 }
 // The main loop's substep count: cf_substep_need, 1 under control.compaction_substep_max = 1, capped by
 // compaction_substep_max > 1 with the uncapped demand logged (.compaction sol_nsub_demand_fmax) and one warning.

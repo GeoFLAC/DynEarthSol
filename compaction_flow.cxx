@@ -1167,6 +1167,23 @@ static bool cf_anderson_sweeps(const Param& param, const Variables& var)
     return ok;
 }
 
+// Substeps that keep each one 10% under the bound dt_lim: ceil(dt/(0.9 dt_lim)), 1 without a bound.
+static int cf_substep_need(double dt, double dt_lim)
+{
+    if (!(dt_lim > 0.0 && dt_lim < std::numeric_limits<double>::max())) return 1;
+    const double n = std::ceil(dt / (0.9 * dt_lim));
+    // The int conversion is undefined past INT_MAX. Dies even under compaction_substep_max > 1 (chosen: such a
+    // demand is ~1e6x any cap, a configuration error rather than a step to truncate).
+    if (!(n <= std::numeric_limits<int>::max())) {
+        die_error(EXIT_RUNTIME_RESOURCE, "the compaction-flow subcycle needs ", n, " substeps (dt ", dt,
+                  " s against a substep bound of ", dt_lim, " s): check control.compaction_dphi_frac x the background "
+                  "porosity and the pf CFL.");
+    }
+    return n < 1 ? 1 : static_cast<int>(n);
+}
+
+// The main loop's substep count: cf_substep_need, 1 under control.compaction_substep_max = 1, capped by
+// compaction_substep_max > 1.
 int cf_substep_count(const Param& param, Variables& var, double dt, double dt_lim)
 {
     if (param.control.compaction_substep_max == 1)
@@ -1178,8 +1195,8 @@ int cf_substep_count(const Param& param, Variables& var, double dt, double dt_li
     if (param.control.compaction_substep_max > 1 && nsub > param.control.compaction_substep_max) {
         if (!var.cf_nsub_cap_warned) {
             std::cerr << "Warning: compaction_substep_max = " << param.control.compaction_substep_max
-                      << " truncates the pf subcycle (demand " << nsub << " at step " << var.steps
-                      << ") -- the pore-pressure row is integrating above its own bound. Watch the "
+                      << " truncates the compaction-flow subcycle (demand " << nsub << " at step " << var.steps
+                      << ") -- each substep now exceeds its bound (the pf CFL or porosity rate). Watch the "
                       << ".compaction sol_nsub_demand_fmax column; raise control.compaction_substep_max to honor it.\n";
             var.cf_nsub_cap_warned = true;
         }

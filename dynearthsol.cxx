@@ -2302,7 +2302,8 @@ int main(int argc, const char* argv[])
                                                                         *var.cf_dphi_pl_rate));
                 // Substep count from the configured pf solver's bound (cf_substep_limit, compaction_flow.hpp):
                 // the Picard sweeps' pointwise pf CFL, or the Anderson solve's porosity-rate cap.
-                cf_nsub = cf_substep_count(param, var, var.dt, cf_substep_limit(param, var));
+                double dt_sub_lim = cf_substep_limit(param, var);
+                cf_nsub = cf_substep_count(param, var, var.dt, dt_sub_lim);
                 cf_subcycle(param, var, cf_nsub);
                 var.cf_nsub = cf_nsub;   // diagnostics (modelname.compaction)
                 // Katz melting: marker depletion / solidified-melt markers from the increment the

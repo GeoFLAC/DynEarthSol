@@ -931,28 +931,6 @@ static void temperature_step(const Param &param, const Variables &var,
     heat_adv   += p_adv * dt;
 }
 
-void project_elem_dT_to_nodes(const Param& param, const Variables& var,
-                              const double_vec& dT_e, double_vec& temperature)
-{
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, dT_e, temperature)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int n = 0; n < var.nnode; ++n) {
-        if (is_temperature_dirichlet(param, (*var.bcflag)[n])) continue;
-        double wsum = 0.0, dTsum = 0.0;
-        const int nsup = var.support.size(n);
-        const int* sup = var.support.patch(n);
-        for (int i = 0; i < nsup; ++i) {
-            const double w = (*var.volume)[sup[i]];
-            wsum  += w;
-            dTsum += w * dT_e[sup[i]];
-        }
-        if (wsum > 0.0) temperature[n] += dTsum / wsum;
-    }
-}
-
-
 int explicit_substeps(double dt, double limit, const char *message)
 {
     const double count = std::ceil(dt / limit);
@@ -1027,6 +1005,26 @@ double update_temperature(const Param &param, const Variables &var,
 
     return cf_adv ? pe_max : 0.0;
 }
+
+void project_elem_heat_to_nodes(const Param& param, const Variables& var,
+                                const double_vec& dH, double_vec& temperature)
+{
+    // Reads only volumes, dH and tmass, none of which the loop writes (MatProps::rho reads the live
+    // nodal T, so a heat capacity formed here would race with the updates).
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var, dH, temperature)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int n = 0; n < var.nnode; ++n) {
+        if (is_temperature_dirichlet(param, (*var.bcflag)[n])) continue;
+        double heat = 0.0;
+        const int nsup = var.support.size(n);
+        const int* sup = var.support.patch(n);
+        for (int i = 0; i < nsup; ++i) heat += dH[sup[i]] * (*var.volume)[sup[i]];
+        temperature[n] += heat / (NODES_PER_ELEM * (*var.tmass)[n]);
+    }
+}
+
 
 void ShearHeatReport::warn(int step)
 {

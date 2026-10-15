@@ -132,20 +132,20 @@ double apply_rock_melt_latent_heat(const Param& param, const Variables& var, dou
     double L = param.bc.latent_heat;
     double rho_s = param.mat.rho0[param.mat.mattype_ref];
     double dt = var.dt;
-    double_vec& dT = *var.etmp;
+    double_vec& dH = *var.etmp;   // the latent heat as a heat density [J/m^3]
     double heat = 0.0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, dT, L, rho_s, dt) reduction(+:heat)
+    #pragma omp parallel for default(none) shared(param, var, dH, L, rho_s, dt) reduction(+:heat)
 #endif
     #pragma acc parallel loop gang vector reduction(+:heat) async
     for (int e = 0; e < var.nelem; ++e) {
         const double dm = rho_s * (*var.rock_melt_rate)[e] * dt;   // solid mass melted [kg/m^3]
-        dT[e] = -L * dm / var.mat->rhocp_mix(e);
+        dH[e] = -L * dm;
         heat -= L * dm * (*var.volume)[e];
     }
-    // A pinned row's share never
-    // reaches the field (same caveat as heat_adv).
-    project_elem_dT_to_nodes(param, var, dT, temperature);
+    // Under katz a pinned row's share never reaches the field (same caveat as
+    // heat_adv).
+    project_elem_heat_to_nodes(param, var, dH, temperature);
     #pragma acc wait   // the reduction is read on the host
     return heat;
 }
