@@ -529,10 +529,10 @@ void initial_stress_state_1d_load(const Param &param, const Variables &var,
 void initial_compaction_flow_state(const Param &param, const Variables &var,
                              double_vec &fluid_pressure)
 {
-    // Compaction flow (McKenzie compaction) flow IC, Step 1: element-centered pore pressure set to
-    // the hydrostatic profile evaluated at each element centroid, so the segregation flux
-    // (added later) starts ~0. Stored compression-positive: Pf = -rho_f * g * z, with z up
-    // (z < 0 at depth). Mirrors initial_hydrostatic_state but on elements instead of nodes.
+    // Compaction flow (McKenzie compaction) flow IC: element-centered pore pressure set to
+    // the fluid reference column (cf_pf_datum: hung from the surface) at each element centroid,
+    // so the segregation flux starts ~0. Stored compression-positive: surface-hung Pf = -rho_f * g * z, with z up (z < 0 at
+    // depth). Mirrors initial_hydrostatic_state but on elements instead of nodes.
     //
     // ic.pore_pressure_option = 3: start pf at the REFERENCE LITHOSTAT instead -- the McKenzie
     // background attractor (pf_target = P_s with P_c ~ 0), and the REQUIRED IC for

@@ -1144,12 +1144,10 @@ static void declare_parameters(opt::Registry &cfg,
          "slip within one characteristic distance and fractional healing per step.\n"
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
         ("control.compaction_cavitation_finite_strain", opt::value<bool>(&p.control.compaction_cavitation_finite_strain)->default_value(true),
-         "Finite-strain cavitation void (doc/dev/compaction-flow-cavitation.md): an open void gains what the "
-         "solid fraction loses to the element's dilation, (1 - phi - vap)*dvol/(1 + dvol), instead of "
-         "dvol, so the solid fraction follows the kernel's dilation to O(dvol^2) per substep and phi + vap "
-         "stays below 1 (checked: a violation stops the run). Off, the small-strain void can pass 1 (1.98 "
-         "in run-nan-rmf0/rmf0-armC2). Needs mat.cavitation and control.compaction_yp_pair. Default: on in a "
-         "cavitating pair (both on), off elsewhere.\n")
+         "Finite-strain cavitation void (doc/dev/compaction-flow-cavitation.md): an open void gains "
+         "(1 - vap)*dvol/(1 + dvol) per substep instead of dvol, so phi + vap stays below "
+         "1 (a violation stops the run). Requires mat.cavitation and control.compaction_yp_pair. "
+         "Default: on where both are on, off elsewhere.\n")
         ("control.compaction_cavitation_nmd_exclude", opt::value<bool>(&p.control.compaction_cavitation_nmd_exclude)->default_value(true),
          "Voided and dry tension-cutoff elements leave the NMD stress averaging "
          "(doc/dev/compaction-flow-cavitation.md): an element with an open void, or a dry one (melt fraction "
@@ -1205,6 +1203,7 @@ static void declare_parameters(opt::Registry &cfg,
          "(~10 m of spurious subsidence over 216 kyr) -- which is exactly what happens for "
          "fluid_rho0 > rho0, where the surface-hung pin sits above the lithostat and P_y0 floors at 0 "
          "everywhere. "
+         ""
          "CAUTION with has_bulk_yield: a pore_collapse_yield below the band's own P_y0 clamps the "
          "whole surface row onto the compression yield surface -- keep Lambda_Y >= 1 or "
          "pore_collapse_yield = 0 (echoed at init). Default false (off, bit-exact).\n")
@@ -1594,14 +1593,12 @@ static void declare_parameters(opt::Registry &cfg,
          "(node uplift, element correction, marker seeding). Ledger: .compaction led_extruded / "
          "led_deposit. Default off. doc/dev/compaction-flow-boundaries.md\n")
         ("bc.fix_bottom_porosity", opt::value<bool>(&p.bc.fix_bottom_porosity)->default_value(false),
-         "Compaction-flow fixed-porosity RESERVOIR base: if true, (a) pin the bottom-boundary (BOUNDZ0) elements' "
-         "phi to the background phi0 (or the element's material value under ic.porosity_blob_background_mat) "
-         "every step, (b) open the base Darcy BC to a one-way INFLOW valve "
-         "(upward q admitted -- the reservoir feeds the column at the ~q0 rate the local Darcy law carries "
-         "with the pinned phi0 row; downward leakage still clamped to zero). "
-         "The pin alone is NOT a reservoir: with a strict no-flux base the background segregation drains a "
-         "~10*delta_c depletion layer upward from the base. Its free-surface mirror is "
-         "bc.fix_top_porosity. false = sealed no-flux base. Default false.\n")
+         "Compaction-flow fixed-porosity reservoir base: (a) pin the BOUNDZ0 elements' phi to the "
+         "background phi0 (or its material value under ic.porosity_blob_background_mat) every step, "
+         "and (b) open the base to one-way Darcy inflow at the rate the pinned row carries. The "
+         "pin alone is not a reservoir: a no-flux base drains a ~10*delta_c depletion layer. "
+         "Refused under gravity for fluid_rho0 > rho0[mattype_ref], where the influx law drains. "
+         "Default false (sealed no-flux base). Its top mirror is bc.fix_top_porosity.\n")
         ("bc.fix_top_porosity", opt::value<bool>(&p.bc.fix_top_porosity)->default_value(false),
          "Compaction-flow fixed-porosity free-surface band: pin the phi of var.top_elems (the support "
          "of the BOUNDZ1 nodes) to the background phi0 (or its material value) every (sub)step, "
@@ -4262,10 +4259,27 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                                   << "led_pinned_top and st_phi_max.\n";
                 }
             }
-            // A background at or below the percolation threshold does not percolate: k(phi0) = 0,
-            // so the BACKGROUND compaction length delta_c_bg is 0. That is correct physics and a
-            // legitimate setup (melt mobile only where it concentrates), but two consumers need a
-            // finite delta_c_bg and would otherwise degrade SILENTLY.
+            {   // The base and the fluid reference column, both decided by whether the fluid sinks.
+                double_vec rho0_local;
+                get_numbers(vm, "mat.rho0", rho0_local, p.mat.nmat, "mat.num_materials", true);
+                const int mref_b = (p.mat.mattype_ref >= 0 && p.mat.mattype_ref < p.mat.nmat)
+                                 ? p.mat.mattype_ref : 0;
+                const bool sinks = cf_rho_f(p) > rho0_local[mref_b];
+                // Mirrors drho_g_fb < 0 in compute_darcy_flux: the base influx is written after the
+                // inflow valve, so a fluid denser than the matrix would drain through it.
+                if ( p.bc.fix_bottom_porosity && p.control.gravity > 0.0 && sinks ) {
+                    die_error(EXIT_CONFIG_VALUE, "bc.fix_bottom_porosity feeds a buoyant melt from below, "
+                              "but mat.fluid_rho0 = ", cf_rho_f(p), " > rho0[mattype_ref] = ",
+                              rho0_local[mref_b], ": its influx k/eta_f (rho_s - rho_f) g would drain the "
+                              "base unvalved. Set bc.fix_bottom_porosity = no (a sealed no-flux base).");
+                }
+                else if ( sinks && p.control.gravity > 0.0 )
+                    std::cerr << "Warning: mat.fluid_rho0 > rho0[mattype_ref] under gravity hangs the fluid reference "
+                              << "column from the surface, above the lithostat at every depth (hydrostatic pf IC, "
+                              << "free-surface pin and its drained datum, hf cap).\n";
+            }
+            // A background at or below the percolation threshold does not percolate: k(phi0) = 0
+            // and delta_c_bg = 0. A legitimate setup, but two consumers need a finite delta_c_bg.
             if ( phi0 <= cf_phi_c(p) ) {
                 // The solitary-wave seeder samples the profile at xi = distance/delta_c: at delta_c
                 // = 0 the blob collapses to phi0 silently. The Gaussian option takes

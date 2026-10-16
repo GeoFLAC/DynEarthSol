@@ -40,31 +40,25 @@ static void copy_node_field(const Variables& var, const double_vec& src, double_
     for (int n = 0; n < var.nnode; ++n) dst[n] = src[n];
 }
 
-// No-flux (impermeable) boundary condition for a nodal segregation field (segregation velocity or the
-// projected flux): zero the boundary-normal component at domain boundary nodes (axis-aligned
-// faces). Without it the pore fluid is unconstrained at the free surface / side walls, so the
-// lumped nodal projection blows up at corners (huge spurious v_d). No-flux keeps fluid from
-// draining through or piling up at the domain boundary and is stable (unlike a hard pf pin, which
-// caused a surface-corner velocity explosion).
-//
-// The TOP free surface (BOUNDZ1) is a one-way (drainage) valve instead of full no-flux: melt that
-// reaches the surface may escape UPWARD (v_z >= 0; z increases upward in DES), but any DOWNWARD
-// component is clamped to zero so the surface never draws fluid back into the domain. The side
-// walls (BOUNDX*/BOUNDY*) always keep the strict no-flux (zero normal) condition, and so does the
-// base (BOUNDZ0) UNLESS a fixed-porosity reservoir base is active -- the base no-flux clamp is
-// load-bearing numerically (without it the lumped nodal projection blows up at the base/corner
-// nodes). A fixed-porosity reservoir base (fix_bottom_porosity) turns the base into a one-way INFLOW
-// valve (see the BOUNDZ0 branch below): the downward/out-of-domain normal component is zeroed but
-// the upward/into-domain component survives, and via base_inflow this valve is applied to BOTH the
-// projected flux and vel_d. So in the reservoir case v_d is NOT held to 0 at the base -- an upward
-// segregation velocity survives, and the SOLID split vel_s = vel_total - phi*v_d picks up a nonzero
-// base contribution. Separately, that reservoir base also imposes the Darcy-law influx q_bot
-// directly on the FLUX field only (NOT on vel_d) in compute_darcy_flux (see there).
-// Per-node kernel of the nodal projection loops in
-// compute_darcy_flux (which fold the BC into their own parallel region -- the compaction-flow pass is
-// subcycled, so avoiding two extra whole-mesh parallel regions per pass matters).
+// The base (BOUNDZ0) Darcy condition: sealed, or the reservoir's one-way inflow (fix_bottom_porosity).
+enum CfBase { cf_base_sealed, cf_base_inflow };
+
+static CfBase cf_base_mode(const Param& param)
+{
+    return param.bc.fix_bottom_porosity ? cf_base_inflow : cf_base_sealed;
+}
+
+// No-flux BC for a nodal segregation field (the projected flux or vel_d) on the axis-aligned
+// boundary faces: zero the normal component. Without it the lumped nodal projection blows up at
+// the corners (huge spurious v_d). Side walls: strict no-flux. Top (BOUNDZ1): a one-way drainage
+// valve, outflow only (v_z >= 0, z up). Base (BOUNDZ0): strict no-flux, except the reservoir
+// base (fix_bottom_porosity): a one-way INFLOW valve, so an upward v_d survives and
+// vel_s = vel_total - phi*v_d gets a base contribution; compute_darcy_flux also imposes the
+// Darcy influx q_bot on the flux only.
+// Per-node kernel, folded into compute_darcy_flux's projection loops (one parallel region each).
+// A hard pf pin on the boundary instead blows up the surface-corner velocity.
 #pragma acc routine seq
-static inline void darcy_flux_bc_node(uint flag, bool base_inflow, ArrayAccessor v)
+static inline void darcy_flux_bc_node(uint flag, CfBase base, ArrayAccessor v)
 {
     if (!(flag & BOUND_ANY)) return;
     if (flag & (BOUNDX0 | BOUNDX1)) v[0] = 0.0;
@@ -73,7 +67,7 @@ static inline void darcy_flux_bc_node(uint flag, bool base_inflow, ArrayAccessor
 #endif
     // Base: a one-way inflow valve for the reservoir base, strict no-flux otherwise.
     if (flag & BOUNDZ0) {
-        if (!base_inflow || v[NDIMS-1] < 0.0) v[NDIMS-1] = 0.0;
+        if (base != cf_base_inflow || v[NDIMS-1] < 0.0) v[NDIMS-1] = 0.0;
     }
     // Top surface: upward (outflow) only — block any downward (inflow) Darcy component.
     if ((flag & BOUNDZ1) && v[NDIMS-1] < 0.0) v[NDIMS-1] = 0.0;
@@ -239,13 +233,13 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // analytic psi_ref back AT the node coordinate -- exact for the (linear) reference, so only the
     // small residual passes through the non-consistent lumped projection (see (1a)).
     double_vec& psi_n = *var.cf_psi_n;   // per-chain scratch (fully overwritten below)
-    // psi_ref_n = ref_pressure(topo.zeff(node)) + rho_f g z_n is FROZEN within the step (mesh
-    // and topo do not move inside the subcycles) -- read the per-step cache built by
-    // build_cf_psi_ref instead of re-evaluating zeff + ref_pressure per node per chain.
+    // var.surf_ref->pressure(node) is frozen within the step (mesh and surf_ref do not move inside
+    // the subcycles): read the per-step cache var.cf_psi_ref_n (build_cf_psi_ref).
+    CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, psi_e, psi_n, rho_f, g)
+    #pragma omp parallel for default(none) shared(var, psi_e, psi_n, rho_f, g, datum)
     #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
     for (int n = 0; n < var.nnode; ++n) {
         double s = 0.0; int cnt = 0;
         const int nsup = var.support.size(n);
@@ -307,17 +301,27 @@ void compute_darcy_flux(const Param& param, const Variables& var,
 #endif
     }
 
-    // (1) project the element Darcy flux q to nodes (volume-weighted), so its divergence can be
-    // recovered from the linear shape functions (matches the vel_d projection above).
-    // No-flux at domain boundaries (q.n = 0) folded into the same pass (per-node kernel): the pore
-    // fluid neither drains through nor accumulates at the surface / walls during the pf evolution.
-    bool base_inflow = param.bc.fix_bottom_porosity;
+    // (3) ONE fused nodal pass over each node's support: the volume-weighted projection of q (its
+    // divergence then comes from the linear shape functions), the reservoir-base influx override,
+    // and the projection of vel_d = q/phi and of phi_n (the nodal porosity of the vel_s split,
+    // prototype phin). darcy_flux_bc_node folds in the boundary valves. phi_n[n] is read for the
+    // base override BEFORE it is rewritten here: the previous chain's value.
+    //
+    // Reservoir base INFLOW (fix_bottom_porosity): impose the Darcy-law influx
+    //     q_bot = (k(phi)/eta_f) * delta_rho * g        (~q0, since the base row phi is pinned)
+    // on the FLUX field's base nodes -- the 1-D prototype's steady q_bot inflow BC. The base phi
+    // pin alone is no reservoir: under a no-flux base the background segregation drains a depletion
+    // layer upward from the base, and a one-way valve alone under-delivers (one-sided nodal
+    // projection). Imposed on darcy_flux only (div(q) -> porosity/pf), NOT on vel_d, which enters
+    // vel_s = vel_total - phi*v_d (the velocity BCs then hold vel_s).
+    CfBase base = cf_base_mode(param);
+    bool base_inflow = base == cf_base_inflow;
     double drho_g_fb = base_inflow
         ? (param.mat.rho0[param.mat.mattype_ref] - rho_f) * g : 0.0;
     double phi_eps = CF_PHI_EPS;   // hoisted: gcc's default(none) does not predetermine a constexpr global
     #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, darcy_flux, vel_d, q_e, base_inflow, drho_g_fb, perm0, n_perm, phi_c, phi_cd, \
+        shared(var, darcy_flux, vel_d, q_e, base, base_inflow, drho_g_fb, perm0, n_perm, phi_c, phi_cd, \
                eta_f, phi_eps)
     #endif
     #pragma acc parallel loop gang vector async
@@ -342,8 +346,8 @@ void compute_darcy_flux(const Param& param, const Variables& var,
         ArrayAccessor qn = darcy_flux[n];
         for (int d = 0; d < NDIMS; ++d)
             qn[d] = qsum[d] / (*var.volume_n)[n];
-        darcy_flux_bc_node((*var.bcflag)[n], base_inflow, qn);
-        // Reservoir base INFLOW (fix_bottom_porosity) -- see the note below the loop.
+        darcy_flux_bc_node((*var.bcflag)[n], base, qn);
+        // Reservoir base INFLOW (fix_bottom_porosity) -- see the note above the loop.
         if (base_inflow && ((*var.bcflag)[n] & BOUNDZ0)) {
             const double phin = (*var.phi_n)[n];          // pre-update value
             const double eff  = (phin > 0.0) ? phin : 0.0;
@@ -362,7 +366,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
         for (int d = 0; d < NDIMS; ++d)
             vd_node[d] = vd_sum[d] / (*var.volume_n)[n];
         (*var.phi_n)[n] = phi_sum / (*var.volume_n)[n];
-        darcy_flux_bc_node((*var.bcflag)[n], base_inflow, vd_node);
+        darcy_flux_bc_node((*var.bcflag)[n], base, vd_node);
     }
 }
 

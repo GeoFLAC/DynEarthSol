@@ -205,15 +205,25 @@ inline double cf_dc_elem_size(double vol)
 #endif
 }
 
-// FREE-SURFACE BAND, for the pair (control.compaction_yp_pair): the pair owns EVERY element it is armed on,
-// the band included. It historically skipped var.is_top_elem -- the nodal support of every BOUNDZ1
-// node, ~2 element rows -- which left a volumetric leak rate of EXACTLY ZERO one element edge from
-// the interior's r_b = K*dt/((1-phi)*zeta) ~ 0.36/step: measured +1.755e5 Pa coherent offset in
-// P_t - ref_pressure_e and a one-frame dilational blister at 9x the local lithostat that killed a
-// 216-kyr run (2026-07-30, benchmarks-cores/benchmark-evp). Ownership is no longer a per-element
-// question, so the predicate that answered it is gone; what remains per-element is PINNEDNESS (the
-// band's fluid row is the hydrostatic Dirichlet pin, and its solid row relaxes toward the drained
-// datum P_y0 rather than the interior's zero) -- see evolve_pore_pressure and parameters.hpp.
+// The FLUID REFERENCE column (compression-positive pf) at height z: the hydrostatic pf IC, the
+// free-surface pin and the pair band's drained datum, the hf-cap floor, the C3 dilatancy supply level
+// and output's cap twin. One function, so the band pin stays bit-equal to apply_pf_top_bc's. Hung from
+// the surface elev. Build the struct once per caller with cf_datum_setup.
+struct CfDatum {
+    double rho_f_g = 0.0;    // rho_f * gravity
+};
+CfDatum cf_datum_setup(const Param& param, const Variables& var);
+
+#pragma acc routine seq
+inline double cf_pf_datum(const CfDatum& d, double z, double elev)
+{
+    return -d.rho_f_g * (z - elev);
+}
+
+// FREE-SURFACE BAND under the pair (control.compaction_yp_pair): the pair owns every element it is armed on,
+// the band (var.is_top_elem) included. Per element only the pin differs (evolve_pore_pressure):
+// the band's fluid row is the hydrostatic Dirichlet pin, its solid row relaxes toward the drained
+// datum P_y0.
 
 // Prescribed solid<->fluid conversion point source (doc/dev/compaction-flow-melting.md):
 // a Gaussian ball of volumetric conversion rate Gamma_v [1/s] (melting > 0, freezing < 0),
@@ -495,29 +505,10 @@ void adjust_mixture_velocity(const Variables& var, array_t& vel);
 // stored in var.delta_c_bg at init and restart.
 double background_compaction_length(const Param& param);
 
-// The FLUID REFERENCE column (compression-positive pf) at height z. Every site that needs the
-// hydrostatic pore pressure calls this one function, so the sites stay bit-equal. Hung from the
-// surface elev. Build the struct once per caller with cf_datum_setup.
-struct CfDatum {
-    double rho_f_g = 0.0;    // rho_f * gravity
-};
-CfDatum cf_datum_setup(const Param& param, const Variables& var);
-
-#pragma acc routine seq
-inline double cf_pf_datum(const CfDatum& d, double z, double elev)
-{
-    return -d.rho_f_g * (z - elev);
-}
-
-// Compaction-flow boundary conditions, factored out (like apply_vbcs / apply_stress_bcs) so they can be
-// re-applied wherever the fields are rebuilt -- notably AFTER REMESHING, which reconstructs fluid_pressure
-// via SPR and zeroes the nodal segregation fields without re-imposing these conditions.
-//
-// apply_pf_top_bc: Dirichlet pore pressure on the TOP-surface elements only, pinned to the
-//   hydrostatic reference pf = -rho_f*g*z_c. The interior / side walls / base are left unpinned (the
-//   no-flux BC keeps them hydrostatic with zero flux). Called at the end of evolve_pore_pressure.
-// topo_cached: pass the per-step var.surf_topo inside the compaction-flow block (mesh frozen within
-// subcycles); nullptr (post-remesh, stale surf_topo) does a local elev_only build.
+// Dirichlet pf on the TOP-surface elements only, pinned to cf_pf_datum. Call it at the end of
+// evolve_pore_pressure and after remeshing. topo_cached: the rock surface of the per-step
+// var.surf_ref inside the compaction-flow block; nullptr (after a remesh, surf_ref stale)
+// builds a local elev-only one.
 struct SurfaceTopo;
 void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure,
                      const SurfaceTopo* topo_cached = nullptr);
