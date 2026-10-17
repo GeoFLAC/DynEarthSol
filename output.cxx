@@ -424,6 +424,10 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // (/ sol_aa_fallback_fcount = the mean redo count): the solver's work (sol_sweeps_fmax is a max, saturated at
 // control.compaction_aa_maxit by one failed solve). Differences of the var.cf_aa_*_total running totals, which
 // are per process: the first row of a restarted run reads 0, -1, 0.
+// res_cb_rms, st_n_wet = the element-scale pressure checkerboard over the elements
+// at the viscosity floor (computed in write_cf_budget), and the elements over mat.percolation_threshold.
+// res_cb_rms = 0 means no element was checked: none at the floor (a mat.visc_fixed matrix above
+// mat.min_viscosity), or a post-remesh row of a run without melting (ref_pressure_e is 0 until the next step).
 // res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
 // with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
 // CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
@@ -727,6 +731,40 @@ void Output::write_cf_budget(const Variables& var, double dt)
                             - var.cf_melt_extruded;
     const double heat_melt_bnd = cf_rho_f(param) * param.mat.extrusion_latent_heat * melt_bnd;
 
+    // cb_rms: the element-scale pressure checkerboard -- over the elements at the viscosity floor (the warm,
+    // fast-compacting matrix), the rms of P_s/P_ref minus its face neighbours' mean. The pair's patch-smoothed
+    // rows, the NMD stress and the nodal Darcy flux all miss such a pattern, so nothing restores it; in a wet
+    // warm layer it grows until zero-pressure voids collapse the run (control.compaction_checkerboard_warn /
+    // _stop). n_wet: elements over the percolation
+    // threshold. Non-const locals: gcc 8 rejects const in shared().
+    double cb_sum2 = 0.0;
+    long n_cb = 0, n_wet = 0;
+    // The calibration's warm filter (analysis example 363: viscosity < 1.01e14), on runs with
+    // compaction_weakened_viscosity_floor = min_viscosity.
+    // DEV(open, 2026-10-17): the max() of two different floors is unmeasured (commit
+    //   "feat: NMD-smoothed melting source; checkerboard flag; pressure jump").
+    double visc_floor = 1.01 * std::max(param.mat.visc_min, param.control.compaction_weakened_viscosity_floor);
+    double phi_c_wet = cf_phi_c(param);
+    #pragma omp parallel for default(none) shared(var, visc_floor, phi_c_wet) reduction(+:cb_sum2, n_cb, n_wet)
+    for (int e = 0; e < var.nelem; ++e) {
+        if ((*var.porosity)[e] > phi_c_wet) ++n_wet;
+        const double pr = (*var.ref_pressure_e)[e];
+        if ((*var.viscosity)[e] > visc_floor || !(pr > 0.0)) continue;
+        double sum = 0.0;
+        int cnt = 0;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const int n = (*var.cf_face_nb)[e][i];   // < 0: a boundary facet
+            if (n < 0 || !((*var.ref_pressure_e)[n] > 0.0)) continue;
+            sum += -trace((*var.stress)[n]) / NDIMS / (*var.ref_pressure_e)[n];
+            ++cnt;
+        }
+        if (cnt == 0) continue;
+        const double d = -trace((*var.stress)[e]) / NDIMS / pr - sum / cnt;
+        cb_sum2 += d * d;
+        ++n_cb;
+    }
+    cf_cb_rms_ = (n_cb > 0) ? std::sqrt(cb_sum2 / n_cb) : 0.0;
+
     CfRow row;
     cf_int(row, "frame", 6, frame);
     cf_int(row, "step", 10, var.steps);
@@ -786,6 +824,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "sol_aa_solves_fcount", 8, aa_solves);
     cf_real(row, "sol_aa_iters_mean", 10, 4, aa_iters_mean);
     cf_int(row, "sol_aa_fb_substeps_fcount", 8, aa_fb_substeps);
+    cf_real(row, "res_cb_rms", 10, 4, cf_cb_rms_);
+    cf_int(row, "st_n_wet", 8, n_wet);
     row.header += '\n';
     row.line += '\n';
     // The reader below asserts CF_LINE_MAX on every line it parses; this is the write side of the

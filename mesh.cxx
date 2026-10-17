@@ -3625,8 +3625,9 @@ void create_support(Variables& var)
 
 }
 
-// Facet adjacency for control.compaction_facet_gate: for facet i of element e (NODE_OF_FACET[i], the facet
-// opposite node i), the element across it and that element's local index of the same facet.
+// Facet adjacency of a compaction-flow run (control.compaction_facet_gate, the .compaction res_cb_rms): for facet i of element e
+// (NODE_OF_FACET[i], the facet opposite node i), the element across it and that element's local index
+// of the same facet.
 // Boundary facets store -1, top facets -2 - s with s their index in bfacets[iboundz1] (the
 // surfinfo top-facet order). Each element fills its own row: deterministic, no atomics.
 void create_face_neighbors(Variables& var)

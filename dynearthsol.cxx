@@ -200,7 +200,8 @@ void init(const Param& param, Variables& var)
     validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
-    if (param.control.compaction_facet_gate) create_face_neighbors(var);
+    if (param.control.is_compaction_flow())
+        create_face_neighbors(var);
     // create_neighbor(var);
     create_elemmarkers(param, var);
     create_markers(param, var);
@@ -634,7 +635,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
-    if (param.control.compaction_facet_gate) create_face_neighbors(var);
+    if (param.control.is_compaction_flow())
+        create_face_neighbors(var);
     // create_neighbor(var);
     create_elemmarkers(param, var);
 
@@ -1761,6 +1763,26 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
     return min_quality;
 }
 
+// control.compaction_checkerboard_warn / _stop, after an output wrote this step's .compaction row: the element-scale pressure
+// checkerboard (res_cb_rms, output.cxx) warns once past the warning level; past the stop level this frame is the
+// run's last (the manifest says stopped_by = compaction_checkerboard_stop).
+static void check_cf_checkerboard(const Param& param, Variables& var)
+{
+    const double cb = var.output->cf_cb_rms();
+    const double t_kyr = var.time / YEAR2SEC / 1e3;
+    if (param.control.compaction_checkerboard_warn > 0.0 && cb > param.control.compaction_checkerboard_warn && !var.cf_cb_warned) {
+        std::cerr << "Warning: the element-scale pressure checkerboard (.compaction res_cb_rms) is " << cb << " at t = "
+                  << t_kyr << " kyr, above control.compaction_checkerboard_warn = " << param.control.compaction_checkerboard_warn
+                  << ": element-scale pressures are no longer physical (see the parameter's help).\n";
+        var.cf_cb_warned = true;
+    }
+    if (param.control.compaction_checkerboard_stop > 0.0 && cb > param.control.compaction_checkerboard_stop) {
+        std::cerr << "Stopping at t = " << t_kyr << " kyr: res_cb_rms " << cb << " exceeds control.compaction_checkerboard_stop = "
+                  << param.control.compaction_checkerboard_stop << "; this frame is the last.\n";
+        var.cf_cb_stopped = true;
+    }
+}
+
 int main(int argc, const char* argv[])
 {
 #ifdef USEMPI
@@ -2055,8 +2077,10 @@ int main(int argc, const char* argv[])
 
     // A run ends at sim.max_steps or on the first step past sim.max_time_in_yr; with
     // sim.is_waiting_for_full_window, on the first step from there on where a frame may come.
-    // A restart from a run's last frame runs no step.
+    // A restart from a run's last frame runs no step. A checkerboard stop
+    // (control.compaction_checkerboard_stop) ends it at the frame that tripped it.
     const auto continues = [&param]() {
+        if (var.cf_cb_stopped) return false;
         const bool within = var.steps < param.sim.max_steps &&
                             var.time <= param.sim.max_time_in_yr * YEAR2SEC;
         return within || (param.sim.is_waiting_for_full_window && !output_allowed(param, var));
@@ -2134,6 +2158,17 @@ int main(int argc, const char* argv[])
             // to round-off (var.dt is the full step throughout this section).
             if (param.bc.latent_heat > 0.0)
                 var.cf_heat_rock += apply_rock_melt_latent_heat(param, var, *var.temperature);
+            // The pair's pf rows read this copy, smoothed like the dvol they balance (edvoldt). The mesh
+            // does not move before the subcycle, so this is the patch average those rows see.
+            if (param.control.compaction_yp_pair) {
+                double_vec& rate_nmd = *var.rock_melt_rate_nmd;
+                #ifndef ACC
+                #pragma omp parallel for default(none) shared(var, rate, rate_nmd)
+                #endif
+                #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+                for (int e = 0; e < var.nelem; ++e) rate_nmd[e] = rate[e];
+                smooth_elem_field(var, rate_nmd, *var.ntmp, *var.etmp);
+            }
         }
 
         hydraulic_step.begin(param,var);
@@ -2510,6 +2545,7 @@ int main(int argc, const char* argv[])
 
         update_earthquake_tracking(param, var, earthquake);
 
+        const int last_frame_before = var.output->last_frame();
         if (param.control.use_global_velocity_scaling) {
             handle_ats_output(param, var, *var.output, earthquake, next_regular_frame);
         } else {
@@ -2533,12 +2569,17 @@ int main(int argc, const char* argv[])
 
             }
         }
+        // Either output path: a frame written this step has a fresh .compaction row.
+        if (param.control.is_compaction_flow() &&
+            var.output->last_frame() != last_frame_before)
+            check_cf_checkerboard(param, var);
         // The last step's frame, before its remesh, off the schedule: the next regular frame
         // stays due for a restart with larger limits.
         if (!continues() && var.output->last_frame_step() != var.steps)
             var.output->write(var);
 
-        if (var.steps % param.mesh.quality_check_step_interval == 0) {
+        // A checkerboard stop ends the loop at its frame: no remesh (nor its frames) after it.
+        if (!var.cf_cb_stopped && var.steps % param.mesh.quality_check_step_interval == 0) {
             double min_quality = remesh_if_needed(param, var);
 
             if (var.steps >= var.info_display_next_step) {

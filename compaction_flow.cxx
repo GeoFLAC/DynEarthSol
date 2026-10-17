@@ -1688,12 +1688,25 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
     // Rock melting (fluid_source.melting_law) rides the same slot from its own per-step cache.
     bool rock = param.bc.melting_law != cf_melting_off;        // non-const: gcc 8 rejects const in shared()
+    // The pair reads the cache smoothed over the NMD patch, like the other volume terms of its rows: its two
+    // exchange terms sum to exactly -dvol/S_f, so pf is mass balance against edvoldt (a patch average) and
+    // div q (smoothed), and a per-element source excites element-scale pf they cannot balance. The legacy row
+    // keeps the element's rate: its relaxation toward pf_target damps such deviations. This stops melting from
+    // creating the mode; it does not damp one already present (a restart of an older run keeps it).
+    const double_vec& rock_rate = yp_pair ? *var.rock_melt_rate_nmd : *var.rock_melt_rate;
     double src_fac = (msrc.on || rock)
         ? (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
            ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
           / cf_rho_f(param) - 1.0
         : 0.0;
     double phi_st = cf_storage_phi_floor(param, 0.0);   // raw phi unless rock melting; non-const for shared()
+    // Pressure-jump stabilization (control.compaction_pressure_jump_rate): each facet reads its neighbour's increment at the
+    // sweep's incoming pf (Jacobi; exact at convergence) against pf_base, which every pair call passes (the pair
+    // requires compaction_pt_sweeps >= 2); validation adds the Anderson solver, without which the coupling stays
+    // unconverged. Non-const: gcc 8 rejects const in shared().
+    double rate_pj = yp_pair ? param.control.compaction_pressure_jump_rate : 0.0;
+    assert(rate_pj == 0.0 || pf_base);
+    if (rate_pj > 0.0) copy_elem_field(var, fluid_pressure, *var.cf_pj_it);
 
     // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
     //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
@@ -1708,7 +1721,8 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st)
+               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
+               rock_rate, rate_pj)
     #endif
     #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
     for (int e = 0; e < var.nelem; ++e) {
@@ -1729,13 +1743,9 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         if (msrc.on)
             divq -= src_fac * (*var.cf_msrc_e)[e];   // per-step cache
         if (rock)
-            divq -= src_fac * (*var.rock_melt_rate)[e];
-        // Fluid storage is PER-MODE since Stage 2 (cf_storage_pair/_legacy, compaction_flow.hpp):
-        // computed inside each branch below. The fixed-stress stabilizer (legacy-only; the
-        // pair excludes it by validation) adds c/K to the LEGACY storage -- the
-        // element-local Schur-complement approximation that makes the sequential coupling
-        // contractive (see apply_fixed_stress_rate / the Stage-1 PRD); both the diffusion
-        // term and the relaxation tau derive from the same stabilized storage.
+            divq -= src_fac * rock_rate[e];
+        // Fluid storage is per mode (cf_storage_pair / _legacy / _fixed_stress), computed inside
+        // each branch below.
         // pf_base (PT sweeps, control.compaction_pt_sweeps > 1): the update always advances FROM the frozen
         // substep-start pf, so re-sweeping refines the same time step instead of advancing time.
         // pf_it = the PREVIOUS SWEEP's iterate, for the omega damping blend; with pf_base null the
@@ -1981,6 +1991,41 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                        + inv_KSf * (P_e - P_e_old)
                        + s_c_eff * (P_e - P_y);
             }
+            double S_row = S_f;   // the row's implicit storage, which the void below books against
+            if (rate_pj > 0.0 && !pinned_e) {
+                // PRESSURE-JUMP stabilization, RATE form (control.compaction_pressure_jump_rate;
+                // doc/dev/compaction-flow-cavitation.md): S_f*(pf - pf0) + sum_f (W_f/V_e)*((pf - pf0)_e - (x_n - pf0_n)) =
+                // S_f*(row - pf0), the element implicit and its neighbours' increments at the sweep's incoming
+                // iterate x. W_f = M |E_f| h_f^2 tau*_f / d_f, tau* = 9/(32(lambda + 4G)) the elastic compliance,
+                // is the same from both sides of the facet, so at convergence the exchange conserves the mixture
+                // volume -- at a void too, which books against S_row = S_f + sum_f W_f/V_e. It vanishes in a
+                // steady state and drains nothing; a level form (a jump of pf itself) drains sealed
+                // elements and damages the cold lid.
+                const double* shp = &(*var.cf_shpd)[std::size_t(e) * NDIMS * NODES_PER_ELEM];
+                const double h2_e = std::pow((*var.volume)[e], 2.0 / NDIMS);
+                const double t_e = 9.0 / (32.0 * (K_e + 10.0 * var.mat->shearm(e) / 3.0));   // lambda + 4G
+                double rsum = 0.0, rjsum = 0.0;
+                for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                    const int n = (*var.cf_face_nb)[e][i];
+                    if (n < 0 || (*var.is_top_elem)[n]) continue;   // the domain boundary, or the pinned band
+                    double g2 = 0.0, d2 = 0.0;
+                    for (int d = 0; d < NDIMS; ++d) {
+                        const double gd = shp[d * NODES_PER_ELEM + i];
+                        const double dx = (*var.coord_e)[n][d] - (*var.coord_e)[e][d];
+                        g2 += gd * gd;
+                        d2 += dx * dx;
+                    }
+                    const double h2 = 0.5 * (h2_e + std::pow((*var.volume)[n], 2.0 / NDIMS));
+                    const double t_n = 9.0 / (32.0 * (var.mat->bulkm(n) + 10.0 * var.mat->shearm(n) / 3.0));
+                    // W_f/V_e, with |E_f|/V_e = NDIMS*|grad N_i| (the facet opposite node i)
+                    const double w = rate_pj * NDIMS * std::sqrt(g2) * h2 * (2.0 * t_e * t_n / (t_e + t_n))
+                                   / std::sqrt(d2);
+                    rsum += w;
+                    rjsum += w * ((*var.cf_pj_it)[n] - (*pf_base)[n]);
+                }
+                S_row = S_f + rsum;
+                pf_new = (S_f * pf_new + rjsum + rsum * pf0) / S_row;
+            }
             if (dilat) {
                 // NOTE (run-3 Stage-2 reviewer): the v4 cancellation below is derived
                 // against the STANDARD row's coefficients; within one sweep of the
@@ -2035,7 +2080,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                 const double pf_unc = pf_new;
                 const double head = pf_unc - pf_floor;               // >0: fluid above the floor
                 const double vap0 = vap_start[e];
-                double vap = vap0 - S_f * head;                      // void after this substep (fs_form rejected by validation)
+                double vap = vap0 - S_row * head;                    // void after this substep (fs_form rejected by validation)
                 if (vfs && vap0 > 0.0) {
                     // Finite strain: an open void gains what the solid fraction loses to the dilation, (1 - phi
                     // - vap0)*dvol/(1 + dvol), not dvol, so phi + vap < 1 (update_porosity checks). An opening substep
@@ -2043,10 +2088,10 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                     const double corr = dvol * (phi + vap0 + dvol) / (1.0 + dvol);
                     vap -= corr;
                     if (vap > 0.0) pf_new = pf_floor;
-                    else { vap = 0.0; pf_new = pf_unc - (vap0 - corr) / S_f; }
+                    else { vap = 0.0; pf_new = pf_unc - (vap0 - corr) / S_row; }
                 }
                 else if (vap > 0.0) pf_new = pf_floor;               // void open: liquid at vapour pressure
-                else { vap = 0.0; pf_new = pf_unc - vap0 / S_f; }    // void closed: the rest pressurises
+                else { vap = 0.0; pf_new = pf_unc - vap0 / S_row; }  // void closed: the rest pressurises
                 phi_vap[e] = vap;
                 ev_cavit = vap > 0.0;
             }

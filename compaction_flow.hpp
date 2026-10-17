@@ -246,18 +246,8 @@ struct CfMeltSrc {
 };
 CfMeltSrc cf_melt_src_setup(const Param& param, double time);
 
-// Rock melting (fluid_source.melting_law; doc/dev/compaction-flow-melting.md): the
-// non-equilibrium rate Gamma_v = (F_e - m_e)*M/(rho_s*tau) [1/s] -- the SOLID VOLUME vacated per
-// unit volume and time (the socket convention) as the melt mass fraction m_e relaxes toward the
-// Katz (2003) equilibrium F_e of the element's fertile rock at its reference lithostat
-// (var.ref_pressure_e, control.ref_pressure_option) and this step's temperature
-// (melting.hpp; M = mixture mass per volume). Consolidation is Gamma_v < 0 (off with
-// fluid_source.has_freezing = no), only where the fertile rock is subsolidus (F = 0) and only down to
-// fluid_source.melt_porosity_floor (a lid drained to k = 0 is a dead end); melt in transit above the
-// solidus passes. Rides the SAME two-sided socket
-// as the point source above (porosity slot 9 melt_rock + the conjugate pf term). It keeps no
-// lagged state of its own (P is the step-top ref_pressure_e), so compute_dt evaluates it fresh for the
-// compaction_dphi_frac cap while the per-step cache var.rock_melt_rate feeds the pf/porosity kernels.
+// Katz rock melting (fluid_source.melting_law = katz): the socket rate Gamma_v [1/s], the solid volume
+// vacated per unit volume and time; phi_eq (Katz equilibrium porosity) and depl are diagnostics.
 #pragma acc routine seq
 double cf_rock_melt_rate(const Param& param, const Variables& var, int e, double& phi_eq,
                           double& depl);

@@ -123,23 +123,19 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("fluid_source.melting_law", opt::value<std::string>()->default_value("off"),
          "Melting law of the compaction-flow conversion socket (doc/dev/compaction-flow-melting.md): off "
-         "(default) or katz. katz: each step the melt mass fraction relaxes toward the Katz et al. (2003) "
-         "equilibrium F of the element's meltable rock (marker share of mat.mattype_meltable) at its reference "
-         "lithostatic pressure (control.ref_pressure_option: 0 = rho0[mattype_ref] at the reference "
-         "temperature, no thermal expansion; 3 = the linear-geotherm lithostat; the PREM options, kept only "
-         "with num_materials > 1, impose PREM's 1019/2548/2928 kg/m^3 ocean and crust) and temperature; "
-         "dynamic and compaction pressures do not enter, and with has_topo_ref_pressure = no the depth is "
-         "measured from the fixed z = 0 datum. The source is "
-         "the solid volume that vacates, Gamma_v = (F - m)*M/(rho_s*fluid_source.melt_time_in_yr) (M the mixture "
-         "mass per volume). Melting > 0 wherever the rock is below its equilibrium (heating, or "
-         "decompression as the reference depth shrinks); consolidation < 0 only where the fertile rock "
-         "is SUBSOLIDUS (F = 0), down to fluid_source.melt_porosity_floor -- melt in transit above the solidus "
-         "passes. The "
-         "law is two-sided like fluid_source.gaussian_rate (porosity slot melt_rock + the conjugate pf volume "
-         "source), counted in the compaction_dphi_frac dt cap. Requires porosity_evolution_option = 3. "
-         "Replaces control.has_rock_melting (= yes is katz); each shared knob "
-         "mat.rock_melt_X (X = tau_yr, tau_freeze_yr, phi_floor, phi_ceiling, latent_heat, freeze) is now "
-         "fluid_source.X, and mat.mattype_partial_melting_mantle is mat.mattype_meltable.\n")
+         "(default) or katz, at the reference lithostatic pressure of "
+         "control.ref_pressure_option (no dynamic or compaction pressure). katz: the melt mass "
+         "fraction relaxes toward the Katz et al. (2003) equilibrium F of the meltable rock "
+         "(marker share of mat.mattype_meltable), Gamma_v = (F - "
+         "m)*M/(rho_s*fluid_source.melt_time_in_yr), M the mixture mass per volume; only subsolidus rock "
+         "(F = 0) consolidates. The law stays "
+         "within fluid_source.melt_porosity_floor/ceiling, is two-sided like fluid_source.gaussian_rate "
+         "(ledger led_rock), counts in the compaction_dphi_frac cap, and under control.compaction_yp_pair feeds the "
+         "pf rows NMD-smoothed. Requires porosity_evolution_option = 3. "
+         "Migration (DEV, 2026-10-15): control.has_rock_melting = yes is katz; "
+         "mat.mattype_partial_melting_mantle is mat.mattype_meltable (an old key names its "
+         "successor).\n")
+
         ("fluid_source.gaussian_rate", opt::value<double>(&p.bc.gaussian_rate)->default_value(0.0),
          "Prescribed conversion point source, a test harness of the phase-change plumbing "
          "(doc/dev/compaction-flow-melting.md): peak rate Gamma_v [1/s] of a Gaussian ball (melting > "
@@ -855,6 +851,15 @@ static void declare_parameters(opt::Registry &cfg,
          "velocity is tiny, so convection can start. Only with strain_inert > 0; must exceed\n"
          "control.vbc_fallback. dt_elastic uses the same floored velocity; dt_advection and the\n"
          "xReyn cap keep the true one.\n")
+        ("control.compaction_checkerboard_warn", opt::value<double>(&p.control.compaction_checkerboard_warn)->default_value(0.01),
+         "Compaction flow: warn once when the element-scale pressure checkerboard (.compaction\n"
+         "res_cb_rms: over the elements at the viscosity floor, the rms of P_s/P_ref minus its\n"
+         "face neighbours' mean) exceeds this; past it the element-scale pressures are not\n"
+         "physical. A defaulted value is off; set it to arm the warning. 0 = off.\n")
+        ("control.compaction_checkerboard_stop", opt::value<double>(&p.control.compaction_checkerboard_stop)->default_value(0.0),
+         "Compaction flow: end the run cleanly at the first output whose res_cb_rms exceeds this\n"
+         "(the frame is the last; the manifest says stopped_by = compaction_checkerboard_stop; exit 0).\n"
+         "0 = off.\n")
         ("control.dt_collapse_factor", opt::value<double>(&p.control.dt_collapse_factor)->default_value(1e25),
          "Quasi-static strain_inert runs: stop with an error, writing the state, when dt_elastic\n"
          "falls this many times below the smallest dt_elastic of the previous output interval: a\n"
@@ -1181,32 +1186,32 @@ static void declare_parameters(opt::Registry &cfg,
          "compaction_pc_limit_floor), so the viscous compaction resistance survives at the free surface (P_s "
          "-> 0), where the volumetric checkerboard grows. Set ~zeta*div(v_s). Default 0 (off).\n")
         ("control.compaction_yp_pair", opt::value<bool>(&p.control.compaction_yp_pair)->default_value(false),
-         "Yarushina-Podladchikov visco-elastic effective-pressure PAIR (Stage 3 of the trace-"
-         "stabilization PRD): the volumetric constitutive law becomes the antisymmetric-coupled pair "
-         "dP_t = -K*dvol + dP_f - (K*dt/((1-phi)*zeta))*P_e and dP_f = -dt*divq/S_f + "
-         "(dt/(S_f*(1-phi)*zeta))*P_e, solved as a per-element implicit 2x2 each compaction flow (sub)step sweep, "
-         "writing both pf and the stress trace. Elastic mean-stress fossils then decay on the physical "
-         "tau_b = (1-phi)*zeta/K and the matrix truly compacts; the pf_target attractor is replaced by "
-         "the pair's own P_e -> 0 equilibrium. Requires compaction_pt_sweeps >= 2 and rheology_type = maxwell "
-         "or elasto-visco-plastic; "
-         "mutually exclusive with compaction_fixed_stress / compaction_undrained. "
-         "FREE-SURFACE BAND: the pair owns it too -- var.is_top_elem, the nodal support of every "
-         "BOUNDZ1 node (~2 element rows) -- unconditionally, since control.compaction_yp_pair_top was retired. "
-         "Leaving the band out gave it a volumetric leak rate of EXACTLY ZERO one element edge from "
-         "the interior's r_b = K*dt/((1-phi)*zeta) ~ 0.36 per step, measured as a coherent +1.755e5 "
-         "Pa P_t - ref_pressure_e offset and a one-frame dilational blister at 9x the local "
-         "lithostat that killed a 216-kyr run (2026-07-30). On the band the hydrostatic pf pin IS "
-         "the pair's fluid-row DIRICHLET constraint (apply_pf_top_bc is then a no-op) and the solid "
-         "row relaxes toward the DRAINED datum P_y0 = max(0, ref_pressure_e - pf_pin) rather than "
-         "the interior's P_e -> 0, so band and interior have DIFFERENT attractors. At a zero datum "
-         "the band relaxes to hydrostatic total pressure, stops supporting its overburden and creeps "
-         "(~10 m of spurious subsidence over 216 kyr) -- which is exactly what happens for "
-         "fluid_rho0 > rho0, where the surface-hung pin sits above the lithostat and P_y0 floors at 0 "
-         "everywhere. "
-         ""
-         "CAUTION with has_bulk_yield: a pore_collapse_yield below the band's own P_y0 clamps the "
-         "whole surface row onto the compression yield surface -- keep Lambda_Y >= 1 or "
-         "pore_collapse_yield = 0 (echoed at init). Default false (off, bit-exact).\n")
+         "Yarushina-Podladchikov visco-elastic effective-pressure pair (Y&P 2015): the "
+         "volumetric law becomes dP_t = -K*dvol + dP_f - (K*dt/((1-phi)*zeta))*P_e and dP_f = "
+         "-dt*divq/S_f + (dt/(S_f*(1-phi)*zeta))*P_e, per element by backward Euler in each compaction flow "
+         "(sub)step sweep: mean-stress fossils decay on tau_b = (1-phi)*zeta/K and the matrix "
+         "compacts toward P_e -> 0. In the free-surface band (var.is_top_elem) the pf pin is the "
+         "fluid row's Dirichlet constraint and the solid row relaxes toward P_y0 = max(0, "
+         "(1-phi)(ref_pressure_e - pf_pin)), which is 0 for fluid_rho0 > rho0, so the band creeps. "
+         "With has_bulk_yield keep Lambda_Y >= 1 or pore_collapse_yield "
+         "= 0. Requires rheology_type = maxwell or elasto-visco-plastic, compaction_pt_sweeps >= 2 (a "
+         "defaulted value becomes 3), an explicit porosity_min and porosity_max < min(1, "
+         "mat.biot_coeff); excludes compaction_fixed_stress and compaction_undrained. Default false.\n")
+        ("control.compaction_pressure_jump_rate", opt::value<double>(&p.control.compaction_pressure_jump_rate)->default_value(0.0),
+         "Pressure-jump stabilization of the pair's mixture pressure, rate form (M; 0 = off). It "
+         "damps the element-scale modes of the element-constant mixture pressure where the matrix "
+         "is sealed (k = 0) or delta_c is below the element size, which grow into the wet-base "
+         "checkerboard (.compaction res_cb_rms) and voids: the fluid row exchanges volume across every "
+         "interior facet outside the pinned band in proportion to the jump of the substep "
+         "increment pf - pf0, with the shared transmissibility W_f = M |E_f| h_f^2 tau*_f / d_f "
+         "(|E_f| facet length (2D) or area (3D), h_f^2 the mean V^(2/NDIMS), tau*_f the harmonic "
+         "mean of tau* = 9/(32(lambda + 4G)), d_f the centroid distance). This is the P0/TPFA "
+         "increment-jump stabilization (Camargo et al. 2021; their tau* is hexahedral, x3 on "
+         "tets, so one M differs between 2-D and 3-D). It vanishes in a steady state and drains "
+         "nothing. Needs the Anderson pf solver with compaction_aa_maxit high enough that .compaction "
+         "sol_aa_fallback_fcount stays 0 after the first frame (a run that starts with the term "
+         "on falls back once there). Requires compaction_yp_pair, compaction_pair_fs_form = no, "
+         "compaction_pressure_solver = anderson and compaction_aa_maxit >= 2.\n")
         ("control.compaction_dphi_frac", opt::value<double>(&p.control.compaction_dphi_frac)->default_value(0.0),
          "Porosity-rate adaptive dt (YPW-code rule): cap the per-(sub)step porosity change at "
          "frac*phi0 by folding dt <= frac*phi0/|div q| into dt_compaction. Required by "
@@ -2378,15 +2383,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Default 0 (off). Excludes "
          "compaction_yp_pair and compaction_undrained.\n")
         ("control.compaction_pair_fs_form", opt::value<bool>(&p.control.compaction_pair_fs_form)->default_value(false),
-         "STAGING KNOB (run-3 Stage 2): the pair fluid row in its fixed-stress identity form -- "
-         "the SAME physics (exact at sweep convergence; identity max rel err 3.2e-19), with the "
-         "divq denominator stabilized to S_pair + (1+r_b/g)/K so the pf CFL relaxes by "
-         "~1 + 1/(K*S_pair) on the DIFFUSION bound only. Requires compaction_yp_pair. MEASURED (run-3 "
-         "Stage 2): at the production compaction_pt_sweeps = 3 the split is NOT converged (Skempton "
-         "B = 0.72 vs 0.909; pt_resid_pf 0.196) -- size the sweep count to the contraction "
-         "c ~ 1/(1+K*S_pair) (B = 0.90 GREEN at n = 24, phi = 0.2 box); on active cfgs the "
-         "subcycle relief is bounded by the porosity-rate limiter (measured 1.24x, not 41x). "
-         "default no (bit-exact).\n")
+         "The pair's fluid row in its fixed-stress identity form: the same physics at sweep "
+         "convergence, with the divq denominator S_pair + (1+r_b/g)/K, which relaxes the pf "
+         "diffusion CFL by ~1 + 1/(K*S_pair). It contracts by ~1/(1+K*S_pair) per sweep, so size "
+         "compaction_pt_sweeps to that (3 leave it unconverged). Requires compaction_yp_pair; excludes "
+         "mat.cavitation, compaction_pressure_solver = anderson and compaction_pressure_jump_rate. Default no.\n")
         ("mat.has_bulk_yield", opt::value<bool>(&p.mat.has_bulk_yield)->default_value(false),
          "Bulk yield / viscoplastic compaction cap on the Y&P pair (Keller, May & Kaus 2013, "
          "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham-overstress backward "
@@ -3988,6 +3989,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         if ( p.control.dt_collapse_factor != 0 && !(p.control.dt_collapse_factor > 1) )
             die(EXIT_CONFIG_VALUE, "control.dt_collapse_factor must be 0 (off) or > 1.");
+        if ( !(p.control.compaction_checkerboard_warn >= 0) || !(p.control.compaction_checkerboard_stop >= 0) )
+            die(EXIT_CONFIG_VALUE, "control.compaction_checkerboard_warn and control.compaction_checkerboard_stop must be "
+                "0 (off) or > 0.");
+        if ( !p.control.is_compaction_flow() &&
+             p.control.compaction_checkerboard_stop > 0.0 )
+            die(EXIT_CONFIG_VALUE, "control.compaction_checkerboard_stop needs control.porosity_evolution_option = 3: it reads "
+                "the compaction flow .compaction column res_cb_rms.");
+            p.control.compaction_checkerboard_warn = 0.0;
         if ( p.control.strain_inert > 0 && p.control.use_global_velocity_scaling ) {
             std::cerr << "Warning: control.strain_inert is ignored when "
                       << "control.use_global_velocity_scaling is on -- the global-velocity "
@@ -4542,6 +4551,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "compaction_pt_tol > 0, compaction_pair_fs_form = no, and compaction_aa_max_cfl > 0 or compaction_dphi_frac "
                           "> 0.");
             }
+            if ( p.control.compaction_pressure_jump_rate < 0.0
+                 || (p.control.compaction_pressure_jump_rate > 0.0 && (!p.control.compaction_yp_pair || p.control.compaction_pair_fs_form
+                                                            || p.control.compaction_pressure_solver != cf_pf_anderson
+                                                            || p.control.compaction_aa_maxit < 2)) )
+                die(EXIT_CONFIG_VALUE, "control.compaction_pressure_jump_rate must be >= 0, and > 0 requires control.compaction_yp_pair = "
+                    "yes, control.compaction_pair_fs_form = no, control.compaction_pressure_solver = anderson and control.compaction_aa_maxit >= 2 (2000 on "
+                    "a 50-km layer: the term couples each element to its neighbours' increments; fixed sweeps "
+                    "-- also Anderson's fallback -- leave that unconverged).");
             if ( p.control.compaction_cavitation_finite_strain && (!p.mat.cavitation || !p.control.compaction_yp_pair) ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_cavitation_finite_strain requires mat.cavitation "
                           "= yes and control.compaction_yp_pair = yes (the legacy row keeps the small-strain void).");
@@ -5036,6 +5053,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
             else if ( p.control.compaction_cavitation_finite_strain ) orphan = "control.compaction_cavitation_finite_strain";
             else if ( p.control.compaction_cavitation_nmd_exclude ) orphan = "control.compaction_cavitation_nmd_exclude";
+            else if ( p.control.compaction_pressure_jump_rate != 0.0 ) orphan = "control.compaction_pressure_jump_rate";
             else if ( p.mat.damage_strain_scale != 0.0 )     orphan = "mat.damage_strain_scale";
             else if ( p.control.compaction_facet_gate )            orphan = "control.compaction_facet_gate";
             else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";

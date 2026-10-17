@@ -39,6 +39,8 @@ private:
     int step_prev_ = -1;
     // The Anderson running totals at the previous .compaction frame (the aa_* columns are differences).
     int64_t aa_iters_prev_ = 0, aa_solves_prev_ = 0, aa_fb_substeps_prev_ = 0;
+    // The last .compaction row's res_cb_rms, for control.compaction_checkerboard_warn / _stop in the time loop.
+    double cf_cb_rms_ = 0.0;
     int64_t run_time_ns;
 
     // The step of the last frame written, -1 if none.
@@ -104,6 +106,8 @@ public:
     void drop_held_averages() { held_step_ = -1; }
     // The running peak with one more sample folded in, for the manifest's end record.
     double update_peak_rss_gib();
+    // The element-scale pressure checkerboard of the last .compaction row (0 before the first one).
+    double cf_cb_rms() const { return cf_cb_rms_; }
 
 };
 

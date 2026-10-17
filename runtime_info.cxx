@@ -954,8 +954,9 @@ void write_manifest_end(const Param& param, const Manifest& manifest, const Vari
     // cost; then where the time went, each phase as time, count and average.
     Fields end;
     add(end, "end_time", local_now());
-    // Which of the time loop's two exits fired; max_steps when both did.
-    add(end, "stopped_by", var.steps >= param.sim.max_steps ? "max_steps" : "max_time_in_yr");
+    // Which of the time loop's exits fired; max_steps when both step and time did.
+    add(end, "stopped_by", var.cf_cb_stopped ? "compaction_checkerboard_stop"
+                           : var.steps >= param.sim.max_steps ? "max_steps" : "max_time_in_yr");
     add_duration(end, "wall_time", wall_ns * 1e-9);
     add(end, "last_step", std::to_string(var.steps));
     // Below last_step only on a restart, which resumes the step count.

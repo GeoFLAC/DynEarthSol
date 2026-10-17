@@ -33,8 +33,8 @@ I_ROCK = 49                   # melt_rock (fluid_source.melting_law), appended a
                               # created-melt identity only when heat_rock (index 50) is 0, i.e.
                               # the run was athermal -- otherwise it pays its own latent heat
 I_HEAT_ROCK = 50
-NCOL = 59                     # .compaction width (aa_solves, aa_iters_mean, aa_fb_substeps appended after
-                              # n_aa_fallback; indices above unchanged). CAUTION: this
+NCOL = 61                     # .compaction width (cb_rms and n_wet appended after aa_fb_substeps;
+                              # indices above unchanged). CAUTION: this
                               # assert is BLIND to a simultaneous
                               # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
                               # -- the width is unchanged and only the NAMES moved. Check the

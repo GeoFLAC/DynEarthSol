@@ -278,13 +278,11 @@ struct Control {
     double xReyn;         // Reynolds limiter coefficient; 0 = disabled
     double vbc_fallback;  // floor [m/s] on max_vbc_val; keeps the pseudo mass
                           //   bounded when all velocity BCs are zero
-    double strain_inert_vbc_fallback;  // per-step FLOOR [m/s] on the velocity that
-                          //   sets the strain_inert pseudo speed; 0 = disabled.
-                          //   Keeps rho_inert from exploding (freezing the
-                          //   convection bootstrap) when the true velocity is tiny.
-                          //   Scoped to strain_inert; distinct from vbc_fallback
-    double dt_collapse_factor;  // strain_inert runaway guard: die when dt_elastic falls this many
-                          //   times below the previous output interval's minimum; 0 = off
+    double strain_inert_vbc_fallback;  // floor [m/s] on the velocity that sets the strain_inert
+                          //   pseudo speed; 0 = disabled
+    double dt_collapse_factor;  // strain_inert runaway guard (see --help); 0 = off
+    double compaction_checkerboard_warn; // .compaction res_cb_rms above which the run warns once; 0 = off
+    double compaction_checkerboard_stop; // .compaction res_cb_rms above which the run ends at an output; 0 = off
     double dt_fraction;
     double fixed_dt;
     double damping_factor;
@@ -434,6 +432,11 @@ struct Control {
                                     // band's own P_y0 clamps the whole surface row onto the
                                     // compression yield surface -- keep Lambda_Y >= 1 or
                                     // pore_collapse_yield = 0 (checked and echoed at init).
+    double compaction_pressure_jump_rate; // M of the pair's rate-form pressure-jump stabilization (0 = off): the
+                                          // fluid row exchanges volume across every interior facet in proportion to
+                                          // the jump of the increment pf - pf0, weight M x the elastic tau*
+                                          // (evolve_pore_pressure); damps the element-scale mixture-pressure modes
+                                          // nothing else damps in a sealed matrix (doc/dev/compaction-flow-cavitation.md)
     double compaction_dphi_frac;    // porosity-rate cap dt_cf <= frac*phi0/|div q| (YPW-code
                                     // rule; subcycled, so not the mechanical dt); 0 = off
     double compaction_eigenstrain_max; // clamp on the per-step melt-migration eigenstrain |dv_fluid| =
@@ -1737,10 +1740,11 @@ struct Variables {
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
                         // remesh #N continues across a restart
     bool just_remeshed;
+    bool cf_cb_warned = false;    // control.compaction_checkerboard_warn has fired (once per run)
+    bool cf_cb_stopped = false;   // control.compaction_checkerboard_stop: end the time loop after this output
     // Metric-size trigger progress guard (metric_size_trigger, remeshing.cxx): the oversized
-    // count the last FIRED trigger saw (-1 = armed), and whether the suppression warning has
-    // printed for the current episode. Derived state, never checkpointed -- a restart re-arms
-    // the trigger (worth at most one extra remesh).
+    // count of the last fired trigger (-1 = armed) and whether the suppression warning printed
+    // this episode. Not checkpointed: a restart re-arms the trigger.
     int mmg_size_trigger_last_n;
     bool mmg_size_trigger_warned;
     // delta_c budget relaxation (>= 1) from compute_metric_field's element-budget pass, read by
@@ -1814,9 +1818,9 @@ struct Variables {
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()
-    // control.compaction_facet_gate only (rebuilt after create_support): the element across facet i of e
-    // (NODE_OF_FACET[i], opposite node i), -1 on a boundary, -2 - s on top facet s of
-    // bfacets[iboundz1]; and that neighbour's local index of the facet (-1 on boundaries).
+    // Compaction-flow runs (control.compaction_facet_gate, the .compaction res_cb_rms; rebuilt after create_support): the
+    // element across facet i of e (NODE_OF_FACET[i], opposite node i), -1 on a boundary, -2 - s on
+    // top facet s of bfacets[iboundz1]; and that neighbour's local index of the facet (-1 on boundaries).
     conn_t *cf_face_nb = nullptr;
     conn_t *cf_face_loc = nullptr;
     conn_t *neighbor = nullptr; // neighboring elements for each element
@@ -1997,11 +2001,13 @@ struct Variables {
     double_vec *cf_psi_n = nullptr;
     double_vec *cf_psi_e = nullptr;
     // Per-STEP caches of quantities the compaction-flow subcycle freezes (mesh, plstrain, markers, time),
-    // all built at the top of the porosity_evolution_option = 3 block in dynearthsol.cxx and sized 0 when
-    // compaction-flow is off. cf_ten_max stays ZERO unless rheol_type & rh_plastic.
+    // built at the top of the compaction-flow block in dynearthsol.cxx (rock_melt_*: in its
+    // melting section, before the stress update) and sized 0 when compaction-flow is off. cf_ten_max stays
+    // ZERO unless rheol_type & rh_plastic.
     double_vec *cf_ten_max = nullptr;   // MatProps::strength_here tension cutoff
     double_vec *cf_msrc_e = nullptr;    // Gaussian melt point source
     double_vec *rock_melt_rate = nullptr;   // fluid_source.melting_law: Gamma_v [1/s] (cf_melt_rate)
+    double_vec *rock_melt_rate_nmd = nullptr;   // its NMD-smoothed copy, the pair's pf source (sized 0 unless pair + melting)
     double_vec *rock_melt_phi_eq = nullptr; // its equilibrium porosity target (diagnostic, output only)
     double_vec *rock_melt_depl = nullptr;   // element mean marker depletion D (diagnostic, output only)
     double_vec *rock_solid_acc = nullptr;   // solidified melt not yet turned into a marker, as a FRACTION of
@@ -2014,6 +2020,8 @@ struct Variables {
     double_vec *cf_stress_start = nullptr;   // pair: substep-start stress diagonals, NDIMS per element
     double_vec *cf_solid_row = nullptr;      // pair: substep-invariant solid row {P_e, g_eff, P_y, held}/element
                                     // (held: 1 = frame cap hold)
+    double_vec *cf_pj_it = nullptr;          // control.compaction_pressure_jump_rate: the sweep's incoming pf, read for the
+                                    // neighbours' side of each facet (sized 0 when the term is off)
     double_vec *cf_gate_e = nullptr;         // 1 = kept out of the phi-row smoother under control.compaction_facet_gate
                                     // (phi <= phi_c)
     // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff, Stage C3 v2), two fields:

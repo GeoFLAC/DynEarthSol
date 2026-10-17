@@ -152,6 +152,9 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_ten_max   = new double_vec(ecf, 0.0);
     var.cf_msrc_e    = new double_vec(ecf, 0.0);
     var.rock_melt_rate   = new double_vec(ecf, 0.0);
+    // the pair's smoothed copy (dynearthsol.cxx, the melting section)
+    const std::size_t enmd = (param.control.compaction_yp_pair && param.bc.melting_law != cf_melting_off) ? ecf : 0;
+    var.rock_melt_rate_nmd = new double_vec(enmd, 0.0);
     var.rock_melt_phi_eq = new double_vec(ecf, 0.0);
     var.rock_melt_depl   = new double_vec(ecf, 0.0);
     var.rock_solid_acc   = new double_vec(e, 0.0);   // persistent: NN-remapped, not reset here
@@ -166,6 +169,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     // Y&P pair: substep-start stress DIAGONALS (NDIMS per element) for the exact sweep restore.
     var.cf_stress_start = new double_vec(std::size_t(e)*NDIMS, 0.0);
     var.cf_solid_row    = new double_vec(std::size_t(e)*4, 0.0);
+    var.cf_pj_it        = new double_vec(param.control.compaction_pressure_jump_rate > 0.0 ? e : 0, 0.0);
     var.cf_gate_e       = new double_vec(e, 0.0);   // facet-gate phi-row mask
     var.cf_dphi_pl_rate = new double_vec(e, 0.0); // C3 dilatancy demand rate (per-step derived)
     var.cf_dphi_pl_eff  = new double_vec(e, 0.0); // C3 effective rate = demand*g_fill (per-substep)
@@ -349,32 +353,26 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.cf_psi_e, var.nelem, 0.0);
     const std::size_t ecf = param.control.is_compaction_flow()
         ? std::size_t(var.nelem) : 0;
-    delete var.cf_ten_max;
-    var.cf_ten_max = new double_vec(ecf, 0.0);
-    delete var.cf_msrc_e;
-    var.cf_msrc_e = new double_vec(ecf, 0.0);
-    delete var.rock_melt_rate;   var.rock_melt_rate   = new double_vec(ecf, 0.0);
-    delete var.rock_melt_phi_eq; var.rock_melt_phi_eq = new double_vec(ecf, 0.0);
-    delete var.rock_melt_depl;   var.rock_melt_depl   = new double_vec(ecf, 0.0);
+    renew(var.cf_ten_max, ecf, 0.0);
+    renew(var.cf_msrc_e, ecf, 0.0);
+    renew(var.rock_melt_rate, ecf, 0.0);
+    const std::size_t enmd = (param.control.compaction_yp_pair && param.bc.melting_law != cf_melting_off) ? ecf : 0;
+    renew(var.rock_melt_rate_nmd, enmd, 0.0);
+    renew(var.rock_melt_phi_eq, ecf, 0.0);
+    renew(var.rock_melt_depl, ecf, 0.0);
     // var.rock_solid_acc is NOT reallocated here: NN-remapped like cf_phi_vap (persistent state).
-    delete var.cf_divq_raw;  var.cf_divq_raw  = new double_vec(ecf, 0.0);
-    delete var.cf_divq_clip; var.cf_divq_clip = new double_vec(ecf, 0.0);
-    delete var.cf_divq_phi;
-    var.cf_divq_phi = new double_vec(param.control.compaction_facet_gate ? ecf : 0, 0.0);
-    delete var.cf_facet_F;
-    var.cf_facet_F = new double_vec(param.control.compaction_facet_gate ? ecf*NODES_PER_ELEM : 0, 0.0);
-    delete var.cf_ev_flag;   var.cf_ev_flag   = new double_vec(ecf, 0.0);
-    delete var.cf_ev_deps;   var.cf_ev_deps   = new double_vec(ecf, 0.0);
-    delete var.cf_shpd;
-    var.cf_shpd = new double_vec(ecf*NDIMS*NODES_PER_ELEM, 0.0);
-    delete var.cf_q_e;
-    var.cf_q_e = new array_t(var.nelem, 0.0);
-    delete var.cf_stress_start;
-    var.cf_stress_start = new double_vec(std::size_t(var.nelem)*NDIMS, 0.0);
-    delete var.cf_solid_row;
-    var.cf_solid_row = new double_vec(std::size_t(var.nelem)*4, 0.0);
-    delete var.cf_gate_e;
-    var.cf_gate_e = new double_vec(var.nelem, 0.0);
+    renew(var.cf_divq_raw, ecf, 0.0);
+    renew(var.cf_divq_clip, ecf, 0.0);
+    renew(var.cf_divq_phi, param.control.compaction_facet_gate ? ecf : 0, 0.0);
+    renew(var.cf_facet_F, param.control.compaction_facet_gate ? ecf*NODES_PER_ELEM : 0, 0.0);
+    renew(var.cf_ev_flag, ecf, 0.0);
+    renew(var.cf_ev_deps, ecf, 0.0);
+    renew(var.cf_shpd, ecf*NDIMS*NODES_PER_ELEM, 0.0);
+    renew(var.cf_q_e, var.nelem, 0.0);
+    renew(var.cf_stress_start, std::size_t(var.nelem)*NDIMS, 0.0);
+    renew(var.cf_solid_row, std::size_t(var.nelem)*4, 0.0);
+    renew(var.cf_pj_it, param.control.compaction_pressure_jump_rate > 0.0 ? var.nelem : 0, 0.0);
+    renew(var.cf_gate_e, var.nelem, 0.0);
     delete var.cf_dphi_pl_rate;
     var.cf_dphi_pl_rate = new double_vec(var.nelem, 0.0);
     delete var.cf_dphi_pl_eff;

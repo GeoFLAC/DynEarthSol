@@ -76,7 +76,7 @@ The record is written with the first frame, together with the first `.info` row.
 When the time loop ends, `[runtime.end]` closes the record. A record without it died, was killed,
 or is still running.
 
-Its first three fields are `end_time`, `stopped_by` (`max_steps` or `max_time_in_yr`) and
+Its first three fields are `end_time`, `stopped_by` (`max_steps`, `max_time_in_yr` or `compaction_checkerboard_stop`) and
 `wall_time`, so this shows how every run of a sweep ended and how long it took:
 
 ```bash
