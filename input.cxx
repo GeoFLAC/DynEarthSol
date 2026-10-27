@@ -1241,24 +1241,16 @@ static void declare_parameters(opt::Registry &cfg,
          "the solid strain increment in update_stress. Bounds boundary div(q) spikes so they cannot inject "
          "a runaway volumetric strain. Default 1e-3.\n")
         ("control.compaction_substep_max", opt::value<int>(&p.control.compaction_substep_max)->default_value(2000),
-         "Compaction flow SUBCYCLING: pore-pressure/porosity subcycles per mechanical step. "
-         "0 = UNCAPPED auto: the pf-diffusion CFL (dt_compaction) never clamps the GLOBAL dt -- the global "
-         "dt is set by the other limiters (Maxwell/elastic/advection/diffusion) and the compaction-flow system "
-         "subcycles nsub = ceil(dt/(0.9*dt_compaction)) times, i.e. the count adapts each step to the ratio "
-         "of the mechanical dt to the pf CFL. The total number of pf substeps over a run is fixed by "
-         "dt_compaction alone, so auto costs no more compaction-flow work than any cap -- it only removes redundant "
-         "mechanical steps. WARNING: uncapped auto is a PROVEN detonator at extreme ratios "
-         "(R = 50 chimney, 2026-07-29: ~42,000 substeps/step at startup -> NaN at step 10 -- the "
-         "frozen-solid operator splitting breaks long before that). "
-         "1 = legacy behavior, dt_compaction clamps the global dt (no subcycling). "
-         ">1 = auto with a CAP: the global dt may grow only up to compaction_substep_max*dt_compaction (the "
-         "pointwise dt_compaction, unscaled by control.compaction_cfl_factor; the Anderson bound under "
-         "control.compaction_pressure_solver = anderson) and nsub <= compaction_substep_max; the DEFAULT is 2000 (validated on the R = 50 chimney series; "
-         "clamps dt instead of skipping work, so the cap costs nothing when it never binds). "
-         ""
-         "During the subcycles the solid state (stress, edvoldt, viscosity, mesh) is "
-         "frozen (operator splitting; valid when dt_compaction << the solid timescale) and the solid melt "
-         "eigenstrain uses the subcycle-time-averaged div(q).\n")
+         "Compaction-flow subcycling: pf/porosity subcycles per mechanical step, the solid state "
+         "frozen (valid when dt_compaction << the solid time scale). 0 = uncapped: dt_compaction never clamps "
+         "the global dt and nsub = ceil(dt/(0.9*dt_compaction)); at extreme ratios this blows up. 1 = "
+         "no subcycling: dt_compaction clamps dt. > 1 = capped: dt <= compaction_substep_max*dt_compaction (the "
+         "pointwise bound, unscaled by compaction_cfl_factor; the Anderson bound under compaction_pressure_solver = "
+         "anderson) and nsub <= compaction_substep_max. "
+         "Default 2000 (the R = 50 chimney series). Must be >= 0. DEV(tried, "
+         "2026-07-29): 0 on the R = 50 chimney took ~42 000 substeps per step and hit NaN at step "
+         "10. DEV(provisional, 2026-07-29): 2000 rests on that series only (doc/dev/compaction-flow.md, "
+         "substep-uncapped). Migration (DEV, 2026-07-29): the default was 0.\n")
         ("control.compaction_cfl_factor", opt::value<double>(&p.control.compaction_cfl_factor)->default_value(1.0),
          "Multiplier on the pointwise pf-diffusion bound 0.5*h^2/D_h in dt_compaction: it changes only "
          "the subcycle count, not the compaction_substep_max ceiling or the compaction_dphi_frac caps. The "
@@ -2390,15 +2382,14 @@ static void declare_parameters(opt::Registry &cfg,
          "mat.cavitation, compaction_pressure_solver = anderson and compaction_pressure_jump_rate. Default no.\n")
         ("mat.has_bulk_yield", opt::value<bool>(&p.mat.has_bulk_yield)->default_value(false),
          "Bulk yield / viscoplastic compaction cap on the Y&P pair (Keller, May & Kaus 2013, "
-         "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham-overstress backward "
-         "Euler: when the pair's trial P_e leaves [tau_II - sigma_T, Y_c], only the excess over "
-         "the yield stress P_y drives the volumetric flow and the conjugate fluid exchange "
-         "(P_e = (X + r_b*P_y)/(1+r_b), dP_f += s_c*(P_e - P_y); equilibrium P_e -> P_y on the "
-         "physical tau_b). sigma_T = the element tensile strength ten_max from plastic_props "
-         "(the SAME threshold as tensile plastic yield); Y_c = pore_collapse_yield. The tensile "
-         "branch is Keller's dyking criterion = the mass-consistent hydrofracture; it supersedes "
-         "the legacy pf cap on pair elements. Requires compaction_yp_pair and rheology_type = "
-         "elasto-visco-plastic. Default false (off, bit-exact).\n")
+         "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham overstress: when the trial P_e "
+         "leaves [(1-phi)(tau_II - sigma_T), Y_c], only the excess over the yield stress drives "
+         "compaction and the fluid exchange; sigma_T = ten_max (tensile plastic yield), Y_c = "
+         "pore_collapse_yield. The tensile branch is Keller's dyking criterion and replaces the pf "
+         "cap on pair elements. It does not damp the wet-base checkerboard, which keeps P_e ~ 0. "
+         "Requires compaction_yp_pair and "
+         "rheology_type = elasto-visco-plastic. Default: on in such a pair, off elsewhere; an "
+         "explicit value is honoured.\n")
         ("mat.pore_collapse_yield", opt::value<double>(&p.mat.pore_collapse_yield)->default_value(0.0),
          "Compression-side bulk yield Y_c [Pa] (pore-collapse cap) for has_bulk_yield: P_e above "
          "Y_c is clipped and routed to plastic compaction (porosity destroyed). 0 (default) = no "
@@ -4124,6 +4115,17 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             std::cerr << "Warning: control.compaction_cavitation_finite_strain with mixed stress but without "
                       << "control.compaction_cavitation_nmd_exclude ran away 57 kyr before the run with neither "
                       << "(rm-evp-f0, rmf0-s2g2).\n";
+        // Bulk yield defaults to on in an elasto-visco-plastic pair (why: the help); rheol_type is parsed later, so
+        // read the string.
+        if ( vm.defaulted("mat.has_bulk_yield") ) {
+            p.mat.has_bulk_yield = p.control.is_compaction_flow()
+                                   && p.control.compaction_yp_pair
+                                   && vm.str("mat.rheology_type") == "elasto-visco-plastic";
+            if ( p.mat.has_bulk_yield )
+                std::cerr << "Note: mat.has_bulk_yield is on by default (an elasto-visco-plastic pair). Runs of "
+                          << "this cfg on binaries from before the default changed used the legacy pf clip: set "
+                          << "it to no to reproduce them.\n";
+        }
 
         {
             const std::string str = vm.str("control.compaction_pressure_solver");

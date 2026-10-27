@@ -385,6 +385,8 @@ cf-t0-run:
 	cd .. && DES_MODEL_PATH=benchmarks-cores/linear-geotherm-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/linear_geotherm_check.py
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-visco-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-viscous-limit-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-viscous-limit-capped-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-noflow.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-noflow-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_noflow_check.py

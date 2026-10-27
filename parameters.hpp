@@ -451,74 +451,18 @@ struct Control {
     int    compaction_pressure_solver; // control.compaction_pressure_solver: cf_pf_picard (default) or cf_pf_anderson
     double compaction_aa_max_cfl;   // anderson: cap the BE substep at this multiple of 0.5*h^2/D_h (0 = none)
     int    compaction_aa_maxit;     // anderson: iterations before the substep is redone by the Picard path
-    bool   compaction_ps_from_ref;         // source of the solid pressure P_s the FLUID coupling reads (pf_target,
-                                    // P_c clamp, hydrofracture cap): true = the K-free analytic reference
-                                    // lithostat var.ref_pressure_e; false = the live element stress trace
-                                    // -trace(stress)/NDIMS (arms the dt_cf_pe clamp in compute_dt).
-                                    // DERIVED since 2026-07-29 (retirement audit): = !compaction_yp_pair, set in
-                                    // input.cxx -- no cfg control (the deprecated option is a no-op stub).
-                                    // Bit-exact for every validated cfg family; A/B on the one changing
-                                    // family (archived viscous-trace): analysis script 44.
+    bool   compaction_ps_from_ref;         // P_s of the fluid coupling: true = var.ref_pressure_e,
+                                    // false = live -trace(stress)/NDIMS; = !compaction_yp_pair (input.cxx)
     bool   compaction_divq_smooth;         // NMD-smooth div(q) each pass; always true (retired option)
-    double compaction_fixed_stress;        // FIXED-STRESS split coupling (Stage-1 of the trace-stabilization
-                                    // PRD, doc/dev/compaction-flow-yp-pair.md). c > 0 turns on
-                                    // (a) the stabilized storage S_eff = S_f + c*alpha^2/K in the pf
-                                    //     mass balance (evolve_pore_pressure diffusion + relaxation tau,
-                                    //     and the dt_cf CFL), and
-                                    // (b) the RATE-form dynamic coupling: once per mechanical step
-                                    //     dpf = (alpha/(K*S_eff)) * (P_s_trace - ps_old)  (alpha = 1),
-                                    //     ps_old = lagged element trace (var.cf_ps_old).
-                                    // The fluid never reads the stress-trace LEVEL (the static datum
-                                    // stays on the ref-state plumbing / pf_target attractor), only its
-                                    // RATE -- standing elastic imprints (dP_s/dt = 0) are invisible, and
-                                    // the split is the unconditionally contractive fixed-stress scheme
-                                    // (Kim, Tchelepi & Juanes 2011, Comput. Methods Appl. Mech. Eng.
-                                    // 200:1591-1606; Mikelic & Wheeler 2013, Comput. Geosci.
-                                    // 17:455-461): lambda =
-                                    // (1-g/2)/(1+g/2) at all q and dt. c is the stabilizer multiplier
-                                    // L = c*alpha^2/K; the contraction window is c >= 0.5, physical
-                                    // choice c = 1 (recommended). 0 (default) = off, bit-exact.
-    bool   compaction_undrained;           // UNDRAINED split (Stage-2 of the trace-stabilization PRD; the
-                                    // explicit-FLAC architecture -- Itasca FLAC3D theory docs,
-                                    // fluid-mechanical interaction; B-stability: Kim, Tchelepi &
-                                    // Juanes 2011, Comput. Methods Appl. Mech. Eng. 200:2094-2116):
-                                    // (a) pf co-updates with the mechanical volumetric strain once per
-                                    //     step, dpf = -alpha*M*edvoldt*dt (M = 1/S_f = Biot modulus,
-                                    //     alpha = 1): squeezing the frame pressurizes the pore fluid
-                                    //     at the full undrained transfer, and
-                                    // (b) the quasi-static pseudo-mass is built from the UNDRAINED
-                                    //     modulus K_u = K + alpha^2*M instead of K (FLAC's apparent-
-                                    //     modulus rule), so the explicit mechanics stays CFL-stable
-                                    //     against the stiffened volumetric response.
-                                    // Alternative canonical split to compaction_fixed_stress (both transfer
-                                    // the mechanical strain into pf -- enabling both double-counts;
-                                    // input.cxx enforces exclusivity). The flow substep keeps the
-                                    // plain storage S_f. default false (off, bit-exact).
-    bool   compaction_pair_fs_form;        // STAGING KNOB (run-3 Stage 2): the pair fluid row in its
-                                    // FIXED-STRESS identity form -- algebraically the SAME row
-                                    // (verified identity, max rel err 3.2e-19 over 2000 states):
-                                    //   (S_f + a)(pf-pf0) = -dt*divq + a*(P_t - P_t0)
-                                    //                       + (r_b/(g*K))(P_e_old - P_y),
-                                    //   a = (1 + r_b/g)/K,
-                                    // with P_t's pf taken from the PREVIOUS sweep iterate (exact
-                                    // at sweep convergence; a classical fixed-stress split
-                                    // between sweeps, stabilizer a -> Mikelic-Wheeler alpha^2/K
-                                    // at r_b -> 0). The divq denominator becomes S_pair + a, so
-                                    // the pf CFL relaxes by ~1 + 1/(K*S_pair) (41x at phi=0.01)
-                                    // -- the Stage-2 subcycle-tax candidate. The paired dt_cf
-                                    // bound switches WITH this knob (CFL-pairing rule).
-                                    // RUN-3 STAGE-2 MEASURED VERDICT: production adoption at
-                                    // n = 3 REFUTED by two instruments (Skempton B = 0.7216 on
-                                    // T-A vs the 0.909 target; pt_resid_pf = 0.196 on the
-                                    // kitchen pin) -- the split's per-sweep contraction is
-                                    // c ~ 1/(1 + K*S_pair) (0.909 at the T-A point). Viable at
-                                    // sweep counts sized to c: n = 24 reads B = 0.9036 (GREEN).
-                                    // On active cfgs the subcycle relief is bounded by the
-                                    // OTHER dt_cf limiters (porosity-rate): measured 1.24x on
-                                    // the kitchen pin, not the 41x diffusion-only headline.
-                                    // The Tier-1 rule-out's iteration-cost arithmetic stays
-                                    // retracted (run-3 review section 3); its DIRECTION was
-                                    // right. default false (off, bit-exact).
+    double compaction_fixed_stress;        // fixed-stress split multiplier c (L = c*alpha^2/K, 0 = off);
+                                    // the rate coupling reads var.cf_ps_old
+    bool   compaction_undrained;           // undrained split: pf co-updates with edvoldt; the pseudo-mass
+                                    // uses K_u = K + alpha^2*M (FLAC's apparent-modulus rule)
+    bool   compaction_pair_fs_form;        // the pair fluid row in fixed-stress identity form, the same
+                                    // row at sweep convergence (evolve_pore_pressure)
+                                    // DEV(tried, 2026-08-10): at compaction_pt_sweeps = 3 it failed the
+                                    //   Skempton check, B = 0.72 vs 0.909; n = 24 passed
+                                    //   (doc/dev/compaction-flow.md, pair-fs-form).
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -1047,63 +991,15 @@ struct Mat {
     double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
     double porosity_min;            // porosity lower clamp for the evolution update
     double porosity_max;            // porosity upper clamp for the evolution update
-    bool   has_bulk_yield;          // BULK YIELD / viscoplastic compaction cap on the Y&P pair
-                                    // (Keller, May & Kaus 2013, GJI 195:1406, Eqs. 37-43; Stage C1 of
-                                    // doc/dev/compaction-flow-yp-pair.md), implemented as the Bingham-
-                                    // OVERSTRESS backward Euler: when the pair's trial P_e leaves
-                                    // [tau_II - sigma_T, Y_c], only the EXCESS over the yield stress
-                                    // P_y drives the volumetric viscous flow and the conjugate fluid
-                                    // exchange --
-                                    //   P_e = (X + r_b*P_y)/(1 + r_b),  dP_f += s_c*(P_e - P_y)
-                                    // (equilibrium moves from P_e -> 0 to P_e -> P_y on the physical
-                                    // tau_b; continuous at the yield surface; both conjugate terms
-                                    // switch together). sigma_T = the element tensile strength
-                                    // ten_max from MatProps::plastic_props (plastic-strain-weakened,
-                                    // the SAME threshold as tensile plastic yield); Y_c =
-                                    // pore_collapse_yield. The tensile branch is Keller's dyking
-                                    // criterion = the mass-consistent hydrofracture: pf rises toward
-                                    // P_t - P_y and the fracture porosity arrives via div q
-                                    // (conserved transport). Supersedes the legacy pf cap on pair
-                                    // elements (it would re-clip pf after the P_t writeback and
-                                    // desynchronize the pair). NEGATIVE RESULT (2026-07-28, do not
-                                    // retry): hard-projecting P_e and dumping the residual into
-                                    // porosity + an in-step pf suction -dphi_pl/S_f detonates in
-                                    // ~500 yr -- the 1/S_f storage amplifier turns the routed
-                                    // residual into a supercritical grid-scale pf/P_t shock (loop
-                                    // gain (1+r_b)(1-phi)/(S_f*K) ~ 50). Requires compaction_yp_pair +
-                                    // rheology elasto-visco-plastic. default false (off, bit-exact).
-    double pore_collapse_yield;     // compression-side bulk yield Y_c [Pa] (pore collapse) for
-                                    // has_bulk_yield: P_e above Y_c is clipped and routed to plastic
-                                    // COMPACTION (porosity destroyed). 0 (default) = no compression
-                                    // cap (tensile/dyking branch only).
-    double_vec frame_yield;         // per-material FRAME compaction yield Y_frame [Pa]
-                                    // (doc/dev/compaction-flow-yp-pair.md, Perzyna cap after Jacquey
-                                    // & Cacace 2020b): the pair's viscous compaction and its
-                                    // conjugate fluid exchange run only on the excess <P_e - Y_frame>;
-                                    // below it the element is poroelastic and HOLDS its drained
-                                    // effective pressure. 0 (default) = McKenzie (P_e -> 0 at rest).
-                                    // Pair only; Y_c must be >= max Y_frame when armed.
-    double decompaction_weakening;  // DECOMPACTION WEAKENING factor R (Rass, Duretz & Podladchikov
-                                    // 2019, GJI 218:1591, Eq. 8; Stage C2 of
-                                    // doc/dev/compaction-flow-yp-pair.md) -- the channeling driver:
-                                    //   zeta_eff = zeta * [1 + (1/2)(1/R - 1)(1 + tanh(-P_e/lam))]
-                                    // the pair's compaction viscosity collapses by 1/R where the
-                                    // matrix DECOMPACTS (P_e < -lam), asymmetric to compaction.
-                                    // zeta_eff(P_e) makes the pair's closed form a scalar nonlinear
-                                    // equation per element -- solved EXACTLY (bracketed Newton,
-                                    // unique root: the sigmoid keeps f' >= 1) inside every sweep;
-                                    // NEVER lagged one sweep behind (lag gain ~ ln(R)/2 gives a
-                                    // bounded pf 2-cycle for R > ~40 -- PRD stability analysis).
-                                    // RESOLUTION LAW: channels live on delta_eff = delta_c/sqrt(R);
-                                    // >= 8 elements per local delta_c required or channels are
-                                    // mesh-pinned (R_max = (delta_c/(4h))^2; watch the dc_h_min
-                                    // column in modelname.compaction). Requires compaction_yp_pair and the
-                                    // compaction_dphi_frac adaptive dt. 1 (default) = off, bit-exact.
-    double decompaction_weakening_width; // regularization width lam of the zeta_eff sigmoid, as a
-                                         // FRACTION of p* = (rho_s - rho_f)*g*delta_c_bg (Rass reference
-                                         // value 0.01; >= ~0.03 at marginal resolution -- the smooth
-                                         // switch IS the regularization, never a Heaviside).
-                                         // Default 0.03.
+    bool   has_bulk_yield;          // bulk yield on the pair, Bingham-overstress backward Euler
+                                    // (Keller et al. 2013, GJI 195:1406, Eqs. 37-43); a defaulted
+                                    // flag is resolved in validate_parameters
+    double pore_collapse_yield;     // compression bulk yield Y_c [Pa] (pore collapse); 0 = no cap
+    double_vec frame_yield;         // per-material frame compaction yield Y_frame [Pa]
+                                    // (doc/dev/compaction-flow-yp-pair.md); 0 = McKenzie
+    double decompaction_weakening;  // decompaction weakening factor R (Rass et al. 2019, Eq. 8);
+                                    // 1 = off. The solve: decomp_pe_solve (compaction_flow.cxx)
+    double decompaction_weakening_width; // zeta_eff sigmoid width lam / ((rho_s - rho_f)*g*delta_c_bg)
     double dilatancy_porosity_coeff;         // PLASTIC DILATANCY porosity source D (Hegyi et al. 2026,
                                     // Seismica 5(1), Eq. 4; Stage C3 of the channeling PRD):
                                     // shear-yielding elements create pore space at
@@ -1778,7 +1674,7 @@ struct Variables {
     double compensation_pressure;
     double bottom_temperature;
     double delta_c_bg;   // background McKenzie compaction length [m] (compaction flow); set at init/restart,
-                         // sizes the near-surface phi relaxation band (10*delta_c_bg)
+                         // scales the decompaction sigmoid width and the bulk-yield Lambda_Y check
 
     // These 5 arrays are allocated by external library
     array_t *coord = nullptr;
@@ -1862,7 +1758,6 @@ struct Variables {
     // init_elem_size_n must rescale it, as restore_side_fields does.
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
-    // Porosity (per element): porosity = phi in [0,1].
 
     // Compaction flow (McKenzie compaction) flow, control.porosity_evolution_option = 3.
     // Element fluid pressure [Pa] (frame field "fluid pressure"), compression-positive
@@ -2141,7 +2036,6 @@ struct Variables {
     double_vec *log_table = nullptr; // for log(x) lookup table
     double_vec *tan_table = nullptr; // for tan(x) lookup table
     double_vec *sin_table = nullptr; // for sin(x) lookup table
-
 };
 
 #endif
