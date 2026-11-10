@@ -193,6 +193,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     double n_perm = cf_n_perm(param);
     double phi_c  = cf_phi_c(param);
     double phi_cd = param.mat.percolation_threshold_damaged;
+    double k_a    = param.mat.damage_permeability_factor;
     double eta_f  = cf_eta_f(param);
     double rho_f  = cf_rho_f(param);
 
@@ -258,13 +259,14 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // The segregation velocity v_d = q/phi is formed in the fused nodal pass below.
     #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, psi_n, q_e, perm0, eta_f, n_perm, phi_c, phi_cd)
+        shared(var, psi_n, q_e, perm0, eta_f, n_perm, phi_c, phi_cd, k_a)
     #endif
     #pragma acc parallel loop gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         const double kmu = cf_permeability((*var.porosity)[e], perm0, n_perm,
-                                            cf_phi_c_eff(phi_c, phi_cd, (*var.cf_damage)[e])) / eta_f;
+                                            cf_phi_c_eff(phi_c, phi_cd, (*var.cf_damage)[e]))
+                         * cf_damage_perm(k_a, (*var.cf_damage)[e]) / eta_f;
 
         ArrayAccessor q = q_e[e];
         const std::size_t sb = std::size_t(e) * NDIMS * NODES_PER_ELEM;
@@ -318,7 +320,7 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, darcy_flux, vel_d, q_e, base, base_inflow, drho_g_fb, perm0, n_perm, phi_c, phi_cd, \
-               eta_f, phi_eps)
+               k_a, eta_f, phi_eps)
     #endif
     #pragma acc parallel loop gang vector async
     for (int n = 0; n < var.nnode; ++n) {
@@ -351,12 +353,14 @@ void compute_darcy_flux(const Param& param, const Variables& var,
             // base supplies the flux its elements conduct instead of leaving it to the phi pin.
             double dmg_v = 0.0;
             for (int i = 0; i < nsup; ++i) dmg_v += (*var.cf_damage)[sup[i]] * (*var.volume)[sup[i]];
-            const double phi_cn = cf_phi_c_eff(phi_c, phi_cd, dmg_v / (*var.volume_n)[n]);
+            const double dmg_n  = dmg_v / (*var.volume_n)[n];
+            const double phi_cn = cf_phi_c_eff(phi_c, phi_cd, dmg_n);
             // Same law as cf_permeability, kept on std::pow as in cf_delta_c_bg (1 ulp at
             // n_perm = 3; this BC is an absolute flux, not a residual). Boundary nodes only.
             // The SECOND twin of the law -- change it in all three places or none.
             qn[NDIMS-1] = (perm0 / eta_f)
-                        * std::pow(std::max(eff - phi_cn, 0.0), n_perm) * drho_g_fb;
+                        * std::pow(std::max(eff - phi_cn, 0.0), n_perm) * drho_g_fb
+                        * cf_damage_perm(k_a, dmg_n);
         }
         ArrayAccessor vd_node = vel_d[n];
         for (int d = 0; d < NDIMS; ++d)
@@ -1348,19 +1352,26 @@ void apply_fixed_stress_rate(const Param& param, const Variables& var,
 // heals over tau_h, then grows with this step's plastic strain increment. Each factor is exact,
 // so D stays in [0, 1] at any dt, and D <= 1 - exp(-plstrain/eps_D) except on surface elements,
 // where surface_plstrain_diffusion decays plstrain on its own half-life (deposition dilutes both).
-void update_cf_damage(const Param& param, const Variables& var)
+// Returns the largest factor by which this step raised an element's permeability enhancement,
+// k_a^max(dD) (cf_damage_perm; 1 with damage or the enhancement off).
+double update_cf_damage(const Param& param, const Variables& var)
 {
-    if (param.mat.damage_strain_scale <= 0.0) return;
+    if (param.mat.damage_strain_scale <= 0.0) return 1.0;
     double heal = std::exp(-var.dt / (param.mat.damage_heal_time_in_yr * YEAR2SEC));
     double inv_eps = 1.0 / param.mat.damage_strain_scale;
     double_vec& dmg = *var.cf_damage;
+    double rise = 0.0;   // largest dD of the step
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dmg, heal, inv_eps)
+    #pragma omp parallel for default(none) shared(var, dmg, heal, inv_eps) reduction(max:rise)
     #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop gang vector reduction(max:rise) async
     for (int e = 0; e < var.nelem; ++e) {
-        dmg[e] = 1.0 - (1.0 - dmg[e] * heal) * std::exp(-(*var.delta_plstrain)[e] * inv_eps);
+        const double d0 = dmg[e];
+        dmg[e] = 1.0 - (1.0 - d0 * heal) * std::exp(-(*var.delta_plstrain)[e] * inv_eps);
+        if (dmg[e] - d0 > rise) rise = dmg[e] - d0;
     }
+    #pragma acc wait   // the reduction result is read on the host next
+    return cf_damage_perm(param.mat.damage_permeability_factor, rise);
 }
 
 

@@ -2363,7 +2363,8 @@ double compute_dt(const Param& param, Variables& var)
             const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param),
                                                 cf_phi_c_eff(cf_phi_c(param),
                                                               param.mat.percolation_threshold_damaged,
-                                                              (*var.cf_damage)[e]));
+                                                              (*var.cf_damage)[e]))
+                             * cf_damage_perm(param.mat.damage_permeability_factor, (*var.cf_damage)[e]);
             if (k > 0.0) {
                 // Each storage must equal the one evolve_pore_pressure divides by, or the
                 // subcycle count under-resolves the true D_h.

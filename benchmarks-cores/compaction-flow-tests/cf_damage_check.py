@@ -20,6 +20,12 @@ phi_ce = phi_c - (phi_c - phi_cd) D. At the last frame:
     the case remeshed:      the frame-1 and last-frame connectivities differ;
     the routed clip stays conservative: |d led_clip| <= DES_CLIP_TOL * led_total (default 1e-12,
         the route-clip check's; measured 5e-22).
+With DES_KA_REF = the model path of the same case at mat.damage_permeability_factor = 1
+(test-cf-damage-ka-tiny.cfg against test-cf-damage-tiny.cfg):
+    the enhancement k_a^D acts: the summed |darcy flux| over the all-sub-threshold nodes is
+        >= DES_MIN_KA_GAIN times the reference's (default 5; measured 22 at k_a = 100, where
+        k_a^D is 24 at the mean damage and 75 at the largest; 1 with the factor off). A raw
+        nodal sum on two different meshes: a switch, not a measure of the gain.
 Ledger closure is NOT checked: each of the 29 forced remeshes moves +-5..174 m^2 through the
 nearest-neighbour remap of phi, netting +2.3e-4 of led_total (9.9e-4 before the base re-seat,
 ~77 % of that net, was booked in led_pinned_base).
@@ -47,6 +53,8 @@ MIN_FLUX_SUB = int(os.environ.get('DES_MIN_FLUX_SUB', '3'))
 PIN_RATIO = float(os.environ.get('DES_PIN_RATIO', '6'))
 TOP = 32      # BOUNDZ1 bit of bcflag (constants.hpp)
 CLIP_TOL = float(os.environ.get('DES_CLIP_TOL', '1e-12'))
+KA_REF = os.environ.get('DES_KA_REF', '')
+MIN_KA_GAIN = float(os.environ.get('DES_MIN_KA_GAIN', '5'))
 BOUND_TOL = 1e-12
 
 
@@ -59,6 +67,18 @@ def read_compaction(path):
     return {n: rows[:, i] for i, n in enumerate(names)}
 
 
+def sub_threshold_flux(path):
+    """(nodes whose whole support has phi <= phi_c, their |darcy flux|) at one frame"""
+    with h5py.File(path, 'r') as f:
+        phi, c3, q = f['melt fraction'][:], f['connectivity'][:].reshape(-1, 3), f['darcy flux'][:]
+    n_all = np.zeros(len(q), int)
+    n_sub = np.zeros(len(q), int)
+    np.add.at(n_all, c3.ravel(), 1)
+    np.add.at(n_sub, c3.ravel(), np.repeat((phi <= PHI_C).astype(int), 3))
+    whole = (n_all > 0) & (n_sub == n_all)
+    return whole, np.abs(q).sum(1)
+
+
 frames = sorted(glob.glob(MODEL + '.save.*.vtkhdf'))
 assert len(frames) >= 3, frames
 with h5py.File(frames[1], 'r') as f:
@@ -69,16 +89,11 @@ with h5py.File(frames[-1], 'r') as f:
     pls = f['plastic strain'][:]
     phi = f['melt fraction'][:]
     conn = f['connectivity'][:]
-    q = f['darcy flux'][:]
     bcflag = f['bcflag'][:].astype(int)
 bound = 1.0 - np.exp(-pls / EPS_D)
 c3 = conn.reshape(-1, 3)
 interior = ~((bcflag[c3] & TOP) != 0).any(1)          # no node on the top surface
-n_all = np.zeros(len(q), int)
-n_sub = np.zeros(len(q), int)
-np.add.at(n_all, c3.ravel(), 1)
-np.add.at(n_sub, c3.ravel(), np.repeat((phi <= PHI_C).astype(int), 3))
-whole_sub = (n_all > 0) & (n_sub == n_all)
+whole_sub, q_abs = sub_threshold_flux(frames[-1])
 phi_ce = PHI_C - (PHI_C - PHI_CD) * D
 damaged = D > 1e-6
 d = read_compaction(MODEL + '.compaction')
@@ -89,7 +104,7 @@ res = {
     'n_damaged_without_plstrain': int(((pls == 0) & (D != 0)).sum()),
     'n_healed': int((damaged & (D < 0.5 * bound)).sum()), 'min_healed': MIN_HEALED,
     'n_open': int(((phi <= PHI_C) & (phi > phi_ce)).sum()), 'min_open': MIN_OPEN,
-    'n_flux_sub': int((whole_sub & (np.abs(q).sum(1) > 0)).sum()), 'n_sub_nodes': int(whole_sub.sum()),
+    'n_flux_sub': int((whole_sub & (q_abs > 0)).sum()), 'n_sub_nodes': int(whole_sub.sum()),
     'min_flux_sub': MIN_FLUX_SUB,
     'pin_ratio': float(abs(d['led_pinned_base'][-1] - d['led_pinned_base'][0])
                        / abs(d['led_outflux_raw'][-1] - d['led_outflux_raw'][0])),
@@ -98,12 +113,17 @@ res = {
     'melt_clip_change_rel': float(abs(d['led_clip'][-1] - d['led_clip'][0]) / d['led_total'][0]),
     'clip_tol': CLIP_TOL,
 }
+if KA_REF:
+    ref_sub, ref_q = sub_threshold_flux(sorted(glob.glob(KA_REF + '.save.*.vtkhdf'))[-1])
+    res['ka_flux_gain'] = float(q_abs[whole_sub].sum() / ref_q[ref_sub].sum())
+    res['min_ka_gain'] = MIN_KA_GAIN
 res['pass'] = bool(res['D_min'] >= 0.0 and res['D_max'] <= 1.0
                    and res['bound_excess_max'] <= BOUND_TOL
                    and res['n_damaged_without_plstrain'] == 0
                    and res['n_healed'] >= MIN_HEALED and res['n_open'] >= MIN_OPEN
                    and res['n_flux_sub'] >= MIN_FLUX_SUB and res['pin_ratio'] <= PIN_RATIO
-                   and res['remeshed'] and res['melt_clip_change_rel'] <= CLIP_TOL)
+                   and res['remeshed'] and res['melt_clip_change_rel'] <= CLIP_TOL
+                   and (not KA_REF or res['ka_flux_gain'] >= MIN_KA_GAIN))
 print(f"D in [{res['D_min']:.3e}, {res['D_max']:.6f}] (need [0, 1])")
 print(f"max D - (1 - exp(-plstrain/eps_D)) off the surface = {res['bound_excess_max']:.3e} (need <= {BOUND_TOL:.0e}); "
       f"damaged elements without plastic strain: {res['n_damaged_without_plstrain']} (need 0)")
@@ -114,6 +134,8 @@ print(f"nodes with an all-sub-threshold support carrying flux: {res['n_flux_sub'
 print(f"|d led_pinned_base| / |d led_outflux_raw| = {res['pin_ratio']:.2f} (need <= {PIN_RATIO:g})")
 print(f"remeshed between frame 1 and the last frame: {res['remeshed']}")
 print(f"|d led_clip| / led_total = {res['melt_clip_change_rel']:.3e} (tol {CLIP_TOL:.0e})")
+if KA_REF:
+    print(f"sub-threshold flux against {KA_REF}: {res['ka_flux_gain']:.2f} x (need >= {MIN_KA_GAIN:g})")
 print('PASS' if res['pass'] else 'FAIL')
 if JSON_MODE:
     out = os.path.join('benchmarks-cores', f"cf_damage_check_{os.path.basename(MODEL)}.json")

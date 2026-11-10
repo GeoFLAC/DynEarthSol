@@ -2297,7 +2297,13 @@ int main(int argc, const char* argv[])
                 }
                 // Plastic damage (mat.damage_strain_scale): this step's delta_plstrain with the MECHANICAL
                 // dt, so before the subcycle divides var.dt; the transport chain reads it frozen.
-                update_cf_damage(param, var);
+                // The substep limits compute_dt stored are older than this damage: shorten them by the
+                // largest rise of k_a^D, until compute_dt next refreshes them.
+                {
+                    const double gain = update_cf_damage(param, var);
+                    var.dt_cf /= gain;
+                    var.dt_cf_diff /= gain;
+                }
                 // Per-STEP cache of the plastic tension cutoff ten_max (MatProps::strength_here):
                 // plstrain and elemmarkers are FROZEN through the whole subcycle, so its
                 // 2 sin + 1 tan + 1 sqrt are not recomputed every substep and sweep.

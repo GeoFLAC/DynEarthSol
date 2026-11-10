@@ -56,12 +56,25 @@ inline double cf_permeability(double phi, double perm0, double n_perm, double ph
 // Damage-lowered percolation threshold phi_ce = phi_c - (phi_c - phi_cd) * D, with D the plastic
 // damage var.cf_damage (mat.damage_strain_scale). Every TRANSPORT reader of phi_c goes through it:
 // Darcy k, the base-inflow twin (support-averaged D), the one-way gate and routed clip, dt_cf
-// and the delta_c metrics. D = 0 returns phi_c bit for bit, so undamaged elements and damage-off
+// and the delta_c metrics (the k readers also take cf_damage_perm).
+// D = 0 returns phi_c bit for bit, so undamaged elements and damage-off
 // runs keep the intact threshold.
 #pragma acc routine seq
 inline double cf_phi_c_eff(double phi_c, double phi_cd, double damage)
 {
     return phi_c - (phi_c - phi_cd) * damage;
+}
+
+// Damage permeability enhancement k_a^D (k_a = mat.damage_permeability_factor): the factor on
+// k0 (phi - phi_ce)^n in every reader of the damaged permeability (Darcy k, the base-inflow twin,
+// dt_cf, the delta_c metrics). For small D it is the exponential strain law exp(beta eps_pl) with
+// beta = ln(k_a)/eps_D (Rutqvist et al. 2009, Environ. Geol. 57); it saturates at k_a. With n = 3 and
+// all the porosity in a parallel-plate fracture set of spacing s, k = s^2 phi^3 / 12, so
+// k_a = s^2/(12 k0). k_a = 1 or D = 0 returns 1 exactly.
+#pragma acc routine seq
+inline double cf_damage_perm(double k_a, double damage)
+{
+    return (k_a == 1.0) ? 1.0 : std::pow(k_a, damage);
 }
 
 // One-way gate floor max(phi_min, phi_ce): at or below it an element may only GAIN melt
@@ -464,7 +477,7 @@ void cf_subcycle(const Param& param, Variables& var, int nsub);
 
 // Plastic damage D (mat.damage_strain_scale): once per mechanical step, from this step's
 // delta_plstrain and the mechanical dt. No-op when off.
-void update_cf_damage(const Param& param, const Variables& var);
+double update_cf_damage(const Param& param, const Variables& var);
 
 // Porosity (conservative melt transport, stiff-matrix limit): Dphi/Dt = -div(q) + Gamma_v, clamped
 // to [porosity_min, porosity_max] (under control.compaction_facet_gate the phi row cf_divq_phi). Run after

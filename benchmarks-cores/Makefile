@@ -293,6 +293,8 @@ restart-cmp:
 #      sub-threshold elements, Darcy flux where the intact threshold allows none (proof the kernels
 #      read D), the base inflow following D (the pin/outflux ratio was 21.6 while it did not), a
 #      remesh, and led_clip at round-off; its restart check covers 'damage'.
+#      test-cf-damage-ka-tiny adds mat.damage_permeability_factor = 100: the same checks, plus the
+#      sub-threshold Darcy flux against the damage-tiny pin (22x; 1x with the factor off).
 #  16. Facet gate (test-cf-facet-tiny): route-tiny + control.compaction_facet_gate. Compaction-flow-tests/cf_facet_gate_check.py
 #      requires that no sub-threshold element loses melt, that the phi_min clamp never fires and
 #      that the ledger closes; on route-tiny's own (flag-off) output the same check fails (the soft
@@ -438,6 +440,11 @@ cf-t0-run:
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-damage-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-damage-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-damage-ka-tiny.cfg FRAME=2
+	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-damage-ka-tiny-test \
+		DES_KA_REF=benchmarks-cores/orig-compaction-flow-tests/test-cf-damage-tiny.cfg/cf-damage-tiny-test DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-damage-ka-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py

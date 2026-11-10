@@ -1176,7 +1176,7 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
 struct DcTargetCtx {
     bool on = false;
     double n_dc = 0.0, h_floor = 0.0;
-    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0, phi_c = 0.0, phi_cd = 0.0;
+    double eta_f = 0.0, perm0 = 0.0, n_perm = 0.0, phi_min = 0.0, phi_c = 0.0, phi_cd = 0.0, k_a = 1.0;
     bool decomp = false;
     double dw_invR = 1.0, dw_lam = 0.0;
     double h_scale = 1.0;   // budget-guard relaxation (var.mmg_metric_scale, >= 1)
@@ -1197,6 +1197,7 @@ static DcTargetCtx dc_target_ctx(const Param &param, const Variables &var)
     c.phi_min = param.mat.porosity_min;
     c.phi_c   = cf_phi_c(param);
     c.phi_cd  = param.mat.percolation_threshold_damaged;
+    c.k_a     = param.mat.damage_permeability_factor;
     c.h_scale = var.mmg_metric_scale;
     c.decomp  = param.mat.decompaction_weakening > 1.0;
     if (c.decomp) {
@@ -1219,7 +1220,8 @@ static double dc_elem(const DcTargetCtx &c, const Variables &var, int e)
     // k(phi_min) = 0); input.cxx rejects the reverse when mmg_dc_nodes > 0.
     const double phi = std::max((*var.porosity)[e], c.phi_min);
     const double k = cf_permeability(phi, c.perm0, c.n_perm,
-                                      cf_phi_c_eff(c.phi_c, c.phi_cd, (*var.cf_damage)[e]));
+                                      cf_phi_c_eff(c.phi_c, c.phi_cd, (*var.cf_damage)[e]))
+                   * cf_damage_perm(c.k_a, (*var.cf_damage)[e]);
     const double zeta = (*var.zeta)[e];
     if (k <= 0.0 || zeta <= 0.0) return 0.0;
     double g_eff = 1.0;

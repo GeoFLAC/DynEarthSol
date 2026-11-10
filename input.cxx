@@ -2335,16 +2335,27 @@ static void declare_parameters(opt::Registry &cfg,
          "Plastic-damage permeability (doc/dev/compaction-flow-transport.md): strain scale eps_D "
          "of a healing damage D in [0, 1], D <- 1 - (1 - D exp(-dt/tau_h)) "
          "exp(-delta_plstrain/eps_D) per step. For transport only (permeability, gate, CFL, "
-         "delta_c) D lowers phi_c to phi_c - (phi_c - percolation_threshold_damaged) D. Requires "
-         "percolation_threshold > 0 and a plastic rheology. Saved as 'damage' (a frame without "
-         "it restarts at D = 0). Default 0 = off.\n")
+         "delta_c) D lowers phi_c to phi_c - (phi_c - percolation_threshold_damaged) D. Requires a "
+         "plastic rheology, and percolation_threshold > 0 or damage_permeability_factor > 1. Saved as "
+         "'damage' (a frame without it restarts at D = 0). Default 0 = off.\n")
         ("mat.damage_heal_time_in_yr", opt::value<double>(&p.mat.damage_heal_time_in_yr)->default_value(1e4),
          "Healing time tau_h [yr] of mat.damage_strain_scale: D decays as exp(-t/tau_h) while the "
          "element does not yield.\n")
+        ("mat.damage_permeability_factor", opt::value<double>(&p.mat.damage_permeability_factor)->default_value(1.0),
+         "Permeability enhancement k_a at full damage for mat.damage_strain_scale: the damaged permeability is "
+         "k0 (phi - phi_ce)^n k_a^D in the Darcy flux, the base inflow, the pf-diffusion CFL and the delta_c "
+         "metrics. Porosity is not changed: a damaged element gains melt by inflow only. For small D this "
+         "is exp(beta eps_pl) with beta = ln(k_a)/damage_strain_scale (Rutqvist et al. 2009: beta = 7000, which "
+         "k_a = 1e3 gives at damage_strain_scale = 1e-3). With permeability_exponent = 3 and all the porosity in a "
+         "parallel-plate fracture set of spacing s, k_a = s^2/(12 hydraulic_perm); models use 1e2 to 1e4 (Weis et "
+         "al. 2012; Li et al. 2025, Geosci. Model Dev. 18). The pf substep count grows by up to k_a in "
+         "damaged elements. Must be >= 1; a value above 1 requires mat.damage_strain_scale > 0. Default 1 = "
+         "off.\n")
         ("mat.percolation_threshold_damaged", opt::value<double>(&p.mat.percolation_threshold_damaged)->default_value(1e-3),
          "Percolation threshold at full damage (D = 1) for mat.damage_strain_scale. 1e-3 is the volume "
          "fraction at which dilatant crack porosity percolates in salt (Peach & Spiers 1996); 0 "
-         "removes the threshold outright (Li et al. 2023). Must be in [0, percolation_threshold).\n")
+         "removes the threshold outright (Li et al. 2023). Must be in [0, percolation_threshold); not read when "
+         "percolation_threshold = 0.\n")
         ("mat.compaction_viscosity_ratio", opt::value<double>(&p.mat.compaction_viscosity_ratio)->default_value(1e3),
          "Compaction-flow bulk/shear viscosity ratio: zeta = r_zeta*eta*phi^-m_visc. The default 1e3 "
          "is a numerical choice; Y&P 2015 Eq. 24 gives 2m/(m+1) in {1, 4/3}, and most validated "
@@ -4176,13 +4187,29 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "mat.damage_strain_scale must be >= 0 (0 = off); got ",
                           p.mat.damage_strain_scale, ".");
             }
+            if ( p.mat.damage_permeability_factor < 1.0
+                 || (p.mat.damage_permeability_factor > 1.0 && p.mat.damage_strain_scale <= 0.0) ) {
+                die_error(EXIT_CONFIG_VALUE, "mat.damage_permeability_factor must be >= 1, and above 1 it "
+                          "requires mat.damage_strain_scale > 0 (it scales the permeability by k_a^D); got ",
+                          p.mat.damage_permeability_factor, ".");
+            }
             if ( p.mat.damage_strain_scale > 0.0 ) {
                 if ( cf_phi_c(p) <= 0.0 ) {
-                    std::cerr << "Error: mat.damage_strain_scale requires mat.percolation_threshold > 0 "
-                              << "(damage lowers the percolation threshold; there is none).\n";
-                    die(EXIT_CONFIG_VALUE);
+                    if ( p.mat.damage_permeability_factor <= 1.0 ) {
+                        die_error(EXIT_CONFIG_VALUE, "mat.damage_strain_scale requires mat.percolation_threshold "
+                                  "> 0 or mat.damage_permeability_factor > 1 (damage lowers the percolation "
+                                  "threshold or raises the permeability; this cfg asks for neither).");
+                    }
+                    // No threshold to lower. Every reader takes the damaged threshold from this value, and
+                    // a nonzero one would give phi_ce = phi_cd * D: a threshold that rises with damage.
+                    if ( !vm.defaulted("mat.percolation_threshold_damaged")
+                         && p.mat.percolation_threshold_damaged != 0.0 )
+                        std::cerr << "Note: mat.percolation_threshold_damaged = "
+                                  << p.mat.percolation_threshold_damaged
+                                  << " is not read with mat.percolation_threshold = 0; the run uses 0.\n";
+                    p.mat.percolation_threshold_damaged = 0.0;
                 }
-                if ( p.mat.percolation_threshold_damaged < 0.0
+                else if ( p.mat.percolation_threshold_damaged < 0.0
                      || p.mat.percolation_threshold_damaged >= cf_phi_c(p) ) {
                     die_error(EXIT_CONFIG_VALUE, "mat.percolation_threshold_damaged must be in [0, "
                               "mat.percolation_threshold = ", cf_phi_c(p), "); got ",
@@ -4964,6 +4991,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.control.compaction_cavitation_nmd_exclude ) orphan = "control.compaction_cavitation_nmd_exclude";
             else if ( p.control.compaction_pressure_jump_rate != 0.0 ) orphan = "control.compaction_pressure_jump_rate";
             else if ( p.mat.damage_strain_scale != 0.0 )     orphan = "mat.damage_strain_scale";
+            else if ( p.mat.damage_permeability_factor != 1.0 ) orphan = "mat.damage_permeability_factor";
             else if ( p.control.compaction_facet_gate )            orphan = "control.compaction_facet_gate";
             else if ( p.bc.fix_bottom_porosity )        orphan = "bc.fix_bottom_porosity";
             else if ( p.bc.fix_top_porosity )           orphan = "bc.fix_top_porosity";

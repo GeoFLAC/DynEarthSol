@@ -944,6 +944,7 @@ struct Mat {
                                     // lowers phi_c in transport (cf_phi_c_eff)
     double damage_heal_time_in_yr;       // damage healing time tau_h [yr]
     double percolation_threshold_damaged; // percolation threshold at full damage, D = 1
+    double damage_permeability_factor; // permeability enhancement k_a at full damage (cf_damage_perm); 1 = off
     double compaction_viscosity_ratio; // bulk/shear viscosity ratio; zeta = r_zeta*eta_s*phi^-m_visc
     double compaction_viscosity_exponent; // compaction-viscosity porosity exponent m
     double porosity_min;            // porosity lower clamp for the evolution update
