@@ -977,9 +977,10 @@ struct Variables {
     // Valid only after an accepted PT solve and until remeshing.
     bool PT_force_residual_valid = false;
     tensor_t *strain_rate = nullptr, *strain = nullptr, *stress = nullptr;
-    // Total eigenstrain of the prescribed slip, per element. Derived from the cfg and the
-    // current mesh, never checkpointed: null outside the slip ramp and after a remesh, and
-    // rebuilt by prepare_prescribed_slip() at the next step that applies slip.
+    // Total eigenstrain of the prescribed slip, per element, selected from the cfg and the
+    // mesh of the ramp's first step. Null outside the ramp and after a remesh, then rebuilt
+    // by prepare_prescribed_slip() at the next step that applies slip; checkpointed while
+    // the ramp runs, so a restart continues with the same band.
     tensor_t *slip_eigenstrain = nullptr;
     elem_cache *tmp_result = nullptr;
     double_vec *etmp = nullptr;

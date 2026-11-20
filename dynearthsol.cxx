@@ -495,6 +495,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin_save.read_array(*var.plstrain, "plastic strain");
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin_chkpt.read_array(*var.plstrain_remesh, "plstrain_remesh");
+        // present only if the checkpoint fell within the slip ramp
+        if (bin_chkpt.has_array("prescribed slip eigenstrain")) {
+            var.slip_eigenstrain = new tensor_t(var.nelem);
+            bin_chkpt.read_array(*var.slip_eigenstrain, "prescribed slip eigenstrain");
+        }
         bin_save.read_array(*var.radiogenic_source, "radiogenic source");
         bin_save.read_array(*var.ppressure, "pore pressure");
         if (param.control.has_hydraulic_diffusion) {

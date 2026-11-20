@@ -58,8 +58,8 @@ inline double slip_ramp_increment(const Param& param, double time, double dt)
 
 // Called at the start of each step while source.slip_option is on: builds
 // var.slip_eigenstrain from the current mesh when this step applies slip and none exists
-// (the first ramp step, after a remesh, after a restart), and frees it once the ramp has
-// ended.
+// (the first ramp step, after a remesh, after a restart from outside the ramp), and frees
+// it once the ramp has ended.
 void prepare_prescribed_slip(const Param& param, Variables& var);
 
 #endif
