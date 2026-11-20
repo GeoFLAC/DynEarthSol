@@ -182,6 +182,11 @@ struct Mesh {
     int quality_check_step_interval;
 
     double xlength, ylength, zlength;
+    // Domain shape: 0 = box; 1 = spherical, centred at the origin (2D: annulus or annulus
+    // sector in the x-z plane). With 1, zlength is the shell thickness below outer_radius.
+    int geometry_option;
+    double outer_radius;
+    double angle_min, angle_max;  // 2D geometry_option 1: degrees from +z toward +x
     double resolution;
     double smallest_size;
     double largest_size;

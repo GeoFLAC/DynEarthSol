@@ -689,7 +689,8 @@ void triangulate_polygon
  const int nregions, const double *regionattributes,
  int *noutpoints, int *ntriangles, int *noutsegments,
  double **outpoints, int **triangles,
- int **outsegments, int **outsegflags, double **outregattr)
+ int **outsegments, int **outsegflags, double **outregattr,
+ int nholes = 0, const double *holes = NULL)
 {
     triangulateio in, out;
 
@@ -723,8 +724,8 @@ void triangulate_polygon
     in.segmentmarkerlist = const_cast<int*>(segflags);
     in.numberofsegments = nsegments;
 
-    in.holelist = NULL;
-    in.numberofholes = 0;
+    in.holelist = const_cast<double*>(holes);
+    in.numberofholes = nholes;
 
     in.numberofregions = nregions;
     if( nregions > 0 )
@@ -2036,6 +2037,91 @@ void new_mesh_uniform_resolution(const Param& param, Variables& var)
 }
 
 
+#ifndef THREED
+static bool is_full_annulus(const Mesh &mesh)
+{
+    return mesh.geometry_option == 1 && mesh.angle_max - mesh.angle_min >= 360;
+}
+#endif
+
+
+// mesh.geometry_option 1, meshing_option 1 (2D): the annulus centred at the origin of the
+// x-z plane, or its sector from mesh.angle_min to mesh.angle_max (degrees from +z toward
+// +x), with boundary nodes about mesh.resolution apart. The outer arc is BOUNDZ1 and the
+// inner arc BOUNDZ0; a sector's side walls at angle_min and angle_max are slant boundaries
+// n0 and n1, straight lines through the origin and so planar as create_boundary_normals
+// requires.
+static void new_mesh_annulus(const Param& param, Variables& var)
+{
+#ifdef THREED
+    die(EXIT_UNSUPPORTED_DIM, "mesh.geometry_option = 1 is not available in 3D yet.");
+#else
+    const Mesh &m = param.mesh;
+    const double r_out = m.outer_radius;
+    const double r_in = m.outer_radius - m.zlength;
+    const double a0 = m.angle_min * DEG2RAD;
+    const bool full = is_full_annulus(m);
+    const double span = full ? 2 * M_PI : (m.angle_max - m.angle_min) * DEG2RAD;
+
+    std::vector<double> points;
+    std::vector<int> segments, segflags;
+    auto add_point = [&points](double r, double a) {
+        points.push_back(r * std::sin(a));
+        points.push_back(r * std::cos(a));
+    };
+    auto link = [&segments, &segflags](int i, int j, int flag) {
+        segments.push_back(i);
+        segments.push_back(j);
+        segflags.push_back(flag);
+    };
+
+    // A closed circle needs at least 3 pieces; an open arc at least 1.
+    const int nmin = full ? 3 : 1;
+    const int n_out = std::max(nmin, static_cast<int>(std::ceil(r_out * span / m.resolution)));
+    const int n_in = std::max(nmin, static_cast<int>(std::ceil(r_in * span / m.resolution)));
+    if (full) {
+        for (int k=0; k<n_out; ++k) add_point(r_out, a0 + span * k / n_out);
+        for (int k=0; k<n_in; ++k) add_point(r_in, a0 + span * k / n_in);
+        for (int k=0; k<n_out; ++k) link(k, (k+1) % n_out, BOUNDZ1);
+        for (int k=0; k<n_in; ++k) link(n_out + k, n_out + (k+1) % n_in, BOUNDZ0);
+    }
+    else {
+        // One closed polygon: the outer arc from angle_min to angle_max, down the angle_max
+        // wall, the inner arc back to angle_min, and up the angle_min wall.
+        const int n_side = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
+        for (int k=0; k<=n_out; ++k) add_point(r_out, a0 + span * k / n_out);
+        for (int k=1; k<n_side; ++k) add_point(r_out - m.zlength * k / n_side, a0 + span);
+        for (int k=0; k<=n_in; ++k) add_point(r_in, a0 + span * (n_in - k) / n_in);
+        for (int k=1; k<n_side; ++k) add_point(r_in + m.zlength * k / n_side, a0);
+        const int npoints = static_cast<int>(points.size()) / NDIMS;
+        int i = 0;
+        for (int k=0; k<n_out; ++k, ++i) link(i, i+1, BOUNDZ1);
+        for (int k=0; k<n_side; ++k, ++i) link(i, i+1, BOUNDN1);
+        for (int k=0; k<n_in; ++k, ++i) link(i, i+1, BOUNDZ0);
+        for (int k=0; k<n_side; ++k, ++i) link(i, (i+1) % npoints, BOUNDN0);
+    }
+
+    // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
+    const int attr_ndata = NDIMS+2;
+    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
+    std::vector<double> regattr(nregions * attr_ndata);
+    const double r_mid = r_out - 0.5 * m.zlength;
+    const double a_mid = a0 + 0.5 * span;
+    for (int i = 0; i < nregions; i++) {
+        regattr[i * attr_ndata] = r_mid * std::sin(a_mid);
+        regattr[i * attr_ndata + 1] = r_mid * std::cos(a_mid);
+        regattr[i * attr_ndata + 2] = 0;
+        regattr[i * attr_ndata + 3] = -1;
+    }
+
+    const double elem_size = 1.5 * m.resolution * m.resolution;
+    points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
+                   static_cast<int>(segflags.size()), segments.data(), segflags.data(),
+                   nregions, regattr.data(), elem_size, 0);
+#endif
+}
+
+
 void new_mesh_refined_zone(const Param& param, Variables& var)
 {
     const Mesh& m = param.mesh;
@@ -2995,6 +3081,9 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
 
 #else
 
+    // A full annulus encloses the origin, which is not part of the domain.
+    const double origin[NDIMS] = {};
+    const int nholes = is_full_annulus(mesh) ? 1 : 0;
     triangulate_polygon(mesh.min_angle, max_elem_size,
                         mesh.meshing_verbosity, mesh.max_steiner_factor,
                         npoints, n_init_segments, points,
@@ -3002,7 +3091,8 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
                         n_regions, regattr,
                         &nnode, &nelem, &nseg,
                         &pcoord, &pconnectivity,
-                        &psegment, &psegflag, &pregattr);
+                        &psegment, &psegflag, &pregattr,
+                        nholes, origin);
 
 #endif
 
@@ -3752,7 +3842,9 @@ void create_new_mesh(const Param& param, Variables& var)
 {
     switch (param.mesh.meshing_option) {
     case 1:
-        if (param.mesh.meshing_elem_shape == 0) {
+        if (param.mesh.geometry_option == 1) {
+            new_mesh_annulus(param, var);
+        } else if (param.mesh.meshing_elem_shape == 0) {
             new_mesh_uniform_resolution(param, var);
         } else if (param.mesh.meshing_elem_shape == 1) {
             new_mesh_regular(param, var);

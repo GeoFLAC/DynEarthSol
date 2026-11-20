@@ -1,6 +1,44 @@
 #ifndef DYNEARTHSOL3D_GEOMETRY_HPP
 #define DYNEARTHSOL3D_GEOMETRY_HPP
 
+#include <cmath>
+
+// "Up" and depth for mesh.geometry_option. In a box (0) up is +z and the elevation of x is
+// x[NDIMS-1] exactly, so box runs stay bit-exact. With 1 (centred at the origin) up is radial
+// and the elevation is |x| - mesh.outer_radius. Both are negative below the top surface.
+#pragma acc routine seq
+inline double elevation(const Param &param, const double *x)
+{
+    if (param.mesh.geometry_option == 0) return x[NDIMS-1];
+    double r2 = 0;
+    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
+    return std::sqrt(r2) - param.mesh.outer_radius;
+}
+
+#pragma acc routine seq
+inline double elevation(const Param &param, ConstArrayAccessor x)
+{
+    if (param.mesh.geometry_option == 0) return x[NDIMS-1];
+    double r2 = 0;
+    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
+    return std::sqrt(r2) - param.mesh.outer_radius;
+}
+
+// Unit vector against gravity at x.
+#pragma acc routine seq
+inline void up_direction(const Param &param, const double *x, double up[NDIMS])
+{
+    if (param.mesh.geometry_option == 0) {
+        for (int d=0; d<NDIMS-1; ++d) up[d] = 0;
+        up[NDIMS-1] = 1;
+        return;
+    }
+    double r2 = 0;
+    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
+    const double inv_r = 1 / std::sqrt(r2);
+    for (int d=0; d<NDIMS; ++d) up[d] = x[d] * inv_r;
+}
+
 template <typename T>
 double dist2(T a, T b);
 #pragma acc routine seq

@@ -723,7 +723,7 @@ int MarkerSet::layered_initial_mattype( const Param& param, const Variables &var
     int mt = param.ic.layer_mattypes[param.ic.layer_mattypes.size() - 1];
     const double_vec &layers = param.ic.mattype_layer_depths;
     for (std::size_t i=0; i<layers.size(); ++i) {
-        if (x[NDIMS-1] >= -param.mesh.zlength * layers[i]) {
+        if (elevation(param, x) >= -param.mesh.zlength * layers[i]) {
             mt = param.ic.layer_mattypes[i];
             break;
         }

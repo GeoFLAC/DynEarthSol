@@ -177,7 +177,26 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.ylength", opt::value<double>(&p.mesh.ylength)->required(),
          "Length of y (in meters), for 3D only")
         ("mesh.zlength", opt::value<double>(&p.mesh.zlength)->required(),
-         "Length of z (in meters)")
+         "Length of z (in meters). With mesh.geometry_option = 1, the shell thickness below "
+         "mesh.outer_radius.")
+
+        ("mesh.geometry_option", opt::value<int>(&p.mesh.geometry_option)->default_value(0),
+         "Shape of the domain.\n"
+         "0: box, x in [0, xlength], z in [-zlength, 0] (and y in [0, ylength] in 3D).\n"
+         "1: spherical, centred at the origin, with the top surface at radius mesh.outer_radius "
+         "and mesh.zlength the shell thickness. 2D only for now: an annulus in the x-z plane, or "
+         "the sector of it between mesh.angle_min and mesh.angle_max. Gravity points to the "
+         "centre; mesh.xlength and mesh.ylength do not shape the domain. mesh.meshing_option 1 "
+         "generates the annulus; 90 and 91 read a .poly file in the same centred coordinates.\n")
+        ("mesh.outer_radius", opt::value<double>(&p.mesh.outer_radius)->default_value(6371e3),
+         "Radius of the top (reference) surface with mesh.geometry_option = 1 (in meters). "
+         "Depth is measured from it.")
+        ("mesh.angle_min", opt::value<double>(&p.mesh.angle_min)->default_value(-10),
+         "First angular bound of a 2D mesh.geometry_option = 1 domain (in degrees, measured from "
+         "+z toward +x). Its side wall is slant boundary n0 (bc.vbc_n0).")
+        ("mesh.angle_max", opt::value<double>(&p.mesh.angle_max)->default_value(10),
+         "Second angular bound, as mesh.angle_min; its side wall is slant boundary n1 (bc.vbc_n1). "
+         "angle_max - angle_min = 360 makes a full annulus, which has no side wall.")
 
         ("mesh.resolution", opt::value<double>(&p.mesh.resolution)->required(),
          "Spatial resolution (in meters)")
@@ -1534,6 +1553,7 @@ static void check_mpi_support(const Param& p)
     struct Checked { const char* name; int value; int first, last; };
     const Checked options[] = {
         {"control.damping_option", p.control.damping_option, 0, 4},
+        {"mesh.geometry_option", p.mesh.geometry_option, 0, 0},
         {"control.PT_option", p.control.PT_option, 0, 1},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
     };
@@ -1842,6 +1862,24 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             "unstructured mesh (mesh.meshing_elem_shape = 0).");
 #endif
 
+
+    // Defaults that act along z or on a box are off with mesh.geometry_option = 1 unless the
+    // cfg asks for them, which the spherical checks below refuse. This has to precede the
+    // Winkler block, which would reset bc.vbc_z0.
+    if (p.mesh.geometry_option != 0) {
+        if (p.bc.has_winkler_foundation && vm.defaulted("bc.has_winkler_foundation")) {
+            p.bc.has_winkler_foundation = 0;
+            std::cerr << "Warning: mesh.geometry_option = 1, Winkler foundation is turned off.\n";
+        }
+        if (p.bc.has_water_loading && vm.defaulted("bc.has_water_loading")) {
+            p.bc.has_water_loading = 0;
+            std::cerr << "Warning: mesh.geometry_option = 1, water loading is turned off.\n";
+        }
+        if (p.ic.weakzone_option != 0 && vm.defaulted("ic.weakzone_option")) {
+            p.ic.weakzone_option = 0;
+            std::cerr << "Warning: mesh.geometry_option = 1, ic.weakzone_option is set to 0.\n";
+        }
+    }
 
     //
     // bc
@@ -2428,6 +2466,56 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
             }
         }
+    }
+
+    //
+    // spherical geometry
+    //
+    if (p.mesh.geometry_option != 0) {
+        if (p.mesh.geometry_option != 1)
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option must be 0 (box) or 1 (spherical).");
+#ifdef THREED
+        die(EXIT_UNSUPPORTED_DIM, "mesh.geometry_option = 1 is not available in 3D yet.");
+#endif
+        if (!(p.mesh.zlength > 0 && p.mesh.outer_radius > p.mesh.zlength))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.outer_radius > "
+                "mesh.zlength > 0 (mesh.zlength is the shell thickness).");
+        const double span = p.mesh.angle_max - p.mesh.angle_min;
+        if (!(span > 0 && span <= 360))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
+                "mesh.angle_min <= 360.");
+        if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
+            p.mesh.meshing_option != 91)
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 takes mesh.meshing_option 1, 90 or 91.");
+        if (p.mesh.meshing_elem_shape != 0)
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.meshing_elem_shape = 0.");
+
+        // These still read "up" as +z or the box's walls and bottom plane. Refuse them rather
+        // than run them in the wrong frame.
+        struct { bool used; const char *what; } const box_only[] = {
+            {p.control.surface_process_option != 0, "control.surface_process_option != 0"},
+            {p.bc.has_winkler_foundation, "bc.has_winkler_foundation"},
+            {p.bc.has_water_loading, "bc.has_water_loading"},
+            {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
+            {p.ic.weakzone_option != 0, "ic.weakzone_option != 0"},
+            {p.mat.phase_change_option != 0, "mat.phase_change_option != 0"},
+            {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
+            {p.control.has_hydration_processes, "control.has_hydration_processes"},
+            {p.control.has_PT, "control.has_PT"},
+            {p.ic.temperature_option > 2, "ic.temperature_option other than 0, 1 or 2"},
+            {p.ic.mattype_option > 1, "ic.mattype_option other than 0 or 1"},
+            // z codes other than free (0) and fixed at rest (3 with value 0) set Cartesian
+            // components, which are not the radial/tangential ones on a curved boundary.
+            {p.bc.vbc_z0 != 0 && !(p.bc.vbc_z0 == 3 && p.bc.vbc_val_z0 == 0),
+             "bc.vbc_z0 other than 0, or 3 with bc.vbc_val_z0 = 0"},
+            {p.bc.vbc_z1 != 0 && !(p.bc.vbc_z1 == 3 && p.bc.vbc_val_z1 == 0),
+             "bc.vbc_z1 other than 0, or 3 with bc.vbc_val_z1 = 0"},
+        };
+        for (const auto &b : box_only)
+            if (b.used) {
+                std::cerr << "Error: " << b.what << " is not available with mesh.geometry_option = 1.\n";
+                die(EXIT_CONFIG_VALUE);
+            }
     }
 
 #ifdef USEMPI

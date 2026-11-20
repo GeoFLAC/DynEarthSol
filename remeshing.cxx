@@ -4780,6 +4780,15 @@ struct OldMesh {
 
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
+    // Remeshing flattens the bottom onto z = -zlength and restores box walls; it would
+    // flatten a curved boundary.
+    if (param.mesh.geometry_option != 0) {
+        std::cerr << "Error: the mesh needs remeshing at step " << var.steps << " (reason "
+                  << bad_quality << "), which mesh.geometry_option = 1 does not support yet. "
+                  << "Lower mesh.min_quality or shorten the run.\n";
+        die(EXIT_MESH_QUALITY);
+    }
+
 #ifdef USEMPI
     // The time of the whole op, the gather to rank zero and the repartitioning
     // included, replaces what the remesh on rank zero's mesh inside it adds.

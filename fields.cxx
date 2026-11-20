@@ -6,6 +6,7 @@
 #include "matprops.hpp"
 #include "fields.hpp"
 #include "mpi_simulation.hpp"
+#include "geometry.hpp"
 #include "utils.hpp"
 
 void allocate_variables(const Param &param, Variables& var)
@@ -658,17 +659,34 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 // buoy = var.mat->rho(e) * param.control.gravity / NODES_PER_ELEM;
                 buoy = (var.mat->rho(e) * (1 - var.mat->phi(e)) + 1000.0 * var.mat->phi(e)) * param.control.gravity / NODES_PER_ELEM;
             }
-
+            // The body force points against up. In a box up is +z and buoy goes to the last
+            // row alone, as the expressions below have always had it; with geometry_option 1
+            // up is radial at the element centroid (the one quadrature point).
+            double buoy_up[NDIMS] = {};
+            buoy_up[NDIMS-1] = buoy;
+            if (param.mesh.geometry_option != 0 && buoy != 0) {
+                ConstArrayIndirectAccessor x = var.coord->view_const((*var.connectivity)[e]);
+                double c[NDIMS] = {}, up[NDIMS];
+                for (int i=0; i<NODES_PER_ELEM; ++i)
+                    for (int d=0; d<NDIMS; ++d) c[d] += x[i][d] / NODES_PER_ELEM;
+                up_direction(param, c, up);
+                for (int d=0; d<NDIMS; ++d) buoy_up[d] = buoy * up[d];
+            }
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
 #ifdef THREED
                 tr[i] = (s[0]*shpdx[i] + s[3]*shpdy[i] + s[4]*shpdz[i]) * vol;
                 tr[i+NODES_PER_ELEM] = (s[3]*shpdx[i] + s[1]*shpdy[i] + s[5]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy) * vol;
+                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy_up[2]) * vol;
 #else
                 tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy) * vol;
+                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy_up[1]) * vol;
 #endif
+                // Horizontal rows: only geometry_option 1 has a nonzero component there, and
+                // adding it here leaves the box arithmetic untouched.
+                if (param.mesh.geometry_option != 0)
+                    for (int d=0; d<NDIMS-1; ++d)
+                        tr[i+NODES_PER_ELEM*d] += buoy_up[d] * vol;
             }
         }
 
@@ -737,8 +755,9 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             for (int d=0; d<NDIMS; ++d)
                 (*force_undamped)[n][d] = force[n][d];
     }
+    if (param.mesh.geometry_option != 0) remove_slant_wall_normal_force(param, var, force);
     if (damp_force) apply_damping(param, var, force);
-    
+
     #pragma acc wait
 
 #ifdef NPROF

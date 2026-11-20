@@ -958,6 +958,39 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 #endif
 }
 
+// An n boundary that holds its normal velocity takes the force along its normal as its
+// reaction. apply_damping works per Cartesian component, so on a boundary no axis is normal to,
+// that force would also damp the motion along the boundary, which then relaxes far slower than
+// along a side wall. Removing it first leaves the force the boundary does not take. The n
+// boundaries that hold the horizontal part of their normal (11, 13) are left as they are.
+// Only mesh.geometry_option 1 calls this, so box models keep their results.
+void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
+{
+    bool holds[nbdrytypes] = {};
+    bool any = false;
+    for (int ib=iboundn0; ib<=iboundn3; ++ib) {
+        const SideBC &s = param.bc.side[ib];
+        holds[ib] = (s.type[0] == 'v' && !s.horizontal_normal);
+        any = any || holds[ib];
+    }
+    if (!any) return;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, force, holds)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async copyin(holds[0:nbdrytypes])
+    for (int i=0; i<var.nnode; ++i) {
+        const uint flag = (*var.bcflag)[i];
+        for (int ib=iboundn0; ib<=iboundn3; ++ib) {
+            if (!holds[ib] || !(flag & (1U << ib))) continue;
+            ConstArrayAccessor n = (*var.bnormals)[ib];
+            double fn = 0;
+            for (int d=0; d<NDIMS; ++d) fn += force[i][d] * n[d];
+            for (int d=0; d<NDIMS; ++d) force[i][d] -= fn * n[d];
+        }
+    }
+    #pragma acc wait
+}
+
 void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                       double displacement_dt)
 {

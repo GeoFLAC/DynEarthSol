@@ -9,6 +9,7 @@
 #include "ic-read-temp.hpp"
 #include "gwb.hpp"
 #include "ic.hpp"
+#include "geometry.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -367,11 +368,14 @@ void initial_stress_state(const Param &param, const Variables &var,
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e=0; e<var.nelem; ++e) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
-        double zcenter = 0;
+        double center[NDIMS] = {};
         for (int i=0; i<NODES_PER_ELEM; ++i) {
-            zcenter += coord[i][NDIMS-1];
+            for (int d=0; d<NDIMS; ++d)
+                center[d] += coord[i][d];
         }
-        zcenter /= NODES_PER_ELEM;
+        for (int d=0; d<NDIMS; ++d)
+            center[d] /= NODES_PER_ELEM;
+        const double zcenter = elevation(param, center);
 
         double p = ref_pressure(param, zcenter);
         if (param.control.ref_pressure_option == 1 ||
@@ -383,9 +387,9 @@ void initial_stress_state(const Param &param, const Variables &var,
             stress[e][i] = -p;
             strain[e][i] = -p / ks / NDIMS;
         }
-        
 
-        old_mean_stress[e] = trace(stress[e])/NDIMS; 
+
+        old_mean_stress[e] = trace(stress[e])/NDIMS;
         if (param.mat.is_plane_strain)
             stressyy[e] = -p;
     }
@@ -899,7 +903,7 @@ void initial_temperature(const Param &param, const Variables &var,
             const double diffusivity = mat.k(0) / mat.rho(0) / mat.cp(0); // thermal diffusivity of 0th element
 
             for (int i=0; i<var.nnode; ++i) {
-                double w = -(*var.coord)[i][NDIMS-1] / std::sqrt(4 * diffusivity * age);
+                double w = -elevation(param, (*var.coord)[i]) / std::sqrt(4 * diffusivity * age);
                 temperature[i] = param.bc.surface_temperature +
                     (param.bc.mantle_temperature - param.bc.surface_temperature) * std::erf(w);
             }
@@ -931,7 +935,7 @@ void initial_temperature(const Param &param, const Variables &var,
             const double tau_d = hl*hl / (pi*pi*diff_m);
 
             for (int i=0; i<var.nnode; ++i) {
-                double y = -(*var.coord)[i][NDIMS-1];
+                double y = -elevation(param, (*var.coord)[i]);
                 double tss;
                 // steady state part
                 if (y <= hc)
@@ -1009,7 +1013,7 @@ void initial_temperature(const Param &param, const Variables &var,
             }
 
             for (int i=0; i<var.nnode; ++i) {
-                double y = -(*var.coord)[i][NDIMS-1];
+                double y = -elevation(param, (*var.coord)[i]);
                 bool is_layer = false;
                 for (int j=0;j<nlayer;j++) {
                     if (y >= layer_bdy[j] && y < layer_bdy[j+1]) {
@@ -1034,13 +1038,15 @@ void initial_temperature(const Param &param, const Variables &var,
             // init rediogenic source in element
             for (int e=0; e<var.nelem; ++e) {
                 ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
-                double zcenter = 0;
+                double center[NDIMS] = {};
                 for (int j=0; j<NODES_PER_ELEM; ++j) {
-                    zcenter += coord[j][NDIMS-1];
+                    for (int d=0; d<NDIMS; ++d)
+                        center[d] += coord[j][d];
                 }
-                zcenter /= NODES_PER_ELEM;
+                for (int d=0; d<NDIMS; ++d)
+                    center[d] /= NODES_PER_ELEM;
 
-                double y = -zcenter;
+                double y = -elevation(param, center);
                 bool is_layer = false;
                 for (int k=0;k<nlayer;k++) {
                     if (y >= layer_bdy[k] && y < layer_bdy[k+1]) {
