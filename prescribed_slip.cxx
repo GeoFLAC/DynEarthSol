@@ -40,7 +40,7 @@ SlipPatch scaled_patch(const Source& src)
         slip_patch_frame(p.strike, p.dip, p.rake, as3, ad3, n3, d3);
         const double shift = rise / std::sin(p.dip * DEG2RAD);  // along down dip
 #ifdef THREED
-        for (int d=0; d<3; ++d) p.center[d] += shift * ad3[d];
+        for (int d=0; d<NDIMS; ++d) p.center[d] += shift * ad3[d];
 #else
         p.center[0] += shift * ad3[0];
         p.center[1] += shift * ad3[2];
@@ -81,7 +81,7 @@ std::vector<SlipPatch> slip_patches(const Param& param)
 void to_model(const double v3[3], double v[NDIMS])
 {
 #ifdef THREED
-    for (int d=0; d<3; ++d) v[d] = v3[d];
+    for (int d=0; d<NDIMS; ++d) v[d] = v3[d];
 #else
     v[0] = v3[0];
     v[1] = v3[2];
