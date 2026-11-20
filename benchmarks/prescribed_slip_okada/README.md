@@ -50,15 +50,28 @@ Each case leaves `okada<N>d-<case>-h<km>-b<halfwidth>/` and a row in
 
 Relative L2 error of the displacement, band half-width 1.0 (two elements
 across), nodes within twice the half-width of the patch left out. 3D: 300 km
-box, explicit dynamic relaxation; the 1 km cases ran on 32 cores. 2D: 3000 km
-box.
+box, explicit dynamic relaxation; the 1 and 0.5 km cases ran on 32 cores. 2D:
+3000 km box.
+
+The excluded zone shrinks with the band, so the interior column compares a
+different set of nodes at each h. Holding it at 4 km, the interior error still
+falls from 1 to 0.5 km: 1.72% to 1.20% for strike slip, 2.46% to 1.74% for the
+thrust. The surface column does not depend on it, since the patch's top edge is
+5 km deep.
+
+The strike slip's best-fit a stays near 0.988 at every h. Doubling the box to
+600 km at 1 km leaves it at 0.987, with a surface error of 1.99%, which is
+within the mesh-to-mesh spread. The fixed walls are therefore not what holds a
+below 1, and the 300 km box is large enough.
 
 | case | h | surface | interior | best-fit a |
 |---|---|---|---|---|
 | 3D strike slip | 2 km | 4.96% | 5.63% | 0.986 |
 | 3D strike slip | 1 km | 1.69% | 2.86% | 0.988 |
+| 3D strike slip | 0.5 km | 1.34% | 1.90% | 0.989 |
 | 3D thrust | 2 km | 8.21% | 9.30% | 0.953 |
 | 3D thrust | 1 km | 1.96% | 3.68% | 0.993 |
+| 3D thrust | 0.5 km | 1.22% | 2.31% | 1.002 |
 | 2D thrust (PT) | 1 km | 2.88% | 3.70% | 1.005 |
 | 2D thrust | 0.5 km | 1.44% | 2.67% | 1.000 |
 
