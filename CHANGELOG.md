@@ -132,6 +132,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   magnitude, hypocenter and mechanism, sized by Wells and Coppersmith (1994);
   `source.slip_option = 3` reads a table of patches, which
   `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
+  `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
+  half-space solution: within 2% at a 1 km mesh.
 
 ### Changed
 
