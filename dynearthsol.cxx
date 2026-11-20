@@ -28,6 +28,7 @@
 #include "mpi_simulation.hpp"
 #include "output.hpp"
 #include "phasechanges.hpp"
+#include "prescribed_slip.hpp"
 #include "pseudo_transient.hpp"
 #include "remeshing.hpp"
 #include "rheology.hpp"
@@ -1175,6 +1176,11 @@ int main(int argc, const char* argv[])
 
         if (param.control.has_hydraulic_diffusion)
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
+
+        // Before the mechanics, whose update_stress() reads the eigenstrain, and after
+        // refresh_elem_cache(), whose shear moduli the band's moment report reads.
+        if (param.source.slip_option != 0)
+            prepare_prescribed_slip(param, var);
 
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var));

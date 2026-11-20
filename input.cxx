@@ -10,6 +10,7 @@
 #include "options.hpp"
 #include "parameters.hpp"
 #include "matprops.hpp"
+#include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
 #include "utils.hpp"
 
@@ -1241,6 +1242,38 @@ static void declare_parameters(opt::Registry &cfg,
     Dolomite (CaMg(CO₃)₂) 90 GPa
     Amphibole (e.g., Hornblende) 80-90 GPa
     */
+    cfg.add_options()
+        ("source.slip_option", opt::value<int>(&p.source.slip_option)->default_value(0),
+         "Prescribed fault slip, applied as an eigenstrain in a band of elements around the fault.\n"
+         "0: none.\n"
+         "1: one rectangular patch (a segment in 2D) set by the source.patch_* parameters.\n"
+         "Coordinates: x east, y north, z up. In 2D only in-plane dip slip can be prescribed.")
+        ("source.slip_start_time_in_yr", opt::value<double>(&p.source.slip_start_time_in_yr)->default_value(0),
+         "Time when the slip starts (in years, >= 0).")
+        ("source.slip_duration_in_yr", opt::value<double>(&p.source.slip_duration_in_yr)->default_value(0),
+         "Duration of the linear ramp of the slip (in years). 0: all of it in the first step after the start.")
+        ("source.band_halfwidth", opt::value<double>(&p.source.band_halfwidth)->default_value(1.0),
+         "Half-width of the band of elements that carries the slip, as multiples of mesh.resolution. "
+         "The elements whose centroids lie this close to the patch plane are selected, and the "
+         "eigenstrain is scaled by their total volume, so the moment does not depend on the mesh.")
+        ("source.patch_center", opt::list()->default_value("[]"),
+         "Center of the patch '[x, y, z]' (2D: '[x, z]'), in meters; z is negative below the surface.")
+        ("source.patch_strike", opt::value<double>(&p.source.patch_strike)->default_value(0),
+         "Strike of the patch (in degrees, clockwise from north, the +y direction). "
+         "In 2D, 0 dips toward +x and 180 toward -x.")
+        ("source.patch_dip", opt::value<double>(&p.source.patch_dip)->default_value(90),
+         "Dip of the patch (in degrees from the horizontal, in (0, 90]).")
+        ("source.patch_rake", opt::value<double>(&p.source.patch_rake)->default_value(0),
+         "Rake of the slip (in degrees, Aki and Richards: 0 left-lateral, 90 thrust, -90 normal). "
+         "In 2D it must be 90 or -90.")
+        ("source.patch_length", opt::value<double>(&p.source.patch_length)->default_value(0),
+         "Length of the patch along strike (in meters). 3D only.")
+        ("source.patch_width", opt::value<double>(&p.source.patch_width)->default_value(0),
+         "Width of the patch down dip (in meters).")
+        ("source.patch_slip", opt::value<double>(&p.source.patch_slip)->default_value(0),
+         "Slip of the hanging wall relative to the footwall (in meters).")
+        ;
+
     /* These parameters will enable additional debugging output. DO NOT document these parameters
        in defaults.cfg. */
     cfg.add_options()
@@ -1356,6 +1389,7 @@ static void check_mpi_support(const Param& p)
         {"control.damping_option", p.control.damping_option, 0, 4},
         {"control.PT_option", p.control.PT_option, 0, 1},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
+        {"source.slip_option", p.source.slip_option, 0, 0},
     };
     for (const Checked& option : options) {
         if (option.value < option.first || option.value > option.last) {
@@ -2270,6 +2304,54 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "(material index ", m, ").");
                 }
             }
+        }
+    }
+
+    //
+    // source
+    //
+    {
+        if (p.source.slip_option != 0 && p.source.slip_option != 1) {
+            die(EXIT_CONFIG_VALUE, "source.slip_option must be 0 or 1.");
+        }
+        if (p.source.slip_option != 0) {
+            if (p.mat.rheol_type == MatProps::rh_viscous) {
+                die(EXIT_CONFIG_VALUE, "source.slip_option needs a rheology with elasticity; "
+                    "a viscous material has no elastic strain for the slip to load.");
+            }
+            if (p.source.slip_start_time_in_yr < 0 || p.source.slip_duration_in_yr < 0) {
+                die(EXIT_CONFIG_VALUE, "source.slip_start_time_in_yr and source.slip_duration_in_yr "
+                    "must be >= 0.");
+            }
+            if (!(p.source.band_halfwidth > 0)) {
+                die(EXIT_CONFIG_VALUE, "source.band_halfwidth must be > 0.");
+            }
+        }
+        if (p.source.slip_option == 1) {
+            get_numbers(vm, "source.patch_center", p.source.patch_center, NDIMS,
+                        "the number of dimensions");
+#ifdef THREED
+            if (!(p.source.patch_length > 0)) {
+                die(EXIT_CONFIG_VALUE, "source.patch_length must be > 0.");
+            }
+#endif
+            if (!(p.source.patch_width > 0) || !(p.source.patch_slip > 0)) {
+                die(EXIT_CONFIG_VALUE, "source.patch_width and source.patch_slip must be > 0.");
+            }
+            if (!(p.source.patch_dip > 0 && p.source.patch_dip <= 90)) {
+                die(EXIT_CONFIG_VALUE, "source.patch_dip must be in (0, 90].");
+            }
+#ifndef THREED
+            // Plane strain holds in-plane motion only: the patch must strike out of the
+            // plane and slip along dip.
+            double along_strike[3], down_dip[3], normal[3], slip_dir[3];
+            slip_patch_frame(p.source.patch_strike, p.source.patch_dip, p.source.patch_rake,
+                             along_strike, down_dip, normal, slip_dir);
+            if (std::fabs(normal[1]) > 1e-9 || std::fabs(slip_dir[1]) > 1e-9) {
+                die(EXIT_CONFIG_VALUE, "In 2D, source.patch_strike must be 0 or 180 and "
+                    "source.patch_rake 90 or -90 (in-plane dip slip).");
+            }
+#endif
         }
     }
 

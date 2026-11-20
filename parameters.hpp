@@ -593,6 +593,24 @@ struct Monitor {
     bool output_state_variable;
 };
 
+// Prescribed fault slip, applied as an eigenstrain in a band of elements around each
+// patch (prescribed_slip.hpp). Coordinates: x east, y north, z up; angles in degrees.
+struct Source {
+    int slip_option;
+    double slip_start_time_in_yr;
+    double slip_duration_in_yr;
+    double band_halfwidth;      // in mesh.resolution
+
+    // slip_option 1: one rectangular patch (a segment in 2D)
+    double_vec patch_center;    // [x, y, z] (2D: [x, z]), in m
+    double patch_strike;
+    double patch_dip;
+    double patch_rake;
+    double patch_length;        // along strike, in m; 3D only
+    double patch_width;         // down dip, in m
+    double patch_slip;          // in m
+};
+
 struct PointCloud {
     const array_t &data;
 
@@ -621,6 +639,7 @@ struct Param {
     Mat mat;
     Markers markers;
     Debug debug;
+    Source source;
 };
 
 //
@@ -950,6 +969,10 @@ struct Variables {
     // Valid only after an accepted PT solve and until remeshing.
     bool PT_force_residual_valid = false;
     tensor_t *strain_rate = nullptr, *strain = nullptr, *stress = nullptr;
+    // Total eigenstrain of the prescribed slip, per element. Derived from the cfg and the
+    // current mesh, never checkpointed: null outside the slip ramp and after a remesh, and
+    // rebuilt by prepare_prescribed_slip() at the next step that applies slip.
+    tensor_t *slip_eigenstrain = nullptr;
     elem_cache *tmp_result = nullptr;
     double_vec *etmp = nullptr;
     int_vec *etmp_int = nullptr;

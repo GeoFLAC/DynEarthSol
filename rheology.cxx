@@ -10,6 +10,7 @@
 #include "parameters.hpp"
 #include "mpi_simulation.hpp"
 #include "matprops.hpp"
+#include "prescribed_slip.hpp"
 #include "rheology.hpp"
 #include "utils.hpp"
 
@@ -2015,6 +2016,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     const double strain_dt = (param.control.use_global_velocity_scaling &&
                               !trial_reference_geometry && var.motion_dt > 0.0)
         ? var.motion_dt : var.dt;
+    // This step's share of the prescribed-slip eigenstrain; none while the initial
+    // stress is equilibrated.
+    const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
+        ? slip_ramp_increment(param, var.time, var.dt) : 0.0;
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;
@@ -2025,7 +2030,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) // TODO: ACC: CPU and GPU results are differet because of using 3x3 in elasto_plastic
@@ -2119,6 +2124,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
             de[i] = edot[i] * strain_dt;
+        }
+        // Prescribed slip is inelastic: only the remainder loads the stress. The
+        // eigenstrain is traceless, so dv and the plane-strain syy are unaffected.
+        if (slip_fraction != 0.0) {
+            #pragma acc loop seq
+            for (int i=0; i<NSTR; ++i) {
+                de[i] -= slip_fraction * (*var.slip_eigenstrain)[e][i];
+            }
         }
 
         // delta_plstrain is the plastic-strain increment of THIS step (output as

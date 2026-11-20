@@ -123,6 +123,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
   compatibility*, up to three times, when every failed job failed because no
   runner took it or its container pull failed ([#164]).
+- Prescribed fault slip, `[source]` section: `source.slip_option = 1` puts the
+  slip of one rectangular patch (a segment in 2D) set by `source.patch_*` into
+  the band of elements within `source.band_halfwidth` of it, as an eigenstrain
+  ramped over `source.slip_duration_in_yr`. The band's moment is exact on any
+  mesh, and the log reports it. Off by default.
 
 ### Changed
 
