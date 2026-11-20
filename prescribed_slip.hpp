@@ -1,6 +1,9 @@
 #ifndef DYNEARTHSOL3D_PRESCRIBED_SLIP_HPP
 #define DYNEARTHSOL3D_PRESCRIBED_SLIP_HPP
 
+#include <string>
+#include <vector>
+
 #include "parameters.hpp"
 
 // Prescribed fault slip as an eigenstrain. The slip s of a patch of area A is spread over
@@ -19,10 +22,21 @@
 struct SlipPatch {
     double center[NDIMS];   // in m
     double strike, dip, rake;
-    double length;          // along strike, in m; unused in 2D
+    double length;          // along strike, in m; in 2D it only sizes a moment's slip
     double width;           // down dip, in m
     double slip;            // in m
+    double moment;          // if > 0 (in N m), slip = moment / (band's mean shear modulus x length x width)
 };
+
+// The patches of source.subfault_filename: one per line, 'x y z strike dip rake slip length
+// width' in the model's frame (m, degrees; x, y, z the patch center); '#' starts a comment.
+// In 2D y and length are ignored. Dies on a malformed line; rows without slip are skipped.
+std::vector<SlipPatch> read_subfault_table(const std::string& filename);
+
+// Length and width (in m) of a rupture of moment magnitude mw and the given rake by
+// source.scaling_relation_option 1: Wells and Coppersmith (1994, table 2A), subsurface
+// rupture length and down-dip width, for strike-slip, reverse or normal faulting by rake.
+void scaling_relation_size(int option, double mw, double rake, double& length, double& width);
 
 // Unit vectors of a patch in (east, north, up): along strike, down dip, the normal into
 // the hanging wall, and the hanging wall's slip direction.

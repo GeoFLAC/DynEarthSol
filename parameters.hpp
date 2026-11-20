@@ -603,12 +603,20 @@ struct Source {
 
     // slip_option 1: one rectangular patch (a segment in 2D)
     double_vec patch_center;    // [x, y, z] (2D: [x, z]), in m
-    double patch_strike;
+    double patch_strike;        // also the mechanism of slip_option 2
     double patch_dip;
     double patch_rake;
     double patch_length;        // along strike, in m; 3D only
     double patch_width;         // down dip, in m
     double patch_slip;          // in m
+
+    // slip_option 2: the patch a magnitude implies, through a scaling relation
+    double magnitude;           // moment magnitude Mw
+    double_vec hypocenter;      // [x, y, z] (2D: [x, z]), in m
+    int scaling_relation_option;
+
+    // slip_option 3: a table of patches, e.g. from a finite-fault inversion
+    std::string subfault_filename;
 };
 
 struct PointCloud {

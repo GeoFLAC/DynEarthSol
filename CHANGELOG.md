@@ -128,6 +128,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   the band of elements within `source.band_halfwidth` of it, as an eigenstrain
   ramped over `source.slip_duration_in_yr`. The band's moment is exact on any
   mesh, and the log reports it. Off by default.
+- `source.slip_option = 2` builds the patch from an earthquake's moment
+  magnitude, hypocenter and mechanism, sized by Wells and Coppersmith (1994);
+  `source.slip_option = 3` reads a table of patches, which
+  `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
 
 ### Changed
 

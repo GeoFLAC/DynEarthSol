@@ -1,6 +1,8 @@
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <vector>
 
 #include "constants.hpp"
@@ -10,6 +12,43 @@
 #include "utils.hpp"
 
 namespace {
+
+// Moment (N m) of moment magnitude mw, Hanks and Kanamori (1979) as in earthquake_state.cxx
+double moment_of_magnitude(double mw)
+{
+    return std::pow(10.0, 1.5 * mw + 9.1);
+}
+
+
+// slip_option 2: the patch a magnitude and a mechanism imply, centered on the hypocenter,
+// or lowered down dip until its top edge reaches z = 0 if it would rise above it
+SlipPatch scaled_patch(const Source& src)
+{
+    SlipPatch p;
+    p.strike = src.patch_strike;
+    p.dip = src.patch_dip;
+    p.rake = src.patch_rake;
+    scaling_relation_size(src.scaling_relation_option, src.magnitude, p.rake, p.length, p.width);
+    p.slip = 0;
+    p.moment = moment_of_magnitude(src.magnitude);
+    for (int d=0; d<NDIMS; ++d)
+        p.center[d] = src.hypocenter[d];
+
+    const double rise = p.center[NDIMS-1] + 0.5 * p.width * std::sin(p.dip * DEG2RAD);
+    if (rise > 0) {
+        double as3[3], ad3[3], n3[3], d3[3];
+        slip_patch_frame(p.strike, p.dip, p.rake, as3, ad3, n3, d3);
+        const double shift = rise / std::sin(p.dip * DEG2RAD);  // along down dip
+#ifdef THREED
+        for (int d=0; d<3; ++d) p.center[d] += shift * ad3[d];
+#else
+        p.center[0] += shift * ad3[0];
+        p.center[1] += shift * ad3[2];
+#endif
+    }
+    return p;
+}
+
 
 std::vector<SlipPatch> slip_patches(const Param& param)
 {
@@ -25,7 +64,14 @@ std::vector<SlipPatch> slip_patches(const Param& param)
         p.length = src.patch_length;
         p.width = src.patch_width;
         p.slip = src.patch_slip;
+        p.moment = 0;
         patches.push_back(p);
+    }
+    else if (src.slip_option == 2) {
+        patches.push_back(scaled_patch(src));
+    }
+    else if (src.slip_option == 3) {
+        patches = read_subfault_table(src.subfault_filename);
     }
     return patches;
 }
@@ -83,14 +129,28 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
 {
     const std::vector<SlipPatch> patches = slip_patches(param);
     const double halfwidth = param.source.band_halfwidth * param.mesh.resolution;
+    const bool report_each = patches.size() <= 10;
 
     var.slip_eigenstrain = new tensor_t(var.nelem, 0);
     tensor_t& eps = *var.slip_eigenstrain;
     std::vector<char> in_band(var.nelem);
 
+    array_t centroid(var.nelem);
+    for (int e=0; e<var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double c[NDIMS] = {0};
+        for (int k=0; k<NODES_PER_ELEM; ++k)
+            for (int i=0; i<NDIMS; ++i)
+                c[i] += (*var.coord)[conn[k]][i] / NODES_PER_ELEM;
+        for (int i=0; i<NDIMS; ++i) centroid[e][i] = c[i];
+    }
+
+    const std::ios::fmtflags flags = std::cout.flags();
+    const std::streamsize precision = std::cout.precision();
     std::cout << "  Prescribed slip: eigenstrain band of half-width " << std::lround(halfwidth)
               << " m on " << patches.size() << " patch(es), " << var.nelem << " elements\n";
 
+    double total_moment = 0;
     for (std::size_t p=0; p<patches.size(); ++p) {
         const SlipPatch& sp = patches[p];
         double as3[3], ad3[3], n3[3], d3[3];
@@ -101,11 +161,6 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
         to_model(n3, n);
         to_model(d3, d);
 
-        double s[NDIMS];
-        for (int i=0; i<NDIMS; ++i) s[i] = sp.slip * d[i];
-        double sn[NSTR];
-        sym_outer(s, n, sn);
-
 #ifdef THREED
         const double area = sp.length * sp.width;
 #else
@@ -113,14 +168,10 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
 #endif
 
         int count = 0;
-        double band_volume = 0;
+        double band_volume = 0, mu_volume = 0;
         for (int e=0; e<var.nelem; ++e) {
-            ConstConnAccessor conn = (*var.connectivity)[e];
-            double r[NDIMS] = {0};
-            for (int k=0; k<NODES_PER_ELEM; ++k)
-                for (int i=0; i<NDIMS; ++i)
-                    r[i] += (*var.coord)[conn[k]][i] / NODES_PER_ELEM;
-            for (int i=0; i<NDIMS; ++i) r[i] -= sp.center[i];
+            double r[NDIMS];
+            for (int i=0; i<NDIMS; ++i) r[i] = centroid[e][i] - sp.center[i];
 
             bool in = std::fabs(dot(r, ad)) <= 0.5 * sp.width &&
                       std::fabs(dot(r, n)) <= halfwidth;
@@ -131,6 +182,7 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
             if (in) {
                 ++count;
                 band_volume += (*var.volume)[e];
+                mu_volume += var.mat->shearm(e) * (*var.volume)[e];
             }
         }
         if (count == 0) {
@@ -138,41 +190,144 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
                       " contains no element centroid; ",
                       "widen source.band_halfwidth or check the patch position.");
         }
+        const double mu = mu_volume / band_volume;
+        // a moment sets the slip through the band's own rigidity
+        const double slip = sp.moment > 0 ? sp.moment / (mu * sp.length * sp.width) : sp.slip;
+
+        double s[NDIMS];
+        for (int i=0; i<NDIMS; ++i) s[i] = slip * d[i];
+        double sn[NSTR];
+        sym_outer(s, n, sn);
 
         // potency A sym(s (x) n) spread over the band's actual volume
         const double scale = area / band_volume;
-        double mu_volume = 0;
         for (int e=0; e<var.nelem; ++e) {
             if (!in_band[e]) continue;
             for (int i=0; i<NSTR; ++i)
                 eps[e][i] += scale * sn[i];
-            mu_volume += var.mat->shearm(e) * (*var.volume)[e];
         }
-        const double mu = mu_volume / band_volume;
         // sym(s (x) n) has Frobenius norm |s|/sqrt(2) when s lies in the plane, so this
         // equals mu A |s| unless the frame is wrong
         double scaled[NSTR];
         for (int i=0; i<NSTR; ++i) scaled[i] = scale * sn[i];
         const double moment_band = std::sqrt(2.0) * frobenius(scaled) * mu_volume;
-        const double moment = mu * area * sp.slip;
+        const double moment = mu * area * slip;
+        total_moment += moment;
 
-        const std::ios::fmtflags flags = std::cout.flags();
-        const std::streamsize precision = std::cout.precision();
-        std::cout << std::scientific << std::setprecision(4)
-                  << "    patch " << p << ": " << count << " elements, effective width "
-                  << band_volume / area << " m, mean shear modulus " << mu << " Pa, M0 "
-                  << moment << (NDIMS == 3 ? " N m" : " N m/m") << " (band sum " << moment_band << ")";
+        if (report_each) {
+            std::cout << std::scientific << std::setprecision(4)
+                      << "    patch " << p << ": " << count << " elements, effective width "
+                      << band_volume / area << " m, mean shear modulus " << mu << " Pa";
+            if (sp.moment > 0)
+                std::cout << ", length " << sp.length << " m, width " << sp.width
+                          << " m, slip " << slip << " m";
+            std::cout << ", M0 " << moment << (NDIMS == 3 ? " N m" : " N m/m")
+                      << " (band sum " << moment_band << ")";
 #ifdef THREED
-        std::cout << std::fixed << std::setprecision(2)
-                  << ", Mw " << (2.0 / 3.0) * (std::log10(moment) - 9.1);
+            std::cout << std::fixed << std::setprecision(2)
+                      << ", Mw " << (2.0 / 3.0) * (std::log10(moment) - 9.1);
 #endif
-        std::cout << '\n';
-        std::cout.flags(flags);
-        std::cout.precision(precision);
+            std::cout << '\n';
+        }
     }
+    std::cout << std::scientific << std::setprecision(4)
+              << "    total M0 " << total_moment << (NDIMS == 3 ? " N m" : " N m/m");
+#ifdef THREED
+    std::cout << std::fixed << std::setprecision(2)
+              << ", Mw " << (2.0 / 3.0) * (std::log10(total_moment) - 9.1);
+#endif
+    std::cout << '\n';
+    std::cout.flags(flags);
+    std::cout.precision(precision);
 }
 
 } // namespace
+
+
+std::vector<SlipPatch> read_subfault_table(const std::string& filename)
+{
+    std::ifstream f(filename);
+    if (! f) {
+        die_error(EXIT_IO_OPEN, "cannot open source.subfault_filename '", filename, "'.");
+    }
+
+    std::vector<SlipPatch> patches;
+    std::string line;
+    for (int lineno=1; std::getline(f, line); ++lineno) {
+        const std::size_t hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+        std::istringstream s(line);
+        double v[9];
+        int n = 0;
+        while (n < 9 && s >> v[n]) ++n;
+        if (n == 0 && s.eof()) continue;  // blank or comment
+
+        double extra;
+        if (n != 9 || (s >> extra)) {
+            die_error(EXIT_CONFIG_DATA, filename, ":", lineno, " must list 9 numbers ",
+                      "'x y z strike dip rake slip length width'.");
+        }
+
+        SlipPatch p;
+#ifdef THREED
+        p.center[0] = v[0];  p.center[1] = v[1];  p.center[2] = v[2];
+#else
+        p.center[0] = v[0];  p.center[1] = v[2];
+#endif
+        p.strike = v[3];
+        p.dip = v[4];
+        p.rake = v[5];
+        p.slip = v[6];
+        p.length = v[7];
+        p.width = v[8];
+        p.moment = 0;
+
+        if (!(p.dip > 0 && p.dip <= 90) || !(p.width > 0) || p.slip < 0
+#ifdef THREED
+            || !(p.length > 0)
+#endif
+            ) {
+            die_error(EXIT_CONFIG_DATA, filename, ":", lineno, ": dip must be in (0, 90], ",
+                      "slip >= 0, and length and width > 0.");
+        }
+#ifndef THREED
+        double as[3], ad[3], n3[3], d[3];
+        slip_patch_frame(p.strike, p.dip, p.rake, as, ad, n3, d);
+        if (std::fabs(n3[1]) > 1e-9 || std::fabs(d[1]) > 1e-9) {
+            die_error(EXIT_CONFIG_DATA, filename, ":", lineno, ": in 2D the strike must be 0 ",
+                      "or 180 and the rake 90 or -90 (in-plane dip slip).");
+        }
+#endif
+        if (p.slip > 0) patches.push_back(p);
+    }
+    if (patches.empty()) {
+        die_error(EXIT_CONFIG_DATA, "source.subfault_filename '", filename,
+                  "' has no patch with slip.");
+    }
+    return patches;
+}
+
+
+void scaling_relation_size(int option, double mw, double rake, double& length, double& width)
+{
+    // Wells and Coppersmith (1994), table 2A: log10(km) = a + b Mw, for the subsurface
+    // rupture length (RLD) and the down-dip rupture width (RW). Rake classes as theirs:
+    // within 45 degrees of horizontal is strike slip, otherwise reverse (up) or normal.
+    (void) option;  // only option 1 so far; input.cxx validates it
+    const double s = std::sin(rake * DEG2RAD);
+    double a_len, b_len, a_wid, b_wid;
+    if (std::fabs(s) < std::sin(45 * DEG2RAD)) {
+        a_len = -2.57; b_len = 0.62; a_wid = -0.76; b_wid = 0.27;  // strike slip
+    }
+    else if (s > 0) {
+        a_len = -2.42; b_len = 0.58; a_wid = -1.61; b_wid = 0.41;  // reverse
+    }
+    else {
+        a_len = -1.88; b_len = 0.50; a_wid = -1.14; b_wid = 0.35;  // normal
+    }
+    length = 1e3 * std::pow(10.0, a_len + b_len * mw);
+    width = 1e3 * std::pow(10.0, a_wid + b_wid * mw);
+}
 
 
 void slip_patch_frame(double strike, double dip, double rake,

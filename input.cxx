@@ -1247,6 +1247,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Prescribed fault slip, applied as an eigenstrain in a band of elements around the fault.\n"
          "0: none.\n"
          "1: one rectangular patch (a segment in 2D) set by the source.patch_* parameters.\n"
+         "2: one patch from an earthquake: source.magnitude, source.hypocenter and the mechanism\n"
+         "   source.patch_strike/dip/rake; source.scaling_relation_option sizes it, and the slip\n"
+         "   gives the moment with the band's shear modulus.\n"
+         "3: the patches listed in source.subfault_filename (utils/slip_source.py writes one\n"
+         "   from a finite-fault model).\n"
          "Coordinates: x east, y north, z up. In 2D only in-plane dip slip can be prescribed.")
         ("source.slip_start_time_in_yr", opt::value<double>(&p.source.slip_start_time_in_yr)->default_value(0),
          "Time when the slip starts (in years, >= 0).")
@@ -1272,6 +1277,19 @@ static void declare_parameters(opt::Registry &cfg,
          "Width of the patch down dip (in meters).")
         ("source.patch_slip", opt::value<double>(&p.source.patch_slip)->default_value(0),
          "Slip of the hanging wall relative to the footwall (in meters).")
+        ("source.magnitude", opt::value<double>(&p.source.magnitude)->default_value(0),
+         "Moment magnitude Mw of the earthquake (slip_option 2).")
+        ("source.hypocenter", opt::list()->default_value("[]"),
+         "Hypocenter '[x, y, z]' (2D: '[x, z]'), in meters (slip_option 2). The patch is centered "
+         "on it, or moved down dip until its top edge is at z = 0 if it would reach above.")
+        ("source.scaling_relation_option", opt::value<int>(&p.source.scaling_relation_option)->default_value(1),
+         "Size of the patch of slip_option 2 from the magnitude.\n"
+         "1: Wells and Coppersmith (1994, table 2A): subsurface rupture length and down-dip width "
+         "for strike-slip, reverse or normal faulting, by the rake.")
+        ("source.subfault_filename", opt::value<std::string>(&p.source.subfault_filename)->default_value(""),
+         "Table of patches (slip_option 3): one per line, 'x y z strike dip rake slip length width' "
+         "in meters and degrees, (x, y, z) the patch center in the model; '#' starts a comment. "
+         "In 2D y and length are ignored.")
         ;
 
     /* These parameters will enable additional debugging output. DO NOT document these parameters
@@ -2311,8 +2329,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     // source
     //
     {
-        if (p.source.slip_option != 0 && p.source.slip_option != 1) {
-            die(EXIT_CONFIG_VALUE, "source.slip_option must be 0 or 1.");
+        if (p.source.slip_option < 0 || p.source.slip_option > 3) {
+            die(EXIT_CONFIG_VALUE, "source.slip_option must be 0, 1, 2 or 3.");
         }
         if (p.source.slip_option != 0) {
             if (p.mat.rheol_type == MatProps::rh_viscous) {
@@ -2338,6 +2356,24 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (!(p.source.patch_width > 0) || !(p.source.patch_slip > 0)) {
                 die(EXIT_CONFIG_VALUE, "source.patch_width and source.patch_slip must be > 0.");
             }
+        }
+        if (p.source.slip_option == 2) {
+            get_numbers(vm, "source.hypocenter", p.source.hypocenter, NDIMS,
+                        "the number of dimensions");
+            if (!(p.source.magnitude > 0)) {
+                die(EXIT_CONFIG_VALUE, "source.magnitude must be > 0.");
+            }
+            if (p.source.scaling_relation_option != 1) {
+                die(EXIT_CONFIG_VALUE, "source.scaling_relation_option must be 1.");
+            }
+        }
+        if (p.source.slip_option == 3) {
+            if (p.source.subfault_filename.empty()) {
+                die(EXIT_CONFIG_VALUE, "source.subfault_filename must be given.");
+            }
+            read_subfault_table(p.source.subfault_filename);  // dies on a bad table
+        }
+        if (p.source.slip_option == 1 || p.source.slip_option == 2) {
             if (!(p.source.patch_dip > 0 && p.source.patch_dip <= 90)) {
                 die(EXIT_CONFIG_VALUE, "source.patch_dip must be in (0, 90].");
             }
