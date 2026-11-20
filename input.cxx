@@ -184,10 +184,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Shape of the domain.\n"
          "0: box, x in [0, xlength], z in [-zlength, 0] (and y in [0, ylength] in 3D).\n"
          "1: spherical, centred at the origin, with the top surface at radius mesh.outer_radius "
-         "and mesh.zlength the shell thickness. 2D only for now: an annulus in the x-z plane, or "
-         "the sector of it between mesh.angle_min and mesh.angle_max. Gravity points to the "
-         "centre; mesh.xlength and mesh.ylength do not shape the domain. mesh.meshing_option 1 "
-         "generates the annulus; 90 and 91 read a .poly file in the same centred coordinates.\n")
+         "and mesh.zlength the shell thickness. In 2D an annulus in the x-z plane, or the sector "
+         "of it between mesh.angle_min and mesh.angle_max. In 3D the chunk between mesh.lon_min, "
+         "mesh.lon_max, mesh.lat_min and mesh.lat_max (z toward the north pole, x toward longitude "
+         "0); its longitude walls are slant boundaries n0 and n1 and its latitude walls the y0 "
+         "(south) and y1 (north) sides. Gravity points to the centre; mesh.xlength and "
+         "mesh.ylength do not shape the domain. mesh.meshing_option 1 generates the domain; 90 "
+         "and 91 read a .poly file in the same centred coordinates.\n")
         ("mesh.outer_radius", opt::value<double>(&p.mesh.outer_radius)->default_value(6371e3),
          "Radius of the top (reference) surface with mesh.geometry_option = 1 (in meters). "
          "Depth is measured from it.")
@@ -197,6 +200,15 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.angle_max", opt::value<double>(&p.mesh.angle_max)->default_value(10),
          "Second angular bound, as mesh.angle_min; its side wall is slant boundary n1 (bc.vbc_n1). "
          "angle_max - angle_min = 360 makes a full annulus, which has no side wall.")
+        ("mesh.lon_min", opt::value<double>(&p.mesh.lon_min)->default_value(-10),
+         "Western longitude of a 3D mesh.geometry_option = 1 chunk (in degrees); its wall is "
+         "slant boundary n0 (bc.vbc_n0).")
+        ("mesh.lon_max", opt::value<double>(&p.mesh.lon_max)->default_value(10),
+         "Eastern longitude of the chunk (in degrees); its wall is slant boundary n1 (bc.vbc_n1).")
+        ("mesh.lat_min", opt::value<double>(&p.mesh.lat_min)->default_value(-10),
+         "Southern latitude of the chunk (in degrees); its wall is the y0 side (bc.vbc_y0).")
+        ("mesh.lat_max", opt::value<double>(&p.mesh.lat_max)->default_value(10),
+         "Northern latitude of the chunk (in degrees); its wall is the y1 side (bc.vbc_y1).")
 
         ("mesh.resolution", opt::value<double>(&p.mesh.resolution)->required(),
          "Spatial resolution (in meters)")
@@ -2474,16 +2486,24 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.geometry_option != 0) {
         if (p.mesh.geometry_option != 1)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option must be 0 (box) or 1 (spherical).");
-#ifdef THREED
-        die(EXIT_UNSUPPORTED_DIM, "mesh.geometry_option = 1 is not available in 3D yet.");
-#endif
         if (!(p.mesh.zlength > 0 && p.mesh.outer_radius > p.mesh.zlength))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.outer_radius > "
                 "mesh.zlength > 0 (mesh.zlength is the shell thickness).");
+#ifdef THREED
+        // A chunk only: the full shell and a chunk reaching a pole have no generator yet.
+        if (!(p.mesh.lat_min > -90 && p.mesh.lat_min < p.mesh.lat_max && p.mesh.lat_max < 90))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs -90 < mesh.lat_min < "
+                "mesh.lat_max < 90.");
+        const double lon_span = p.mesh.lon_max - p.mesh.lon_min;
+        if (!(lon_span > 0 && lon_span < 360))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs 0 < mesh.lon_max - "
+                "mesh.lon_min < 360.");
+#else
         const double span = p.mesh.angle_max - p.mesh.angle_min;
         if (!(span > 0 && span <= 360))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
                 "mesh.angle_min <= 360.");
+#endif
         if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
             p.mesh.meshing_option != 91)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 takes mesh.meshing_option 1, 90 or 91.");
@@ -2510,6 +2530,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
              "bc.vbc_z0 other than 0, or 3 with bc.vbc_val_z0 = 0"},
             {p.bc.vbc_z1 != 0 && !(p.bc.vbc_z1 == 3 && p.bc.vbc_val_z1 == 0),
              "bc.vbc_z1 other than 0, or 3 with bc.vbc_val_z1 = 0"},
+#ifdef THREED
+            // The latitude walls are cones. Only "fixed at rest" means the same there as on a
+            // box side, and a free side would get the box's lithostatic support along z.
+            {!(p.bc.vbc_y0 == 3 && p.bc.vbc_val_y0 == 0),
+             "bc.vbc_y0 other than 3 with bc.vbc_val_y0 = 0 (the lat_min wall)"},
+            {!(p.bc.vbc_y1 == 3 && p.bc.vbc_val_y1 == 0),
+             "bc.vbc_y1 other than 3 with bc.vbc_val_y1 = 0 (the lat_max wall)"},
+#endif
         };
         for (const auto &b : box_only)
             if (b.used) {

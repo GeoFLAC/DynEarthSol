@@ -2042,7 +2042,6 @@ static bool is_full_annulus(const Mesh &mesh)
 {
     return mesh.geometry_option == 1 && mesh.angle_max - mesh.angle_min >= 360;
 }
-#endif
 
 
 // mesh.geometry_option 1, meshing_option 1 (2D): the annulus centred at the origin of the
@@ -2051,11 +2050,8 @@ static bool is_full_annulus(const Mesh &mesh)
 // inner arc BOUNDZ0; a sector's side walls at angle_min and angle_max are slant boundaries
 // n0 and n1, straight lines through the origin and so planar as create_boundary_normals
 // requires.
-static void new_mesh_annulus(const Param& param, Variables& var)
+static void new_mesh_spherical(const Param& param, Variables& var)
 {
-#ifdef THREED
-    die(EXIT_UNSUPPORTED_DIM, "mesh.geometry_option = 1 is not available in 3D yet.");
-#else
     const Mesh &m = param.mesh;
     const double r_out = m.outer_radius;
     const double r_in = m.outer_radius - m.zlength;
@@ -2118,8 +2114,94 @@ static void new_mesh_annulus(const Param& param, Variables& var)
     points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
                    static_cast<int>(segflags.size()), segments.data(), segflags.data(),
                    nregions, regattr.data(), elem_size, 0);
-#endif
 }
+
+#else
+
+// mesh.geometry_option 1, meshing_option 1 (3D): the chunk between mesh.lon_min, lon_max,
+// lat_min and lat_max (degrees; z toward the north pole, x toward longitude 0), from radius
+// outer_radius - zlength to outer_radius. Its surface is the boundary of a longitude x
+// latitude x radius grid with nodes about mesh.resolution apart (along the widest parallel),
+// each grid quad split in two triangles; TetGen fills the inside. The outer sphere is
+// BOUNDZ1, the inner BOUNDZ0, the longitude walls (planes through the z axis, so planar as
+// create_boundary_normals requires) the slant boundaries n0 and n1, and the latitude walls
+// (cones) BOUNDY0 (south) and BOUNDY1 (north).
+static void new_mesh_spherical(const Param& param, Variables& var)
+{
+    const Mesh &m = param.mesh;
+    const double r_out = m.outer_radius;
+    const double r_in = m.outer_radius - m.zlength;
+    const double lon0 = m.lon_min * DEG2RAD, dlon = (m.lon_max - m.lon_min) * DEG2RAD;
+    const double lat0 = m.lat_min * DEG2RAD, dlat = (m.lat_max - m.lat_min) * DEG2RAD;
+    // the widest parallel of the chunk sets the longitude spacing
+    const double cos_max = (m.lat_min <= 0 && m.lat_max >= 0) ? 1.0 :
+        std::max(std::cos(lat0), std::cos(lat0 + dlat));
+    const int nlon = std::max(1, static_cast<int>(std::ceil(r_out * cos_max * dlon / m.resolution)));
+    const int nlat = std::max(1, static_cast<int>(std::ceil(r_out * dlat / m.resolution)));
+    const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
+
+    // Number the grid nodes on the chunk's surface only.
+    auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
+    std::vector<int> id((nlon + 1) * (nlat + 1) * (nr + 1), -1);
+    std::vector<double> points;
+    for (int k=0; k<=nr; ++k)
+        for (int j=0; j<=nlat; ++j)
+            for (int i=0; i<=nlon; ++i) {
+                if (i != 0 && i != nlon && j != 0 && j != nlat && k != 0 && k != nr) continue;
+                const double r = r_in + m.zlength * k / nr;
+                const double lon = lon0 + dlon * i / nlon;
+                const double lat = lat0 + dlat * j / nlat;
+                id[grid(i, j, k)] = static_cast<int>(points.size()) / NDIMS;
+                points.push_back(r * std::cos(lat) * std::cos(lon));
+                points.push_back(r * std::cos(lat) * std::sin(lon));
+                points.push_back(r * std::sin(lat));
+            }
+
+    std::vector<int> segments, segflags;
+    // the two triangles of the quad a-b-c-d, in order around it
+    auto quad = [&](int a, int b, int c, int d, int flag) {
+        const int tri[2][3] = {{a, b, c}, {a, c, d}};
+        for (const auto &t : tri) {
+            segments.insert(segments.end(), t, t + 3);
+            segflags.push_back(flag);
+        }
+    };
+    for (int j=0; j<nlat; ++j)
+        for (int i=0; i<nlon; ++i) {
+            quad(id[grid(i,j,nr)], id[grid(i+1,j,nr)], id[grid(i+1,j+1,nr)], id[grid(i,j+1,nr)], BOUNDZ1);
+            quad(id[grid(i,j,0)], id[grid(i+1,j,0)], id[grid(i+1,j+1,0)], id[grid(i,j+1,0)], BOUNDZ0);
+        }
+    for (int k=0; k<nr; ++k) {
+        for (int j=0; j<nlat; ++j) {
+            quad(id[grid(0,j,k)], id[grid(0,j+1,k)], id[grid(0,j+1,k+1)], id[grid(0,j,k+1)], BOUNDN0);
+            quad(id[grid(nlon,j,k)], id[grid(nlon,j+1,k)], id[grid(nlon,j+1,k+1)], id[grid(nlon,j,k+1)], BOUNDN1);
+        }
+        for (int i=0; i<nlon; ++i) {
+            quad(id[grid(i,0,k)], id[grid(i+1,0,k)], id[grid(i+1,0,k+1)], id[grid(i,0,k+1)], BOUNDY0);
+            quad(id[grid(i,nlat,k)], id[grid(i+1,nlat,k)], id[grid(i+1,nlat,k+1)], id[grid(i,nlat,k+1)], BOUNDY1);
+        }
+    }
+
+    // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
+    const int attr_ndata = NDIMS+2;
+    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
+    std::vector<double> regattr(nregions * attr_ndata);
+    const double r_mid = r_out - 0.5 * m.zlength;
+    const double lon_mid = lon0 + 0.5 * dlon, lat_mid = lat0 + 0.5 * dlat;
+    for (int i = 0; i < nregions; i++) {
+        regattr[i * attr_ndata] = r_mid * std::cos(lat_mid) * std::cos(lon_mid);
+        regattr[i * attr_ndata + 1] = r_mid * std::cos(lat_mid) * std::sin(lon_mid);
+        regattr[i * attr_ndata + 2] = r_mid * std::sin(lat_mid);
+        regattr[i * attr_ndata + 3] = 0;
+        regattr[i * attr_ndata + 4] = -1;
+    }
+
+    const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
+    points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
+                   static_cast<int>(segflags.size()), segments.data(), segflags.data(),
+                   nregions, regattr.data(), elem_size, 3);
+}
+#endif
 
 
 void new_mesh_refined_zone(const Param& param, Variables& var)
@@ -3843,7 +3925,7 @@ void create_new_mesh(const Param& param, Variables& var)
     switch (param.mesh.meshing_option) {
     case 1:
         if (param.mesh.geometry_option == 1) {
-            new_mesh_annulus(param, var);
+            new_mesh_spherical(param, var);
         } else if (param.mesh.meshing_elem_shape == 0) {
             new_mesh_uniform_resolution(param, var);
         } else if (param.mesh.meshing_elem_shape == 1) {
