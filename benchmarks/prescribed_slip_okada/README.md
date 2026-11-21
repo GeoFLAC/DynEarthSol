@@ -82,4 +82,6 @@ a wider one smears farther.
 
 The PT solver (`control.has_PT = yes`) reaches the same answer as dynamic
 relaxation (4.95% against 4.96% in 3D at 2 km) in about half the time with
-`control.PT_option = 1`; "(PT)" marks the rows it gave.
+`control.PT_option = 1`; "(PT)" marks the rows it gave. With the default
+`control.PT_option = 0` the first step of the 2 km strike slip needs more than
+the default 5000 iterations; `control.PT_max_iter = 20000` is enough.
