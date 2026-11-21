@@ -328,6 +328,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
   (`PROFILE_RANGE` in `profile_range.hpp`) ([#153]).
+- Explicit GVS runs strain the elements over the timestep that moved them, so
+  stress and mesh no longer drift apart while the timestep changes; their
+  results change, and runs without GVS are unchanged.
 - Explicit/GVS output cadence and pending remesh stages survive restart.
   Changed timestep controls refresh timestep and mass together; fixed-mesh
   GVS also refreshes both from the accepted velocity. Large output intervals

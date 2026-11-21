@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Check surface displacement and exact explicit/GVS continuation across remesh."""
+"""Check surface displacement and exact explicit/GVS continuation across remesh.
+
+GVS runs once with the fixture's fixed dt and once choosing dt itself, so the
+dt of the last mesh motion differs from the next step's and must survive the
+restart."""
 import argparse
 from itertools import combinations
 import json
@@ -197,9 +201,11 @@ def main():
     args = parser.parse_args(); exe = args.exe.resolve(); out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     matched = 0
-    for method in ('explicit', 'gvs'):
+    for method in ('explicit', 'gvs', 'gvs-dynamic-dt'):
         cfg = configuration()
-        cfg['control']['use_global_velocity_scaling'] = str(method == 'gvs')
+        cfg['control']['use_global_velocity_scaling'] = str(method != 'explicit')
+        if method == 'gvs-dynamic-dt':
+            del cfg['control']['fixed_dt']
         matched += check_continuation(exe, out/f'restart-{method}', cfg)
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]

@@ -262,6 +262,18 @@ def main():
         print(f"{case}: restart on two ranks from an MPI checkpoint: "
               f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
 
+    # Explicit global velocity scaling changes dt every step, and update_stress() strains the
+    # elements over the dt of the last mesh motion, which the ranks get with each command.
+    cfg = configure(2, True, 1000, steps=40, output_interval=10)
+    cfg["control"]["use_global_velocity_scaling"] = "yes"
+    reference, _ = run("gvs-parent", cfg, executables["serial"])
+    for ranks in (r for r in args.ranks if r > 1):
+        current, timing = run(f"gvs-mpi{ranks}", cfg, executables["mpi"], ranks)
+        exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
+        results["checks"].append(dict(case="gvs", ranks=ranks, bit_exact=exact, timing=timing))
+        print(f"gvs: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
+              flush=True)
+
     # Surface option 1 runs on the ranks between mesh checks, so the 3D checkpoints written
     # between them hold surface accumulators collected from the ranks.
     if args.serial3d:

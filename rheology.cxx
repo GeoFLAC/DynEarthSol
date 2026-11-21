@@ -2009,6 +2009,15 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_maximum_shear;
     const bool start_angles = param.control.iterative_return_mapping_option == 0;
+    // An explicit step strains the elements by the previous step's velocity, which has
+    // already moved and rotated them over the previous step's dt. The strain must use
+    // that dt too, or strain and mesh drift apart by the velocity times the change of
+    // dt, step after step. Global velocity scaling changes dt every step. Other
+    // explicit runs change it little and seldom and keep the step's dt, as before;
+    // a PT step solves its velocity with its own dt.
+    const double strain_dt = (param.control.use_global_velocity_scaling &&
+                              !param.control.has_PT && param.control.has_moving_mesh)
+        ? var.motion_dt : var.dt;
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;
@@ -2019,7 +2028,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, initial_equilibrium, \
-                     needs_projected_velocity, start_angles) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
+                     needs_projected_velocity, start_angles, strain_dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) // TODO: ACC: CPU and GPU results are differet because of using 3x3 in elasto_plastic
@@ -2105,14 +2114,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // update strain with strain rate
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
-            es[i] += edot[i] * var.dt;
+            es[i] += edot[i] * strain_dt;
         }
 
         // modified strain increment
         double de[NSTR];
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
-            de[i] = edot[i] * var.dt;
+            de[i] = edot[i] * strain_dt;
         }
 
         // delta_plstrain is the plastic-strain increment of THIS step (output as
