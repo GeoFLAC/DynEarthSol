@@ -2097,16 +2097,15 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     //
     // Surface handling: melt arriving at the top row leaves through the one-way Darcy valve in
     // compute_darcy_flux (counted in the boundary outflux slots), and bc.surface_extrusion
-    // books it as a solid deposit. Nothing intercepts it HERE any more: bc.surface_drain_efficiency deleted a
-    // fraction of the net top-row inflow and mat.porosity_background_relax then relaxed the same rows toward
-    // phi0 -- both retired as non-conservative scaffolding. The optional bc.fix_top_porosity pin
-    // (STAGE 3, default OFF) is the only survivor of that family, and it INHERITS their failure
-    // modes rather than escaping them: holding the band flat is itself a one-cell step at the
-    // band's inner edge (the sponge at least tapered), under bc.surface_extrusion it
-    // re-manufactures the melt the melt-free deposit's dilution removed, and a pin target
-    // at or below the element's threshold (cf_phi_c_eff) gives k = 0 and seals the surface
-    // valve. It is a boundary condition someone opts into, not a default correction -- read the
-    // melt_pinned_top ledger column, not the flag, and do not make any of this unconditional again.
+    // books it as a solid deposit; nothing intercepts it HERE. The optional bc.fix_top_porosity pin
+    // (STAGE 3, default OFF) is a boundary condition someone opts into, with known failure modes:
+    // the flat band is a one-cell step at its inner edge; under bc.surface_extrusion it
+    // re-manufactures the melt the melt-free deposit's dilution removed; a pin target at or below
+    // the element's threshold (cf_phi_c_eff) gives k = 0 and seals the surface valve. Read the
+    // led_pinned_top ledger column, not the flag. Never make a surface correction unconditional.
+    // DEV(tried, 2026-09-09): non-conservative surface interceptors (a top-row drain, a relaxation
+    //   toward phi0) were retired (commit "refactor: retire drain, hyperdiffusion, sponge,
+    //   pair_top, coeff_smooth").
     if (stages & PHI_TRANSPORT) {
         // Prescribed conversion point source (fluid_source.gaussian_rate): the POROSITY side,
         // Dphi/Dt += Gamma_v (the volume the consumed solid vacates).
