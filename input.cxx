@@ -2413,27 +2413,6 @@ static void declare_parameters(opt::Registry &cfg,
          "Regularization width of the zeta_eff sigmoid as a FRACTION of p* = "
          "(rho_s - rho_f)*g*delta_c (Rass reference 0.01; use >= ~0.03 at marginal resolution). "
          "The smooth tanh switch IS the regularization -- never a Heaviside. Default 0.03.\n")
-        ("mat.dilatancy_porosity_coeff", opt::value<double>(&p.mat.dilatancy_porosity_coeff)->default_value(0.0),
-         "Plastic dilatancy porosity source D (Hegyi et al. 2026 Eq. 4; Stage C3 of "
-         "doc/dev/compaction-flow-yp-pair.md): shear-yielding elements create pore space at "
-         "dphi/dt = 2*D_eff*(delta_plstrain/dt)*(1-phi), D_eff = D*max(0, 1 - phi/"
-         "dilatancy_porosity_limit), budget-attributed (melt_plastic). In pair mode the v4 "
-         "derivation applies: the in-pair suction cancels against the conjugate exchange and "
-         "only the ambient-overpressure supply gate survives (parameters.hpp v4 note); "
-         "non-pair keeps the v2 relaxation-factored suction. Typical D ~ 0.01. Requires "
-         "compaction flow + a plastic rheology. 0 (default) = off, bit-exact.\n"
-         "CALIBRATION vs the Mohr-Coulomb dilation angle: with "
-         "an MC frame D ~ sin(psi) to leading order; exactly D = [sin(psi)/(1-sin(psi))] "
-         "divided by the depls invariant sqrt((3+2*anpsi+3*anpsi^2)/8), anpsi = "
-         "(1+sin psi)/(1-sin psi). So the validated D = 1e-3 corresponds to psi ~ 0.06 deg, "
-         "and a geological psi = 10-35 deg maps to D = 0.17-0.53 -- above this parameter's "
-         "[0, 0.1] ceiling and 17-53x past the D_cr ~ 0.012 detonation line. D and "
-         "mat.dilation_angle0/1 are NOT one degree of freedom (anpsi also scales the plastic "
-         "multiplier; D is a pure supply-gated mass source), so setting BOTH is rejected at "
-         "input time as a double-count.\n")
-        ("mat.dilatancy_porosity_limit", opt::value<double>(&p.mat.dilatancy_porosity_limit)->default_value(0.30),
-         "Critical-state / disaggregation porosity ending the dilatancy ramp (Keller range "
-         "0.25-0.35). Default 0.30.\n")
         ("mat.rock_melt_freeze_dT", opt::value<double>(&p.mat.rock_melt_freeze_dT)->default_value(0.0),
          "fluid_source.melting_law = katz: the melt's own solidus, an offset [K] below the dry Katz "
          "(2003) eq. 4 solidus Ts(P): consolidation needs F = 0 and T < Ts - dT (with water, "
@@ -4674,73 +4653,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_dphi_frac must be >= 0 (0 = off); got ",
                           p.control.compaction_dphi_frac, ".");
             }
-            if ( p.mat.dilatancy_porosity_coeff < 0.0 || p.mat.dilatancy_porosity_coeff > 0.1 ) {
-                std::cerr << "Error: mat.dilatancy_porosity_coeff must be in [0, 0.1] (0 = off; "
-                          << "physical D ~ 0.01, Hegyi D_cr ~ 0.012); got "
-                          << p.mat.dilatancy_porosity_coeff << ".\n";
-                die(EXIT_CONFIG_VALUE);
-            }
-            if ( p.mat.dilatancy_porosity_coeff > 0.0 ) {
-                // Double-count guard: the MC dilation
-                // angle and the C3 porosity source are both shear-induced dilation from the
-                // same plastic increment. Latent today -- every such cfg sets dilation = [0].
-                std::vector<double> dil0_local, dil1_local;
-                get_numbers(vm, "mat.dilation_angle0", dil0_local, p.mat.nmat, "mat.num_materials", true);
-                get_numbers(vm, "mat.dilation_angle1", dil1_local, p.mat.nmat, "mat.num_materials", true);
-                for (int m = 0; m < p.mat.nmat; ++m) {
-                    if ( dil0_local[m] != 0.0 || dil1_local[m] != 0.0 ) {
-                        std::cerr << "Error: mat.dilatancy_porosity_coeff > 0 together with a nonzero "
-                                  << "mat.dilation_angle0/1 (material " << m << ": "
-                                  << dil0_local[m] << " / " << dil1_local[m] << " deg) "
-                                  << "double-counts shear-induced dilation -- the MC flow rule "
-                                  << "dilates the solid AND the C3 source creates porosity from "
-                                  << "the same plastic increment. Set dilation_angle0/1 = [0] "
-                                  << "(the compaction-flow convention) or mat.dilatancy_porosity_coeff = 0.\n";
-                        die(EXIT_CONFIG_VALUE);
-                    }
-                }
-                if ( p.control.compaction_dphi_frac <= 0.0 ) {
-                    std::cerr << "Error: mat.dilatancy_porosity_coeff requires the porosity-rate "
-                              << "adaptive dt, control.compaction_dphi_frac > 0 (recommended 0.05) -- the "
-                              << "C3 v3 stability argument bounds the per-substep in-pair "
-                              << "increment THROUGH that limiter (the demand rate is folded "
-                              << "into it in compute_dt); with it off the suction is "
-                              << "dt-unbounded.\n";
-                    die(EXIT_CONFIG_VALUE);
-                }
-                if ( p.mat.dilatancy_porosity_coeff >= 1.0e-2 )
-                    std::cerr << "WARNING: mat.dilatancy_porosity_coeff >= 1e-2 (~ the critical "
-                              << "dilatancy D_cr ~ 0.012): under PERSISTENT yielding the v3 "
-                              << "in-pair form still detonates eventually (28 kyr on the "
-                              << "homogeneously-critical smoke cfg); intended regime is "
-                              << "episodic (fault-valve) yielding. Monitor melt_plastic and "
-                              << "vmax.\n";
-                if ( !p.control.compaction_yp_pair )
-                    std::cerr << "WARNING: mat.dilatancy_porosity_coeff without control.compaction_yp_pair uses "
-                              << "the v2 relaxation-factored suction (no in-pair elastic "
-                              << "push-back; stability envelope unmapped there) -- the "
-                              << "validated C3 v3 form needs the pair.\n";
-                // NOTE: p.mat.rheol_type is parsed AFTER validate_parameters -- check the string.
-                const std::string rt = vm.str("mat.rheology_type");
-                if ( rt != "elasto-visco-plastic" && rt != "elasto-plastic" ) {
-                    std::cerr << "Error: mat.dilatancy_porosity_coeff requires a plastic rheology "
-                              << "(elasto-visco-plastic or elasto-plastic) -- the source reads "
-                              << "the shear plastic strain increment.\n";
-                    die(EXIT_CONFIG_VALUE);
-                }
-                if ( p.mat.dilatancy_porosity_limit <= 0.0 || p.mat.dilatancy_porosity_limit > 1.0 ) {
-                    std::cerr << "Error: mat.dilatancy_porosity_limit must be in (0, 1]; got "
-                              << p.mat.dilatancy_porosity_limit << ".\n";
-                    die(EXIT_CONFIG_VALUE);
-                }
-                if ( p.control.compaction_yp_pair && p.mat.decompaction_weakening > 1.0 )
-                    std::cerr << "WARNING: dilatancy_porosity_coeff with decompaction_weakening > 1: the "
-                              << "C3 v4 suction cancellation is exact only on the "
-                              << "decompaction-OFF kernel branch; with weakening armed the "
-                              << "exchange responds through g_eff and the cancellation is "
-                              << "first-order (run-2 R2-9). The D-ladder / Lambda_dil "
-                              << "calibration for this combination is Tier-2 pending.\n";
-            }
             // Melt-borne heat transport is unconditional here. Each guard is armed on the
             // condition its own consumer runs under: cp_f multiplies q.grad T in the advection
             // term (compaction flow alone), k_f only enters MatProps::k, which is read by the
@@ -5038,20 +4950,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
         }
         else {
-            // compaction flow-only coupling knobs with control.porosity_evolution_option != 3. Every prerequisite
-            // check above is inside the compaction-flow block, so without this branch such a cfg is accepted
-            // silently. The Y&P pair is the one that is actively WRONG rather than merely inert:
-            // update_stress zeroes the volumetric increment dv on every element the pair owns
-            // (rheology.cxx, rh_maxwell and rh_evp), but the replacement volumetric law lives in
-            // evolve_pore_pressure, which never runs -- the element mean stress would simply
-            // freeze. The other four name physics stages (bulk yield, decompaction weakening,
-            // plastic dilatancy) whose readers are all compaction flow-gated, so they do nothing at all.
-            // Either way the cfg asked for something it will not get; say so instead of running.
+            // compaction flow-only coupling knobs with control.porosity_evolution_option != 3: every prerequisite
+            // check above is inside the compaction-flow block. The pair is actively wrong, not inert:
+            // update_stress zeroes dv on its elements (rheology.cxx) but evolve_pore_pressure never
+            // runs, so the mean stress freezes. The others' readers are all compaction flow-gated, so they do
+            // nothing. Stop either way.
             const char* orphan = nullptr;
             if      ( p.control.compaction_yp_pair )               orphan = "control.compaction_yp_pair";
             else if ( p.mat.has_bulk_yield )            orphan = "mat.has_bulk_yield";
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
-            else if ( p.mat.dilatancy_porosity_coeff   != 0.0 )  orphan = "mat.dilatancy_porosity_coeff";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
             else if ( p.control.compaction_cavitation_finite_strain ) orphan = "control.compaction_cavitation_finite_strain";
             else if ( p.control.compaction_cavitation_nmd_exclude ) orphan = "control.compaction_cavitation_nmd_exclude";

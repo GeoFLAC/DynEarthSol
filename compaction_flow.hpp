@@ -206,9 +206,9 @@ inline double cf_dc_elem_size(double vol)
 }
 
 // The FLUID REFERENCE column (compression-positive pf) at height z: the hydrostatic pf IC, the
-// free-surface pin and the pair band's drained datum, the hf-cap floor, the C3 dilatancy supply level
-// and output's cap twin. One function, so the band pin stays bit-equal to apply_pf_top_bc's. Hung from
-// the surface elev. Build the struct once per caller with cf_datum_setup.
+// free-surface pin, the pair band's drained datum, the hf-cap floor and output's cap twin, in one
+// function so the band pin stays bit-equal to apply_pf_top_bc's. Hung from the surface elev. Build the
+// struct once per caller with cf_datum_setup.
 struct CfDatum {
     double rho_f_g = 0.0;    // rho_f * gravity
 };
@@ -461,16 +461,6 @@ int cf_substep_count(const Param& param, Variables& var, double dt, double dt_li
 // (cf_coupled_sweeps; nsub = 1 is the single pass) or one Anderson solve; a substep that does not
 // converge is redone by the sweeps at var.dt_cf (.compaction sol_aa_fallback_fcount).
 void cf_subcycle(const Param& param, Variables& var, int nsub);
-
-// Plastic-dilatancy porosity source rate (mat.dilatancy_porosity_coeff; Stage C3): fills
-// var.cf_dphi_pl_rate from this step's delta_plstrain. Call ONCE per mechanical step at
-// the top of the compaction-flow block (with the mechanical dt, before any subcycle division); no-op
-// when the flag is off. update_porosity and evolve_pore_pressure consume the rate.
-// RETURNS the step's max Lambda_dil = dphi_pl/(S_f*p*) -- one step's conjugate pf suction in
-// units of the compaction pressure scale (0 when the flag is off). The caller accumulates it
-// into var.cf_lam_dil_max for the .compaction lam_dil_max health column; see the definition in
-// compaction_flow.cxx for why this replaced the per-step delta_plstrain stderr warning.
-double compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate);
 
 // Plastic damage D (mat.damage_strain_scale): once per mechanical step, from this step's
 // delta_plstrain and the mechanical dt. No-op when off.

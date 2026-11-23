@@ -2416,19 +2416,10 @@ double compute_dt(const Param& param, Variables& var)
             // is the previous compaction-flow pass's value (compute_dt runs before the compaction-flow block) --
             // a one-step lag, same as every other state this limiter reads.
             if (param.control.compaction_dphi_frac > 0.0) {
-                // C3 v3: the dilatancy demand rate is a porosity rate too -- same YPW
-                // cap, so the per-substep in-pair increment K*B/(1+r_b) stays a small
-                // fraction of the pair scale. One-step lag (last step's yield), like
-                // divq; identically zero when dilatancy_porosity_coeff = 0 (bit-exact off).
-                double adphi = std::fabs((*var.divq)[e])
-                             + (*var.cf_dphi_pl_rate)[e];
-                // The prescribed conversion source is a porosity rate as well. The field
-                // is analytic (no divq-style one-step spatial lag), but the TIME gate
-                // shares the limiter's cadence lag: compute_dt runs every
-                // slow_updates_interval steps at the previous step's var.time, so a
-                // gaussian_start_in_yr > 0 onset runs up to ~10 mechanical steps uncapped
-                // (bounded by the phi clamps; input.cxx warns on delayed strong sources).
-                // Zero when the source is off/outside its window.
+                double adphi = std::fabs((*var.divq)[e]);
+                // The prescribed conversion source is a porosity rate too. Limit: compute_dt
+                // runs every slow_updates_interval steps, so a gaussian_start_in_yr > 0 onset runs
+                // up to ~10 steps uncapped (the phi clamps bound it; input.cxx warns).
                 if (msrc.on) {
                     double r2 = 0.0;
                     #pragma acc loop seq

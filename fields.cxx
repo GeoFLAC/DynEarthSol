@@ -95,7 +95,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_adv_heat_rate = new double_vec(e, 0.0);
     // compaction-flow budget accumulators (cumulative melt removed per mechanism, see parameters.hpp);
     // NOT mesh-sized, survives remeshing untouched, checkpointed (restart reads it if present).
-    for (int i = 0; i < 10; ++i) var.cf_budget[i] = 0.0;
+    for (int i = 0; i < N_CF_LEDGER; ++i) var.cf_budget[i] = 0.0;
     var.cf_nsub = 1;
     var.cf_nsub_demand = 0;
     var.cf_nsub_cap_warned = false;
@@ -103,7 +103,6 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_nhold  = 0;
     var.cf_ncavit = 0;
     var.cf_pe_max = 0.0;
-    var.cf_lam_dil_max = 0.0;
     var.cf_melt_extruded = 0.0;
     var.cf_depo_extruded = 0.0;
     var.cf_heat_extruded = 0.0;
@@ -171,8 +170,6 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_solid_row    = new double_vec(std::size_t(e)*4, 0.0);
     var.cf_pj_it        = new double_vec(param.control.compaction_pressure_jump_rate > 0.0 ? e : 0, 0.0);
     var.cf_gate_e       = new double_vec(e, 0.0);   // facet-gate phi-row mask
-    var.cf_dphi_pl_rate = new double_vec(e, 0.0); // C3 dilatancy demand rate (per-step derived)
-    var.cf_dphi_pl_eff  = new double_vec(e, 0.0); // C3 effective rate = demand*g_fill (per-substep)
     if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
@@ -373,10 +370,6 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.cf_solid_row, std::size_t(var.nelem)*4, 0.0);
     renew(var.cf_pj_it, param.control.compaction_pressure_jump_rate > 0.0 ? var.nelem : 0, 0.0);
     renew(var.cf_gate_e, var.nelem, 0.0);
-    delete var.cf_dphi_pl_rate;
-    var.cf_dphi_pl_rate = new double_vec(var.nelem, 0.0);
-    delete var.cf_dphi_pl_eff;
-    var.cf_dphi_pl_eff = new double_vec(var.nelem, 0.0);
 
     // In every run, not only under hydraulic diffusion: an element field must match the current mesh
     // (the initial melt refinement re-runs the lithostat IC, which writes it, after a remesh).

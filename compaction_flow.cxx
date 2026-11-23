@@ -1343,106 +1343,6 @@ void apply_fixed_stress_rate(const Param& param, const Variables& var,
 }
 
 
-// Plastic-dilatancy porosity source RATE (mat.dilatancy_porosity_coeff; Stage C3 of
-// doc/dev/compaction-flow-yp-pair.md -- Hegyi et al. 2026, Seismica 5(1), Eq. 4):
-//   rate = 2 * D_eff * (delta_plstrain/dt) * (1 - phi)   [1/s],
-//   D_eff = D * max(0, 1 - phi/phi_lim)                   (critical-state ramp)
-// Built ONCE per mechanical step, after update_stress wrote this step's delta_plstrain and
-// BEFORE the compaction flow (sub)steps consume it: update_porosity integrates rate*dt_sub into phi and
-// evolve_pore_pressure applies the conjugate suction -rate*dt_sub/S_f in the SAME substeps
-// (mass consistency: the created pore volume decompresses the fluid that fills it; the
-// suction is also the stabilizing feedback). The source is intrinsically rate-bounded by
-// the plastic strain increment -- the property that makes it stable where C1's unbounded
-// clip-residual dump was not (see the negative result in the pair kernel below).
-//
-// HEALTH METRIC (returned; the caller accumulates it into var.cf_lam_dil_max for the .compaction
-// lam_dil_max column). Per element, one step's demand measured against the compaction
-// pressure scale p* = (rho_s - rho_f)*g*delta_c:
-//   Lambda_dil = dphi_pl / (S_f * p*),   dphi_pl = rate*dt = 2*D_eff*(1-phi)*delta_plstrain
-// -- i.e. the conjugate pf suction this step would inject, in units of p*. dt cancels out of
-// dphi_pl, so this is a property of the step's yielding, not of the step length.
-// This REPLACES a stderr warning on the bare delta_plstrain against the PRD's ~1e-5/step
-// line (doc/dev/compaction-flow-yp-pair.md). Two reasons it had to go:
-//   - Blind to D. dphi_pl scales as D*delta_plstrain, and D spans 1e-4..1e-2 across the
-//     acceptance ladder. The two v2 failures sat at the SAME delta_plstrain (1.08e-4 and
-//     1.01e-4, early-window p99) yet died 4x apart (16.9 vs 4.0 kyr), while the survivor was
-//     only 7x lower -- the bare increment carries no ordering. In Lambda_dil the same three
-//     runs read 5.8e-4 / 4.4e-2 / 4.1e-1: monotone in severity, with the survivor two decades
-//     clear (analysis/examples/52_c3_dilatancy_guard_metric.py).
-//   - It flooded. ~240k lines across 20 benchmark logs, one per mechanical step, exactly the
-//     failure mode already fixed for the melt-advection Peclet. Health metrics belong in the
-//     .compaction log beside n_bulk_yield / dc_h_min / pe_max.
-// The per-substep increment is BOUNDED ELSEWHERE and enforced, not advised: compute_dt folds
-// this demand rate into the control.compaction_dphi_frac porosity-rate cap (geometry.cxx), which
-// input.cxx makes mandatory whenever dilatancy_porosity_coeff > 0. Lambda_dil is therefore telemetry
-// for a bound that already holds, not the bound itself. Note it is the UNDAMPED scale: the
-// realized kick is further reduced by the pair's 1/(1+r_b) and by the supply fraction g_fill.
-double compute_dilatancy_source(const Param& param, const Variables& var, double_vec& rate)
-{
-    double D = param.mat.dilatancy_porosity_coeff;
-    if (D <= 0.0) return 0.0;
-    PROFILE_RANGE(__FUNCTION__);
-    double phi_lim = param.mat.dilatancy_porosity_limit;
-    double dt = var.dt;   // the MECHANICAL dt (called before the subcycle divides it)
-    // Compaction pressure scale p* for the Lambda_dil metric -- the SAME reference-material
-    // expression the C1 Lambda_Y echo (dynearthsol.cxx) and the C2 sigmoid width use, so the
-    // three channeling diagnostics are on one scale. 0 when delta_c is unavailable, which
-    // switches the metric off (reported as 0) rather than dividing by zero.
-    const int mref = (param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat)
-                   ? param.mat.mattype_ref : 0;
-    // |drho| for the same reason as dw_lam (run-3 R3A-3): p* is a pressure SCALE.
-    const double p_star = std::abs(param.mat.rho0[mref] - cf_rho_f(param))
-                        * param.control.gravity * var.delta_c_bg;
-    double inv_p_star = (p_star > 0.0) ? 1.0 / p_star : 0.0;
-    double beta_f = cf_beta_f(param);
-    bool yp_pair = param.control.compaction_yp_pair; // run-3 A3: Lambda_dil's storage per MODE
-    double phi_st = cf_storage_phi_floor(param, 0.0);   // raw phi unless rock melting; shared() (gcc-8)
-    // This builds the UNGATED demand rate; the SUPPLY limit is applied IMPLICITLY inside
-    // the pf update (evolve_pore_pressure): pf = C - A*g_fill(pf) with g_fill ramping to 0
-    // at the fluid hydrostatic head, solved in closed form per element -- the suction can
-    // never pull pf below the head no matter how large the demand, and the phi source uses
-    // the SAME g_fill (var.cf_dphi_pl_eff), so the bookkeeping stays exactly two-sided.
-    // (C3 v2, 2026-07-28: the v1 explicit per-substep kick + step-start gate detonated --
-    // see the negative-result notes in parameters.hpp.)
-    // TOP ROW EXCLUDED (v1 BUG): apply_pf_top_bc re-pins the surface pf after every update,
-    // erasing the suction there while the phi source persisted -- one-sided fluid creation
-    // exactly where the effective-stress shift makes the pinned surface row tensile-yield
-    // every step at low cohesion. Consistent with the pair/eigenstrain/drain top-row rules.
-    double lam_max = 0.0;
-    #ifndef ACC
-    #pragma omp parallel for default(none) \
-        shared(param, var, rate, phi_lim, dt, D, inv_p_star, beta_f, yp_pair, phi_st) \
-        reduction(max:lam_max)
-    #endif
-    #pragma acc parallel loop gang vector reduction(max:lam_max) async
-    for (int e = 0; e < var.nelem; ++e) {
-        if ((*var.is_top_elem)[e]) { rate[e] = 0.0; continue; }
-        const double dgamma = (*var.delta_plstrain)[e];
-        if (dgamma <= 0.0) { rate[e] = 0.0; continue; }
-        const double phi = (*var.porosity)[e];
-        const double ramp = 1.0 - phi / phi_lim;
-        if (ramp <= 0.0) { rate[e] = 0.0; continue; }
-        rate[e] = 2.0 * D * ramp * (dgamma / dt) * (1.0 - phi);
-        // dphi_pl = rate*dt with dt cancelled; S_f on the element's OWN raw phi, the same phi
-        // the rate above uses (floored under rock melting, as in the row).
-        const double dphi_pl = 2.0 * D * ramp * (1.0 - phi) * dgamma;
-        // Run-3 A3: the storage must follow the MODE the pf row will actually use
-        // (Lambda_dil measures the suction this dphi would inject through 1/S_f), or the
-        // metric misreports legacy runs by 1 + 1/(K*phi*beta_f). Mirrors the kernel's
-        // per-mode selection in evolve_pore_pressure.
-        const double S_dil = yp_pair
-            ? cf_storage_pair(std::max(phi, phi_st), beta_f, var.mat->alpha_biot(e),
-                               var.mat->beta_mineral(e))
-            : cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e),
-                                 var.mat->bulkm(e));
-        const double lam = dphi_pl * inv_p_star / S_dil;
-        if (lam > lam_max) lam_max = lam;
-    }
-    #pragma acc wait   // reduction result is read on the host next
-    return lam_max;
-}
-
-
 // Plastic damage D (mat.damage_strain_scale; doc/dev/compaction-flow-transport.md):
 //   D <- 1 - (1 - D * exp(-dt/tau_h)) * exp(-delta_plstrain/eps_D)
 // heals over tau_h, then grows with this step's plastic strain increment. Each factor is exact,
@@ -1653,33 +1553,12 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         dw_lam = param.mat.decompaction_weakening_width
                * drho * param.control.gravity * var.delta_c_bg;
     }
-    // Plastic-dilatancy source (mat.dilatancy_porosity_coeff; Stage C3). PAIR mode = v4 (Stage-2
-    // rederivation, plan Stage-2 note): the solid row sees the created pore volume as
-    // non-elastic dilation (X -> X + K*B*g, B = rate*dt) and the fluid row's fill sink
-    // -B*g/S_f is repaid IDENTICALLY by the conjugate exchange terms' response to the
-    // elastic push-back -- local pf is unchanged by dilation, and the supply limiter is
-    // the GATE g = clip((pf - pf_hyd)/W, 0, 1) (fault-valve supply cut kept; the v3
-    // suction spiral and its dilat_pair_solve bisection are retired). LEGACY branch keeps
-    // the v3-form closed-form suction (no exchange there, so nothing cancels). The
-    // EFFECTIVE rate rate*g_fill is stored in var.cf_dphi_pl_eff for update_porosity:
-    // the phi source and the fluid bookkeeping share g_fill exactly. Re-derived from the
-    // frozen pf0 every PT sweep; the demand rate also caps dt through the compaction_dphi_frac
-    // limiter (geometry.cxx).
-    bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
-    // |drho| (run-3 Stage-4 reviewer MINOR): the 1 kPa floor prevents an inversion, but
-    // without abs the delta_c scaling silently COLLAPSES to that floor when the fluid is
-    // denser -- the supply gate loses its physical width exactly in the R3A-3 regime.
-    double dil_W = std::max(1.0e3,
-        0.03 * std::abs((param.mat.mattype_ref >= 0 && param.mat.mattype_ref < param.mat.nmat
-                         ? param.mat.rho0[param.mat.mattype_ref] : param.mat.rho0[0])
-                        - cf_rho_f(param)) * param.control.gravity * var.delta_c_bg);
-
-    // Prescribed conversion point source (fluid_source.gaussian_rate; Stage A of the phase-change
-    // PRD): the conjugate FLUID-ROW volume source. Melting rate Gamma_v creates fluid volume
+    // Prescribed conversion point source (fluid_source.gaussian_rate; doc/dev/compaction-flow-melting.md):
+    // the conjugate FLUID-ROW volume source. Melting rate Gamma_v creates fluid volume
     // r_rho*Gamma_v (r_rho = rho_s/rho_f) into pore space opening at Gamma_v (the porosity
     // side, update_porosity), so the net pressure forcing is Gamma_v*(r_rho - 1) -- folded
     // into the same slot as -div(q) below, which routes it through ALL pf forms at once
-    // (plain, pair fluid row, dilatancy closure) and leaves the flag-off path bit-exact.
+    // (plain, pair fluid row).
     // r_rho < 1 (a fluid denser than the solid): melting -> suction, freezing -> pressurization. NO solid-row term:
     // with alpha = 1 the pair's exchange already carries dP_f into P_t, and the standard
     // compaction-flow forms have no stress-free strain for phase change (an extra K*Gamma_v*dt
@@ -1708,20 +1587,16 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     assert(rate_pj == 0.0 || pf_base);
     if (rate_pj > 0.0) copy_elem_field(var, fluid_pressure, *var.cf_pj_it);
 
-    // (2c) forward-Euler pore-pressure update (Pass B) using the smoothed div(q):
-    //   dP_f/dt = -div(q)/S_f + (Pf_target - P_f)/tau
-    // schedule(dynamic): per-element cost here varies by an order of magnitude and the
-    // expensive elements are SPATIALLY CLUSTERED (yield/dilation patches), so the default
-    // static split hands one thread a chunk of Newton solves while the others idle at the
-    // closing barrier -- measured as the dominant barrier wait of the whole step. The cheap
-    // path is a closed form; the expensive one is decomp_pe_solve (Newton, <=40 its)
-    // and plastic_props (tan/sin). Bit-exact: the only reductions are an int count and a max,
-    // both order-independent, and every other write is per-element.
+    // (2c) pore-pressure update (Pass B) with the smoothed div(q).
+    // schedule(dynamic): per-element cost varies by an order of magnitude and the expensive
+    // elements (decomp_pe_solve's Newton, <= 40 iterations) are SPATIALLY CLUSTERED (yield
+    // patches), so a static split leaves the other threads idle at the closing barrier.
+    // Bit-exact: no reductions, every write is per-element.
     #ifndef ACC
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               dilat, dil_W, msrc, rock, src_fac, fs_form, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
+               msrc, rock, src_fac, fs_form, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
                rock_rate, rate_pj)
     #endif
     #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
@@ -1739,7 +1614,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                                         // (rheology reads the var.divq ARRAY, which stays
                                         // unmodified -- only this local carries the source)
         // Conversion-source volume mismatch rides the -div(q) slot (see src_fac above), so every
-        // pf form below (plain, pair fluid row, dilatancy closure) sees it without duplication.
+        // pf form below (plain, pair fluid row) sees it without duplication.
         if (msrc.on)
             divq -= src_fac * (*var.cf_msrc_e)[e];   // per-step cache
         if (rock)
@@ -1815,9 +1690,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             //   P_e = (X + r_b*P_y)/(1 + r_b),   X = P_e_old - K*dvol,  P_e_old = P_t0 - pf0
             const double P_e_old = P_t0 - pf0;
             const double X = P_e_old - K_e * dvol;   // elastic loading of the pair
-            // Conjugate elastic-exchange coefficient 1/(K*S_f) for the fluid row (and the
-            // dilatancy closure, which reconstructs pf internally and must carry the same
-            // term).
+            // Conjugate elastic-exchange coefficient 1/(K*S_f) for the fluid row.
             const double inv_KSf = 1.0 / (K_e * S_f);
             // DRAINED DATUM for the pinned free-surface band. The interior's
             // exchange datum is 0 (equilibrium P_e -> 0, P_t anchored by momentum), but a band
@@ -2026,52 +1899,9 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                 S_row = S_f + rsum;
                 pf_new = (S_f * pf_new + rjsum + rsum * pf0) / S_row;
             }
-            if (dilat) {
-                // NOTE (run-3 Stage-2 reviewer): the v4 cancellation below is derived
-                // against the STANDARD row's coefficients; within one sweep of the
-                // fs-form (control.compaction_pair_fs_form) the exchange responds at a/(S_f+a),
-                // not a/S_f, so the omission is exact only at sweep convergence -- the
-                // same order as the split error itself. Revisit if fs_form graduates.
-                // C3 v4 (Stage-2 rederivation; plan Stage-2 note). With the conjugate
-                // elastic exchange in the fluid row, the C3-v3 in-pair suction cancels
-                // IDENTICALLY: the dilation fluid source -B*g/S_f is repaid exactly by the
-                // exchange terms' response to the elastic push-back dP_e = K*B*g/(1+r_b)
-                // (inv_KSf and s_c contributions sum to +B*g/S_f). Local pf is UNCHANGED by
-                // dilation this substep -- the frame accommodation reaches the fluid through
-                // momentum on later steps -- so the supply limiter degenerates to a GATE on
-                // the ambient overpressure: g_fill = clip((pf - pf_f)/W, 0, 1). The
-                // fault-valve supply cut survives; the suction spiral does not. The
-                // net-zero pf terms are omitted BY DERIVATION, not ad hoc; C3-v3's
-                // dilat_pair_solve bisection is retired with the suction it solved for.
-                // With decompaction the cancellation is first-order (fixed g_eff): P_e is
-                // re-solved once at the dilated loading, the O(dg_eff) pf cross-term is
-                // accepted (documented in the plan; C3's D-ladder recalibrates in Tier-2).
-                const double B = (*var.cf_dphi_pl_rate)[e] * dt;   // demand pore volume
-                double g_fill = 0.0;
-                if (B > 0.0) {
-                    const double zc_d = (*var.coord_e)[e][NDIMS-1];
-                    const double pf_f = cf_pf_datum(datum, zc_d, topo.elev((*var.coord_e)[e]));
-                    g_fill = (pf_new - pf_f) / dil_W;
-                    if (g_fill > 1.0) g_fill = 1.0;
-                    if (g_fill < 0.0) g_fill = 0.0;
-                    // A HELD element takes the pure elastic push-back (r_b_eff = 0): the
-                    // decomp re-solve below would relax it two-sidedly toward Y_f with the
-                    // full r_b after the fluid row was formed with s_c_eff = 0 (reviewer MAJOR).
-                    if (!decomp || held) {
-                        P_e += K_e * B * g_fill / (1.0 + r_b_eff);  // elastic push-back
-                    } else {
-                        P_e = decomp_pe_solve(X + K_e * B * g_fill, r_b, P_y,
-                                              dw_invR, dw_lam, &dc_ok_i, &dc_mono_i);
-                        dc_ok &= dc_ok_i;  dc_mono &= dc_mono_i;
-                        g_eff = cf_decomp_g(P_e, dw_invR, dw_lam);
-                    }
-                }
-                (*var.cf_dphi_pl_eff)[e] = (*var.cf_dphi_pl_rate)[e] * g_fill;
-            }
             // omega damping blend BEFORE the writeback: the trace and the stored pf must be
             // the SAME value or the round-trip identity breaks by (1-phi)*(1-omega)*dpf per
-            // substep (measured +22.6% spurious P_e on the T-D pair arm). The dilatancy gate
-            // above reads the raw row value (heuristic supply gate; pre-blend by choice).
+            // substep, a pf-drift-proportional spurious P_e driver.
             // Cavitation floor (see the header note): the void opens by the fluid volume the row
             // could not supply and must close before pf leaves the floor. Applied to the RAW row value, before the
             // omega blend, so a damped sweep books the full void. P_e is left alone --
@@ -2131,30 +1961,6 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         if (tau < tau_min) tau = tau_min;
         const double r = dt / tau;
         fluid_pressure[e] = (pf0 + dt * (-divq / S_f) + r * (*var.pf_target)[e]) / (1.0 + r);
-        if (dilat) {
-            // Implicit self-limiting suction, legacy branch: pf = C' - A'*g_fill(pf) with
-            // the relaxation factored into C' and A' (same closed-form branches).
-            const double A1 = ((*var.cf_dphi_pl_rate)[e] * dt / S_f) / (1.0 + r);
-            double g_fill = 0.0;
-            if (A1 > 0.0) {
-                const double C_pf = fluid_pressure[e];
-                const double zc_d = (*var.coord_e)[e][NDIMS-1];
-                const double pf_f = cf_pf_datum(datum, zc_d, topo.elev((*var.coord_e)[e]));
-                double pfn = C_pf - A1;
-                g_fill = 1.0;
-                if (pfn < pf_f + dil_W) {
-                    pfn = (C_pf + A1 * pf_f / dil_W) / (1.0 + A1 / dil_W);
-                    if (pfn > pf_f) {
-                        g_fill = (pfn - pf_f) / dil_W;
-                    } else {
-                        pfn = C_pf;
-                        g_fill = 0.0;
-                    }
-                }
-                fluid_pressure[e] = pfn;
-            }
-            (*var.cf_dphi_pl_eff)[e] = (*var.cf_dphi_pl_rate)[e] * g_fill;
-        }
         }
 
         // Hydrofracture cap (PLASTIC rheologies only, see has_plastic above): the pore fluid cannot
@@ -2301,29 +2107,17 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // at or below the element's threshold (cf_phi_c_eff) gives k = 0 and seals the surface
     // valve. It is a boundary condition someone opts into, not a default correction -- read the
     // melt_pinned_top ledger column, not the flag, and do not make any of this unconditional again.
-    // (Sixth consequence of the band being pair-owned, recorded here because nothing gates it:
-    // on a pinned element pf_new IS pf_pin and the dilatancy supply gate builds pf_f from the
-    // identical expression, so g_fill is exactly 0 -- mat.dilatancy_porosity_coeff is structurally inert
-    // on the band. Self-consistent for a Dirichlet-hydrostatic row, but do not chase it.)
     if (stages & PHI_TRANSPORT) {
-        // Plastic-dilatancy porosity source (mat.dilatancy_porosity_coeff; Stage C3): integrate the
-        // per-step rate (compute_dilatancy_source) with the CURRENT dt -- the sub-dt when
-        // subcycled, so the full-step increment accumulates across the subcycle in lockstep
-        // with the conjugate pf suction applied in evolve_pore_pressure. Attributed to
-        // budget slot 3 (melt_plastic) with the REMOVED-sign convention (created = negative).
-        bool dilat = param.mat.dilatancy_porosity_coeff > 0.0;
         // Prescribed conversion point source (fluid_source.gaussian_rate): the POROSITY side,
         // Dphi/Dt += Gamma_v (the volume the consumed solid vacates).
         // The conjugate fluid-volume mismatch Gamma_v*(r_rho - 1) lives in evolve_pore_pressure
-        // (never one-sided). Applied per (sub)step with the current dt, like the dilatancy
-        // source.
+        // (never one-sided). Applied per (sub)step with the current dt.
         CfMeltSrc msrc = cf_melt_src_setup(param, var.time);
         // Rock melting (fluid_source.melting_law): the same porosity-side insertion from the
         // per-step cache var.rock_melt_rate, booked to its own slot LED_ROCK (led_rock).
         bool rock = param.bc.melting_law != cf_melting_off;        // non-const: gcc 8 rejects const in shared()
         double clamped = 0.0;   // net melt removed by the phi bounds (negative = created); of the phase change only the phi >= 0 floor
         double outflux = 0.0;   // net transport outflux dt*sum(divq*vol): boundary melt loss
-        double dilated = 0.0;   // net melt CREATED by plastic dilation (stored negated)
         double srced   = 0.0;   // net melt CREATED by the conversion source (stored negated)
         double rocked  = 0.0;   // net melt CREATED by rock melting (stored negated)
         // From the pf chain's per-element carriers (see parameters.hpp): the pre-smoothing div(q)
@@ -2335,11 +2129,11 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         const double_vec& drow = param.control.compaction_facet_gate ? *var.cf_divq_phi : *var.divq;
         #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(var, porosity, phi_min, phi_max, dilat, msrc, drow, rock, vfs) \
-            reduction(+:clamped, outflux, dilated, srced, rocked, divq_raw_sum, divq_clip_sum) \
+            shared(var, porosity, phi_min, phi_max, msrc, drow, rock, vfs) \
+            reduction(+:clamped, outflux, srced, rocked, divq_raw_sum, divq_clip_sum) \
             reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit, n_overfull) reduction(max:deps_max, fill_max)
         #endif
-        #pragma acc parallel loop gang vector reduction(+:clamped, outflux, dilated, srced, rocked, divq_raw_sum, divq_clip_sum) \
+        #pragma acc parallel loop gang vector reduction(+:clamped, outflux, srced, rocked, divq_raw_sum, divq_clip_sum) \
             reduction(+:ny_clamp, n_noconv, n_nonmono, n_hold, n_cavit, n_overfull) reduction(max:deps_max, fill_max) async
         for (int e = 0; e < var.nelem; ++e) {
             {
@@ -2369,15 +2163,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
                 dphi   += drk;
                 rocked -= drk * (*var.volume)[e];
             }
-            if (dilat) {
-                // C3 v2: the EFFECTIVE rate (demand * g_fill from the implicit suction solve
-                // in evolve_pore_pressure this substep) -- phi and pf share g_fill exactly.
-                const double dpl = (*var.cf_dphi_pl_eff)[e] * var.dt;
-                dphi += dpl;
-                dilated -= dpl * (*var.volume)[e];
-            }
             double phi = porosity[e] + dphi;
-            // double phi = porosity[e] + var.dt * (1.0 - porosity[e]) * (*var.edvoldt)[e];
             // The phi bounds clamp TRANSPORT: under rock melting they widen to include phi0 + drk, where
             // melting or freezing alone would take the element, so transport may not push phi past it;
             // phi >= 0 is the one hard floor (a stale freezing rate after transport drained the element).
@@ -2453,13 +2239,12 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
         }
         budget[LED_CLAMPED] += clamped;
         budget[LED_OUTFLUX] += outflux;
-        budget[LED_PLASTIC] += dilated;
         budget[LED_SOURCE] += srced;
         budget[LED_ROCK] += rocked;
-        // Ledger split of [2] (Tier-1 review F8): the clip's domain source/sink [6] and the
-        // pre-clip TRUE boundary outflux [7], from the sums compute_divq captured this
-        // (sub)step. [2] stays the phi-update-consistent term (smoothed divq; the smoother is
-        // conservative, so [2] == [7] + [6] up to round-off -- a live consistency check).
+        // Ledger split of LED_OUTFLUX: the clip's domain source/sink LED_CLIP and the pre-clip TRUE
+        // boundary outflux LED_OUTFLUX_RAW, from the sums compute_divq captured this (sub)step.
+        // LED_OUTFLUX stays the phi-update-consistent term (smoothed divq; the smoother is conservative,
+        // so LED_OUTFLUX == LED_OUTFLUX_RAW + LED_CLIP up to round-off -- a live consistency check).
         budget[LED_CLIP] += var.dt * divq_clip_sum;
         budget[LED_OUTFLUX_RAW] += var.dt * divq_raw_sum;
 

@@ -227,7 +227,7 @@ restart-cmp:
 #   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits (legacy; ~4.4 digits at the compaction_solid_vel_state default))
 #   4. restart determinism        (the case run -> checkpoint -> restart -> bit-identical)
 #   5. coverage pins (run-3 Stage 0): fixed-stress, undrained, and the pair kitchen sink
-#      (bulk_yield + decompaction + dilatancy) -- the knobs the Tier-1/2 remediation
+#      (bulk_yield + decompaction) -- the knobs the Tier-1/2 remediation
 #      changed with zero gate coverage. Field-compare pins also freeze dt/nsub implicitly
 #      (a dt_compaction change shifts the substep sizes and the fields drift).
 #   6. Skempton undrained response (cf-skem below)
@@ -316,7 +316,7 @@ restart-cmp:
 #      is below the ceiling and a later frame gets within 1e-5 of it). The gate's ceiling is the
 #      facet rule plus the phi_max clamp, so DES_CLAMP_SIDE=max: the clamp may remove what transport
 #      pushes past phi_max (158 m^2 on the Mac mesh), the net led_clamped must not go negative, and
-#      no gated element may lose melt (dilatancy off). The pin guards the ceiling path.
+#      no gated element may lose melt. The pin guards the ceiling path.
 #  21. Extrusion under erosion (test-cf-extrude-erode-tiny): a sustained source feeds one vent
 #      that 10x surface diffusion erodes ~as fast as lava lands (the c22pwsrc0r50v025 condition).
 #      compaction-flow-tests/cf_extrude_erode_check.py: deposited markers track the deposit (0.94 of its volume at the

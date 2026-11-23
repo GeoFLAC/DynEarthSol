@@ -29,7 +29,7 @@ PHI_C = float(os.environ.get('DES_PHI_C', '0.02'))
 MIN_SRC = int(os.environ.get('DES_MIN_SRC', '3'))
 CLIP_TOL = float(os.environ.get('DES_CLIP_TOL', '1e-12'))
 CLOSE_TOL = float(os.environ.get('DES_CLOSE_TOL', '1e-6'))
-SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip', 'melt_plastic',
+SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip',
          'led_voladv', 'led_source', 'led_pinned_top']
 
 

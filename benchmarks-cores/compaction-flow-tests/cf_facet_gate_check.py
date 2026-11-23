@@ -62,7 +62,7 @@ PHI_MAX = float(os.environ['DES_PHI_MAX']) if os.environ.get('DES_PHI_MAX') else
 CLAMP_SIDE = os.environ.get('DES_CLAMP_SIDE', 'both')   # 'max': phi_max removal allowed (ceiling case)
 assert CLAMP_SIDE in ('both', 'max'), CLAMP_SIDE
 BOUNDZ0, BOUNDZ1 = 16, 32
-SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip', 'melt_plastic',
+SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip',
          'led_voladv', 'led_source', 'led_pinned_top']
 
 

@@ -362,8 +362,6 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // led_outflux (cumulative melt volume removed by the porosity clamps, the bottom-phi pin plus the
 // remesh base re-seat (remeshing.cxx base_reseat_melt; material refilled from below the restored
 // base), and net transport outflux respectively; var.cf_budget[0..2]),
-// melt_plastic (cumulative melt CREATED (negative, removed-sign convention) by the plastic
-// dilatancy source under mat.dilatancy_porosity_coeff, Stage C3; var.cf_budget[3]),
 // led_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
 // matrix compaction/dilation that the stiff-matrix transport drops -- attribution only, no
 // phi change; dominates closure in vigorous-drain regimes; var.cf_budget[LED_VOLADV]. Its top-element
@@ -380,22 +378,14 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // monitor (Stage C2): channels live on delta_c/sqrt(R); below ~8 they are mesh-pinned and
 // the channel geometry means nothing. Saturated limiters = stabilizers overriding physics;
 // the counts are the health metric every rheology-extension run is judged by.
-// The last two columns are MAX-SINCE-THE-LAST-FRAME accumulators (cleared here, after the row
-// is written), not instantaneous samples -- both track episodic excursions that a per-frame
-// snapshot would step over:
+// res_pe_fmax is a MAX-SINCE-THE-LAST-FRAME accumulator (cleared here, after the row is written), not
+// an instantaneous sample -- it tracks episodic excursions that a per-frame snapshot would step
+// over:
 //   res_pe_fmax      = melt-advection cell Peclet rho_f*cp_f*|q|*h/k_mix (unconditional under compaction flow;
-//                 beyond ~2 the centered Galerkin advection term is under-diffused),
-//   lam_dil_max = plastic-dilatancy demand against the compaction pressure scale,
-//                 Lambda_dil = dphi_pl/(S_f*(rho_s-rho_f)*g*delta_c) with
-//                 dphi_pl = 2*D_eff*(1-phi)*delta_plstrain (mat.dilatancy_porosity_coeff, Stage C3)
-//                 -- one step's conjugate pf suction in units of p*. Calibration on the v2
-//                 D-ladder: 5.8e-4 survived 50 kyr, 4.4e-2 died at 16.9 kyr, 4.1e-1 died at
-//                 4.0 kyr (analysis/examples/52_c3_dilatancy_guard_metric.py).
-// Both are 0 when their flag is off.
-// melt_source (appended after lam_dil_max, NOT next to the other budget columns -- the
-// append-only rule below) = cumulative melt volume CREATED by the prescribed conversion
+//                 beyond ~2 the centered Galerkin advection term is under-diffused).
+// led_source = cumulative melt volume CREATED by the prescribed conversion
 // point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
-// convention like melt_plastic (melting accumulates negative); var.cf_budget[5].
+// convention (melting accumulates negative); var.cf_budget[LED_SOURCE].
 // led_rock = cumulative SOLID volume vacated by rock melting
 // (fluid_source.melting_law, Stage B of the same PRD; consolidation accumulates positive),
 // REMOVED-sign convention; var.cf_budget[LED_ROCK]. Left out of heat_melt_debit while
@@ -451,9 +441,9 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // clip -- for the continuous nodal q the interior facet contributions cancel exactly, so this
 // is the true boundary flux integral. led_clip = cumulative dt*sum((divq_clipped -
 // divq_raw)*vol), the melt the clip creates/removes in the DOMAIN (removed-sign convention:
-// clip-created melt accumulates negative, like melt_plastic). Identity: melt_outflux ==
-// melt_outflux_raw + melt_clip (the NMD smoother is conservative); an honest closure uses
-// melt_outflux_raw as the boundary term and melt_clip as its own line -- the pre-split
+// clip-created melt accumulates negative, like led_source). Identity: led_outflux ==
+// led_outflux_raw + led_clip (the NMD smoother is conservative); an honest closure uses
+// led_outflux_raw as the boundary term and led_clip as its own line -- the pre-split
 // closure was an algebraic identity in divq and could not detect the clip even in principle.
 // Under control.compaction_facet_gate the facet rules are conservative in the domain: led_clip stays 0 and
 // led_outflux_raw is the gated boundary flux. var.cf_budget[LED_CLIP] and [LED_OUTFLUX_RAW].
@@ -463,7 +453,7 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
 // phase has no energy state. This column makes the asymmetry visible:
 //     heat_melt_debit = melt_rho * mat.extrusion_latent_heat * ( -(LED_CLAMPED + LED_VOLADV + LED_SOURCE + LED_CLIP + LED_PINNED_TOP) )
 // i.e. the net melt CREATED DURING THE RUN by every non-conservative porosity path -- the
-// porosity clamps, plastic dilatancy, the advective-volume term, the prescribed conversion
+// porosity clamps, the advective-volume term, the prescribed conversion
 // source, the div(q) clip and the free-surface phi pin (removed-sign convention, so negating
 // gives created-positive; rock melting is EXCLUDED only while it pays its own latent heat, see
 // heat_rock);
@@ -682,8 +672,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // the floor (weights all zero), which cannot be confused with a real ratio.
     const double dc_h_melt = (dc_h_wsum > 0.0) ? dc_h_wacc / dc_h_wsum : 0.0;
 
-    // T2-S4 PT-residual telemetry: warn at FRAME cadence only (one line, never per step --
-    // the Peclet/Lambda_dil flood lesson), then let the columns carry the record.
+    // PT-residual telemetry: warn at FRAME cadence only (one line, never per step: a per-step
+    // warning floods the log), then let the columns carry the record.
     if (param.control.compaction_pt_tol > 0.0
         && std::max(var.cf_pt_resid_pf, var.cf_pt_resid_ps) > param.control.compaction_pt_tol)
         std::cerr << "Warning: PT-sweep residual pf " << var.cf_pt_resid_pf
@@ -720,7 +710,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // See the column note above: the latent heat never absorbed for the melt this run created.
     // LED_ROCK (led_rock) is SOLID volume vacated (not melt volume), so its own ledger prices it at rho_s*L
     // (heat_rock); here, with L = 0, it is priced like the fluid columns.
-    const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_PLASTIC] + var.cf_budget[LED_VOLADV]
+    const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_VOLADV]
                                   + var.cf_budget[LED_SOURCE] + var.cf_budget[LED_CLIP] + var.cf_budget[LED_PINNED_TOP]
                                   + (param.bc.latent_heat > 0.0 ? 0.0 : var.cf_budget[LED_ROCK]));
     const double heat_melt_debit = cf_rho_f(param) * param.mat.extrusion_latent_heat
@@ -775,7 +765,6 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "led_clamped", 14, 8, var.cf_budget[LED_CLAMPED]);
     cf_real(row, "led_pinned_base", 14, 8, var.cf_budget[LED_PINNED]);
     cf_real(row, "led_outflux", 14, 8, var.cf_budget[LED_OUTFLUX]);
-    cf_real(row, "melt_plastic", 14, 8, var.cf_budget[LED_PLASTIC]);
     cf_real(row, "led_voladv", 14, 8, var.cf_budget[LED_VOLADV]);
     cf_real(row, "st_phi_min", 10, 4, phi_min);
     cf_real(row, "st_phi_max", 10, 4, phi_max);
@@ -791,7 +780,6 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_int(row, "lim_bulk_yield", 8, var.cf_nyield);
     cf_real(row, "res_dc_h_min", 10, 4, dc_h_min);
     cf_real(row, "res_pe_fmax", 10, 4, var.cf_pe_max);
-    cf_real(row, "lam_dil_max", 10, 4, var.cf_lam_dil_max);
     cf_real(row, "led_source", 14, 8, var.cf_budget[LED_SOURCE]);
     cf_real(row, "res_dc_h_melt", 10, 4, dc_h_melt);
     cf_real(row, "led_clip", 14, 8, var.cf_budget[LED_CLIP]);
@@ -1199,13 +1187,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     write_info(var, dt);
     if (param_.control.is_compaction_flow()) {
         write_cf_budget(var, dt);
-        // pe_max and lam_dil_max are max-since-last-frame accumulators (see dynearthsol.cxx);
-        // the frame boundary is here, so clear them now that the values have been recorded.
+        // res_pe_fmax is a max-since-last-frame accumulator (see dynearthsol.cxx);
+        // the frame boundary is here, so clear it now that the value has been recorded.
         const_cast<Variables&>(var).cf_pe_max = 0.0;
-        const_cast<Variables&>(var).cf_lam_dil_max = 0.0;
         const_cast<Variables&>(var).cf_nsub_demand = 0;
-        // T2-S4 residuals reset to the -1 "no multi-sweep data" sentinel (never 0 -- the
-        // X8 lesson: 0 is a plausible residual and must stay unambiguous).
+        // PT-sweep residuals reset to the -1 "no data" sentinel (see parameters.hpp).
         const_cast<Variables&>(var).cf_pt_resid_pf = -1.0;
         const_cast<Variables&>(var).cf_pt_resid_ps = -1.0;
         const_cast<Variables&>(var).cf_cfl_eff_min = var.cf_cfl_eff;
@@ -1661,7 +1647,6 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(var.cf_budget[LED_CLAMPED], "compaction_fluid_clamped");
         bin.write_scalar(var.cf_budget[LED_PINNED], "compaction_fluid_pinned");
         bin.write_scalar(var.cf_budget[LED_OUTFLUX], "compaction_fluid_outflux");
-        bin.write_scalar(var.cf_budget[LED_PLASTIC], "compaction_fluid_plastic");
         bin.write_scalar(var.cf_budget[LED_VOLADV], "compaction_fluid_voladv");
         bin.write_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
         bin.write_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");

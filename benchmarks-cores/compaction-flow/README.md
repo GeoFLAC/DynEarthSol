@@ -12,8 +12,8 @@ on 2026-09-23; none of the 100–240 kyr runs has been completed from these file
 | `column-solitary-viscous-2d` | 1-D column, RK4 exact | viscous | legacy | c = 6.046 w0 = 101.1 km/Myr | 98–100 % (the reference arm) |
 | `blob-solitary-viscous-2d` | radial Gaussian, σ = 400 m | viscous | legacy | same d = 1 line | 0.85–0.91 × (d = 2 blob; precedent 84.7 %) |
 | `blob-solitary-maxwell-2d` | radial Gaussian | maxwell | Y&P pair, anderson pf solver, no cap | pair law c = 5.395 w0 = 90.2 km/Myr | 0.85–0.91 × (precedent 83.5 %) |
-| `blob-solitary-evp-2d` | radial Gaussian | elasto-visco-plastic | pair (anderson, no cap) + C1 bulk yield + C3 dilatancy + cavitation | pair law (reference line only) | near the maxwell twin; read `.compaction` n_bulk_yield / melt_plastic |
-| `low-phi-layers-evp-2d` | radial Gaussian in a 2–5 km mantle under a φ = 0.01 crust | EVP, 2 materials | pair + C1/C3 + frame yield 50 MPa (crust) + φ_c = 0.02 | not a speed test | pond under the lid, trap-gate infiltration front |
+| `blob-solitary-evp-2d` | radial Gaussian | elasto-visco-plastic | pair (anderson, no cap) + C1 bulk yield + cavitation | pair law (reference line only) | near the maxwell twin; read `.compaction` n_bulk_yield |
+| `low-phi-layers-evp-2d` | radial Gaussian in a 2–5 km mantle under a φ = 0.01 crust | EVP, 2 materials | pair + C1 + frame yield 50 MPa (crust) + φ_c = 0.02 | not a speed test | pond under the lid, trap-gate infiltration front |
 
 Rules that the headers spell out and that are easy to get wrong:
 

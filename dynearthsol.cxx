@@ -1234,12 +1234,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_scalar(var.cf_budget[LED_CLAMPED], "compaction_fluid_clamped");
             bin.read_scalar(var.cf_budget[LED_PINNED], "compaction_fluid_pinned");
             bin.read_scalar(var.cf_budget[LED_OUTFLUX], "compaction_fluid_outflux");
-            // Slot 3: the dilatancy source. Slot 4: the advective-volume attribution.
-            bin.read_scalar(var.cf_budget[LED_PLASTIC], "compaction_fluid_plastic");
             bin.read_scalar(var.cf_budget[LED_VOLADV], "compaction_fluid_voladv");
-            // Slot 5: the prescribed conversion source.
             bin.read_scalar(var.cf_budget[LED_SOURCE], "compaction_fluid_source");
-            // Slots 6 and 7: the clip mass and the raw boundary outflux.
             bin.read_scalar(var.cf_budget[LED_CLIP], "compaction_fluid_clip");
             bin.read_scalar(var.cf_budget[LED_OUTFLUX_RAW], "compaction_fluid_outflux_raw");
             bin.read_scalar(var.cf_budget[LED_PINNED_TOP], "compaction_fluid_pinned_top");
@@ -2326,15 +2322,6 @@ int main(int argc, const char* argv[])
                 // Undrained split (control.compaction_undrained, mutually exclusive with the above): pf
                 // co-updates with the mechanical volumetric strain at the full Biot modulus.
                 apply_undrained_split(param, var, *var.fluid_pressure);
-                // Plastic-dilatancy source rate (mat.dilatancy_porosity_coeff; Stage C3): built once per
-                // mechanical step from this step's delta_plstrain, with the MECHANICAL dt --
-                // must precede the subcycle division below. No-op when the flag is off.
-                // RUNNING max of the returned Lambda_dil since the last output frame (cleared by
-                // the .compaction writer): yielding here is episodic (fault-valve), so an instantaneous
-                // per-frame sample would miss exactly the events the column exists to show.
-                var.cf_lam_dil_max = std::max(var.cf_lam_dil_max,
-                                               compute_dilatancy_source(param, var,
-                                                                        *var.cf_dphi_pl_rate));
                 // Substep count from the configured pf solver's bound (cf_substep_limit, compaction_flow.hpp):
                 // the Picard sweeps' pointwise pf CFL, or the Anderson solve's porosity-rate cap.
                 double dt_sub_lim = cf_substep_limit(param, var);

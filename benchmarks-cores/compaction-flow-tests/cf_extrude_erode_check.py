@@ -36,7 +36,7 @@ DEP_MAX = float(os.environ.get('DES_DEP_MAX', '1.3'))
 DENS_MAX = float(os.environ.get('DES_DENS_MAX', '1.3'))
 CLOSE_TOL = float(os.environ.get('DES_CLOSE_TOL', '1e-5'))   # 17x the residual, 10x under the gap
 BOUNDZ1 = 32      # bcflag bit of the top boundary (constants.hpp)
-SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip', 'melt_plastic',   # as
+SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip',   # as
          'led_voladv', 'led_source', 'led_pinned_top']                             # cf_facet_gate_check
 
 

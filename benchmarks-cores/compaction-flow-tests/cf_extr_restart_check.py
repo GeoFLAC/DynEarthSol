@@ -23,26 +23,17 @@ Usage:  cf_extr_restart_check.py <fresh .compaction> <restarted .compaction>
 import sys
 
 # Budget-slot column indices, positional for the same reason NAMES is (no header on a restart).
-# Order is the analysis reader CF_COLS: clamped 6, pinned 7, outflux 8, plastic 9, voladv 10,
-# source 26, clip 28, outflux_raw 29, melt_extruded 39, pinned_top 46 (LAST).
 I_CLAMPED, I_PINNED = 6, 7
-I_PLASTIC, I_VOLADV, I_SOURCE = 9, 10, 26
-I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 28, 29, 39
-I_PINNED_TOP = 46
-I_ROCK = 49                   # melt_rock (fluid_source.melting_law), appended after n_hg; in the
-                              # created-melt identity only when heat_rock (index 50) is 0, i.e.
-                              # the run was athermal -- otherwise it pays its own latent heat
-I_HEAT_ROCK = 50
-NCOL = 61                     # .compaction width (cb_rms and n_wet appended after aa_fb_substeps;
-                              # indices above unchanged). CAUTION: this
-                              # assert is BLIND to a simultaneous
-                              # remove+append (melt_bandrelax out, melt_pinned_top in, 2026-09-09)
-                              # -- the width is unchanged and only the NAMES moved. Check the
-                              # index table above against the writer, not just this number.
-                              # 47 -> 49: sig_hg_max and n_hg (the NMD held-stress diagnostic)
-                              # were APPENDED, so every index above is unchanged.
-                              # 49 -> 50 -> 51 -> 52: melt_rock, heat_rock, n_solid_marker
-                              # APPENDED; indices unchanged.
+I_VOLADV, I_SOURCE = 9, 24
+I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 26, 27, 37
+I_PINNED_TOP = 44
+I_ROCK = 47                   # melt_rock (fluid_source.melting_law); in the created-melt identity only
+                              # when heat_rock is 0, i.e. the run was athermal -- otherwise it
+                              # pays its own latent heat
+I_HEAT_ROCK = 48
+NCOL = 59                     # .compaction width. A change of the width must come with a check of every
+                              # index here against CF_HEADER in output.cxx: a removal and an
+                              # append in one change keep the width and move the names.
 # heat_adv joins the list because its checkpoint chain is new and a
 # write-scope narrower than the read-scope resumes it silently at 0 -- the exact mistake this
 # check exists to catch. It is fed by update_temperature, not the eruption, so it is the
@@ -51,9 +42,9 @@ NAMES = ("led_extruded", "led_deposit", "heat_extruded", "heat_adv")
 # POSITIVE indices on purpose. These were -5/-4/-3 and shifted the moment two columns were
 # appended -- silently, because a negative offset still lands on a real number. Counting from the
 # start cannot drift, and the NCOL assert below catches the append that would need new numbers.
-OFF = (39, 40, 41, 44, 45)
+OFF = (37, 38, 39, 42, 43)
 assert len(NAMES) == len(OFF), "NAMES and OFF must stay in step"
-I_DEBIT, I_BND = 42, 43      # derived at write time from already-checkpointed slots, so they
+I_DEBIT, I_BND = 40, 41      # derived at write time from already-checkpointed slots, so they
                              # carry no restart state to gate -- only the identity check reads them
 RTOL = 1e-8                                # the .compaction prints 9 significant figures
 
@@ -88,7 +79,7 @@ def check_derived(path):
     """
     bad = []
     for r in rows_of(path):
-        created = -(r[I_CLAMPED] + r[I_PLASTIC] + r[I_VOLADV]
+        created = -(r[I_CLAMPED] + r[I_VOLADV]
                     + r[I_SOURCE] + r[I_CLIP] + r[I_PINNED_TOP]
                     + (r[I_ROCK] if r[I_HEAT_ROCK] == 0.0 else 0.0))
         bnd_vol = r[I_PINNED] + r[I_OUTFLUX_RAW] - r[I_MELT_EXTR]
