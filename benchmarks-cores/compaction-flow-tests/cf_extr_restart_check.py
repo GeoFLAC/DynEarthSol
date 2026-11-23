@@ -25,13 +25,13 @@ import sys
 # Budget-slot column indices, positional for the same reason NAMES is (no header on a restart).
 I_CLAMPED, I_PINNED = 6, 7
 I_VOLADV, I_SOURCE = 9, 24
-I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 26, 27, 37
-I_PINNED_TOP = 44
-I_ROCK = 47                   # melt_rock (fluid_source.melting_law); in the created-melt identity only
+I_CLIP, I_OUTFLUX_RAW, I_MELT_EXTR = 26, 27, 36
+I_PINNED_TOP = 43
+I_ROCK = 46                   # melt_rock (fluid_source.melting_law); in the created-melt identity only
                               # when heat_rock is 0, i.e. the run was athermal -- otherwise it
                               # pays its own latent heat
-I_HEAT_ROCK = 48
-NCOL = 59                     # .compaction width. A change of the width must come with a check of every
+I_HEAT_ROCK = 47
+NCOL = 58                     # .compaction width. A change of the width must come with a check of every
                               # index here against CF_HEADER in output.cxx: a removal and an
                               # append in one change keep the width and move the names.
 # heat_adv joins the list because its checkpoint chain is new and a
@@ -42,9 +42,9 @@ NAMES = ("led_extruded", "led_deposit", "heat_extruded", "heat_adv")
 # POSITIVE indices on purpose. These were -5/-4/-3 and shifted the moment two columns were
 # appended -- silently, because a negative offset still lands on a real number. Counting from the
 # start cannot drift, and the NCOL assert below catches the append that would need new numbers.
-OFF = (37, 38, 39, 42, 43)
+OFF = (36, 37, 38, 41, 42)
 assert len(NAMES) == len(OFF), "NAMES and OFF must stay in step"
-I_DEBIT, I_BND = 40, 41      # derived at write time from already-checkpointed slots, so they
+I_DEBIT, I_BND = 39, 40      # derived at write time from already-checkpointed slots, so they
                              # carry no restart state to gate -- only the identity check reads them
 RTOL = 1e-8                                # the .compaction prints 9 significant figures
 

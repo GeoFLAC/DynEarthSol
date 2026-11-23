@@ -33,10 +33,6 @@ private:
     const bool may_overwrite_;
     const int start_frame_;
     int frame;
-    // Run-3 Stage-0 accumulator monitor state (pc_efold_step .compaction column): previous
-    // frame's |P_c|max and step count. -1 sentinels = no previous frame yet.
-    double pc_prev_absmax_ = -1.0;
-    int step_prev_ = -1;
     // The Anderson running totals at the previous .compaction frame (the aa_* columns are differences).
     int64_t aa_iters_prev_ = 0, aa_solves_prev_ = 0, aa_fb_substeps_prev_ = 0;
     // The last .compaction row's res_cb_rms, for control.compaction_checkerboard_warn / _stop in the time loop.

@@ -683,22 +683,6 @@ void Output::write_cf_budget(const Variables& var, double dt)
                   << "converged at compaction_pt_sweeps = " << param.control.compaction_pt_sweeps
                   << " (Tier-2 M1/T2-S4).\n";
 
-    // Run-3 Stage-0 accumulator monitor: per-STEP log growth of |P_c|max between frames,
-    // pc_efold_step = ln(|P_c|max^n / |P_c|max^prev) / (steps since last frame). THE
-    // between-step detector the zeta-undamped volumetric accumulator needed (the
-    // within-sweep residuals cannot see it: the growth is step-over-step, not
-    // sweep-over-sweep). Pre-registered targets on cf-terz2-load: ~0.029/step at
-    // r_zeta = 1e3, ~0.005/step at r_zeta = 1 (run-3 review section 2.2). NaN = no
-    // previous frame or a degenerate |P_c| (never 0 -- a zero growth is a real steady
-    // state; the X8 sentinel lesson). Caveats (reviewer): the state is not checkpointed
-    // (first post-restart row = NaN), and under has_output_during_remeshing the first
-    // e-fold after a remesh conflates the SPR remap jump with real growth -- read the
-    // trend, not single post-remesh rows.
-    double pc_efold_step = std::numeric_limits<double>::quiet_NaN();
-    if (pc_prev_absmax_ > 0.0 && pc_absmax > 0.0 && var.steps > step_prev_ && step_prev_ >= 0)
-        pc_efold_step = std::log(pc_absmax / pc_prev_absmax_) / (var.steps - step_prev_);
-    pc_prev_absmax_ = pc_absmax;
-    step_prev_ = var.steps;
     const long long aa_solves = var.cf_aa_solves_total - aa_solves_prev_;
     const double aa_iters_mean = aa_solves > 0
         ? double(var.cf_aa_iters_total - aa_iters_prev_) / aa_solves : -1.0;
@@ -787,7 +771,6 @@ void Output::write_cf_budget(const Variables& var, double dt)
     cf_real(row, "sol_pt_resid_pf_fmax", 10, 4, var.cf_pt_resid_pf);
     cf_real(row, "sol_pt_resid_ps_fmax", 10, 4, var.cf_pt_resid_ps);
     cf_int(row, "sol_noconv_fmax", 8, var.cf_nsolve_noconv);
-    cf_real(row, "pc_efold_step", 10, 4, pc_efold_step);
     cf_int(row, "sol_nonmono_fmax", 8, var.cf_nsolve_nonmono);
     cf_int(row, "sol_nsub_demand_fmax", 8, var.cf_nsub_demand);
     cf_int(row, "lim_frame_hold", 8, var.cf_nhold);
