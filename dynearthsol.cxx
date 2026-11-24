@@ -283,6 +283,38 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     HDF5Input bin_chkpt(filename_chkpt);
     std::cout << "  Reading " << filename_chkpt << "...\n";
 
+    // The mesh and the fields are in the checkpoint's geometry, a box if it records none.
+    {
+        int geometry = 0;
+        if (bin_chkpt.has_array("geometry option"))
+            bin_chkpt.read_scalar(geometry, "geometry option");
+        bool same = geometry == param.mesh.geometry_option;
+        if (same && geometry != 0) {
+            double radius, thickness;
+            bin_chkpt.read_scalar(radius, "outer radius");
+            bin_chkpt.read_scalar(thickness, "shell thickness");
+            same = radius == param.mesh.outer_radius && thickness == param.mesh.zlength;
+#ifndef THREED
+            double amin, amax;
+            bin_chkpt.read_scalar(amin, "angle min");
+            bin_chkpt.read_scalar(amax, "angle max");
+            same = same && amin == param.mesh.angle_min && amax == param.mesh.angle_max;
+#else
+            double lon0, lon1, lat0, lat1;
+            bin_chkpt.read_scalar(lon0, "lon min");
+            bin_chkpt.read_scalar(lon1, "lon max");
+            bin_chkpt.read_scalar(lat0, "lat min");
+            bin_chkpt.read_scalar(lat1, "lat max");
+            same = same && lon0 == param.mesh.lon_min && lon1 == param.mesh.lon_max &&
+                   lat0 == param.mesh.lat_min && lat1 == param.mesh.lat_max;
+#endif
+        }
+        if (!same)
+            die(EXIT_IO_RESTART, "The restart must keep the checkpoint's mesh.geometry_option "
+                "(and with 1, its mesh.outer_radius and zlength, and mesh.angle_min and angle_max "
+                "in 2D or mesh.lon_min, lon_max, lat_min and lat_max in 3D).");
+    }
+
     //
     // Following the same procedure in init()
     //

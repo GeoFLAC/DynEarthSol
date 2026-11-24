@@ -461,6 +461,22 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
+    // The geometry the mesh and the fields are in, which a restart has to keep; a box writes
+    // none, as before.
+    if (param.mesh.geometry_option != 0) {
+        bin.write_scalar(param.mesh.geometry_option, "geometry option");
+        bin.write_scalar(param.mesh.outer_radius, "outer radius");
+        bin.write_scalar(param.mesh.zlength, "shell thickness");
+#ifndef THREED
+        bin.write_scalar(param.mesh.angle_min, "angle min");
+        bin.write_scalar(param.mesh.angle_max, "angle max");
+#else
+        bin.write_scalar(param.mesh.lon_min, "lon min");
+        bin.write_scalar(param.mesh.lon_max, "lon max");
+        bin.write_scalar(param.mesh.lat_min, "lat min");
+        bin.write_scalar(param.mesh.lat_max, "lat max");
+#endif
+    }
     {
         // The boundary normals of the starting mesh, which a restart keeps.
         double_vec normals(nbdrytypes * NDIMS);
