@@ -13,8 +13,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - elastic: bc.has_elastic_foundation pulls a bottom moved 10 m outward back along the
   radius, and adds nothing when the mesh is only turned by 1 degree (HDF5 output only:
   the case edits a saved frame).
-- option 13: under remeshing_option 13 the n0 wall, pushed in, is back on its radial line
-  after each remesh; under option 11 it drifts (needs a usemmg=1 build).
+- option 13: under remeshing_option 13, n0 and n1 pushed in are back on their radial lines
+  after each remesh, with their bottom corners on the bottom arc; and a restart under 13 of
+  a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build).
 """
 import argparse
 import math
@@ -202,30 +203,66 @@ def check_elastic(tmp):
                    % (np.abs(df).max(), big))
 
 
+def after_remesh(d):
+    """The frames written right after a remesh (sim.has_output_during_remeshing): the last
+    frame of each step that has more than one."""
+    last = {}
+    for fr, st in zip(d.frames, d.steps):
+        last.setdefault(st, []).append(fr)
+    return [frs[-1] for frs in last.values() if len(frs) > 1]
+
+
+def wall_offsets(d, fr):
+    """Largest distance of n0 and n1 nodes from their radial lines at 35 and 70 degrees, and of
+    the walls' bottom corners from the bottom arc."""
+    x = d.read_field(fr, 'coordinate')
+    f = d.read_field(fr, 'bcflag').astype(int)
+    r = np.hypot(x[:, 0], x[:, 1])
+    off = [np.abs(r * np.sin(angle_of(x) - math.radians(a)))[(f & flag) != 0].max()
+           for a, flag in ((35, 64), (70, 128))]
+    corner = ((f & (64 | 128)) != 0) & ((f & 16) != 0)
+    return off, np.abs(r[corner] - 850e3).max()
+
+
 def check_option13(tmp):
-    off = {}
-    for opt in (11, 13):
-        cfg = case(sim={'max_steps': 6},
-                   mesh={'remeshing_option': opt, 'min_quality': 0.99},
-                   control={'has_moving_mesh': 'yes'},
-                   bc={'vbc_val_n0': -1e-6, 'vbc_z0': 0, 'has_winkler_foundation': 'yes'})
-        name = 'o%d' % opt
-        if not ran('option %d with n0 pushed in' % opt, run(tmp / name, name, cfg)):
-            return
-        d = Dynearthsol(str(tmp / name / name))
-        a0 = math.radians(35)
-        worst = []
-        for fr in d.frames[1:]:
-            x = d.read_field(fr, 'coordinate')
-            wall = (d.read_field(fr, 'bcflag').astype(int) & 64) != 0
-            r = np.hypot(x[wall, 0], x[wall, 1])
-            worst.append(np.abs(r * np.sin(angle_of(x[wall]) - a0)).max())
-        off[opt] = worst
-    step = off[11][0]   # one step's push
-    expect('option 13: the pushed n0 wall is back on its radial line after each remesh',
-           max(off[13]) < 1.5 * step and off[11][-1] > 3 * step,
-           'largest offset %.3g m (option 11: %.3g m after %d steps, %.3g m per step)'
-           % (max(off[13]), off[11][-1], len(off[11]), step))
+    # both walls pushed in, 0.3 m a step, enough to put a corner projected onto its wall
+    # (0.3 m)^2 / (2 x 850 km) = 5e-8 m inside the bottom arc; every step remeshes
+    cfg = case(sim={'max_steps': 4, 'has_output_during_remeshing': 'yes'},
+               mesh={'remeshing_option': 13, 'min_quality': 0.99},
+               control={'has_moving_mesh': 'yes'},
+               bc={'vbc_val_n0': -3e-4, 'vbc_val_n1': -3e-4, 'vbc_z0': 0,
+                   'has_winkler_foundation': 'yes'})
+    if not ran('option 13 with n0 and n1 pushed in', run(tmp / 'o13', 'o13', cfg)):
+        return
+    d = Dynearthsol(str(tmp / 'o13' / 'o13'))
+    frames = after_remesh(d)
+    worst = np.max([sum(wall_offsets(d, fr)[0]) for fr in frames]) if frames else np.inf
+    corner = np.max([wall_offsets(d, fr)[1] for fr in frames]) if frames else np.inf
+    expect('option 13: both pushed walls are back on their radial lines after each remesh',
+           worst < 1e-6, 'largest offset %.3g m after %d remeshes (a step pushes 0.3 m)'
+           % (worst, len(frames)))
+    expect('option 13: the walls\' bottom corners are on the bottom arc after each remesh',
+           corner < 1e-8, 'largest %.3g m off' % corner)
+
+    # option 12 turns n0 through its top corner; a restart under 13 brings it back to 35 degrees
+    cfg = case(sim={'max_steps': 2, 'checkpoint_frame_interval': 1},
+               mesh={'remeshing_option': 12, 'min_quality': 0.99},
+               control={'has_moving_mesh': 'yes'},
+               bc={'vbc_n0': 3, 'vbc_val_n0': -1e-3, 'vbc_z0': 0})
+    if not ran('option 12 with n0 pushed in', run(tmp / 'o12', 'o12', cfg)):
+        return
+    cfg = case(sim={'max_steps': 3, 'has_output_during_remeshing': 'yes', 'is_restarting': 'yes',
+                    'restarting_from_modelname': 'o12', 'restarting_from_frame': 2},
+               mesh={'remeshing_option': 13, 'min_quality': 0.99},
+               control={'has_moving_mesh': 'yes'},
+               bc={'vbc_n0': 3, 'vbc_val_n0': 0, 'vbc_z0': 0})
+    if not ran('option 13 restarted from option 12', run(tmp / 'o12', 'o12to13', cfg)):
+        return
+    d = Dynearthsol(str(tmp / 'o12' / 'o12to13'))
+    frames = after_remesh(d)
+    worst = np.max([wall_offsets(d, fr)[0][0] for fr in frames]) if frames else np.inf
+    expect('option 13 after option 12: n0 is back on its radial line at angle_min',
+           worst < 1e-6, 'largest offset %.3g m after %d remeshes' % (worst, len(frames)))
 
 
 tmp = Path(a.keep) if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))

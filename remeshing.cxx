@@ -253,9 +253,12 @@ bool near_radial_wall(const double n[NDIMS], int sense, double gap, const double
 
 // Put the nodes of a sector's radial wall (flag; n0 with sense 1, n1 with -1) onto the line through
 // the origin of outward unit normal m, and mark the other nodes left outside, within min_dist of
-// it or past it, as flatten_x0 marks them; gap is the angle the sector leaves open.
+// it or past it, as flatten_x0 marks them; gap is the angle the sector leaves open. With
+// bottom_radius > 0 (the bottom is restored too) the wall's bottom corner goes onto the bottom arc
+// along the line, where the two meet.
 void flatten_radial_wall(const uint_vec &old_bcflag, double *qcoord, uint flag, const double *m,
-                         int sense, double gap, int_vec &points_to_delete, double min_dist)
+                         int sense, double gap, int_vec &points_to_delete, double min_dist,
+                         double bottom_radius = 0)
 {
     for (std::size_t i=0; i<old_bcflag.size(); ++i) {
         double *p = qcoord + i*NDIMS;
@@ -263,6 +266,11 @@ void flatten_radial_wall(const uint_vec &old_bcflag, double *qcoord, uint flag, 
         if (old_bcflag[i] & flag) {
             p[0] -= d * m[0];
             p[1] -= d * m[1];
+            if (bottom_radius > 0 && (old_bcflag[i] & BOUNDZ0)) {
+                const double s = bottom_radius / std::sqrt(p[0]*p[0] + p[1]*p[1]);
+                p[0] *= s;
+                p[1] *= s;
+            }
         }
         else if (near_radial_wall(m, sense, gap, p, min_dist))
             points_to_delete.push_back(i);
@@ -3531,9 +3539,9 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
             // n0 and n1 back onto their radial lines at angle_min and angle_max
             sector_lines = sector_lines_of(param, var);
             flatten_radial_wall(old_bcflag, qcoord, BOUNDN0, sector_lines.n0, 1, sector_lines.gap,
-                                points_to_delete, min_dist);
+                                points_to_delete, min_dist, sector_lines.bottom_radius);
             flatten_radial_wall(old_bcflag, qcoord, BOUNDN1, sector_lines.n1, -1, sector_lines.gap,
-                                points_to_delete, min_dist);
+                                points_to_delete, min_dist, sector_lines.bottom_radius);
             sector = &sector_lines;
         }
         else {

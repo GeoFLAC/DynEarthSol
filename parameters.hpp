@@ -827,6 +827,19 @@ inline double side_wall_plane(const Mesh &mesh, int t)   // restored plane coord
     return SIDEWALL_AXIS[t] == 0 ? mesh.xlength : mesh.ylength;
 }
 
+#ifndef THREED
+// The outward unit normal of a 2D sector's wall t (0 = n0 at angle_min, 1 = n1 at angle_max), the
+// radial line remeshing_option 13 restores it onto.
+template <class P>
+void sector_wall_normal(const Mesh &mesh, int t, P &&n)
+{
+    const double a = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
+    const double s = (t == 0) ? -1 : 1;
+    n[0] = s * std::cos(a);
+    n[1] = -s * std::sin(a);
+}
+#endif
+
 // Where x lies across wall t, in the coordinate whose restored plane is side_wall_plane(): the
 // wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line, inward
 // positive at n0 and outward positive at n1, as x runs at x0 and x1; a point more than 90 degrees
