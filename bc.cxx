@@ -2300,7 +2300,7 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
                 dh_e += (*var.surfinfo.dh)[(*var.surfinfo.elem_and_nodes)[i][j]];
 
             ConstArrayIndirectAccessor coord_surf = var.coord->view_const((*var.connectivity_surface)[i]);
-            double base = compute_area_facet(coord_surf);
+            double base = compute_area_facet(param, coord_surf);
 
             (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
         }

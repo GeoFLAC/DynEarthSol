@@ -5256,12 +5256,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     double_vec old_surface_area(var.surfinfo.etop);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,old_surface_area)
+    #pragma omp parallel for default(none) shared(param,var,old_surface_area)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
-        old_surface_area[i] = compute_area_facet(coord);
+        old_surface_area[i] = compute_area_facet(param, coord);
     }
 
     // convert value field to average field
@@ -5502,12 +5502,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     double_vec surface_area(var.surfinfo.etop);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,surface_area)
+    #pragma omp parallel for default(none) shared(param,var,surface_area)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
-        surface_area[i] = compute_area_facet(coord);
+        surface_area[i] = compute_area_facet(param, coord);
     }
 
     // convert value field back to portional field for nn interpolation

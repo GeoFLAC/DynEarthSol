@@ -335,7 +335,7 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
                 mcoord[j] += coord_surf[k][j] * eta[k];
         }
 
-        double base = compute_area_facet(coord_surf);
+        double base = compute_area_facet(param, coord_surf);
 
         // height of marker
         double dv_apply = (*var.volume)[e] / nmarkers;
@@ -422,17 +422,24 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
             slope = 0.0;
             // aspect_deg = -1.0;
         } else {
-            // slope: normal vector and z-axis angle
-            slope = std::acos(nz / norm);
+            // slope: the angle between the normal and up
+            double nup = nz;
+            if (param.mesh.geometry_option != 0) {
+                double up[NDIMS];
+                up_direction(param, mcoord, up);
+                nup = nx * up[0] + ny * up[1] + nz * up[2];
+            }
+            slope = std::acos(nup / norm);
             // asmith: direction of maximum slope (relative to north, clockwise)
             // aspect_deg = std::atan2(ny, nx) * 180.0 / M_PI;
             // aspect_deg = 90.0 - aspect_deg;
             // if (aspect_deg < 0) aspect_deg += 360.0;
         }
 #else
-        double slope = ( coord_surf[0][NDIMS-1] - coord_surf[1][NDIMS-1] ) / ( coord_surf[0][0] - coord_surf[1][0] );
+        double slope = ( elevation(param, coord_surf[0]) - elevation(param, coord_surf[1]) ) /
+                       ( along_surface(param, coord_surf[0]) - along_surface(param, coord_surf[1]) );
 #endif
-        double water_depth = var.surfinfo.base_level - mcoord[NDIMS-1];
+        double water_depth = var.surfinfo.base_level - elevation(param, mcoord);
 
         // double distance = 0.;
         // if (mcoord[0] >= src_locs[0] && mcoord[0] <= src_locs[1]) {

@@ -160,17 +160,34 @@ static double triangle_area(ConstArrayAccessor a,
 #endif
 }
 
-double compute_area_facet(ConstArrayIndirectAccessor coord)
+// The horizontal extent of a top facet: its x length (2D) or x-y area in a box; with
+// geometry_option 1, its extent across up at its middle.
+double compute_area_facet(const Param &param, ConstArrayIndirectAccessor coord)
 {
     ConstArrayAccessor a = coord[0];
     ConstArrayAccessor b = coord[1];
 
 #ifndef THREED
-    return std::fabs(a[0]-b[0]);
+    if (param.mesh.geometry_option == 0)
+        return std::fabs(a[0]-b[0]);
+    double m[NDIMS], up[NDIMS];
+    for (int d=0; d<NDIMS; ++d) m[d] = 0.5 * (a[d] + b[d]);
+    up_direction(param, m, up);
+    return std::fabs((b[0] - a[0]) * up[1] - (b[1] - a[1]) * up[0]);
 #else
     ConstArrayAccessor c = coord[2];
 
-    return triangle_area2d(a, b, c);
+    if (param.mesh.geometry_option == 0)
+        return triangle_area2d(a, b, c);
+    double m[NDIMS], up[NDIMS], u[NDIMS], v[NDIMS];
+    for (int d=0; d<NDIMS; ++d) {
+        m[d] = (a[d] + b[d] + c[d]) / 3;
+        u[d] = b[d] - a[d];
+        v[d] = c[d] - a[d];
+    }
+    up_direction(param, m, up);
+    return std::fabs((u[1]*v[2] - u[2]*v[1]) * up[0] + (u[2]*v[0] - u[0]*v[2]) * up[1] +
+                     (u[0]*v[1] - u[1]*v[0]) * up[2]) / 2;
 #endif
 }
 

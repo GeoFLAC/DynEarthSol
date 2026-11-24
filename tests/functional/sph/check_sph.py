@@ -26,6 +26,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - external temperature: ic.temperature_option 90 on a full annulus gives back a field
   linear in x and z to round-off; a missing file, a node without a temperature or a row
   without its temperature stops the run (exit 20, 12, 12) before the interpolation.
+- surface diffusion: under surface_process_option 1 a Gaussian bump laid over a sector's arc
+  diffuses as on a box and keeps the domain's area, and the sediment markers deposited on its
+  flanks record their depth below sea level and their slope from up.
 - chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
   centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
   degrees, and a restart that turns it stops (exit 22). Remeshed (option 11, MMG), a
@@ -45,6 +48,7 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 import argparse
 import math
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -764,6 +768,93 @@ def check_chunk_walls(tmp):
            'velocities differ by up to %.3g m/s' % diff)
 
 
+def bump_run(d, curved, radius):
+    """Of a run on a bump: the share of its peak left, the change of the domain's volume, and
+    the sediment markers deposited (count, depth below sea level, slope)."""
+    c = d.read_field(0, 'connectivity')
+    top = (d.read_field(0, 'bcflag').astype(int) & 32) != 0
+    peak, vol = [], []
+    for fr in (0, d.frames[-1]):
+        x = d.read_field(fr, 'coordinate')
+        z = np.linalg.norm(x, axis=1) - radius if curved else x[:, -1]
+        peak.append(z[top].max())
+        e = x[c[:, 1:]] - x[c[:, :1]]
+        if x.shape[1] == 3:
+            vol.append(np.abs(np.einsum('ij,ij->i', e[:, 0], np.cross(e[:, 1], e[:, 2]))).sum() / 6)
+        else:
+            vol.append(np.abs(e[:, 0, 0] * e[:, 1, 1] - e[:, 0, 1] * e[:, 1, 0]).sum() / 2)
+    m = d.read_markers(d.frames[-1], 'markerset')
+    dep = m['markerset.genesis'] == 2
+    return peak[1] / peak[0], vol[1] - vol[0], (dep.sum(), m['markerset.z'][dep],
+                                                m['markerset.slope'][dep])
+
+
+def expect_bump(what, curved, box, bump, unit):
+    """curved and box: bump_run() of the same bump on a sector or chunk and on a box."""
+    expect('%s: surface diffusion takes a bump down as in a box' % what,
+           box[0] < 0.9 and abs(curved[0] - box[0]) < 0.01,
+           'peak left %.4f, %.4f in the box' % (curved[0], box[0]))
+    expect('%s: surface diffusion keeps the volume' % what,
+           max(abs(curved[1]), abs(box[1])) < 1e-3 * bump,
+           'volume change %.3g %s, %.3g in the box (the bump: %.3g)'
+           % (curved[1], unit, box[1], bump))
+    seen = [(n, z.min(), z.max(), np.abs(sl).max()) if n else (0, 0, 0, 0)
+            for n, z, sl in (curved[2], box[2])]
+    n, z, sl = curved[2]
+    expect('%s: sediment markers record their depth below sea level and their slope from up'
+           % what, n > 0 and np.abs(z).max() < 2.5e3 and np.abs(sl).max() < 0.1,
+           '%d deposited, depth %.4g..%.4g m, slope up to %.3g' % seen[0]
+           + ' (box: %d, %.4g..%.4g m, %.3g)' % seen[1])
+
+
+def diffusion_case(name, mesh, bc, kappa, steps):
+    cfg = case(sim={'max_steps': steps, 'output_step_interval': steps}, mesh=mesh, bc=bc,
+               control={'surface_process_option': 1, 'surface_diffusivity': kappa,
+                        'fixed_dt': 1e6, 'has_moving_mesh': 'yes'})
+    cfg['markers'] = {'markers_per_element': '60'}
+    cfg['sim']['modelname'] = name
+    return cfg
+
+
+def check_sector_diffusion(tmp):
+    # the same in 2D: a box .poly 300 km wide and 50 km deep with the bump on top every 5 km, and
+    # laid over the arc of a sector from 40 degrees (utils/poly_over_arc.py); 200 steps at 5 m^2/s
+    folder = tmp / 'sdiff'
+    folder.mkdir(parents=True, exist_ok=True)
+    radius, width, depth = 1e6, 300e3, 50e3
+    xs = np.linspace(0, width, 61)
+    top = 2e3 * np.exp(-(xs - width / 2)**2 / (2 * 40e3**2))
+    pts = list(zip(xs, top)) + [(width, -depth), (0, -depth)]
+    n = len(pts)
+    flags = [32] * 60 + [2, 16, 1]
+    lines = ['%d 2 0 0' % n] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
+    lines += ['%d 1' % n] + ['%d %d %d %d' % (i, i, (i + 1) % n, flags[i]) for i in range(n)]
+    lines += ['0', '1', '0 %.17g %.17g 0 -1' % (width / 2, -depth / 2)]
+    (folder / 'sbox.poly').write_text('\n'.join(lines) + '\n')
+    out = subprocess.run([sys.executable, str(HERE.parents[2] / 'utils' / 'poly_over_arc.py'),
+                          str(folder / 'sbox.poly'), str(folder / 'ssector.poly'),
+                          '--outer-radius', str(radius), '--angle-min', '40', '--max-length', '6e3'],
+                         capture_output=True, text=True)
+    amax = [float(l.split('=')[1]) for l in out.stdout.splitlines() if l.startswith('angle_max')]
+    if out.returncode or not amax:
+        expect('sector: poly_over_arc.py lays the bump over the arc', False, out.stderr.strip())
+        return
+    res = {}
+    for name in ('ssector', 'sbox'):
+        mesh = {'meshing_option': 90, 'poly_filename': name + '.poly', 'resolution': 5e3,
+                'xlength': width, 'zlength': depth}
+        if name == 'ssector':
+            mesh.update(angle_min=40, angle_max=amax[0])
+            bc = {}
+        else:
+            mesh['geometry_option'] = 0
+            bc = {'vbc_x0': 1, 'vbc_val_x0': 0, 'vbc_x1': 1, 'vbc_val_x1': 0}
+        r = run(folder, name, diffusion_case(name, mesh, bc, 5, 200))
+        if not ran('%s, surface_process_option 1' % ('sector' if bc == {} else '2D box'), r):
+            return
+        res[name] = bump_run(Dynearthsol(str(folder / name)), name == 'ssector', radius)
+    expect_bump('sector', res['ssector'], res['sbox'], math.sqrt(2 * math.pi) * 40e3 * 2e3, 'm^2')
+
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
 try:
@@ -775,6 +866,7 @@ try:
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)
     check_external_temperature(tmp)
+    check_sector_diffusion(tmp)
     if a.exe3d:
         check_chunk(tmp)
         check_chunk13(tmp)
