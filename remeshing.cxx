@@ -234,7 +234,50 @@ struct SectorLines {
     double n0[NDIMS], n1[NDIMS];
     double gap;
     double bottom_radius;
+    int nwall;                        // a great-circle chunk's restored walls (option 13): 4, else 0
+    double wall[NSIDEWALL][NDIMS];    // their outward unit normals, n0 to n3
 };
+
+#ifdef THREED
+// remeshing_option 13 in a great-circle chunk: put the nodes of side wall t (flag BOUNDN0 << t)
+// onto its plane through the sphere's centre, of outward unit normal wall[t]; a node on two walls
+// onto their common radial line; and a wall node also on the bottom onto the bottom sphere of
+// radius bottom_radius, along its radius (which keeps it on the planes). Then mark each node past,
+// or within min_dist of, a wall it is not on, as flatten_x0 marks them.
+void flatten_chunk_walls(const uint_vec &old_bcflag, double *qcoord, const double (*wall)[NDIMS],
+                         double bottom_radius, int_vec &points_to_delete, double min_dist)
+{
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        double *p = qcoord + i*NDIMS;
+        int on[NSIDEWALL], non = 0;
+        for (int t=0; t<NSIDEWALL; ++t)
+            if (old_bcflag[i] & (BOUNDN0 << t)) on[non++] = t;
+        if (non == 1) {
+            const double *m = wall[on[0]];
+            const double d = m[0]*p[0] + m[1]*p[1] + m[2]*p[2];
+            for (int k=0; k<NDIMS; ++k) p[k] -= d * m[k];
+        }
+        else if (non == 2) {
+            const double *a = wall[on[0]], *b = wall[on[1]];
+            double l[NDIMS] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+            const double ln = std::sqrt(l[0]*l[0] + l[1]*l[1] + l[2]*l[2]);
+            const double d = (l[0]*p[0] + l[1]*p[1] + l[2]*p[2]) / (ln * ln);
+            for (int k=0; k<NDIMS; ++k) p[k] = d * l[k];
+        }
+        if (non > 0 && (old_bcflag[i] & BOUNDZ0)) {
+            const double sc = bottom_radius / std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]);
+            for (int k=0; k<NDIMS; ++k) p[k] *= sc;
+        }
+        for (int t=0; t<NSIDEWALL; ++t) {
+            const double *m = wall[t];
+            if (!(old_bcflag[i] & (BOUNDN0 << t)) && m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > -min_dist) {
+                points_to_delete.push_back(i);
+                break;
+            }
+        }
+    }
+}
+#endif
 
 #ifndef THREED
 // Whether p is past, or within min_dist of, a radial wall of a 2D sector: the half line from the
@@ -309,7 +352,7 @@ void flatten_n0_corner(const uint_vec &old_bcflag, double *qcoord, double gap,
 // A 2D sector's walls as var.bnormals has them, the gap it leaves open and its bottom arc.
 SectorLines sector_lines_of(const Param &param, const Variables &var)
 {
-    SectorLines l;
+    SectorLines l{};
     for (int d=0; d<NDIMS; ++d) {
         l.n0[d] = (*var.bnormals)[iboundn0][d];
         l.n1[d] = (*var.bnormals)[iboundn1][d];
@@ -2940,9 +2983,13 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
             return c;
         }
 #else
-        if (sector) {   // a chunk: its bottom sphere (no option restores its walls)
+        if (sector) {   // a chunk: its bottom sphere, and the walls option 13 restores
             if (std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]) < sector->bottom_radius + min_dist)
                 c |= BOUNDZ0;
+            for (int t=0; t<sector->nwall; ++t) {
+                const double *m = sector->wall[t];
+                if (m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > -min_dist) c |= BOUNDN0 << t;
+            }
             return c;
         }
 #endif
@@ -3178,27 +3225,40 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
     for (int n = 0; n < nnode; ++n) {
         const double *p = coord + (std::size_t)n * NDIMS;
         const double h = scalar[n];
-#ifndef THREED
         if (sector_side_walls(mesh)) {
-            // a radial wall: h along it, h*ratio along its normal u,
-            // M = (I - u u^T) / h^2 + u u^T / (h ratio)^2
-            double u[NDIMS] = {0, 0};
-            for (int t = 0; t < NSIDEWALL; ++t) {
+            // walls through the centre (radial lines in 2D, planes in a 3D chunk): h along a
+            // receiving wall, h*ratio along its normal u, M = I / h^2 + sum u u^T (1/(h ratio)^2 -
+            // 1/h^2); at the edge of two chunk walls, their normals made orthogonal first (two
+            // non-orthogonal terms can leave M indefinite)
+            double u[2][NDIMS];
+            int nu = 0;
+            for (int t = 0; t < NSIDEWALL && nu < 2; ++t) {
                 const double c = side_wall_coord(mesh, t, p);
                 const bool on_wall = (t % 2 == 0) ? (c < tol) : (c > -tol);
                 if (!sis.in[t] || !on_wall) continue;
-                const double a = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
-                u[0] = std::cos(a);
-                u[1] = -std::sin(a);
+                sector_wall_normal(mesh, t, u[nu]);
+                if (nu == 1) {
+                    double k = 0, l = 0;
+                    for (int d = 0; d < NDIMS; ++d) k += u[0][d] * u[1][d];
+                    for (int d = 0; d < NDIMS; ++d) {
+                        u[1][d] -= k * u[0][d];
+                        l += u[1][d] * u[1][d];
+                    }
+                    for (int d = 0; d < NDIMS; ++d) u[1][d] /= std::sqrt(l);
+                }
+                ++nu;
             }
             const double along = 1.0/(h*h), across = 1.0/(h*ratio*h*ratio);
             double *m = &aniso[(std::size_t)n * NT];
-            m[0] = along + (across - along) * u[0]*u[0];
-            m[1] = (across - along) * u[0]*u[1];
-            m[2] = along + (across - along) * u[1]*u[1];
+            int k = 0;   // the upper triangle, row by row: (11,12,22), (11,12,13,22,23,33)
+            for (int i = 0; i < NDIMS; ++i)
+                for (int j = i; j < NDIMS; ++j) {
+                    double v = (i == j) ? along : 0.;
+                    for (int q = 0; q < nu; ++q) v += (across - along) * u[q][i]*u[q][j];
+                    m[k++] = v;
+                }
             continue;
         }
-#endif
         double hax[NDIMS];                 // per-axis target; default isotropic (non-wall nodes)
         for (int d = 0; d < NDIMS; ++d) hax[d] = h;
         for (int t = 0; t < NSIDEWALL; ++t) {
@@ -3280,6 +3340,13 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
     case 13:
         flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
+        if (sector_side_walls(param.mesh)) {   // a great-circle chunk: walls n0 to n3
+            chunk_lines.nwall = NSIDEWALL;
+            for (int t=0; t<NSIDEWALL; ++t) sector_wall_normal(param.mesh, t, chunk_lines.wall[t]);
+            flatten_chunk_walls(old_bcflag, qcoord, chunk_lines.wall, chunk_lines.bottom_radius,
+                                points_to_delete, min_dist);
+            break;
+        }
         flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
         flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
         flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
@@ -3933,7 +4000,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
     }
     // check if any side node is too far away from the side
     if (param.mesh.remeshing_option == 13 && sector_side_walls(param.mesh)) {
-        // a 2D sector's radial walls n0 and n1, on the host
+        // a 2D sector's radial walls n0 and n1, a great-circle chunk's planes n0 to n3, on the host
         index = -1;
         const double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
         for (int i=0; i<var.nnode && index < 0; ++i) {
@@ -3945,7 +4012,8 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
                     index = i;
                     std::cout << "    Node #" << i << " is too far from the "
                               << side_wall_name(param.mesh, t) << " side: " << c
-                              << " m from its radial line (limit +-" << dist << ")\n";
+                              << " m from its " << (NDIMS == 2 ? "radial line" : "plane")
+                              << " (limit +-" << dist << ")\n";
                     break;
                 }
             }
@@ -4217,7 +4285,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
         // wall elements (see SideProfile), ascending; e2l maps global -> local profile index
         std::vector<int> welem;
 #ifdef THREED
-        for (const auto &ef : *var.bfacets[SIDEWALL_BDRY[si]])
+        for (const auto &ef : *var.bfacets[side_wall_bdry(param.mesh, si)])
             welem.push_back(ef.first);
 #else
         for (int n : wnode) {
@@ -4242,7 +4310,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
             prof.node_temperature.push_back((*var.temperature)[n]);
             prof.node_init_elem_size.push_back((*var.init_elem_size_n)[n]);
 #ifdef THREED
-            prof.node_strike.push_back(side_wall_strike((*var.coord)[n], si));
+            prof.node_strike.push_back(side_wall_strike(param.mesh, (*var.coord)[n], si));
 #else
             const int npatch = var.support.size(n);
             const int* patch = var.support.patch(n);
@@ -4256,7 +4324,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
         {
             int_vec n2l(var.nnode, -1);
             for (std::size_t k = 0; k < wnode.size(); ++k) n2l[wnode[k]] = static_cast<int>(k);
-            for (const auto &ef : *var.bfacets[SIDEWALL_BDRY[si]]) {
+            for (const auto &ef : *var.bfacets[side_wall_bdry(param.mesh, si)]) {
                 ConstConnAccessor conn = (*var.connectivity)[ef.first];
                 for (int k = 0; k < NODES_PER_FACET; ++k) {
                     const int l = n2l[conn[NODE_OF_FACET[ef.second][k]]];
@@ -4626,10 +4694,46 @@ void side_wall_point(const Mesh &mesh, int t, double w, double e, P &&p)
     p[NDIMS-1] = r * std::cos(a);
 }
 #else
+// coord0 of a node in the band of one or two walls of a great-circle chunk (wall[a] >= 0, a = 0
+// for n0/n1, 1 for n2/n3): out[a] outward from the wall's plane, at radius r, and otherwise where
+// q is (its coord0 as the displacement of its nearest old node gives it): on one plane, along q's
+// part in the plane; on two, on q's side of the line they leave.
 template <class P>
-void side_wall_point(const Mesh &, int, double, double, P &&)
+void chunk_band_point(const Mesh &mesh, const int wall[2], const double out[2], double r,
+                      const double q[3], P &&p)
 {
-    die(EXIT_INTERNAL_UNREACHABLE, "side_wall_point: a 3D chunk has no restored side walls");
+    double m[2][3], sig[2];
+    int nw = 0;
+    for (int a = 0; a < 2; ++a)
+        if (wall[a] >= 0) {
+            sector_wall_normal(mesh, wall[a], m[nw]);
+            sig[nw++] = out[a];
+        }
+    double base[3], dir[3];
+    if (nw == 1) {
+        const double mq = m[0][0]*q[0] + m[0][1]*q[1] + m[0][2]*q[2];
+        for (int d = 0; d < 3; ++d) {
+            base[d] = sig[0] * m[0][d];
+            dir[d] = q[d] - mq * m[0][d];
+        }
+    }
+    else {
+        const double k = m[0][0]*m[1][0] + m[0][1]*m[1][1] + m[0][2]*m[1][2];
+        const double alpha = (sig[0] - k * sig[1]) / (1 - k*k);
+        const double beta = (sig[1] - k * sig[0]) / (1 - k*k);
+        dir[0] = m[0][1]*m[1][2] - m[0][2]*m[1][1];
+        dir[1] = m[0][2]*m[1][0] - m[0][0]*m[1][2];
+        dir[2] = m[0][0]*m[1][1] - m[0][1]*m[1][0];
+        const double side = dir[0]*q[0] + dir[1]*q[1] + dir[2]*q[2] < 0 ? -1 : 1;
+        for (int d = 0; d < 3; ++d) {
+            base[d] = alpha * m[0][d] + beta * m[1][d];
+            dir[d] *= side;
+        }
+    }
+    const double len = std::sqrt(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]);
+    const double b2 = base[0]*base[0] + base[1]*base[1] + base[2]*base[2];
+    const double lambda = std::sqrt(std::max(0.0, r*r - b2)) / len;
+    for (int d = 0; d < 3; ++d) p[d] = base[d] + lambda * dir[d];
 }
 #endif
 
@@ -4686,6 +4790,17 @@ void restore_side_fields(const Param &param, Variables &var,
     const double tol = refine_floors(param.mesh).min_dist;
     int count_n = 0, count_e = 0;   // distinct: two 3D walls' bands can overlap
     std::vector<char> node_done(var.nnode, 0), elem_done(var.nelem, 0);
+#ifdef THREED
+    // a great-circle chunk's band nodes: the wall whose band set them (two slots: n0/n1, n2/n3),
+    // their outward distance from its plane and their coord0's radius, for chunk_band_point
+    int_vec band_wall;
+    double_vec band_out, band_r;
+    if (sector_side_walls(param.mesh)) {
+        band_wall.assign(2 * var.nnode, -1);
+        band_out.assign(2 * var.nnode, 0.);
+        band_r.assign(var.nnode, 0.);
+    }
+#endif
     for (int t = 0; t < NSIDEWALL; ++t) {
         if (!sis.in[t]) continue;   // no incoming material at this side
         SideProfile &prof = var.side_profile[t];
@@ -4712,11 +4827,19 @@ void restore_side_fields(const Param &param, Variables &var,
             if (!in_band) continue;
             // above the column top (rel < 0): clamped onto the profile top (side_profile_locate)
             const double rel = ref_z - elevation(param, (*var.coord)[n]);
-            side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
+            side_profile_locate(prof, side_wall_strike(param.mesh, (*var.coord)[n], t), rel, at);
             (*var.temperature)[n] = side_profile_value(at, prof.node_temperature);
+#ifdef THREED
+            if (sector) {   // put together after every band (chunk_band_point)
+                band_wall[2*n + axis] = t;
+                band_out[2*n + axis] = lower ? -entry : entry;
+                band_r[n] = param.mesh.outer_radius + side_profile_value(at, prof.node_coord0_z);
+            }
+#else
             if (sector)
                 side_wall_point(param.mesh, t, entry, side_profile_value(at, prof.node_coord0_z),
                                 (*var.coord0)[n]);
+#endif
             else {
                 (*var.coord0)[n][axis] = entry;
                 (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
@@ -4733,7 +4856,7 @@ void restore_side_fields(const Param &param, Variables &var,
         for (int n = 0; n < var.nnode; ++n) {
             if (!((*var.bcflag)[n] & side_wall_flag(param.mesh, t))) continue;
             const double rel = ref_z - elevation(param, (*var.coord)[n]);
-            side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
+            side_profile_locate(prof, side_wall_strike(param.mesh, (*var.coord)[n], t), rel, at);
             const double old_init = (*var.init_elem_size_n)[n];
             (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
             // the same refined fraction of the re-pinned base: 1 for the band set above
@@ -4749,7 +4872,7 @@ void restore_side_fields(const Param &param, Variables &var,
                 int n = conn[i];
                 if (node_outside[n]) any_outside = true;
                 cw += side_wall_coord(param.mesh, t, (*var.coord)[n]);
-                cs += side_wall_strike((*var.coord)[n], t);
+                cs += side_wall_strike(param.mesh, (*var.coord)[n], t);
                 cz += elevation(param, (*var.coord)[n]);
             }
             if (!any_outside) continue;
@@ -4776,6 +4899,24 @@ void restore_side_fields(const Param &param, Variables &var,
     const char all_horizontal = (1 << (NDIMS-1)) - 1;   // node_done if bands set every one
     auto inside_old = [&node_outside](int p) { return !node_outside[p]; };
     int n_strike = 0, count_strike = 0;
+#ifdef THREED
+    // A chunk's band sets no component on its own: every band node takes its wall distance(s) and
+    // radius from the bands, the rest (its strike) from that displacement too.
+    if (sector_side_walls(param.mesh))
+        for (int n = 0; n < var.nnode; ++n) {
+            if (!node_done[n]) continue;
+            ++n_strike;
+            const int m = nearest_patch_node(var, n, NDIMS, inside_old);
+            double q[NDIMS];
+            for (int d = 0; d < NDIMS; ++d)
+                q[d] = (m < 0) ? (*var.coord0)[n][d]
+                               : (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
+            if (m >= 0) ++count_strike;
+            chunk_band_point(param.mesh, &band_wall[2*n], &band_out[2*n], band_r[n], q,
+                             (*var.coord0)[n]);
+        }
+    else
+#endif
     for (int n = 0; n < var.nnode; ++n) {
         if (!node_done[n] || node_done[n] == all_horizontal) continue;
         ++n_strike;

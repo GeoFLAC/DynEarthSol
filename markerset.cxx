@@ -1614,7 +1614,7 @@ namespace {
         ConstConnAccessor conn = (*var.connectivity)[e];
         double cs = 0., cz = 0.;
         for (int k = 0; k < NODES_PER_ELEM; ++k) {
-            cs += side_wall_strike((*var.coord)[conn[k]], t);
+            cs += side_wall_strike(param.mesh, (*var.coord)[conn[k]], t);
             cz += elevation(param, (*var.coord)[conn[k]]);
         }
         s = cs / NODES_PER_ELEM;

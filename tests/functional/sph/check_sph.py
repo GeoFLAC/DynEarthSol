@@ -29,7 +29,16 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   degrees, and a restart that turns it stops (exit 22). Remeshed (option 11, MMG), a
   lithostatic chunk keeps its pressure: right after each remesh the rms error is below
   1e-3 rho g H (a remap whose surface grid ignores the chunk's frame is off by 0.09), and
-  its bottom nodes are on the bottom sphere or within a facet's sag of it.
+  its bottom nodes are on the bottom sphere or within a facet's sag of it. Under option 13,
+  with n0 and n2 pushed out, each remesh puts the four walls back on their planes, the n0-n2
+  edge on its radial line, and the walls' bottom edges on the bottom sphere (within a facet's
+  sag); with n0 and n2 pushed in, material enters through them with its displacement the push
+  along each wall's normal, and none along the wall; beside a free n2, every n0 node, edges
+  included, moves in at the held speed; a horizontal-normal code (11) on a wall is refused;
+  a restart at step 2 ends as the run does. Two n walls in one plane (a .poly splitting a face,
+  horizontal, or vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both
+  their normal velocities on their common edge; on a generated lon/lat chunk's meridian wall
+  n0, code 11 holds what code 1 holds, and on an imported mesh's n2 it is refused.
 """
 import argparse
 import math
@@ -455,6 +464,231 @@ def check_external_temperature(tmp):
                'exit %d' % r.returncode)
 
 
+def check_chunk13(tmp):
+    radius, thickness, xl, yl = 6371e3, 300e3, 1200e3, 800e3
+    # n0 and n2 pushed out 0.3 m a step; every step remeshes
+    cfg = case(sim={'max_steps': 4, 'has_output_during_remeshing': 'yes'},
+               mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
+                     'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 13,
+                     'min_quality': 0.99},
+               control={'has_moving_mesh': 'yes'},
+               bc={'vbc_val_n0': 3e-4, 'vbc_n2': 1, 'vbc_val_n2': 3e-4, 'vbc_n3': 1,
+                   'vbc_val_n3': 0, 'vbc_z0': 0, 'has_winkler_foundation': 'yes'})
+    cfg['sim']['modelname'] = 'gc13'
+    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13', cfg, timeout=600, check=False)
+    if not ran('chunk, option 13 with n0 and n2 pushed out', r):
+        return
+    d = Dynearthsol(str(tmp / 'gc13' / 'gc13'))
+    x = d.read_field(0, 'coordinate')
+    f = d.read_field(0, 'bcflag').astype(int)
+    normal = {bit: np.linalg.svd(x[(f & bit) != 0], full_matrices=False)[2][-1]
+              for bit in (64, 128, 256, 512)}
+    edge = np.cross(normal[64], normal[256])
+    edge /= np.linalg.norm(edge)
+
+    def offsets(fr):
+        x = d.read_field(fr, 'coordinate')
+        f = d.read_field(fr, 'bcflag').astype(int)
+        wall = max(np.abs(x[(f & bit) != 0] @ n).max() for bit, n in normal.items())
+        e = x[((f & 64) != 0) & ((f & 256) != 0)]
+        line = np.linalg.norm(e - np.outer(e @ edge, edge), axis=1).max()
+        b = x[((f & 16) != 0) & ((f & 960) != 0)]
+        bottom = np.abs(np.linalg.norm(b, axis=1) - (radius - thickness)).max()
+        return wall, line, bottom, (f & 15).any()
+    frames = after_remesh(d)
+    res = [offsets(fr) for fr in frames]
+    drift = offsets(frames[-1] - 1)[0] if frames else 0
+    sag = 100e3**2 / (8 * (radius - thickness))
+    expect('chunk, option 13: the walls are back on their planes after each remesh',
+           len(res) > 0 and max(r[0] for r in res) < 1e-6 and not any(r[3] for r in res),
+           'largest offset %.3g m after %d remeshes (%.3g m just before the last)'
+           % (max(r[0] for r in res) if res else np.inf, len(res), drift))
+    expect('chunk, option 13: the n0-n2 edge is back on its radial line',
+           len(res) > 0 and max(r[1] for r in res) < 1e-6,
+           'largest %.3g m off' % (max(r[1] for r in res) if res else np.inf))
+    expect('chunk, option 13: the walls\' bottom edges are on the bottom sphere, to a facet\'s '
+           'sag (%.0f m)' % sag, len(res) > 0 and max(r[2] for r in res) < sag,
+           'largest %.3g m off' % (max(r[2] for r in res) if res else np.inf))
+
+    # pushed in 0.3 m a step: after 4 steps the material on a wall came in 1.2 m along its normal
+    # and moved < 5% of that along it (n0 alone), and on the edge of two such walls along both
+    # normals (n0 and n2)
+    push = 4 * 0.3
+    m0, m2 = (n if n @ x.mean(axis=0) < 0 else -n for n in (normal[64], normal[256]))
+    for walls in ((64,), (64, 256)):
+        names = '+'.join('n%d' % {64: 0, 256: 2}[w] for w in walls)
+        cfg['bc']['vbc_val_n0'] = '-3e-4'
+        cfg['bc']['vbc_val_n2'] = '-3e-4' if 256 in walls else '0'
+        name = 'gc13in%d' % len(walls)
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), tmp / 'gc13', name, cfg, timeout=600, check=False)
+        if not ran('chunk, option 13 with %s pushed in' % names, r):
+            continue
+        d = Dynearthsol(str(tmp / 'gc13' / name))
+        fr = d.frames[-1]
+        f = d.read_field(fr, 'bcflag').astype(int)
+        u = d.read_field(fr, 'displacement')
+        if len(walls) == 1:
+            on = (f & 64) != 0
+            a0 = u[on] @ m0
+            along = np.linalg.norm(u[on] - np.outer(a0, m0), axis=1)
+            expect('chunk, option 13: material entering through n0 came in %.1f m along its normal '
+                   'and < 5%% of that along it, its edges too' % push,
+                   np.abs(a0 + push).max() < 0.05 * push and along.max() < 0.05 * push,
+                   '%d n0 nodes %.4g..%.4g m in, up to %.3g m along'
+                   % (on.sum(), -a0.max(), -a0.min(), along.max()))
+        else:
+            both = ((f & 64) != 0) & ((f & 256) != 0)
+            e0, e2 = u[both] @ m0, u[both] @ m2
+            worst = max(np.abs(e0 + push).max(), np.abs(e2 + push).max())
+            expect('chunk, option 13: the n0-n2 edge, both pushed in, came in %.1f m along each '
+                   'normal' % push, both.any() and worst < 0.05 * push,
+                   '%d edge nodes, %.4g..%.4g m along n0, %.4g..%.4g m along n2'
+                   % (both.sum(), -e0.max(), -e0.min(), -e2.max(), -e2.min()))
+
+    # n0 pushed in beside a free n2: before the first remesh every n0 node, its edges with n2 and
+    # n3 too, moves in at the held speed (a remesh would hide it: it rebuilds the edge's coord0)
+    cfg['bc'].update({'vbc_val_n0': '-3e-4', 'vbc_n2': 'fff', 'vbc_val_n2': '[0,0,0]'})
+    cfg['sim'].update({'max_steps': '1', 'modelname': 'gc13free'})
+    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13free', cfg, timeout=600, check=False)
+    if ran('chunk, option 13 with n0 pushed in beside a free n2', r):
+        d = Dynearthsol(str(tmp / 'gc13' / 'gc13free'))
+        fr = [f for f, st in zip(d.frames, d.steps) if st == 1][0]   # before the remesh
+        f = d.read_field(fr, 'bcflag').astype(int)
+        on = (f & 64) != 0
+        vn = d.read_field(fr, 'velocity')[on] @ m0
+        edge = ((f & (256 | 512))[on] != 0)
+        expect('chunk, option 13: every n0 node, edges included, moves in at the held 3e-4 m/s '
+               'before the remesh', np.abs(vn + 3e-4).max() < 1e-9 * 3e-4 + 1e-15,
+               '%d nodes (%d on an edge), normal velocity %.6g..%.6g m/s'
+               % (on.sum(), edge.sum(), vn.min(), vn.max()))
+    cfg['bc'].update({'vbc_n2': '11', 'vbc_val_n2': '0'})
+    cfg['sim']['modelname'] = 'gc13code11'
+    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13code11', cfg, timeout=600, check=False)
+    expect('chunk: a wall\'s horizontal-normal code (11) is refused', r.returncode == 11,
+           'exit %d' % r.returncode)
+    cfg['bc'].update({'vbc_n2': '1', 'vbc_val_n2': '0'})
+    cfg['sim']['max_steps'] = '4'
+
+    # n0 pushed in, restarted at step 2 (its side profile and wall shift read back): it ends
+    # where the run does at step 4
+    cfg['bc']['vbc_val_n0'], cfg['bc']['vbc_val_n2'] = '-3e-4', '0'
+    cfg['sim'].update({'has_output_during_remeshing': 'no', 'checkpoint_frame_interval': '1'})
+    cfg['sim']['modelname'] = 'gc13s'
+    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13s', cfg, timeout=600, check=False)
+    if not ran('chunk, option 13 with n0 pushed in, checkpointed', r):
+        return
+    cfg['sim'].update({'is_restarting': 'yes', 'restarting_from_modelname': 'gc13s',
+                       'restarting_from_frame': '2', 'modelname': 'gc13r'})
+    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13r', cfg, timeout=600, check=False)
+    if not ran('chunk, option 13 restarted at step 2', r):
+        return
+    full, again = (Dynearthsol(str(tmp / 'gc13' / n)) for n in ('gc13s', 'gc13r'))
+    diff = {f: np.abs(full.read_field(full.frames[-1], f) - again.read_field(again.frames[-1], f)).max()
+            for f in ('coordinate', 'displacement', 'temperature')}
+    expect('chunk, option 13: a restart at step 2 ends where the run does at step 4',
+           full.steps[-1] == again.steps[-1] and max(diff.values()) < 1e-6,
+           'step %d / %d; coordinate %.3g m, displacement %.3g m, temperature %.3g K apart'
+           % (full.steps[-1], again.steps[-1], diff['coordinate'], diff['displacement'],
+              diff['temperature']))
+
+def split_poly(path, turn):
+    """A block whose face z = 0 is split at y = 0 into n2 and n3 (parallel normals), its points
+    mapped by turn."""
+    idx = lambda i, j, k: i * 6 + j * 2 + k
+    pts = [turn(x, y, z) for x in (850e3, 1000e3) for y in (-100e3, 0, 100e3) for z in (0, 100e3)]
+    six = lambda f: [f(0), f(1), f(2), f(5), f(4), f(3)]
+    facets = [(six(lambda q: idx(0, q % 3, q // 3)), 16), (six(lambda q: idx(1, q % 3, q // 3)), 32),
+              ([idx(0, 0, 0), idx(1, 0, 0), idx(1, 0, 1), idx(0, 0, 1)], 64),
+              ([idx(0, 2, 0), idx(1, 2, 0), idx(1, 2, 1), idx(0, 2, 1)], 128),
+              (six(lambda q: idx(q // 3, q % 3, 1)), 4),
+              ([idx(0, 0, 0), idx(1, 0, 0), idx(1, 1, 0), idx(0, 1, 0)], 256),
+              ([idx(0, 1, 0), idx(1, 1, 0), idx(1, 2, 0), idx(0, 2, 0)], 512)]
+    lines = ['%d 3 0 0' % len(pts)] + ['%d %.17g %.17g %.17g' % ((i,) + p) for i, p in enumerate(pts)]
+    lines += ['%d 1' % len(facets)]
+    for poly, flag in facets:
+        lines += ['1 0 %d' % flag, '%d %s' % (len(poly), ' '.join(map(str, poly)))]
+    lines += ['0', '1', '0 %.17g %.17g %.17g 0 1e14' % turn(925e3, 0, 50e3)]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def check_chunk_walls(tmp):
+    folder = tmp / 'split'
+    folder.mkdir(parents=True, exist_ok=True)
+    split_poly(folder / 'split.poly', lambda x, y, z: (x, y, z))
+    # and turned so that the split face is vertical (normals (-1, 0, 0)), both halves pushed in
+    split_poly(folder / 'vsplit.poly', lambda x, y, z: (925e3 + z, y, 925e3 - x))
+    for name, extra in (('split', {}), ('vsplit', {'vbc_val_n2': -3e-4, 'vbc_val_n3': -3e-4})):
+        cfg = case(mesh={'chunk_option': 1, 'meshing_option': 90, 'poly_filename': name + '.poly',
+                         'resolution': 50e3},
+                   bc=dict({'vbc_z0': 0, 'vbc_n0': 'fff', 'vbc_val_n0': '[0,0,0]', 'vbc_n1': 'fff',
+                            'vbc_val_n1': '[0,0,0]'}, **extra))
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        expect('chunk: two n walls in one %s plane%s run (no 0/0 at their common edge)'
+               % ('vertical' if name == 'vsplit' else 'horizontal',
+                  ', both pushed in,' if extra else ''), r.returncode == 0,
+               'exit %d' % r.returncode)
+    # n3 turned off n2's plane: 5e-7 rad, holding -3e-7 m/s against n2's 0 (about 0.6 m/s along
+    # the edge does it), and 5e-9 rad (their normals' dot product rounds to 1), both -3e-7 m/s:
+    # at their common edge both normal velocities hold, outward positive
+    for tilt, v2, v3 in ((5e-7, 0, -3e-7), (5e-9, -3e-7, -3e-7)):
+        name = 'tsplit%d' % round(-np.log10(tilt))
+        split_poly(folder / (name + '.poly'),
+                   lambda x, y, z: (925e3 + z + (tilt * y if z == 0 and y > 0 else 0), y, 925e3 - x))
+        cfg = case(mesh={'chunk_option': 1, 'meshing_option': 90, 'poly_filename': name + '.poly',
+                         'resolution': 50e3},
+                   bc={'vbc_z0': 0, 'vbc_n0': 'fff', 'vbc_val_n0': '[0,0,0]', 'vbc_n1': 'fff',
+                       'vbc_val_n1': '[0,0,0]', 'vbc_val_n2': v2, 'vbc_val_n3': v3})
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        if not ran('chunk: two n walls %g rad apart' % tilt, r):
+            continue
+        d = Dynearthsol(str(folder / name))
+        x0 = d.read_field(0, 'coordinate')
+        f = d.read_field(0, 'bcflag').astype(int)
+        out = {}
+        for bit in (256, 512):
+            w = x0[(f & bit) != 0]
+            m = np.linalg.svd(w - w.mean(axis=0), full_matrices=False)[2][-1]
+            out[bit] = m if m @ (w.mean(axis=0) - x0.mean(axis=0)) > 0 else -m
+        edge = ((f & 256) != 0) & ((f & 512) != 0) & ((f & (4 | 16 | 32 | 64 | 128)) == 0)
+        v = d.read_field(1, 'velocity')[edge]
+        a2, a3 = v @ out[256], v @ out[512]
+        ok = edge.any() and np.abs(a2 - v2).max() < 3e-10 and np.abs(a3 - v3).max() < 3e-10
+        expect('chunk: on the edge of two n walls %g rad apart both normal velocities hold '
+               '(%g, %g m/s)' % (tilt, v2, v3), ok,
+               '%d edge nodes, v.n2 %s, v.n3 %s m/s'
+               % (edge.sum(), ' '.join('%.6g' % q for q in a2), ' '.join('%.6g' % q for q in a3)))
+    # code 11 on an imported mesh's n2 (horizontal here: no horizontal part) is refused
+    cfg = case(mesh={'chunk_option': 0, 'lon_min': 0, 'lon_max': 10, 'lat_min': -10, 'lat_max': 10,
+                     'meshing_option': 90, 'poly_filename': 'split.poly', 'resolution': 50e3},
+               bc={'vbc_z0': 0, 'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0,
+                   'vbc_n2': 11, 'vbc_val_n2': -3e-4, 'vbc_n3': 'fff', 'vbc_val_n3': '[0,0,0]'})
+    cfg['sim']['modelname'] = 'split11'
+    r = run_des(Path(a.exe3d), folder, 'split11', cfg, timeout=600, check=False)
+    expect('lon/lat chunk from a .poly: code 11 on n2 is refused', r.returncode == 11,
+           'exit %d' % r.returncode)
+
+    # a lon/lat chunk's n0 is a meridian plane: code 11 holds what code 1 holds
+    vel = {}
+    for code in (1, 11):
+        cfg = case(mesh={'chunk_option': 0, 'lon_min': 0, 'lon_max': 10, 'lat_min': -10,
+                         'lat_max': 10},
+                   bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0, 'vbc_z0': 0,
+                       'vbc_n0': code, 'vbc_val_n0': -3e-4})
+        name = 'll%d' % code
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), tmp / 'll', name, cfg, timeout=600, check=False)
+        if not ran('lon/lat chunk, n0 code %d' % code, r):
+            return
+        vel[code] = Dynearthsol(str(tmp / 'll' / name)).read_field(1, 'velocity')
+    diff = np.abs(vel[11] - vel[1]).max()
+    expect('lon/lat chunk: code 11 on n0 holds what code 1 holds', diff < 1e-12 * 3e-4,
+           'velocities differ by up to %.3g m/s' % diff)
+
+
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
 try:
@@ -467,6 +701,8 @@ try:
     check_external_temperature(tmp)
     if a.exe3d:
         check_chunk(tmp)
+        check_chunk13(tmp)
+        check_chunk_walls(tmp)
 finally:
     if not a.keep:
         shutil.rmtree(tmp)

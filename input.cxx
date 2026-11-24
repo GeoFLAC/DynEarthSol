@@ -330,9 +330,11 @@ static void declare_parameters(opt::Registry &cfg,
          "every remesh caps the size target at every restored-wall node at resolution (see "
          "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give. In "
          "a 2D sector (mesh.geometry_option 1) of at most 180 degrees the walls are n0 and n1, "
-         "restored onto their radial lines at angle_min and angle_max, with depths taken along the "
-         "radius; a wall's vbc is inflow when its held normal velocity (outward positive) is "
-         "negative.\n"
+         "restored onto their radial lines at angle_min and angle_max, and in a 3D great-circle "
+         "chunk (mesh.chunk_option 1) n0 to n3, restored onto their planes through the centre "
+         "(along-strike positions are arcs from the chunk's centre line); depths are taken along "
+         "the radius, and a wall's vbc is inflow when its held normal velocity (outward positive) "
+         "is negative.\n"
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
@@ -2612,9 +2614,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // 2D with MMG).
 #ifdef THREED
             // MMG3D follows a chunk's curved top and bottom; 1 puts the bottom back on its
-            // sphere; the others would restore box walls
-            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1,
-             "mesh.remeshing_option other than 0 or 1 in 3D"},
+            // sphere; 13 also a great-circle chunk's four planar walls (a lon/lat chunk's
+            // latitude walls are cones); the others would restore box walls
+            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
+             !(p.mesh.remeshing_option == 13 && p.mesh.chunk_option == 1),
+             "mesh.remeshing_option other than 0 or 1 in 3D, or 13 in a great-circle chunk"},
 #else
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
              p.mesh.remeshing_option != 12 && p.mesh.remeshing_option != 13,
@@ -2646,6 +2650,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.mat.phase_change_option != 0 && p.mat.phase_change_option != 3,
              "mat.phase_change_option other than 0 or 3"},
 #endif
+            // their horizontal is the global x-y plane, not the plane across the radius; the n0 and
+            // n1 of a generated lon/lat chunk are meridian planes, whose normals lie in it, so there
+            // 11 and 13 hold what 1 and 3 hold (an imported mesh's n walls can lie anyhow)
+            {p.bc.side[iboundn2].horizontal_normal || p.bc.side[iboundn3].horizontal_normal ||
+             ((p.bc.side[iboundn0].horizontal_normal || p.bc.side[iboundn1].horizontal_normal) &&
+              !(NDIMS == 3 && p.mesh.chunk_option == 0 && p.mesh.meshing_option == 1)),
+             "bc.vbc_n0 to bc.vbc_n3 codes 11 or 13 (other than on the n0 and n1 of a generated "
+             "lon/lat chunk)"},
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
             {p.control.has_PT, "control.has_PT"},

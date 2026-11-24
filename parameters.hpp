@@ -802,10 +802,36 @@ const uint  SIDEWALL_FLAG[NSIDEWALL] = { BOUNDX0, BOUNDX1 };
 const int   SIDEWALL_AXIS[NSIDEWALL] = { 0, 0 };
 const char* const SIDEWALL_NAME[NSIDEWALL] = { "x0", "x1" };
 #endif
-inline bool sector_side_walls(const Mesh &mesh)   // walls n0 and n1 (a 2D sector)
+#ifdef THREED
+// The frame of a 3D geometry_option 1 chunk at its centre: c, the unit vector to the centre, and
+// the unit vectors of its x and y axes there. A chunk_option 1 chunk is centred at
+// chunk_center_lon and chunk_center_lat with its y axis at chunk_azimuth (clockwise from north);
+// a lon/lat chunk at its middle longitude and latitude, with x east and y north.
+inline void chunk_frame(const Mesh &mesh, double c[3], double ax[3], double ay[3])
+{
+    const bool great = (mesh.chunk_option == 1);
+    const double lon = (great ? mesh.chunk_center_lon : 0.5 * (mesh.lon_min + mesh.lon_max)) * DEG2RAD;
+    const double lat = (great ? mesh.chunk_center_lat : 0.5 * (mesh.lat_min + mesh.lat_max)) * DEG2RAD;
+    const double az = (great ? mesh.chunk_azimuth : 0) * DEG2RAD;
+    const double east[3] = {-std::sin(lon), std::cos(lon), 0};
+    const double north[3] = {-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon),
+                             std::cos(lat)};
+    c[0] = std::cos(lat) * std::cos(lon);
+    c[1] = std::cos(lat) * std::sin(lon);
+    c[2] = std::sin(lat);
+    for (int d=0; d<3; ++d) {
+        ay[d] = std::cos(az) * north[d] + std::sin(az) * east[d];
+        ax[d] = std::cos(az) * east[d] - std::sin(az) * north[d];
+    }
+}
+#endif
+
+// Walls n0 and n1 of a 2D sector, n0 to n3 of a great-circle chunk (mesh.chunk_option 1): planes
+// through the sphere's centre. (A lon/lat chunk's latitude walls are cones: no restored walls.)
+inline bool sector_side_walls(const Mesh &mesh)
 {
 #ifdef THREED
-    return false;
+    return mesh.geometry_option == 1 && mesh.chunk_option == 1;
 #else
     return mesh.geometry_option == 1;
 #endif
@@ -813,13 +839,21 @@ inline bool sector_side_walls(const Mesh &mesh)   // walls n0 and n1 (a 2D secto
 
 inline uint side_wall_flag(const Mesh &mesh, int t)
 {
-    if (sector_side_walls(mesh)) return t == 0 ? BOUNDN0 : BOUNDN1;
+    if (sector_side_walls(mesh)) return BOUNDN0 << t;
     return SIDEWALL_FLAG[t];
 }
 
+#ifdef THREED
+inline int side_wall_bdry(const Mesh &mesh, int t)   // the wall's var.bfacets index
+{
+    return sector_side_walls(mesh) ? iboundn0 + t : SIDEWALL_BDRY[t];
+}
+#endif
+
 inline const char* side_wall_name(const Mesh &mesh, int t)
 {
-    if (sector_side_walls(mesh)) return t == 0 ? "n0" : "n1";
+    static const char* const n[4] = { "n0", "n1", "n2", "n3" };
+    if (sector_side_walls(mesh)) return n[t];
     return SIDEWALL_NAME[t];
 }
 
@@ -841,17 +875,52 @@ void sector_wall_normal(const Mesh &mesh, int t, P &&n)
     n[0] = s * std::cos(a);
     n[1] = -s * std::sin(a);
 }
+#else
+// The frame of a great-circle chunk's wall t (0 to 3: n0 to n3, at -/+ xlength/2 and -/+ ylength/2
+// along its centre lines), the plane through the sphere's centre that remeshing_option 13 restores
+// it onto: its outward unit normal m and, in it, the unit vector e to where the chunk's centre line
+// crosses it and the unit strike vector g, so that e, g span the plane.
+inline void chunk_wall_frame(const Mesh &mesh, int t, double m[3], double e[3], double g[3])
+{
+    double c[3], ax[3], ay[3];
+    chunk_frame(mesh, c, ax, ay);
+    const double half = 0.5 * (t < 2 ? mesh.xlength : mesh.ylength) / mesh.outer_radius;
+    const double *u = (t < 2) ? ax : ay, *v = (t < 2) ? ay : ax;
+    const double s = (t % 2 == 0) ? -1 : 1;
+    for (int d=0; d<3; ++d) {
+        m[d] = s * std::cos(half) * u[d] - std::sin(half) * c[d];
+        e[d] = std::cos(half) * c[d] + s * std::sin(half) * u[d];
+        g[d] = v[d];
+    }
+}
+
+// The outward unit normal of a great-circle chunk's wall t (chunk_wall_frame).
+template <class P>
+void sector_wall_normal(const Mesh &mesh, int t, P &&n)
+{
+    double m[3], e[3], g[3];
+    chunk_wall_frame(mesh, t, m, e, g);
+    for (int d=0; d<3; ++d) n[d] = m[d];
+}
 #endif
 
 // Where x lies across wall t, in the coordinate whose restored plane is side_wall_plane(): the
 // wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line, inward
 // positive at n0 and outward positive at n1, as x runs at x0 and x1; a point more than 90 degrees
 // into the sector from the wall reads as its distance from the origin, so nothing beyond the
-// origin, or across a sector wider than 180 degrees, reads as near the wall.
+// origin, or across a sector wider than 180 degrees, reads as near the wall. In a great-circle
+// chunk, the distance from the wall's plane, signed the same way (its walls span less than 180
+// degrees, so the chunk is where every wall's outward distance is negative).
 template <class P>
 double side_wall_coord(const Mesh &mesh, int t, const P &x)
 {
     if (!sector_side_walls(mesh)) return x[SIDEWALL_AXIS[t]];
+#ifdef THREED
+    double m[3];
+    sector_wall_normal(mesh, t, m);
+    const double out = m[0]*x[0] + m[1]*x[1] + m[2]*x[2];
+    return t % 2 == 0 ? -out : out;
+#else
     const double wall = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
     const double gap = 2 * M_PI - (mesh.angle_max - mesh.angle_min) * DEG2RAD;
     const double r = std::sqrt(x[0]*x[0] + x[NDIMS-1]*x[NDIMS-1]);
@@ -861,6 +930,7 @@ double side_wall_coord(const Mesh &mesh, int t, const P &x)
     if (a < -gap / 2) a += 2 * M_PI;
     const double inward = a < M_PI / 2 ? r * std::sin(a) : r;
     return t == 0 ? inward : -inward;
+#endif
 }
 
 //

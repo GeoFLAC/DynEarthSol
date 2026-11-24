@@ -8,14 +8,22 @@ void detect_side_profile(const Param&, Variables&, uint side_bits);
 double side_wall_top_z(const Param&, const Variables&, int t);
 
 // Along-strike coordinate of point x (indexed by axis) on restored side wall t: y on the x walls,
-// x on the y walls. A 2D wall is a line: 0.
+// x on the y walls; on a great-circle chunk's wall, the arc at mesh.outer_radius from the chunk's
+// centre line, in the wall's plane (chunk_wall_frame), so that a radial column has one value. A 2D
+// wall is a line: 0.
 template <class X>
-inline double side_wall_strike(const X &x, int t)
+inline double side_wall_strike(const Mesh &mesh, const X &x, int t)
 {
 #ifdef THREED
+    if (sector_side_walls(mesh)) {
+        double m[3], e[3], g[3];
+        chunk_wall_frame(mesh, t, m, e, g);
+        return mesh.outer_radius * std::atan2(g[0]*x[0] + g[1]*x[1] + g[2]*x[2],
+                                              e[0]*x[0] + e[1]*x[1] + e[2]*x[2]);
+    }
     return x[1 - SIDEWALL_AXIS[t]];
 #else
-    (void)x; (void)t;
+    (void)mesh; (void)x; (void)t;
     return 0.;
 #endif
 }

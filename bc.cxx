@@ -375,7 +375,8 @@ namespace {
 void project_boundary_intersection(const Variables& var, int ic, int ib,
                                    ConstArrayAccessor n, ArrayAccessor v, bool normalized,
                                    double prescribed_normal, bool horizontal_earlier,
-                                   bool horizontal_current)
+                                   bool horizontal_current, bool chunk_edge = false,
+                                   double earlier_normal = 0)
 {
     if (normalized) {
         // Add the new affine normal constraint while preserving the normal
@@ -415,8 +416,45 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
     const int slot = var.edge_slot[ic*nbdrytypes + ib];
     if (slot < 0) return;
     const double* edge = &var.edge_vec[slot*NDIMS];
-    double ve = 0;
-    for (int d=0; d<NDIMS; ++d) ve += v[d]*edge[d];
+    double ve = 0, ee = 0;
+    for (int d=0; d<NDIMS; ++d) {
+        ve += v[d]*edge[d];
+        ee += edge[d]*edge[d];
+    }
+#ifdef THREED
+    // The edge of two walls of a chunk (mesh.geometry_option 1), which meet at an angle: edge, the
+    // cross product of their normals, is not a unit vector (two vertical walls get (0, 0, 1)), and
+    // the projection must not scale the velocity along it. Then add back the normal velocities the
+    // two walls hold, which the projection drops (an inflow wall's edges would stand still): with
+    // the earlier wall's normal a and w = n - (a.n) a, |w|^2 = s2 = |a x n|^2, v = (v.e) e +
+    // v_a a + (v_n - (a.n) v_a) w / s2 holds v.a = v_a and v.n = v_n, at any angle between the
+    // walls. Walls in one plane (s2 at round-off) hold one normal, the later wall's value winning,
+    // as for the normalized callers above.
+    if (chunk_edge) {
+        ConstArrayAccessor a = (*var.bnormals)[ic];
+        const double c[NDIMS] = {a[1]*n[2] - a[2]*n[1], a[2]*n[0] - a[0]*n[2], a[0]*n[1] - a[1]*n[0]};
+        const double s2 = c[0]*c[0] + c[1]*c[1] + c[2]*c[2];
+        if (s2 < 1e-24) {
+            double vn = 0;
+            for (int d=0; d<NDIMS; ++d) vn += v[d]*n[d];
+            for (int d=0; d<NDIMS; ++d) v[d] += (prescribed_normal - vn)*n[d];
+            return;
+        }
+        ve /= ee;
+        for (int d=0; d<NDIMS; ++d) v[d] = ve*edge[d];
+        if (earlier_normal != 0 || prescribed_normal != 0) {
+            double k = 0;
+            for (int d=0; d<NDIMS; ++d) k += a[d]*n[d];
+            // w = (a x n) x a = n - (a.n) a from cross products: orthogonal to a, and w.n = s2,
+            // to round-off even where a.n rounds to 1
+            const double w[NDIMS] = {c[1]*a[2] - c[2]*a[1], c[2]*a[0] - c[0]*a[2],
+                                     c[0]*a[1] - c[1]*a[0]};
+            const double beta = (prescribed_normal - k*earlier_normal) / s2;
+            for (int d=0; d<NDIMS; ++d) v[d] += earlier_normal*a[d] + beta*w[d];
+        }
+        return;
+    }
+#endif
     for (int d=0; d<NDIMS; ++d) v[d] = ve*edge[d];
 }
 }
@@ -440,16 +478,17 @@ double side_wall_normal_vbc(const BC &bc, int t, double time_in_yr)
 } // anonymous namespace
 
 namespace {
-// The normal velocity a 2D sector's wall t (0 = n0, 1 = n1) holds, outward positive; 0 if free.
+// The normal velocity a sector's or great-circle chunk's wall t (0 to 3: n0 to n3) holds, outward
+// positive; 0 if free.
 double sector_wall_normal_vbc(const BC &bc, int t)
 {
-    const SideBC &s = bc.side[t == 0 ? iboundn0 : iboundn1];
+    const SideBC &s = bc.side[iboundn0 + t];
     return s.type[0] == 'v' ? s.value[0] : 0.;
 }
 } // anonymous namespace
 
 // True if side_wall_normal_vbc points into the domain (lower wall: > 0; upper wall: < 0), or, in
-// a 2D sector, if n0's or n1's held normal velocity does (< 0).
+// a 2D sector or a great-circle chunk, if the n wall's held normal velocity does (< 0).
 bool side_wall_vbc_is_inflow(const Param &param, int t, double time_in_yr)
 {
     if (sector_side_walls(param.mesh)) return sector_wall_normal_vbc(param.bc, t) < 0.;
@@ -458,7 +497,7 @@ bool side_wall_vbc_is_inflow(const Param &param, int t, double time_in_yr)
 }
 
 // True if side_wall_normal_vbc points out of the domain (lower wall: < 0; upper wall: > 0), or,
-// in a 2D sector, if n0's or n1's held normal velocity does (> 0).
+// in a 2D sector or a great-circle chunk, if the n wall's held normal velocity does (> 0).
 bool side_wall_vbc_is_outflow(const Param &param, int t, double time_in_yr)
 {
     if (sector_side_walls(param.mesh)) return sector_wall_normal_vbc(param.bc, t) > 0.;
@@ -743,15 +782,16 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
     }
 #endif
 #endif
+    bool chunk_edges = param.mesh.geometry_option == 1;   // walls meet at edges through the centre
 #ifndef ACC
 #ifdef THREED
     #pragma omp parallel for default(none) \
         shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-               n_value, held_n_sides)
+               n_value, held_n_sides, chunk_edges)
 #else
     #pragma omp parallel for default(none) \
         shared(param, var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-        n_value, held_n_sides, zmin, thickness, taper, \
+        n_value, held_n_sides, zmin, chunk_edges, thickness, taper, \
         vbc_vertical_divisions_x0, vbc_vertical_divisions_x1, \
         vbc_vertical_ratios_x0, vbc_vertical_ratios_x1)
 #endif
@@ -837,8 +877,10 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                         set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, value);
                     }
                     else {  // intersection with another boundary
+                        bool earlier = false;
                         for (int ic=iboundx0; ic<ib; ic++) {
                             if (flag & (1 << ic)) {
+                                earlier = true;
                                 if (meets[ic] == MEETS_FREE) {
                                     double vn = 0;
                                     for (int d=0; d<NDIMS; d++)
@@ -849,9 +891,21 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                                 }
                                 else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
                                     project_boundary_intersection(var, ic, ib, n, v, normalized, value,
-                                                                  horizontal[ic], horizontal[ib]);
+                                                                  horizontal[ic], horizontal[ib],
+                                                                  chunk_edges && ic >= iboundn0,
+                                                                  ic >= iboundn0 ? n_value[ic] : 0.);
                                 }
                             }
+                        }
+                        // A chunk's edge node whose other walls all come later: set this wall's
+                        // normal here, which a later wall that is free would leave unset and a
+                        // later held one keeps (project_boundary_intersection).
+                        if (chunk_edges && !earlier) {
+                            double vn = 0;
+                            for (int d=0; d<NDIMS; d++)
+                                vn += v[d] * n[d];
+                            for (int d=0; d<NDIMS; d++)
+                                v[d] += (value - vn) * n[d];
                         }
                     }
                 }
