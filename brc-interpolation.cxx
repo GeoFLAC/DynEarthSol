@@ -183,9 +183,11 @@ void prepare_interpolation(const Param& param, const Variables &var,
 
         neighbor* neighbors = kdtree.search(block_queries, (end - start), max_el);
 
+        // the on-face test below: wider with mesh.geometry_option 1
+        const bool curved = (param.mesh.geometry_option != 0);
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   affected_old_node, outside_nodes)
+                   affected_old_node, outside_nodes) firstprivate(curved)
         for (int i = start; i < end; i++) {
             
             int local_i = i - start;
@@ -205,6 +207,8 @@ void prepare_interpolation(const Param& param, const Variables &var,
 
             double r[NDIMS];
             int e;
+            int best_e_patch;        // set below; declared here, before the shortcut's goto
+            double best_patch_bary;
 
             // shortcut: q coincides with nn (within round-off; dd is squared
             // distance, same tolerance as the element path in nn-interpolation)
@@ -220,7 +224,10 @@ void prepare_interpolation(const Param& param, const Variables &var,
             }
 
             // loop over (old) elements surrounding nn to find
-            // the element that is enclosing q
+            // the element that is enclosing q; track how far q is outside each (min bary coord)
+            // for the on-face test below, which these elements must enter as the BFS's do
+            best_e_patch    = (nn_nelem == 0) ? 0 : nn_elem[0];
+            best_patch_bary = -1e30;
             for (int j=0; j<nn_nelem; j++) {
                 e = nn_elem[j];
                 bary.transform(q, e, r);
@@ -229,6 +236,16 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 // print(std::cout, r, NDIMS);
                 // std::cout << '\n';
                     goto found;
+                }
+                double min_bary = r[0], last = 1.0;
+                for (int d = 0; d < NDIMS; d++) {
+                    if (r[d] < min_bary) min_bary = r[d];
+                    last -= r[d];
+                }
+                if (last < min_bary) min_bary = last;
+                if (min_bary > best_patch_bary) {
+                    best_patch_bary = min_bary;
+                    best_e_patch = e;
                 }
             }
 
@@ -257,8 +274,13 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 int_vec frontier(nn_elem, nn_elem + nn_nelem);
                 // Track the element where q is least outside (highest min bary coord).
                 // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
-                int    best_e_bfs    = (nn_nelem == 0) ? 0 : nn_elem[0];
-                double best_min_bary = -1e30;
+                // With mesh.geometry_option 1 the nearest node's own elements enter the on-face
+                // test below too, and so does a node up to 1e-8 off: a remesh puts nodes on
+                // restored walls that are not axis-aligned (a sector's, a chunk's) up to ~1e-9
+                // off the old facets in these coordinates. A box keeps the narrower test, whose
+                // results it reproduces bit for bit.
+                int    best_e_bfs    = curved ? best_e_patch : ((nn_nelem == 0) ? 0 : nn_elem[0]);
+                double best_min_bary = curved ? best_patch_bary : -1e30;
 
                 const int MAX_LAYERS = 3;
                 for (int layer = 0; layer < MAX_LAYERS && !frontier.empty(); layer++) {
@@ -296,11 +318,15 @@ void prepare_interpolation(const Param& param, const Variables &var,
                     frontier = std::move(next_frontier);
                 }
                 // BFS exhausted without finding q.
-                // best_min_bary > -1e-10: q is numerically on a face (FP tolerance
-                //   missed it) — use best_e_bfs directly, no fallback needed.
-                if (best_min_bary > -1e-10) {
+                // best_min_bary > -1e-10 (-1e-8 with geometry_option 1, above): q is numerically
+                //   on a face (FP tolerance missed it) — use best_e_bfs directly, no fallback needed.
+                //   Past -1e-10 q is still outside for remesh's restore (outside_nodes 2): an inflow
+                //   wall's new node a fraction of a millimetre out is outside by as little.
+                if (best_min_bary > (curved ? -1e-8 : -1e-10)) {
                     e = best_e_bfs;
                     bary.transform(q, e, r);
+                    if (outside_nodes && best_min_bary <= -1e-10)
+                        (*outside_nodes)[i] = 2;
                     goto found;
                 }
                 // Otherwise the nearest-node fallback below is used. Warn only for an interior

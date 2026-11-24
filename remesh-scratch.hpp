@@ -38,8 +38,10 @@ struct RemeshScratch {
     std::vector<char> affected_old_node;
 
     // Per NEW node: 1 if barycentric_node_interpolation found it outside the old mesh and copied
-    // the nearest old node's fields. restore_side_fields (option 13) and remesh() overwrite some
-    // of those copies (see there); the rest stay.
+    // the nearest old node's fields; 2 (mesh.geometry_option 1) if it is outside by at most the
+    // on-face tolerance and was interpolated from the nearest element. restore_side_fields (option
+    // 13) takes both as outside (an inflow band), and overwrites some copies (see there); the rest
+    // stay.
     std::vector<char> node_outside;
 
     SplitParents split_parent;

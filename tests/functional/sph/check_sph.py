@@ -15,7 +15,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   the case edits a saved frame).
 - option 13: under remeshing_option 13, n0 and n1 pushed in are back on their radial lines
   after each remesh, with their bottom corners on the bottom arc; and a restart under 13 of
-  a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build).
+  a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build); a
+  tapered n0 pushed in a micron restores its nodes off the bottom, each at the push times the
+  taper at its height.
 - bottom temperature: under bc.has_bottom_temperature a full annulus conducts to the
   steady profile T(r) = Ts + dT ln(r/ro) / ln(ri/ro), its inner arc held at
   mantle_temperature (with the inner arc insulated it would cool towards Ts instead); and
@@ -33,7 +35,8 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   with n0 and n2 pushed out, each remesh puts the four walls back on their planes, the n0-n2
   edge on its radial line, and the walls' bottom edges on the bottom sphere (within a facet's
   sag); with n0 and n2 pushed in, material enters through them with its displacement the push
-  along each wall's normal, and none along the wall; beside a free n2, every n0 node, edges
+  along each wall's normal, and none along the wall (0.3 mm and 1 um a step too); beside a free n2,
+  every n0 node, edges
   included, moves in at the held speed; a horizontal-normal code (11) on a wall is refused;
   a restart at step 2 ends as the run does. Two n walls in one plane (a .poly splitting a face,
   horizontal, or vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both
@@ -368,6 +371,39 @@ def check_chunk(tmp):
            len(off) > 0 and max(off) < sag, 'largest offset %.3g m' % (max(off) if off else np.inf))
 
 
+def check_option13_taper(tmp):
+    # n0 held moving in at 1e-9 m/s, tapered to 0 at the bottom over 150 km (code 3): in one step
+    # every n0 node off the bottom moved in, by up to a micron, and must be restored as inflow
+    cfg = case(sim={'max_steps': 1, 'has_output_during_remeshing': 'yes'},
+               mesh={'remeshing_option': 13, 'min_quality': 0.99, 'meshing_verbosity': 0},
+               control={'has_moving_mesh': 'yes'},
+               bc={'vbc_n0': 3, 'vbc_val_n0': -1e-9, 'vbc_val_n1': 0, 'vbc_z0': 0,
+                   'has_winkler_foundation': 'yes', 'bottom_shear_zone_thickness': 150e3})
+    if not ran('option 13, n0 tapered, pushed in a micron', run(tmp / 'o13t', 'o13t', cfg)):
+        return
+    d = Dynearthsol(str(tmp / 'o13t' / 'o13t'))
+    f = d.read_field(d.frames[-1], 'bcflag').astype(int)
+    on = ((f & 64) != 0) & ((f & 16) == 0)
+    rep = [l for l in (tmp / 'o13t' / 'o13t.log').read_text().splitlines()
+           if '[restore]' in l and 'in through n0' in l]
+    nodes = int(rep[0].split('[restore]')[1].split()[0]) if rep else 0
+    expect('option 13: a tapered n0 pushed in a micron restores its nodes off the bottom',
+           nodes >= on.sum(), '%d of %d n0 nodes off the bottom restored' % (nodes, on.sum()))
+    # each came in by the push times the taper at its height above the bottom (all 150 km here)
+    x0 = d.read_field(0, 'coordinate')
+    wall = x0[(d.read_field(0, 'bcflag').astype(int) & 64) != 0]
+    line = wall[np.argmax(np.hypot(wall[:, 0], wall[:, 1]))]
+    inward = np.array([line[1], -line[0]]) / np.hypot(line[0], line[1])
+    if inward @ x0.mean(axis=0) < 0:
+        inward = -inward
+    x = d.read_field(d.frames[-1], 'coordinate')[on]
+    u = d.read_field(d.frames[-1], 'displacement')[on] @ inward
+    due = 1e-6 * np.clip((np.hypot(x[:, 0], x[:, 1]) - (1e6 - 150e3)) / 150e3, 0, 1)
+    expect('option 13: a tapered n0 restores each node at the push times the taper at its height',
+           on.any() and np.abs(u - due).max() < 0.05e-6,
+           'off by up to %.3g um (push 1 um)' % (np.abs(u - due).max() * 1e6 if on.any() else np.inf))
+
+
 def check_bottom_temperature(tmp):
     ro, h, ts, tb = 1e6, 300e3, 400.0, 1400.0
     ri = ro - h
@@ -571,6 +607,46 @@ def check_chunk13(tmp):
     cfg['bc'].update({'vbc_n2': '1', 'vbc_val_n2': '0'})
     cfg['sim']['max_steps'] = '4'
 
+    # n0 pushed in 0.3 mm, or 1 um, in one step: its new nodes are outside the old mesh by about
+    # round-off (barycentric -1e-9, -1e-11 on 100 km elements), and must still be restored as
+    # inflow, each coming in by the push (the restore reports them; the displacement alone would
+    # not tell at 0.3 mm, the old coord0 extrapolating to it under a uniform push)
+    for speed, name in ((3e-7, 'gc13slow'), (1e-9, 'gc13slow9')):
+        push = speed * 1000
+        cfg['bc'].update({'vbc_val_n0': '%g' % -speed, 'vbc_n2': '1', 'vbc_val_n2': '0'})
+        cfg['sim'].update({'max_steps': '1', 'modelname': name})
+        cfg['mesh']['meshing_verbosity'] = '0'
+        r = run_des(Path(a.exe3d), tmp / 'gc13', name, cfg, timeout=600, check=False)
+        del cfg['mesh']['meshing_verbosity']
+        if not ran('chunk, option 13 with n0 pushed in %g m' % push, r):
+            continue
+        d = Dynearthsol(str(tmp / 'gc13' / name))
+        f = d.read_field(d.frames[-1], 'bcflag').astype(int)
+        on = (f & 64) != 0   # its bottom corners too: the bottom is free
+        a0 = d.read_field(d.frames[-1], 'displacement')[on] @ m0
+        rep = [l for l in (tmp / 'gc13' / (name + '.log')).read_text().splitlines()
+               if '[restore]' in l and 'in through n0' in l]
+        nodes = int(rep[0].split('[restore]')[1].split()[0]) if rep else 0
+        elems = int(rep[0].split('node(s),')[1].split()[0]) if rep else -1
+        expect('chunk, option 13: material entering through n0 %g m a step is restored as '
+               'inflow' % push, nodes >= on.sum() and np.abs(a0 + push).max() < 0.05 * push,
+               '%d of %d n0 nodes restored, %.4g..%.4g um in after the remesh'
+               % (nodes, on.sum(), -a0.max() * 1e6, -a0.min() * 1e6))
+        # far less than an element of inflow brings no new element: none of the wall's elements
+        # (100 km) is restored (zeroed strain and plastic strain, the profile's radiogenic source)
+        expect('chunk, option 13: %g m of inflow restores no element' % push, elems == 0,
+               '%d element(s) restored' % elems)
+    cfg['sim']['max_steps'] = '4'
+
+    # no remesh of the runs above whose walls are all held left a node outside the old mesh
+    # beyond any inflow band: on a held wall that is not axis-aligned such a node is only off the
+    # old facets by round-off, and would copy the nearest old node's fields and coord0 (a free
+    # wall, as gc13free's n2, can drift outside its restored plane: its nodes are outside)
+    stray = sum(open(p).read().count('beyond any inflow band')
+                for p in (tmp / 'gc13').glob('gc13*.log') if p.name != 'gc13free.log')
+    expect('chunk, option 13: no remesh leaves a held wall node outside the old mesh',
+           stray == 0, '%d warnings of nodes outside the old mesh beyond any inflow band' % stray)
+
     # n0 pushed in, restarted at step 2 (its side profile and wall shift read back): it ends
     # where the run does at step 4
     cfg['bc']['vbc_val_n0'], cfg['bc']['vbc_val_n2'] = '-3e-4', '0'
@@ -697,6 +773,7 @@ try:
     check_restart(tmp)
     check_elastic(tmp)
     check_option13(tmp)
+    check_option13_taper(tmp)
     check_bottom_temperature(tmp)
     check_external_temperature(tmp)
     if a.exe3d:

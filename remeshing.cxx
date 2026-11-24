@@ -4819,9 +4819,27 @@ void restore_side_fields(const Param &param, Variables &var,
             die(EXIT_INTERNAL_ASSERT, "restore_side_fields: receiving wall without nodes");
         const double ref_z = top_z - prof.top_rise;
 
+        // A node outside the old mesh; and on a sector's or chunk's wall (not aligned with the
+        // axes, where point location cannot tell a wall that moved in by microns from round-off)
+        // every node of a wall held moving in, which moved in everywhere but at a corner on a
+        // bottom held at rest, or on a 2D n0 tapered to 0 at the bottom over
+        // bc.bottom_shear_zone_thickness.
+        const bool held_in = sector && side_wall_vbc_is_inflow(param, t, var.time / YEAR2SEC);
+        const uint wall_flag = held_in ? side_wall_flag(param.mesh, t) : 0;
+        const SideBC &z0 = param.bc.side[iboundz0], &side = param.bc.side[iboundn0 + t];
+        bool z0_rest = z0.stress_axis < 0;
+        for (int d = 0; d < NDIMS; ++d)
+            if (z0.type[d] != 'v' || z0.value[d] != 0) z0_rest = false;
+        const bool tapered = side.taper && param.bc.bottom_shear_zone_thickness > 0;
+        const bool corner_held = z0_rest || tapered;
+        auto incoming = [&](int n) {
+            const uint f = (*var.bcflag)[n];
+            return node_outside[n] || ((f & wall_flag) && !(corner_held && (f & BOUNDZ0)));
+        };
+
         SideProfileAt at;
         for (int n = 0; n < var.nnode; ++n) {
-            if (!node_outside[n]) continue;
+            if (!incoming(n)) continue;
             const double c = side_wall_coord(param.mesh, t, (*var.coord)[n]);
             const bool in_band = lower ? (c <= old_in + tol) : (c >= old_in - tol);
             if (!in_band) continue;
@@ -4836,9 +4854,18 @@ void restore_side_fields(const Param &param, Variables &var,
                 band_r[n] = param.mesh.outer_radius + side_profile_value(at, prof.node_coord0_z);
             }
 #else
-            if (sector)
-                side_wall_point(param.mesh, t, entry, side_profile_value(at, prof.node_coord0_z),
+            if (sector) {
+                // a tapered n0 came in by the wall shift times the taper at the node's height
+                // above the bottom, as apply_conditions scales its velocity
+                double w = entry;
+                if (tapered) {
+                    const double dz = elevation(param, (*var.coord)[n]) + param.mesh.zlength;
+                    const double f = std::min(1.0, std::max(0.0, dz / param.bc.bottom_shear_zone_thickness));
+                    w = plane + prof.wall_shift * f;
+                }
+                side_wall_point(param.mesh, t, w, side_profile_value(at, prof.node_coord0_z),
                                 (*var.coord0)[n]);
+            }
 #endif
             else {
                 (*var.coord0)[n][axis] = entry;
@@ -4879,7 +4906,11 @@ void restore_side_fields(const Param &param, Variables &var,
             cw /= NODES_PER_ELEM;
             cs /= NODES_PER_ELEM;
             cz /= NODES_PER_ELEM;
-            const bool in_band = lower ? (cw <= old_in + tol) : (cw >= old_in - tol);
+            // A box takes the strip within the deletion distance; a sector or chunk, only an
+            // element centred past where the old wall reached, mostly new material: one at a wall
+            // that moved in less than its size is mostly old rock, and keeps its strain.
+            const double etol = sector ? 0. : tol;
+            const bool in_band = lower ? (cw <= old_in + etol) : (cw >= old_in - etol);
             if (!in_band) continue;
             // pristine incoming material: no accumulated strain
             (*var.plstrain)[e] = 0.;
@@ -4897,7 +4928,8 @@ void restore_side_fields(const Param &param, Variables &var,
     // off. Take the displacement (coord - coord0) of the nearest connected node inside the old mesh.
     // A 2D band sets every horizontal component.
     const char all_horizontal = (1 << (NDIMS-1)) - 1;   // node_done if bands set every one
-    auto inside_old = [&node_outside](int p) { return !node_outside[p]; };
+    // (a band node can be inside the old mesh on a sector's or chunk's receiving wall: not a source)
+    auto inside_old = [&node_outside, &node_done](int p) { return !node_outside[p] && !node_done[p]; };
     int n_strike = 0, count_strike = 0;
 #ifdef THREED
     // A chunk's band sets no component on its own: every band node takes its wall distance(s) and
@@ -4939,12 +4971,12 @@ void restore_side_fields(const Param &param, Variables &var,
     // a smooth field is off only by its change over that distance, and update_temperature
     // re-imposes the top temperature. The other outside nodes (mid-wall, interior) keep the copy,
     // with a warning.
-    auto not_copy = [&node_outside, &node_done](int p) { return !node_outside[p] || node_done[p]; };
+    auto not_copy = [&node_outside, &node_done](int p) { return node_outside[p] != 1 || node_done[p]; };
     auto top_source = [&var, &not_copy](int p) { return ((*var.bcflag)[p] & BOUNDZ1) && not_copy(p); };
     auto above_floor = [&var, &not_copy](int p) { return !((*var.bcflag)[p] & BOUNDZ0) && not_copy(p); };
     int n_top = 0, count_top = 0, n_bot = 0, count_bot = 0, n_other = 0;
     for (int n = 0; n < var.nnode; ++n) {
-        if (!node_outside[n] || node_done[n]) continue;
+        if (node_outside[n] != 1 || node_done[n]) continue;   // 2: interpolated, not a copy
         const uint f = (*var.bcflag)[n];
         const bool top = f & BOUNDZ1;
         bool wall_bottom = false;
