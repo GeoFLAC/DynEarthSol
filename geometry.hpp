@@ -137,6 +137,8 @@ struct SurfaceTopo {
     #pragma acc routine seq
     double zeff(const double* p) const;             // reference-depth coordinate
     #pragma acc routine seq
+    double along(const double* p) const { return along_surface(radius, mid_angle, p); }
+    #pragma acc routine seq
     double heff_at(const double* p, double d) const;  // attenuation-table lookup
     double elev(ConstArrayAccessor p) const;
     double zeff(ConstArrayAccessor p) const;

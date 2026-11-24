@@ -1107,7 +1107,9 @@ static void declare_parameters(opt::Registry &cfg,
          "hydrous mantle->mantle (Grove 2009), and "
          "sediment->sedimentary rock->metasediment->schist (compaction uses geoflac's unsourced thresholds, "
          "the next step Montanez & Crossey 2017, the last Wei 2004).\n"
-         "101: custom phase changes (custom_phase_change() in phasechanges.cxx).")
+         "101: custom phase changes (custom_phase_change() in phasechanges.cxx).\n"
+         "A 2D sector (mesh.geometry_option 1) takes 0 and 3, whose depths and serpentinization grid "
+         "follow the top surface.")
         ("mat.phase_change_pressure_option", opt::value<int>(&p.mat.phase_change_pressure_option)->default_value(0),
          "The pressure the mat.phase_change_option 3 rules read (options 1 and 101 always use ref_pressure()).\n"
          "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
@@ -2571,7 +2573,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
              "ic.mattype_option other than 0, 1 or 936"},
 #endif
+#ifdef THREED
             {p.mat.phase_change_option != 0, "mat.phase_change_option != 0"},
+#else
+            // option 3 reads the depth and the serpentinization grid along the surface
+            {p.mat.phase_change_option != 0 && p.mat.phase_change_option != 3,
+             "mat.phase_change_option other than 0 or 3"},
+#endif
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
             {p.control.has_PT, "control.has_PT"},

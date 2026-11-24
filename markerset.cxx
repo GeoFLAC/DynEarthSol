@@ -955,13 +955,16 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
 
 void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const {
         // Get depth and temperature at the marker
-        Z = T = 0;
+        T = 0;
+        double p[NDIMS] = {0};
         ConstShapefnAccessor eta = (*_eta)[m];
         ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
         for (int i=0; i<NODES_PER_ELEM; ++i) {
-            Z += (*var.coord)[conn[i]][NDIMS-1] * eta[i];
+            for (int d=0; d<NDIMS; ++d)
+                p[d] += (*var.coord)[conn[i]][d] * eta[i];
             T += (*var.temperature)[conn[i]] * eta[i];
         }
+        Z = elevation(param, p);
 
         // Get pressure, which is constant in the element
         // P = - trace((*var.stress)[e]) / NDIMS;
@@ -990,6 +993,9 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
             // current by the viscous and Maxwell updates.
             P = -trace((*var.stress)[(*_elem)[m]]) / NDIMS;
         for (int d=0; d<NDIMS-1; ++d) xzeff[d] = p[d];
+#ifndef THREED
+        xzeff[0] = topo.along(p);   // x in a box; along the top surface in a sector
+#endif
         xzeff[NDIMS-1] = Z;
 }
 
