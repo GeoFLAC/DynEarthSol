@@ -873,7 +873,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.bottom_shear_zone_thickness", opt::value<double>(&p.bc.bottom_shear_zone_thickness)->default_value(0.),
          "Thickness of the bottom shear zone for ndims = 2 and bc.vbc_x0 = 3 or an x0 normal held by "
          "letters, in m: the x0 wall velocity tapers linearly to 0 from this height above the bottom "
-         "down to the bottom. 0 disables it.")
+         "down to the bottom. In a sector (mesh.geometry_option 1) the n0 wall tapers instead, under "
+         "bc.vbc_n0 = 3 or an n0 normal held by letters, with the height measured radially. "
+         "0 disables it.")
         ;
 
     cfg.add_options()

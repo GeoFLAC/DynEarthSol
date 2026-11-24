@@ -129,7 +129,7 @@ void convert_bc_codes(Param &p)
         if (!text.empty() && std::isalpha(static_cast<unsigned char>(text[0]))) {
             // Given by components: the values are already in the side's frame. A normal not
             // held carries the support; only a held normal value follows the period table, and
-            // in 2D the depth profile and the bottom shear zone of x0.
+            // in 2D the depth profile and the bottom shear zone of x0 (of n0 in a sector).
             for (int d=0; d<NDIMS; ++d) {
                 if (text[d] == 'f') continue;
                 s.type[d] = text[d];
@@ -142,13 +142,17 @@ void convert_bc_codes(Param &p)
                 s.normal_follows_period = !free_normal;
                 s.taper = (NDIMS == 2 && i == iboundx0 && !free_normal);
             }
+            if (i == iboundn0)
+                s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && !free_normal);
             continue;
         }
 
         if (i >= iboundn0) {
             // n0 to n3 accept 1, 3, 11 and 13 only (input.cxx checks). The frame is the
-            // boundary's normal, or its horizontal part for 11 and 13.
+            // boundary's normal, or its horizontal part for 11 and 13. A sector is pushed
+            // through n0, which tapers as x0 does in a box.
             s.horizontal_normal = (code == 11 || code == 13);
+            s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && i == iboundn0 && code == 3);
             const bool all = (code == 3 || code == 13);
             for (int d=0; d<NDIMS; ++d) {
                 if (d > 0 && !all) break;
@@ -457,7 +461,6 @@ enum { FREE, CONSTANT, PROFILED };  // PROFILED: a 2D normal value times the dep
 struct WallBC {
     int mode[NDIMS];
     double value[NDIMS];
-    bool taper;
 };
 
 // The z sides of the node set the components they hold.
@@ -542,12 +545,14 @@ void set_normal_outside(const Variables &var, int ib, uint flag, int axes, const
 // What apply_vbcs applies on each side at a time, as a checkpoint records it (vbc_controls):
 // the global components of the side walls and z sides (walls) and whether a z side holds one
 // (any_z); for every side, how it meets an n boundary (meets) and the global axes it holds
-// (held_axes); for an n boundary, what it holds (held, horizontal, full, n_value); in 2D, the
-// depth profiles of x0 and x1 (division, ratio) and the bottom shear zone of a tapered one.
+// (held_axes) and whether its normal value tapers off near the bottom (taper); for an n
+// boundary, what it holds (held, horizontal, full, n_value); in 2D, the depth profiles of x0
+// and x1 (division, ratio) and the thickness of the bottom shear zone a taper spans.
 struct SideConditions {
     WallBC walls[nbdrytypes_hydro];
     bool any_z;
     int meets[nbdrytypes], held_axes[nbdrytypes];
+    bool taper[nbdrytypes];
     bool held[nbdrytypes], horizontal[nbdrytypes], full[nbdrytypes];
     double n_value[nbdrytypes];
     double_vec division[2], ratio[2];
@@ -565,7 +570,6 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     for (int i=0; i<nbdrytypes_hydro; ++i) {
         const SideBC &s = bc.side[i];
         WallBC &w = c.walls[i];
-        w.taper = s.taper;
         for (int d=0; d<NDIMS; ++d) {
             w.mode[d] = FREE;
             w.value[d] = 0;
@@ -591,6 +595,7 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
 
     for (int i=0; i<nbdrytypes; ++i) {
         const SideBC &s = bc.side[i];
+        c.taper[i] = s.taper;
         c.held[i] = (s.type[0] == 'v');
         c.horizontal[i] = s.horizontal_normal;
         c.full[i] = true;
@@ -622,12 +627,12 @@ void each_value(SideConditions &c, Put put)
             put(w.mode[d]);
             put(w.value[d]);
         }
-        put(w.taper);
     }
     put(c.any_z);
     for (int i=0; i<nbdrytypes; ++i) {
         put(c.meets[i]);
         put(c.held_axes[i]);
+        put(c.taper[i]);
         put(c.held[i]);
         put(c.horizontal[i]);
         put(c.full[i]);
@@ -641,7 +646,8 @@ void each_value(SideConditions &c, Put put)
 }
 
 // Sets the velocity vel of the boundary nodes as the conditions c hold it.
-void apply_conditions(const Variables &var, const SideConditions &c, array_t &vel, bool normalized)
+void apply_conditions(const Param &param, const Variables &var, const SideConditions &c, array_t &vel,
+                      bool normalized)
 {
     const WallBC *walls = c.walls;
     bool any_z = c.any_z;
@@ -701,17 +707,18 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         vbc_vertical_divisions_x1[i] = - (BOUNDX1_max - c.division[1][i] * BOUNDX1_width);
     }
     double thickness = c.thickness;   // not const: named in shared(), gcc 8 rejects a const there
+    const bool *taper = c.taper;
 
-    double zmin = 0;
+    double zmin = 0;  // the lowest elevation, where a taper starts
     #pragma acc enter data copyin(zmin) async if(des_acc_offload_enabled())
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(min:zmin)
+    #pragma omp parallel for default(none) shared(param, var) reduction(min:zmin)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async reduction(min:zmin)
     for (int k=0; k<var.nnode; ++k) {
-        ConstArrayAccessor tmpx = (*var.coord)[k];
-        if ( tmpx[NDIMS-1] < zmin )
-            zmin = tmpx[NDIMS-1];
+        const double z = elevation(param, (*var.coord)[k]);
+        if ( z < zmin )
+            zmin = z;
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
@@ -730,8 +737,8 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                n_value, held_n_sides)
 #else
     #pragma omp parallel for default(none) \
-        shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-        n_value, held_n_sides, zmin, thickness, \
+        shared(param, var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
+        n_value, held_n_sides, zmin, thickness, taper, \
         vbc_vertical_divisions_x0, vbc_vertical_divisions_x1, \
         vbc_vertical_ratios_x0, vbc_vertical_ratios_x1)
 #endif
@@ -743,7 +750,8 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
 #else
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async present(zmin) \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
-               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes])
+               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
+               taper[0:nbdrytypes])
 #endif
     for (int i=0; i<var.nnode; ++i) {
 
@@ -767,8 +775,8 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                     ConstArrayAccessor x = (*var.coord)[i];
                     v[d] = w.value[d] * interp1(b == iboundx0 ? vbc_vertical_divisions_x0 : vbc_vertical_divisions_x1,
                                                 b == iboundx0 ? vbc_vertical_ratios_x0 : vbc_vertical_ratios_x1, -x[1]);
-                    if (w.taper && thickness > 0.) {
-                        double dz = x[NDIMS-1] - zmin;
+                    if (taper[b] && thickness > 0.) {
+                        double dz = elevation(param, x) - zmin;
                         if (dz < thickness)
                             v[d] = v[d] * dz / thickness;
                     }
@@ -787,6 +795,14 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                 // A later n side with a free velocity adds no constraint at the node.
                 const uint earlier_sides = (1U << ib) - 1;
                 const bool single = (flag & (earlier_sides | held_n_sides)) == (1U << ib);
+                double value = n_value[ib];  // of the normal velocity
+#ifndef THREED
+                if (taper[ib] && thickness > 0.) {
+                    double dz = elevation(param, (*var.coord)[i]) - zmin;
+                    if (dz < thickness)
+                        value = value * dz / thickness;
+                }
+#endif
                 double fac = 0;
                 int axes = 0;  // the global axes held by the sides at this node
                 bool held_other = false;  // one of them holds more than its normal
@@ -802,10 +818,10 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                             vn += v[d] * n[d];  // normal velocity
 
                         for (int d=0; d<NDIMS; d++)
-                            v[d] += (n_value[ib] - vn) * n[d];  // setting normal velocity
+                            v[d] += (value - vn) * n[d];  // setting normal velocity
                     }
                     else if (held_other) {  // the sides at this node together
-                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, n_value[ib]);
+                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, value);
                     }
                     else {  // intersection with another boundary
                         for (int ic=iboundx0; ic<ib; ic++) {
@@ -816,10 +832,10 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                                         vn += v[d] * n[d];  // normal velocity
 
                                     for (int d=0; d<NDIMS; d++)
-                                        v[d] += (n_value[ib] - vn) * n[d];  // setting normal velocity
+                                        v[d] += (value - vn) * n[d];  // setting normal velocity
                                 }
                                 else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
-                                    project_boundary_intersection(var, ic, ib, n, v, normalized, n_value[ib],
+                                    project_boundary_intersection(var, ic, ib, n, v, normalized, value,
                                                                   horizontal[ic], horizontal[ib]);
                                 }
                             }
@@ -828,7 +844,7 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                 }
                 else if (!horizontal[ib]) {  // every component held, as code 3
                     for (int d=0; d<NDIMS; d++)
-                        v[d] = n_value[ib] * n[d];  // v must be normal to n
+                        v[d] = value * n[d];  // v must be normal to n
                 }
                 else if (!full[ib]) {  // the horizontal normal held, as code 11
                     fac = 1 / std::sqrt(1 - n[NDIMS-1]*n[NDIMS-1]);  // factor for horizontal normal unit vector
@@ -838,10 +854,10 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                             vn += v[d] * n[d];  // normal velocity
 
                         for (int d=0; d<NDIMS-1; d++)
-                            v[d] += (n_value[ib] * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
+                            v[d] += (value * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
                     }
                     else if (held_other) {  // the sides at this node together
-                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, n_value[ib] / fac);
+                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, value / fac);
                     }
                     else {  // intersection with another boundary
                         for (int ic=iboundx0; ic<ib; ic++) {
@@ -852,10 +868,10 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                                         vn += v[d] * n[d];  // normal velocity
 
                                     for (int d=0; d<NDIMS-1; d++)
-                                        v[d] += (n_value[ib] * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
+                                        v[d] += (value * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
                                 }
                                 else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
-                                    project_boundary_intersection(var, ic, ib, n, v, normalized, n_value[ib],
+                                    project_boundary_intersection(var, ic, ib, n, v, normalized, value,
                                                                   horizontal[ic], horizontal[ib]);
                                 }
                             }
@@ -865,7 +881,7 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                 else {  // the horizontal velocity along the horizontal normal, as code 13
                     fac = 1 / std::sqrt(1 - n[NDIMS-1]*n[NDIMS-1]);  // factor for horizontal normal unit vector
                     for (int d=0; d<NDIMS-1; d++)
-                        v[d] = n_value[ib] * fac * n[d];
+                        v[d] = value * fac * n[d];
                     v[NDIMS-1] = 0;
                 }
             }
@@ -920,7 +936,7 @@ void apply_changed_vbcs(const Param &param, const Variables &var, const double_v
         ++n;
     });
     if (n != saved.size()) {
-        apply_conditions(var, now, vel, false);
+        apply_conditions(param, var, now, vel, false);
         return;
     }
     if (same) return;
@@ -929,8 +945,8 @@ void apply_changed_vbcs(const Param &param, const Variables &var, const double_v
         array_t before(vel);
         for (int i=0; i<var.nnode && unit<NDIMS; ++i) before[i][unit] += 1;
         array_t after(before);
-        apply_conditions(var, then, before, false);
-        apply_conditions(var, now, after, false);
+        apply_conditions(param, var, then, before, false);
+        apply_conditions(param, var, now, after, false);
         for (int i=0; i<var.nnode; ++i)
             for (int d=0; d<NDIMS; ++d)
                 if (before[i][d] != after[i][d]) differ[i] = true;
@@ -952,7 +968,7 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 #endif
     SideConditions c;
     side_conditions(param, var, homogeneous, c);
-    apply_conditions(var, c, vel, normalized);
+    apply_conditions(param, var, c, vel, normalized);
 #ifdef NPROF
     nvtxRangePop();
 #endif
