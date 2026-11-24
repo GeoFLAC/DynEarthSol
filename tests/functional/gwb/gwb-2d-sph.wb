@@ -1,0 +1,22 @@
+{
+  "version":"1.2",
+  "coordinate system":{"model": "spherical", "depth method": "begin segment", "radius": 6371000.0},
+  "cross section":[[0.0, 0.0], [5.39593, 0.0]],
+  "surface temperature":273,
+  "potential mantle temperature":1573,
+  "thermal expansion coefficient":3e-05,
+  "specific heat":1000,
+  "thermal diffusivity":1e-06,
+  "features":
+  [
+    {"model": "mantle layer", "name": "mantle", "max depth": 300000.0, "coordinates": [[-0.899322, -0.899322], [-0.899322, 0.899322], [6.295251, 0.899322], [6.295251, -0.899322]], "temperature models": [{"model": "uniform", "temperature": 1573}], "composition models": [{"model": "uniform", "compositions": [2]}]},
+
+    {"model": "continental plate", "name": "overriding plate", "max depth": 100000.0, "coordinates": [[-0.899322, -0.899322], [-0.899322, 0.899322], [2.248304, 0.899322], [2.248304, -0.899322]], "temperature models": [{"model": "linear", "max depth": 100000.0, "top temperature": 273, "bottom temperature": 1573}], "composition models": [{"model": "uniform", "compositions": [1], "max depth": 35000.0}, {"model": "uniform", "compositions": [2], "min depth": 35000.0, "max depth": 100000.0}]},
+
+    {"model": "oceanic plate", "name": "subducting plate", "max depth": 100000.0, "coordinates": [[2.248304, -0.899322], [2.248304, 0.899322], [6.295251, 0.899322], [6.295251, -0.899322]], "temperature models": [{"model": "plate model", "max depth": 100000.0, "top temperature": 273, "bottom temperature": 1573, "spreading velocity": 0.05, "ridge coordinates": [[[17.986432, -0.899322], [17.986432, 0.899322]]]}], "composition models": [{"model": "uniform", "compositions": [0], "max depth": 7000.0}, {"model": "uniform", "compositions": [2], "min depth": 7000.0, "max depth": 100000.0}]},
+
+    {"model": "subducting plate", "name": "slab", "coordinates": [[2.248304, -0.899322], [2.248304, 0.899322]], "dip point": [0.0, 0.0], "max depth": 300000.0, "segments": [{"length": 100000.0, "thickness": [100000.0], "angle": [0, 25]}, {"length": 150000.0, "thickness": [100000.0], "angle": [25, 45]}, {"length": 100000.0, "thickness": [100000.0], "angle": [45, 45]}], "composition models": [{"model": "uniform", "compositions": [0], "max distance slab top": 7000.0}, {"model": "uniform", "compositions": [2], "min distance slab top": 7000.0, "max distance slab top": 100000.0}], "temperature models": [{"model": "mass conserving", "reference model name": "plate model", "density": 3300, "thermal conductivity": 3.3, "adiabatic heating": false, "spreading velocity": 0.05, "subducting velocity": 0.05, "ridge coordinates": [[[17.986432, -0.899322], [17.986432, 0.899322]]], "coupling depth": 80000.0, "forearc cooling factor": 20.0, "taper distance": 100000.0, "min distance slab top": -20000.0, "max distance slab top": 150000.0}]},
+
+    {"model": "fault", "name": "plate interface", "max depth": 80000.0, "coordinates": [[2.248304, -0.899322], [2.248304, 0.899322]], "dip point": [0.0, 0.0], "segments": [{"length": 100000.0, "thickness": [6000.0], "angle": [0, 25]}, {"length": 150000.0, "thickness": [6000.0], "angle": [25, 45]}]}
+  ]
+}

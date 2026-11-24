@@ -76,6 +76,10 @@ jobs:
       run: |
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
           --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d.cfg
+        LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
+          --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d-sector.cfg
+        LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
+          --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d-sph.cfg
 
     - name: make 3d with gwb
       run: make ndims=3 usegwb=1 GWB_DIR="$HOME/gwb" -j 4

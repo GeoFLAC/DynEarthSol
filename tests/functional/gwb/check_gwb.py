@@ -33,6 +33,12 @@ ic.gwb_fault_is_gaussian (exit 12).
 gwb-dat is queried in 3D, at (x, 0, z) for a 2D model, whose world must then
 have the cross section [[0,0],[L,0]]: before GWB PR #949 its 2D output prints
 the compositions one column off.
+
+In a 2D sector (mesh.geometry_option 1) the points are placed as gwb.cxx places
+them: a cartesian world is laid over the arc, x being the distance along the top
+surface from angle_min and z the elevation; in a spherical world a point is at
+its angle from angle_min along the cross section, at its radius, and gwb-dat
+takes its Cartesian coordinates.
 """
 import argparse
 import json
@@ -68,6 +74,10 @@ def key(name):
 ndims = 3 if exe.endswith('3d') else 2
 world = os.path.join(os.path.dirname(os.path.abspath(a.cfg)), key('gwb_filename'))
 zlength = float(key('zlength'))
+sector = key('geometry_option') == '1'   # a 2D sector
+if sector:
+    radius = float(key('outer_radius'))
+    angle_min, angle_max = np.radians(float(key('angle_min'))), np.radians(float(key('angle_max')))
 nmat = int(key('num_materials'))
 plstrain = float(key('weakzone_plstrain'))
 failures = []
@@ -92,14 +102,41 @@ def expect(what, ok, detail=''):
         failures.append(what)
 
 
+def flat(points):
+    """(x, z) of DES points (n x 2) as a box has them: in a sector, the angle from angle_min (in
+    radians) and the elevation."""
+    if not sector:
+        return points[:, 0], points[:, 1]
+    mid = 0.5 * (angle_min + angle_max)
+    ang = np.arctan2(points[:, 0], points[:, 1]) - mid
+    ang = ang - 2 * np.pi * np.round(ang / (2 * np.pi)) + 0.5 * (angle_max - angle_min)
+    z = np.hypot(points[:, 0], points[:, 1]) - radius
+    z[np.abs(z) < 1e-12 * radius] = 0   # on the top arc, as gwb.cxx takes it
+    return ang, z
+
+
 def gwb_query(points, ncomp, world_path=None):
     """gwb-dat temperature, compositions 0..ncomp-1 and tag at DES points (n x ndims), in the
     test's world or world_path."""
+    wj = read_json(world_path or world)
     with tempfile.NamedTemporaryFile('w', suffix='.dat', delete=False) as f:
         f.write('# dim = 3\n# compositions = %d\n' % ncomp)
-        y = points[:, 1] if ndims == 3 else np.zeros(len(points))
-        z = points[:, ndims - 1]
-        np.savetxt(f, np.column_stack([points[:, 0], y, zlength + z, -z]), fmt='%.17g')
+        if not sector:
+            y = points[:, 1] if ndims == 3 else np.zeros(len(points))
+            z = points[:, ndims - 1]
+            q = np.column_stack([points[:, 0], y, zlength + z, -z])
+        elif wj['coordinate system']['model'] == 'spherical':
+            ang, z = flat(points)
+            r = radius + z
+            cs = np.radians(np.array(wj['cross section'], float))
+            d = (cs[1] - cs[0]) / np.linalg.norm(cs[1] - cs[0])
+            lon, lat = cs[0][0] + ang * d[0], cs[0][1] + ang * d[1]
+            q = np.column_stack([r * np.cos(lat) * np.cos(lon), r * np.cos(lat) * np.sin(lon),
+                                 r * np.sin(lat), -z])
+        else:
+            ang, z = flat(points)
+            q = np.column_stack([radius * ang, np.zeros(len(points)), zlength + z, -z])
+        np.savetxt(f, q, fmt='%.17g')
         name = f.name
     out = subprocess.run([a.gwb_dat, world_path or world, name], capture_output=True, text=True,
                          check=True).stdout
@@ -136,7 +173,8 @@ def tag_canary_world():
     canary of GWB's tag numbering. Returns the world, a DES point inside each feature, the
     features' names and tag indices, and the faults' surfaces as (x, depth of the bottom edge):
     vertical planes x = const. from the surface down, along all y."""
-    L, H = float(key('xlength')), zlength
+    L = radius * (angle_max - angle_min) if sector else float(key('xlength'))
+    H = zlength
     Y = 1e7   # far past the domain along y
     box = lambda x0, x1: [[x0, -Y], [x0, Y], [x1, Y], [x1, -Y]]
     filled = {'temperature models': [{'model': 'uniform', 'temperature': 1573}],
@@ -162,7 +200,11 @@ def tag_canary_world():
         world['cross section'] = [[0, 0], [L, 0]]
     points = []
     for _, (x, depth), _ in features:
-        points.append([x, float(key('ylength')) / 2, -depth] if ndims == 3 else [x, -depth])
+        if sector:   # the DES point at distance x along the top surface, at that depth
+            ang = angle_min + x / radius
+            points.append([(radius - depth) * np.sin(ang), (radius - depth) * np.cos(ang)])
+        else:
+            points.append([x, float(key('ylength')) / 2, -depth] if ndims == 3 else [x, -depth])
     faults = [(f['coordinates'][0][0], f['max depth']) for f, _, _ in features if f['model'] == 'fault']
     return (world, np.array(points), [f['name'] for f, _, _ in features], [t for _, _, t in features],
             faults)
@@ -259,11 +301,15 @@ try:
             cen = xyz[d.read_field(0, 'connectivity')].mean(axis=1)
             pls = d.read_field(0, 'plastic strain')
             _, _, tag = gwb_query(cen, nmat, os.path.join(tmp, 'canary.wb'))
-            depth = -cen[:, ndims - 1]
+            if sector:   # the world's map laid over the arc
+                ang, z = flat(cen)
+                xc, depth = radius * ang, -z
+            else:
+                xc, depth = cen[:, 0], -cen[:, ndims - 1]
             # Euclidean distance from each centroid to the nearest point of each fault surface
             weight = np.zeros(len(cen))
             for xf, bottom in canary_faults:
-                dist = np.hypot(cen[:, 0] - xf, np.maximum(depth - bottom, 0))
+                dist = np.hypot(xc - xf, np.maximum(depth - bottom, 0))
                 weight = np.maximum(weight, np.exp(-dist**2 / (2 * sigma**2)))
             want = np.where(np.isin(tag, [1, 2]), plstrain * weight, 0.0)
             err = np.abs(pls - want)

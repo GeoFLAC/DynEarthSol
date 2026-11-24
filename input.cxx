@@ -1032,7 +1032,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Geodynamic World Builder world (.wb) for ic.temperature_option, ic.mattype_option "
          "and/or ic.weakzone_option 936. It is queried at each node, marker and element "
          "centroid of the initial mesh at depth -z; a 2D DES model needs a world with a cross "
-         "section, x running along it.")
+         "section, x running along it. In a 2D sector (mesh.geometry_option 1) a spherical world, "
+         "of radius mesh.outer_radius, takes the angle from angle_min along its cross section and "
+         "the depth below outer_radius; a cartesian world is laid over the arc, x being the "
+         "distance along the top surface from angle_min.")
         ("ic.gwb_fault_is_gaussian", opt::value<bool>(&p.ic.gwb_fault_is_gaussian)->default_value(false),
          "For ic.weakzone_option 936. no: every element in a GWB fault gets weakzone_plstrain. "
          "yes: an element in a fault gets weakzone_plstrain * exp(-d^2 / (2 sigma^2)), d being "
@@ -2559,16 +2562,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED
             {p.ic.weakzone_option != 0, "ic.weakzone_option != 0"},
+            {p.ic.temperature_option > 2, "ic.temperature_option other than 0, 1 or 2"},
+            {p.ic.mattype_option > 1, "ic.mattype_option other than 0 or 1"},
 #else
-            // ic.cxx lays the others out over the arc
-            {p.ic.weakzone_option == 936, "ic.weakzone_option = 936"},
+            // ic.cxx lays the weak zones out over the arc, and gwb.cxx places the world (936)
+            {p.ic.temperature_option > 2 && p.ic.temperature_option != 936,
+             "ic.temperature_option other than 0, 1, 2 or 936"},
+            {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
+             "ic.mattype_option other than 0, 1 or 936"},
 #endif
             {p.mat.phase_change_option != 0, "mat.phase_change_option != 0"},
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
             {p.control.has_PT, "control.has_PT"},
-            {p.ic.temperature_option > 2, "ic.temperature_option other than 0, 1 or 2"},
-            {p.ic.mattype_option > 1, "ic.mattype_option other than 0 or 1"},
             {!free_side(side[iboundz0]) && !at_rest(side[iboundz0]),
              "bc.vbc_z0 or bc.stress_bc_z0 other than free or fixed at rest"},
             {!free_side(side[iboundz1]) && !at_rest(side[iboundz1]),

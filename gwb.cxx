@@ -11,6 +11,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "utils.hpp"
+#include "geometry.hpp"
 #include "gwb.hpp"
 
 #ifdef USEGWB
@@ -24,8 +25,12 @@ namespace {
 void *world = nullptr;
 std::vector<int> fault_tags;            // GWB tag indices of the world's fault features
 std::vector<std::string> fault_names;   // their names, for the distance to each fault's plane
-// A 2D model's cross section: DES x maps to the world's map point cs_origin + x * cs_dir.
+// A 2D model's cross section: DES x maps to the world's map point cs_origin + x * cs_dir (a
+// spherical world's in radians).
 double cs_origin[2] = {0, 0}, cs_dir[2] = {1, 0};
+// The world's coordinate system: spherical, and its radius (GWB's default, unless it gives one).
+bool world_spherical = false;
+double world_radius = 6371e3;
 
 // GWB reports a bad world file or query by throwing; turn that into a config error.
 [[noreturn]] void gwb_failed(const Param &param, const char *what)
@@ -52,13 +57,22 @@ void read_world_file(const Param &param)
     fault_names.clear();
     if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("features") || !doc["features"].IsArray())
         return;   // GWB read the file, so this cannot happen; without a features array there is no fault
+    world_spherical = false;
+    if (doc.HasMember("coordinate system") && doc["coordinate system"].IsObject()) {
+        const auto &cs = doc["coordinate system"];
+        world_spherical = cs.HasMember("model") && cs["model"].IsString() &&
+                          std::string(cs["model"].GetString()) == "spherical";
+        if (cs.HasMember("radius") && cs["radius"].IsNumber())
+            world_radius = cs["radius"].GetDouble();
+    }
     if (doc.HasMember("cross section")) {   // GWB checked it: two points of two numbers
         const auto &cs = doc["cross section"];
         const double dx = cs[1][0].GetDouble() - cs[0][0].GetDouble();
         const double dy = cs[1][1].GetDouble() - cs[0][1].GetDouble();
         const double len = std::sqrt(dx*dx + dy*dy);
-        cs_origin[0] = cs[0][0].GetDouble();
-        cs_origin[1] = cs[0][1].GetDouble();
+        const double unit = world_spherical ? DEG2RAD : 1;   // GWB reads degrees there
+        cs_origin[0] = cs[0][0].GetDouble() * unit;
+        cs_origin[1] = cs[0][1].GetDouble() * unit;
         cs_dir[0] = dx / len;
         cs_dir[1] = dy / len;
     }
@@ -77,20 +91,50 @@ void read_world_file(const Param &param)
     }
 }
 
+// Where GWB places DES point x, p, and its depth. In a box p is x with its vertical coordinate
+// the height above the base, which GWB takes but only the depth places features. In a 2D sector,
+// with angle the angle from the angle_min side: in a spherical world p is the point at that angle
+// from the cross section's start and the radius, and the depth is from outer_radius; a cartesian
+// world's map is laid over the arc, as in a box, with the distance along the top surface for x.
+void world_point(const Param &param, const double *x, double p[NDIMS], double &depth)
+{
+    if (param.mesh.geometry_option == 0) {
+        depth = -x[NDIMS-1];
+        for (int d=0; d<NDIMS-1; ++d) p[d] = x[d];
+        p[NDIMS-1] = param.mesh.zlength + x[NDIMS-1];
+        return;
+    }
+    const double radius = param.mesh.outer_radius;
+    const double angle = along_surface(radius, middle_angle(param), x) / radius +
+                         0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
+    double z = elevation(param, x);
+    // On the top arc the elevation is 0 up to the rounding of |x|; GWB takes a point above the
+    // surface, at a negative depth however small, as outside every feature.
+    if (std::fabs(z) < 1e-12 * radius) z = 0;
+    depth = -z;
+    if (world_spherical) {
+        p[0] = (radius + z) * std::cos(angle);
+        p[NDIMS-1] = (radius + z) * std::sin(angle);
+    }
+    else {
+        p[0] = radius * angle;
+        p[NDIMS-1] = param.mesh.zlength + z;
+    }
+}
+
 // The GWB properties (temperature: {1,0,0}, composition c: {2,c,0}) at DES point x.
 void query(const Param &param, const double *x, const unsigned int props[][3],
            unsigned int nprops, double *values)
 {
     if (!world)
         die(EXIT_INTERNAL_ASSERT, "Geodynamic World Builder queried before gwb_build().");
-    const double depth = -x[NDIMS-1];
-    // GWB's vertical coordinate is the height above the base; only the depth places features.
-    const double z = param.mesh.zlength + x[NDIMS-1];
+    double p[NDIMS], depth;
+    world_point(param, x, p, depth);
     try {
 #ifdef THREED
-        properties_3d(world, x[0], x[1], z, depth, props, nprops, values);
+        properties_3d(world, p[0], p[1], p[2], depth, props, nprops, values);
 #else
-        properties_2d(world, x[0], z, depth, props, nprops, values);
+        properties_2d(world, p[0], p[1], depth, props, nprops, values);
 #endif
     }
     catch (const std::exception &e) { gwb_failed(param, e.what()); }
@@ -114,6 +158,14 @@ void gwb_build(const Param &param)
     catch (const std::exception &e) { gwb_failed(param, e.what()); }
     catch (...) { gwb_failed(param, "unknown error while reading the world"); }
     read_world_file(param);
+    if (world_spherical && param.mesh.geometry_option == 0)
+        gwb_failed(param, "a spherical world needs mesh.geometry_option 1.");
+    if (world_spherical && world_radius != param.mesh.outer_radius) {
+        std::cerr << "Error: the radius of the Geodynamic World Builder world '"
+                  << param.ic.gwb_filename << "', " << world_radius
+                  << " m, is not mesh.outer_radius, " << param.mesh.outer_radius << " m.\n";
+        die(EXIT_CONFIG_VALUE);
+    }
     if (param.ic.weakzone_option != 936) return;
     if (fault_tags.empty()) {
         std::cerr << "Error: ic.weakzone_option 936 needs a fault feature in the Geodynamic World "
@@ -181,17 +233,24 @@ double gwb_fault_weight(const Param &param, const double *x)
     const double sigma = param.ic.weakzone_standard_deviation;
 
     // The point in the world's 3D Cartesian frame, as properties_2d/3d place it.
-    const double depth = -x[NDIMS-1];
+    const auto *w = static_cast<const WorldBuilder::World *>(world);
+    double q[NDIMS], depth;
+    world_point(param, x, q, depth);
 #ifdef THREED
-    const std::array<double,3> p = {{x[0], x[1], param.mesh.zlength + x[NDIMS-1]}};
+    const std::array<double,3> p = {{q[0], q[1], q[2]}};
 #else
-    const std::array<double,3> p = {{cs_origin[0] + x[0] * cs_dir[0], cs_origin[1] + x[0] * cs_dir[1],
-                                     param.mesh.zlength + x[NDIMS-1]}};
+    std::array<double,3> p = {{cs_origin[0] + q[0] * cs_dir[0], cs_origin[1] + q[0] * cs_dir[1],
+                               q[1]}};
+    if (world_spherical) {   // (radius, longitude, latitude), as GWB's 2D properties make it
+        const double a = std::atan2(q[1], q[0]);
+        const std::array<double,3> natural = {{std::hypot(q[0], q[1]), cs_origin[0] + a * cs_dir[0],
+                                               cs_origin[1] + a * cs_dir[1]}};
+        p = w->parameters.coordinate_system->natural_to_cartesian_coordinates(natural);
+    }
 #endif
     // The distance from each fault's plane; inf for a fault the point is not beside. The tag
     // above, not this distance, decides whether the point is in a fault: the distance ignores
     // the fault's max depth.
-    const auto *w = static_cast<const WorldBuilder::World *>(world);
     double weight = 0;
     try {
         for (const auto &name : fault_names) {
