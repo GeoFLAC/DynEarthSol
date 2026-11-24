@@ -1494,10 +1494,8 @@ struct Variables {
     double cf_melt_extruded;  // cumulative melt volume erupted through the surface and converted (.compaction)
     double cf_depo_extruded;  // cumulative solid deposit volume it became (.compaction)
     double cf_heat_extruded;  // cumulative eruption heat injected: latent + sensible [J] (.compaction)
-    // The energy ledger below is the time+volume integral of the source update_temperature
-    // ASSEMBLED, with its term's own gating (advection: porosity_evolution_option = 3). Heating
-    // positive. Read the caveats in output.cxx's column note before using it as an energy
-    // balance: it excludes the Dirichlet-adjacent share that never reaches the temperature field.
+    // The energy ledger below integrates the source update_temperature assembles, with the
+    // term's own gating; heating positive. Not an energy balance: see doc/dev/compaction-flow-log.md.
     double cf_heat_adv;       // cumulative melt-borne advective heat [J] -> .compaction heat_adv
     double cf_heat_rock;      // cumulative rock-melting latent heat applied [J] (melting
                                // negative) -> .compaction heat_rock; == L*rho_s*led_rock by construction
@@ -1670,50 +1668,21 @@ struct Variables {
     // as update_temperature assembles it (fields.cxx); not a local heating rate. Diagnostic, not
     // checkpointed; NN-remapped at a remesh because every e < nelem is written each step.
     double_vec *cf_adv_heat_rate = nullptr;
-    // The compaction-flow melt ledger, checkpointed: CUMULATIVE melt volume [m^NDIMS] REMOVED from the
-    // domain by each non-conserving mechanism (signed; negative = melt ADDED). One slot per
-    // CfLedger name:
-    //   LED_CLAMPED      porosity clamps at porosity_min/max (transport stage; under rock melting also
-    //                    the phi >= 0 floor of freezing, and an element the phase change moved outside
-    //                    the bounds is not pulled back)
-    //   LED_PINNED       bottom-reservoir phi pin (fix_bottom_porosity; negative when the reservoir
-    //                    feeds melt), and the remesh base re-seat (options 1/11/13): material refilled
-    //                    from below the restored base
-    //   LED_OUTFLUX      net transport outflux dt*sum(divq*vol): melt leaving through the domain
-    //                    boundary -- dominated by the top one-way Darcy valve passing the background
-    //                    segregation flux (~w0*phi0 per unit width from t=0); also carries the imposed
-    //                    reservoir base influx (negative contribution) and any residual
-    //                    div(q)-smoothing non-conservation
-    //   LED_VOLADV       advective-volume attribution -sum(phi*dvol): the sum(phi*vol) change from
-    //                    matrix compaction/dilation that the stiff-matrix transport Dphi/Dt = -div(q)
-    //                    drops. ATTRIBUTION ONLY (phi untouched); noise-level in quiet runs, the
-    //                    dominant closure term under vigorous drainage. Positive when compacting
-    //   LED_SOURCE       prescribed solid<->fluid conversion source (fluid_source.gaussian_rate): melt
-    //                    volume CREATED by the point source (melting accumulates negative, freezing
-    //                    positive)
-    //   LED_CLIP         melt CREATED by the porosity-bound div(q) clip in compute_divq:
-    //                    dt*sum((divq_clipped - divq_raw)*vol) (clip-created melt accumulates
-    //                    negative). Without this slot the clip sits inside LED_OUTFLUX and the closure
-    //                    is an algebraic identity in divq that cannot detect the clip
-    //   LED_OUTFLUX_RAW  TRUE boundary transport outflux dt*sum(divq_raw*vol) (pre-clip; for
-    //                    continuous nodal q the interior facet contributions cancel exactly, so this
-    //                    IS the boundary flux integral). Identity: LED_OUTFLUX == LED_OUTFLUX_RAW +
-    //                    LED_CLIP (the NMD smoother is conservative); the honest closure uses
-    //                    LED_OUTFLUX_RAW with LED_CLIP as its own ledger line. Under
-    //                    control.compaction_facet_gate the rules are conservative in the domain: LED_CLIP stays 0
-    //                    and LED_OUTFLUX_RAW is the gated (post-rule) boundary flux
-    //   LED_PINNED_TOP   free-surface phi pin (bc.fix_top_porosity): melt the pin deleted from, or
-    //                    supplied to, the BOUNDZ1-touching band (positive = deleted). Counted on the
-    //                    heat_melt_debit side, NOT the boundary side -- the OPPOSITE of the bottom pin
-    //                    LED_PINNED, and deliberately so: the base is a sealed wall, so LED_PINNED IS
-    //                    what the facet flux could not supply, whereas the top valve is unconditional
-    //                    and LED_OUTFLUX_RAW has already integrated everything that crossed it,
-    //                    leaving the pin's overwrite an in-domain fabrication applied afterwards
-    //   LED_ROCK         SOLID volume vacated by rock melting (fluid_source.melting_law; consolidation
-    //                    accumulates positive)
-    // Closure: melt_total(t) + sum(ledger) = melt_total(0) + residual, residual ~ remesh remap
-    // drift. Written per output frame to modelname.compaction (Output::write_cf_budget).
-    // Plain host array, NOT a managed vector: it is written on the host every pf substep, and a
+    // The compaction-flow melt ledger, checkpointed: cumulative melt volume [m^NDIMS] removed from the
+    // domain by each non-conserving mechanism (negative = added), one slot per CfLedger name.
+    // doc/dev/compaction-flow-log.md defines each .compaction led_ column and the closure (without LED_OUTFLUX):
+    //   LED_CLAMPED      the porosity clamps at porosity_min/max (and freezing's phi >= 0 floor)
+    //   LED_PINNED       the base phi pin (fix_bottom_porosity) and the remesh base re-seat
+    //   LED_OUTFLUX      net transport outflux dt*sum(divq*vol), after the clip
+    //   LED_VOLADV       attribution only: -sum(phi*dvol), which Dphi/Dt = -div(q) drops
+    //   LED_SOURCE       the prescribed point source (fluid_source.gaussian_rate)
+    //   LED_CLIP         melt created by the porosity-bound div(q) clip in compute_divq
+    //   LED_OUTFLUX_RAW  the boundary flux integral dt*sum(divq_raw*vol);
+    //                    LED_OUTFLUX == LED_OUTFLUX_RAW + LED_CLIP
+    //   LED_PINNED_TOP   the free-surface phi pin (fix_top_porosity), on the heat_melt_debit side:
+    //                    the top valve is unconditional, so the pin acts after the boundary flux
+    //   LED_ROCK         solid volume vacated by rock melting (fluid_source.melting_law)
+    // A plain host array, not a managed vector: it is written on the host every pf substep, and a
     // managed small object shares its page with device-touched objects, so every write migrates
     // that page off the device and the next kernel pulls it back.
     double cf_budget[N_CF_LEDGER];

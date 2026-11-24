@@ -357,205 +357,10 @@ static void cf_real(CfRow& row, const char* name, int width, int precision, doub
     row.line += text;
 }
 
-// Compaction-flow budget/diagnostics: one line per output frame -> modelname.compaction.
-// Columns: frame, step, time, dt, nsub, led_total (sum phi*vol), led_clamped, led_pinned_base,
-// led_outflux (cumulative melt volume removed by the porosity clamps, the bottom-phi pin plus the
-// remesh base re-seat (remeshing.cxx base_reseat_melt; material refilled from below the restored
-// base), and net transport outflux respectively; var.cf_budget[0..2]),
-// led_voladv (cumulative advective-volume term -sum(phi*dvol): the sum(phi*vol) change from
-// matrix compaction/dilation that the stiff-matrix transport drops -- attribution only, no
-// phi change; dominates closure in vigorous-drain regimes; var.cf_budget[LED_VOLADV]. Its top-element
-// share, booked in correct_surface_element, also carries their constant-phi surface moves: every one
-// without extrusion, the shrinking ones with it), st_phi_min/max,
-// st_pf_min/max [Pa], st_pc_absmax [Pa], st_divq_absmax [1/s],
-// st_vd_absmax [m/s], then LIMITER-SATURATION counts (elements currently AT each limiter):
-// lim_phi_bound (phi at porosity_min/max), lim_dvf_sat (|div(q)*dt| >= compaction_eigenstrain_max, the eigenstrain-
-// clamp threshold; counted over ALL elements, whereas the clamp itself is applied off the top row),
-// lim_pc_sat (|P_c| at the compaction_pc_limit_ratio clamp), lim_hf_cap (pf at the hydrofracture cap;
-// plastic rheologies only), lim_bulk_yield (elements the bulk yield surface clamped in the last
-// pf update; var.cf_nyield), and res_dc_h_min = min over percolating elements of the LOCAL
-// compaction length over the element size, delta_c(phi, zeta_eff)/h -- the YPW resolution
-// monitor (Stage C2): channels live on delta_c/sqrt(R); below ~8 they are mesh-pinned and
-// the channel geometry means nothing. Saturated limiters = stabilizers overriding physics;
-// the counts are the health metric every rheology-extension run is judged by.
-// res_pe_fmax is a MAX-SINCE-THE-LAST-FRAME accumulator (cleared here, after the row is written), not
-// an instantaneous sample -- it tracks episodic excursions that a per-frame snapshot would step
-// over:
-//   res_pe_fmax      = melt-advection cell Peclet rho_f*cp_f*|q|*h/k_mix (unconditional under compaction flow;
-//                 beyond ~2 the centered Galerkin advection term is under-diffused).
-// led_source = cumulative melt volume CREATED by the prescribed conversion
-// point source (fluid_source.gaussian_rate, doc/dev/compaction-flow-melting.md), REMOVED-sign
-// convention (melting accumulates negative); var.cf_budget[LED_SOURCE].
-// led_rock = cumulative SOLID volume vacated by rock melting
-// (fluid_source.melting_law, Stage B of the same PRD; consolidation accumulates positive),
-// REMOVED-sign convention; var.cf_budget[LED_ROCK]. Left out of heat_melt_debit while
-// fluid_source.latent_heat > 0 (it then pays its own latent heat, below); with L = 0 it is
-// athermal like the other paths and stays in the debit.
-// heat_rock = cumulative latent heat applied by rock melting [J],
-// heating positive (melting negative); == L*rho0[mattype_ref]*led_rock to round-off (the same
-// rate feeds both; the subcycle sums it in pieces), so the ratio of the two columns is a live
-// check of the energy/porosity pairing. Melt the phi clamps remove keeps its latent heat here
-// and is repriced in heat_melt_debit through led_clamped. var.cf_heat_rock; 0 when L = 0.
-// mk_solid = cumulative markers of mat.mattype_solidified_melt
-// generated where melt consolidated (one per marker-share of solidified volume); 0 when that
-// material is unset. var.cf_nsolid_markers.
-// sol_cfl_eff_fmin = the smallest control.compaction_cfl_factor the residual
-// guard put in use since the last frame; equals compaction_cfl_factor when the guard never acted.
-// sol_mu = the PT sweeps' contraction ratio ||pf^k - pf^{k-1}|| /
-// ||pf^{k-1} - pf^{k-2}|| at the final sweep of the substep that set sol_pt_resid_pf_fmax this frame; the
-// residual after n sweeps is ~ mu^(n-1) (1-mu)/(1-mu^n). -1 with fewer than 3 sweeps. var.cf_mu_rmax.
-// sol_sweeps_fmax = the most PT sweeps any substep took since the last frame: compaction_pt_sweeps
-// unless control.compaction_pt_sweeps_max is set, 0 on the legacy single pass; Anderson iterations under
-// control.compaction_pressure_solver = anderson. var.cf_nsweeps_max.
-// sol_aa_fallback_fcount = Anderson substeps since the last frame that did not converge
-// and were redone by the Picard path; 0 under picard. var.cf_aa_nfallback.
-// sol_aa_solves_fcount, sol_aa_iters_mean, sol_aa_fb_substeps_fcount = the Anderson solves since the last
-// frame, their mean map evaluations (-1 with none), and the Picard sub-substeps the redone ones ran
-// (/ sol_aa_fallback_fcount = the mean redo count): the solver's work (sol_sweeps_fmax is a max, saturated at
-// control.compaction_aa_maxit by one failed solve). Differences of the var.cf_aa_*_total running totals, which
-// are per process: the first row of a restarted run reads 0, -1, 0.
-// res_cb_rms, st_n_wet = the element-scale pressure checkerboard over the elements
-// at the viscosity floor (computed in write_cf_budget), and the elements over mat.percolation_threshold.
-// res_cb_rms = 0 means no element was checked: none at the floor (a mat.visc_fixed matrix above
-// mat.min_viscosity), or a post-remesh row of a run without melting (ref_pressure_e is 0 until the next step).
-// res_dc_h_melt = the MELT-WEIGHTED average of the same delta_c/h ratio res_dc_h_min minimizes,
-// with weight w = max(phi - porosity_min, 0)*vol. READ THIS, NOT res_dc_h_min, IN ANY RUN THAT
-// CHANNELS. res_dc_h_min is a RAW MINIMUM, and channeling necessarily drains the inter-channel
-// regions to porosity_min, where delta_c ~ phi^((n_perm - m_visc)/2) collapses and PINS the
-// minimum below the >= 3 legality floor at any affordable resolution -- two Tier-2
-// verification runs were abandoned chasing that unsatisfiable gate. The measured ladder and
-// the metric comparison live where they can be kept current, not here: the analysis
-// example 64_legality_metric_where_it_acts.py.
-// res_dc_h_min is still logged -- it flags that drainage HAS reached the floor -- but it is not
-// the legality criterion. THREE CAVEATS on this column:
-//  (a) an arithmetic weighted mean can sit above 3 while a slice of the melt is far below it;
-//      when that matters, take the melt-weighted PERCENTILE (script 64 computes it).
-//  (b) 3 is the hard floor, NOT the converged value 8 (Connolly & Podladchikov 2007; Dohmen &
-//      Schmeling 2021) -- in the Tier-2 runs most of the melt sat below 8 even where this
-//      column cleared 3, so say which bound is meant.
-//  (c) weight-sum 0 => 0, the same "no data" sentinel res_dc_h_min uses (it also occurs at frame 0,
-//      before var.zeta is filled), so consumers must mask res_dc_h_melt > 0 rather than reading 0
-//      as maximally illegal.
-// led_clip / led_outflux_raw: the ledger split of
-// led_outflux. led_outflux_raw = cumulative dt*sum(divq_raw*vol) BEFORE the porosity-bound
-// clip -- for the continuous nodal q the interior facet contributions cancel exactly, so this
-// is the true boundary flux integral. led_clip = cumulative dt*sum((divq_clipped -
-// divq_raw)*vol), the melt the clip creates/removes in the DOMAIN (removed-sign convention:
-// clip-created melt accumulates negative, like led_source). Identity: led_outflux ==
-// led_outflux_raw + led_clip (the NMD smoother is conservative); an honest closure uses
-// led_outflux_raw as the boundary term and led_clip as its own line -- the pre-split
-// closure was an algebraic identity in divq and could not detect the clip even in principle.
-// Under control.compaction_facet_gate the facet rules are conservative in the domain: led_clip stays 0 and
-// led_outflux_raw is the gated boundary flux. var.cf_budget[LED_CLIP] and [LED_OUTFLUX_RAW].
-// heat_melt_debit = the OTHER SIDE of heat_extruded. The eruption heat credits
-// (erupted melt mass)*L when melt crystallises at the surface; nothing in the compaction-flow system
-// ever debits the latent heat that creating that melt would have absorbed, because the fluid
-// phase has no energy state. This column makes the asymmetry visible:
-//     heat_melt_debit = melt_rho * mat.extrusion_latent_heat * ( -(LED_CLAMPED + LED_VOLADV + LED_SOURCE + LED_CLIP + LED_PINNED_TOP) )
-// i.e. the net melt CREATED DURING THE RUN by every non-conservative porosity path -- the
-// porosity clamps, the advective-volume term, the prescribed conversion
-// source, the div(q) clip and the free-surface phi pin (removed-sign convention, so negating
-// gives created-positive; rock melting is EXCLUDED only while it pays its own latent heat, see
-// heat_rock);
-// a net REMOVAL therefore reads negative, the latent heat that freezing would have released and
-// nothing credited).
-// It is a FLOW, deliberately not including the melt the IC placed at t = 0. That stock is also
-// unpaid, and it is usually far larger -- on the tiny silicate case it is ~175x the whole
-// eruption credit -- but it is a stock, not a flow, and mixing the two makes the column
-// uninterpretable. Read it off the existing columns instead: led_total on the FIRST row, times
-// melt_rho * extrusion_latent_heat.
-// LED_CLIP led_clip is melt CREATED IN-DOMAIN by the div(q) porosity-bound clip, so it is counted HERE
-// and not in the boundary column: LED_OUTFLUX == LED_OUTFLUX_RAW + LED_CLIP, and parameters.hpp's own contract is "the
-// honest closure uses LED_OUTFLUX_RAW with LED_CLIP as its own ledger line". Excluded: LED_OUTFLUX_RAW is a REMOVAL through the
-// boundaries, and LED_OUTFLUX would double-count LED_CLIP.
-// LED_PINNED_TOP led_pinned_top is INCLUDED here, the OPPOSITE of the bottom pin LED_PINNED below, and the asymmetry
-// is the point: the base is a sealed wall, so LED_PINNED is exactly what the facet flux could not supply
-// and belongs with the boundary; the top face is an unconditional one-way valve whose whole
-// throughput LED_OUTFLUX_RAW already books, so the pin's overwrite lands afterwards on melt that never crossed
-// anything -- an in-domain fabrication (or deletion), which is what this column measures.
-// LED_VOLADV led_voladv is INCLUDED, on the criterion the column is built on -- melt volume appearing
-// with no flux and no absorbed L. compaction_flow.cxx's own Stage 2b header settles it: the transport
-// Dphi/Dt = -div(q) DROPS the -phi*div(v_s) term, so sum(phi*vol) really does change by
-// sum(phi*dvol) with nothing crossing a facet. It is not a reconciliation term for a conserving
-// phi equation; it measures a non-conservation. Nor is it a small correction: 210x the other
-// in-domain slots on cf-basefeed-tiny. The 12.2x shrink and sign flip measured on the extrude
-// cases (analysis/examples/179) were this term largely CANCELLING the porosity_background_relax sponge,
-// which injected melt while the matrix compacted; that sponge is retired, so the cancellation is
-// gone and only the volume term itself remains -- the magnitude argument stands, the worked
-// numbers describe a configuration that no longer exists. One
-// caveat from Stage 2b: a remesh rebuilds volume_old, so its tick there is meaningless and the
-// cumulative column inherits that.
-// LED_PINNED led_pinned_base is EXCLUDED from the debit and counted with the BOUNDARY term instead. The
-// fix_bottom_porosity pin is a Dirichlet condition on the bottom row -- the same object as a fixed
-// bottom temperature -- so the melt it supplies enters from below the domain and brings its latent
-// inventory with it. Being applied cell-centred rather than as a facet flux changes where the
-// algebra sits, not the provenance. It does not double-count the base Darcy influx in LED_OUTFLUX_RAW: LED_OUTFLUX_RAW is
-// the facet divergence and LED_PINNED is the override applied to the same cells afterwards, i.e. exactly
-// what the flux failed to supply, so the two SUM to the boundary supply. Measured on the first case
-// that pairs the pin with a live eruption heat (benchmarks-cores/solitary-wave/b2d-geo-ext, 20 kyr):
-// routing LED_PINNED here instead of into the debit shifts heat_melt_bnd by +2.46e9 J, -0.15 % of the term.
-// No cf-t0 case exercises that pairing, so the gate cannot see this.
-// It uses the extrusion's own L so that the
-// two columns are commensurate, which also means both are 0 when the eruption heat is off.
-// heat_extruded - heat_melt_debit is the NET energy the extrusion machinery adds; if the erupted
-// melt was entirely manufactured, that difference goes to ~0. Only the conversion source (LED_SOURCE) is a
-// genuine phase change -- the rest are numerical, and their appearance here is the point.
-// SCOPE: in-domain porosity creation only. The companion column heat_melt_bnd covers the other
-// flow, melt crossing a boundary.
-// heat_melt_bnd = melt_rho * mat.extrusion_latent_heat
-//                 * ( led_pinned_base + led_outflux_raw - led_extruded )
-// This is the PROVENANCE of the eruption credit, not a second error term -- a distinction worth
-// stating because it is easy to get backwards. Latent heat is conserved as long as every L released
-// was previously absorbed somewhere in the accounted system. Melt imported across a boundary brings
-// latent inventory from outside (the base), and releasing it inside is then a GENUINE
-// heat source fed by that boundary, not a fabrication. Melt created inside the domain without
-// absorbing L is the fabrication, and that is heat_melt_debit.
-// So: removed-sign like the slots it is built from, so NEGATIVE = net import = the share of
-// heat_extruded that is boundary-fed and therefore legitimate; POSITIVE = net export of latent
-// inventory. What IS unbooked at a boundary is the SENSIBLE share, mass*cp_f*(T_melt - T_ref),
-// which this column cannot express (see below).
-// led_extruded is subtracted because that share IS booked -- the eruption credit pays L on it when
-// it crystallises -- and without the subtraction the term comes out exactly equal to heat_extruded
-// on a case whose whole outflux erupts, which is the double count.
-// It is the LATENT share only, and the sensible share is the one genuinely unbooked at a boundary.
-// It cannot be formed here: the fluid has no temperature of its own, and getting one would need a
-// flux-weighted per-facet accumulator over the boundary, i.e. real new state rather than a derived
-// column. That remains an open gap.
-// PRECISION: when essentially the whole outflux erupts, this is a small difference of two large
-// nearly-equal numbers (2-D case: 5.17696e4 - 5.17696e4). The column is computed in double, so read
-// it from the column; recomputing it from the 9-figure printed led_outflux and led_extruded loses
-// about three digits.
-// Both companion columns use the extrusion's own L so all three are commensurate.
-// Reading the three together tells you where the eruption heat came from. 3-D smoke case:
-// heat_melt_bnd = -1.22x the credit, so the credit is entirely boundary-fed -- 2.5e5 of melt enters
-// across the base beyond what erupted -- and is legitimate. 2-D case: heat_melt_bnd is -0.001x, so
-// nothing came in; the erupted melt was drawn down from the melt the IC placed at t = 0, whose L
-// was never absorbed, so that credit IS fabricated. That initial stock is the third term and it
-// needs no column: led_total on the FIRST row times melt_rho * extrusion_latent_heat (175x the
-// credit in 2-D, 300x in 3-D).
-// BOTH ARE DIAGNOSTICS, not corrections: nothing subtracts either from var.temperature.
-// heat_adv is the ENERGY ledger, [J], heating positive: the domain- and time-integral of the
-// melt-borne heat update_temperature ASSEMBLED, accumulated there per step as (summed element
-// power) * dt. It carries its term's gating, so it reads exactly 0 when the term is not applied
-// (advection under control.porosity_evolution_option = 3). update_temperature folds every source
-// into ONE residual before the nodal update, so this column is the only record of the term in one
-// run. The per-element field "fluid heat advection" [W/m^3] is the same expression in space.
-// TWO THINGS IT IS NOT:
-//  - the heat that reached the temperature field. Each element's source is assembled as
-//    NODES_PER_ELEM equal shares, and the share landing on a BOUNDZ1 node is overwritten by
-//    surface_temperature while a BOUNDZ0 node is skipped entirely, so the Dirichlet-adjacent
-//    fraction never enters the internal energy.
-//  - an internal source. It is melt-borne enthalpy delivered to the SOLID field; the melt phase
-//    has no energy state in this code, so the companion debit is unbooked, exactly as for
-//    heat_extruded (see heat_melt_debit above).
-// Per-remesh hole: reallocate_variables zero-fills darcy_flux, and update_temperature runs
-// before it is refilled, so each remesh drops about one step from the ledger -- the melt_voladv
-// caveat above, in a different place. Nor is it bit-comparable across OMP thread counts: it is a
-// floating-point reduction, like cf_budget.
-// A NEW COLUMN goes into its group: led_ (melt ledger), heat_, st_ (state at the frame), lim_
-// (limiter counts), res_ (resolution), sol_ (solver work), nmd_, mk_ (markers). A name that ends
-// in _fmax, _fmin or _fcount is a maximum, a minimum or a count since the last frame. Readers take
-// the columns by the names of the '#' header.
+// Compaction-flow budget and diagnostics: one row per output frame in modelname.compaction. doc/dev/compaction-flow-log.md
+// gives every column, the closure of the melt ledger and the limits of the heat ledgers. A new
+// column goes into its group there and here; readers take the columns by the names of the '#'
+// header.
 void Output::write_cf_budget(const Variables& var, double dt)
 {
     const Param& param = param_;
@@ -570,7 +375,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     SurfaceReference sref;
     sref.build(param, var);
 
-    // Local-compaction-length resolution monitor (see the header comment): needs the same
+    // Local-compaction-length resolution monitor (res_dc_h_min): needs the same
     // zeta_eff(P_e) the pair kernel uses, so the sigmoid parameters are rebuilt identically.
     double dw_R = param.mat.decompaction_weakening;
     double dw_lam = 0.0;
@@ -588,7 +393,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     double pf_min = std::numeric_limits<double>::max(), pf_max = -pf_min;
     double pc_absmax = 0.0, divq_absmax = 0.0;
     double dc_h_min = std::numeric_limits<double>::max();
-    // Melt-weighted companion to dc_h_min (see the header comment): accumulate
+    // Melt-weighted companion to dc_h_min (res_dc_h_melt): accumulate
     // sum(w*dc/h) and sum(w) with w = the melt volume ABOVE the porosity floor.
     double dc_h_wsum = 0.0, dc_h_wacc = 0.0;
     long n_phi_bound = 0, n_dvf_sat = 0, n_pc_sat = 0, n_hf_cap = 0;
@@ -691,7 +496,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     aa_solves_prev_ = var.cf_aa_solves_total;
     aa_fb_substeps_prev_ = var.cf_aa_fb_substeps_total;
 
-    // See the column note above: the latent heat never absorbed for the melt this run created.
+    // heat_melt_debit: the latent heat never absorbed for the melt this run created.
     // LED_ROCK (led_rock) is SOLID volume vacated (not melt volume), so its own ledger prices it at rho_s*L
     // (heat_rock); here, with L = 0, it is priced like the fluid columns.
     const double melt_created = -(var.cf_budget[LED_CLAMPED] + var.cf_budget[LED_VOLADV]
@@ -700,7 +505,7 @@ void Output::write_cf_budget(const Variables& var, double dt)
     const double heat_melt_debit = cf_rho_f(param) * param.mat.extrusion_latent_heat
                                    * melt_created;
     // The companion boundary term: melt that left or entered without its enthalpy. The extruded
-    // share is booked by the eruption credit, so it comes out (see the column note above).
+    // share is booked by the eruption credit, so it comes out.
     const double melt_bnd = var.cf_budget[LED_PINNED] + var.cf_budget[LED_OUTFLUX_RAW]
                             - var.cf_melt_extruded;
     const double heat_melt_bnd = cf_rho_f(param) * param.mat.extrusion_latent_heat * melt_bnd;
