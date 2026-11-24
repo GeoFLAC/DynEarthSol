@@ -311,7 +311,7 @@ def check_chunk(tmp):
            'exit %d' % r.returncode)
 
 
-tmp = Path(a.keep) if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
+tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
 try:
     check_seam(tmp)
