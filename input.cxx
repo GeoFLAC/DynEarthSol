@@ -659,7 +659,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Mantle temperature (in Kelvin)")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
          "Using Winkler foundation for the bottom boundary? It frees the velocity of z0: an integer "
-         "code becomes 0, and in letters v becomes f (a traction t stays).")
+         "code becomes 0, and in letters v becomes f (a traction t stays). With mesh.geometry_option "
+         "1 it is off unless set, and acts along the radius.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
@@ -1880,8 +1881,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
 
     // Defaults that act along z or on a box are off with mesh.geometry_option = 1 unless the
-    // cfg asks for them, which the spherical checks below refuse. This has to precede the
-    // Winkler block, which would reset bc.vbc_z0.
+    // cfg asks for them: the spherical checks below refuse water loading and weak zones they
+    // cannot place, and the Winkler foundation, which frees the bottom, is used only when asked
+    // for. This has to precede the Winkler block, which would reset bc.vbc_z0.
     if (p.mesh.geometry_option != 0) {
         if (p.bc.has_winkler_foundation && vm.defaulted("bc.has_winkler_foundation")) {
             p.bc.has_winkler_foundation = 0;
@@ -2533,7 +2535,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // 2D with MMG).
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 12,
              "mesh.remeshing_option other than 0 or 12"},
-            {p.bc.has_winkler_foundation, "bc.has_winkler_foundation"},
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
             {p.ic.weakzone_option != 0, "ic.weakzone_option != 0"},

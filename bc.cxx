@@ -1071,6 +1071,12 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 ConstArrayIndirectAccessor facet_coord = var.coord->view_const(idx);
 
                 normal_vector_of_facet(facet_coord, normal, zcenter);
+                if (param.mesh.geometry_option != 0) {  // the facet center's elevation
+                    double c[NDIMS] = {0};
+                    for (int j=0; j<NODES_PER_FACET; ++j)
+                        for (int d=0; d<NDIMS; ++d) c[d] += facet_coord[j][d] / NODES_PER_FACET;
+                    zcenter = elevation(param, c);
+                }
 
                 // Incremental PT uses reference facets but evaluates the support
                 // pressure at the candidate height. Never move the actual mesh
