@@ -18,9 +18,10 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build).
 - chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
   centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
-  degrees, and a restart that turns it stops (exit 22). Remeshed (option 0, MMG), a
+  degrees, and a restart that turns it stops (exit 22). Remeshed (option 11, MMG), a
   lithostatic chunk keeps its pressure: right after each remesh the rms error is below
-  1e-3 rho g H (a remap whose surface grid ignores the chunk's frame is off by 0.09).
+  1e-3 rho g H (a remap whose surface grid ignores the chunk's frame is off by 0.09), and
+  its bottom nodes are on the bottom sphere or within a facet's sag of it.
 """
 import argparse
 import math
@@ -312,11 +313,12 @@ def check_chunk(tmp):
     expect('chunk: a restart that turns the chunk exits 22', r.returncode == 22,
            'exit %d' % r.returncode)
 
-    # lithostatic from the start; every 5th step remeshes (min_quality 0.99)
+    # lithostatic from the start; every 5th step remeshes (min_quality 0.99) and puts the bottom
+    # back on its sphere
     cfg = case(sim={'max_steps': 15, 'output_step_interval': 5, 'has_output_during_remeshing': 'yes'},
                mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
                      'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 0,
+                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 11,
                      'quality_check_step_interval': 5, 'min_quality': 0.99},
                control={'gravity': 10, 'has_moving_mesh': 'yes'},
                bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
@@ -333,11 +335,20 @@ def check_chunk(tmp):
         depth = radius - np.linalg.norm(x[d.read_field(fr, 'connectivity')].mean(axis=1), axis=1)
         err = (-(s[:, 0] + s[:, 1] + s[:, 2]) / 3 - rho * g * depth) / (rho * g * thickness)
         return np.sqrt((err**2).mean())
-    after = [rms(fr) for fr in after_remesh(d)]
+    frames = after_remesh(d)
+    after = [rms(fr) for fr in frames]
     worst = max(after) if after else np.inf
     expect('chunk: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H)',
            len(after) > 0 and worst < 1e-3, '%d remeshes, rms error after them up to %.3g'
            % (len(after), worst))
+    sag = 100e3**2 / (8 * (radius - thickness))   # a 100 km facet's below its sphere
+    off = []
+    for fr in frames:
+        x = d.read_field(fr, 'coordinate')
+        bottom = (d.read_field(fr, 'bcflag').astype(int) & 16) != 0
+        off.append(np.abs(np.linalg.norm(x[bottom], axis=1) - (radius - thickness)).max())
+    expect('chunk: option 11 keeps the bottom on its sphere, to a facet\'s sag (%.0f m)' % sag,
+           len(off) > 0 and max(off) < sag, 'largest offset %.3g m' % (max(off) if off else np.inf))
 
 
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))

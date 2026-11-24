@@ -2939,6 +2939,12 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
             if (std::sqrt(p[0]*p[0] + p[1]*p[1]) < l.bottom_radius + min_dist) c |= BOUNDZ0;
             return c;
         }
+#else
+        if (sector) {   // a chunk: its bottom sphere (no option restores its walls)
+            if (std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]) < sector->bottom_radius + min_dist)
+                c |= BOUNDZ0;
+            return c;
+        }
 #endif
         if (p[0]       <  x0plane + min_dist) c |= BOUNDX0;
         if (p[0]       >  xlen - min_dist) c |= BOUNDX1;
@@ -3257,6 +3263,10 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
 
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
+    // a chunk (mesh.geometry_option 1): the collapse tests its bottom sphere
+    SectorLines chunk_lines{};
+    chunk_lines.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+    const SectorLines *sector = (param.mesh.geometry_option == 1) ? &chunk_lines : nullptr;
 
     /* choosing which way to remesh the boundary */
     switch (param.mesh.remeshing_option) {
@@ -3310,7 +3320,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
         int cn = 0, ce = 0, cs = 0;
         collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
                                qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
-                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, nullptr,
+                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, sector,
                                c_coord, c_conn, c_seg, c_segflag, c_metric,
                                c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
         mnode = cn; melem = ce; mseg = cs;
