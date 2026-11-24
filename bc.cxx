@@ -1436,6 +1436,38 @@ namespace {
 
                 ConstArrayIndirectAccessor coord_f = var.coord->view_const(idx);
 
+                // p: the facet in a box; with geometry_option 1, in the plane normal to up at its
+                // centroid, with elevation() for height (0 all over an undisturbed sphere)
+                double p[NODES_PER_FACET][NDIMS];
+                if (param.mesh.geometry_option == 0) {
+                    for (int j=0; j<NODES_PER_FACET; ++j)
+                        for (int d=0; d<NDIMS; ++d) p[j][d] = coord_f[j][d];
+                }
+                else {
+                    double c[NDIMS] = {}, up[NDIMS], e1[NDIMS], e2[NDIMS];
+                    for (int j=0; j<NODES_PER_FACET; ++j)
+                        for (int d=0; d<NDIMS; ++d) c[d] += coord_f[j][d] / NODES_PER_FACET;
+                    up_direction(param, c, up);
+                    int a = 0;   // the axis least along up, made normal to it: e1; e2 = up x e1
+                    for (int d=1; d<NDIMS; ++d)
+                        if (std::fabs(up[d]) < std::fabs(up[a])) a = d;
+                    const double s = 1 / std::sqrt(1 - up[a]*up[a]);
+                    for (int d=0; d<NDIMS; ++d) e1[d] = ((d == a) - up[a]*up[d]) * s;
+                    e2[0] = up[1]*e1[2] - up[2]*e1[1];
+                    e2[1] = up[2]*e1[0] - up[0]*e1[2];
+                    e2[2] = up[0]*e1[1] - up[1]*e1[0];
+                    for (int j=0; j<NODES_PER_FACET; ++j) {
+                        double x[NDIMS];
+                        p[j][0] = p[j][1] = 0;
+                        for (int d=0; d<NDIMS; ++d) {
+                            x[d] = coord_f[j][d];
+                            p[j][0] += (x[d] - c[d]) * e1[d];
+                            p[j][1] += (x[d] - c[d]) * e2[d];
+                        }
+                        p[j][2] = elevation(param, x);
+                    }
+                }
+
                 double projected_area;
                 {
                     // normal vector of this facet
@@ -1445,12 +1477,12 @@ namespace {
                     // n is the cross product of these two vectors
                     // the length of n is 2 * triangle area
                     double x01, y01, z01, x02, y02, z02;
-                    x01 = coord_f[1][0] - coord_f[0][0];
-                    y01 = coord_f[1][1] - coord_f[0][1];
-                    z01 = coord_f[1][2] - coord_f[0][2];
-                    x02 = coord_f[2][0] - coord_f[0][0];
-                    y02 = coord_f[2][1] - coord_f[0][1];
-                    z02 = coord_f[2][2] - coord_f[0][2];
+                    x01 = p[1][0] - p[0][0];
+                    y01 = p[1][1] - p[0][1];
+                    z01 = p[1][2] - p[0][2];
+                    x02 = p[2][0] - p[0][0];
+                    y02 = p[2][1] - p[0][1];
+                    z02 = p[2][2] - p[0][2];
 
                     normal[0] = y01*z02 - z01*y02;
                     normal[1] = z01*x02 - x01*z02;
@@ -1473,12 +1505,12 @@ namespace {
 
                 double shp2dx[NODES_PER_FACET], shp2dy[NODES_PER_FACET];
                 double iv = 1 / (2 * projected_area);
-                shp2dx[0] = iv * (coord_f[1][1] - coord_f[2][1]);
-                shp2dx[1] = iv * (coord_f[2][1] - coord_f[0][1]);
-                shp2dx[2] = iv * (coord_f[0][1] - coord_f[1][1]);
-                shp2dy[0] = iv * (coord_f[2][0] - coord_f[1][0]);
-                shp2dy[1] = iv * (coord_f[0][0] - coord_f[2][0]);
-                shp2dy[2] = iv * (coord_f[1][0] - coord_f[0][0]);
+                shp2dx[0] = iv * (p[1][1] - p[2][1]);
+                shp2dx[1] = iv * (p[2][1] - p[0][1]);
+                shp2dx[2] = iv * (p[0][1] - p[1][1]);
+                shp2dy[0] = iv * (p[2][0] - p[1][0]);
+                shp2dy[1] = iv * (p[0][0] - p[2][0]);
+                shp2dy[2] = iv * (p[1][0] - p[0][0]);
 
                 double D[NODES_PER_FACET][NODES_PER_FACET];
                 for (int j=0; j<NODES_PER_FACET; j++) {
@@ -1491,7 +1523,7 @@ namespace {
                 for (int j=0; j<NODES_PER_FACET; j++) {
                     double slope = 0;
                     for (int k=0; k<NODES_PER_FACET; k++)
-                        slope += D[j][k] * coord_f[k][2];
+                        slope += D[j][k] * p[k][2];
                     (*var.tmp_result)[i][j] = slope * projected_area;
                 }
 #else

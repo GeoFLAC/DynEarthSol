@@ -28,7 +28,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   without its temperature stops the run (exit 20, 12, 12) before the interpolation.
 - surface diffusion: under surface_process_option 1 a Gaussian bump laid over a sector's arc
   diffuses as on a box and keeps the domain's area, and the sediment markers deposited on its
-  flanks record their depth below sea level and their slope from up.
+  flanks record their depth below sea level and their slope from up; with an adaptive dt the
+  diffusion stays stable, also with the 2D terrigenous and marine ratios at 1000 and on a
+  restart that raises the diffusivity 1e5 times.
 - chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
   centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
   degrees, and a restart that turns it stops (exit 22). Remeshed (option 11, MMG), a
@@ -43,7 +45,8 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   (11) on a wall is refused; a restart at step 2 ends as the run does. Two n walls in one plane (a .poly splitting a face,
   horizontal, or vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both
   their normal velocities on their common edge; on a generated lon/lat chunk's meridian wall
-  n0, code 11 holds what code 1 holds, and on an imported mesh's n2 it is refused.
+  n0, code 11 holds what code 1 holds, and on an imported mesh's n2 it is refused. Surface
+  diffusion on a chunk holds as on a sector (above).
 """
 import argparse
 import math
@@ -768,6 +771,44 @@ def check_chunk_walls(tmp):
            'velocities differ by up to %.3g m/s' % diff)
 
 
+def bump_poly(path, chunk, radius, half=0.15, depth=50e3, n=24, sigma=40e3, height=2e3):
+    """A block 2 half radians wide at radius and depth deep, its top an n x n grid carrying a
+    Gaussian bump: a great-circle chunk centred on +x (walls -y/+y n0/n1, -z/+z n2/n3), or a
+    box (x0 to y1)."""
+    ang = np.linspace(-half, half, n + 1)
+
+    def point(u, v, top):
+        if chunk:
+            d = np.array([1, np.tan(u), np.tan(v)]) / math.sqrt(1 + np.tan(u)**2 + np.tan(v)**2)
+            s = radius * math.acos(min(d[0], 1.0))
+            return tuple(d * (radius + (height * math.exp(-s * s / (2 * sigma**2)) if top
+                                        else -depth)))
+        x, y = radius * u, radius * v
+        return (x, y, height * math.exp(-(x * x + y * y) / (2 * sigma**2)) if top else -depth)
+
+    idx = lambda i, j, k: k * (n + 1)**2 + i * (n + 1) + j
+    pts = [point(ang[i], ang[j], k) for k in (0, 1) for i in range(n + 1) for j in range(n + 1)]
+    flags = (16, 32, 64, 128, 256, 512) if chunk else (16, 32, 1, 2, 4, 8)
+    facets = []
+    for k in (0, 1):
+        for i in range(n):
+            for j in range(n):
+                q = (idx(i, j, k), idx(i + 1, j, k), idx(i + 1, j + 1, k), idx(i, j + 1, k))
+                facets += [([q[0], q[1], q[2]], flags[k]), ([q[0], q[2], q[3]], flags[k])]
+    for side, flag in enumerate(flags[2:]):
+        at = (0, n)[side % 2]
+        edge = [(at, m) if side < 2 else (m, at) for m in range(n + 1)]
+        facets.append(([idx(i, j, 1) for i, j in edge] + [idx(i, j, 0) for i, j in edge[::-1]],
+                       flag))
+    lines = ['%d 3 0 0' % len(pts)] + ['%d %.17g %.17g %.17g' % ((i,) + p) for i, p in enumerate(pts)]
+    lines += ['%d 1' % len(facets)]
+    for poly, flag in facets:
+        lines += ['1 0 %d' % flag, '%d %s' % (len(poly), ' '.join(map(str, poly)))]
+    inside = (radius - depth / 2, 0, 0) if chunk else (0, 0, -depth / 2)
+    lines += ['0', '1', '0 %.17g %.17g %.17g 0 4e12' % inside]
+    path.write_text('\n'.join(lines) + '\n')
+
+
 def bump_run(d, curved, radius):
     """Of a run on a bump: the share of its peak left, the change of the domain's volume, and
     the sediment markers deposited (count, depth below sea level, slope)."""
@@ -807,13 +848,55 @@ def expect_bump(what, curved, box, bump, unit):
            + ' (box: %d, %.4g..%.4g m, %.3g)' % seen[1])
 
 
-def diffusion_case(name, mesh, bc, kappa, steps):
+def expect_stable(what, d, curved, radius):
+    """d: a run on the 2 km bump with an adaptive dt (control.fixed_dt 0); stable, its top
+    neither rises above the bump nor digs below the facets' sag."""
+    x = d.read_field(d.frames[-1], 'coordinate')
+    z = (np.linalg.norm(x, axis=1) - radius if curved else x[:, -1])[
+        (d.read_field(d.frames[-1], 'bcflag').astype(int) & 32) != 0]
+    expect('%s: with an adaptive dt the surface diffusion is stable' % what,
+           z.max() <= 2e3 * (1 + 1e-9) and z.min() > -50, 'top %.4g..%.4g m' % (z.min(), z.max()))
+
+
+def diffusion_case(name, mesh, bc, kappa, steps, dt=1e6):
     cfg = case(sim={'max_steps': steps, 'output_step_interval': steps}, mesh=mesh, bc=bc,
                control={'surface_process_option': 1, 'surface_diffusivity': kappa,
-                        'fixed_dt': 1e6, 'has_moving_mesh': 'yes'})
+                        'fixed_dt': dt, 'has_moving_mesh': 'yes'})
     cfg['markers'] = {'markers_per_element': '60'}
     cfg['sim']['modelname'] = name
     return cfg
+
+
+def check_chunk_diffusion(tmp):
+    # surface_process_option 1 on the same 2 km bump (sigma 40 km, top grid 12.5 km) on a
+    # great-circle chunk and on a box, 50 steps of 1e6 s at 40 m^2/s
+    folder = tmp / 'diff'
+    folder.mkdir(parents=True, exist_ok=True)
+    radius = 1e6
+    res = {}
+    for name, chunk in (('dchunk', True), ('dbox', False)):
+        bump_poly(folder / (name + '.poly'), chunk, radius)
+        mesh = {'meshing_option': 90, 'poly_filename': name + '.poly', 'resolution': 12.5e3,
+                'xlength': 300e3, 'ylength': 300e3, 'zlength': 50e3}
+        if chunk:
+            mesh.update(chunk_option=1, chunk_center_lon=0, chunk_center_lat=0, chunk_azimuth=0)
+            bc = {'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0}
+        else:
+            mesh['geometry_option'] = 0
+            bc = {k: v for s in ('x0', 'x1', 'y0', 'y1')
+                  for k, v in (('vbc_' + s, 1), ('vbc_val_' + s, 0))}
+        r = run_des(Path(a.exe3d), folder, name, diffusion_case(name, mesh, bc, 40, 50), timeout=600,
+                    check=False)
+        if not ran('%s, surface_process_option 1' % ('chunk' if chunk else '3D box'), r):
+            return
+        res[name] = bump_run(Dynearthsol(str(folder / name)), chunk, radius)
+        if chunk:
+            r = run_des(Path(a.exe3d), folder, 'dchunkadapt',
+                        diffusion_case('dchunkadapt', mesh, bc, 40, 20, dt=0), timeout=600,
+                        check=False)
+            if ran('chunk, surface_process_option 1, adaptive dt', r):
+                expect_stable('chunk', Dynearthsol(str(folder / 'dchunkadapt')), True, radius)
+    expect_bump('chunk', res['dchunk'], res['dbox'], 2 * math.pi * 40e3**2 * 2e3, 'm^3')
 
 
 def check_sector_diffusion(tmp):
@@ -853,7 +936,26 @@ def check_sector_diffusion(tmp):
         if not ran('%s, surface_process_option 1' % ('sector' if bc == {} else '2D box'), r):
             return
         res[name] = bump_run(Dynearthsol(str(folder / name)), name == 'ssector', radius)
+        if name == 'ssector':
+            sector_mesh, sector_bc = mesh, bc
     expect_bump('sector', res['ssector'], res['sbox'], math.sqrt(2 * math.pi) * 40e3 * 2e3, 'm^2')
+    # adaptive dt: at 5 m^2/s; with the terrigenous and marine ratios at 1000, which scale the 2D
+    # update; and restarted at 500 m^2/s from a checkpoint written at 0.005 m^2/s
+    cfg = diffusion_case('ssectoradapt', sector_mesh, sector_bc, 5, 20, dt=0)
+    if ran('sector, surface_process_option 1, adaptive dt', run(folder, 'ssectoradapt', cfg)):
+        expect_stable('sector', Dynearthsol(str(folder / 'ssectoradapt')), True, radius)
+    cfg['control'].update(surf_diff_ratio_terrig='1000', surf_diff_ratio_marine='1000')
+    if ran('sector, ratios 1000, adaptive dt', run(folder, 'ssectorratio', cfg)):
+        expect_stable('sector, ratios 1000', Dynearthsol(str(folder / 'ssectorratio')), True, radius)
+    cfg = diffusion_case('ssectorseed', sector_mesh, sector_bc, 0.005, 1, dt=0)
+    cfg['sim']['checkpoint_frame_interval'] = '1'
+    if ran('sector, checkpoint at 0.005 m^2/s', run(folder, 'ssectorseed', cfg)):
+        cfg = diffusion_case('ssectorhot', sector_mesh, sector_bc, 500, 2, dt=0)
+        cfg['sim'].update(is_restarting='yes', restarting_from_modelname='ssectorseed',
+                          restarting_from_frame='0')
+        if ran('sector, restarted at 500 m^2/s', run(folder, 'ssectorhot', cfg)):
+            expect_stable('sector, restarted at 500 m^2/s', Dynearthsol(str(folder / 'ssectorhot')),
+                          True, radius)
 
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
@@ -871,6 +973,7 @@ try:
         check_chunk(tmp)
         check_chunk13(tmp)
         check_chunk_walls(tmp)
+        check_chunk_diffusion(tmp)
 finally:
     if not a.keep:
         shutil.rmtree(tmp)

@@ -560,8 +560,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.surface_process_option", opt::value<int>(&p.control.surface_process_option)->default_value(0),
          "What kind of surface processes? 0: no surface processes. "
-         "1: using simple diffusion to modify surface topography (in a 2D sector, mesh.geometry_option "
-         "1, along the arc and the radius). "
+         "1: using simple diffusion to modify surface topography (with mesh.geometry_option 1, of the "
+         "elevation over the curved surface, moving the top nodes along their radii). "
          "2: using simple deposition. "
          "11: using GoSPL landscape evolution model. "
          "101: custom function. "
@@ -2599,12 +2599,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // These read "up" as +z or the box's walls and bottom plane: refuse them rather than run
         // them in the wrong frame.
         struct { bool used; const char *what; } const box_only[] = {
-#ifdef THREED
-            {p.control.surface_process_option != 0, "control.surface_process_option != 0"},
-#else
             {p.control.surface_process_option != 0 && p.control.surface_process_option != 1,
              "control.surface_process_option other than 0 or 1"},
-#endif
             // The others flatten the bottom or restore box walls (remesh() keeps the sector in
             // 2D with MMG).
 #ifdef THREED

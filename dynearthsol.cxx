@@ -732,15 +732,17 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Incomplete timestep controls in checkpoint.");
         int version = 0;
         bin_chkpt.read_scalar(version, "dt controls version");
-        if (version != 1)
+        if (version != 1 && version != 2)
             die(EXIT_IO_RESTART, "Unsupported timestep-controls checkpoint version.");
         const double_vec current = dt_controls(param);
-        double_vec saved(current.size());
+        double_vec saved(version == 1 ? DT_CONTROLS_V1 : current.size());
         bin_chkpt.read_array(saved, "dt controls");
-        if (saved.size() != current.size() ||
-            std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
+        if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
             die(EXIT_IO_RESTART, "Invalid timestep controls in checkpoint.");
-        dt_controls_changed = saved != current;
+        // Version 1 does not record the surface diffusion its dt allowed for: recompute dt
+        // if the top diffuses now.
+        dt_controls_changed = !std::equal(saved.begin(), saved.end(), current.begin()) ||
+                              (version == 1 && surface_diffusivity_max(param) > 0);
     } else {
         // The old PT clock identifies PT checkpoints without saved dt controls.
         dt_controls_changed = (!param.control.has_PT && bin_chkpt.has_array("PT output start time")) ||

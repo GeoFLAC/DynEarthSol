@@ -1702,14 +1702,30 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 
 double_vec dt_controls(const Param& param)
 {
-    // Checkpoint order; changing it requires a new dt-controls version.
+    // Checkpoint order; changing it requires a new dt-controls version. Version 2 appends the
+    // surface diffusion controls to version 1's DT_CONTROLS_V1 entries.
     const Control& c = param.control;
     return {static_cast<double>(c.has_PT), c.fixed_dt, c.dt_fraction,
             static_cast<double>(c.is_quasi_static), c.inertial_scaling,
             c.characteristic_speed, static_cast<double>(c.use_global_velocity_scaling),
             static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
             static_cast<double>(c.has_thermal_diffusion),
-            static_cast<double>(c.has_hydraulic_diffusion)};
+            static_cast<double>(c.has_hydraulic_diffusion),
+            static_cast<double>(c.surface_process_option), c.surface_diffusivity,
+            c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine};
+}
+
+// The largest diffusivity surface_process_option 1 and 102 apply to the top, whose explicit
+// update compute_dt bounds; 0 without them. In 2D the terrigenous and marine ratios scale it.
+double surface_diffusivity_max(const Param& param)
+{
+    const Control& c = param.control;
+    if (c.surface_process_option != 1 && c.surface_process_option != 102) return 0;
+#ifdef THREED
+    return c.surface_diffusivity;
+#else
+    return c.surface_diffusivity * std::max({1.0, c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine});
+#endif
 }
 
 double compute_dt(const Param& param, Variables& var,
@@ -1916,6 +1932,12 @@ double compute_dt(const Param& param, Variables& var,
     else
         max_vbc_val = param.control.characteristic_speed;
 
+    // surface_process_option 1 and 102 diffuse the top explicitly, as temperature is above
+    double dt_surface = std::numeric_limits<double>::max();
+    const double surface_diffusivity = surface_diffusivity_max(param);
+    if (surface_diffusivity > 0)
+        dt_surface = 0.5 * minl * minl / surface_diffusivity;
+
     double dt_advection = 0;
     double dt_elastic = 0;
     global_max_vem = std::max(global_max_vem, var.max_vbc_val);
@@ -1941,19 +1963,21 @@ double compute_dt(const Param& param, Variables& var,
 
     // Combine dt calculations and incorporate dt_hydro_diffusion
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_diffusion}) *
+                          dt_diffusion, dt_hydro_diffusion, dt_surface}) *
                 param.control.dt_fraction;
     // double dt = std::min({dt_elastic, dt_maxwell, dt_advection, dt_diffusion}) * param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << " sec\n";
+                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << " "
+                  << dt_surface << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << "\n";
+                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_surface << "\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
         die(EXIT_RUNTIME_NAN);

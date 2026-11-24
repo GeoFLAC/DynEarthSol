@@ -501,7 +501,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         bin.write_aux_array(vbc, "boundary condition controls", vbc.size());
     }
     const double_vec controls = dt_controls(param);
-    bin.write_scalar(1, "dt controls version");
+    bin.write_scalar(2, "dt controls version");
     bin.write_aux_array(controls, "dt controls", controls.size());
     const MonitorCheckpoint monitor = monitor_checkpoint(param, var);
     if (!monitor.positions.empty()) {
