@@ -358,7 +358,13 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
         }
 
         edvacc[i] -= dv_apply;
-        mcoord[NDIMS-1] -= edh * marker_dh_applied_ratio;
+        if (param.mesh.geometry_option == 0)
+            mcoord[NDIMS-1] -= edh * marker_dh_applied_ratio;
+        else {  // below the surface along the radius
+            double up[NDIMS];
+            up_direction(param, mcoord, up);
+            for (int d=0; d<NDIMS; ++d) mcoord[d] -= edh * marker_dh_applied_ratio * up[d];
+        }
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
 
@@ -1719,12 +1725,23 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
     int_vec delete_marker;
     int nchange = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,coord0s,dhacc)
+    #pragma omp parallel for default(none) shared(param,var,coord0s,dhacc)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0;i<var.ntop_elems;i++) {
         ConstConnAccessor tnodes = (*var.connectivity)[(*var.top_elems)[i]];
         ConstArrayIndirectAccessor coord = var.coord->view_const(tnodes);
+
+        if (param.mesh.geometry_option != 0) {  // the nodes moved along the radius
+            for (int k=0; k<NODES_PER_ELEM; ++k) {
+                double x[NDIMS], up[NDIMS];
+                for (int d=0; d<NDIMS; ++d) x[d] = coord[k][d];
+                up_direction(param, x, up);
+                ArrayAccessor c0 = coord0s[i*NODES_PER_ELEM+k];
+                for (int d=0; d<NDIMS; ++d) c0[d] = x[d] - dhacc[tnodes[k]] * up[d];
+            }
+            continue;
+        }
 
         ArrayAccessor c00 = coord0s[i*NODES_PER_ELEM];
         ArrayAccessor c01 = coord0s[i*NODES_PER_ELEM+1];

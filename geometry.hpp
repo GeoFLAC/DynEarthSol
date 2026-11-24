@@ -53,9 +53,13 @@ inline double along_surface(double radius, double mid, const double *x)
 #pragma acc routine seq
 inline double along_surface(const Param &param, ConstArrayAccessor x)
 {
+#ifdef THREED
+    return x[0];  // a 3D surface is not ordered along a line
+#else
     double c[NDIMS];
     for (int d=0; d<NDIMS; ++d) c[d] = x[d];
     return along_surface(top_radius(param), middle_angle(param), c);
+#endif
 }
 
 // Unit vector against gravity at x.

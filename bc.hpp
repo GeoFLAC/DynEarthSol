@@ -41,7 +41,7 @@ void correct_surface_element(const Variables& var, double_vec& volume, double_ve
 // apply_surface_dh(), which moves the top nodes and accumulates.
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord);
-void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
+void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, double_vec& volume_n, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \

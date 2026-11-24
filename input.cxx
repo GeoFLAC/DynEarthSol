@@ -534,7 +534,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.surface_process_option", opt::value<int>(&p.control.surface_process_option)->default_value(0),
          "What kind of surface processes? 0: no surface processes. "
-         "1: using simple diffusion to modify surface topography. "
+         "1: using simple diffusion to modify surface topography (in a 2D sector, mesh.geometry_option "
+         "1, along the arc and the radius). "
          "2: using simple deposition. "
          "11: using GoSPL landscape evolution model. "
          "101: custom function. "
@@ -2509,6 +2510,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.mesh.remeshing_option == 12 && span >= 360)
             die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 12 restores the n0 wall, which a full "
                 "annulus does not have.");
+        if (p.control.surface_process_option != 0 && span >= 360)
+            die(EXIT_CONFIG_VALUE, "control.surface_process_option diffuses between the two ends of "
+                "the surface, which a full annulus does not have.");
 #endif
         if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
             p.mesh.meshing_option != 91)
@@ -2519,7 +2523,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // These still read "up" as +z or the box's walls and bottom plane. Refuse them rather
         // than run them in the wrong frame.
         struct { bool used; const char *what; } const box_only[] = {
+#ifdef THREED
             {p.control.surface_process_option != 0, "control.surface_process_option != 0"},
+#else
+            {p.control.surface_process_option != 0 && p.control.surface_process_option != 1,
+             "control.surface_process_option other than 0 or 1"},
+#endif
             // The others flatten the bottom or restore box walls (remesh() keeps the sector in
             // 2D with MMG).
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 12,

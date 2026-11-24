@@ -43,6 +43,7 @@
 #include "parameters.hpp"
 #include "sortindex.hpp"
 #include "utils.hpp"
+#include "geometry.hpp"
 #include "mesh.hpp"
 #include "mmg_utils.hpp"
 #include "markerset.hpp"
@@ -3485,22 +3486,17 @@ static void create_support_surf(SurfaceInfo& surfinfo, int ntop, size_t etop)
 }
 
 
-void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
+// The top nodes in their order along the surface (along_surface).
+static int_vec ordered_top_nodes(const Param& param, const Variables& var)
 {
-
-    const size_t etop = var.bfacets[iboundz1]->size();
-    const size_t ntop = var.bnodes[iboundz1]->size();
-
-    const int top_bdry = iboundz1;
-    const int_vec& top_tmp = *var.bnodes[top_bdry];
+    const int_vec& top_tmp = *var.bnodes[iboundz1];
+    const size_t ntop = top_tmp.size();
     int_vec top_ind(ntop,0);
     int_vec top_nodes(ntop,0);
     double_vec top_x(ntop,0.);
 
-    surfinfo.ntop = ntop;
-    surfinfo.etop = etop;
     for (size_t i=0;i<ntop;i++)
-        top_x[i] = (*var.coord)[top_tmp[i]][0];
+        top_x[i] = along_surface(param, (*var.coord)[top_tmp[i]]);
 
     for (size_t i=0;i<ntop;i++)
         top_ind[i] = i;
@@ -3511,8 +3507,20 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
     );
     for (size_t i=0;i<ntop;i++)
         top_nodes[i] = top_tmp[top_ind[i]];
+    return top_nodes;
+}
+
+
+void update_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo)
+{
+
+    const size_t etop = var.bfacets[iboundz1]->size();
+    const size_t ntop = var.bnodes[iboundz1]->size();
+
+    surfinfo.ntop = ntop;
+    surfinfo.etop = etop;
     delete surfinfo.top_nodes;
-    surfinfo.top_nodes =  new int_vec(top_nodes.begin(),top_nodes.end());
+    surfinfo.top_nodes = new int_vec(ordered_top_nodes(param, var));
 
     delete surfinfo.dh;
     surfinfo.dh = new double_vec(ntop,0.);
@@ -3585,26 +3593,7 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     const size_t etop = var.bfacets[iboundz1]->size();
     const size_t ntop = var.bnodes[iboundz1]->size();
 
-    const int top_bdry = iboundz1;
-    const int_vec& top_tmp = *var.bnodes[top_bdry];
-    int_vec top_ind(ntop,0);
-    int_vec top_nodes(ntop,0);
-
-    double_vec top_x(ntop,0.);
-
-    for (size_t i=0;i<ntop;i++)
-        top_x[i] = (*var.coord)[top_tmp[i]][0];
-
-    for (size_t i=0;i<ntop;i++)
-        top_ind[i] = i;
-    sort(top_ind.begin(), top_ind.end(),
-        [&](const int& a, const int& b) {
-            return (top_x[a] < top_x[b]);
-        }
-    );
-    for (size_t i=0;i<ntop;i++)
-        top_nodes[i] = top_tmp[top_ind[i]];
-    surfinfo.top_nodes =  new int_vec(top_nodes.begin(),top_nodes.end());
+    surfinfo.top_nodes = new int_vec(ordered_top_nodes(param, var));
 
     surfinfo.ntop = ntop;
     surfinfo.etop = etop;

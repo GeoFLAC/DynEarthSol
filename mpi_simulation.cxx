@@ -1253,7 +1253,7 @@ struct MpiSimulation::Impl {
                     var.tmp_result = terms;
                 }
                 share_surface_dh();
-                apply_surface_dh(var, *var.coord, var.surfinfo);
+                apply_surface_dh(param, var, *var.coord, var.surfinfo);
                 allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;

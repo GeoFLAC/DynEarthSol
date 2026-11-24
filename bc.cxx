@@ -1303,7 +1303,7 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 namespace {
 
-    void simple_diffusion(const Variables& var)
+    void simple_diffusion(const Param& param, const Variables& var)
     {
 #ifdef NPROF_DETAIL
         nvtxRangePush(__FUNCTION__);
@@ -1313,7 +1313,7 @@ namespace {
          */
 
 #ifndef ACC
-        #pragma omp parallel default(none) shared(var,NODE_OF_FACET)
+        #pragma omp parallel default(none) shared(param,var,NODE_OF_FACET)
 #endif
         {
             const array_t& coord = *var.coord;
@@ -1427,11 +1427,17 @@ namespace {
                 int n0 = top_nodes[i];
                 int n1 = top_nodes[i+1];
 
-                double dx = std::fabs(coord[n1][0] - coord[n0][0]);
+                // the run and the rise (x and z in a box; in a sector, the arc at the segment's
+                // mean radius and the change in elevation)
+                const double z0 = elevation(param, coord[n0]), z1 = elevation(param, coord[n1]);
+                double dx = std::fabs(along_surface(param, coord[n1]) - along_surface(param, coord[n0]));
+                if (param.mesh.geometry_option != 0)
+                    dx *= 1 + 0.5 * (z0 + z1) / param.mesh.outer_radius;
                 (*var.etmp)[i] = dx;
 
-                (*var.tmp_result)[i][0] = -(coord[n1][1] - coord[n0][1]) / dx;
-                (*var.tmp_result)[i][1] = (coord[n1][1] - coord[n0][1]) / dx;
+                const double dz = z1 - z0;
+                (*var.tmp_result)[i][0] = -dz / dx;
+                (*var.tmp_result)[i][1] = dz / dx;
 #endif
             }
 
@@ -1479,6 +1485,17 @@ namespace {
                     total_dx[n] = (*var.etmp)[i-1] + (*var.etmp)[i];
                     total_slope[n] = (*var.tmp_result)[i-1][1] + (*var.tmp_result)[i][0];
                 }
+                if (param.mesh.geometry_option != 0) {
+                    // Moving n by dh along the radius changes the area by dh times half its
+                    // neighbours' distance across the radius at n, as total_dx is in a box: with
+                    // that width the changes add up to zero.
+                    const int a = top_nodes[i > 0 ? i-1 : i], b = top_nodes[i < ntop-1 ? i+1 : i];
+                    double x[NDIMS], up[NDIMS];
+                    for (int d=0; d<NDIMS; ++d) x[d] = coord[n][d];
+                    up_direction(param, x, up);
+                    total_dx[n] = std::fabs((coord[b][0] - coord[a][0]) * up[1] -
+                                            (coord[b][1] - coord[a][1]) * up[0]);
+                }
 #endif
             }
 
@@ -1493,9 +1510,10 @@ namespace {
     #ifdef THREED
                 dh[i] -= conv;
     #else
-                if ( coord[n][1] >  var.surfinfo.base_level && conv > 0.) {
+                const double z = elevation(param, coord[n]);
+                if ( z >  var.surfinfo.base_level && conv > 0.) {
                     dh[i] -= var.surfinfo.diff_ratio_terrig * conv;
-                } else if ( coord[n][1] <= var.surfinfo.base_level && conv < 0. ) {
+                } else if ( z <= var.surfinfo.base_level && conv < 0. ) {
                     dh[i] -= var.surfinfo.diff_ratio_marine * conv;
                 } else {
                     dh[i] -= conv;
@@ -2138,7 +2156,7 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         // no surface process
         break;
     case 1:
-        simple_diffusion(var);
+        simple_diffusion(param, var);
         break;
 #ifdef HAS_GOSPL_CPP_INTERFACE
     case 11:
@@ -2156,7 +2174,7 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
 #ifdef THREED
         die(EXIT_UNSUPPORTED_DIM, "3D deposition of sediment processes is not ready yet.");
 #else
-        simple_diffusion(var);
+        simple_diffusion(param, var);
         if (var.steps != 0) {
             terrigenous_deposition(param, var);
             if (param.control.hemipelagic_sedimentation_rate > 0. || param.control.pelagic_sedimentation_rate > 0.)
@@ -2170,10 +2188,10 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
     }
 }
 
-void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
 {
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var, coord)
+    #pragma omp parallel default(none) shared(param, var, coord)
 #endif
     {
         // go through all surface nodes and abject all surface node by dh
@@ -2186,7 +2204,14 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
             // update coordinate via dh
             // update dhacc for marker correction
             int nt = (*var.surfinfo.top_nodes)[i];
-            coord[nt][NDIMS-1] += (*var.surfinfo.dh)[i];
+            if (param.mesh.geometry_option == 0)
+                coord[nt][NDIMS-1] += (*var.surfinfo.dh)[i];
+            else {  // dh is along the radius
+                double x[NDIMS], up[NDIMS];
+                for (int d=0; d<NDIMS; ++d) x[d] = coord[nt][d];
+                up_direction(param, x, up);
+                for (int d=0; d<NDIMS; ++d) coord[nt][d] += (*var.surfinfo.dh)[i] * up[d];
+            }
             (*var.surfinfo.dhacc)[nt] += (*var.surfinfo.dh)[i];
         }
 
@@ -2242,7 +2267,7 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
 {
     compute_surface_dh(param, var, coord);
-    apply_surface_dh(var, coord, surfinfo);
+    apply_surface_dh(param, var, coord, surfinfo);
 }
 
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \

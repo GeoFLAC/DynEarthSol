@@ -5155,7 +5155,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     create_top_elems(var);
 
-    update_surface_info(var, var.surfinfo);
+    update_surface_info(param, var, var.surfinfo);
 
     {
         SurfaceTopo topo_new;

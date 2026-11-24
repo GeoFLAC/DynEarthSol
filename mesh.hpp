@@ -14,7 +14,7 @@ void create_surface_connectivity(Variables& var);
 int_vec top_facet_ids(const Variables& var);
 void create_top_elems(Variables& var);
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
-void update_surface_info(const Variables& var, SurfaceInfo& surfinfo);
+void update_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
 // From surfinfo.top_nodes, ntop and var.connectivity_surface: the top-node numbering, each
 // top facet's element and top nodes, and each top node's facets. The caller allocates
 // surfinfo.top_facet_elems and elem_and_nodes for the top facets.
