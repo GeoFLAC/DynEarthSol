@@ -286,7 +286,8 @@ static void declare_parameters(opt::Registry &cfg,
          "nodes left outside, other boundaries are intact. For a wall pushed over a fixed bottom "
          "with its push tapered toward it (vbc_x0 = 3 with bottom_shear_zone_thickness), whose "
          "foot lags its top. 2D only on an unstructured mesh (meshing_elem_shape = 0); a uniform "
-         "mesh treats it as 0.\n"
+         "mesh treats it as 0. In a sector (mesh.geometry_option 1) the n0 wall is made radial "
+         "through its top corner instead.\n"
          "13: move all bottom and side-wall nodes (left/right; also front/back in 3D) to initial "
          "dimensions, and give material entering through a side wall the structure recorded at that "
          "wall (its side profile). A wall receives while its nodes drift inward between remeshes (by "
@@ -2503,6 +2504,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (!(span > 0 && span <= 360))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
                 "mesh.angle_min <= 360.");
+        if (p.mesh.remeshing_option == 12 && span >= 360)
+            die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 12 restores the n0 wall, which a full "
+                "annulus does not have.");
 #endif
         if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
             p.mesh.meshing_option != 91)
@@ -2514,6 +2518,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // than run them in the wrong frame.
         struct { bool used; const char *what; } const box_only[] = {
             {p.control.surface_process_option != 0, "control.surface_process_option != 0"},
+            // The others flatten the bottom or restore box walls (remesh() keeps the sector in
+            // 2D with MMG).
+            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 12,
+             "mesh.remeshing_option other than 0 or 12"},
             {p.bc.has_winkler_foundation, "bc.has_winkler_foundation"},
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},

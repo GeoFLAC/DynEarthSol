@@ -220,6 +220,68 @@ double flatten_x0_corner(const uint_vec &old_bcflag, double *qcoord,
     return plane;
 }
 
+// The lines of a 2D sector (mesh.geometry_option 1) that collapse_outside_nodes tests: the side
+// walls n0 and n1, half lines from the origin, by their outward unit normals; the angle the sector
+// leaves open (gap, radians; 0 for a full annulus, which has no walls); and the bottom arc.
+struct SectorLines {
+    double n0[NDIMS], n1[NDIMS];
+    double gap;
+    double bottom_radius;
+};
+
+#ifndef THREED
+// Whether p is past, or within min_dist of, a radial wall of a 2D sector: the half line from the
+// origin normal to n, its outward unit normal, along sense (n turned a quarter, clockwise for n0,
+// +1, and counterclockwise for n1, -1). The angle from the wall into the sector is taken with its
+// cut in the middle of the gap, so a sector wider than 180 degrees keeps the part of itself past
+// the wall's whole line, behind the origin.
+bool near_radial_wall(const double n[NDIMS], int sense, double gap, const double *p, double min_dist)
+{
+    const double inward = -(n[0]*p[0] + n[1]*p[1]);   // distance from the wall's line, inward
+    double angle = std::atan2(inward, sense * (n[1]*p[0] - n[0]*p[1]));
+    if (angle < -gap / 2) angle += 2 * M_PI;
+    return angle < M_PI / 2 && inward < min_dist;
+}
+
+// remeshing_option 12 in a sector: make the n0 wall radial again through its top corner (n0 and
+// top), as flatten_x0_corner makes the x0 wall vertical. normal holds n0's outward normal and
+// returns that of the new wall. Nodes left outside, within min_dist of the new wall or past it,
+// are marked as flatten_x0 marks them; gap is the angle the sector leaves open.
+void flatten_n0_corner(const uint_vec &old_bcflag, double *qcoord, double gap,
+                       int_vec &points_to_delete, double min_dist, double *normal)
+{
+    int corner = -1;
+    for (std::size_t i=0; i<old_bcflag.size(); ++i)
+        if ((old_bcflag[i] & BOUNDN0) && (old_bcflag[i] & BOUNDZ1)) {
+            corner = i;
+            break;
+        }
+    if (corner < 0)
+        die(EXIT_INTERNAL_ASSERT, "flatten_n0_corner: the n0 wall has no top-corner node");
+    const double *c = qcoord + corner*NDIMS;
+    const double r = std::sqrt(c[0]*c[0] + c[1]*c[1]);
+    double m[NDIMS] = {c[1] / r, -c[0] / r};   // normal to the radius through the corner
+    if (m[0]*normal[0] + m[1]*normal[1] < 0) {
+        m[0] = -m[0];
+        m[1] = -m[1];
+    }
+    normal[0] = m[0];
+    normal[1] = m[1];
+    std::cout << "      [flatten] n0 wall restored to radial at "
+              << std::atan2(c[0], c[1]) * 180 / M_PI << " degrees.\n";
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        double *p = qcoord + i*NDIMS;
+        const double d = m[0]*p[0] + m[1]*p[1];
+        if (old_bcflag[i] & BOUNDN0) {
+            p[0] -= d * m[0];
+            p[1] -= d * m[1];
+        }
+        else if (near_radial_wall(m, 1, gap, p, min_dist))
+            points_to_delete.push_back(i);
+    }
+}
+#endif
+
 void flatten_y1(const uint_vec &old_bcflag, double *qcoord,
                 double side, int_vec &points_to_delete, double min_dist)
 {
@@ -2823,6 +2885,7 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
                             const int *conn, const int *segment, const int *segflag,
                             const double_vec &metric,
                             double zlen, double xlen, double ylen, double min_dist, double x0plane,
+                            const SectorLines *sector,
                             double_vec &ncoord, int_vec &nconn,
                             int_vec &nsegment, int_vec &nsegflag, double_vec &nmetric,
                             int_vec &new_to_old_node, int_vec &new_to_old_elem,
@@ -2832,6 +2895,15 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
     auto planes_near = [&](int s) {
         const double *p = coord + s*NDIMS;
         uint c = 0;
+#ifndef THREED
+        if (sector) {   // its side walls from the origin and its bottom arc
+            const SectorLines &l = *sector;
+            if (l.gap > 0 && near_radial_wall(l.n0, 1, l.gap, p, min_dist)) c |= BOUNDN0;
+            if (l.gap > 0 && near_radial_wall(l.n1, -1, l.gap, p, min_dist)) c |= BOUNDN1;
+            if (std::sqrt(p[0]*p[0] + p[1]*p[1]) < l.bottom_radius + min_dist) c |= BOUNDZ0;
+            return c;
+        }
+#endif
         if (p[0]       <  x0plane + min_dist) c |= BOUNDX0;
         if (p[0]       >  xlen - min_dist) c |= BOUNDX1;
 #ifdef THREED
@@ -3181,7 +3253,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
         int cn = 0, ce = 0, cs = 0;
         collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
                                qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
-                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane,
+                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, nullptr,
                                c_coord, c_conn, c_seg, c_segflag, c_metric,
                                c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
         mnode = cn; melem = ce; mseg = cs;
@@ -3361,6 +3433,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
 
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
+    SectorLines sector_lines;          // mesh.geometry_option 1
+    const SectorLines *sector = nullptr;
 
     /* choosing which way to remesh the boundary */
     switch (param.mesh.remeshing_option) {
@@ -3372,7 +3446,19 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                        points_to_delete, floors);
         break;
     case 12:
-        x0plane = flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
+        if (param.mesh.geometry_option == 1) {
+            for (int d=0; d<NDIMS; ++d) {
+                sector_lines.n0[d] = (*var.bnormals)[iboundn0][d];
+                sector_lines.n1[d] = (*var.bnormals)[iboundn1][d];
+            }
+            sector_lines.gap = 2 * M_PI - (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
+            sector_lines.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+            flatten_n0_corner(old_bcflag, qcoord, sector_lines.gap, points_to_delete, min_dist,
+                              sector_lines.n0);
+            sector = &sector_lines;
+        }
+        else
+            x0plane = flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
         break;
     case 13:
         // restore the bottom AND both side walls to their initial planes
@@ -3416,7 +3502,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         int cn = 0, ce = 0, cs = 0;
         collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
                                qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
-                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane,
+                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, sector,
                                c_coord, c_conn, c_seg, c_segflag, c_metric,
                                c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
         mnode = cn; melem = ce; mseg = cs;
@@ -3602,6 +3688,10 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     *var.connectivity = std::move(new_connectivity);
     *var.segment = std::move(new_segment);
     *var.segflag = std::move(new_segflag);
+    // A sector's n0 wall now lies on the radius through its top corner; remesh() rebuilds the
+    // boundary edges from this normal.
+    if (sector)
+        for (int d=0; d<NDIMS; ++d) (*var.bnormals)[iboundn0][d] = sector_lines.n0[d];
 }
 #endif  // end of if THREED
 
@@ -4780,14 +4870,16 @@ struct OldMesh {
 
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
-    // Remeshing flattens the bottom onto z = -zlength and restores box walls; it would
-    // flatten a curved boundary.
+#ifdef THREED
+    // Only the 2D remesher keeps a sector's boundaries (remeshing_option 0 and 12, which
+    // validate_parameters allows): the 3D one restores box walls.
     if (param.mesh.geometry_option != 0) {
         std::cerr << "Error: the mesh needs remeshing at step " << var.steps << " (reason "
-                  << bad_quality << "), which mesh.geometry_option = 1 does not support yet. "
+                  << bad_quality << "), which mesh.geometry_option = 1 supports only in 2D. "
                   << "Lower mesh.min_quality or shorten the run.\n";
         die(EXIT_MESH_QUALITY);
     }
+#endif
 
 #ifdef USEMPI
     // The time of the whole op, the gather to rank zero and the repartitioning
@@ -4999,6 +5091,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         for (int i=0; i<nbdrytypes; ++i)
             var.bfacets[i]->clear();
         create_boundary_facets(var);
+        // A sector's n0 wall may have turned (remeshing_option 12); the edges follow its normal.
+        if (param.mesh.geometry_option == 1)
+            create_boundary_edges(param, var, var.edge_vec, var.edge_slot);
 
 #ifndef THREED
         // before the field/marker remap (see relocate_wall_division_nodes)
