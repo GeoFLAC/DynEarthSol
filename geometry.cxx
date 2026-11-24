@@ -936,7 +936,11 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // every build.
     // ----------------------------------------------------------------
     rchunk = top_radius(param);
+    lonlat = (rchunk > 0 && param.mesh.chunk_option == 0);
     if (rchunk > 0) chunk_frame(param.mesh, cen, xax, yax);
+    lonc = 0.5 * (param.mesh.lon_min + param.mesh.lon_max) * DEG2RAD;
+    latc = 0.5 * (param.mesh.lat_min + param.mesh.lat_max) * DEG2RAD;
+    coslatc = std::cos(latc);
     const int_vec& top = *var.bnodes[iboundz1];
     if (top.size() < 3) return;
     const std::vector< std::pair<int,int> >& facets = *var.bfacets[iboundz1];
@@ -1062,8 +1066,14 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     double_vec cmi((size_t)M * M);
     double_vec T((size_t)M * M, 0.0), A((size_t)M * M, 0.0);
     heff.assign((size_t)M * M * ND, 0.0);
+    // the members the lon/lat rows read, as locals (see the 2-D branch on default(none))
+    const bool rows = lonlat;
+    const double y0 = y0g, Lx = Lg, Ly = Lyg, r = rchunk, lat0 = latc, cl = coslatc;
+    // lon/lat rows: the first inverse pass of every depth at once, UA[(l*M + m)*M + j]
+    double_vec UA(rows ? (size_t)ND * M * M : 0);
+    const double dm = dmax;
     #pragma omp parallel default(none) \
-        shared(cmi, T, A, M) firstprivate(ND, pn)
+        shared(cmi, T, A, UA, M) firstprivate(ND, pn, rows, y0, Lx, Ly, r, lat0, cl, dm)
     {
         #pragma omp for
         for (int m = 0; m < M; ++m) {
@@ -1092,6 +1102,34 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
                 A[(size_t)m * M + n] = 2.0 * s / (M - 1);
             }
         }
+        if (rows) {
+            // A lon/lat chunk: in latitude row j the east-west wave number is km / sj,
+            // sj = cos(lat_j) / cos(latc) its east-west scale against the grid's, so the
+            // first inverse pass differs by row. It is done for every depth at once: at
+            // d_l = dmax (l/(ND-1))^2 a mode's decay e^{-k d_l} follows e_{l+1} = e_l q_l,
+            // q_l = q_{l-1} rr^2, q_0 = rr = e^{-k dmax/(ND-1)^2}, one exp per mode and row.
+            #pragma omp for
+            for (int j = 0; j < M; ++j) {
+                const double sj = std::cos(lat0 + (y0 + j * Ly / (M - 1)) / r) / cl;
+                for (int m = 0; m < M; ++m) {
+                    const double km = M_PI * m / Lx / sj;
+                    const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
+                    for (int n = 0; n < M; ++n) {
+                        const double kn = M_PI * n / Ly;
+                        const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
+                        const double c = wm * wn * A[(size_t)m * M + n] * cmi[(size_t)n * M + j];
+                        const double rr = std::exp(-std::sqrt(km*km + kn*kn) * dm
+                                                   / ((ND - 1.0) * (ND - 1.0)));
+                        double e = c, q = rr;
+                        for (int l = 0; l < ND && e != 0.0; ++l) {
+                            UA[((size_t)l * M + m) * M + j] += e;
+                            e *= q;
+                            q *= rr * rr;
+                        }
+                    }
+                }
+            }
+        }
         // The depths share nothing once A is built, so each is done start to finish
         // by one thread -- hence a B/U scratch pair per thread, declared here and
         // built once on entry. dynamic: the pass over n skips modes that have already
@@ -1101,27 +1139,32 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         for (int l = 0; l < ND; ++l) {
             const double u = double(l) / (ND - 1);
             const double d = dmax * u * u;
-            for (int m = 0; m < M; ++m) {
-                for (int n = 0; n < M; ++n) {
-                    const double km = M_PI * m / Lg, kn = M_PI * n / Lyg;
-                    const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
-                    const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
-                    B[(size_t)m * M + n] = wm * wn * A[(size_t)m * M + n]
-                                         * std::exp(-std::sqrt(km*km + kn*kn) * d);
-                }
-            }
             // inverse, pass over n: U[m][j] = sum_n B[m][n] cos(pn n j)
-            for (int m = 0; m < M; ++m) {
-                for (int j = 0; j < M; ++j) {
-                    double s = 0.0;
+            if (!rows) {
+                for (int m = 0; m < M; ++m) {
                     for (int n = 0; n < M; ++n) {
-                        const double b = B[(size_t)m * M + n];
-                        if (std::abs(b) < 1e-30) continue;   // mode fully decayed at this depth
-                        s += b * cmi[(size_t)n * M + j];
+                        const double km = M_PI * m / Lg, kn = M_PI * n / Lyg;
+                        const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
+                        const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
+                        B[(size_t)m * M + n] = wm * wn * A[(size_t)m * M + n]
+                                             * std::exp(-std::sqrt(km*km + kn*kn) * d);
                     }
-                    U[(size_t)m * M + j] = s;
+                }
+                for (int m = 0; m < M; ++m) {
+                    for (int j = 0; j < M; ++j) {
+                        double s = 0.0;
+                        for (int n = 0; n < M; ++n) {
+                            const double b = B[(size_t)m * M + n];
+                            if (std::abs(b) < 1e-30) continue;   // mode fully decayed at this depth
+                            s += b * cmi[(size_t)n * M + j];
+                        }
+                        U[(size_t)m * M + j] = s;
+                    }
                 }
             }
+            else
+                std::copy(UA.begin() + (size_t)l * M * M, UA.begin() + (size_t)(l + 1) * M * M,
+                          U.begin());   // the rows' pass, above
             // inverse, pass over m into the table
             for (int gi = 0; gi < M; ++gi) {
                 for (int gj = 0; gj < M; ++gj) {

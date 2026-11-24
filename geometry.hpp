@@ -161,15 +161,29 @@ struct SurfaceTopo {
     int mgy = 0;
     double y0g = 0.0, Lyg = 0.0;
     double_vec gh;                // 3-D: rasterized surface elevation grid [i*mgy + j]
-    // The 3-D grid is on (u, v) and its heights are elevation(rchunk, p): in a box u = x and v = y;
-    // in a chunk (geometry_option 1) u and v are gnomonic coordinates on the tangent plane at
-    // the chunk's centre cen, along its axes xax and yax, scaled to distances at the outer radius.
+    // The 3-D grid is on (u, v) and its heights are elevation(rchunk, p): in a box u = x and v = y.
+    // In a chunk (geometry_option 1) u and v are one-to-one over the whole chunk, scaled to
+    // distances at the outer radius: in a great-circle chunk (chunk_option 1, half-widths below
+    // 90 degrees) the gnomonic coordinates on the tangent plane at its centre cen, along its axes
+    // xax and yax; in a lon/lat chunk, which can span up to 360 degrees of longitude, the
+    // longitude and latitude from its middle ones (lonc, latc), the longitude scaled by
+    // cos(latc) so that both are distances at its middle latitude. The attenuation table takes
+    // them for distances, and in a lon/lat chunk divides the east-west wave numbers in each
+    // latitude row by cos(lat) / cos(latc), the row's true east-west scale.
     double rchunk = 0;            // a chunk's outer radius; 0 in a box
+    bool lonlat = false;          // a lon/lat chunk
     double cen[3] = {0, 0, 0}, xax[3] = {0, 0, 0}, yax[3] = {0, 0, 0};
+    double lonc = 0, latc = 0, coslatc = 1;
     #pragma acc routine seq
     void uv(const double* p, double &u, double &v) const
     {
         if (rchunk == 0) { u = p[0]; v = p[1]; return; }
+        if (lonlat) {
+            const double r = std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]);
+            u = rchunk * coslatc * std::remainder(std::atan2(p[1], p[0]) - lonc, 2 * M_PI);
+            v = rchunk * (std::asin(p[2] / r) - latc);
+            return;
+        }
         const double d = p[0]*cen[0] + p[1]*cen[1] + p[2]*cen[2];
         u = rchunk * (p[0]*xax[0] + p[1]*xax[1] + p[2]*xax[2]) / d;
         v = rchunk * (p[0]*yax[0] + p[1]*yax[1] + p[2]*yax[2]) / d;
