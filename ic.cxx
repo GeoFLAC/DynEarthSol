@@ -560,6 +560,10 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
     const double half_arc = 0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD *
                             param.mesh.outer_radius;
     const double xlength = sector ? 2 * half_arc : param.mesh.xlength;
+    // A full annulus has no ends: a zone across angle_min also covers the points one
+    // circumference along, so each point is tried there too and takes the largest value, that of
+    // its nearest image for a Gaussian zone.
+    const int nimage = is_full_annulus(param.mesh) ? 1 : 0;
 
     Zone *weakzone;
     Value *weakvalue;
@@ -712,8 +716,20 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
             center[0] = x;
         }
 
-        if (weakzone->contains(center))
-            plstrain[e] = param.ic.weakzone_plstrain * weakvalue->contains(center);
+        bool in_zone = false;
+        double value = 0;
+        for (int k=-nimage; k<=nimage; ++k) {
+            double p[NDIMS];
+            for (int d=0; d<NDIMS; ++d) p[d] = center[d];
+            p[0] += k * xlength;
+            if (weakzone->contains(p)) {
+                const double v = weakvalue->contains(p);
+                if (!in_zone || v > value) value = v;
+                in_zone = true;
+            }
+        }
+        if (in_zone)
+            plstrain[e] = param.ic.weakzone_plstrain * value;
     }
 
     delete weakzone;

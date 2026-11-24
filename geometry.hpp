@@ -35,6 +35,17 @@ inline double elevation(const Param &param, ConstArrayAccessor x)
     return elevation(top_radius(param), c);
 }
 
+// A 2D geometry_option 1 domain that closes on itself: it has no side walls, and its top
+// surface runs on past angle_min.
+inline bool is_full_annulus(const Mesh &mesh)
+{
+#ifdef THREED
+    return false;   // angle_min and angle_max are 2D only
+#else
+    return mesh.geometry_option == 1 && mesh.angle_max - mesh.angle_min >= 360;
+#endif
+}
+
 // Where x lies along a 2D top surface, which orders it: x[0] in a box; with geometry_option 1,
 // the arc length at mesh.outer_radius from the middle angle mid (radians from +z toward +x) of
 // the sector, positive toward angle_max. A full annulus is cut at angle_min.
@@ -113,6 +124,7 @@ struct SurfaceTopo {
     bool on = false;
     bool atten = false;           // attenuation table below is filled
     double_vec x, z;              // 2-D: the top nodes' along_surface() and elevation(), in order
+                                  // (a full annulus repeats each end beyond the other)
     double radius = 0, mid_angle = 0;  // 2-D: for along_surface(); radius 0 in a box and 3-D
     // h_eff table: 2-D on (x_i, d_j) [i*ndg + j]; 3-D on (x_i, y_j, d_l)
     // [(i*mgy + j)*ndg + l]. x, y uniform; depth sqrt-spaced d = dmax*(l/(ndg-1))^2

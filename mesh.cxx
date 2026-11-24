@@ -2039,12 +2039,6 @@ void new_mesh_uniform_resolution(const Param& param, Variables& var)
 
 
 #ifndef THREED
-static bool is_full_annulus(const Mesh &mesh)
-{
-    return mesh.geometry_option == 1 && mesh.angle_max - mesh.angle_min >= 360;
-}
-
-
 // mesh.geometry_option 1, meshing_option 1 (2D): the annulus centred at the origin of the
 // x-z plane, or its sector from mesh.angle_min to mesh.angle_max (degrees from +z toward
 // +x), with boundary nodes about mesh.resolution apart. The outer arc is BOUNDZ1 and the

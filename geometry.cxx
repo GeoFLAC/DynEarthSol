@@ -776,6 +776,16 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         x[i] = along_surface(param, (*var.coord)[n]);
         z[i] = elevation(param, (*var.coord)[n]);
     }
+    // A full annulus has no ends: past either end of the profile lies the other end, one
+    // circumference away, so each end also gets that node and the profile runs on across
+    // angle_min.
+    if (is_full_annulus(param.mesh)) {
+        const double period = 2 * M_PI * radius;
+        x.insert(x.begin(), x.back() - period);
+        z.insert(z.begin(), z.back());
+        x.push_back(x[1] + period);
+        z.push_back(z[1]);
+    }
     on = true;
 
     if (elev_only) return;
