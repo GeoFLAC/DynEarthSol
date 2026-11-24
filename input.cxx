@@ -666,7 +666,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
         ("bc.has_elastic_foundation", opt::value<bool>(&p.bc.has_elastic_foundation)->default_value(false),
-         "Using elastic foundation for the bottom boundary?")
+         "Using elastic foundation for the bottom boundary? It pulls each bottom node back by its "
+         "vertical displacement, along the radius with mesh.geometry_option 1.")
         ("bc.elastic_foundation_constant", opt::value<double>(&p.bc.elastic_foundation_constant)->default_value(1e11),
          "Elastic constant for elastic foundation.")
 

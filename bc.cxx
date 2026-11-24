@@ -1188,10 +1188,20 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     #pragma acc wait
 
     if (param.bc.has_elastic_foundation) {
-        /* A restoration force on the bottom nodes proportional to total vertical displacement */
+        /* A restoration force on the bottom nodes proportional to total vertical displacement:
+         * in a sector the change of radius, along the radius, so a tangential move adds none */
         for (auto i=var.bnodes[iboundz0]->begin(); i<var.bnodes[iboundz0]->end(); ++i) {
             int n = *i;
-            force[n][NDIMS-1] -= param.bc.elastic_foundation_constant * ((*var.coord)[n][NDIMS-1] - (*var.coord0)[n][NDIMS-1]);
+            double x[NDIMS], x0[NDIMS], up[NDIMS];
+            for (int d=0; d<NDIMS; ++d) {
+                x[d] = (*var.coord)[n][d];
+                x0[d] = (*var.coord0)[n][d];
+            }
+            up_direction(param, x, up);
+            const double u = (param.mesh.geometry_option == 0) ? x[NDIMS-1] - x0[NDIMS-1] :
+                             elevation(param, x) - elevation(param, x0);
+            for (int d=0; d<NDIMS; ++d)
+                force[n][d] -= param.bc.elastic_foundation_constant * u * up[d];
         }
     }
 #ifdef NPROF_DETAIL

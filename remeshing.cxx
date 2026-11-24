@@ -5259,15 +5259,23 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     if (param.mesh.remeshing_option==1 ||
         param.mesh.remeshing_option==13) {
-        /* Reset coord0 of the bottom nodes */
+        /* Reset coord0 of the bottom nodes: onto the bottom, along the radius in a sector */
         int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+        const double radius = top_radius(param);
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, nbot)
+        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(radius)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int i=0; i<nbot; ++i) {
             int n = (*var.bnodes[iboundz0])[i];
-            (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+            if (radius == 0)
+                (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+            else {
+                double r2 = 0;
+                for (int d=0; d<NDIMS; ++d) r2 += (*var.coord0)[n][d] * (*var.coord0)[n][d];
+                const double scale = (radius - param.mesh.zlength) / std::sqrt(r2);
+                for (int d=0; d<NDIMS; ++d) (*var.coord0)[n][d] *= scale;
+            }
             // Reest temperature of the bottom nodes to mantle temperature
             (*var.temperature)[n] = var.bottom_temperature;
         }
