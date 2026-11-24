@@ -2522,6 +2522,21 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.mesh.meshing_elem_shape != 0)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.meshing_elem_shape = 0.");
 
+        // A z side, and a side wall, holds or loads global components, which are not the radial
+        // and tangential ones on a curved boundary. Only "free" and "fixed at rest" mean the same
+        // there, whether given by codes or by letters: read them from the side table.
+        auto at_rest = [](const SideBC &s) {
+            for (int d=0; d<NDIMS; ++d)
+                if (s.type[d] != 'v' || s.value[d] != 0) return false;
+            return s.stress_axis < 0;
+        };
+        auto free_side = [](const SideBC &s) {
+            for (int d=0; d<NDIMS; ++d)
+                if (s.type[d] != 'f') return false;
+            return s.stress_axis < 0;
+        };
+        const SideBC *side = p.bc.side;
+
         // These still read "up" as +z or the box's walls and bottom plane. Refuse them rather
         // than run them in the wrong frame.
         struct { bool used; const char *what; } const box_only[] = {
@@ -2544,19 +2559,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.control.has_PT, "control.has_PT"},
             {p.ic.temperature_option > 2, "ic.temperature_option other than 0, 1 or 2"},
             {p.ic.mattype_option > 1, "ic.mattype_option other than 0 or 1"},
-            // z codes other than free (0) and fixed at rest (3 with value 0) set Cartesian
-            // components, which are not the radial/tangential ones on a curved boundary.
-            {p.bc.vbc_z0 != 0 && !(p.bc.vbc_z0 == 3 && p.bc.vbc_val_z0 == 0),
-             "bc.vbc_z0 other than 0, or 3 with bc.vbc_val_z0 = 0"},
-            {p.bc.vbc_z1 != 0 && !(p.bc.vbc_z1 == 3 && p.bc.vbc_val_z1 == 0),
-             "bc.vbc_z1 other than 0, or 3 with bc.vbc_val_z1 = 0"},
+            {!free_side(side[iboundz0]) && !at_rest(side[iboundz0]),
+             "bc.vbc_z0 or bc.stress_bc_z0 other than free or fixed at rest"},
+            {!free_side(side[iboundz1]) && !at_rest(side[iboundz1]),
+             "bc.vbc_z1 or bc.stress_bc_z1 other than free or fixed at rest"},
 #ifdef THREED
-            // The latitude walls are cones. Only "fixed at rest" means the same there as on a
-            // box side, and a free side would get the box's lithostatic support along z.
-            {!(p.bc.vbc_y0 == 3 && p.bc.vbc_val_y0 == 0),
-             "bc.vbc_y0 other than 3 with bc.vbc_val_y0 = 0 (the lat_min wall)"},
-            {!(p.bc.vbc_y1 == 3 && p.bc.vbc_val_y1 == 0),
-             "bc.vbc_y1 other than 3 with bc.vbc_val_y1 = 0 (the lat_max wall)"},
+            // The latitude walls are cones; free, one would take the box's lithostatic support.
+            {!at_rest(side[iboundy0]),
+             "bc.vbc_y0 or bc.stress_bc_y0 other than fixed at rest (the lat_min wall)"},
+            {!at_rest(side[iboundy1]),
+             "bc.vbc_y1 or bc.stress_bc_y1 other than fixed at rest (the lat_max wall)"},
 #endif
         };
         for (const auto &b : box_only)
