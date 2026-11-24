@@ -91,12 +91,11 @@ void read_world_file(const Param &param)
     }
 }
 
-// Where GWB places DES point x, p, and its depth. In a box p is x with its vertical coordinate
-// the height above the base, which GWB takes but only the depth places features. In a 2D sector,
-// with angle the angle from the angle_min side: in a spherical world p is the point at that angle
-// from the cross section's start and the radius, and the depth is from outer_radius; a cartesian
-// world's map is laid over the arc, as in a box, with the distance along the top surface for x.
-// In a 3D chunk p is x, in GWB's Cartesian frame for a spherical world, the only kind it takes.
+// Where GWB places DES point x, p, and its depth. In a box p is x, its vertical coordinate the
+// height above the base. In a 2D sector a spherical world takes the point at the same angle from
+// the cross section's start and the same radius, depth from outer_radius; a cartesian world's
+// map is laid over the arc, x the distance along the top surface. In a 3D chunk p is x, in GWB's
+// Cartesian frame of a spherical world, the only kind a chunk takes.
 void world_point(const Param &param, const double *x, double p[NDIMS], double &depth)
 {
     if (param.mesh.geometry_option == 0) {
@@ -179,9 +178,8 @@ void gwb_build(const Param &param)
     if (!world_spherical && param.mesh.geometry_option == 1)
         gwb_failed(param, "a 3D chunk (mesh.geometry_option 1) takes a spherical world.");
 #else
-    // GWB finds a 2D point's angle from the cross section's start with atan2, within 180
-    // degrees either way, so a point farther along a wider sector would fold back behind
-    // the start.
+    // GWB takes a 2D point's angle from the cross section's start with atan2, within 180
+    // degrees either way: a point farther along a wider sector would fold back behind the start.
     if (world_spherical && param.mesh.angle_max - param.mesh.angle_min > 180) {
         std::cerr << "Error: a spherical Geodynamic World Builder world takes a 2D sector of at "
                      "most 180 degrees; mesh.angle_min to angle_max spans "

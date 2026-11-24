@@ -387,9 +387,9 @@ void initial_stress_state(const Param &param, const Variables &var,
             stress[e][i] = -p;
             strain[e][i] = -p / ks / NDIMS;
         }
+        
 
-
-        old_mean_stress[e] = trace(stress[e])/NDIMS;
+        old_mean_stress[e] = trace(stress[e])/NDIMS; 
         if (param.mat.is_plane_strain)
             stressyy[e] = -p;
     }
@@ -560,9 +560,8 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
     const double half_arc = 0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD *
                             param.mesh.outer_radius;
     const double xlength = sector ? 2 * half_arc : param.mesh.xlength;
-    // A full annulus has no ends: a zone across angle_min also covers the points one
-    // circumference along, so each point is tried there too and takes the largest value, that of
-    // its nearest image for a Gaussian zone.
+    // A full annulus has no ends: each point is also tried one circumference along and takes the
+    // larger value, that of its nearest image for a Gaussian zone across angle_min.
     const int nimage = is_full_annulus(param.mesh) ? 1 : 0;
 
     Zone *weakzone;

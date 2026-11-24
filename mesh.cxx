@@ -2041,11 +2041,10 @@ void new_mesh_uniform_resolution(const Param& param, Variables& var)
 
 #ifndef THREED
 // mesh.geometry_option 1, meshing_option 1 (2D): the annulus centred at the origin of the
-// x-z plane, or its sector from mesh.angle_min to mesh.angle_max (degrees from +z toward
-// +x), with boundary nodes about mesh.resolution apart. The outer arc is BOUNDZ1 and the
-// inner arc BOUNDZ0; a sector's side walls at angle_min and angle_max are slant boundaries
-// n0 and n1, straight lines through the origin and so planar as create_boundary_normals
-// requires.
+// x-z plane, or its sector from mesh.angle_min to mesh.angle_max (degrees from +z toward +x),
+// boundary nodes about mesh.resolution apart. The outer arc is BOUNDZ1, the inner BOUNDZ0; a
+// sector's walls at angle_min and angle_max are n0 and n1, radial lines and so planar as
+// create_boundary_normals requires.
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
     const Mesh &m = param.mesh;
@@ -2114,17 +2113,11 @@ static void new_mesh_spherical(const Param& param, Variables& var)
 
 #else
 
-// mesh.geometry_option 1, meshing_option 1 (3D): the chunk between mesh.lon_min, lon_max,
-// lat_min and lat_max (degrees; z toward the north pole, x toward longitude 0), from radius
-// outer_radius - zlength to outer_radius. Its surface is the boundary of a longitude x
-// latitude x radius grid with nodes about mesh.resolution apart (along the widest parallel),
-// each grid quad split in two triangles; TetGen fills the inside. The outer sphere is
-// BOUNDZ1, the inner BOUNDZ0, the longitude walls (planes through the z axis, so planar as
-// create_boundary_normals requires) the slant boundaries n0 and n1, and the latitude walls
-// (cones) BOUNDY0 (south) and BOUNDY1 (north).
-// With mesh.chunk_option 1 the grid is in the angles a and b from the chunk's centre c along
-// its x and y axes, a point lying on c + tan(a) x + tan(b) y: its walls of constant a are n0
-// and n1, those of constant b n2 and n3, all planes through the centre of the Earth.
+// mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk whose surface is the
+// boundary of a longitude x latitude x radius grid, nodes about mesh.resolution apart along its
+// widest parallel. The outer sphere is BOUNDZ1, the inner BOUNDZ0, the longitude walls n0 and
+// n1 and the latitude walls (cones) BOUNDY0 and BOUNDY1. With mesh.chunk_option 1 the grid is in
+// angles a, b along the axes x, y at its centre c (points c + tan(a) x + tan(b) y): n0 to n3.
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
     const Mesh &m = param.mesh;

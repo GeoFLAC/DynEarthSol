@@ -137,15 +137,11 @@ struct SurfaceTopo {
     int mgy = 0;
     double y0g = 0.0, Lyg = 0.0;
     double_vec gh;                // 3-D: rasterized surface elevation grid [i*mgy + j]
-    // The 3-D grid is on (u, v) and its heights are elevation(rchunk, p): in a box u = x and v = y.
-    // In a chunk (geometry_option 1) u and v are one-to-one over the whole chunk, scaled to
-    // distances at the outer radius: in a great-circle chunk (chunk_option 1, half-widths below
-    // 90 degrees) the gnomonic coordinates on the tangent plane at its centre cen, along its axes
-    // xax and yax; in a lon/lat chunk, which can span up to 360 degrees of longitude, the
-    // longitude and latitude from its middle ones (lonc, latc), the longitude scaled by
-    // cos(latc) so that both are distances at its middle latitude. The attenuation table takes
-    // them for distances, and in a lon/lat chunk divides the east-west wave numbers in each
-    // latitude row by cos(lat) / cos(latc), the row's true east-west scale.
+    // The 3-D grid is on (u, v), its heights elevation(rchunk, p); in a box u = x and v = y. In a
+    // chunk both are distances at the outer radius: a great-circle chunk's gnomonic coordinates
+    // along xax and yax at its centre cen; a lon/lat chunk's longitude and latitude from lonc and
+    // latc, the longitude scaled by cos(latc), each latitude row's east-west wave numbers then
+    // divided by cos(lat) / cos(latc).
     double rchunk = 0;            // a chunk's outer radius; 0 in a box
     bool lonlat = false;          // a lon/lat chunk
     double cen[3] = {0, 0, 0}, xax[3] = {0, 0, 0}, yax[3] = {0, 0, 0};

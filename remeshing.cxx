@@ -3226,10 +3226,8 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
         const double *p = coord + (std::size_t)n * NDIMS;
         const double h = scalar[n];
         if (sector_side_walls(mesh)) {
-            // walls through the centre (radial lines in 2D, planes in a 3D chunk): h along a
-            // receiving wall, h*ratio along its normal u, M = I / h^2 + sum u u^T (1/(h ratio)^2 -
-            // 1/h^2); at the edge of two chunk walls, their normals made orthogonal first (two
-            // non-orthogonal terms can leave M indefinite)
+            // M = I / h^2 + sum u u^T (1/(h ratio)^2 - 1/h^2) over the receiving walls' normals u,
+            // made orthogonal first at a chunk edge (non-orthogonal terms can leave M indefinite)
             double u[2][NDIMS];
             int nu = 0;
             for (int t = 0; t < NSIDEWALL && nu < 2; ++t) {
@@ -4819,11 +4817,8 @@ void restore_side_fields(const Param &param, Variables &var,
             die(EXIT_INTERNAL_ASSERT, "restore_side_fields: receiving wall without nodes");
         const double ref_z = top_z - prof.top_rise;
 
-        // A node outside the old mesh; and on a sector's or chunk's wall (not aligned with the
-        // axes, where point location cannot tell a wall that moved in by microns from round-off)
-        // every node of a wall held moving in, which moved in everywhere but at a corner on a
-        // bottom held at rest, or on a 2D n0 tapered to 0 at the bottom over
-        // bc.bottom_shear_zone_thickness.
+        // Incoming: a node outside the old mesh, or any node of an oblique wall held moving in
+        // (location cannot tell microns from round-off) but a bottom corner held or tapered to 0.
         const bool held_in = sector && side_wall_vbc_is_inflow(param, t, var.time / YEAR2SEC);
         const uint wall_flag = held_in ? side_wall_flag(param.mesh, t) : 0;
         const SideBC &z0 = param.bc.side[iboundz0], &side = param.bc.side[iboundn0 + t];
@@ -4906,9 +4901,8 @@ void restore_side_fields(const Param &param, Variables &var,
             cw /= NODES_PER_ELEM;
             cs /= NODES_PER_ELEM;
             cz /= NODES_PER_ELEM;
-            // A box takes the strip within the deletion distance; a sector or chunk, only an
-            // element centred past where the old wall reached, mostly new material: one at a wall
-            // that moved in less than its size is mostly old rock, and keeps its strain.
+            // A box takes the strip within the deletion distance; a sector or chunk only elements
+            // centred past the old wall, mostly new material (old rock keeps its strain).
             const double etol = sector ? 0. : tol;
             const bool in_band = lower ? (cw <= old_in + etol) : (cw >= old_in - etol);
             if (!in_band) continue;

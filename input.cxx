@@ -1922,10 +1922,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #endif
 
 
-    // Defaults that act along z or on a box are off with mesh.geometry_option = 1 unless the
-    // cfg asks for them: the spherical checks below refuse water loading and weak zones they
-    // cannot place, and the Winkler foundation, which frees the bottom, is used only when asked
-    // for. This has to precede the Winkler block, which would reset bc.vbc_z0.
+    // With mesh.geometry_option = 1, defaults that act along z or on a box are off unless the
+    // cfg sets them. This precedes the Winkler block, which would reset bc.vbc_z0.
     if (p.mesh.geometry_option != 0) {
         if (p.bc.has_winkler_foundation && vm.defaulted("bc.has_winkler_foundation")) {
             p.bc.has_winkler_foundation = 0;
@@ -2551,7 +2549,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     "<= 90.");
         }
         else if (p.mesh.chunk_option == 0) {
-            // A chunk only: the full shell and a chunk reaching a pole have no generator yet.
+            // A chunk only: the full shell and a chunk reaching a pole have no generator.
             if (!(p.mesh.lat_min > -90 && p.mesh.lat_min < p.mesh.lat_max && p.mesh.lat_max < 90))
                 die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs -90 < mesh.lat_min < "
                     "mesh.lat_max < 90.");
@@ -2567,9 +2565,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (!(span > 0 && span <= 360))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
                 "mesh.angle_min <= 360.");
-        // The wall coordinate of option 13 (side_wall_coord) reads a point more than 90 degrees
-        // from a wall as far from it, which a sector wider than 180 degrees would not keep true
-        // of the other wall's band.
+        // option 13's wall coordinate (side_wall_coord) holds in a sector of at most 180 degrees
         if (p.mesh.remeshing_option == 13 && span > 180)
             die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 13 restores the n0 and n1 walls of a "
                 "sector of at most 180 degrees (mesh.angle_max - mesh.angle_min).");
@@ -2586,9 +2582,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.mesh.meshing_elem_shape != 0)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.meshing_elem_shape = 0.");
 
-        // A z side, and a side wall, holds or loads global components, which are not the radial
-        // and tangential ones on a curved boundary. Only "free" and "fixed at rest" mean the same
-        // there, whether given by codes or by letters: read them from the side table.
+        // Global components are not radial and tangential on a curved boundary: there only "free"
+        // and "fixed at rest" mean the same, by codes or by letters (read from the side table).
         auto at_rest = [](const SideBC &s) {
             for (int d=0; d<NDIMS; ++d)
                 if (s.type[d] != 'v' || s.value[d] != 0) return false;
@@ -2601,8 +2596,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         };
         const SideBC *side = p.bc.side;
 
-        // These still read "up" as +z or the box's walls and bottom plane. Refuse them rather
-        // than run them in the wrong frame.
+        // These read "up" as +z or the box's walls and bottom plane: refuse them rather than run
+        // them in the wrong frame.
         struct { bool used; const char *what; } const box_only[] = {
 #ifdef THREED
             {p.control.surface_process_option != 0, "control.surface_process_option != 0"},
@@ -2613,9 +2608,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // The others flatten the bottom or restore box walls (remesh() keeps the sector in
             // 2D with MMG).
 #ifdef THREED
-            // MMG3D follows a chunk's curved top and bottom; 1 puts the bottom back on its
-            // sphere; 13 also a great-circle chunk's four planar walls (a lon/lat chunk's
-            // latitude walls are cones); the others would restore box walls
+            // MMG3D keeps a chunk's curved top and bottom; 1 restores the bottom sphere, 13 also
+            // a great-circle chunk's planar walls (a lon/lat chunk's latitude walls are cones)
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
              !(p.mesh.remeshing_option == 13 && p.mesh.chunk_option == 1),
              "mesh.remeshing_option other than 0 or 1 in 3D, or 13 in a great-circle chunk"},
@@ -2627,7 +2621,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED
-            // gwb.cxx hands a 3D chunk's points to a spherical world as they are (936)
+            // 936: gwb.cxx hands a 3D chunk's points to a spherical world as they are
             {p.ic.weakzone_option != 0 && p.ic.weakzone_option != 936,
              "ic.weakzone_option other than 0 or 936"},
             {p.ic.temperature_option > 2 && p.ic.temperature_option != 936,
@@ -2635,8 +2629,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
              "ic.mattype_option other than 0, 1 or 936"},
 #else
-            // ic.cxx lays the weak zones out over the arc, and gwb.cxx places the world (936)
-            // 90 interpolates a field given on its own triangulation in global coordinates
+            // ic.cxx lays the weak zones out over the arc and gwb.cxx places the world (936); 90
+            // interpolates a field given on its own triangulation in global coordinates
             {p.ic.temperature_option > 2 && p.ic.temperature_option != 90 &&
              p.ic.temperature_option != 936,
              "ic.temperature_option other than 0, 1, 2, 90 or 936"},
@@ -2650,9 +2644,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.mat.phase_change_option != 0 && p.mat.phase_change_option != 3,
              "mat.phase_change_option other than 0 or 3"},
 #endif
-            // their horizontal is the global x-y plane, not the plane across the radius; the n0 and
-            // n1 of a generated lon/lat chunk are meridian planes, whose normals lie in it, so there
-            // 11 and 13 hold what 1 and 3 hold (an imported mesh's n walls can lie anyhow)
+            // 11 and 13 take the horizontal in the global x-y plane, which holds the normals of a
+            // generated lon/lat chunk's meridian walls n0 and n1 only
             {p.bc.side[iboundn2].horizontal_normal || p.bc.side[iboundn3].horizontal_normal ||
              ((p.bc.side[iboundn0].horizontal_normal || p.bc.side[iboundn1].horizontal_normal) &&
               !(NDIMS == 3 && p.mesh.chunk_option == 0 && p.mesh.meshing_option == 1)),
@@ -2666,8 +2659,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {!free_side(side[iboundz1]) && !at_rest(side[iboundz1]),
              "bc.vbc_z1 or bc.stress_bc_z1 other than free or fixed at rest"},
 #ifdef THREED
-            // The latitude walls are cones; free, one would take the box's lithostatic support.
-            // (A great-circle chunk has none: its four walls are n0 to n3.)
+            // A lon/lat chunk's latitude walls are cones; free, one would take the box's
+            // lithostatic support.
             {p.mesh.chunk_option == 0 && !at_rest(side[iboundy0]),
              "bc.vbc_y0 or bc.stress_bc_y0 other than fixed at rest (the lat_min wall)"},
             {p.mesh.chunk_option == 0 && !at_rest(side[iboundy1]),

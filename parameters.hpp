@@ -905,12 +905,10 @@ void sector_wall_normal(const Mesh &mesh, int t, P &&n)
 #endif
 
 // Where x lies across wall t, in the coordinate whose restored plane is side_wall_plane(): the
-// wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line, inward
-// positive at n0 and outward positive at n1, as x runs at x0 and x1; a point more than 90 degrees
-// into the sector from the wall reads as its distance from the origin, so nothing beyond the
-// origin, or across a sector wider than 180 degrees, reads as near the wall. In a great-circle
-// chunk, the distance from the wall's plane, signed the same way (its walls span less than 180
-// degrees, so the chunk is where every wall's outward distance is negative).
+// wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line,
+// inward positive at n0 and outward at n1, as at x0 and x1; past 90 degrees into the sector, the
+// distance from the origin, so nothing beyond it reads as near the wall. In a great-circle chunk,
+// the distance from the wall's plane, signed the same way.
 template <class P>
 double side_wall_coord(const Mesh &mesh, int t, const P &x)
 {

@@ -149,8 +149,7 @@ void convert_bc_codes(Param &p)
 
         if (i >= iboundn0) {
             // n0 to n3 accept 1, 3, 11 and 13 only (input.cxx checks). The frame is the
-            // boundary's normal, or its horizontal part for 11 and 13. A sector is pushed
-            // through n0, which tapers as x0 does in a box.
+            // boundary's normal, or its horizontal part for 11 and 13; a sector's n0 tapers as x0.
             s.horizontal_normal = (code == 11 || code == 13);
             s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && i == iboundn0 && code == 3);
             const bool all = (code == 3 || code == 13);
@@ -422,19 +421,14 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
         ee += edge[d]*edge[d];
     }
 #ifdef THREED
-    // The edge of two walls of a chunk (mesh.geometry_option 1), which meet at an angle: edge, the
-    // cross product of their normals, is not a unit vector (two vertical walls get (0, 0, 1)), and
-    // the projection must not scale the velocity along it. Then add back the normal velocities the
-    // two walls hold, which the projection drops (an inflow wall's edges would stand still): with
-    // the earlier wall's normal a and w = n - (a.n) a, |w|^2 = s2 = |a x n|^2, v = (v.e) e +
-    // v_a a + (v_n - (a.n) v_a) w / s2 holds v.a = v_a and v.n = v_n, at any angle between the
-    // walls. Walls in one plane (s2 at round-off) hold one normal, the later wall's value winning,
-    // as for the normalized callers above.
+    // Chunk walls meet at any angle, so the edge (cross product of their normals) is not a unit
+    // vector: project onto it normalized and add back both held normal velocities, with a the
+    // earlier wall's normal and w = n - (a.n) a: v = (v.e) e + v_a a + (v_n - (a.n) v_a) w / |w|^2.
     if (chunk_edge) {
         ConstArrayAccessor a = (*var.bnormals)[ic];
         const double c[NDIMS] = {a[1]*n[2] - a[2]*n[1], a[2]*n[0] - a[0]*n[2], a[0]*n[1] - a[1]*n[0]};
         const double s2 = c[0]*c[0] + c[1]*c[1] + c[2]*c[2];
-        if (s2 < 1e-24) {
+        if (s2 < 1e-24) {   // walls in one plane: the later wall's normal value
             double vn = 0;
             for (int d=0; d<NDIMS; ++d) vn += v[d]*n[d];
             for (int d=0; d<NDIMS; ++d) v[d] += (prescribed_normal - vn)*n[d];
@@ -897,9 +891,8 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                                 }
                             }
                         }
-                        // A chunk's edge node whose other walls all come later: set this wall's
-                        // normal here, which a later wall that is free would leave unset and a
-                        // later held one keeps (project_boundary_intersection).
+                        // A chunk edge node whose other walls all come later sets this wall's
+                        // normal here: a later free wall leaves it, a later held one keeps it.
                         if (chunk_edges && !earlier) {
                             double vn = 0;
                             for (int d=0; d<NDIMS; d++)
@@ -1041,13 +1034,11 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 #endif
 }
 
-// An n boundary that holds its normal velocity and lets the boundary move along it takes the
-// force along its normal as its reaction. apply_damping works per Cartesian component, so on a
-// boundary no axis is normal to, that force would also damp the motion along the boundary,
-// which then relaxes far slower than along a side wall. Removing it first leaves the force the
-// boundary does not take. A boundary that holds every component, or the horizontal part of its
-// normal (11, 13), is left as it is, and so is the force under damping options 0 and 2, which
-// do not damp per component.
+// An n boundary that holds only its normal velocity takes the force along its normal as its
+// reaction. apply_damping works per Cartesian component, so on an oblique boundary that force
+// would also damp the motion along it: remove it first. Boundaries holding every component or a
+// horizontal normal (11, 13) keep it, as does every boundary under damping options 0 and 2,
+// which do not damp per component.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
     const int option = param.control.damping_option;
@@ -1570,8 +1561,7 @@ namespace {
                 }
                 if (param.mesh.geometry_option != 0) {
                     // Moving n by dh along the radius changes the area by dh times half its
-                    // neighbours' distance across the radius at n, as total_dx is in a box: with
-                    // that width the changes add up to zero.
+                    // neighbours' distance across the radius at n, so the changes add up to zero.
                     const int a = top_nodes[i > 0 ? i-1 : i], b = top_nodes[i < ntop-1 ? i+1 : i];
                     double x[NDIMS], up[NDIMS];
                     for (int d=0; d<NDIMS; ++d) x[d] = coord[n][d];

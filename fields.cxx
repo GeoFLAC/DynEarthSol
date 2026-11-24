@@ -661,9 +661,8 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 // buoy = var.mat->rho(e) * param.control.gravity / NODES_PER_ELEM;
                 buoy = (var.mat->rho(e) * (1 - var.mat->phi(e)) + 1000.0 * var.mat->phi(e)) * param.control.gravity / NODES_PER_ELEM;
             }
-            // The body force points against up. In a box up is +z and buoy goes to the last
-            // row alone, as the expressions below have always had it; with geometry_option 1
-            // up is radial at the element centroid (the one quadrature point).
+            // The body force points against up: +z in a box, so buoy goes to the last row alone;
+            // with geometry_option 1, radial at the element centroid (the one quadrature point).
             double buoy_up[NDIMS] = {};
             buoy_up[NDIMS-1] = buoy;
             if (param.mesh.geometry_option != 0 && buoy != 0) {
@@ -684,8 +683,8 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
                 tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy_up[1]) * vol;
 #endif
-                // Horizontal rows: only geometry_option 1 has a nonzero component there, and
-                // adding it here leaves the box arithmetic untouched.
+                // horizontal rows: nonzero only with geometry_option 1, added apart so that a
+                // box's sums keep their order
                 if (param.mesh.geometry_option != 0)
                     for (int d=0; d<NDIMS-1; ++d)
                         tr[i+NODES_PER_ELEM*d] += buoy_up[d] * vol;
@@ -761,7 +760,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
         remove_slant_wall_normal_force(param, var, force);
         apply_damping(param, var, force);
     }
-
+    
     #pragma acc wait
 
 #ifdef NPROF

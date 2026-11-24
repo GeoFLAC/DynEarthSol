@@ -462,7 +462,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
     // The geometry the mesh and the fields are in, which a restart has to keep; a box writes
-    // none, as before.
+    // none, which a restart reads as a box.
     if (param.mesh.geometry_option != 0) {
         bin.write_scalar(param.mesh.geometry_option, "geometry option");
         bin.write_scalar(param.mesh.outer_radius, "outer radius");

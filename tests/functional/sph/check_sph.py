@@ -35,10 +35,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   with n0 and n2 pushed out, each remesh puts the four walls back on their planes, the n0-n2
   edge on its radial line, and the walls' bottom edges on the bottom sphere (within a facet's
   sag); with n0 and n2 pushed in, material enters through them with its displacement the push
-  along each wall's normal, and none along the wall (0.3 mm and 1 um a step too); beside a free n2,
-  every n0 node, edges
-  included, moves in at the held speed; a horizontal-normal code (11) on a wall is refused;
-  a restart at step 2 ends as the run does. Two n walls in one plane (a .poly splitting a face,
+  along each wall's normal, and none along the wall (0.3 mm and 1 um a step too); beside a
+  free n2, every n0 node, edges included, moves in at the held speed; a horizontal-normal code
+  (11) on a wall is refused; a restart at step 2 ends as the run does. Two n walls in one plane (a .poly splitting a face,
   horizontal, or vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both
   their normal velocities on their common edge; on a generated lon/lat chunk's meridian wall
   n0, code 11 holds what code 1 holds, and on an imported mesh's n2 it is refused.

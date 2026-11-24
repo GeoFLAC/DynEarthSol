@@ -274,11 +274,8 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 int_vec frontier(nn_elem, nn_elem + nn_nelem);
                 // Track the element where q is least outside (highest min bary coord).
                 // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
-                // With mesh.geometry_option 1 the nearest node's own elements enter the on-face
-                // test below too, and so does a node up to 1e-8 off: a remesh puts nodes on
-                // restored walls that are not axis-aligned (a sector's, a chunk's) up to ~1e-9
-                // off the old facets in these coordinates. A box keeps the narrower test, whose
-                // results it reproduces bit for bit.
+                // If curved, the nearest node's elements are tested too, and q up to 1e-8 off
+                // counts as on a face: nodes on remeshed oblique walls sit ~1e-9 off the old facets.
                 int    best_e_bfs    = curved ? best_e_patch : ((nn_nelem == 0) ? 0 : nn_elem[0]);
                 double best_min_bary = curved ? best_patch_bary : -1e30;
 
@@ -318,15 +315,13 @@ void prepare_interpolation(const Param& param, const Variables &var,
                     frontier = std::move(next_frontier);
                 }
                 // BFS exhausted without finding q.
-                // best_min_bary > -1e-10 (-1e-8 with geometry_option 1, above): q is numerically
-                //   on a face (FP tolerance missed it) — use best_e_bfs directly, no fallback needed.
-                //   Past -1e-10 q is still outside for remesh's restore (outside_nodes 2): an inflow
-                //   wall's new node a fraction of a millimetre out is outside by as little.
+                // best_min_bary > -1e-10 (-1e-8 if curved): q is numerically on a face (FP
+                //   tolerance missed it) — use best_e_bfs directly, no fallback needed.
                 if (best_min_bary > (curved ? -1e-8 : -1e-10)) {
                     e = best_e_bfs;
                     bary.transform(q, e, r);
                     if (outside_nodes && best_min_bary <= -1e-10)
-                        (*outside_nodes)[i] = 2;
+                        (*outside_nodes)[i] = 2;   // still outside for option 13's inflow restore
                     goto found;
                 }
                 // Otherwise the nearest-node fallback below is used. Warn only for an interior

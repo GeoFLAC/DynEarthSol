@@ -776,9 +776,8 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         x[i] = along_surface(param, (*var.coord)[n]);
         z[i] = elevation(param, (*var.coord)[n]);
     }
-    // A full annulus has no ends: past either end of the profile lies the other end, one
-    // circumference away, so each end also gets that node and the profile runs on across
-    // angle_min.
+    // A full annulus has no ends: each end also gets the node one circumference beyond it, so
+    // the profile runs on across angle_min.
     if (is_full_annulus(param.mesh)) {
         const double period = 2 * M_PI * radius;
         x.insert(x.begin(), x.back() - period);
@@ -1103,11 +1102,9 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
             }
         }
         if (rows) {
-            // A lon/lat chunk: in latitude row j the east-west wave number is km / sj,
-            // sj = cos(lat_j) / cos(latc) its east-west scale against the grid's, so the
-            // first inverse pass differs by row. It is done for every depth at once: at
-            // d_l = dmax (l/(ND-1))^2 a mode's decay e^{-k d_l} follows e_{l+1} = e_l q_l,
-            // q_l = q_{l-1} rr^2, q_0 = rr = e^{-k dmax/(ND-1)^2}, one exp per mode and row.
+            // Row j of a lon/lat chunk has east-west wave numbers km / sj, sj = cos(lat_j) / cos(latc),
+            // so its first inverse pass is its own, done for every depth at once: at d_l = dmax
+            // (l/(ND-1))^2, e_{l+1} = e_l q_l, q_l = q_{l-1} rr^2, q_0 = rr = e^{-k dmax/(ND-1)^2}.
             #pragma omp for
             for (int j = 0; j < M; ++j) {
                 const double sj = std::cos(lat0 + (y0 + j * Ly / (M - 1)) / r) / cl;
