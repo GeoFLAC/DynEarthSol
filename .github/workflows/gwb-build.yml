@@ -89,6 +89,8 @@ jobs:
       run: |
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
           --exe ../../dynearthsol3d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d.cfg
+        LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
+          --exe ../../dynearthsol3d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d-sph.cfg
 
     - name: make 2d without gwb
       run: make ndims=2 -j 4

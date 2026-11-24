@@ -96,6 +96,7 @@ void read_world_file(const Param &param)
 // with angle the angle from the angle_min side: in a spherical world p is the point at that angle
 // from the cross section's start and the radius, and the depth is from outer_radius; a cartesian
 // world's map is laid over the arc, as in a box, with the distance along the top surface for x.
+// In a 3D chunk p is x, in GWB's Cartesian frame for a spherical world, the only kind it takes.
 void world_point(const Param &param, const double *x, double p[NDIMS], double &depth)
 {
     if (param.mesh.geometry_option == 0) {
@@ -105,13 +106,17 @@ void world_point(const Param &param, const double *x, double p[NDIMS], double &d
         return;
     }
     const double radius = param.mesh.outer_radius;
-    const double angle = along_surface(radius, middle_angle(param), x) / radius +
-                         0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
     double z = elevation(param, x);
-    // On the top arc the elevation is 0 up to the rounding of |x|; GWB takes a point above the
-    // surface, at a negative depth however small, as outside every feature.
+    // On the top surface the elevation is 0 up to the rounding of |x|; GWB takes a point above
+    // the surface, at a negative depth however small, as outside every feature.
     if (std::fabs(z) < 1e-12 * radius) z = 0;
     depth = -z;
+#ifdef THREED
+    // a 3D chunk: GWB's own Cartesian frame (z toward the north pole, x toward longitude 0)
+    for (int d=0; d<NDIMS; ++d) p[d] = x[d];
+#else
+    const double angle = along_surface(radius, middle_angle(param), x) / radius +
+                         0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
     if (world_spherical) {
         // GWB takes the angle back with atan2, within 180 degrees either way (gwb_build refuses a
         // wider sector): keep the rounding of a 180 degree sector's far wall from folding it back.
@@ -123,6 +128,7 @@ void world_point(const Param &param, const double *x, double p[NDIMS], double &d
         p[0] = radius * angle;
         p[NDIMS-1] = param.mesh.zlength + z;
     }
+#endif
 }
 
 // The GWB properties (temperature: {1,0,0}, composition c: {2,c,0}) at DES point x.
@@ -169,7 +175,10 @@ void gwb_build(const Param &param)
                   << " m, is not mesh.outer_radius, " << param.mesh.outer_radius << " m.\n";
         die(EXIT_CONFIG_VALUE);
     }
-#ifndef THREED
+#ifdef THREED
+    if (!world_spherical && param.mesh.geometry_option == 1)
+        gwb_failed(param, "a 3D chunk (mesh.geometry_option 1) takes a spherical world.");
+#else
     // GWB finds a 2D point's angle from the cross section's start with atan2, within 180
     // degrees either way, so a point farther along a wider sector would fold back behind
     // the start.

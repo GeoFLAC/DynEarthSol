@@ -1059,7 +1059,8 @@ static void declare_parameters(opt::Registry &cfg,
          "of radius mesh.outer_radius, takes the angle from angle_min along its cross section and "
          "the depth below outer_radius (GWB takes that angle within 180 degrees, so the sector "
          "can span at most 180); a cartesian world is laid over the arc, x being the "
-         "distance along the top surface from angle_min.")
+         "distance along the top surface from angle_min. A 3D chunk takes a spherical world, "
+         "which reads its points as they are (z toward the north pole, x toward longitude 0).")
         ("ic.gwb_fault_is_gaussian", opt::value<bool>(&p.ic.gwb_fault_is_gaussian)->default_value(false),
          "For ic.weakzone_option 936. no: every element in a GWB fault gets weakzone_plstrain. "
          "yes: an element in a fault gets weakzone_plstrain * exp(-d^2 / (2 sigma^2)), d being "
@@ -2609,9 +2610,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED
-            {p.ic.weakzone_option != 0, "ic.weakzone_option != 0"},
-            {p.ic.temperature_option > 2, "ic.temperature_option other than 0, 1 or 2"},
-            {p.ic.mattype_option > 1, "ic.mattype_option other than 0 or 1"},
+            // gwb.cxx hands a 3D chunk's points to a spherical world as they are (936)
+            {p.ic.weakzone_option != 0 && p.ic.weakzone_option != 936,
+             "ic.weakzone_option other than 0 or 936"},
+            {p.ic.temperature_option > 2 && p.ic.temperature_option != 936,
+             "ic.temperature_option other than 0, 1, 2 or 936"},
+            {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
+             "ic.mattype_option other than 0, 1 or 936"},
 #else
             // ic.cxx lays the weak zones out over the arc, and gwb.cxx places the world (936)
             {p.ic.temperature_option > 2 && p.ic.temperature_option != 936,

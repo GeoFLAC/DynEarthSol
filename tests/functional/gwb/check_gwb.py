@@ -76,10 +76,11 @@ def key(name):
 ndims = 3 if exe.endswith('3d') else 2
 world = os.path.join(os.path.dirname(os.path.abspath(a.cfg)), key('gwb_filename'))
 zlength = float(key('zlength'))
-sector = key('geometry_option') == '1'   # a 2D sector
+sector = key('geometry_option') == '1'   # a 2D sector or a 3D chunk
 if sector:
     radius = float(key('outer_radius'))
-    angle_min, angle_max = np.radians(float(key('angle_min'))), np.radians(float(key('angle_max')))
+    if ndims == 2:
+        angle_min, angle_max = np.radians(float(key('angle_min'))), np.radians(float(key('angle_max')))
 nmat = int(key('num_materials'))
 plstrain = float(key('weakzone_plstrain'))
 failures = []
@@ -130,6 +131,10 @@ def gwb_query(points, ncomp, world_path=None, angles=None):
             y = points[:, 1] if ndims == 3 else np.zeros(len(points))
             z = points[:, ndims - 1]
             q = np.column_stack([points[:, 0], y, zlength + z, -z])
+        elif ndims == 3:   # a 3D chunk's points as they are, in a spherical world
+            z = np.linalg.norm(points, axis=1) - radius
+            z[np.abs(z) < 1e-12 * radius] = 0   # on the top surface, as gwb.cxx takes it
+            q = np.column_stack([points, -z])
         elif wj['coordinate system']['model'] == 'spherical':
             ang, z = flat(points, angles)
             r = radius + z
@@ -273,57 +278,63 @@ try:
                    and w.min() < 0.5 * w.max(),
                    'values %.3g..%.3g' % (w.min(), w.max()) if infault.any() else 'none')
 
-        # GWB's tag numbering, against values written in tag_canary_world()
-        canary, points, names, want_tags, canary_faults = tag_canary_world()
-        write_json(canary, os.path.join(tmp, 'canary.wb'))
-        _, _, got = gwb_query(points, nmat, os.path.join(tmp, 'canary.wb'))
-        expect("GWB numbers the tags as gwb.cxx assumes (a tag is its model name if empty; distinct "
-               "tags in order of first appearance)", list(got) == want_tags,
-               ', '.join("%s: %d (want %d)" % (n, g, w) for n, g, w in zip(names, got, want_tags) if g != w))
-        code = run(tmp, os.path.join(tmp, 'canary.wb'))
-        expect('DES runs on the tag canary world', code == 0, 'exit %d' % code)
-        if code == 0:
-            d = Dynearthsol(os.path.join(tmp, key('modelname')))
-            xyz = d.read_field(0, 'coordinate')
-            conn = d.read_field(0, 'connectivity')
-            pls = d.read_field(0, 'plastic strain')
-            _, _, tag = gwb_query(xyz[conn].mean(axis=1), nmat, os.path.join(tmp, 'canary.wb'))
-            # the fault tags, written out: 2 ('fault') and 1 ('crust', shared by 'fault 2' and 'plate')
-            want = np.where(np.isin(tag, [1, 2]), plstrain, 0.0)
-            count = [int((tag == t).sum()) for t in range(4)]
-            bad = int((pls != want).sum())
-            expect('weak zone of the canary: the elements of tags 1 (plate, fault 2) and 2 (fault); '
-                   'elements by tag %s' % count,
-                   bad == 0 and count[1] > 0 and count[2] > 0, '%d elements differ' % bad)
+        # GWB's tag numbering, against values written in tag_canary_world(): a cartesian
+        # world, which a 3D chunk does not take
+        canary = None
+        if sector and ndims == 3:
+            print('SKIP the tag canary: a 3D chunk takes a spherical world only')
+        else:
+            canary, points, names, want_tags, canary_faults = tag_canary_world()
+        if canary is not None:
+            write_json(canary, os.path.join(tmp, 'canary.wb'))
+            _, _, got = gwb_query(points, nmat, os.path.join(tmp, 'canary.wb'))
+            expect("GWB numbers the tags as gwb.cxx assumes (a tag is its model name if empty; distinct "
+                   "tags in order of first appearance)", list(got) == want_tags,
+                   ', '.join("%s: %d (want %d)" % (n, g, w) for n, g, w in zip(names, got, want_tags) if g != w))
+            code = run(tmp, os.path.join(tmp, 'canary.wb'))
+            expect('DES runs on the tag canary world', code == 0, 'exit %d' % code)
+            if code == 0:
+                d = Dynearthsol(os.path.join(tmp, key('modelname')))
+                xyz = d.read_field(0, 'coordinate')
+                conn = d.read_field(0, 'connectivity')
+                pls = d.read_field(0, 'plastic strain')
+                _, _, tag = gwb_query(xyz[conn].mean(axis=1), nmat, os.path.join(tmp, 'canary.wb'))
+                # the fault tags, written out: 2 ('fault') and 1 ('crust', shared by 'fault 2' and 'plate')
+                want = np.where(np.isin(tag, [1, 2]), plstrain, 0.0)
+                count = [int((tag == t).sum()) for t in range(4)]
+                bad = int((pls != want).sum())
+                expect('weak zone of the canary: the elements of tags 1 (plate, fault 2) and 2 (fault); '
+                       'elements by tag %s' % count,
+                       bad == 0 and count[1] > 0 and count[2] > 0, '%d elements differ' % bad)
 
-        sigma = 5e3   # a quarter of the canary faults' 20 km thickness
-        code = run(tmp, os.path.join(tmp, 'canary.wb'),
-                   extra='\n[ic]\ngwb_fault_is_gaussian = yes\nweakzone_standard_deviation = %g\n' % sigma)
-        expect('DES runs on the canary with gwb_fault_is_gaussian', code == 0, 'exit %d' % code)
-        if code == 0:
-            d = Dynearthsol(os.path.join(tmp, key('modelname')))
-            xyz = d.read_field(0, 'coordinate')
-            cen = xyz[d.read_field(0, 'connectivity')].mean(axis=1)
-            pls = d.read_field(0, 'plastic strain')
-            _, _, tag = gwb_query(cen, nmat, os.path.join(tmp, 'canary.wb'))
-            if sector:   # the world's map laid over the arc
-                ang, z = flat(cen)
-                xc, depth = radius * ang, -z
-            else:
-                xc, depth = cen[:, 0], -cen[:, ndims - 1]
-            # Euclidean distance from each centroid to the nearest point of each fault surface
-            weight = np.zeros(len(cen))
-            for xf, bottom in canary_faults:
-                dist = np.hypot(xc - xf, np.maximum(depth - bottom, 0))
-                weight = np.maximum(weight, np.exp(-dist**2 / (2 * sigma**2)))
-            want = np.where(np.isin(tag, [1, 2]), plstrain * weight, 0.0)
-            err = np.abs(pls - want)
-            infault = np.isin(tag, [2])
-            expect('Gaussian weak zone of the canary: weakzone_plstrain * exp(-d^2 / 2 sigma^2), d the '
-                   'distance to the nearest fault surface (fault elements: %.3g..%.3g)'
-                   % (pls[infault].min(), pls[infault].max()),
-                   err.max() < 1e-6 * plstrain and pls[infault].min() < 0.5 * pls[infault].max(),
-                   'max difference %.3g' % err.max())
+            sigma = 5e3   # a quarter of the canary faults' 20 km thickness
+            code = run(tmp, os.path.join(tmp, 'canary.wb'),
+                       extra='\n[ic]\ngwb_fault_is_gaussian = yes\nweakzone_standard_deviation = %g\n' % sigma)
+            expect('DES runs on the canary with gwb_fault_is_gaussian', code == 0, 'exit %d' % code)
+            if code == 0:
+                d = Dynearthsol(os.path.join(tmp, key('modelname')))
+                xyz = d.read_field(0, 'coordinate')
+                cen = xyz[d.read_field(0, 'connectivity')].mean(axis=1)
+                pls = d.read_field(0, 'plastic strain')
+                _, _, tag = gwb_query(cen, nmat, os.path.join(tmp, 'canary.wb'))
+                if sector:   # the world's map laid over the arc
+                    ang, z = flat(cen)
+                    xc, depth = radius * ang, -z
+                else:
+                    xc, depth = cen[:, 0], -cen[:, ndims - 1]
+                # Euclidean distance from each centroid to the nearest point of each fault surface
+                weight = np.zeros(len(cen))
+                for xf, bottom in canary_faults:
+                    dist = np.hypot(xc - xf, np.maximum(depth - bottom, 0))
+                    weight = np.maximum(weight, np.exp(-dist**2 / (2 * sigma**2)))
+                want = np.where(np.isin(tag, [1, 2]), plstrain * weight, 0.0)
+                err = np.abs(pls - want)
+                infault = np.isin(tag, [2])
+                expect('Gaussian weak zone of the canary: weakzone_plstrain * exp(-d^2 / 2 sigma^2), d the '
+                       'distance to the nearest fault surface (fault elements: %.3g..%.3g)'
+                       % (pls[infault].min(), pls[infault].max()),
+                       err.max() < 1e-6 * plstrain and pls[infault].min() < 0.5 * pls[infault].max(),
+                       'max difference %.3g' % err.max())
 
         # error cases, each a world written next to the run
         nofault = dict(wj, features=[f for f in wj['features'] if f['model'] != 'fault'])
@@ -344,7 +355,7 @@ try:
         code = run(tmp, os.path.join(tmp, 'missing.wb'))
         expect('a missing world stops (exit 20)', code == 20, 'exit %d' % code)
 
-        if sector and wj.get('coordinate system', {}).get('model') == 'spherical':
+        if sector and ndims == 2 and wj.get('coordinate system', {}).get('model') == 'spherical':
             # coarse, so that a build which does not stop it meshes the wide sector quickly
             code = run(tmp, world, settings={'angle_min': 0, 'angle_max': 230, 'resolution': 100e3})
             expect('a spherical world stops in a sector wider than 180 degrees (exit 11)',
