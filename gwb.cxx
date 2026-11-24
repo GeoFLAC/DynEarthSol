@@ -113,8 +113,11 @@ void world_point(const Param &param, const double *x, double p[NDIMS], double &d
     if (std::fabs(z) < 1e-12 * radius) z = 0;
     depth = -z;
     if (world_spherical) {
-        p[0] = (radius + z) * std::cos(angle);
-        p[NDIMS-1] = (radius + z) * std::sin(angle);
+        // GWB takes the angle back with atan2, within 180 degrees either way (gwb_build refuses a
+        // wider sector): keep the rounding of a 180 degree sector's far wall from folding it back.
+        const double a = std::min(angle, M_PI);
+        p[0] = (radius + z) * std::cos(a);
+        p[NDIMS-1] = (radius + z) * std::sin(a);
     }
     else {
         p[0] = radius * angle;
@@ -166,6 +169,17 @@ void gwb_build(const Param &param)
                   << " m, is not mesh.outer_radius, " << param.mesh.outer_radius << " m.\n";
         die(EXIT_CONFIG_VALUE);
     }
+#ifndef THREED
+    // GWB finds a 2D point's angle from the cross section's start with atan2, within 180
+    // degrees either way, so a point farther along a wider sector would fold back behind
+    // the start.
+    if (world_spherical && param.mesh.angle_max - param.mesh.angle_min > 180) {
+        std::cerr << "Error: a spherical Geodynamic World Builder world takes a 2D sector of at "
+                     "most 180 degrees; mesh.angle_min to angle_max spans "
+                  << param.mesh.angle_max - param.mesh.angle_min << ".\n";
+        die(EXIT_CONFIG_VALUE);
+    }
+#endif
     if (param.ic.weakzone_option != 936) return;
     if (fault_tags.empty()) {
         std::cerr << "Error: ic.weakzone_option 936 needs a fault feature in the Geodynamic World "

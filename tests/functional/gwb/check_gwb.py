@@ -27,7 +27,9 @@ nearest fault surface, computed here from the faults' geometry.
 It then checks that a world without a fault (exit 12), a world leaving a marker
 without a material (exit 12), a missing world (exit 20) and a restart with
 is_restarting_weakzone (exit 11) stop the run, as do two faults of one name with
-ic.gwb_fault_is_gaussian (exit 12).
+ic.gwb_fault_is_gaussian (exit 12) and, in a 2D sector, a spherical world in a sector
+wider than 180 degrees (exit 11); and that a spherical world along an oblique cross
+section gives every node of a sector of exactly 180 degrees its temperature.
 --unsupported checks that a build without usegwb=1 refuses option 936 (exit 31).
 
 gwb-dat is queried in 3D, at (x, 0, z) for a 2D model, whose world must then
@@ -83,10 +85,12 @@ plstrain = float(key('weakzone_plstrain'))
 failures = []
 
 
-def run(tmp, world_path, weakzone_option=None, extra=''):
-    """Run the cfg for 0 steps in tmp with gwb_filename = world_path, and extra appended;
-    return the exit code."""
+def run(tmp, world_path, weakzone_option=None, extra='', settings=None):
+    """Run the cfg for 0 steps in tmp with gwb_filename = world_path, the values of settings
+    for its keys, and extra appended; return the exit code."""
     text = re.sub(r'^(\s*gwb_filename\s*=).*$', r'\1 ' + world_path, cfg_text, flags=re.M)
+    for k, v in (settings or {}).items():
+        text = re.sub(r'^(\s*%s\s*=).*$' % re.escape(k), r'\g<1> %s' % v, text, flags=re.M)
     text = re.sub(r'^\s*max_time_in_yr\s*=.*$', 'max_steps = 0', text, flags=re.M)
     if weakzone_option is not None:
         text = re.sub(r'^(\s*weakzone_option\s*=).*$', r'\g<1> %d' % weakzone_option, text, flags=re.M)
@@ -102,22 +106,23 @@ def expect(what, ok, detail=''):
         failures.append(what)
 
 
-def flat(points):
+def flat(points, angles=None):
     """(x, z) of DES points (n x 2) as a box has them: in a sector, the angle from angle_min (in
-    radians) and the elevation."""
+    radians) and the elevation. angles: the sector's (angle_min, angle_max) if not the cfg's."""
     if not sector:
         return points[:, 0], points[:, 1]
-    mid = 0.5 * (angle_min + angle_max)
+    a0, a1 = angles or (angle_min, angle_max)
+    mid = 0.5 * (a0 + a1)
     ang = np.arctan2(points[:, 0], points[:, 1]) - mid
-    ang = ang - 2 * np.pi * np.round(ang / (2 * np.pi)) + 0.5 * (angle_max - angle_min)
+    ang = ang - 2 * np.pi * np.round(ang / (2 * np.pi)) + 0.5 * (a1 - a0)
     z = np.hypot(points[:, 0], points[:, 1]) - radius
     z[np.abs(z) < 1e-12 * radius] = 0   # on the top arc, as gwb.cxx takes it
     return ang, z
 
 
-def gwb_query(points, ncomp, world_path=None):
+def gwb_query(points, ncomp, world_path=None, angles=None):
     """gwb-dat temperature, compositions 0..ncomp-1 and tag at DES points (n x ndims), in the
-    test's world or world_path."""
+    test's world or world_path; angles as for flat()."""
     wj = read_json(world_path or world)
     with tempfile.NamedTemporaryFile('w', suffix='.dat', delete=False) as f:
         f.write('# dim = 3\n# compositions = %d\n' % ncomp)
@@ -126,7 +131,7 @@ def gwb_query(points, ncomp, world_path=None):
             z = points[:, ndims - 1]
             q = np.column_stack([points[:, 0], y, zlength + z, -z])
         elif wj['coordinate system']['model'] == 'spherical':
-            ang, z = flat(points)
+            ang, z = flat(points, angles)
             r = radius + z
             cs = np.radians(np.array(wj['cross section'], float))
             d = (cs[1] - cs[0]) / np.linalg.norm(cs[1] - cs[0])
@@ -338,6 +343,35 @@ try:
 
         code = run(tmp, os.path.join(tmp, 'missing.wb'))
         expect('a missing world stops (exit 20)', code == 20, 'exit %d' % code)
+
+        if sector and wj.get('coordinate system', {}).get('model') == 'spherical':
+            # coarse, so that a build which does not stop it meshes the wide sector quickly
+            code = run(tmp, world, settings={'angle_min': 0, 'angle_max': 230, 'resolution': 100e3})
+            expect('a spherical world stops in a sector wider than 180 degrees (exit 11)',
+                   code == 11, 'exit %d' % code)
+
+            # Exactly 180 degrees along an oblique cross section: the far wall's angle, rounded
+            # past 180, must not fold back behind the start. One 900 K plate covers the section,
+            # which runs to latitude +18; folded, the far wall would sit at -18, outside it.
+            oblique = dict(wj, **{'cross section': [[-160, 0], [-60, 10]], 'features': [{
+                'model': 'continental plate', 'name': 'plate', 'max depth': 1e6,
+                'coordinates': [[-170, -10], [30, -10], [30, 25], [-170, 25]],
+                'temperature models': [{'model': 'uniform', 'temperature': 900}],
+                'composition models': [{'model': 'uniform', 'compositions': [0]}]}]})
+            oblique_path = os.path.join(tmp, 'oblique.wb')
+            write_json(oblique, oblique_path)
+            code = run(tmp, oblique_path, weakzone_option=0,
+                       settings={'angle_min': -60, 'angle_max': 120, 'resolution': 250e3})
+            expect('DES runs on an oblique spherical world over exactly 180 degrees', code == 0,
+                   'exit %d' % code)
+            if code == 0:
+                d = Dynearthsol(os.path.join(tmp, key('modelname')))
+                xyz = d.read_field(0, 'coordinate')
+                T = d.read_field(0, 'temperature')
+                Tg, _, _ = gwb_query(xyz, 0, oblique_path, (np.radians(-60), np.radians(120)))
+                err = np.abs(T - Tg) / np.abs(Tg)
+                expect('every node of the 180 degree oblique section has the world\'s temperature',
+                       err.max() < 1e-6, 'max rel. error %.3g' % err.max())
 
         code = run(tmp, world, extra='\n[sim]\nis_restarting = yes\nrestarting_from_modelname = %s\n'
                    'restarting_from_frame = 0\n[ic]\nis_restarting_weakzone = yes\n' % key('modelname'))

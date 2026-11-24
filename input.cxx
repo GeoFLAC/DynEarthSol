@@ -1035,7 +1035,8 @@ static void declare_parameters(opt::Registry &cfg,
          "centroid of the initial mesh at depth -z; a 2D DES model needs a world with a cross "
          "section, x running along it. In a 2D sector (mesh.geometry_option 1) a spherical world, "
          "of radius mesh.outer_radius, takes the angle from angle_min along its cross section and "
-         "the depth below outer_radius; a cartesian world is laid over the arc, x being the "
+         "the depth below outer_radius (GWB takes that angle within 180 degrees, so the sector "
+         "can span at most 180); a cartesian world is laid over the arc, x being the "
          "distance along the top surface from angle_min.")
         ("ic.gwb_fault_is_gaussian", opt::value<bool>(&p.ic.gwb_fault_is_gaussian)->default_value(false),
          "For ic.weakzone_option 936. no: every element in a GWB fault gets weakzone_plstrain. "
