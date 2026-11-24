@@ -188,8 +188,9 @@ static void declare_parameters(opt::Registry &cfg,
          "of it between mesh.angle_min and mesh.angle_max. In 3D the chunk between mesh.lon_min, "
          "mesh.lon_max, mesh.lat_min and mesh.lat_max (z toward the north pole, x toward longitude "
          "0); its longitude walls are slant boundaries n0 and n1 and its latitude walls the y0 "
-         "(south) and y1 (north) sides. Gravity points to the centre; mesh.xlength and "
-         "mesh.ylength do not shape the domain. mesh.meshing_option 1 generates the domain; 90 "
+         "(south) and y1 (north) sides; or, with mesh.chunk_option 1, a chunk bounded by four "
+         "great circles. Gravity points to the centre; mesh.xlength and mesh.ylength do not shape "
+         "the domain but for mesh.chunk_option 1. mesh.meshing_option 1 generates the domain; 90 "
          "and 91 read a .poly file in the same centred coordinates.\n")
         ("mesh.outer_radius", opt::value<double>(&p.mesh.outer_radius)->default_value(6371e3),
          "Radius of the top (reference) surface with mesh.geometry_option = 1 (in meters). "
@@ -209,6 +210,23 @@ static void declare_parameters(opt::Registry &cfg,
          "Southern latitude of the chunk (in degrees); its wall is the y0 side (bc.vbc_y0).")
         ("mesh.lat_max", opt::value<double>(&p.mesh.lat_max)->default_value(10),
          "Northern latitude of the chunk (in degrees); its wall is the y1 side (bc.vbc_y1).")
+        ("mesh.chunk_option", opt::value<int>(&p.mesh.chunk_option)->default_value(0),
+         "Shape of a 3D mesh.geometry_option = 1 chunk.\n"
+         "0: between mesh.lon_min, lon_max, lat_min and lat_max.\n"
+         "1: bounded by four great circles, centred at mesh.chunk_center_lon and "
+         "chunk_center_lat. Its center lines, along its x and y axes, are mesh.xlength and "
+         "mesh.ylength long at mesh.outer_radius, and its y axis points to mesh.chunk_azimuth. A "
+         "point at angles a and b from the centre along the two axes lies on c + tan(a) x + tan(b) "
+         "y (c, x, y unit vectors), so the walls at a = +-xlength / (2 outer_radius) and b = "
+         "+-ylength / (2 outer_radius) are planes through the centre of the Earth: slant boundaries "
+         "n0 (-x), n1 (+x), n2 (-y) and n3 (+y).")
+        ("mesh.chunk_center_lon", opt::value<double>(&p.mesh.chunk_center_lon)->default_value(0),
+         "Longitude of the centre of a mesh.chunk_option 1 chunk (in degrees).")
+        ("mesh.chunk_center_lat", opt::value<double>(&p.mesh.chunk_center_lat)->default_value(0),
+         "Latitude of the centre of a mesh.chunk_option 1 chunk (in degrees).")
+        ("mesh.chunk_azimuth", opt::value<double>(&p.mesh.chunk_azimuth)->default_value(0),
+         "Azimuth of the y axis of a mesh.chunk_option 1 chunk at its centre (in degrees, clockwise "
+         "from north); its x axis points 90 degrees clockwise from it.")
 
         ("mesh.resolution", opt::value<double>(&p.mesh.resolution)->required(),
          "Spatial resolution (in meters)")
@@ -2504,6 +2522,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     //
     // spherical geometry
     //
+    if (p.mesh.chunk_option != 0 && (NDIMS == 2 || p.mesh.geometry_option == 0))
+        die(EXIT_CONFIG_VALUE, "mesh.chunk_option shapes a 3D mesh.geometry_option = 1 chunk only.");
     if (p.mesh.geometry_option != 0) {
         if (p.mesh.geometry_option != 1)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option must be 0 (box) or 1 (spherical).");
@@ -2511,14 +2531,28 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.outer_radius > "
                 "mesh.zlength > 0 (mesh.zlength is the shell thickness).");
 #ifdef THREED
-        // A chunk only: the full shell and a chunk reaching a pole have no generator yet.
-        if (!(p.mesh.lat_min > -90 && p.mesh.lat_min < p.mesh.lat_max && p.mesh.lat_max < 90))
-            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs -90 < mesh.lat_min < "
-                "mesh.lat_max < 90.");
-        const double lon_span = p.mesh.lon_max - p.mesh.lon_min;
-        if (!(lon_span > 0 && lon_span < 360))
-            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs 0 < mesh.lon_max - "
-                "mesh.lon_min < 360.");
+        if (p.mesh.chunk_option == 1) {
+            // each half-width below 90 degrees, where tan() runs out
+            const double half = 0.5 * std::max(p.mesh.xlength, p.mesh.ylength) / p.mesh.outer_radius;
+            if (!(p.mesh.xlength > 0 && p.mesh.ylength > 0 && half < 0.5 * M_PI))
+                die(EXIT_CONFIG_VALUE, "mesh.chunk_option = 1 needs 0 < mesh.xlength, mesh.ylength "
+                    "< pi * mesh.outer_radius.");
+            if (!(std::fabs(p.mesh.chunk_center_lat) <= 90))
+                die(EXIT_CONFIG_VALUE, "mesh.chunk_option = 1 needs -90 <= mesh.chunk_center_lat "
+                    "<= 90.");
+        }
+        else if (p.mesh.chunk_option == 0) {
+            // A chunk only: the full shell and a chunk reaching a pole have no generator yet.
+            if (!(p.mesh.lat_min > -90 && p.mesh.lat_min < p.mesh.lat_max && p.mesh.lat_max < 90))
+                die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs -90 < mesh.lat_min < "
+                    "mesh.lat_max < 90.");
+            const double lon_span = p.mesh.lon_max - p.mesh.lon_min;
+            if (!(lon_span > 0 && lon_span < 360))
+                die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs 0 < mesh.lon_max - "
+                    "mesh.lon_min < 360.");
+        }
+        else
+            die(EXIT_CONFIG_VALUE, "mesh.chunk_option must be 0 or 1.");
 #else
         const double span = p.mesh.angle_max - p.mesh.angle_min;
         if (!(span > 0 && span <= 360))
@@ -2601,9 +2635,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
              "bc.vbc_z1 or bc.stress_bc_z1 other than free or fixed at rest"},
 #ifdef THREED
             // The latitude walls are cones; free, one would take the box's lithostatic support.
-            {!at_rest(side[iboundy0]),
+            // (A great-circle chunk has none: its four walls are n0 to n3.)
+            {p.mesh.chunk_option == 0 && !at_rest(side[iboundy0]),
              "bc.vbc_y0 or bc.stress_bc_y0 other than fixed at rest (the lat_min wall)"},
-            {!at_rest(side[iboundy1]),
+            {p.mesh.chunk_option == 0 && !at_rest(side[iboundy1]),
              "bc.vbc_y1 or bc.stress_bc_y1 other than fixed at rest (the lat_max wall)"},
 #endif
         };

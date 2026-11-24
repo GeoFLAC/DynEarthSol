@@ -2122,19 +2122,43 @@ static void new_mesh_spherical(const Param& param, Variables& var)
 // BOUNDZ1, the inner BOUNDZ0, the longitude walls (planes through the z axis, so planar as
 // create_boundary_normals requires) the slant boundaries n0 and n1, and the latitude walls
 // (cones) BOUNDY0 (south) and BOUNDY1 (north).
+// With mesh.chunk_option 1 the grid is in the angles a and b from the chunk's centre c along
+// its x and y axes, a point lying on c + tan(a) x + tan(b) y: its walls of constant a are n0
+// and n1, those of constant b n2 and n3, all planes through the centre of the Earth.
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
     const Mesh &m = param.mesh;
     const double r_out = m.outer_radius;
     const double r_in = m.outer_radius - m.zlength;
+    const bool great = (m.chunk_option == 1);
     const double lon0 = m.lon_min * DEG2RAD, dlon = (m.lon_max - m.lon_min) * DEG2RAD;
     const double lat0 = m.lat_min * DEG2RAD, dlat = (m.lat_max - m.lat_min) * DEG2RAD;
     // the widest parallel of the chunk sets the longitude spacing
     const double cos_max = (m.lat_min <= 0 && m.lat_max >= 0) ? 1.0 :
         std::max(std::cos(lat0), std::cos(lat0 + dlat));
-    const int nlon = std::max(1, static_cast<int>(std::ceil(r_out * cos_max * dlon / m.resolution)));
-    const int nlat = std::max(1, static_cast<int>(std::ceil(r_out * dlat / m.resolution)));
+    // great-circle chunk: its half-widths in angle and its frame (centre, x and y axes)
+    const double ha = 0.5 * m.xlength / r_out, hb = 0.5 * m.ylength / r_out;
+    double cen[3], ax[3], ay[3];
+    {
+        const double lon = m.chunk_center_lon * DEG2RAD, lat = m.chunk_center_lat * DEG2RAD;
+        const double az = m.chunk_azimuth * DEG2RAD;
+        const double east[3] = {-std::sin(lon), std::cos(lon), 0};
+        const double north[3] = {-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon),
+                                 std::cos(lat)};
+        cen[0] = std::cos(lat) * std::cos(lon);
+        cen[1] = std::cos(lat) * std::sin(lon);
+        cen[2] = std::sin(lat);
+        for (int d=0; d<3; ++d) {
+            ay[d] = std::cos(az) * north[d] + std::sin(az) * east[d];
+            ax[d] = std::cos(az) * east[d] - std::sin(az) * north[d];
+        }
+    }
+    const int nlon = std::max(1, static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
+                                                             r_out * cos_max * dlon / m.resolution)));
+    const int nlat = std::max(1, static_cast<int>(std::ceil(great ? m.ylength / m.resolution :
+                                                             r_out * dlat / m.resolution)));
     const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
+    const uint flag_j0 = great ? BOUNDN2 : BOUNDY0, flag_j1 = great ? BOUNDN3 : BOUNDY1;
 
     // Number the grid nodes on the chunk's surface only.
     auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
@@ -2145,9 +2169,20 @@ static void new_mesh_spherical(const Param& param, Variables& var)
             for (int i=0; i<=nlon; ++i) {
                 if (i != 0 && i != nlon && j != 0 && j != nlat && k != 0 && k != nr) continue;
                 const double r = r_in + m.zlength * k / nr;
+                id[grid(i, j, k)] = static_cast<int>(points.size()) / NDIMS;
+                if (great) {
+                    const double ta = std::tan(-ha + 2 * ha * i / nlon);
+                    const double tb = std::tan(-hb + 2 * hb * j / nlat);
+                    double v[3], v2 = 0;
+                    for (int d=0; d<3; ++d) {
+                        v[d] = cen[d] + ta * ax[d] + tb * ay[d];
+                        v2 += v[d] * v[d];
+                    }
+                    for (int d=0; d<3; ++d) points.push_back(r * v[d] / std::sqrt(v2));
+                    continue;
+                }
                 const double lon = lon0 + dlon * i / nlon;
                 const double lat = lat0 + dlat * j / nlat;
-                id[grid(i, j, k)] = static_cast<int>(points.size()) / NDIMS;
                 points.push_back(r * std::cos(lat) * std::cos(lon));
                 points.push_back(r * std::cos(lat) * std::sin(lon));
                 points.push_back(r * std::sin(lat));
@@ -2173,8 +2208,8 @@ static void new_mesh_spherical(const Param& param, Variables& var)
             quad(id[grid(nlon,j,k)], id[grid(nlon,j+1,k)], id[grid(nlon,j+1,k+1)], id[grid(nlon,j,k+1)], BOUNDN1);
         }
         for (int i=0; i<nlon; ++i) {
-            quad(id[grid(i,0,k)], id[grid(i+1,0,k)], id[grid(i+1,0,k+1)], id[grid(i,0,k+1)], BOUNDY0);
-            quad(id[grid(i,nlat,k)], id[grid(i+1,nlat,k)], id[grid(i+1,nlat,k+1)], id[grid(i,nlat,k+1)], BOUNDY1);
+            quad(id[grid(i,0,k)], id[grid(i+1,0,k)], id[grid(i+1,0,k+1)], id[grid(i,0,k+1)], flag_j0);
+            quad(id[grid(i,nlat,k)], id[grid(i+1,nlat,k)], id[grid(i+1,nlat,k+1)], id[grid(i,nlat,k+1)], flag_j1);
         }
     }
 
@@ -2184,10 +2219,13 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     std::vector<double> regattr(nregions * attr_ndata);
     const double r_mid = r_out - 0.5 * m.zlength;
     const double lon_mid = lon0 + 0.5 * dlon, lat_mid = lat0 + 0.5 * dlat;
+    const double mid[3] = {great ? cen[0] : std::cos(lat_mid) * std::cos(lon_mid),
+                           great ? cen[1] : std::cos(lat_mid) * std::sin(lon_mid),
+                           great ? cen[2] : std::sin(lat_mid)};
     for (int i = 0; i < nregions; i++) {
-        regattr[i * attr_ndata] = r_mid * std::cos(lat_mid) * std::cos(lon_mid);
-        regattr[i * attr_ndata + 1] = r_mid * std::cos(lat_mid) * std::sin(lon_mid);
-        regattr[i * attr_ndata + 2] = r_mid * std::sin(lat_mid);
+        regattr[i * attr_ndata] = r_mid * mid[0];
+        regattr[i * attr_ndata + 1] = r_mid * mid[1];
+        regattr[i * attr_ndata + 2] = r_mid * mid[2];
         regattr[i * attr_ndata + 3] = 0;
         regattr[i * attr_ndata + 4] = -1;
     }

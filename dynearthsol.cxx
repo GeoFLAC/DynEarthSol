@@ -300,19 +300,38 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin_chkpt.read_scalar(amax, "angle max");
             same = same && amin == param.mesh.angle_min && amax == param.mesh.angle_max;
 #else
-            double lon0, lon1, lat0, lat1;
-            bin_chkpt.read_scalar(lon0, "lon min");
-            bin_chkpt.read_scalar(lon1, "lon max");
-            bin_chkpt.read_scalar(lat0, "lat min");
-            bin_chkpt.read_scalar(lat1, "lat max");
-            same = same && lon0 == param.mesh.lon_min && lon1 == param.mesh.lon_max &&
-                   lat0 == param.mesh.lat_min && lat1 == param.mesh.lat_max;
+            int chunk = 0;
+            if (bin_chkpt.has_array("chunk option"))
+                bin_chkpt.read_scalar(chunk, "chunk option");
+            same = same && chunk == param.mesh.chunk_option;
+            if (same && chunk == 1) {
+                double lon, lat, az, xl, yl;
+                bin_chkpt.read_scalar(lon, "chunk center lon");
+                bin_chkpt.read_scalar(lat, "chunk center lat");
+                bin_chkpt.read_scalar(az, "chunk azimuth");
+                bin_chkpt.read_scalar(xl, "chunk xlength");
+                bin_chkpt.read_scalar(yl, "chunk ylength");
+                same = lon == param.mesh.chunk_center_lon && lat == param.mesh.chunk_center_lat &&
+                       az == param.mesh.chunk_azimuth && xl == param.mesh.xlength &&
+                       yl == param.mesh.ylength;
+            }
+            else if (same) {
+                double lon0, lon1, lat0, lat1;
+                bin_chkpt.read_scalar(lon0, "lon min");
+                bin_chkpt.read_scalar(lon1, "lon max");
+                bin_chkpt.read_scalar(lat0, "lat min");
+                bin_chkpt.read_scalar(lat1, "lat max");
+                same = lon0 == param.mesh.lon_min && lon1 == param.mesh.lon_max &&
+                       lat0 == param.mesh.lat_min && lat1 == param.mesh.lat_max;
+            }
 #endif
         }
         if (!same)
             die(EXIT_IO_RESTART, "The restart must keep the checkpoint's mesh.geometry_option "
                 "(and with 1, its mesh.outer_radius and zlength, and mesh.angle_min and angle_max "
-                "in 2D or mesh.lon_min, lon_max, lat_min and lat_max in 3D).");
+                "in 2D, or in 3D mesh.chunk_option and the chunk's bounds: mesh.lon_min, lon_max, "
+                "lat_min and lat_max, or with chunk_option 1 mesh.chunk_center_lon, "
+                "chunk_center_lat, chunk_azimuth, xlength and ylength).");
     }
 
     //

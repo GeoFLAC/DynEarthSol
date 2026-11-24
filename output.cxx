@@ -471,10 +471,20 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         bin.write_scalar(param.mesh.angle_min, "angle min");
         bin.write_scalar(param.mesh.angle_max, "angle max");
 #else
-        bin.write_scalar(param.mesh.lon_min, "lon min");
-        bin.write_scalar(param.mesh.lon_max, "lon max");
-        bin.write_scalar(param.mesh.lat_min, "lat min");
-        bin.write_scalar(param.mesh.lat_max, "lat max");
+        bin.write_scalar(param.mesh.chunk_option, "chunk option");
+        if (param.mesh.chunk_option == 1) {
+            bin.write_scalar(param.mesh.chunk_center_lon, "chunk center lon");
+            bin.write_scalar(param.mesh.chunk_center_lat, "chunk center lat");
+            bin.write_scalar(param.mesh.chunk_azimuth, "chunk azimuth");
+            bin.write_scalar(param.mesh.xlength, "chunk xlength");
+            bin.write_scalar(param.mesh.ylength, "chunk ylength");
+        }
+        else {
+            bin.write_scalar(param.mesh.lon_min, "lon min");
+            bin.write_scalar(param.mesh.lon_max, "lon max");
+            bin.write_scalar(param.mesh.lat_min, "lat min");
+            bin.write_scalar(param.mesh.lat_max, "lat max");
+        }
 #endif
     }
     {

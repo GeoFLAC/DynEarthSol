@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks of 2D spherical runs (mesh.geometry_option 1) that the box tests cannot see.
 
-usage: check_sph.py --exe ../../dynearthsol2d [--keep DIR]
+usage: check_sph.py --exe ../../dynearthsol2d [--exe3d ../../dynearthsol3d] [--keep DIR]
 
 Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its case:
 - seam: phase_change_option 3 compacts sediment by its depth below the surface. On one
@@ -16,6 +16,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - option 13: under remeshing_option 13, n0 and n1 pushed in are back on their radial lines
   after each remesh, with their bottom corners on the bottom arc; and a restart under 13 of
   a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build).
+- chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
+  centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
+  degrees, and a restart that turns it stops (exit 22).
 """
 import argparse
 import math
@@ -35,6 +38,7 @@ from Dynearthsol import Dynearthsol  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
 ap.add_argument('--exe', required=True)
+ap.add_argument('--exe3d', help='a 3D build, for the great-circle chunk checks')
 ap.add_argument('--keep', help='run in this folder and keep it')
 a = ap.parse_args()
 exe = Path(a.exe).resolve()
@@ -265,6 +269,48 @@ def check_option13(tmp):
            worst < 1e-6, 'largest offset %.3g m after %d remeshes' % (worst, len(frames)))
 
 
+def check_chunk(tmp):
+    radius, thickness, xl, yl = 6371e3, 300e3, 1200e3, 800e3
+    vol = {}
+    for az in (0, 30):
+        cfg = case(sim={'max_steps': 1, 'checkpoint_frame_interval': 1},
+                   mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
+                         'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+                         'chunk_center_lat': 36, 'chunk_azimuth': az},
+                   bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
+        name = 'gc%d' % az
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), tmp / 'gc', name, cfg, timeout=600, check=False)
+        if not ran('chunk, azimuth %d' % az, r):
+            return
+        d = Dynearthsol(str(tmp / 'gc' / name))
+        x = d.read_field(0, 'coordinate')
+        c = d.read_field(0, 'connectivity')
+        f = d.read_field(0, 'bcflag').astype(int)
+        p, q, s, w = (x[c[:, i]] for i in range(4))
+        vol[az] = np.abs(np.einsum('ij,ij->i', q - p, np.cross(s - p, w - p))).sum() / 6
+        off = max(np.abs(x[(f & bit) != 0] @ np.linalg.svd(x[(f & bit) != 0], full_matrices=False)[2][-1]).max()
+                  for bit in (64, 128, 256, 512))
+        expect('chunk, azimuth %d: its four walls are on planes through the centre' % az,
+               off < 1e-6 and not (f & 12).any(), 'largest offset %.3g m' % off)
+    ta, tb = math.tan(0.5 * xl / radius), math.tan(0.5 * yl / radius)
+    exact = 4 * math.atan(ta * tb / math.sqrt(1 + ta**2 + tb**2)) * (radius**3 - (radius - thickness)**3) / 3
+    expect('chunk: its volume is the great-circle rectangle\'s, at any azimuth',
+           abs(vol[30] / exact - 1) < 1e-3 and abs(vol[0] / vol[30] - 1) < 1e-12,
+           'volume / exact - 1 = %.3g; azimuths 0 and 30 differ by %.3g'
+           % (vol[30] / exact - 1, vol[0] / vol[30] - 1))
+    cfg = case(sim={'max_steps': 2, 'is_restarting': 'yes', 'restarting_from_modelname': 'gc30',
+                    'restarting_from_frame': 1},
+               mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
+                     'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+                     'chunk_center_lat': 36, 'chunk_azimuth': 40},
+               bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
+    cfg['sim']['modelname'] = 'gcturned'
+    r = run_des(Path(a.exe3d), tmp / 'gc', 'gcturned', cfg, timeout=600, check=False)
+    expect('chunk: a restart that turns the chunk exits 22', r.returncode == 22,
+           'exit %d' % r.returncode)
+
+
 tmp = Path(a.keep) if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
 try:
@@ -273,6 +319,8 @@ try:
     check_restart(tmp)
     check_elastic(tmp)
     check_option13(tmp)
+    if a.exe3d:
+        check_chunk(tmp)
 finally:
     if not a.keep:
         shutil.rmtree(tmp)
