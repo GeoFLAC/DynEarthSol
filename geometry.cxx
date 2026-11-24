@@ -755,21 +755,26 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     gh.clear();
 #endif
 #ifndef THREED
+    radius = top_radius(param);
+    mid_angle = middle_angle(param);
     // Source the top nodes from var.bnodes[iboundz1] (valid in the init, restart
-    // AND remesh flows -- surfinfo.top_nodes' x-sort is only refreshed at remesh).
-    // Sort a local copy by x: nodes move with the Lagrangian mesh between remeshes.
+    // AND remesh flows -- surfinfo.top_nodes' order is only refreshed at remesh).
+    // Sort a local copy along the surface: nodes move with the Lagrangian mesh between remeshes.
     const int_vec& top = *var.bnodes[iboundz1];
     const int ntop = top.size();
     if (ntop < 2) return;
-    int_vec order(top);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return (*var.coord)[a][0] < (*var.coord)[b][0];
-    });
     x.resize(ntop);
     z.resize(ntop);
+    int_vec order(ntop);
     for (int i = 0; i < ntop; ++i) {
-        x[i] = (*var.coord)[order[i]][0];
-        z[i] = (*var.coord)[order[i]][NDIMS-1];
+        order[i] = i;
+        x[i] = along_surface(param, (*var.coord)[top[i]]);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return x[a] < x[b]; });
+    for (int i = 0; i < ntop; ++i) {
+        const int n = top[order[i]];
+        x[i] = along_surface(param, (*var.coord)[n]);
+        z[i] = elevation(param, (*var.coord)[n]);
     }
     on = true;
 
@@ -1122,7 +1127,7 @@ double SurfaceTopo::elev(const double* p) const
 {
     if (!on) return 0.0;
 #ifndef THREED
-    const double xq = p[0];
+    const double xq = along_surface(radius, mid_angle, p);
     if (xq <= x.front()) return z.front();
     if (xq >= x.back())  return z.back();
     // The first i with x[i] > xq, as std::upper_bound finds it; written out
@@ -1190,7 +1195,7 @@ double SurfaceTopo::elev_avg(double xa, double xb) const
 double SurfaceTopo::heff_at(const double* p, double d) const
 {
     // 2-D: bilinear on (x, depth); 3-D: trilinear on (x, y, depth). Depth is sqrt-spaced.
-    double tx = (p[0] - x0g) / Lg * (mg - 1);
+    double tx = (along_surface(radius, mid_angle, p) - x0g) / Lg * (mg - 1);
     if (tx < 0.0) tx = 0.0;
     if (tx > mg - 1) tx = mg - 1;
     int i = (int)tx;
@@ -1229,7 +1234,7 @@ double SurfaceTopo::heff_at(const double* p, double d) const
 
 double SurfaceTopo::zeff(const double* p) const
 {
-    const double zq = p[NDIMS-1];
+    const double zq = elevation(radius, p);
     if (!on) return zq;                 // fixed-datum behavior, bit-exact
     const double h = elev(p);
     if (!atten) return zq - h;          // columnar (rigid-support end-member)

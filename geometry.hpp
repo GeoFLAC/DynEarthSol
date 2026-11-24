@@ -6,22 +6,56 @@
 // "Up" and depth for mesh.geometry_option. In a box (0) up is +z and the elevation of x is
 // x[NDIMS-1] exactly, so box runs stay bit-exact. With 1 (centred at the origin) up is radial
 // and the elevation is |x| - mesh.outer_radius. Both are negative below the top surface.
+// The forms taking radius read 0 as a box, for code that keeps no Param.
+inline double top_radius(const Param &param)
+{
+    return param.mesh.geometry_option == 0 ? 0 : param.mesh.outer_radius;
+}
+
+#pragma acc routine seq
+inline double elevation(double radius, const double *x)
+{
+    if (radius == 0) return x[NDIMS-1];
+    double r2 = 0;
+    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
+    return std::sqrt(r2) - radius;
+}
+
 #pragma acc routine seq
 inline double elevation(const Param &param, const double *x)
 {
-    if (param.mesh.geometry_option == 0) return x[NDIMS-1];
-    double r2 = 0;
-    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
-    return std::sqrt(r2) - param.mesh.outer_radius;
+    return elevation(top_radius(param), x);
 }
 
 #pragma acc routine seq
 inline double elevation(const Param &param, ConstArrayAccessor x)
 {
-    if (param.mesh.geometry_option == 0) return x[NDIMS-1];
-    double r2 = 0;
-    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
-    return std::sqrt(r2) - param.mesh.outer_radius;
+    double c[NDIMS];
+    for (int d=0; d<NDIMS; ++d) c[d] = x[d];
+    return elevation(top_radius(param), c);
+}
+
+// Where x lies along a 2D top surface, which orders it: x[0] in a box; with geometry_option 1,
+// the arc length at mesh.outer_radius from the middle angle mid (radians from +z toward +x) of
+// the sector, positive toward angle_max. A full annulus is cut at angle_min.
+inline double middle_angle(const Param &param)
+{
+    return 0.5 * (param.mesh.angle_min + param.mesh.angle_max) * DEG2RAD;
+}
+
+#pragma acc routine seq
+inline double along_surface(double radius, double mid, const double *x)
+{
+    if (radius == 0) return x[0];
+    return radius * std::remainder(std::atan2(x[0], x[NDIMS-1]) - mid, 2 * M_PI);
+}
+
+#pragma acc routine seq
+inline double along_surface(const Param &param, ConstArrayAccessor x)
+{
+    double c[NDIMS];
+    for (int d=0; d<NDIMS; ++d) c[d] = x[d];
+    return along_surface(top_radius(param), middle_angle(param), c);
 }
 
 // Unit vector against gravity at x.
@@ -74,7 +108,8 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
 struct SurfaceTopo {
     bool on = false;
     bool atten = false;           // attenuation table below is filled
-    double_vec x, z;              // 2-D: top-boundary node coordinates, sorted by x
+    double_vec x, z;              // 2-D: the top nodes' along_surface() and elevation(), in order
+    double radius = 0, mid_angle = 0;  // 2-D: for along_surface(); radius 0 in a box and 3-D
     // h_eff table: 2-D on (x_i, d_j) [i*ndg + j]; 3-D on (x_i, y_j, d_l)
     // [(i*mgy + j)*ndg + l]. x, y uniform; depth sqrt-spaced d = dmax*(l/(ndg-1))^2
     // (fine near the surface, where the high-k modes die).
