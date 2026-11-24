@@ -755,8 +755,10 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             for (int d=0; d<NDIMS; ++d)
                 (*force_undamped)[n][d] = force[n][d];
     }
-    if (param.mesh.geometry_option != 0) remove_slant_wall_normal_force(param, var, force);
-    if (damp_force) apply_damping(param, var, force);
+    if (damp_force) {
+        remove_slant_wall_normal_force(param, var, force);
+        apply_damping(param, var, force);
+    }
 
     #pragma acc wait
 

@@ -958,19 +958,24 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 #endif
 }
 
-// An n boundary that holds its normal velocity takes the force along its normal as its
-// reaction. apply_damping works per Cartesian component, so on a boundary no axis is normal to,
-// that force would also damp the motion along the boundary, which then relaxes far slower than
-// along a side wall. Removing it first leaves the force the boundary does not take. The n
-// boundaries that hold the horizontal part of their normal (11, 13) are left as they are.
-// Only mesh.geometry_option 1 calls this, so box models keep their results.
+// An n boundary that holds its normal velocity and lets the boundary move along it takes the
+// force along its normal as its reaction. apply_damping works per Cartesian component, so on a
+// boundary no axis is normal to, that force would also damp the motion along the boundary,
+// which then relaxes far slower than along a side wall. Removing it first leaves the force the
+// boundary does not take. A boundary that holds every component, or the horizontal part of its
+// normal (11, 13), is left as it is, and so is the force under damping options 0 and 2, which
+// do not damp per component.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
+    const int option = param.control.damping_option;
+    if (option == 0 || option == 2) return;
     bool holds[nbdrytypes] = {};
     bool any = false;
     for (int ib=iboundn0; ib<=iboundn3; ++ib) {
         const SideBC &s = param.bc.side[ib];
-        holds[ib] = (s.type[0] == 'v' && !s.horizontal_normal);
+        bool moves = false;
+        for (int d=1; d<NDIMS; ++d) moves = moves || s.type[d] != 'v';
+        holds[ib] = (s.type[0] == 'v' && moves && !s.horizontal_normal);
         any = any || holds[ib];
     }
     if (!any) return;
