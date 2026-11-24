@@ -716,7 +716,7 @@ struct Param {
 struct SideProfile {
     // wall nodes, sorted top -> bottom
     double_vec node_reldepth;      // depth below the side's top point (ascending)
-    double_vec node_coord0_z;      // recorded REFERENCE depth coordinate, var.coord0[NDIMS-1]
+    double_vec node_coord0_z;      // recorded REFERENCE vertical coordinate: elevation() of var.coord0
     double_vec node_temperature;   // nodal temperature when recorded
     double_vec node_init_elem_size; // var.init_elem_size_n (restore_side_fields re-pins it)
 #ifdef THREED
@@ -784,7 +784,9 @@ struct SideProfile {
 
 // Restored side walls of remeshing_option 13: x0, x1 in 2D; x0, x1, y0, y1 in 3D. Even entries are
 // the lower plane (coordinate 0), odd entries the upper plane (xlength / ylength) of their axis.
-// Variables::side_profile is indexed in this order.
+// Variables::side_profile is indexed in this order. In a 2D sector (mesh.geometry_option 1) the
+// walls are n0 and n1, the radial walls at angle_min and angle_max: use the side_wall_* functions
+// below, not the tables, for a wall's flag, name, coordinate and plane.
 #ifdef THREED
 const int NSIDEWALL = 4;
 const uint  SIDEWALL_FLAG[NSIDEWALL] = { BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1 };
@@ -797,10 +799,52 @@ const uint  SIDEWALL_FLAG[NSIDEWALL] = { BOUNDX0, BOUNDX1 };
 const int   SIDEWALL_AXIS[NSIDEWALL] = { 0, 0 };
 const char* const SIDEWALL_NAME[NSIDEWALL] = { "x0", "x1" };
 #endif
+inline bool sector_side_walls(const Mesh &mesh)   // walls n0 and n1 (a 2D sector)
+{
+#ifdef THREED
+    return false;
+#else
+    return mesh.geometry_option == 1;
+#endif
+}
+
+inline uint side_wall_flag(const Mesh &mesh, int t)
+{
+    if (sector_side_walls(mesh)) return t == 0 ? BOUNDN0 : BOUNDN1;
+    return SIDEWALL_FLAG[t];
+}
+
+inline const char* side_wall_name(const Mesh &mesh, int t)
+{
+    if (sector_side_walls(mesh)) return t == 0 ? "n0" : "n1";
+    return SIDEWALL_NAME[t];
+}
+
 inline double side_wall_plane(const Mesh &mesh, int t)   // restored plane coordinate of wall t
 {
+    if (sector_side_walls(mesh)) return 0.0;
     if (t % 2 == 0) return 0.0;
     return SIDEWALL_AXIS[t] == 0 ? mesh.xlength : mesh.ylength;
+}
+
+// Where x lies across wall t, in the coordinate whose restored plane is side_wall_plane(): the
+// wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line, inward
+// positive at n0 and outward positive at n1, as x runs at x0 and x1; a point more than 90 degrees
+// into the sector from the wall reads as its distance from the origin, so nothing beyond the
+// origin, or across a sector wider than 180 degrees, reads as near the wall.
+template <class P>
+double side_wall_coord(const Mesh &mesh, int t, const P &x)
+{
+    if (!sector_side_walls(mesh)) return x[SIDEWALL_AXIS[t]];
+    const double wall = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
+    const double gap = 2 * M_PI - (mesh.angle_max - mesh.angle_min) * DEG2RAD;
+    const double r = std::sqrt(x[0]*x[0] + x[NDIMS-1]*x[NDIMS-1]);
+    // the angle from the wall into the sector, cut in the middle of the gap
+    double a = std::remainder(std::atan2(x[0], x[NDIMS-1]) - wall, 2 * M_PI);
+    if (t == 1) a = -a;
+    if (a < -gap / 2) a += 2 * M_PI;
+    const double inward = a < M_PI / 2 ? r * std::sin(a) : r;
+    return t == 0 ? inward : -inward;
 }
 
 //

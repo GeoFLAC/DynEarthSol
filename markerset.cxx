@@ -1594,13 +1594,13 @@ namespace {
 
     // The restored side wall (SIDEWALL_* order) whose profile replenishes element e: the last
     // profiled wall that e touches (the later wall wins, as in restore_side_fields), -1 if none.
-    int side_profile_wall(const Variables &var, int e)
+    int side_profile_wall(const Param &param, const Variables &var, int e)
     {
         ConstConnAccessor conn = (*var.connectivity)[e];
         for (int t = NSIDEWALL - 1; t >= 0; --t) {
             if (var.side_profile[t].empty()) continue;
             for (int k = 0; k < NODES_PER_ELEM; ++k)
-                if ((*var.bcflag)[conn[k]] & SIDEWALL_FLAG[t]) return t;
+                if ((*var.bcflag)[conn[k]] & side_wall_flag(param.mesh, t)) return t;
         }
         return -1;
     }
@@ -1608,14 +1608,14 @@ namespace {
     // Element e's centroid in side wall t's profile coordinates: along-strike position s and depth
     // rel below the column top ref_z. The side-profile replenishment and the inflow-band
     // correction both locate an element here, so they agree on its material.
-    void side_profile_elem_centroid(const Variables &var, int e, int t, double ref_z,
-                                    double &s, double &rel)
+    void side_profile_elem_centroid(const Param &param, const Variables &var, int e, int t,
+                                    double ref_z, double &s, double &rel)
     {
         ConstConnAccessor conn = (*var.connectivity)[e];
         double cs = 0., cz = 0.;
         for (int k = 0; k < NODES_PER_ELEM; ++k) {
             cs += side_wall_strike((*var.coord)[conn[k]], t);
-            cz += (*var.coord)[conn[k]][NDIMS-1];
+            cz += elevation(param, (*var.coord)[conn[k]]);
         }
         s = cs / NODES_PER_ELEM;
         rel = ref_z - cz / NODES_PER_ELEM;
@@ -1634,17 +1634,17 @@ namespace {
         // column top of each side wall (SideProfile)
         double ref_z[NSIDEWALL];
         for (int t = 0; t < NSIDEWALL; ++t)
-            ref_z[t] = side_wall_top_z(var, t) - var.side_profile[t].top_rise;
+            ref_z[t] = side_wall_top_z(param, var, t) - var.side_profile[t].top_rise;
 
         for (const auto& pair : side_elems) {
             int e = pair.first;
             int num_marker_in_elem = pair.second;
-            const int t = side_profile_wall(var, e);
+            const int t = side_profile_wall(param, var, e);
             if (t < 0)
                 die(EXIT_INTERNAL_UNREACHABLE, "side-profile replenishment: no profiled wall");
             const SideProfile &prof = var.side_profile[t];
             double s, rel;
-            side_profile_elem_centroid(var, e, t, ref_z[t], s, rel);
+            side_profile_elem_centroid(param, var, e, t, ref_z[t], s, rel);
             const bool deposit = prof.in_deposit(rel);
             const int mt = deposit ? param.mat.mattype_sediment : side_profile_mattype_at(prof, s, rel);
             double ti = 0.;
@@ -2058,7 +2058,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         if (!var.side_profile[t].empty()) have_side_profile = true;
     if (have_side_profile) {
         for (const auto& pr : unplenished_elems) {
-            if (side_profile_wall(var, pr.first) >= 0) side_elems.push_back(pr);
+            if (side_profile_wall(param, var, pr.first) >= 0) side_elems.push_back(pr);
             else filtered.push_back(pr);
         }
         replenish_markers_by_side_profile(param, var, side_elems, 1);
@@ -2132,7 +2132,7 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
         if (prof.empty()) continue;
 
         // column top (SideProfile)
-        const double top_z = side_wall_top_z(var, t);
+        const double top_z = side_wall_top_z(param, var, t);
         if (top_z == -std::numeric_limits<double>::max())   // option 13 rebuilds every wall
             die(EXIT_INTERNAL_ASSERT,
                 "correct_inflow_band_marker_mattype: receiving wall without nodes");
@@ -2140,7 +2140,7 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
 
         std::vector<char> bnode(var.nnode, 0), belem(var.nelem, 0);
         for (int n = 0; n < var.nnode; ++n)
-            if ((*var.bcflag)[n] & SIDEWALL_FLAG[t]) bnode[n] = 1;
+            if ((*var.bcflag)[n] & side_wall_flag(param.mesh, t)) bnode[n] = 1;
         for (int ring = 0; ring < 2; ++ring) {
             for (int e = 0; e < var.nelem; ++e) {
                 if (belem[e]) continue;
@@ -2162,12 +2162,12 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
             ConstConnAccessor conn = (*var.connectivity)[e];
             double zmin = std::numeric_limits<double>::max(), zmax = -zmin;
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                const double z = (*var.coord)[conn[i]][NDIMS-1];
+                const double z = elevation(param, (*var.coord)[conn[i]]);
                 zmin = std::min(zmin, z);
                 zmax = std::max(zmax, z);
             }
             double cs, rel;
-            side_profile_elem_centroid(var, e, t, ref_z, cs, rel);
+            side_profile_elem_centroid(param, var, e, t, ref_z, cs, rel);
             if (prof.in_deposit(rel)) continue;   // no recorded layering in the deposit
             const int expected = side_profile_mattype_at(prof, cs, rel);
             // Window 2h (h = this element's height): a marker that kept its own depth's material

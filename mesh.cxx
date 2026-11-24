@@ -1400,7 +1400,7 @@ static void refine_initial_weak_zone(const Param &param, Variables &var,
 
         uint pinned = BOUNDZ0 | BOUNDZ1;
         if (param.mesh.remeshing_option == 13)
-            for (int t = 0; t < NSIDEWALL; ++t) pinned |= SIDEWALL_FLAG[t];
+            for (int t = 0; t < NSIDEWALL; ++t) pinned |= side_wall_flag(param.mesh, t);
         std::vector<char> req_node(nnode, 1), req_elem(nelem, 1);
         for (int e = 0; e < nelem; ++e)
             if (free_elem[e])
@@ -1486,8 +1486,9 @@ static void refine_initial_side_walls(const Param &param, Variables &var,
     auto on_wall = [&](int n) {
         for (int t = 0; t < NSIDEWALL; ++t) {
             const double plane = side_wall_plane(param.mesh, t);
-            const double tol = 1e-9 * (SIDEWALL_AXIS[t] == 0 ? param.mesh.xlength : param.mesh.ylength);
-            if (std::abs(pcoord[n*NDIMS + SIDEWALL_AXIS[t]] - plane) < tol) return true;
+            const double tol = 1e-9 * (sector_side_walls(param.mesh) ? param.mesh.outer_radius :
+                                       SIDEWALL_AXIS[t] == 0 ? param.mesh.xlength : param.mesh.ylength);
+            if (std::abs(side_wall_coord(param.mesh, t, pcoord + n*NDIMS) - plane) < tol) return true;
         }
         return false;
     };
@@ -1565,7 +1566,7 @@ static void refine_initial_side_walls(const Param &param, Variables &var,
     auto graded = [&](const double *x) {
         double d = std::numeric_limits<double>::max();
         for (int t = 0; t < NSIDEWALL; ++t)
-            d = std::min(d, std::abs(x[SIDEWALL_AXIS[t]] - side_wall_plane(param.mesh, t)));
+            d = std::min(d, std::abs(side_wall_coord(param.mesh, t, x) - side_wall_plane(param.mesh, t)));
         return res + 0.26236426446 * d;   // MMG5_HGRAD = ln(1.3), mmgcommon_private.h
     };
     std::vector<double> in_coord(pcoord, pcoord + (std::size_t)nnode*NDIMS);

@@ -439,17 +439,30 @@ double side_wall_normal_vbc(const BC &bc, int t, double time_in_yr)
 }
 } // anonymous namespace
 
-// True if side_wall_normal_vbc points into the domain (lower wall: > 0; upper wall: < 0).
-bool side_wall_vbc_is_inflow(const BC &bc, int t, double time_in_yr)
+namespace {
+// The normal velocity a 2D sector's wall t (0 = n0, 1 = n1) holds, outward positive; 0 if free.
+double sector_wall_normal_vbc(const BC &bc, int t)
 {
-    const double v = side_wall_normal_vbc(bc, t, time_in_yr);
+    const SideBC &s = bc.side[t == 0 ? iboundn0 : iboundn1];
+    return s.type[0] == 'v' ? s.value[0] : 0.;
+}
+} // anonymous namespace
+
+// True if side_wall_normal_vbc points into the domain (lower wall: > 0; upper wall: < 0), or, in
+// a 2D sector, if n0's or n1's held normal velocity does (< 0).
+bool side_wall_vbc_is_inflow(const Param &param, int t, double time_in_yr)
+{
+    if (sector_side_walls(param.mesh)) return sector_wall_normal_vbc(param.bc, t) < 0.;
+    const double v = side_wall_normal_vbc(param.bc, t, time_in_yr);
     return (t % 2 == 0) ? (v > 0.) : (v < 0.);
 }
 
-// True if side_wall_normal_vbc points out of the domain (lower wall: < 0; upper wall: > 0).
-bool side_wall_vbc_is_outflow(const BC &bc, int t, double time_in_yr)
+// True if side_wall_normal_vbc points out of the domain (lower wall: < 0; upper wall: > 0), or,
+// in a 2D sector, if n0's or n1's held normal velocity does (> 0).
+bool side_wall_vbc_is_outflow(const Param &param, int t, double time_in_yr)
 {
-    const double v = side_wall_normal_vbc(bc, t, time_in_yr);
+    if (sector_side_walls(param.mesh)) return sector_wall_normal_vbc(param.bc, t) > 0.;
+    const double v = side_wall_normal_vbc(param.bc, t, time_in_yr);
     return (t % 2 == 0) ? (v < 0.) : (v > 0.);
 }
 

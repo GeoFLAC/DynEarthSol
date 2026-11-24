@@ -614,7 +614,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         std::cout << "  Restored incoming side profiles from checkpoint:";
         for (int t = 0; t < NSIDEWALL; ++t)
             if (psz[t] > 0 || shifts[t] != 0.)
-                std::cout << " " << SIDEWALL_NAME[t] << " (" << psz[t] << " nodes, "
+                std::cout << " " << side_wall_name(param.mesh, t) << " (" << psz[t] << " nodes, "
                           << psz[NSIDEWALL + t] << " elements, wall shift " << shifts[t]
                           << " m, top rise " << rises[t] << " m)";
         std::cout << ".\n";
@@ -798,7 +798,7 @@ void update_mesh(const Param& param, Variables& var)
 #endif
         for (int t = 0; t < NSIDEWALL; ++t)
             if (!var.side_profile[t].empty())
-                top_before[t] = side_wall_top_z(var, t);
+                top_before[t] = side_wall_top_z(param, var, t);
     }
     surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
                   *var.plstrain, *var.volume, *var.volume_n, \
@@ -809,7 +809,7 @@ void update_mesh(const Param& param, Variables& var)
         for (int t = 0; t < NSIDEWALL; ++t) {
             SideProfile &prof = var.side_profile[t];
             if (!prof.empty())
-                prof.top_rise += side_wall_top_z(var, t) - top_before[t];
+                prof.top_rise += side_wall_top_z(param, var, t) - top_before[t];
         }
     }
 
@@ -1044,7 +1044,7 @@ int main(int argc, const char* argv[])
             const double t_now = var.time / YEAR2SEC;
             uint bits = 0;
             for (int t = 0; t < NSIDEWALL; ++t)
-                if (side_wall_vbc_is_inflow(param.bc, t, t_now)) bits |= SIDEWALL_FLAG[t];
+                if (side_wall_vbc_is_inflow(param, t, t_now)) bits |= side_wall_flag(param.mesh, t);
             if (bits)
                 detect_side_profile(param, var, bits);
         }

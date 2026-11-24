@@ -251,6 +251,24 @@ bool near_radial_wall(const double n[NDIMS], int sense, double gap, const double
     return angle < M_PI / 2 && inward < min_dist;
 }
 
+// Put the nodes of a sector's radial wall (flag; n0 with sense 1, n1 with -1) onto the line through
+// the origin of outward unit normal m, and mark the other nodes left outside, within min_dist of
+// it or past it, as flatten_x0 marks them; gap is the angle the sector leaves open.
+void flatten_radial_wall(const uint_vec &old_bcflag, double *qcoord, uint flag, const double *m,
+                         int sense, double gap, int_vec &points_to_delete, double min_dist)
+{
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        double *p = qcoord + i*NDIMS;
+        const double d = m[0]*p[0] + m[1]*p[1];
+        if (old_bcflag[i] & flag) {
+            p[0] -= d * m[0];
+            p[1] -= d * m[1];
+        }
+        else if (near_radial_wall(m, sense, gap, p, min_dist))
+            points_to_delete.push_back(i);
+    }
+}
+
 // remeshing_option 12 in a sector: make the n0 wall radial again through its top corner (n0 and
 // top), as flatten_x0_corner makes the x0 wall vertical. normal holds n0's outward normal and
 // returns that of the new wall. Nodes left outside, within min_dist of the new wall or past it,
@@ -277,16 +295,7 @@ void flatten_n0_corner(const uint_vec &old_bcflag, double *qcoord, double gap,
     normal[1] = m[1];
     std::cout << "      [flatten] n0 wall restored to radial at "
               << std::atan2(c[0], c[1]) * 180 / M_PI << " degrees.\n";
-    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
-        double *p = qcoord + i*NDIMS;
-        const double d = m[0]*p[0] + m[1]*p[1];
-        if (old_bcflag[i] & BOUNDN0) {
-            p[0] -= d * m[0];
-            p[1] -= d * m[1];
-        }
-        else if (near_radial_wall(m, 1, gap, p, min_dist))
-            points_to_delete.push_back(i);
-    }
+    flatten_radial_wall(old_bcflag, qcoord, BOUNDN0, m, 1, gap, points_to_delete, min_dist);
 }
 
 // A 2D sector's walls as var.bnormals has them, the gap it leaves open and its bottom arc.
@@ -345,8 +354,8 @@ SideInflowState side_inflow_state(const Param &param, double time_in_yr, int nno
     for (int n = 0; n < nnode; ++n) {
         const uint f = bcflag[n];
         for (int t = 0; t < NSIDEWALL; ++t) {
-            if (!(f & SIDEWALL_FLAG[t])) continue;
-            const double c = coord[n][SIDEWALL_AXIS[t]];
+            if (!(f & side_wall_flag(param.mesh, t))) continue;
+            const double c = side_wall_coord(param.mesh, t, coord[n]);
             s.pos_in[t]  = (t % 2 == 0) ? std::max(s.pos_in[t], c)  : std::min(s.pos_in[t], c);
             s.pos_out[t] = (t % 2 == 0) ? std::min(s.pos_out[t], c) : std::max(s.pos_out[t], c);
         }
@@ -359,9 +368,9 @@ SideInflowState side_inflow_state(const Param &param, double time_in_yr, int nno
     const double tol = std::min(1e-3, param.mesh.max_boundary_distortion) * param.mesh.resolution;
     for (int t = 0; t < NSIDEWALL; ++t) {
         const double plane = side_wall_plane(param.mesh, t);
-        const double tol_t = side_wall_vbc_is_inflow(param.bc, t, time_in_yr) ? 0. : tol;
+        const double tol_t = side_wall_vbc_is_inflow(param, t, time_in_yr) ? 0. : tol;
         s.in[t] = (t % 2 == 0) ? (s.pos_in[t] > plane + tol_t) : (s.pos_in[t] < plane - tol_t);
-        const double tol_o = side_wall_vbc_is_outflow(param.bc, t, time_in_yr) ? 0. : tol;
+        const double tol_o = side_wall_vbc_is_outflow(param, t, time_in_yr) ? 0. : tol;
         s.out[t] = (t % 2 == 0) ? (s.pos_out[t] < plane - tol_o) : (s.pos_out[t] > plane + tol_o);
     }
     return s;
@@ -1393,10 +1402,8 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
     // RESTORED side walls (remeshing_option 13): clamp the metric at every restored wall node to
     // resolution, for the reason refine_initial_side_walls gives.
     if (param.mesh.remeshing_option == 13) {
-        uint side_bits = BOUNDX0 | BOUNDX1;
-#ifdef THREED
-        side_bits |= BOUNDY0 | BOUNDY1;
-#endif
+        uint side_bits = 0;
+        for (int t = 0; t < NSIDEWALL; ++t) side_bits |= side_wall_flag(param.mesh, t);
         double res = param.mesh.resolution;
         #pragma omp parallel for default(none) shared(var, metric, side_bits, res)
         for (int n = 0; n < var.nnode; n++)
@@ -1650,7 +1657,7 @@ void rule_side_strip(const Param &param, const Variables &var, const conn_t &con
     // The band of the OUTWARD sides alone (a subset of band_elem), for their off-wall nodes.
     uint out_bits = 0;
     for (int t = 0; t < NSIDEWALL; ++t)
-        if ((side_bits & SIDEWALL_FLAG[t]) && sis.out[t]) out_bits |= SIDEWALL_FLAG[t];
+        if ((side_bits & side_wall_flag(param.mesh, t)) && sis.out[t]) out_bits |= side_wall_flag(param.mesh, t);
     std::vector<char> out_elem(nelem, 0);
     if (out_bits) {
         std::vector<char> out_node(nnode, 0);
@@ -1697,8 +1704,8 @@ void rule_side_strip(const Param &param, const Variables &var, const conn_t &con
         std::cout << "      [unfreeze] side strip:";
         const char *sep = " ";
         for (int t = 0; t < NSIDEWALL; ++t) {
-            if (!(side_bits & SIDEWALL_FLAG[t])) continue;
-            std::cout << sep << SIDEWALL_NAME[t];
+            if (!(side_bits & side_wall_flag(param.mesh, t))) continue;
+            std::cout << sep << side_wall_name(param.mesh, t);
             if (sis.in[t]) std::cout << " receiving";
             if (sis.out[t])
                 std::cout << (sis.in[t] ? " and" : "") << " drifted "
@@ -1996,9 +2003,9 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     if (param.mesh.remeshing_option == 13) {
         sis = side_inflow_state(param, var.time / YEAR2SEC, nnode, coord, *var.bcflag);
         for (int t = 0; t < NSIDEWALL; ++t) {
-            clamp_side_bits |= SIDEWALL_FLAG[t];
-            if (!sis.in[t]) fixed_side_bits |= SIDEWALL_FLAG[t];
-            if (sis.in[t] || sis.out[t]) strip_side_bits |= SIDEWALL_FLAG[t];
+            clamp_side_bits |= side_wall_flag(param.mesh, t);
+            if (!sis.in[t]) fixed_side_bits |= side_wall_flag(param.mesh, t);
+            if (sis.in[t] || sis.out[t]) strip_side_bits |= side_wall_flag(param.mesh, t);
         }
     }
 
@@ -3157,6 +3164,27 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
     for (int n = 0; n < nnode; ++n) {
         const double *p = coord + (std::size_t)n * NDIMS;
         const double h = scalar[n];
+#ifndef THREED
+        if (sector_side_walls(mesh)) {
+            // a radial wall: h along it, h*ratio along its normal u,
+            // M = (I - u u^T) / h^2 + u u^T / (h ratio)^2
+            double u[NDIMS] = {0, 0};
+            for (int t = 0; t < NSIDEWALL; ++t) {
+                const double c = side_wall_coord(mesh, t, p);
+                const bool on_wall = (t % 2 == 0) ? (c < tol) : (c > -tol);
+                if (!sis.in[t] || !on_wall) continue;
+                const double a = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
+                u[0] = std::cos(a);
+                u[1] = -std::sin(a);
+            }
+            const double along = 1.0/(h*h), across = 1.0/(h*ratio*h*ratio);
+            double *m = &aniso[(std::size_t)n * NT];
+            m[0] = along + (across - along) * u[0]*u[0];
+            m[1] = (across - along) * u[0]*u[1];
+            m[2] = along + (across - along) * u[1]*u[1];
+            continue;
+        }
+#endif
         double hax[NDIMS];                 // per-axis target; default isotropic (non-wall nodes)
         for (int d = 0; d < NDIMS; ++d) hax[d] = h;
         for (int t = 0; t < NSIDEWALL; ++t) {
@@ -3499,8 +3527,19 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         // restore the bottom AND both side walls to their initial planes
         flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
-        flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
+        if (param.mesh.geometry_option == 1) {
+            // n0 and n1 back onto their radial lines at angle_min and angle_max
+            sector_lines = sector_lines_of(param, var);
+            flatten_radial_wall(old_bcflag, qcoord, BOUNDN0, sector_lines.n0, 1, sector_lines.gap,
+                                points_to_delete, min_dist);
+            flatten_radial_wall(old_bcflag, qcoord, BOUNDN1, sector_lines.n1, -1, sector_lines.gap,
+                                points_to_delete, min_dist);
+            sector = &sector_lines;
+        }
+        else {
+            flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
+            flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
+        }
         break;
     default:
         std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
@@ -3627,7 +3666,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                                                    original_coord, old_bcflag);
         uint inflow_bits = 0;
         for (int t = 0; t < NSIDEWALL; ++t)
-            if (sis_ie.in[t] && !sis_ie.out[t]) inflow_bits |= SIDEWALL_FLAG[t];
+            if (sis_ie.in[t] && !sis_ie.out[t]) inflow_bits |= side_wall_flag(param.mesh, t);
         iface_edges = build_interface_req_edges(var, original_connectivity, old_nnode, old_nelem, inflow_bits);
         if (collapse_needed && !iface_edges.empty()) {
             std::vector<int> old_to_new(old_nnode, -1);
@@ -3875,7 +3914,32 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
         }
     }
     // check if any side node is too far away from the side
-    if (param.mesh.remeshing_option == 13) {
+    if (param.mesh.remeshing_option == 13 && sector_side_walls(param.mesh)) {
+        // a 2D sector's radial walls n0 and n1, on the host
+        index = -1;
+        const double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
+        for (int i=0; i<var.nnode && index < 0; ++i) {
+            const uint f = (*var.bcflag)[i];
+            for (int t = 0; t < NSIDEWALL; ++t) {
+                if (!(f & side_wall_flag(param.mesh, t))) continue;
+                const double c = side_wall_coord(param.mesh, t, (*var.coord)[i]);
+                if (std::fabs(c) > dist) {
+                    index = i;
+                    std::cout << "    Node #" << i << " is too far from the "
+                              << side_wall_name(param.mesh, t) << " side: " << c
+                              << " m from its radial line (limit +-" << dist << ")\n";
+                    break;
+                }
+            }
+        }
+        if (index >= 0) {
+#ifdef NPROF
+            nvtxRangePop();
+#endif
+            return 2;
+        }
+    }
+    else if (param.mesh.remeshing_option == 13) {
         index = -1;
         double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
         double xlen = param.mesh.xlength;
@@ -4076,21 +4140,24 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
 #endif
 }
 
-// Top point of restored side wall t (SIDEWALL_* order): the highest z of its nodes, or
-// -numeric_limits<double>::max() for a wall without nodes. A device reduction, async so that it
-// runs after the pending kernels: update_mesh calls it every step, and a host scan would migrate
-// coord and bcflag each time. max is order-independent.
-double side_wall_top_z(const Variables &var, int t)
+// Top point of restored side wall t (SIDEWALL_* order): the highest elevation of its nodes (z in a
+// box), or -numeric_limits<double>::max() for a wall without nodes. A device reduction, async so
+// that it runs after the pending kernels: update_mesh calls it every step, and a host scan would
+// migrate coord and bcflag each time. max is order-independent.
+double side_wall_top_z(const Param &param, const Variables &var, int t)
 {
-    uint flag = SIDEWALL_FLAG[t];
+    uint flag = side_wall_flag(param.mesh, t);
+    const double radius = top_radius(param);
     double top_z = -std::numeric_limits<double>::max();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(flag) reduction(max:top_z)
+    #pragma omp parallel for default(none) shared(var) firstprivate(flag, radius) reduction(max:top_z)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(flag) reduction(max:top_z) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(flag, radius) reduction(max:top_z) async
     for (int n = 0; n < var.nnode; ++n) {
         if (!((*var.bcflag)[n] & flag)) continue;
-        const double z = (*var.coord)[n][NDIMS-1];
+        double x[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) x[d] = (*var.coord)[n][d];
+        const double z = elevation(radius, x);
         if (z > top_z) top_z = z;
     }
     #pragma acc wait
@@ -4104,13 +4171,13 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 {
     #pragma acc wait   // init_elem_size_n, temperature and coord0 come from async kernels
     for (int si = 0; si < NSIDEWALL; ++si) {
-        if (!(side_bits & SIDEWALL_FLAG[si])) continue;   // only the requested (incoming) sides
-        const uint F = SIDEWALL_FLAG[si];
+        if (!(side_bits & side_wall_flag(param.mesh, si))) continue;   // only the requested (incoming) sides
+        const uint F = side_wall_flag(param.mesh, si);
         SideProfile &prof = var.side_profile[si];
         prof.clear_column();   // a re-detection continues the wall's entry reference
 
         // top point of this side = highest node on the wall (clear_column reset top_rise to 0)
-        const double top_z = side_wall_top_z(var, si);
+        const double top_z = side_wall_top_z(param, var, si);
 
         // wall nodes sorted top -> bottom (ties -- a constant-depth row in 3D -- broken by
         // the remaining coordinates for a deterministic order)
@@ -4120,8 +4187,8 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
                 wnode.push_back(n);
         if (wnode.size() < 2) continue;
         std::sort(wnode.begin(), wnode.end(), [&](int a, int b) {
-            double da = top_z - (*var.coord)[a][NDIMS-1];
-            double db = top_z - (*var.coord)[b][NDIMS-1];
+            double da = top_z - elevation(param, (*var.coord)[a]);
+            double db = top_z - elevation(param, (*var.coord)[b]);
             if (da != db) return da < db;
             for (int d = 0; d < NDIMS-1; ++d)
                 if ((*var.coord)[a][d] != (*var.coord)[b][d])
@@ -4152,8 +4219,8 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
         prof.node_support_idx.push_back(0);
 #endif
         for (int n : wnode) {
-            prof.node_reldepth.push_back(top_z - (*var.coord)[n][NDIMS-1]);
-            prof.node_coord0_z.push_back((*var.coord0)[n][NDIMS-1]);
+            prof.node_reldepth.push_back(top_z - elevation(param, (*var.coord)[n]));
+            prof.node_coord0_z.push_back(elevation(param, (*var.coord0)[n]));
             prof.node_temperature.push_back((*var.temperature)[n]);
             prof.node_init_elem_size.push_back((*var.init_elem_size_n)[n]);
 #ifdef THREED
@@ -4190,7 +4257,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
             ConstConnAccessor conn = (*var.connectivity)[e];
             double cz = 0;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
-                cz += (*var.coord)[conn[i]][NDIMS-1];
+                cz += elevation(param, (*var.coord)[conn[i]]);
             cz /= NODES_PER_ELEM;
 #ifndef THREED
             prof.elem_reldepth.push_back(top_z - cz);
@@ -4207,7 +4274,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 
         // log the layering top -> bottom (3D: over the whole face), consecutive repeats collapsed
         std::sort(col.begin(), col.end());
-        std::cout << "  Incoming profile at side " << SIDEWALL_NAME[si]
+        std::cout << "  Incoming profile at side " << side_wall_name(param.mesh, si)
                   << " (top z=" << top_z << "): " << prof.nnode() << " nodes, "
                   << prof.nelem() << " elements, T "
                   << prof.node_temperature.front() << " -> "
@@ -4528,6 +4595,26 @@ void side_profile_index_elems(SideProfile &p)
 
 namespace {
 
+#ifndef THREED
+// The point of a 2D sector at side_wall_coord w from wall t and elevation e, into p.
+template <class P>
+void side_wall_point(const Mesh &mesh, int t, double w, double e, P &&p)
+{
+    const double r = mesh.outer_radius + e;
+    const double s = std::max(-1.0, std::min(1.0, (t == 0 ? w : -w) / r));
+    const double a = t == 0 ? mesh.angle_min * DEG2RAD + std::asin(s)
+                            : mesh.angle_max * DEG2RAD - std::asin(s);
+    p[0] = r * std::sin(a);
+    p[NDIMS-1] = r * std::cos(a);
+}
+#else
+template <class P>
+void side_wall_point(const Mesh &, int, double, double, P &&)
+{
+    die(EXIT_INTERNAL_UNREACHABLE, "side_wall_point: a 3D chunk has no restored side walls");
+}
+#endif
+
 // The node of n's element patch (var.support) nearest n over the first nd coordinates, among
 // those use(p) accepts, n itself never; -1 if use accepts none.
 template <class Use>
@@ -4586,6 +4673,7 @@ void restore_side_fields(const Param &param, Variables &var,
         SideProfile &prof = var.side_profile[t];
         if (prof.empty()) continue;
         const int    axis   = SIDEWALL_AXIS[t];
+        const bool   sector = sector_side_walls(param.mesh);
         const double plane  = side_wall_plane(param.mesh, t);
         const double old_in = sis.pos_in[t];           // inward extent of the old wall
         const bool   lower  = (t % 2 == 0);
@@ -4593,7 +4681,7 @@ void restore_side_fields(const Param &param, Variables &var,
         const double entry = plane + prof.wall_shift;   // wall-normal Lagrangian entry reference
 
         // column top (SideProfile)
-        const double top_z = side_wall_top_z(var, t);
+        const double top_z = side_wall_top_z(param, var, t);
         if (top_z == -std::numeric_limits<double>::max())   // option 13 rebuilds every wall
             die(EXIT_INTERNAL_ASSERT, "restore_side_fields: receiving wall without nodes");
         const double ref_z = top_z - prof.top_rise;
@@ -4601,15 +4689,20 @@ void restore_side_fields(const Param &param, Variables &var,
         SideProfileAt at;
         for (int n = 0; n < var.nnode; ++n) {
             if (!node_outside[n]) continue;
-            const double c = (*var.coord)[n][axis];
+            const double c = side_wall_coord(param.mesh, t, (*var.coord)[n]);
             const bool in_band = lower ? (c <= old_in + tol) : (c >= old_in - tol);
             if (!in_band) continue;
             // above the column top (rel < 0): clamped onto the profile top (side_profile_locate)
-            const double rel = ref_z - (*var.coord)[n][NDIMS-1];
+            const double rel = ref_z - elevation(param, (*var.coord)[n]);
             side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
             (*var.temperature)[n] = side_profile_value(at, prof.node_temperature);
-            (*var.coord0)[n][axis] = entry;
-            (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
+            if (sector)
+                side_wall_point(param.mesh, t, entry, side_profile_value(at, prof.node_coord0_z),
+                                (*var.coord0)[n]);
+            else {
+                (*var.coord0)[n][axis] = entry;
+                (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
+            }
             (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
             (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n];   // pristine: unrefined
             if (!node_done[n]) ++count_n;
@@ -4620,8 +4713,8 @@ void restore_side_fields(const Param &param, Variables &var,
         // not move inward there, e.g. a depth-varying velocity zero at its depth) still holds the
         // remapped value. A band node gets the same value again.
         for (int n = 0; n < var.nnode; ++n) {
-            if (!((*var.bcflag)[n] & SIDEWALL_FLAG[t])) continue;
-            const double rel = ref_z - (*var.coord)[n][NDIMS-1];
+            if (!((*var.bcflag)[n] & side_wall_flag(param.mesh, t))) continue;
+            const double rel = ref_z - elevation(param, (*var.coord)[n]);
             side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
             const double old_init = (*var.init_elem_size_n)[n];
             (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
@@ -4637,9 +4730,9 @@ void restore_side_fields(const Param &param, Variables &var,
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 int n = conn[i];
                 if (node_outside[n]) any_outside = true;
-                cw += (*var.coord)[n][axis];
+                cw += side_wall_coord(param.mesh, t, (*var.coord)[n]);
                 cs += side_wall_strike((*var.coord)[n], t);
-                cz += (*var.coord)[n][NDIMS-1];
+                cz += elevation(param, (*var.coord)[n]);
             }
             if (!any_outside) continue;
             cw /= NODES_PER_ELEM;
@@ -4698,23 +4791,33 @@ void restore_side_fields(const Param &param, Variables &var,
         bool wall_bottom = false;
         if (!top && (f & BOUNDZ0))
             for (int t = 0; t < NSIDEWALL; ++t)
-                if (f & SIDEWALL_FLAG[t]) wall_bottom = true;
+                if (f & side_wall_flag(param.mesh, t)) wall_bottom = true;
+        // In a 2D sector, nearest in the plane, and every component from the displacement, the
+        // top node then taking the source's vertical reference along its radius.
+        const bool sector = sector_side_walls(param.mesh);
+        const int nd = sector ? NDIMS : NDIMS-1;
         int m;
         if (top) {
             ++n_top;
-            m = nearest_patch_node(var, n, NDIMS-1, top_source);
+            m = nearest_patch_node(var, n, nd, top_source);
         } else if (wall_bottom) {
             ++n_bot;
-            m = nearest_patch_node(var, n, NDIMS-1, above_floor);
+            m = nearest_patch_node(var, n, nd, above_floor);
         } else {
             if (!(f & BOUNDZ0)) ++n_other;
             continue;
         }
         if (m < 0) continue;   // keeps the copy; the log below counts it
-        for (int d = 0; d < NDIMS-1; ++d)
+        for (int d = 0; d < nd; ++d)
             (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
         if (top) {
-            (*var.coord0)[n][NDIMS-1] = (*var.coord0)[m][NDIMS-1];
+            if (sector) {
+                const double scale = (param.mesh.outer_radius + elevation(param, (*var.coord0)[m])) /
+                                     (param.mesh.outer_radius + elevation(param, (*var.coord0)[n]));
+                for (int d = 0; d < NDIMS; ++d) (*var.coord0)[n][d] *= scale;
+            }
+            else
+                (*var.coord0)[n][NDIMS-1] = (*var.coord0)[m][NDIMS-1];
             ++count_top;
         } else
             ++count_bot;
@@ -4728,14 +4831,14 @@ void restore_side_fields(const Param &param, Variables &var,
             const char *sep = " ";
             for (int t = 0; t < NSIDEWALL; ++t) {
                 if (!sis.in[t]) continue;
-                std::cout << sep << SIDEWALL_NAME[t];
+                std::cout << sep << side_wall_name(param.mesh, t);
                 sep = ", ";
             }
             std::cout << "; wall shift";
             sep = " ";
             for (int t = 0; t < NSIDEWALL; ++t) {
                 if (!sis.in[t]) continue;
-                std::cout << sep << SIDEWALL_NAME[t] << ' ' << var.side_profile[t].wall_shift;
+                std::cout << sep << side_wall_name(param.mesh, t) << ' ' << var.side_profile[t].wall_shift;
                 sep = ", ";
             }
             std::cout << " m; top rise";
@@ -4789,11 +4892,15 @@ void side_profile_division_depths(const SideProfile &prof, double tol, double_ve
     }
 }
 
-// True if moving node n by dz along z leaves every element around it with a positive measure and
-// quality >= min(its quality before, min_quality), in bad_mesh_quality's scale. var.support still
-// describes the old mesh (the nodal remap reads it), so the elements are scanned.
+// True if moving node n by dz up (along z; along the radius in a sector) leaves every element
+// around it with a positive measure and quality >= min(its quality before, min_quality), in
+// bad_mesh_quality's scale. var.support still describes the old mesh (the nodal remap reads it), so
+// the elements are scanned.
 bool snap_keeps_quality(const Param &param, const Variables &var, int n, double dz)
 {
+    double up[NDIMS], x[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) x[d] = (*var.coord)[n][d];
+    up_direction(param, x, up);
     double xyz[NODES_PER_ELEM*NDIMS];
     int loc[NODES_PER_ELEM];
     for (int i = 0; i < NODES_PER_ELEM; ++i) loc[i] = i;
@@ -4805,7 +4912,7 @@ bool snap_keeps_quality(const Param &param, const Variables &var, int n, double 
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             for (int d = 0; d < NDIMS; ++d) xyz[i*NDIMS + d] = (*var.coord)[conn[i]][d];
         double q0 = packed_elem_quality(xyz, loc);
-        xyz[k*NDIMS + NDIMS-1] += dz;
+        for (int d = 0; d < NDIMS; ++d) xyz[k*NDIMS + d] += dz * up[d];
         double q1 = packed_elem_quality(xyz, loc);
         if (q1 <= 0.0 || q1 < std::min(q0, param.mesh.min_quality)) return false;
     }
@@ -4837,25 +4944,25 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
         // column top
         int_vec wnode;
         for (int n = 0; n < var.nnode; ++n) {
-            if (!((*var.bcflag)[n] & SIDEWALL_FLAG[t])) continue;
+            if (!((*var.bcflag)[n] & side_wall_flag(param.mesh, t))) continue;
             if ((*var.bcflag)[n] & (BOUNDZ0 | BOUNDZ1)) continue;
             wnode.push_back(n);
         }
         if (wnode.empty()) continue;
-        const double ref_z = side_wall_top_z(var, t) - prof.top_rise;
+        const double ref_z = side_wall_top_z(param, var, t) - prof.top_rise;
 
         // distinct depth levels of ALL wall nodes (corners included -- they bound the
         // movable nodes' gaps), for the half-gap move limit
         double_vec levels;
         for (int n = 0; n < var.nnode; ++n)
-            if ((*var.bcflag)[n] & SIDEWALL_FLAG[t])
-                levels.push_back(ref_z - (*var.coord)[n][NDIMS-1]);
+            if ((*var.bcflag)[n] & side_wall_flag(param.mesh, t))
+                levels.push_back(ref_z - elevation(param, (*var.coord)[n]));
         std::sort(levels.begin(), levels.end());
         levels.erase(std::unique(levels.begin(), levels.end(),
                                  [&](double a, double b) { return b - a < depth_tol; }),
                      levels.end());
         for (int n : wnode) {
-            double rel = ref_z - (*var.coord)[n][NDIMS-1];
+            double rel = ref_z - elevation(param, (*var.coord)[n]);
             // nearest division
             double best = div[0];
             for (double d : div)
@@ -4870,7 +4977,12 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
             if (lo != levels.begin())   gap = std::min(gap, rel - *(lo - 1));
             if (std::abs(dz) > 0.49 * gap) continue;     // out of reach -- next remesh
             if (!snap_keeps_quality(param, var, n, -dz)) { ++deferred; continue; }   // next remesh
-            (*var.coord)[n][NDIMS-1] -= dz;              // deeper rel = smaller z
+            // deeper rel = lower: along -z, or inward along the radius, which keeps the node on
+            // its radial wall
+            double up[NDIMS], x[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) x[d] = (*var.coord)[n][d];
+            up_direction(param, x, up);
+            for (int d = 0; d < NDIMS; ++d) (*var.coord)[n][d] -= dz * up[d];
             ++count;
         }
     }
@@ -4946,14 +5058,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         uint late = 0;
         for (int t = 0; t < NSIDEWALL; ++t) {
             // Use prescribed inflow even if the accepted velocity is stationary.
-            const bool inflow_bc = side_wall_vbc_is_inflow(param.bc, t, t_now);
+            const bool inflow_bc = side_wall_vbc_is_inflow(param, t, t_now);
             SideProfile &prof = var.side_profile[t];
             if (!pre.in[t] && !inflow_bc && !prof.empty()) {
                 prof.clear_column();
-                std::cout << "  Erased the side profile at " << SIDEWALL_NAME[t]
+                std::cout << "  Erased the side profile at " << side_wall_name(param.mesh, t)
                           << " (no longer receiving material).\n";
             }
-            if (pre.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
+            if (pre.in[t] && prof.empty()) late |= side_wall_flag(param.mesh, t);
         }
         if (late)
             detect_side_profile(param, var, late);
@@ -5286,25 +5398,35 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
     // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
     // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
+    // In a 2D sector every component comes from the displacement, and coord0 then goes back onto
+    // the bottom arc along its radius, as the reset above puts it.
     if (param.mesh.remeshing_option==13) {
         int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
         auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
+        uint walls = 0;
+        for (int t = 0; t < NSIDEWALL; ++t) walls |= side_wall_flag(param.mesh, t);
+        const bool sector = sector_side_walls(param.mesh);
+        const int nd = sector ? NDIMS : NDIMS-1;
+        const double bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, nbot13, above_floor)
+        #pragma omp parallel for default(none) shared(var, nbot13, above_floor) \
+            firstprivate(walls, sector, nd, bottom_radius)
 #endif
         for (int i=0; i<nbot13; ++i) {
             const int n = (*var.bnodes[iboundz0])[i];
             const uint f = (*var.bcflag)[n];
-            if (is_x0(f) || is_x1(f)
-#ifdef THREED
-                || is_y0(f) || is_y1(f)
-#endif
-               ) continue;                       // on a side wall: see above
-            const int m = nearest_patch_node(var, n, NDIMS-1, above_floor);
+            if (f & walls) continue;             // on a side wall: see above
+            const int m = nearest_patch_node(var, n, nd, above_floor);
             if (m < 0) continue;
-            for (int d=0; d<NDIMS-1; ++d)
+            for (int d=0; d<nd; ++d)
                 (*var.coord0)[n][d] =
                     (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
+            if (sector) {
+                double r2 = 0;
+                for (int d=0; d<NDIMS; ++d) r2 += (*var.coord0)[n][d] * (*var.coord0)[n][d];
+                const double scale = bottom_radius / std::sqrt(r2);
+                for (int d=0; d<NDIMS; ++d) (*var.coord0)[n][d] *= scale;
+            }
         }
     }
 #ifdef NPROF_DETAIL

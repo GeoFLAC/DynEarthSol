@@ -309,7 +309,11 @@ static void declare_parameters(opt::Registry &cfg,
          "restored-wall elements refined to ~resolution, whatever use_mmg_init says (in 3D under "
          "mattype_option 0 this can move a regional-attribute boundary inside the wall band), and "
          "every remesh caps the size target at every restored-wall node at resolution (see "
-         "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give.\n"
+         "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give. In "
+         "a 2D sector (mesh.geometry_option 1) of at most 180 degrees the walls are n0 and n1, "
+         "restored onto their radial lines at angle_min and angle_max, with depths taken along the "
+         "radius; a wall's vbc is inflow when its held normal velocity (outward positive) is "
+         "negative.\n"
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
@@ -2520,6 +2524,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (!(span > 0 && span <= 360))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
                 "mesh.angle_min <= 360.");
+        // The wall coordinate of option 13 (side_wall_coord) reads a point more than 90 degrees
+        // from a wall as far from it, which a sector wider than 180 degrees would not keep true
+        // of the other wall's band.
+        if (p.mesh.remeshing_option == 13 && span > 180)
+            die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 13 restores the n0 and n1 walls of a "
+                "sector of at most 180 degrees (mesh.angle_max - mesh.angle_min).");
         if (p.mesh.remeshing_option == 12 && span >= 360)
             die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 12 restores the n0 wall, which a full "
                 "annulus does not have.");
@@ -2560,8 +2570,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // The others flatten the bottom or restore box walls (remesh() keeps the sector in
             // 2D with MMG).
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
-             p.mesh.remeshing_option != 12,
-             "mesh.remeshing_option other than 0, 1 or 12"},
+             p.mesh.remeshing_option != 12 && p.mesh.remeshing_option != 13,
+             "mesh.remeshing_option other than 0, 1, 12 or 13"},
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED

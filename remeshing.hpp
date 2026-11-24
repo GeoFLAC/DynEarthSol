@@ -5,7 +5,7 @@ int bad_mesh_quality(const Param&, const Variables&, int&, double&);
 void remesh(const Param&, Variables&, int);
 void initialize_elem_size_n(const Variables&, double_vec &);
 void detect_side_profile(const Param&, Variables&, uint side_bits);
-double side_wall_top_z(const Variables&, int t);
+double side_wall_top_z(const Param&, const Variables&, int t);
 
 // Along-strike coordinate of point x (indexed by axis) on restored side wall t: y on the x walls,
 // x on the y walls. A 2D wall is a line: 0.
