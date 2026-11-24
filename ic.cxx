@@ -1114,6 +1114,11 @@ void initial_temperature(const Param &param, const Variables &var,
         die(EXIT_CONFIG_VALUE);
     }
 
+    // A held bottom starts at its value, which the profiles above need not reach there.
+    if (param.bc.has_bottom_temperature)
+        for (int i=0; i<var.nnode; ++i)
+            if ((*var.bcflag)[i] & BOUNDZ0) temperature[i] = param.bc.mantle_temperature;
+
     double max_temp = 0.0;
     for (int i=0; i<var.nnode; ++i)
         if (temperature[i] > max_temp) max_temp = temperature[i];

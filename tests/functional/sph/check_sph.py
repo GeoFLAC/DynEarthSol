@@ -16,6 +16,14 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - option 13: under remeshing_option 13, n0 and n1 pushed in are back on their radial lines
   after each remesh, with their bottom corners on the bottom arc; and a restart under 13 of
   a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build).
+- bottom temperature: under bc.has_bottom_temperature a full annulus conducts to the
+  steady profile T(r) = Ts + dT ln(r/ro) / ln(ri/ro), its inner arc held at
+  mantle_temperature (with the inner arc insulated it would cool towards Ts instead); and
+  the bottom is at mantle_temperature in the first frame, where the half-space start is
+  11 K short of it, and right after each remesh (options 10 and 11).
+- external temperature: ic.temperature_option 90 on a full annulus gives back a field
+  linear in x and z to round-off; a missing file, a node without a temperature or a row
+  without its temperature stops the run (exit 20, 12, 12) before the interpolation.
 - chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
   centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
   degrees, and a restart that turns it stops (exit 22). Remeshed (option 11, MMG), a
@@ -351,6 +359,102 @@ def check_chunk(tmp):
            len(off) > 0 and max(off) < sag, 'largest offset %.3g m' % (max(off) if off else np.inf))
 
 
+def check_bottom_temperature(tmp):
+    ro, h, ts, tb = 1e6, 300e3, 400.0, 1400.0
+    ri = ro - h
+    # 4000 steps of 2.5e13 s (half DES's own diffusion limit): one diffusion time h^2/kappa,
+    # the slowest mode down to 5e-5; gravity 0 and no thermal stress, so nothing moves
+    cfg = case(sim={'max_steps': 4000, 'output_step_interval': 4000},
+               mesh={'angle_min': 0, 'angle_max': 360, 'zlength': h,
+                     'quality_check_step_interval': 4000},
+               control={'fixed_dt': 2.5e13},
+               bc={'surface_temperature': ts, 'mantle_temperature': tb,
+                   'has_bottom_temperature': 'yes'})
+    if not ran('bottom temperature', run(tmp / 'bt', 'bt', cfg)):
+        return
+    d = Dynearthsol(str(tmp / 'bt' / 'bt'))
+    fr = d.frames[-1]
+    x = d.read_field(fr, 'coordinate')
+    t = d.read_field(fr, 'temperature')
+    bottom = (d.read_field(fr, 'bcflag').astype(int) & 16) != 0
+    r = np.hypot(x[:, 0], x[:, 1])
+    steady = ts + (tb - ts) * np.log(r / ro) / np.log(ri / ro)
+    err = np.abs(t - steady).max()
+    expect('bottom temperature: the inner arc stays at mantle_temperature',
+           bottom.any() and np.all(t[bottom] == tb), '%d nodes, off by up to %.3g K'
+           % (np.count_nonzero(bottom), np.abs(t[bottom] - tb).max() if bottom.any() else np.inf))
+    # P1 on a 25 km mesh: h^2 T'' / 8 is about 0.5 K
+    expect('bottom temperature: the annulus reaches the steady log(r) profile (within 2 K)',
+           err < 2.0, 'largest difference %.3g K' % err)
+
+    for option in (0, 1):
+        cfg = case(sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'},
+                   mesh={'remeshing_option': option, 'min_quality': 0.99},
+                   control={'has_moving_mesh': 'yes'},
+                   bc={'surface_temperature': ts, 'mantle_temperature': tb,
+                       'has_bottom_temperature': 'yes'})
+        name = 'btr%d' % option
+        if not ran('bottom temperature, remeshing option %d' % option, run(tmp / name, name, cfg)):
+            continue
+        d = Dynearthsol(str(tmp / name / name))
+        off = []
+        for fr in d.frames:
+            bottom = (d.read_field(fr, 'bcflag').astype(int) & 16) != 0
+            off.append(np.abs(d.read_field(fr, 'temperature')[bottom] - tb).max())
+        expect('bottom temperature: the bottom is at mantle_temperature in every frame, '
+               'with %d remeshes under option %d' % (len(after_remesh(d)), option),
+               len(after_remesh(d)) > 0 and max(off) == 0,
+               'off by up to %.3g K (frame 0 %.3g K)' % (max(off), off[0]))
+
+
+def check_external_temperature(tmp):
+    ro, h = 1e6, 300e3
+    field = lambda x, z: 1000 + 1e-4 * x + 2e-4 * z
+    # a ring triangulation 1 km past both arcs (its chords sag 0.3 km), counter-clockwise
+    nr, nphi = 13, 128
+    r = np.linspace(ro - h - 1e3, ro + 1e3, nr)[:, None]
+    ang = 2 * np.pi * np.arange(nphi) / nphi
+    x, z = (r * np.sin(ang)).ravel(), (r * np.cos(ang)).ravel()
+    tri = []
+    for i in range(nr - 1):
+        for j in range(nphi):
+            a, b = i * nphi + j, i * nphi + (j + 1) % nphi
+            tri += [(a, b, b + nphi), (a, b + nphi, a + nphi)]
+    tri = np.array(tri)
+    cw = ((x[tri[:, 1]] - x[tri[:, 0]]) * (z[tri[:, 2]] - z[tri[:, 0]]) -
+          (z[tri[:, 1]] - z[tri[:, 0]]) * (x[tri[:, 2]] - x[tri[:, 0]])) < 0
+    tri[cw] = tri[cw][:, ::-1]
+    folder = tmp / 'ext'
+    folder.mkdir(parents=True, exist_ok=True)
+    xyz = ['%.6f %.6f' % p for p in zip(x, z)]
+    (folder / 'ext.T').write_text(''.join('%s %.12g\n' % (p, field(u, v)) for p, u, v in zip(xyz, x, z)))
+    (folder / 'ext.nodes').write_text('\n'.join(xyz) + '\n')
+    (folder / 'ext.conn').write_text(''.join('%d %d %d\n' % tuple(t) for t in tri))
+    cfg = case(mesh={'angle_min': 0, 'angle_max': 360, 'zlength': h},
+               ic={'temperature_option': 90, 'Temp_filename': 'ext.T',
+                   'Nodes_filename': 'ext.nodes', 'Connectivity_filename': 'ext.conn'})
+    if not ran('external temperature', run(folder, 'ext', cfg)):
+        return
+    d = Dynearthsol(str(folder / 'ext'))
+    xz = d.read_field(0, 'coordinate')
+    err = np.abs(d.read_field(0, 'temperature') - field(xz[:, 0], xz[:, 1])).max()
+    expect('external temperature: option 90 gives back a field linear in x and z on an annulus',
+           err < 1e-6, 'largest difference %.3g K' % err)
+
+    # a missing temperature file, one without the last node, one whose first row lacks its
+    # temperature
+    rows = (folder / 'ext.T').read_text().splitlines(True)
+    (folder / 'short.T').write_text(''.join(rows[:-1]))
+    (folder / 'col.T').write_text(rows[0].rsplit(' ', 1)[0] + '\n' + ''.join(rows[1:]))
+    for what, tfile, code in (('a missing temperature file', 'none.T', 20),
+                              ('a node without a temperature', 'short.T', 12),
+                              ('a row without its temperature', 'col.T', 12)):
+        cfg['ic']['Temp_filename'] = tfile
+        r = run(folder, 'bad', cfg)
+        expect('external temperature: %s exits %d' % (what, code), r.returncode == code,
+               'exit %d' % r.returncode)
+
+
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
 try:
@@ -359,6 +463,8 @@ try:
     check_restart(tmp)
     check_elastic(tmp)
     check_option13(tmp)
+    check_bottom_temperature(tmp)
+    check_external_temperature(tmp)
     if a.exe3d:
         check_chunk(tmp)
 finally:

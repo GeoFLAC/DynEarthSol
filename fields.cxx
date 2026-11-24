@@ -234,6 +234,8 @@ void update_temperature(const Param &param, const Variables &var,
                 const int n=rows.ids?rows.ids[row]:row;
                 if ((*var.bcflag)[n] & BOUNDZ1)
                     temperature[n] = param.bc.surface_temperature;
+                else if (param.bc.has_bottom_temperature && ((*var.bcflag)[n] & BOUNDZ0))
+                    temperature[n] = param.bc.mantle_temperature;
                 else {
                     double tdot = 0;
 
@@ -244,8 +246,8 @@ void update_temperature(const Param &param, const Variables &var,
                     for (int k=0; k<npatch; ++k)
                         tdot += tmp_result[patch[k]][lpatch[k]];
                     // Combining temperature update and bc in the same loop for efficiency,
-                    // since only the top boundary has Dirichlet bc, and all the other boundaries
-                    // have no heat flux bc.
+                    // since only the top boundary (and the bottom, if bc.has_bottom_temperature)
+                    // has Dirichlet bc, and all the other boundaries have no heat flux bc.
                     temperature[n] -= var.dt * tdot / (*var.tmass)[n];
                 }
             }

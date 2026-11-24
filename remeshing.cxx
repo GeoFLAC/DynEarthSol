@@ -5400,6 +5400,18 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }
     }
 
+    if (param.bc.has_bottom_temperature) {
+        // A held bottom: the interpolated field only approximates it on the new bottom nodes,
+        // and the reset above writes the initial field's maximum.
+        const int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param, var) firstprivate(nbot)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i=0; i<nbot; ++i)
+            (*var.temperature)[(*var.bnodes[iboundz0])[i]] = param.bc.mantle_temperature;
+    }
+
     // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
     // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
     // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement

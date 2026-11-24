@@ -20,10 +20,16 @@ void read_external_temperature_from_comsol(const Param &param,
     double_vec xs, ys, zs, Ts;
     {
         std::ifstream inputFile(param.ic.Temp_filename.c_str());
+        if (! inputFile) {
+            std::cerr << "Error: Cannot open ic.Temp_filename '" << param.ic.Temp_filename << "'\n";
+            die(EXIT_IO_OPEN);
+        }
         std::string line;
+        int lineno = 0;
 
         while(std::getline(inputFile, line)) {
-            if (!line.length() || line[0] == '%')
+            ++lineno;
+            if (line.find_first_not_of(" \t\r") == std::string::npos || line[0] == '%')
                 continue;
             std::istringstream iss(line);
 
@@ -32,6 +38,11 @@ void read_external_temperature_from_comsol(const Param &param,
                 iss>>x>>y>>z>>T;
             else
                 iss>>x>>y>>T;
+            if (! iss) {
+                std::cerr << "Error: line " << lineno << " of ic.Temp_filename is not "
+                          << (NDIMS == 3 ? "x y z" : "x y") << " temperature: '" << line << "'\n";
+                die(EXIT_CONFIG_DATA);
+            }
 
             xs.push_back(x);
             ys.push_back(y);
@@ -45,11 +56,16 @@ void read_external_temperature_from_comsol(const Param &param,
     int_vec nis;
     {
         std::ifstream ninputFile(param.ic.Nodes_filename.c_str());
+        if (! ninputFile) {
+            std::cerr << "Error: Cannot open ic.Nodes_filename '" << param.ic.Nodes_filename << "'\n";
+            die(EXIT_IO_OPEN);
+        }
         std::string nline;
-        int ni = 0;
+        int ni = 0, lineno = 0;
 
         while(std::getline(ninputFile, nline)) {
-            if (!nline.length() || nline[0] == '#')
+            ++lineno;
+            if (nline.find_first_not_of(" \t\r") == std::string::npos || nline[0] == '#')
                 continue;
             std::istringstream iss(nline);
 
@@ -58,6 +74,11 @@ void read_external_temperature_from_comsol(const Param &param,
                 iss>>x>>y>>z;
             else
                 iss>>x>>y;
+            if (! iss) {
+                std::cerr << "Error: line " << lineno << " of ic.Nodes_filename is not "
+                          << (NDIMS == 3 ? "x y z" : "x y") << ": '" << nline << "'\n";
+                die(EXIT_CONFIG_DATA);
+            }
 
             nis.push_back(ni);
             nxs.push_back(x);
@@ -65,9 +86,18 @@ void read_external_temperature_from_comsol(const Param &param,
             nzs.push_back(z);
 
             /* Assign temperature to the nodes according to the order in node-coord profile.*/
-            for (size_t j=0; j<xs.size();++j) {
-                if (abs(nxs[ni]-xs[j])<0.001 && abs(nys[ni]-ys[j])<0.001 && abs(nzs[ni]-zs[j])<0.001)
+            size_t j = 0;
+            for (; j<xs.size(); ++j) {
+                if (abs(nxs[ni]-xs[j])<0.001 && abs(nys[ni]-ys[j])<0.001 && abs(nzs[ni]-zs[j])<0.001) {
                     nTs.push_back(Ts[j]);
+                    break;
+                }
+            }
+            if (j == xs.size()) {
+                std::cerr << "Error: node " << ni << " of ic.Nodes_filename (" << x << ", " << y;
+                if (NDIMS == 3) std::cerr << ", " << z;
+                std::cerr << ") has no temperature in ic.Temp_filename\n";
+                die(EXIT_CONFIG_DATA);
             }
             ++ni;
         }
@@ -91,19 +121,30 @@ void read_external_temperature_from_comsol(const Param &param,
     int_vec es, n0s, n1s, n2s, n3s;
     {
         std::ifstream einputFile(param.ic.Connectivity_filename.c_str());
+        if (! einputFile) {
+            std::cerr << "Error: Cannot open ic.Connectivity_filename '" << param.ic.Connectivity_filename << "'\n";
+            die(EXIT_IO_OPEN);
+        }
         std::string eline;
         int e = 0;
 
         while(std::getline(einputFile, eline)) {
-            if (!eline.length() || eline[0] == '#')
+            if (eline.find_first_not_of(" \t\r") == std::string::npos || eline[0] == '#')
                 continue;
             std::istringstream iss(eline);
 
-            int n0, n1, n2, n3 = 0;
+            int n0 = -1, n1 = -1, n2 = -1, n3 = 0;
             if (NDIMS == 3)
                 iss>>n0>>n1>>n2>>n3;
             else
                 iss>>n0>>n1>>n2;
+            const int ns[4] = {n0, n1, n2, n3};
+            for (int l=0; l<NODES_PER_ELEM; ++l)
+                if (! iss || ns[l] < 0 || ns[l] >= nnodes) {
+                    std::cerr << "Error: element " << e << " of ic.Connectivity_filename has a node "
+                              << "outside 0 to " << nnodes - 1 << " (the nodes of ic.Nodes_filename)\n";
+                    die(EXIT_CONFIG_DATA);
+                }
             n0s.push_back(n0);
             n1s.push_back(n1);
             n2s.push_back(n2);
@@ -112,6 +153,11 @@ void read_external_temperature_from_comsol(const Param &param,
 
             ++e;
         }
+    }
+    if (es.empty()) {
+        std::cerr << "Error: ic.Connectivity_filename '" << param.ic.Connectivity_filename
+                  << "' has no elements\n";
+        die(EXIT_CONFIG_DATA);
     }
 
     /* Write nodes to conn_t connectivity(nelem).*/
