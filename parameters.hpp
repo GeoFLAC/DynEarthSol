@@ -340,6 +340,8 @@ struct Control {
 
     bool is_quasi_static;
     bool has_thermal_diffusion;
+                                   // DEV(open, 2026-12-14): fold into has_shear_heating or keep;
+                                   //   undecided (doc/dev/compaction-flow.md, retired-options)
     bool has_darcy_heat_advection;
     bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
