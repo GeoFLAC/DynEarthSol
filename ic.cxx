@@ -554,6 +554,13 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         return;
     }
 
+    // In a 2D sector the zone is laid out as in a box over the arc: x is the distance along the top
+    // surface from the angle_min side, xlength that arc's length, and z the elevation.
+    const bool sector = param.mesh.geometry_option != 0;
+    const double half_arc = 0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD *
+                            param.mesh.outer_radius;
+    const double xlength = sector ? 2 * half_arc : param.mesh.xlength;
+
     Zone *weakzone;
     Value *weakvalue;
 
@@ -566,7 +573,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         break;
     case 1:
         // a planar weak zone, cut through top center
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
 #endif
@@ -586,7 +593,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
     case 2:
         // a ellipsoidal weak zone
         double semi_axis[NDIMS];
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
         semi_axis[0] = param.ic.weakzone_xsemi_axis;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
@@ -599,7 +606,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         break;
     case 3:
         // a Gaussian distribution point weak zone
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
 #endif
@@ -612,7 +619,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         // In any xz cross-section: same geometry as case 1 (azimuth + inclination + halfwidth).
         // In map view: fault x-position is shifted by A*exp(-(y-y0)^2/(2*sigma^2)),
         // producing a Gaussian bulge along strike.
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
 #endif
@@ -639,13 +646,13 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         const int n = param.ic.weakzone_num_segments;
         double_vec xc(n), zc(n);
         for (int i = 0; i < n; ++i) {
-            xc[i] = param.ic.weakzone_segments_xcenter[i] * param.mesh.xlength;
+            xc[i] = param.ic.weakzone_segments_xcenter[i] * xlength;
             zc[i] = -param.ic.weakzone_segments_zcenter[i] * param.mesh.zlength;
         }
         double_vec xmin_seg(n), xmax_seg(n);
         for (int i = 0; i < n; ++i) {
-            xmin_seg[i] = param.ic.weakzone_segments_x_min[i] * param.mesh.xlength;
-            xmax_seg[i] = param.ic.weakzone_segments_x_max[i] * param.mesh.xlength;
+            xmin_seg[i] = param.ic.weakzone_segments_x_min[i] * xlength;
+            xmax_seg[i] = param.ic.weakzone_segments_x_max[i] * xlength;
         }
         double_vec zmin_seg(n), zmax_seg(n);
         for (int i = 0; i < n; ++i) {
@@ -697,6 +704,12 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         }
         for (int d=0; d<NDIMS; ++d) {
             center[d] /= NODES_PER_ELEM;
+        }
+        if (sector) {
+            const double x = half_arc +
+                             along_surface(param.mesh.outer_radius, middle_angle(param), center);
+            center[NDIMS-1] = elevation(param, center);
+            center[0] = x;
         }
 
         if (weakzone->contains(center))

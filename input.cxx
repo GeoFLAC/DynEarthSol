@@ -904,7 +904,10 @@ static void declare_parameters(opt::Registry &cfg,
          "3: Gaussian distribution point weak zone with specified center location and standard deviation.\n"
          "4: multiple planar segments; each segment uses the same parameters as option 1 but given as '[v0, v1, ...]' arrays.\n"
          "936: the fault features of the Geodynamic World Builder world ic.gwb_filename (needs a build with "
-         "usegwb=1): weakzone_plstrain in the elements whose centroid lies in one.\n")
+         "usegwb=1): weakzone_plstrain in the elements whose centroid lies in one.\n"
+         "In a 2D sector (mesh.geometry_option 1) the options other than 936 take x as the distance "
+         "along the top surface from angle_min, the arc's length for mesh.xlength, and z as the "
+         "elevation.\n")
         ("ic.is_restarting_weakzone", opt::value<bool>(&p.ic.is_restarting_weakzone)->default_value(false),
          "Create a new weakzone when restarting?")
         ("ic.weakzone_plstrain", opt::value<double>(&p.ic.weakzone_plstrain)->default_value(0.1),
@@ -2552,7 +2555,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
              "mesh.remeshing_option other than 0 or 12"},
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
+#ifdef THREED
             {p.ic.weakzone_option != 0, "ic.weakzone_option != 0"},
+#else
+            // ic.cxx lays the others out over the arc
+            {p.ic.weakzone_option == 936, "ic.weakzone_option = 936"},
+#endif
             {p.mat.phase_change_option != 0, "mat.phase_change_option != 0"},
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
