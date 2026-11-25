@@ -66,6 +66,13 @@ Every save of a spherical run carries a nodal `elevation`, `|x| - outer_radius`.
 `2vtk.py` then takes the horizon as the initial elevation and the location as the
 initial angle (2D, `location_angle`) or longitude and latitude (3D), in degrees.
 
+## Example
+
+`examples/annulus-convection.cfg` is isoviscous convection in a full annulus at Ra = 1e4,
+started from a field that `examples/annulus-convection.py` writes for
+`ic.temperature_option 90`. Its header gives ASPECT's steady Nusselt number, RMS velocity
+and mean temperature for the same case, and this case's at 100 km.
+
 ## Checks
 
 `tests/functional/sph/check_sph.py --exe dynearthsol2d --exe3d dynearthsol3d` runs the
