@@ -16,6 +16,10 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - free slip: code 1 on a moving sector's arcs (0 and 0.1 mm/s out) and, with --exe3d, a
   great-circle chunk's bottom holds every node's radial velocity while n0 pushes the domain
   along it, and keeps n0's push where they meet.
+- free slip under pressure: lithostatic and at rest, a full annulus whose free-slip arcs'
+  nodes are unevenly spaced (and, with --exe3d, a full shell) has no larger tangential force
+  on its bottom nodes than inside: the lithostatic support on the chords takes the pressure's
+  push along their mean normal; released, a top takes a free top's step.
 - net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
   its checkpoint's velocity is gone after one step.
 - PT: one quasi-static step of an unloaded elastic full annulus held at the bottom (and, with
@@ -331,6 +335,62 @@ def check_free_slip(tmp):
             expect('free slip, %s: where n0 meets the %s, n0 moves in at the push' % (label, side),
                    edge.any() and off.max() < 1e-9 * push,
                    '%d nodes, off by up to %.3g m/s' % (edge.sum(), off.max() if edge.any() else np.inf))
+
+
+def uneven_annulus_poly(path, outer, inner, n=128):
+    """A full annulus whose arcs' nodes alternate 0.6 and 1.4 times their mean spacing."""
+    ang = 2 * np.pi * (np.arange(n) + 0.2 * (-1) ** np.arange(n)) / n
+    pts = np.concatenate([r * np.c_[np.sin(ang), np.cos(ang)] for r in (outer, inner)])
+    lines = ['%d 2 0 0' % len(pts)] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
+    lines += ['%d 1' % (2 * n)] + ['%d %d %d 32' % (i, i, (i + 1) % n) for i in range(n)]
+    lines += ['%d %d %d 16' % (i + n, i + n, (i + 1) % n + n) for i in range(n)]
+    lines += ['0', '1', '0 0 %.17g 0 -1' % (0.5 * (outer + inner))]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def check_free_slip_support(tmp):
+    """A free-slip sphere's facets are chords: where its nodes are unevenly spaced, the pressure
+    inside pushes each one along its facets' mean normal, off its radius. Lithostatic, at rest,
+    a full annulus whose arcs' nodes alternate 0.6 and 1.4 times their spacing (and, with
+    --exe3d, a full shell, its cubed spheres uneven near the cube's corners) has no larger
+    tangential force on its bottom nodes than the discretization leaves inside (without the
+    support on the chords, 117 and 3.3 times it)."""
+    folder = tmp / 'fss'
+    folder.mkdir(parents=True, exist_ok=True)
+    uneven_annulus_poly(folder / 'uneven.poly', 1e6, 700e3)
+    runs = [('annulus', exe, {'angle_min': 0, 'angle_max': 360, 'meshing_option': 90,
+                              'poly_filename': 'uneven.poly'})]
+    if a.exe3d:
+        runs.append(('shell', Path(a.exe3d), {'chunk_option': 2, 'resolution': 100e3}))
+    for label, program, mesh in runs:
+        cfg = case(mesh=dict(mesh, zlength=300e3), control={'gravity': 10},
+                   bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
+                   mat={'rheology_type': 'elastic'})
+        cfg['sim']['modelname'] = label
+        if not ran('free slip under pressure, %s' % label,
+                   run_des(program, folder, label, cfg, timeout=600, check=False)):
+            continue
+        d = Dynearthsol(str(folder / label))
+        x, F = d.read_field(1, 'coordinate'), d.read_field(1, 'force')
+        f = d.read_field(1, 'bcflag').astype(int)
+        up = x / np.linalg.norm(x, axis=1)[:, None]
+        ft = np.linalg.norm(F - np.einsum('ij,ij->i', F, up)[:, None] * up, axis=1)[(f & 16) != 0]
+        inside = np.sqrt((F[f == 0] ** 2).sum(axis=1).mean())
+        expect('free slip under pressure, %s: no tangential push on the bottom beyond the '
+               'discretization inside' % label, ft.max() < 2 * inside,
+               'largest %.3g N, %.3g times the inner nodes\' rms force' % (ft.max(), ft.max() / inside))
+    # released before the first step (bc.vbc_val_z1_loading_period 0), a top that held its radial
+    # velocity carries no support: its PT step is a free top's
+    vel = {}
+    for label, bc in (('free', {'vbc_z1': 0}),
+                      ('released', {'vbc_z1': 1, 'vbc_val_z1': 0, 'vbc_val_z1_loading_period': 0})):
+        cfg = case(control=dict(PT, gravity=10), mat={'rheology_type': 'elastic'}, bc=bc)
+        if not ran('free slip under pressure, %s top' % label, run(folder, 'top' + label, cfg)):
+            return
+        vel[label] = Dynearthsol(str(folder / ('top' + label))).read_field(1, 'velocity')
+    diff = np.abs(vel['released'] - vel['free']).max()
+    expect('free slip under pressure: a released top takes a free top\'s step', diff == 0,
+           'velocities differ by up to %.3g m/s (of %.3g)' % (diff, np.abs(vel['free']).max()))
 
 
 def check_net_rotation(tmp):
@@ -1399,6 +1459,7 @@ try:
     check_restart(tmp)
     check_elastic(tmp)
     check_free_slip(tmp)
+    check_free_slip_support(tmp)
     check_net_rotation(tmp)
     check_pt(tmp)
     check_option13(tmp)

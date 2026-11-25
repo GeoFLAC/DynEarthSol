@@ -1340,8 +1340,13 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     #pragma acc wait
 
     for (int i=0; i<nbdrytypes; i++) {
-        // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading
-        if (!param.bc.side[i].support) continue;
+        // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water
+        // loading; and a sphere holding its radial velocity alone (free slip) until released.
+        // Its facets are chords, so the pressure inside pushes each node along their mean
+        // normal, not quite along the radius it holds: the support, normal to each facet, takes
+        // the lithostatic part of that push away from the free tangents.
+        if (!param.bc.side[i].support &&
+            !(radial_normal(param, i) && var.time <= param.bc.side[i].release_time)) continue;
 
         // Plain host reads of two vector sizes: an `acc kernels` block here becomes a serial device
         // kernel plus a synchronization per boundary per step (nvc++).
