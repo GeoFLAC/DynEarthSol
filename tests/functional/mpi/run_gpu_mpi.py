@@ -195,16 +195,21 @@ def main():
                     cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(source/'result'),
                                       restarting_from_frame=str(frame))
                 restart_from(start,0)
-                reference,_,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
+                reference,reference_log,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
                 # A wall's top rise (|x| - R) and a displacement (x - coord0) are differences of
-                # radius-sized values, and a remesh remaps coord0 with barycentric weights that
-                # round to ~1e-13: both may differ by 1e-12 of R. The surface dh and its volume
-                # come from elevations that each carry R's rounding, 1e-9 m on the Earth: a
-                # relative 1e-6 of them is a relief of a millimetre. The PT residual force is
-                # what the iteration leaves below its threshold, which the order of the device's
-                # sums changes: it is compared to a tenth of its largest value.
+                # radius-sized values: both may differ by 1e-12 of R. Each remesh remaps coord0 with
+                # barycentric weights that round to ~1e-13, so a displacement may differ by that
+                # once per remesh before the frame (the chunk: 2.2, 6.9 and 9.8 um after 1, 2 and
+                # 3 remeshes, its coordinates 4 nm apart). The surface
+                # dh and its volume come from elevations that each carry R's rounding, 1e-9 m on
+                # the Earth: a relative 1e-6 of them is a relief of a millimetre. The PT residual
+                # force is what the iteration leaves below its threshold, which the order of the
+                # device's sums changes: it is compared to a tenth of its largest value.
                 far=1e-12*float(cfg['mesh']['outer_radius'])
-                tolerances={'side_prof_top_rise':(a.rtol,far),'displacement':(a.rtol,far),
+                def tolerances(frame):
+                    end=reference_log.find('Output # {},'.format(frame))
+                    remeshed=reference_log[:end].count('Remeshing starts') if end>=0 else baseline['remeshes']
+                    return {'side_prof_top_rise':(a.rtol,far),'displacement':(a.rtol,far*max(1,remeshed)),
                             'surface dh':(1e-6,0.0),'dv surface acc':(1e-6,0.0),
                             'PT residual force':(0.1,0.0)}
                 # option 13 keeps each wall's side profile in the checkpoint: each GPU run resumes
@@ -218,12 +223,12 @@ def main():
                 single=None
                 for ranks in sorted(a.ranks):
                     current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
-                    checks=[compare_fields(reference,current,frame,kind,a.rtol,tolerances=tolerances)
+                    checks=[compare_fields(reference,current,frame,kind,a.rtol,tolerances=tolerances(frame))
                             for kind in ('save','chkpt') for frame in range(1,5)]
                     if single:
                         for kind in ('save','chkpt'):
                             for frame in range(1,5):
-                                compare_fields(single,current,frame,kind,a.rtol,tolerances=tolerances)
+                                compare_fields(single,current,frame,kind,a.rtol,tolerances=tolerances(frame))
                     if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
                     if ranks==1:single=current
                     report['checks'].append(dict(case=label,ranks=ranks,devices=device_records(log,ranks),
@@ -235,9 +240,9 @@ def main():
                         resumed,resume_log,resume_timing=run(label+'-gpu'+str(ranks)+'-restart',cfg,
                                                              executables['gpu'+suffix],ranks)
                         resume_checks=[compare_fields(restart_reference,resumed,frame,kind,a.rtol,
-                                                      tolerances=tolerances)
+                                                      tolerances=tolerances(frame))
                                        for kind in ('save','chkpt') for frame in (3,4)]
-                        for frame in (3,4):compare_fields(current,resumed,frame,rtol=a.rtol,tolerances=tolerances)
+                        for frame in (3,4):compare_fields(current,resumed,frame,rtol=a.rtol,tolerances=tolerances(frame))
                         report['checks'].append(dict(case=label+'-restart',ranks=ranks,
                                                      devices=device_records(resume_log,ranks),timing=resume_timing,
                                                      comparisons=resume_checks,checkpoint_source=str(current)))
