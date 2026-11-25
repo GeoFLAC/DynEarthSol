@@ -659,13 +659,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin_chkpt.read_array(normals, "boundary normals");
         for (int i=0; i<nbdrytypes; ++i)
             for (int d=0; d<NDIMS; ++d) (*var.bnormals)[i][d] = normals[i*NDIMS + d];
-#ifndef THREED
-        // remeshing_option 13 puts a sector's walls back onto their radial lines at angle_min and
-        // angle_max, whatever an earlier run left (option 12 turns n0 through its top corner).
-        if (param.mesh.remeshing_option == 13 && sector_side_walls(param.mesh))
-            for (int t = 0; t < NSIDEWALL; ++t)
-                sector_wall_normal(param.mesh, t, (*var.bnormals)[t == 0 ? iboundn0 : iboundn1]);
-#endif
+        use_radial_wall_normals(param, *var.bnormals);
         create_boundary_edges(param, var, var.edge_vec, var.edge_slot);
     }
     else

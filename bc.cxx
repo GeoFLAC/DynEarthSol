@@ -296,7 +296,21 @@ void create_boundary_normals(const Param &param, const Variables &var, array_t &
         }
     }
 
+    use_radial_wall_normals(param, bnormals);
     create_boundary_edges(param, var, edge_vec, edge_slot);
+}
+
+
+// remeshing_option 13 puts a 2D sector's walls n0 and n1 back onto their radial lines at
+// angle_min and angle_max: they take those lines' normals, at the start and on a restart, so a
+// restart remeshes as the run does whatever an earlier run left (option 12 turns n0).
+void use_radial_wall_normals(const Param &param, array_t &bnormals)
+{
+#ifndef THREED
+    if (param.mesh.remeshing_option == 13 && sector_side_walls(param.mesh))
+        for (int t = 0; t < NSIDEWALL; ++t)
+            sector_wall_normal(param.mesh, t, bnormals[t == 0 ? iboundn0 : iboundn1]);
+#endif
 }
 
 

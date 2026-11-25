@@ -6,6 +6,7 @@ void convert_bc_codes(Param &p);
 double find_max_vbc(const BC &bc);
 void create_boundary_normals(const Param &param, const Variables &var, array_t &bnormals,
                              double_vec& edge_vec, int* edge_slot);
+void use_radial_wall_normals(const Param &param, array_t &bnormals);
 void create_boundary_edges(const Param &param, const Variables &var, double_vec& edge_vec,
                            int* edge_slot);
 double_vec vbc_controls(const Param &param, const Variables &var);
