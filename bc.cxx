@@ -104,6 +104,25 @@ bool supported(const BC &bc, int i, bool free_normal)
 } // anonymous namespace
 
 
+// The spheres of mesh.geometry_option 1 (BOUNDZ0, BOUNDZ1) whose radial velocity is held at zero
+// for the whole run, the top only without surface processes: they keep their radius.
+uint held_spheres(const Param &param)
+{
+    if (param.mesh.geometry_option != 1) return 0;
+    uint spheres = 0;
+    const int side[2] = {iboundz0, iboundz1};
+    const uint flag[2] = {BOUNDZ0, BOUNDZ1};
+    for (int k=0; k<2; ++k) {
+        const SideBC &s = param.bc.side[side[k]];
+        if (s.type[0] == 'v' && s.value[0] == 0 && !s.normal_follows_period &&
+            s.release_time == std::numeric_limits<double>::max() &&
+            (side[k] == iboundz0 || param.control.surface_process_option == 0))
+            spheres |= flag[k];
+    }
+    return spheres;
+}
+
+
 // Read the velocity and stress codes into one table per side, in the side's frame
 // (see SideBC). Zeros on a negative axis are stored as -0.0, so that turning a value
 // back into a global component gives +0.0.

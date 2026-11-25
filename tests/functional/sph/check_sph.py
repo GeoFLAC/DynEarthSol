@@ -885,7 +885,7 @@ def check_chunk(tmp):
     cfg = case(sim={'max_steps': 15, 'output_step_interval': 5, 'has_output_during_remeshing': 'yes'},
                mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
                      'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 11,
+                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 1,
                      'quality_check_step_interval': 5, 'min_quality': 0.99},
                control={'gravity': 10, 'has_moving_mesh': 'yes'},
                bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
@@ -1020,6 +1020,37 @@ def check_shell(tmp):
     speed = np.linalg.norm(omega) * radius
     expect('shell: a rigid rotation of a free-slip shell is gone after one step',
            left < 1e-9 * speed, 'largest velocity left %.3g m/s of %.3g' % (left, speed))
+
+
+def check_held_spheres(tmp):
+    """Free-slip spheres held at their radii stay on them through forced remeshes: a remesh that
+    moves their nodes puts them back."""
+    runs = [('annulus', exe, 1e6, 150e3, {'angle_min': 0, 'angle_max': 360, 'resolution': 25e3})]
+    if a.exe3d:
+        runs.append(('shell', Path(a.exe3d), 6371e3, 2890e3,
+                     {'outer_radius': 6371e3, 'zlength': 2890e3, 'resolution': 500e3,
+                      'chunk_option': 2}))
+    for what, program, radius, thickness, mesh in runs:
+        cfg = case(sim={'max_steps': 15, 'output_step_interval': 5,
+                        'has_output_during_remeshing': 'yes'},
+                   mesh=dict(mesh, remeshing_option=1, quality_check_step_interval=5,
+                             min_quality=0.99),
+                   control={'gravity': 10, 'has_moving_mesh': 'yes'},
+                   bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0})
+        name = 'held%s' % what
+        cfg['sim']['modelname'] = name
+        label = 'held spheres, %s' % what
+        if not ran(label, run_des(program, tmp / 'held', name, cfg, timeout=600, check=False)):
+            continue
+        d = Dynearthsol(str(tmp / 'held' / name))
+        frames = after_remesh(d)
+        off = [off_spheres(d, fr, radius, thickness) for fr in frames]
+        top = max(o[0] for o in off) if off else np.inf
+        bottom = max(o[1] for o in off) if off else np.inf
+        expect('%s: top and bottom on their spheres after each remesh' % label,
+               len(frames) > 0 and max(top, bottom) < 1e-6 * radius / 1e6,
+               '%d remeshes, top up to %.3g m, bottom up to %.3g m off'
+               % (len(frames), top, bottom))
 
 
 def check_option13_taper(tmp):
@@ -1730,6 +1761,7 @@ try:
     check_external_temperature(tmp)
     check_sector_diffusion(tmp)
     check_coarse_arcs(tmp)
+    check_held_spheres(tmp)
     if a.exe3d:
         check_chunk(tmp)
         check_chunk13(tmp)

@@ -3,6 +3,7 @@
 
 bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
+uint held_spheres(const Param &param);
 double find_max_vbc(const BC &bc);
 void create_boundary_normals(const Param &param, const Variables &var, array_t &bnormals,
                              double_vec& edge_vec, int* edge_slot);
