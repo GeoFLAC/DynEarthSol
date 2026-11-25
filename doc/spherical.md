@@ -44,6 +44,14 @@ threads, MPI ranks or GPUs.
 | 2D | 0, 1 (restores the bottom arc), 12 (n0 radial through its top corner), 13 (restores the bottom arc and the radial walls n0 and n1) |
 | 3D | 0, 1 (restores the bottom sphere); 13 in a great-circle chunk (also restores its four walls) |
 
+Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
+moved, on an elastic or Winkler foundation, keeps the difference as volume. A domain pushed in
+through a wall then needs its dynamic relaxation fast enough that the column does not ring on
+its foundation: a 600 x 300 x 200 km great-circle chunk with 5 cm/yr of inflow through one
+wall, on a Winkler bottom under option 13, oscillated radially at up to 76 cm/yr and rose
+4.5 km within 10 kyr with `control.inertial_scaling` 1e4 (the default is 1e5), and rose about
+1 km in 100 kyr, without oscillating, with 1e2.
+
 ## Supported and refused options
 
 Supported with `geometry_option = 1`: thermal diffusion with a held bottom temperature
