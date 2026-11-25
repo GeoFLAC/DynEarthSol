@@ -2041,6 +2041,15 @@ void new_mesh_uniform_resolution(const Param& param, Variables& var)
 }
 
 
+// The fewest pieces of an arc of span radians on a spherical mesh's boundary: at most a third of
+// a circle each, as a closed circle's 3. A piece of 180 degrees or more would close the boundary
+// the other way round, or through the centre.
+static int arc_pieces(double span)
+{
+    return static_cast<int>(std::ceil(span / (2 * M_PI / 3) - 1e-9));
+}
+
+
 #ifndef THREED
 // mesh.geometry_option 1, meshing_option 1 (2D): the annulus centred at the origin of the
 // x-z plane, or its sector from mesh.angle_min to mesh.angle_max (degrees from +z toward +x),
@@ -2068,8 +2077,7 @@ static void new_mesh_spherical(const Param& param, Variables& var)
         segflags.push_back(flag);
     };
 
-    // A closed circle needs at least 3 pieces; an open arc at least 1.
-    const int nmin = full ? 3 : 1;
+    const int nmin = arc_pieces(span);
     const int n_out = std::max(nmin, static_cast<int>(std::ceil(r_out * span / m.resolution)));
     const int n_in = std::max(nmin, static_cast<int>(std::ceil(r_in * span / m.resolution)));
     if (full) {
@@ -2222,10 +2230,12 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const double ha = 0.5 * m.xlength / r_out, hb = 0.5 * m.ylength / r_out;
     double cen[3], ax[3], ay[3];
     chunk_frame(m, cen, ax, ay);
-    const int nlon = std::max(1, static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
-                                                             r_out * cos_max * dlon / m.resolution)));
-    const int nlat = std::max(1, static_cast<int>(std::ceil(great ? m.ylength / m.resolution :
-                                                             r_out * dlat / m.resolution)));
+    const int nlon = std::max(arc_pieces(great ? 2 * ha : dlon),
+                              static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
+                                                         r_out * cos_max * dlon / m.resolution)));
+    const int nlat = std::max(arc_pieces(great ? 2 * hb : dlat),
+                              static_cast<int>(std::ceil(great ? m.ylength / m.resolution :
+                                                         r_out * dlat / m.resolution)));
     const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
     const uint flag_j0 = great ? BOUNDN2 : BOUNDY0, flag_j1 = great ? BOUNDN3 : BOUNDY1;
 

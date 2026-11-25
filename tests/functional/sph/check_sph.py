@@ -1621,6 +1621,39 @@ def check_chunk_diffusion(tmp):
     expect_bump('chunk', res['dchunk'], res['dbox'], 2 * math.pi * 40e3**2 * 2e3, 'm^3')
 
 
+def check_coarse_arcs(tmp):
+    """A coarse resolution still cuts a wide arc into pieces of at most 120 degrees: one piece
+    of 180 degrees or more closes the mesh the other way round, or through the centre."""
+    runs = [('sector, %d degrees' % span, exe, {'angle_min': 0, 'angle_max': span}, {})
+            for span in (240, 180)]
+    if a.exe3d:
+        runs.append(('lon/lat chunk, 240 degrees of longitude', Path(a.exe3d),
+                     {'chunk_option': 0, 'lon_min': 0, 'lon_max': 240, 'lat_min': -10,
+                      'lat_max': 10},
+                     {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}))
+    for k, (what, program, mesh, bc) in enumerate(runs):
+        cfg = case(mesh=dict(mesh, resolution=5e6), bc=bc)
+        name = 'coarse%d' % k
+        cfg['sim']['modelname'] = name
+        try:
+            r = run_des(program, tmp / 'coarse', name, cfg, timeout=150, check=False)
+        except subprocess.TimeoutExpired:
+            expect('coarse arcs, %s runs' % what, False, 'no mesh in 150 s')
+            continue
+        if not ran('coarse arcs, %s' % what, r):
+            continue
+        d = Dynearthsol(str(tmp / 'coarse' / name))
+        c = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')].mean(axis=1)
+        if program == exe:
+            ang, hi = np.degrees(np.arctan2(c[:, 0], c[:, 1])) % 360, mesh['angle_max']
+        else:
+            ang, hi = np.degrees(np.arctan2(c[:, 1], c[:, 0])) % 360, mesh['lon_max']
+        out = np.count_nonzero(ang > hi)
+        expect('coarse arcs, %s at 5000 km: every element inside it' % what, out == 0,
+               '%d of %d element centres outside, at %.4g to %.4g degrees'
+               % (out, len(ang), ang.min(), ang.max()))
+
+
 def check_sector_diffusion(tmp):
     # the same in 2D: a box .poly 300 km wide and 50 km deep with the bump on top every 5 km, and
     # laid over the arc of a sector from 40 degrees (utils/poly_over_arc.py); 200 steps at 5 m^2/s
@@ -1696,6 +1729,7 @@ try:
     check_bottom_temperature(tmp)
     check_external_temperature(tmp)
     check_sector_diffusion(tmp)
+    check_coarse_arcs(tmp)
     if a.exe3d:
         check_chunk(tmp)
         check_chunk13(tmp)
