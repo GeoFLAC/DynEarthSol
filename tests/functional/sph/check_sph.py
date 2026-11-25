@@ -74,6 +74,7 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 """
 import argparse
 import hashlib
+import itertools
 import math
 import shutil
 import subprocess
@@ -1400,9 +1401,115 @@ def check_external_temperature(tmp):
         r = run(folder, 'bad', cfg)
         expect('external temperature: %s exits %d' % (what, code), r.returncode == code,
                'exit %d' % r.returncode)
+    # one more triangle, on three nodes along a radius, has no area
+    (folder / 'flat.conn').write_text((folder / 'ext.conn').read_text() +
+                                      '%d %d %d\n' % (0, nphi, 2 * nphi))
+    cfg['ic'].update(Temp_filename='ext.T', Nodes_filename='ext.nodes',
+                     Connectivity_filename='flat.conn')
+    r = run(folder, 'bad', cfg)
+    expect('external temperature: a triangle on a line exits 12 naming it',
+           r.returncode == 12 and 'element %d ' % len(tri) in (r.stdout or ''),
+           'exit %d' % r.returncode)
+
+    def own_temperature(exe, name, pts, mesh, node):
+        # pts[0] is node `node` of the run: 1000 K there and 1400 K at the others; the orders of
+        # the element's nodes that do not give that node its own 1000 K
+        rows = [' '.join('%.17g' % v for v in q) for q in pts]
+        (folder / (name + '.nodes')).write_text(''.join(q + '\n' for q in rows))
+        (folder / (name + '.T')).write_text(''.join('%s %d\n' % (q, 1400 if i else 1000)
+                                                    for i, q in enumerate(rows)))
+        wrong = []
+        for order in itertools.permutations(range(len(pts))):
+            order = ' '.join(map(str, order))
+            (folder / (name + '.conn')).write_text(order + '\n')
+            cfg = case(mesh=mesh, ic={'temperature_option': 90, 'Temp_filename': name + '.T',
+                                      'Nodes_filename': name + '.nodes',
+                                      'Connectivity_filename': name + '.conn'})
+            cfg['sim']['modelname'] = name
+            r = run_des(Path(exe), folder, name, cfg, timeout=600, check=False)
+            t = (Dynearthsol(str(folder / name)).read_field(0, 'temperature')[node]
+                 if r.returncode == 0 else None)
+            if not (t is not None and np.isfinite(t) and abs(t - 1000) <= 1e-6):
+                wrong.append('%s: %s' % (order, '%.6g K' % t if t is not None
+                                         else 'exit %d' % r.returncode))
+        return wrong
+
+    # a triangle on a node of the run, its nodes in every order, either way round; and a thin
+    # one, whose area from its far node rounds away and is taken again from the node on the run's
+    i = len(xz) // 2
+    for what, pts in (('a triangle', [[0, 0], [2**22, 0], [0, 2**22]]),
+                      ('a thin triangle', [[0, 0], [2**22, 2**22], [2**-29, -2**-29]])):
+        wrong = own_temperature(exe, 'tri2', xz[i] + np.array(pts),
+                                {'angle_min': 0, 'angle_max': 360, 'zlength': h}, i)
+        expect('external temperature: %s on a node of the run gives it its own 1000 K in all 6 '
+               'orders of its nodes' % what, not wrong, '; '.join(wrong) or 'all 1000 K')
 
     if not a.exe3d:
         return
+    # one tetrahedron around a great-circle chunk carries a linear field in either orientation,
+    # and so do the four it splits into at a point 0.1 mm or 10 um off its base, one of them
+    # thin; with its nodes on a plane it has no volume and is refused before any interpolation
+    field1 = lambda x: 1000 + 1e-5 * (x[:, 0] - 2 * x[:, 1] + 3 * x[:, 2])
+    corners = np.array([[-2e7, -2e7, -2e7], [6e7, -2e7, -2e7], [-2e7, 6e7, -2e7],
+                        [-2e7, -2e7, 6e7]])
+    flat = corners.copy()
+    flat[3] = [2e7, 2e7, -2e7]
+    four = '0 1 2 4\n0 1 3 4\n0 2 3 4\n1 2 3 4'
+    far = lambda s: np.array([[0, 0, 0], [-2**26, -2**29, -2**29], [-2**26, 2**31, -2**29],
+                              [-2**26, -2**29, 2**31], [-1e-10 * s, -8e-10 * s, -8e-10 * s]])
+    p, q = np.radians(30), np.radians(40)   # the plane off the axes: coplanar to rounding only
+    turned = np.array([[np.cos(p), -np.sin(p), 0], [np.sin(p), np.cos(p), 0], [0, 0, 1]]) @ \
+        np.array([[1, 0, 0], [0, np.cos(q), -np.sin(q)], [0, np.sin(q), np.cos(q)]])
+    seed = None
+    chunk = {'outer_radius': 6371e3, 'zlength': 300e3, 'xlength': 1200e3, 'ylength': 800e3,
+             'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+             'chunk_center_lat': 36, 'chunk_azimuth': 30}
+    for k, (what, pts, order) in enumerate((
+            ('in order 0 1 2 3', corners, '0 1 2 3'), ('in order 1 0 2 3', corners, '1 0 2 3'),
+            ('split in four, one 0.1 mm thin', np.vstack([corners, [0, 0, -19999999.9999]]), four),
+            ('split in four, one 10 um thin', np.vstack([corners, [0, 0, -19999999.99999]]), four),
+            ('with its nodes on a plane', flat, '0 1 2 3'),
+            ('with its nodes on a turned plane', flat @ turned.T, '0 1 2 3'),
+            # two tetrahedra out to 2^31 m, one node 1e-10 or 1e-7 m from another: one order of
+            # the nodes takes their volumes over long edges that round them away
+            ('and another, 2^31 m out, in order 0 2 4 3', far(1), '0 2 4 3\n4 1 2 3'),
+            ('and another, 2^31 m out, in order 0 4 2 3', far(1), '0 4 2 3\n4 1 2 3'),
+            ('and another, 2^31 m out, a node 1e-7 m off, in order 0 2 4 3', far(1e3),
+             '0 2 4 3\n4 1 2 3'),
+            ('and another, 2^31 m out, a node 1e-7 m off, in order 0 4 2 3', far(1e3),
+             '0 4 2 3\n4 1 2 3'))):
+        name = 'tet%d' % k
+        (folder / (name + '.nodes')).write_text(''.join('%.17g %.17g %.17g\n' % tuple(p)
+                                                        for p in pts))
+        (folder / (name + '.T')).write_text(''.join('%.17g %.17g %.17g %.17g\n'
+                                                    % (tuple(p) + (t,))
+                                                    for p, t in zip(pts, field1(pts))))
+        (folder / (name + '.conn')).write_text(order + '\n')
+        cfg = case(mesh=chunk,
+                   ic={'temperature_option': 90, 'Temp_filename': name + '.T',
+                       'Nodes_filename': name + '.nodes', 'Connectivity_filename': name + '.conn'})
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        if 'plane' in what:
+            expect('external temperature: one tetrahedron %s exits 12 naming it' % what,
+                   r.returncode == 12 and 'element 0 ' in (r.stdout or ''),
+                   'exit %d' % r.returncode)
+        elif ran('external temperature, one tetrahedron %s' % what, r):
+            d = Dynearthsol(str(folder / name))
+            if k == 0:
+                seed = d.read_field(0, 'coordinate')
+            err = np.abs(d.read_field(0, 'temperature') - field1(d.read_field(0, 'coordinate')))
+            expect('external temperature: one tetrahedron %s gives back a linear field' % what,
+                   np.isfinite(err).all() and err.max() < 1e-6, 'largest difference %.3g K'
+                   % err.max())
+    # a thin tetrahedron on a node of the run, its nodes in every order: the orders whose volume
+    # over long edges rounds away take it again from the node on the run's
+    if seed is not None:
+        i = len(seed) // 2
+        wrong = own_temperature(a.exe3d, 'thin3', seed[i] + np.array(
+            [[0, 0, 0], [2**30, 2**30, 0], [2**30, 0, 2**30], [0, 2**-24, 0]]), chunk, i)
+        expect('external temperature: a thin tetrahedron on a node of the run gives it its own '
+               '1000 K in all 24 orders of its nodes', not wrong, '; '.join(wrong) or 'all 1000 K')
     # a full shell's own tetrahedra, from a run without option 90, carry the input field
     field3 = lambda x: 1000 + 1e-4 * x[:, 0] - 2e-4 * x[:, 1] + 3e-4 * x[:, 2]
     cfg = case(mesh={'chunk_option': 2, 'zlength': h, 'resolution': 100e3})

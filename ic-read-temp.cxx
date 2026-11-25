@@ -1,4 +1,6 @@
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <fstream>
 #include <vector>
@@ -202,6 +204,79 @@ void read_external_temperature_from_comsol(const Param &param,
     double_vec volume(es.size());
     compute_volume(input_coord, input_connectivity, volume);
     //print(std::cout, volume);
+    #pragma acc wait
+    // The barycentric weights divide by each element's volume as its nodes run, which
+    // compute_volume gives in 3D; its 2D area is unsigned and takes the sign of its nodes' turn
+    // here. Where that volume is no more than the rounding its own terms leave (Shewchuk's
+    // orient3d and orient2d bounds), it is taken again from the node whose edges leave the least
+    // rounding, the same node for any order of the element's nodes, with the sign of that order.
+    // An element whose volume is within even that rounding has none to divide by, its nodes on
+    // a plane (a line in 2D), and is refused; a thin element with one is kept.
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (int m=0; m<nelem; ++m) {
+        ConstConnAccessor conn = input_connectivity[m];
+        double e[NDIMS][NDIMS];
+#ifdef THREED
+        const double bound = 8 * eps, scale = 6;
+        auto orient = [&](double &det, double &terms) {
+            const double t0 = e[1][1]*e[2][2], t1 = e[1][2]*e[2][1];
+            const double t2 = e[1][2]*e[2][0], t3 = e[1][0]*e[2][2];
+            const double t4 = e[1][0]*e[2][1], t5 = e[1][1]*e[2][0];
+            det = e[0][0] * (t0 - t1) + e[0][1] * (t2 - t3) + e[0][2] * (t4 - t5);
+            terms = std::fabs(e[0][0]) * (std::fabs(t0) + std::fabs(t1)) +
+                    std::fabs(e[0][1]) * (std::fabs(t2) + std::fabs(t3)) +
+                    std::fabs(e[0][2]) * (std::fabs(t4) + std::fabs(t5));
+        };
+        double det, terms;
+        // compute_volume's differences 0-1, 1-2 and 2-3
+        for (int i=0; i<3; ++i)
+            for (int d=0; d<NDIMS; ++d)
+                e[i][d] = input_coord[conn[i]][d] - input_coord[conn[i+1]][d];
+        orient(det, terms);
+        if (std::fabs(scale * volume[m]) > bound * terms && volume[m] != 0) continue;
+#else
+        const double bound = 4 * eps, scale = 2;
+        auto orient = [&](double &det, double &terms) {
+            const double t0 = e[0][0]*e[1][1], t1 = e[0][1]*e[1][0];
+            det = t0 - t1;
+            terms = std::fabs(t0) + std::fabs(t1);
+        };
+        double det, terms;
+        // compute_volume's edges from node 0
+        for (int i=0; i<2; ++i)
+            for (int d=0; d<NDIMS; ++d)
+                e[i][d] = input_coord[conn[i+1]][d] - input_coord[conn[0]][d];
+        orient(det, terms);
+        if (std::fabs(scale * volume[m]) > bound * terms && volume[m] != 0) {
+            volume[m] = std::copysign(volume[m], det);
+            continue;
+        }
+#endif
+        // the edges from each node in turn: the determinant from an even node has the sign of
+        // the order, that from an odd node the opposite
+        double best = std::numeric_limits<double>::max(), signed_det = 0;
+        for (int b=0; b<NODES_PER_ELEM; ++b) {
+            for (int i=0, k=0; i<NODES_PER_ELEM; ++i) {
+                if (i == b) continue;
+                for (int d=0; d<NDIMS; ++d)
+                    e[k][d] = input_coord[conn[i]][d] - input_coord[conn[b]][d];
+                ++k;
+            }
+            orient(det, terms);
+            if (terms < best) {
+                best = terms;
+                signed_det = (b % 2 == 0) ? det : -det;
+            }
+        }
+        if (std::fabs(signed_det) <= bound * best) {
+            std::cerr << "Error: element " << m << " of ic.Connectivity_filename has no "
+                      << (NDIMS == 3 ? "volume: its nodes lie on a plane" :
+                                       "area: its nodes lie on a line")
+                      << " to the rounding of its coordinates\n";
+            die(EXIT_CONFIG_DATA);
+        }
+        volume[m] = signed_det / scale;
+    }
 
     Barycentric_transformation bary(input_coord, input_connectivity, volume);
     barycentric_node_interpolation_forT(param ,var, bary, input_coord, input_connectivity, input_support, inputtemperature, temperature);
