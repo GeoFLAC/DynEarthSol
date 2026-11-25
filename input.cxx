@@ -1612,7 +1612,7 @@ static void check_mpi_support(const Param& p)
     struct Checked { const char* name; int value; int first, last; };
     const Checked options[] = {
         {"control.damping_option", p.control.damping_option, 0, 4},
-        {"mesh.geometry_option", p.mesh.geometry_option, 0, 0},
+        {"mesh.geometry_option", p.mesh.geometry_option, 0, 1},
         {"control.PT_option", p.control.PT_option, 0, 1},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
     };

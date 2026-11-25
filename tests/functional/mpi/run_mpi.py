@@ -45,6 +45,46 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     return cfg
 
 
+# mesh.geometry_option 1, from tests/functional/sph/sector.cfg (gravity 0, its bottom held): a
+# 2D sector with both walls pushed in under remeshing_option 13, surface option 1 and a held
+# bottom temperature; a full annulus under remeshing_option 1 on an elastic foundation; a
+# great-circle chunk (3D) with n0 pushed in under 13 and surface option 1. A mesh check every 10
+# of 40 steps remeshes (any boundary distortion), so the steps between them run on the ranks,
+# surface diffusion included.
+SPHERICAL = ("sector", "annulus", "chunk")
+
+
+def configure_spherical(name):
+    changes = {
+        "sector": (2, dict(mesh=dict(remeshing_option="13"),
+                           control=dict(surface_process_option="1", surface_diffusivity="1"),
+                           bc=dict(vbc_val_n0="-3e-4", vbc_val_n1="-3e-4", mantle_temperature="1400",
+                                   has_bottom_temperature="yes"))),
+        "annulus": (2, dict(mesh=dict(angle_min="0", angle_max="360", remeshing_option="11"),
+                            control=dict(gravity="10", ref_pressure_option="1"),
+                            bc=dict(vbc_z0="0", has_elastic_foundation="yes",
+                                    mantle_temperature="1400", has_bottom_temperature="yes"))),
+        "chunk": (3, dict(mesh=dict(outer_radius="6371e3", zlength="300e3", xlength="1200e3",
+                                    ylength="800e3", resolution="100e3", chunk_option="1",
+                                    chunk_center_lon="127.5", chunk_center_lat="36",
+                                    chunk_azimuth="30", remeshing_option="13"),
+                          control=dict(surface_process_option="1", surface_diffusivity="1"),
+                          bc=dict(vbc_val_n0="-3e-4", vbc_n2="1", vbc_val_n2="0", vbc_n3="1",
+                                  vbc_val_n3="0"))),
+    }
+    ndims, sections = changes[name]
+    cfg = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+    cfg.optionxform = str
+    cfg.read(ROOT / "tests/functional/sph/sector.cfg")
+    cfg["sim"].update(modelname="result", max_steps="40", output_step_interval="10",
+                      checkpoint_frame_interval="1", has_marker_output="yes")
+    cfg["mesh"].update(quality_check_step_interval="10", max_boundary_distortion="1e-6")
+    # an adaptive dt: remeshing refines the walls past what sector.cfg's fixed dt holds
+    cfg["control"].update(has_moving_mesh="yes", fixed_dt="0")
+    for section, values in sections.items():
+        cfg[section].update(values)
+    return ndims, cfg
+
 def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180):
     start = time.perf_counter()
     with (directory / logname).open("w") as log:
@@ -372,6 +412,44 @@ def main():
         compare_physical_hdf5(restarted, current, 2, kind="chkpt", group="/")
         results["checks"].append(dict(case=label + "-restart", ranks=ranks, bit_exact=exact, timing=timing))
         print(f"{label}: restart with x0 changed on {ranks} ranks: "
+              f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+
+    # mesh.geometry_option 1 (configure_spherical); the chunk needs the 3D pair.
+    for name in SPHERICAL:
+        ndims, cfg = configure_spherical(name)
+        if ndims == 3 and not args.serial3d:
+            continue
+        suffix = "" if ndims == 2 else "3d"
+        label = f"spherical-{name}"
+        reference, baseline = run(label + "-parent", cfg, executables["serial" + suffix])
+        if not baseline["remeshes"]:
+            raise RuntimeError(f"{label}: the case did not remesh")
+        runs = {}
+        for ranks in (r for r in args.ranks if r > 1):
+            current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+            exact = all([compare(reference, current, frame, env) for frame in range(5)])
+            for frame in range(5):
+                compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
+            print(f"{label}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
+                  flush=True)
+            runs[ranks] = current
+        if name == "annulus" or not runs:
+            continue
+        # option 13 keeps each wall's side profile in the checkpoint: frame 2 of the run on the
+        # fewest ranks, restarted on as many, ends as the serial run's frame 2 restarted serially
+        ranks = min(runs)
+        cfg["sim"].update(is_restarting="yes", restarting_from_frame="2",
+                          restarting_from_modelname=str(reference / "result"))
+        restarted, _ = run(f"{label}-restart-parent", cfg, executables["serial" + suffix])
+        cfg["sim"]["restarting_from_modelname"] = str(runs[ranks] / "result")
+        resumed, timing = run(f"{label}-restart-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+        exact = all([compare(restarted, resumed, frame, env) for frame in (3, 4)])
+        for frame in (3, 4):
+            compare_physical_hdf5(restarted, resumed, frame, kind="chkpt", group="/")
+        results["checks"].append(dict(case=label + "-restart", ranks=ranks, bit_exact=exact, timing=timing,
+                                      checkpoint_source=str(runs[ranks])))
+        print(f"{label}: restart on {ranks} ranks from an MPI checkpoint: "
               f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
 
     # Averaging maintains persistent local accumulators across remeshing.
