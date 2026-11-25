@@ -15,12 +15,13 @@ import re
 import shlex
 import tempfile
 
-from run_mpi import configure, execute, metrics
+from run_mpi import SPHERICAL, configure, configure_spherical, execute, metrics
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='result'):
+def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='result', tolerances=None):
+    # tolerances: {dataset name: (rtol, atol)}, an error up to rtol times its largest value plus atol
     import h5py
     import numpy as np
     name = '{}.{}.{:06d}.vtkhdf'.format(prefix,kind,frame)
@@ -46,7 +47,9 @@ def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='re
             maximum=float(np.max(np.abs(a-b))) if a.size else 0.0
             scale=float(np.max(np.abs(a))) if a.size else 0.0
             relative=maximum/(scale if scale else 1.0)
-            if relative>rtol:raise RuntimeError('{} {} relative error {} > {}'.format(name,field,relative,rtol))
+            r,atol=(tolerances or {}).get(field.split('/')[-1],(rtol,0.0))
+            if maximum>r*(scale if scale else 1.0)+atol:
+                raise RuntimeError('{} {} error {} > {} x {} + {}'.format(name,field,maximum,r,scale,atol))
             if not exact:differences.append(dict(field=field,relative_max=relative,absolute_max=maximum))
         elif not exact:raise RuntimeError('Integer/topology field differs: '+name+' '+field)
     return dict(kind=kind,frame=frame,datasets=len(old),bit_exact=not differences,
@@ -84,7 +87,8 @@ def main():
     p.add_argument('--gpu3d',type=Path)
     p.add_argument('--launcher',default='mpiexec --bind-to none')
     p.add_argument('--ranks',type=int,nargs='+',default=[1],help='GPU ranks; every rank sees the same GPUs, at least one per rank')
-    p.add_argument('--cases',nargs='+',choices=['fixed','remesh','hydraulic','averaged'],default=['fixed','remesh','hydraulic','averaged'])
+    p.add_argument('--cases',nargs='+',choices=['fixed','remesh','hydraulic','averaged','spherical'],
+                   default=['fixed','remesh','hydraulic','averaged','spherical'])
     p.add_argument('--steps',type=int,default=76)
     p.add_argument('--output-interval',type=int,default=19)
     p.add_argument('--rtol',type=float,default=1e-8)
@@ -122,6 +126,7 @@ def main():
         for dim in ((2,3) if a.cpu3d else (2,)):
             suffix='' if dim==2 else '3d'
             for case in a.cases:
+                if case=='spherical':continue
                 moving=case in ('remesh','averaged')
                 cfg=configure(dim,moving,1000,steps=a.steps,output_interval=a.output_interval)
                 if case=='hydraulic':
@@ -170,6 +175,66 @@ def main():
                                                      devices=device_records(resume_log,ranks),timing=resume_timing,
                                                      comparisons=resume_checks,checkpoint_source=str(current)))
                         cfg['sim']['is_restarting']='no'
+                        save();print(label,'ranks',ranks,'own checkpoint restart PASS',flush=True)
+        # mesh.geometry_option 1 (run_mpi.configure_spherical). Two builds can mesh the curved
+        # walls differently at the start (option 13 refines them with MMG), so the CPU and the
+        # GPU runs both continue from the CPU run's first checkpoint, and every later output
+        # and checkpoint is compared.
+        if 'spherical' in a.cases:
+            for name in SPHERICAL:
+                dim,cfg=configure_spherical(name)
+                if dim==3 and not a.cpu3d:continue
+                suffix='' if dim==2 else '3d';label='spherical-'+name
+                start,_,baseline=run(label+'-cpu-start',cfg,executables['cpu'+suffix])
+                if not baseline['remeshes']:raise RuntimeError('Spherical case did not remesh: '+label)
+                def restart_from(source,frame):
+                    cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(source/'result'),
+                                      restarting_from_frame=str(frame))
+                restart_from(start,0)
+                reference,_,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
+                # A wall's top rise (|x| - R) and a displacement (x - coord0) are differences of
+                # radius-sized values, and a remesh remaps coord0 with barycentric weights that
+                # round to ~1e-13: both may differ by 1e-12 of R. The surface dh and its volume
+                # come from elevations that each carry R's rounding, 1e-9 m on the Earth: a
+                # relative 1e-6 of them is a relief of a millimetre.
+                far=1e-12*float(cfg['mesh']['outer_radius'])
+                tolerances={'side_prof_top_rise':(a.rtol,far),'displacement':(a.rtol,far),
+                            'surface dh':(1e-6,0.0),'dv surface acc':(1e-6,0.0)}
+                # option 13 keeps each wall's side profile in the checkpoint: each GPU run resumes
+                # from its own frame 2, against the CPU run's frame 2 resumed on the CPU
+                restart_reference=None
+                if a.restart and name!='annulus':
+                    restart_from(reference,2)
+                    restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])
+                    for frame in (3,4):compare_fields(reference,restart_reference,frame,rtol=a.rtol)
+                    restart_from(start,0)
+                single=None
+                for ranks in sorted(a.ranks):
+                    current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
+                    checks=[compare_fields(reference,current,frame,kind,a.rtol,tolerances=tolerances)
+                            for kind in ('save','chkpt') for frame in range(1,5)]
+                    if single:
+                        for kind in ('save','chkpt'):
+                            for frame in range(1,5):
+                                compare_fields(single,current,frame,kind,a.rtol,tolerances=tolerances)
+                    if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
+                    if ranks==1:single=current
+                    report['checks'].append(dict(case=label,ranks=ranks,devices=device_records(log,ranks),
+                                                 timing=timing,comparisons=checks,
+                                                 kernel_trace_lines=log.count('launch CUDA kernel')))
+                    save();print(label,'ranks',ranks,'full physical outputs/checkpoints PASS',flush=True)
+                    if restart_reference:
+                        restart_from(current,2)
+                        resumed,resume_log,resume_timing=run(label+'-gpu'+str(ranks)+'-restart',cfg,
+                                                             executables['gpu'+suffix],ranks)
+                        resume_checks=[compare_fields(restart_reference,resumed,frame,kind,a.rtol,
+                                                      tolerances=tolerances)
+                                       for kind in ('save','chkpt') for frame in (3,4)]
+                        for frame in (3,4):compare_fields(current,resumed,frame,rtol=a.rtol,tolerances=tolerances)
+                        report['checks'].append(dict(case=label+'-restart',ranks=ranks,
+                                                     devices=device_records(resume_log,ranks),timing=resume_timing,
+                                                     comparisons=resume_checks,checkpoint_source=str(current)))
+                        restart_from(start,0)
                         save();print(label,'ranks',ranks,'own checkpoint restart PASS',flush=True)
     except Exception as error:
         report['failure']=str(error);save();raise
