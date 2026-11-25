@@ -42,8 +42,8 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   11 K short of it, and right after each remesh (options 10 and 11).
 - external temperature: ic.temperature_option 90 on a full annulus (and, with --exe3d, a
   full shell) gives back a field linear in the coordinates to round-off; a missing file, a
-  node without a temperature or a row without its temperature stops the run (exit 20, 12,
-  12) before the interpolation.
+  node without a temperature, a row without its temperature or a node in no triangle stops
+  the run (exit 20, 12, 12, 12) before the interpolation.
 - surface diffusion: under surface_process_option 1 a Gaussian bump laid over a sector's arc
   diffuses as on a box and keeps the domain's area, and the sediment markers deposited on its
   flanks record their depth below sea level and their slope from up; with an adaptive dt the
@@ -1138,14 +1138,20 @@ def check_external_temperature(tmp):
            err < 1e-6, 'largest difference %.3g K' % err)
 
     # a missing temperature file, one without the last node, one whose first row lacks its
-    # temperature
+    # temperature, and one more node in no triangle, 1 m from a node of the run (the nearest
+    # input node to it)
     rows = (folder / 'ext.T').read_text().splitlines(True)
     (folder / 'short.T').write_text(''.join(rows[:-1]))
     (folder / 'col.T').write_text(rows[0].rsplit(' ', 1)[0] + '\n' + ''.join(rows[1:]))
-    for what, tfile, code in (('a missing temperature file', 'none.T', 20),
-                              ('a node without a temperature', 'short.T', 12),
-                              ('a row without its temperature', 'col.T', 12)):
+    lone = xz[np.argmin(np.abs(np.linalg.norm(xz, axis=1) - (ro - h / 2)))] + 1
+    (folder / 'lone.T').write_text(''.join(rows) + '%.6f %.6f 1000\n' % tuple(lone))
+    (folder / 'lone.nodes').write_text((folder / 'ext.nodes').read_text() + '%.6f %.6f\n' % tuple(lone))
+    for what, tfile, nfile, code in (('a missing temperature file', 'none.T', 'ext.nodes', 20),
+                                     ('a node without a temperature', 'short.T', 'ext.nodes', 12),
+                                     ('a row without its temperature', 'col.T', 'ext.nodes', 12),
+                                     ('a node in no triangle', 'lone.T', 'lone.nodes', 12)):
         cfg['ic']['Temp_filename'] = tfile
+        cfg['ic']['Nodes_filename'] = nfile
         r = run(folder, 'bad', cfg)
         expect('external temperature: %s exits %d' % (what, code), r.returncode == code,
                'exit %d' % r.returncode)

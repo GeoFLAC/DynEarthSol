@@ -178,6 +178,13 @@ void read_external_temperature_from_comsol(const Param &param,
     }
     // prefix-sum the counts into start offsets, then fill
     for (int n=1; n<=nnodes; ++n) input_sup_idx[n] += input_sup_idx[n-1];
+    // The interpolation looks a node up by its nearest input node, which must be in an element.
+    for (int n=0; n<nnodes; ++n)
+        if (input_sup_idx[n+1] == input_sup_idx[n]) {
+            std::cerr << "Error: node " << n << " of ic.Nodes_filename is in no element of "
+                      << "ic.Connectivity_filename\n";
+            die(EXIT_CONFIG_DATA);
+        }
     int_vec input_sup_arr(input_sup_idx[nnodes]);
     {
         int_vec cursor(input_sup_idx.begin(), input_sup_idx.end() - 1);
