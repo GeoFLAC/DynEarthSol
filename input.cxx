@@ -189,9 +189,9 @@ static void declare_parameters(opt::Registry &cfg,
          "mesh.lon_max, mesh.lat_min and mesh.lat_max (z toward the north pole, x toward longitude "
          "0); its longitude walls are slant boundaries n0 and n1 and its latitude walls the y0 "
          "(south) and y1 (north) sides; or, with mesh.chunk_option 1, a chunk bounded by four "
-         "great circles. Gravity points to the centre; mesh.xlength and mesh.ylength do not shape "
-         "the domain but for mesh.chunk_option 1. mesh.meshing_option 1 generates the domain; 90 "
-         "and 91 read a .poly file in the same centred coordinates.\n")
+         "great circles, and with 2 the full shell. Gravity points to the centre; mesh.xlength and "
+         "mesh.ylength do not shape the domain but for mesh.chunk_option 1. mesh.meshing_option 1 "
+         "generates the domain; 90 and 91 read a .poly file in the same centred coordinates.\n")
         ("mesh.outer_radius", opt::value<double>(&p.mesh.outer_radius)->default_value(6371e3),
          "Radius of the top (reference) surface with mesh.geometry_option = 1 (in meters). "
          "Depth is measured from it.")
@@ -219,7 +219,9 @@ static void declare_parameters(opt::Registry &cfg,
          "point at angles a and b from the centre along the two axes lies on c + tan(a) x + tan(b) "
          "y (c, x, y unit vectors), so the walls at a = +-xlength / (2 outer_radius) and b = "
          "+-ylength / (2 outer_radius) are planes through the centre of the Earth: slant boundaries "
-         "n0 (-x), n1 (+x), n2 (-y) and n3 (+y).")
+         "n0 (-x), n1 (+x), n2 (-y) and n3 (+y).\n"
+         "2: the full shell, without walls. Both spheres are cubed spheres, nodes about "
+         "mesh.resolution apart on the outer one.")
         ("mesh.chunk_center_lon", opt::value<double>(&p.mesh.chunk_center_lon)->default_value(0),
          "Longitude of the centre of a mesh.chunk_option 1 chunk (in degrees).")
         ("mesh.chunk_center_lat", opt::value<double>(&p.mesh.chunk_center_lat)->default_value(0),
@@ -2549,7 +2551,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     "<= 90.");
         }
         else if (p.mesh.chunk_option == 0) {
-            // A chunk only: the full shell and a chunk reaching a pole have no generator.
+            // A lon/lat chunk reaching a pole has no generator (the full shell is chunk_option 2).
             if (!(p.mesh.lat_min > -90 && p.mesh.lat_min < p.mesh.lat_max && p.mesh.lat_max < 90))
                 die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs -90 < mesh.lat_min < "
                     "mesh.lat_max < 90.");
@@ -2558,8 +2560,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs 0 < mesh.lon_max - "
                     "mesh.lon_min < 360.");
         }
-        else
-            die(EXIT_CONFIG_VALUE, "mesh.chunk_option must be 0 or 1.");
+        else if (p.mesh.chunk_option != 2)
+            die(EXIT_CONFIG_VALUE, "mesh.chunk_option must be 0, 1 or 2.");
 #else
         const double span = p.mesh.angle_max - p.mesh.angle_min;
         if (!(span > 0 && span <= 360))
@@ -2654,6 +2656,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
               !(NDIMS == 3 && p.mesh.chunk_option == 0 && p.mesh.meshing_option == 1)),
              "bc.vbc_n0 to bc.vbc_n3 codes 11 or 13 (other than on the n0 and n1 of a generated "
              "lon/lat chunk)"},
+#ifdef THREED
+            // a full shell's closed surface: neither checked there yet
+            {p.mesh.chunk_option == 2 && p.control.surface_process_option != 0,
+             "control.surface_process_option in a full shell (mesh.chunk_option 2)"},
+            {p.mesh.chunk_option == 2 && (p.ic.weakzone_option == 936 ||
+                                          p.ic.temperature_option == 936 ||
+                                          p.ic.mattype_option == 936),
+             "ic options 936 (Geodynamic World Builder) in a full shell (mesh.chunk_option 2)"},
+#endif
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
             {p.control.has_PT, "control.has_PT"},

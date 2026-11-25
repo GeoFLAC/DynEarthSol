@@ -84,8 +84,9 @@ global management state. Ownership is rebuilt after every MMG remesh. See the
 `run_mpi.py` defaults to ranks 1/2/3/4/6/8 and also checks hybrid OpenMP,
 averaging across remeshing, empty partitions, the per-side BC table (letters,
 tractions, an oblique boundary and a restart that changes a condition), and
-`mesh.geometry_option 1`: a sector, a full annulus and a great-circle chunk,
-remeshed and, in the sector and chunk, with surface diffusion between mesh checks.
+`mesh.geometry_option 1`: a sector, a full annulus, a great-circle chunk and a full
+shell, remeshed and, in the sector and chunk, with surface diffusion between mesh
+checks; the annulus and the shell turn freely, so their net rotation is removed.
 No extra simulation cfg parameter is needed. The `[mpi][partition]` log rows
 report each rank's ownership ([reading the MPI log](../../../doc/mpi.md#reading-the-mpi-log)).
 

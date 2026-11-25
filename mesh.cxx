@@ -1618,7 +1618,8 @@ void tetrahedralize_polyhedron
  const int nregions, const double *regionattributes,
  int *noutpoints, int *ntriangles, int *noutsegments,
  double **outpoints, int **triangles,
- int **outsegments, int **outsegflags, double **outregattr)
+ int **outsegments, int **outsegflags, double **outregattr,
+ int nholes = 0, const double *holes = NULL)
 {
     //
     // Setting Tetgen options.
@@ -1672,8 +1673,8 @@ void tetrahedralize_polyhedron
     in.facetmarkerlist = const_cast<int*>(segflags);
     in.numberoffacets = nsegments;
 
-    in.holelist = NULL;
-    in.numberofholes = 0;
+    in.holelist = const_cast<double*>(holes);
+    in.numberofholes = nholes;
 
     in.numberofregions = nregions;
     if( nregions > 0 )
@@ -1692,6 +1693,7 @@ void tetrahedralize_polyhedron
     in.facetmarkerlist = NULL;
     in.facetlist = NULL;
     in.regionlist = NULL;
+    in.holelist = NULL;
     if (facets == NULL) {
         delete [] polys;
         delete [] fl;
@@ -2118,6 +2120,84 @@ static void new_mesh_spherical(const Param& param, Variables& var)
 
 #else
 
+// mesh.chunk_option 2: the full shell, its outer sphere BOUNDZ1 and its inner one BOUNDZ0. Both
+// are equiangular cubed spheres: each face of the cube an n x n grid at angles that split 90
+// degrees evenly, nodes about mesh.resolution apart on the outer sphere. TetGen fills the space
+// between them, around a hole at the centre.
+static void new_mesh_full_shell(const Param& param, Variables& var)
+{
+    const Mesh &m = param.mesh;
+    const double r_out = m.outer_radius;
+    const double r_in = m.outer_radius - m.zlength;
+    const int n = std::max(1, static_cast<int>(std::ceil(0.5 * M_PI * r_out / m.resolution)));
+
+    // One direction per point (a, b, c) of the cube's surface lattice, [0, n]^3: a point on an
+    // edge or a corner is shared by the faces that meet there.
+    std::map<std::array<int,3>, int> id;
+    std::vector<double> dirs;
+    auto t = [n](int i) { return std::tan(0.25 * M_PI * (2.0 * i / n - 1)); };
+    auto node = [&](const std::array<int,3> &p) {
+        auto it = id.find(p);
+        if (it != id.end()) return it->second;
+        const double v[3] = {t(p[0]), t(p[1]), t(p[2])};
+        const double len = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        const int k = static_cast<int>(dirs.size()) / 3;
+        for (int d=0; d<3; ++d) dirs.push_back(v[d] / len);
+        id[p] = k;
+        return k;
+    };
+    // the faces' quads: axis k at 0 or n, the other two over the grid
+    std::vector<int> quads;
+    const int di[4] = {0, 1, 1, 0}, dj[4] = {0, 0, 1, 1};
+    for (int k=0; k<3; ++k)
+        for (int side : {0, n})
+            for (int i=0; i<n; ++i)
+                for (int j=0; j<n; ++j)
+                    for (int q=0; q<4; ++q) {
+                        std::array<int,3> p;
+                        p[k] = side;
+                        p[(k + 1) % 3] = i + di[q];
+                        p[(k + 2) % 3] = j + dj[q];
+                        quads.push_back(node(p));
+                    }
+
+    // the outer sphere's points, then the inner one's; each quad two triangles on each sphere
+    const int np = static_cast<int>(dirs.size()) / 3;
+    std::vector<double> points(2 * dirs.size());
+    for (std::size_t i=0; i<dirs.size(); ++i) {
+        points[i] = r_out * dirs[i];
+        points[dirs.size() + i] = r_in * dirs[i];
+    }
+    std::vector<int> segments, segflags;
+    for (int sphere=0; sphere<2; ++sphere)
+        for (std::size_t q=0; q<quads.size(); q+=4) {
+            const int off = sphere ? np : 0;
+            const int tri[2][3] = {{quads[q], quads[q+1], quads[q+2]}, {quads[q], quads[q+2], quads[q+3]}};
+            for (const auto &tr : tri) {
+                for (int v : tr) segments.push_back(v + off);
+                segflags.push_back(sphere ? BOUNDZ0 : BOUNDZ1);
+            }
+        }
+
+    // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
+    const int attr_ndata = NDIMS+2;
+    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
+    std::vector<double> regattr(nregions * attr_ndata);
+    for (int i = 0; i < nregions; i++) {
+        regattr[i * attr_ndata + 2] = r_out - 0.5 * m.zlength;
+        regattr[i * attr_ndata + 4] = -1;
+    }
+
+    const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
+    points_to_mesh(param, var, 2 * np, points.data(), static_cast<int>(segflags.size()),
+                   segments.data(), segflags.data(), nregions, regattr.data(), elem_size, 3);
+    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
+    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
+    // another unless one does, so the fold test alone (no segments) suffices.
+    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
+                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+}
+
 // mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk whose surface is the
 // boundary of a longitude x latitude x radius grid, nodes about mesh.resolution apart along its
 // widest parallel. The outer sphere is BOUNDZ1, the inner BOUNDZ0, the longitude walls n0 and
@@ -2126,6 +2206,10 @@ static void new_mesh_spherical(const Param& param, Variables& var)
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
     const Mesh &m = param.mesh;
+    if (is_full_shell(m)) {
+        new_mesh_full_shell(param, var);
+        return;
+    }
     const double r_out = m.outer_radius;
     const double r_in = m.outer_radius - m.zlength;
     const bool great = (m.chunk_option == 1);
@@ -2735,6 +2819,9 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
     double *pcoord, *pregattr;
     int *pconnectivity, *psegment, *psegflag;
 
+    // a full shell encloses the origin, which is not part of the domain
+    const double origin[NDIMS] = {};
+    const int nholes = is_full_shell(param.mesh) ? 1 : 0;
     if (param.mesh.use_mmg_init) {
         // Step 1: scale volume for coarse TetGen mesh
         double coarse_max_elem_size = max_elem_size;
@@ -2770,7 +2857,8 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
                                   nregions, coarse_regattr_ptr,
                                   &var.nnode, &var.nelem, &var.nseg,
                                   &pcoord, &pconnectivity,
-                                  &psegment, &psegflag, &pregattr);
+                                  &psegment, &psegflag, &pregattr,
+                                  nholes, origin);
 
         // Step 2: MMG refinement — also compute fine-mesh init size hint
         mmg_refine_init_mesh_3d(param.mesh, max_elem_size, nregions, regattr,
@@ -2789,7 +2877,8 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
                                   nregions, regattr,
                                   &var.nnode, &var.nelem, &var.nseg,
                                   &pcoord, &pconnectivity,
-                                  &psegment, &psegflag, &pregattr);
+                                  &psegment, &psegflag, &pregattr,
+                                  nholes, origin);
     }
 
     adopt_initial_mesh(param, var, pcoord, pconnectivity, psegment, psegflag, pregattr);
@@ -3172,6 +3261,9 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
 {
 #ifdef THREED
 
+    // A full shell encloses the origin, which is not part of the domain.
+    const double origin[NDIMS] = {};
+    const int nholes = is_full_shell(mesh) ? 1 : 0;
     tetrahedralize_polyhedron(mesh.max_ratio,
                               mesh.min_tet_angle, max_elem_size,
                               vertex_per_polygon,
@@ -3183,7 +3275,8 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
                               n_regions, regattr,
                               &nnode, &nelem, &nseg,
                               &pcoord, &pconnectivity,
-                              &psegment, &psegflag, &pregattr);
+                              &psegment, &psegflag, &pregattr,
+                              nholes, origin);
 
 #else
 

@@ -203,7 +203,7 @@ def main():
                 # option 13 keeps each wall's side profile in the checkpoint: each GPU run resumes
                 # from its own frame 2, against the CPU run's frame 2 resumed on the CPU
                 restart_reference=None
-                if a.restart and name!='annulus':
+                if a.restart and name not in ('annulus','shell'):
                     restart_from(reference,2)
                     restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])
                     for frame in (3,4):compare_fields(reference,restart_reference,frame,rtol=a.rtol)

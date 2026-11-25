@@ -54,6 +54,10 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   velocities on their common edge; on a generated lon/lat chunk's meridian wall n0, code
   11 holds what code 1 holds, and on an imported mesh's n2 it is refused. Surface
   diffusion on a chunk holds as on a sector (above).
+- shell (with --exe3d): mesh.chunk_option 2 starts with its spheres where they belong, no
+  walls and its volume to 1%; lithostatic, forced remeshes keep its pressure and its bottom;
+  one read from a .poly keeps its cavity; with free-slip spheres a rigid rotation about a
+  tilted axis is gone after one step.
 """
 import argparse
 import math
@@ -498,6 +502,115 @@ def check_chunk(tmp):
     off = [off_spheres(d, fr, radius, thickness)[1] for fr in frames]
     expect('chunk: option 1 keeps the bottom on its sphere',
            len(off) > 0 and max(off) < 1e-6, 'largest offset %.3g m' % (max(off) if off else np.inf))
+
+
+def octahedra_poly(path, outer, inner):
+    """A full shell between two octahedra centred at the origin: z1 (32) outside, z0 (16) inside."""
+    dirs = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+    faces = ((0, 2, 4), (2, 1, 4), (1, 3, 4), (3, 0, 4), (2, 0, 5), (1, 2, 5), (3, 1, 5), (0, 3, 5))
+    lines = ['12 3 0 0']
+    for k, r in enumerate((outer, inner)):
+        lines += ['%d %.17g %.17g %.17g' % (6 * k + i, r * u, r * v, r * w)
+                  for i, (u, v, w) in enumerate(dirs)]
+    lines.append('16 1')
+    for k, flag in ((0, 32), (1, 16)):
+        for f in faces:
+            lines += ['1 0 %d' % flag, '3 %d %d %d' % tuple(6 * k + v for v in f)]
+    t = (outer + inner) / 6   # t (1, 1, 1) lies between the two
+    lines += ['0', '1', '0 %.17g %.17g %.17g 0 %.17g' % (t, t, t, 1e-3 * outer**3)]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def check_shell(tmp):
+    """mesh.chunk_option 2, the full shell: it starts with its spheres where they belong and no
+    walls; lithostatic, it keeps its pressure through forced remeshes; with free-slip spheres a
+    rigid rotation added to its checkpoint's velocity is gone after one step."""
+    radius, thickness = 6371e3, 2890e3
+    mesh = {'outer_radius': radius, 'zlength': thickness, 'resolution': 500e3, 'chunk_option': 2}
+    cfg = case(sim={'max_steps': 15, 'output_step_interval': 5, 'has_output_during_remeshing': 'yes'},
+               mesh=dict(mesh, remeshing_option=1, quality_check_step_interval=5, min_quality=0.99),
+               control={'gravity': 10, 'has_moving_mesh': 'yes'})
+    cfg['sim']['modelname'] = 'shell'
+    r = run_des(Path(a.exe3d), tmp / 'shell', 'shell', cfg, timeout=600, check=False)
+    if not ran('shell remeshed every 5 steps', r):
+        return
+    d = Dynearthsol(str(tmp / 'shell' / 'shell'))
+    x = d.read_field(0, 'coordinate')
+    c = d.read_field(0, 'connectivity')
+    f = d.read_field(0, 'bcflag').astype(int)
+    p, q, u, w = (x[c[:, i]] for i in range(4))
+    vol = np.abs(np.einsum('ij,ij->i', q - p, np.cross(u - p, w - p))).sum() / 6
+    exact = 4 * math.pi * (radius**3 - (radius - thickness)**3) / 3
+    top, bottom = off_spheres(d, 0, radius, thickness)
+    expect('shell: it starts with its spheres where they belong and no walls',
+           max(top, bottom) < 1e-6 and not (f & ~(16 | 32)).any() and (f & 16).any() and (f & 32).any(),
+           'top %.3g m, bottom %.3g m off; other boundary flags %s'
+           % (top, bottom, sorted(set(np.unique(f & ~(16 | 32))) - {0})))
+    expect('shell: its volume is the shell\'s, to its flat facets (below 1%)',
+           abs(vol / exact - 1) < 1e-2, 'volume / exact - 1 = %.3g' % (vol / exact - 1))
+    rho, g = 3300, 10
+
+    def rms(fr):
+        x = d.read_field(fr, 'coordinate')
+        s = d.read_field(fr, 'stress')
+        depth = radius - np.linalg.norm(x[d.read_field(fr, 'connectivity')].mean(axis=1), axis=1)
+        err = (-(s[:, 0] + s[:, 1] + s[:, 2]) / 3 - rho * g * depth) / (rho * g * thickness)
+        return np.sqrt((err**2).mean())
+    frames = after_remesh(d)
+    after = [rms(fr) for fr in frames]
+    off = [off_spheres(d, fr, radius, thickness)[1] for fr in frames]
+
+    # read from a .poly, the shell keeps its cavity
+    poly = tmp / 'shell' / 'octahedra.poly'
+    octahedra_poly(poly, 1e6, 5e5)
+    pcfg = case(mesh={'outer_radius': 1e6, 'zlength': 5e5, 'resolution': 100e3, 'chunk_option': 2,
+                      'meshing_option': 90, 'poly_filename': poly})
+    pcfg['sim']['modelname'] = 'shellpoly'
+    if ran('shell from a .poly', run_des(Path(a.exe3d), tmp / 'shell', 'shellpoly', pcfg,
+                                          timeout=600, check=False)):
+        dp = Dynearthsol(str(tmp / 'shell' / 'shellpoly'))
+        xp = dp.read_field(0, 'coordinate')
+        p, q, u, w = (xp[dp.read_field(0, 'connectivity')[:, i]] for i in range(4))
+        vp = np.abs(np.einsum('ij,ij->i', q - p, np.cross(u - p, w - p))).sum() / 6
+        expect('shell: one read from a .poly keeps its cavity (two octahedra, 4/3 (R^3 - r^3))',
+               abs(vp / (4 * (1e18 - 1.25e17) / 3) - 1) < 1e-9,
+               'volume %.6g m^3 (filled: %.6g)' % (vp, 4e18 / 3))
+    expect('shell: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H) and the '
+           'bottom on its sphere', len(after) > 0 and max(after) < 1e-3 and max(off) < 1e-6,
+           '%d remeshes, rms error after them up to %.3g, bottom up to %.3g m off'
+           % (len(after), max(after) if after else np.inf, max(off) if off else np.inf))
+
+    try:
+        import h5py
+    except ImportError:
+        print('SKIP shell rotation: needs h5py')
+        return
+    cfg = case(mesh=mesh, bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
+    cfg['sim']['modelname'] = 'shellseed'
+    if not ran('shell rotation seed', run_des(Path(a.exe3d), tmp / 'shell', 'shellseed', cfg,
+                                              timeout=600, check=False)):
+        return
+    save = tmp / 'shell' / 'shellseed.save.000000.vtkhdf'
+    if not save.is_file():
+        print('SKIP shell rotation: needs HDF5 output (hdf5=1)')
+        return
+    omega = 1e-9 * np.array([0.3, 0.5, 0.8])   # rad/s, a tilted axis
+    with h5py.File(save, 'r+') as fh:
+        x = fh['coordinate'][:]
+        fh['velocity'][:] = np.cross(omega, x)
+        if 'VTKHDF/grid/PointData/velocity' in fh:
+            fh['VTKHDF/grid/PointData/velocity'][:] = np.cross(omega, x)
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='shellseed',
+                      restarting_from_frame='0', max_steps='1', modelname='shellturned')
+    if not ran('shell rotation, turned', run_des(Path(a.exe3d), tmp / 'shell', 'shellturned', cfg,
+                                                 timeout=600, check=False)):
+        return
+    d = Dynearthsol(str(tmp / 'shell' / 'shellturned'))
+    left = np.abs(d.read_field(d.frames[-1], 'velocity')).max()
+    speed = np.linalg.norm(omega) * radius
+    expect('shell: a rigid rotation of a free-slip shell is gone after one step',
+           left < 1e-9 * speed, 'largest velocity left %.3g m/s of %.3g' % (left, speed))
 
 
 def check_option13_taper(tmp):
@@ -1098,6 +1211,7 @@ try:
         check_chunk13(tmp)
         check_chunk_walls(tmp)
         check_chunk_diffusion(tmp)
+        check_shell(tmp)
 finally:
     if not a.keep:
         shutil.rmtree(tmp)

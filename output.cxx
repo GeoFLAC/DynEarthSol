@@ -479,7 +479,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
             bin.write_scalar(param.mesh.xlength, "chunk xlength");
             bin.write_scalar(param.mesh.ylength, "chunk ylength");
         }
-        else {
+        else if (param.mesh.chunk_option == 0) {   // a full shell (2) has no bounds
             bin.write_scalar(param.mesh.lon_min, "lon min");
             bin.write_scalar(param.mesh.lon_max, "lon max");
             bin.write_scalar(param.mesh.lat_min, "lat min");

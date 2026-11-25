@@ -46,6 +46,17 @@ inline bool is_full_annulus(const Mesh &mesh)
 #endif
 }
 
+// A 3D geometry_option 1 domain that closes on itself (mesh.chunk_option 2): no walls.
+inline bool is_full_shell(const Mesh &mesh)
+{
+#ifdef THREED
+    return mesh.geometry_option == 1 && mesh.chunk_option == 2;
+#else
+    (void)mesh;
+    return false;
+#endif
+}
+
 // Where x lies along a 2D top surface, which orders it: x[0] in a box; with geometry_option 1,
 // the arc length at mesh.outer_radius from the middle angle mid (radians from +z toward +x) of
 // the sector, positive toward angle_max. A full annulus is cut at angle_min.

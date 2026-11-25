@@ -315,7 +315,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                        az == param.mesh.chunk_azimuth && xl == param.mesh.xlength &&
                        yl == param.mesh.ylength;
             }
-            else if (same) {
+            else if (same && chunk == 0) {
                 double lon0, lon1, lat0, lat1;
                 bin_chkpt.read_scalar(lon0, "lon min");
                 bin_chkpt.read_scalar(lon1, "lon max");
@@ -331,7 +331,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 "(and with 1, its mesh.outer_radius and zlength, and mesh.angle_min and angle_max "
                 "in 2D, or in 3D mesh.chunk_option and the chunk's bounds: mesh.lon_min, lon_max, "
                 "lat_min and lat_max, or with chunk_option 1 mesh.chunk_center_lon, "
-                "chunk_center_lat, chunk_azimuth, xlength and ylength).");
+                "chunk_center_lat, chunk_azimuth, xlength and ylength; a full shell has none).");
     }
 
     //

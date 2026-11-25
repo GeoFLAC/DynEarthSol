@@ -770,6 +770,12 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
 #ifdef THREED
     mgy = 0;
     gh.clear();
+    // A full shell's closed top has no flat frame to grid: its users take the fixed datum, the
+    // sphere at mesh.outer_radius (zeff measures the elevation from rchunk).
+    if (is_full_shell(param.mesh)) {
+        rchunk = top_radius(param);
+        return;
+    }
 #endif
 #ifndef THREED
     radius = top_radius(param);

@@ -1091,31 +1091,28 @@ void apply_changed_vbcs(const Param &param, const Variables &var, const double_v
 
 namespace {
 
-// A full annulus whose arcs hold no tangential velocity (free, or code 1) can turn as a whole.
+// A full annulus or shell whose spheres hold no tangential velocity (free, or code 1) can turn as
+// a whole.
 bool turns_freely(const Param &param, const Variables &var)
 {
-#ifdef THREED
-    (void)param; (void)var;
-    return false;
-#else
-    if (param.mesh.geometry_option != 1 || !is_full_annulus(param.mesh)) return false;
+    if (!is_full_annulus(param.mesh) && !is_full_shell(param.mesh)) return false;
     for (int i=iboundz0; i<=iboundz1; ++i) {
         const SideBC &s = param.bc.side[i];
         for (int d=1; d<NDIMS; ++d)
             if (s.type[d] == 'v' && var.time <= s.release_time) return false;
     }
     return true;
-#endif
 }
 
 // Removes the velocity's rigid rotation about the centre, weighted by the nodal masses, from a
-// domain that turns freely. The sums are 64-bit integers on a common scale, so they are exact
-// and the same for any number of threads or ranks.
+// domain that turns freely: omega solves I omega = L, the angular momentum L = sum m x cross v
+// and the inertia I = sum m (|x|^2 - x x^T) over the owned nodes. The sums are 64-bit integers
+// on a common scale, so they are exact and the same for any number of threads or ranks.
 void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
 {
-#ifndef THREED
     if (!turns_freely(param, var)) return;
     const int ne = mpi_node_end(var);   // the owned nodes
+    // The inertia's diagonal bounds its other entries, so its largest one scales them all.
     double lmax = 0, imax = 0;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne) reduction(max:lmax, imax)
@@ -1124,8 +1121,17 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
     for (int i=0; i<ne; ++i) {
         ConstArrayAccessor x = (*var.coord)[i];
         const double m = (*var.mass)[i];
+#ifdef THREED
+        const double l[3] = {x[1] * vel[i][2] - x[2] * vel[i][1], x[2] * vel[i][0] - x[0] * vel[i][2],
+                             x[0] * vel[i][1] - x[1] * vel[i][0]};
+        for (int d=0; d<3; ++d) {
+            lmax = std::max(lmax, std::fabs(m * l[d]));
+            imax = std::max(imax, m * (x[(d + 1) % 3] * x[(d + 1) % 3] + x[(d + 2) % 3] * x[(d + 2) % 3]));
+        }
+#else
         lmax = std::max(lmax, std::fabs(m * (x[0] * vel[i][1] - x[1] * vel[i][0])));
         imax = std::max(imax, m * (x[0] * x[0] + x[1] * x[1]));
+#endif
     }
     #pragma acc wait
     double global = var.nnode;
@@ -1139,45 +1145,91 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
     }
 #endif
     if (lmax == 0 || imax == 0) return;
-    // each term within 2^62 / nodes, so the sum within 2^62
-    const double lscale = std::ldexp(1.0, 62) / (lmax * global);
-    const double iscale = std::ldexp(1.0, 62) / (imax * global);
-    long long lsum = 0, isum = 0;
+    // each term within 2^62 / nodes, so each sum within 2^62
+    const double ls = std::ldexp(1.0, 62) / (lmax * global);
+    const double is = std::ldexp(1.0, 62) / (imax * global);
+#ifdef THREED
+    long long l0 = 0, l1 = 0, l2 = 0, i00 = 0, i11 = 0, i22 = 0, i01 = 0, i02 = 0, i12 = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne, lscale, iscale) \
-        reduction(+:lsum, isum)
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne, ls, is) \
+        reduction(+:l0, l1, l2, i00, i11, i22, i01, i02, i12)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:lsum, isum) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        reduction(+:l0, l1, l2, i00, i11, i22, i01, i02, i12)
     for (int i=0; i<ne; ++i) {
         ConstArrayAccessor x = (*var.coord)[i];
         const double m = (*var.mass)[i];
-        lsum += std::llround(m * (x[0] * vel[i][1] - x[1] * vel[i][0]) * lscale);
-        isum += std::llround(m * (x[0] * x[0] + x[1] * x[1]) * iscale);
+        l0 += std::llround(m * (x[1] * vel[i][2] - x[2] * vel[i][1]) * ls);
+        l1 += std::llround(m * (x[2] * vel[i][0] - x[0] * vel[i][2]) * ls);
+        l2 += std::llround(m * (x[0] * vel[i][1] - x[1] * vel[i][0]) * ls);
+        i00 += std::llround(m * (x[1] * x[1] + x[2] * x[2]) * is);
+        i11 += std::llround(m * (x[0] * x[0] + x[2] * x[2]) * is);
+        i22 += std::llround(m * (x[0] * x[0] + x[1] * x[1]) * is);
+        i01 -= std::llround(m * x[0] * x[1] * is);
+        i02 -= std::llround(m * x[0] * x[2] * is);
+        i12 -= std::llround(m * x[1] * x[2] * is);
     }
     #pragma acc wait
-#ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel()) {
-        long long sums[] = {lsum, isum};
-        var.mpi->sum(sums, 2);
-        lsum = sums[0];
-        isum = sums[1];
-    }
+    long long sums[] = {l0, l1, l2, i00, i11, i22, i01, i02, i12};
+#else
+    long long l0 = 0, i00 = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne, ls, is) reduction(+:l0, i00)
 #endif
-    const double omega = (lsum / lscale) / (isum / iscale);
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:l0, i00) async
+    for (int i=0; i<ne; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double m = (*var.mass)[i];
+        l0 += std::llround(m * (x[0] * vel[i][1] - x[1] * vel[i][0]) * ls);
+        i00 += std::llround(m * (x[0] * x[0] + x[1] * x[1]) * is);
+    }
+    #pragma acc wait
+    long long sums[] = {l0, i00};
+#endif
+    const int nsum = sizeof(sums) / sizeof(sums[0]);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) var.mpi->sum(sums, nsum);
+#endif
+    double omega[NDIMS == 3 ? 3 : 1];
+#ifdef THREED
+    // I omega = L by Cramer's rule (I symmetric, positive definite in a shell)
+    const double L[3] = {sums[0] / ls, sums[1] / ls, sums[2] / ls};
+    const double I[3][3] = {{sums[3] / is, sums[6] / is, sums[7] / is},
+                            {sums[6] / is, sums[4] / is, sums[8] / is},
+                            {sums[7] / is, sums[8] / is, sums[5] / is}};
+    auto det = [](const double (*a)[3]) {
+        return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+               a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+               a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    };
+    const double di = det(I);
+    for (int c=0; c<3; ++c) {
+        double a[3][3];
+        for (int r=0; r<3; ++r)
+            for (int k=0; k<3; ++k) a[r][k] = (k == c) ? L[r] : I[r][k];
+        omega[c] = det(a) / di;
+    }
+#else
+    omega[0] = (sums[0] / ls) / (sums[1] / is);
+#endif
+    (void)nsum;
     const int nn = var.nnode;   // ghosts too
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vel) firstprivate(nn, omega)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async copyin(omega)
     for (int i=0; i<nn; ++i) {
         ConstArrayAccessor x = (*var.coord)[i];
-        vel[i][0] += omega * x[1];
-        vel[i][1] -= omega * x[0];
+#ifdef THREED
+        vel[i][0] -= omega[1] * x[2] - omega[2] * x[1];
+        vel[i][1] -= omega[2] * x[0] - omega[0] * x[2];
+        vel[i][2] -= omega[0] * x[1] - omega[1] * x[0];
+#else
+        vel[i][0] += omega[0] * x[1];
+        vel[i][1] -= omega[0] * x[0];
+#endif
     }
     #pragma acc wait
-#else
-    (void)param; (void)var; (void)vel;
-#endif
 }
 
 } // anonymous namespace
