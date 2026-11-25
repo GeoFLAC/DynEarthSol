@@ -186,19 +186,36 @@ def calculate_derived_data(des, frame):
     disp[:,0:des.ndims] = coord - coord0
     point_data['total displacement'] = (disp, 3)
     
-    # horizon
-    horizon = np.zeros((nnode), dtype=coord.dtype)
-    horizon[:] = coord0[:,-1]
-    point_data['horizon'] = (horizon, 1)
+    try:
+        elevation = des.read_field(frame, 'elevation')  # written with mesh.geometry_option 1
+    except KeyError:
+        elevation = None
 
-    # initial (coord0) horizontal position: location_x, plus location_y in 3D
-    map0 = np.zeros((nnode), dtype=coord.dtype)
-    map0[:] = coord0[:,0]
-    point_data['location_x'] = (map0, 1)
-    if des.ndims == 3:
-        map1 = np.zeros((nnode), dtype=coord.dtype)
-        map1[:] = coord0[:,1]
-        point_data['location_y'] = (map1, 1)
+    if elevation is None:
+        # horizon: the initial (coord0) height
+        horizon = np.zeros((nnode), dtype=coord.dtype)
+        horizon[:] = coord0[:,-1]
+        point_data['horizon'] = (horizon, 1)
+
+        # initial (coord0) horizontal position: location_x, plus location_y in 3D
+        map0 = np.zeros((nnode), dtype=coord.dtype)
+        map0[:] = coord0[:,0]
+        point_data['location_x'] = (map0, 1)
+        if des.ndims == 3:
+            map1 = np.zeros((nnode), dtype=coord.dtype)
+            map1[:] = coord0[:,1]
+            point_data['location_y'] = (map1, 1)
+    else:
+        # up is along the radius: the horizon is the initial height above outer_radius, the
+        # initial position its angle from +z toward +x (2D, as mesh.angle_min) or its
+        # longitude and latitude (3D), in degrees
+        r, r0 = np.linalg.norm(coord, axis=1), np.linalg.norm(coord0, axis=1)
+        point_data['horizon'] = (elevation - r + r0, 1)
+        if des.ndims == 2:
+            point_data['location_angle'] = (np.degrees(np.arctan2(coord0[:,0], coord0[:,1])), 1)
+        else:
+            point_data['longitude'] = (np.degrees(np.arctan2(coord0[:,1], coord0[:,0])), 1)
+            point_data['latitude'] = (np.degrees(np.arcsin(coord0[:,2] / r0)), 1)
     
     # Element-based
     # Strain Rate
@@ -361,6 +378,10 @@ def process_single_frame(args):
         '''
 
         convert_field(des, frame, 'temperature', fvtu)
+        try:
+            convert_field(des, frame, 'elevation', fvtu)
+        except KeyError:
+            pass  # a box: its height is the z coordinate
         convert_field(des, frame, 'bcflag', fvtu)
         #convert_field(des, frame, 'mass', fvtu)
         #convert_field(des, frame, 'tmass', fvtu)

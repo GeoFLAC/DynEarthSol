@@ -20,6 +20,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   nodes are unevenly spaced (and, with --exe3d, a full shell) has no larger tangential force
   on its bottom nodes than inside: the lithostatic support on the chords takes the pressure's
   push along their mean normal; released, a top takes a free top's step.
+- output: every save of a sector (and a chunk) carries each node's elevation; 2vtk.py takes
+  the horizon as the initial elevation and the location as the initial angle, or longitude
+  and latitude (with scipy).
 - net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
   its checkpoint's velocity is gone after one step.
 - PT: one quasi-static step of an unloaded elastic full annulus held at the bottom (and, with
@@ -548,6 +551,57 @@ def check_pt(tmp):
     off = np.abs(steps['same'] @ rot.T - steps['turned']).max() / big
     expect('PT, sector: turned by 52.5 degrees, its step turns with it', off < 1e-6,
            'off by up to %.3g of the largest displacement, %.3g m' % (off, big))
+
+
+def check_output(tmp):
+    """Every save of a sector (and, with --exe3d, a chunk) carries each node's elevation,
+    |x| - outer_radius; 2vtk.py takes the horizon as the initial elevation and the initial
+    location as the sector's angle, or the chunk's longitude and latitude (needs scipy)."""
+    runs = [('sector', exe, {}, (35, 70))]
+    if a.exe3d:
+        runs.append(('chunk', Path(a.exe3d),
+                     {'chunk_option': 1, 'xlength': 600e3, 'ylength': 400e3, 'resolution': 100e3,
+                      'chunk_center_lon': 127.5, 'chunk_center_lat': 36}, None))
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('des2vtk', HERE.parents[2] / '2vtk.py')
+        des2vtk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(des2vtk)
+    except ImportError as e:
+        print('SKIP output, 2vtk.py: %s' % e)
+        des2vtk = None
+    for label, program, mesh, angles in runs:
+        cfg = case(mesh=mesh, bc={'vbc_n2': 1, 'vbc_n3': 1} if program != exe else {})
+        name = 'out' + label
+        cfg['sim']['modelname'] = name
+        if not ran('output, %s' % label,
+                   run_des(program, tmp / 'out', name, cfg, timeout=600, check=False)):
+            continue
+        d = Dynearthsol(str(tmp / 'out' / name))
+        x = d.read_field(1, 'coordinate')
+        try:
+            off = np.abs(d.read_field(1, 'elevation') - (np.linalg.norm(x, axis=1) - 1e6)).max()
+        except KeyError:
+            off = np.inf   # not written
+        expect('output, %s: each node\'s elevation is |x| - outer_radius' % label, off < 1e-9,
+               'off by up to %.3g m' % off)
+        if not np.isfinite(off):
+            continue
+        if des2vtk is None:
+            continue
+        point, _ = des2vtk.calculate_derived_data(d, 1)
+        horizon = point['horizon'][0] - d.read_field(0, 'elevation')
+        if angles:
+            loc = point['location_angle'][0]
+            where = loc.min() >= angles[0] - 1e-9 and loc.max() <= angles[1] + 1e-9
+            detail = 'angles %.6g to %.6g degrees' % (loc.min(), loc.max())
+        else:
+            lon, lat = point['longitude'][0], point['latitude'][0]
+            where = abs(lon.mean() - 127.5) < 1 and abs(lat.mean() - 36) < 1
+            detail = 'mean longitude %.4g, latitude %.4g degrees' % (lon.mean(), lat.mean())
+        expect('output, %s: 2vtk.py gives the initial elevation as the horizon and the initial '
+               'location' % label, np.abs(horizon).max() < 1e-6 and where,
+               'horizon off by up to %.3g m; %s' % (np.abs(horizon).max(), detail))
 
 
 def check_option13(tmp):
@@ -1460,6 +1514,7 @@ try:
     check_elastic(tmp)
     check_free_slip(tmp)
     check_free_slip_support(tmp)
+    check_output(tmp)
     check_net_rotation(tmp)
     check_pt(tmp)
     check_option13(tmp)

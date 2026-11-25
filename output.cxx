@@ -278,6 +278,21 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     bin.write_array(*var.coord0, "coord0", var.coord0->size());
 
+    if (param_.mesh.geometry_option != 0) {
+        // Up is along the radius: each node's height above mesh.outer_radius.
+        const double radius = top_radius(param_);
+        double_vec elev(var.nnode);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, elev) firstprivate(radius)
+#endif
+        for (int n=0; n<var.nnode; ++n) {
+            double x[NDIMS];
+            for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[n][d];
+            elev[n] = elevation(radius, x);
+        }
+        bin.write_array(elev, "elevation", elev.size());
+    }
+
     bin.write_array(*var.bcflag, "bcflag", var.bcflag->size());
 
     if (has_marker_output) {
