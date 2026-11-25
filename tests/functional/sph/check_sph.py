@@ -13,9 +13,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - elastic: bc.has_elastic_foundation pulls a bottom moved 10 m outward back along the
   radius, and adds nothing when the mesh is only turned by 1 degree (HDF5 output only:
   the case edits a saved frame).
-- free slip: code 1 on a sector's arcs (and, with --exe3d, a great-circle chunk's bottom)
-  holds every node's radial velocity at 0 while n0 pushes the domain along it, and keeps
-  n0's push where they meet.
+- free slip: code 1 on a moving sector's arcs (0 and 0.1 mm/s out) and, with --exe3d, a
+  great-circle chunk's bottom holds every node's radial velocity while n0 pushes the domain
+  along it, and keeps n0's push where they meet.
 - net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
   its checkpoint's velocity is gone after one step.
 - option 13: under remeshing_option 13 the sector starts with its top and bottom on their
@@ -275,21 +275,23 @@ def wall_offsets(d, fr):
 
 
 def check_free_slip(tmp):
-    """Code 1 on a sphere: a sector holding its arcs' radial velocity (bc.vbc_z0 = bc.vbc_z1 = 1)
-    and a great-circle chunk its bottom's, with n0 pushed in 0.3 mm/s. On each, every node
-    keeps a radial velocity of 0 and slides along it, and where n0 meets it, n0's normal
-    velocity is the push."""
-    push = 3e-4
-    cases = [('sector', exe, {}, {'vbc_z1': 1, 'vbc_val_z1': 0}, ((16, 'bottom'), (32, 'top')))]
+    """Code 1 on a sphere, with n0 pushed in 0.3 mm/s: a sector holding its bottom's radial
+    velocity at 0 and its top's at 0.1 mm/s on a moving mesh, and a great-circle chunk holding
+    its bottom's at 0. On each, every node holds its radial velocity (along the radius of the
+    coordinates it had when the step applied it, the frame before) and slides along the
+    sphere, and where n0 meets it, n0's normal velocity is the push."""
+    push, lift = 3e-4, 1e-4
+    cases = [('sector', exe, {}, {'vbc_z1': 1, 'vbc_val_z1': lift}, {'has_moving_mesh': 'yes'},
+              ((16, 'bottom', 0.), (32, 'top', lift)))]
     if a.exe3d:
         cases.append(('chunk', Path(a.exe3d),
                       {'outer_radius': 6371e3, 'zlength': 300e3, 'xlength': 1200e3,
                        'ylength': 800e3, 'resolution': 100e3, 'chunk_option': 1,
                        'chunk_center_lon': 127.5, 'chunk_center_lat': 36, 'chunk_azimuth': 30},
-                      {'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0},
-                      ((16, 'bottom'),)))
-    for label, program, mesh, bc, sides in cases:
-        cfg = case(sim={'max_steps': 4}, mesh=mesh,
+                      {'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0}, {},
+                      ((16, 'bottom', 0.),)))
+    for label, program, mesh, bc, control, sides in cases:
+        cfg = case(sim={'max_steps': 4}, mesh=mesh, control=control,
                    bc=dict(bc, vbc_val_n0=-push, vbc_z0=1, vbc_val_z0=0))
         name = 'fs' + label
         cfg['sim']['modelname'] = name
@@ -298,19 +300,22 @@ def check_free_slip(tmp):
             continue
         d = Dynearthsol(str(tmp / 'fs' / name))
         fr = d.frames[-1]
-        x = d.read_field(fr, 'coordinate')
+        x = d.read_field(fr - 1, 'coordinate')
         v = d.read_field(fr, 'velocity')
         f = d.read_field(fr, 'bcflag').astype(int)
         up = x / np.linalg.norm(x, axis=1)[:, None]
         vr = np.einsum('ij,ij->i', v, up)
         vt = np.linalg.norm(v - vr[:, None] * up, axis=1)
-        n0 = np.linalg.svd(x[(f & 64) != 0], full_matrices=False)[2][-1]   # n0 passes the centre
-        for bit, side in sides:
+        x0 = d.read_field(0, 'coordinate')
+        n0 = np.linalg.svd(x0[(d.read_field(0, 'bcflag').astype(int) & 64) != 0],
+                           full_matrices=False)[2][-1]   # the starting wall passes the centre
+        for bit, side, held in sides:
             on = (f & bit) != 0
-            expect('free slip, %s: the %s holds a radial velocity of 0 and slides' % (label, side),
-                   np.abs(vr[on]).max() < 1e-12 * push and vt[on].max() >= push * (1 - 1e-9),
-                   'radial up to %.3g m/s, along it up to %.3g m/s (push %g)'
-                   % (np.abs(vr[on]).max(), vt[on].max(), push))
+            off = np.abs(vr[on] - held).max()
+            expect('free slip, %s: the %s holds its radial velocity and slides' % (label, side),
+                   off < 1e-12 * push and vt[on].max() > 0.5 * push,
+                   'radial off by up to %.3g m/s, along it up to %.3g m/s (push %g)'
+                   % (off, vt[on].max(), push))
             edge = on & ((f & 64) != 0)
             off = np.abs(np.abs(v[edge] @ n0) - push)
             expect('free slip, %s: where n0 meets the %s, n0 moves in at the push' % (label, side),

@@ -984,9 +984,25 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
         // Z, must be dealt last
         //
 
-        // a sphere holding its normal: the velocity along the node's outward radius
+        // a sphere holding its normal: the velocity along the node's outward radius, by the
+        // smallest change that keeps what the walls at the node hold (a moved wall's plane no
+        // longer holds the radius); a wall holding every component keeps the node
         for (int b=iboundz0; b<=iboundz1 && any_radial; ++b) {
             if (!(flag & (1U << b)) || !radial[b]) continue;
+            double basis[NDIMS][NDIMS], left;
+            int k = 0;
+            bool all_held = false;
+            for (int ic=iboundx0; ic<nbdrytypes; ++ic) {
+                if (ic == iboundz0 || ic == iboundz1 || !(flag & (1U << ic)) ||
+                    meets[ic] == MEETS_FREE) continue;
+                if (meets[ic] == MEETS_HELD) all_held = true;
+                double r[NDIMS];
+                normal_part((*var.bnormals)[ic], horizontal[ic], r);
+                if (all_held || !remove_parts(basis, k, r, left)) continue;
+                for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / std::sqrt(left);
+                ++k;
+            }
+            if (all_held) continue;
             ConstArrayAccessor x = (*var.coord)[i];
             double r2 = 0, vx = 0;
             for (int d=0; d<NDIMS; ++d) {
@@ -994,8 +1010,17 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                 vx += v[d] * x[d];
             }
             const double out = (b == iboundz0) ? -1. : 1.;
-            for (int d=0; d<NDIMS; ++d)
-                v[d] += (n_value[b] * out * std::sqrt(r2) - vx) * x[d] / r2;
+            if (k == 0) {
+                for (int d=0; d<NDIMS; ++d)
+                    v[d] += (n_value[b] * out * std::sqrt(r2) - vx) * x[d] / r2;
+                continue;
+            }
+            // p: the radius less its parts the walls hold; p.up = |p|^2 = left
+            double p[NDIMS];
+            for (int d=0; d<NDIMS; ++d) p[d] = out * x[d] / std::sqrt(r2);
+            if (!remove_parts(basis, k, p, left)) continue;   // the walls hold the radius
+            const double vn = out * vx / std::sqrt(r2);
+            for (int d=0; d<NDIMS; ++d) v[d] += (n_value[b] - vn) * p[d] / left;
         }
 
         // fast path: vz is usually free in the models
