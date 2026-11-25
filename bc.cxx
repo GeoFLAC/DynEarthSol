@@ -86,6 +86,14 @@ bool normal_only(const SideBC &s)
     return true;
 }
 
+// A sphere of mesh.geometry_option 1 (z0, z1) that holds its normal velocity only: it holds it
+// along each node's radius, its tangents free (input.cxx refuses tractions there).
+bool radial_normal(const Param &param, int i)
+{
+    return param.mesh.geometry_option == 1 && (i == iboundz0 || i == iboundz1) &&
+           normal_only(param.bc.side[i]);
+}
+
 // Whether a side carries the support: where its normal is free, on z0 only with the Winkler
 // foundation and on z1 only with water loading.
 bool supported(const BC &bc, int i, bool free_normal)
@@ -634,7 +642,7 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
             w.mode[d] = FREE;
             w.value[d] = 0;
         }
-        if (var.time > s.release_time) continue;
+        if (var.time > s.release_time || radial_normal(param, i)) continue;
         for (int d=0; d<NDIMS; ++d) {
             if (s.type[d] != 'v') continue;
             const int axis = frame_axis(i, d);
@@ -655,20 +663,22 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
 
     for (int i=0; i<nbdrytypes; ++i) {
         const SideBC &s = bc.side[i];
+        const bool released = var.time > s.release_time;
+        // A radial normal is at right angles to every wall, which passes through the centre.
+        const bool radial = radial_normal(param, i);
         c.taper[i] = s.taper;
-        c.held[i] = (s.type[0] == 'v');
+        c.held[i] = (s.type[0] == 'v') && !(radial && released);
         c.horizontal[i] = s.horizontal_normal;
         c.full[i] = true;
         for (int d=0; d<NDIMS; ++d)
             if (s.type[d] != 'v') c.full[i] = false;
         c.n_value[i] = homogeneous ? 0.0 : s.value[0];
-        const bool released = var.time > s.release_time;
-        c.meets[i] = (released || all_free(s)) ? MEETS_FREE : !normal_only(s) ? MEETS_HELD
+        c.meets[i] = (released || all_free(s) || radial) ? MEETS_FREE : !normal_only(s) ? MEETS_HELD
                  : s.horizontal_normal ? MEETS_HORIZONTAL_NORMAL : MEETS_NORMAL;
         // The global axes a side wall or z side holds, and every axis for an n boundary that
         // holds every component; one holding its normal keeps that instead.
         c.held_axes[i] = (i >= iboundn0 && c.meets[i] == MEETS_HELD) ? (1 << NDIMS) - 1 : 0;
-        for (int d=0; d<NDIMS && i < iboundn0; ++d)
+        for (int d=0; d<NDIMS && i < iboundn0 && !radial; ++d)
             if (s.type[d] == 'v') c.held_axes[i] |= 1 << frame_axis(i, d);
     }
     c.division[0] = var.vbc_vertical_div_x0;
@@ -791,15 +801,23 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
 #endif
 #endif
     bool chunk_edges = param.mesh.geometry_option == 1;   // walls meet at edges through the centre
+    // a sphere holding its normal only (radial_normal), as the record c gives it
+    bool radial[nbdrytypes] = {};
+    bool any_radial = false;
+    for (int b=iboundz0; b<=iboundz1 && chunk_edges; ++b) {
+        radial[b] = held[b] && !full[b];
+        any_radial = any_radial || radial[b];
+    }
 #ifndef ACC
 #ifdef THREED
     #pragma omp parallel for default(none) \
         shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-               n_value, held_n_sides, chunk_edges)
+               n_value, held_n_sides, chunk_edges, radial, any_radial)
 #else
     #pragma omp parallel for default(none) \
-        shared(param, var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-        n_value, held_n_sides, zmin, chunk_edges, thickness, taper, \
+        shared(param, var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, n_value, held_n_sides, zmin, \
+        chunk_edges, radial, any_radial, \
+        thickness, taper, \
         vbc_vertical_divisions_x0, vbc_vertical_divisions_x1, \
         vbc_vertical_ratios_x0, vbc_vertical_ratios_x1)
 #endif
@@ -807,12 +825,13 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
 #ifdef THREED
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
-               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes])
+               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
+               radial[0:nbdrytypes])
 #else
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async present(zmin) \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
                held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
-               taper[0:nbdrytypes])
+               taper[0:nbdrytypes], radial[0:nbdrytypes])
 #endif
     for (int i=0; i<var.nnode; ++i) {
 
@@ -965,6 +984,20 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
         // Z, must be dealt last
         //
 
+        // a sphere holding its normal: the velocity along the node's outward radius
+        for (int b=iboundz0; b<=iboundz1 && any_radial; ++b) {
+            if (!(flag & (1U << b)) || !radial[b]) continue;
+            ConstArrayAccessor x = (*var.coord)[i];
+            double r2 = 0, vx = 0;
+            for (int d=0; d<NDIMS; ++d) {
+                r2 += x[d] * x[d];
+                vx += v[d] * x[d];
+            }
+            const double out = (b == iboundz0) ? -1. : 1.;
+            for (int d=0; d<NDIMS; ++d)
+                v[d] += (n_value[b] * out * std::sqrt(r2) - vx) * x[d] / r2;
+        }
+
         // fast path: vz is usually free in the models
         if (!any_z) continue;
 
@@ -1049,10 +1082,11 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 }
 
 // An n boundary that holds only its normal velocity takes the force along its normal as its
-// reaction. apply_damping works per Cartesian component, so on an oblique boundary that force
-// would also damp the motion along it: remove it first. Boundaries holding every component or a
-// horizontal normal (11, 13) keep it, as does every boundary under damping options 0 and 2,
-// which do not damp per component.
+// reaction, and a sphere holding its radial velocity (radial_normal) the force along the radius.
+// apply_damping works per Cartesian component, so on an oblique boundary that force would also
+// damp the motion along it: remove it first. Boundaries holding every component or a horizontal
+// normal (11, 13) keep it, as does every boundary under damping options 0 and 2, which do not
+// damp per component.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
     const int option = param.control.damping_option;
@@ -1064,6 +1098,10 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
         bool moves = false;
         for (int d=1; d<NDIMS; ++d) moves = moves || s.type[d] != 'v';
         holds[ib] = (s.type[0] == 'v' && moves && !s.horizontal_normal);
+        any = any || holds[ib];
+    }
+    for (int ib=iboundz0; ib<=iboundz1; ++ib) {
+        holds[ib] = radial_normal(param, ib) && var.time <= param.bc.side[ib].release_time;
         any = any || holds[ib];
     }
     if (!any) return;
@@ -1079,6 +1117,16 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
             double fn = 0;
             for (int d=0; d<NDIMS; ++d) fn += force[i][d] * n[d];
             for (int d=0; d<NDIMS; ++d) force[i][d] -= fn * n[d];
+        }
+        for (int ib=iboundz0; ib<=iboundz1; ++ib) {
+            if (!holds[ib] || !(flag & (1U << ib))) continue;
+            ConstArrayAccessor x = (*var.coord)[i];
+            double r2 = 0, fx = 0;
+            for (int d=0; d<NDIMS; ++d) {
+                r2 += x[d] * x[d];
+                fx += force[i][d] * x[d];
+            }
+            for (int d=0; d<NDIMS; ++d) force[i][d] -= fx * x[d] / r2;
         }
     }
     #pragma acc wait

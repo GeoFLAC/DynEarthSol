@@ -859,9 +859,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Ratio of vbc_val_y1 at each time of the y1 period table (3D only), as for x0")
 
         ("bc.vbc_z0", opt::value<std::string>(&p.bc.vbc_text[iboundz0])->default_value("0"),
-         "Type of boundary condition for the bottom side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-z, +x, -y), in 2D (-z, +x)")
+         "Type of boundary condition for the bottom side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-z, +x, -y), in 2D (-z, +x). With mesh.geometry_option 1, free, fixed at rest, or code 1 (letters v then f): the velocity along each node's radius, its tangents free")
         ("bc.vbc_z1", opt::value<std::string>(&p.bc.vbc_text[iboundz1])->default_value("0"),
-         "Type of boundary condition for the top side, as for bc.vbc_x0: an integer code or one letter per component of the frame (+z, +x, +y), in 2D (+z, +x)")
+         "Type of boundary condition for the top side, as for bc.vbc_x0: an integer code or one letter per component of the frame (+z, +x, +y), in 2D (+z, +x). With mesh.geometry_option 1, free, fixed at rest, or code 1 (letters v then f): the velocity along each node's radius, its tangents free")
         ("bc.vbc_val_z0", opt::list()->scalar_too()->default_value("0"),
          "Value of boundary condition for the bottom side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_z1", opt::list()->scalar_too()->default_value("0"),
@@ -2582,8 +2582,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.mesh.meshing_elem_shape != 0)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.meshing_elem_shape = 0.");
 
-        // Global components are not radial and tangential on a curved boundary: there only "free"
-        // and "fixed at rest" mean the same, by codes or by letters (read from the side table).
+        // Global components are not radial and tangential on a curved boundary: there "free" and
+        // "fixed at rest" mean the same, by codes or by letters (read from the side table), and a
+        // held normal (code 1, or v then f) is the radial velocity.
         auto at_rest = [](const SideBC &s) {
             for (int d=0; d<NDIMS; ++d)
                 if (s.type[d] != 'v' || s.value[d] != 0) return false;
@@ -2593,6 +2594,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (int d=0; d<NDIMS; ++d)
                 if (s.type[d] != 'f') return false;
             return s.stress_axis < 0;
+        };
+        // the normal held, along each node's radius (bc.cxx radial_normal)
+        auto radial = [](const SideBC &s) {
+            for (int d=1; d<NDIMS; ++d)
+                if (s.type[d] != 'f') return false;
+            return s.type[0] == 'v' && s.stress_axis < 0;
         };
         const SideBC *side = p.bc.side;
 
@@ -2650,10 +2657,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
             {p.control.has_PT, "control.has_PT"},
-            {!free_side(side[iboundz0]) && !at_rest(side[iboundz0]),
-             "bc.vbc_z0 or bc.stress_bc_z0 other than free or fixed at rest"},
-            {!free_side(side[iboundz1]) && !at_rest(side[iboundz1]),
-             "bc.vbc_z1 or bc.stress_bc_z1 other than free or fixed at rest"},
+            {!free_side(side[iboundz0]) && !at_rest(side[iboundz0]) && !radial(side[iboundz0]),
+             "bc.vbc_z0 or bc.stress_bc_z0 other than free, fixed at rest or holding the radial "
+             "velocity only"},
+            {!free_side(side[iboundz1]) && !at_rest(side[iboundz1]) && !radial(side[iboundz1]),
+             "bc.vbc_z1 or bc.stress_bc_z1 other than free, fixed at rest or holding the radial "
+             "velocity only"},
 #ifdef THREED
             // A lon/lat chunk's latitude walls are cones; free, one would take the box's
             // lithostatic support.

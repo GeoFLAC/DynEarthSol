@@ -48,9 +48,9 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
 # mesh.geometry_option 1, from tests/functional/sph/sector.cfg (gravity 0, its bottom held): a
 # 2D sector with both walls pushed in under remeshing_option 13, surface option 1 and a held
 # bottom temperature; a full annulus under remeshing_option 1 on an elastic foundation; a
-# great-circle chunk (3D) with n0 pushed in under 13 and surface option 1. A mesh check every 10
-# of 40 steps remeshes (any boundary distortion), so the steps between them run on the ranks,
-# surface diffusion included.
+# great-circle chunk (3D) with n0 pushed in under 13, surface option 1 and a free-slip bottom.
+# A mesh check every 10 of 40 steps remeshes (any boundary distortion), so the steps between
+# them run on the ranks, surface diffusion included.
 SPHERICAL = ("sector", "annulus", "chunk")
 
 
@@ -60,7 +60,7 @@ def configure_spherical(name):
                            control=dict(surface_process_option="1", surface_diffusivity="1"),
                            bc=dict(vbc_val_n0="-3e-4", vbc_val_n1="-3e-4", mantle_temperature="1400",
                                    has_bottom_temperature="yes"))),
-        "annulus": (2, dict(mesh=dict(angle_min="0", angle_max="360", remeshing_option="11"),
+        "annulus": (2, dict(mesh=dict(angle_min="0", angle_max="360", remeshing_option="1"),
                             control=dict(gravity="10", ref_pressure_option="1"),
                             bc=dict(vbc_z0="0", has_elastic_foundation="yes",
                                     mantle_temperature="1400", has_bottom_temperature="yes"))),
@@ -70,7 +70,7 @@ def configure_spherical(name):
                                     chunk_azimuth="30", remeshing_option="13"),
                           control=dict(surface_process_option="1", surface_diffusivity="1"),
                           bc=dict(vbc_val_n0="-3e-4", vbc_n2="1", vbc_val_n2="0", vbc_n3="1",
-                                  vbc_val_n3="0"))),
+                                  vbc_val_n3="0", vbc_z0="1"))),
     }
     ndims, sections = changes[name]
     cfg = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
