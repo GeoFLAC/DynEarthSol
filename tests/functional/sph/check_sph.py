@@ -51,9 +51,10 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   speed; a horizontal-normal code (11) on a wall is refused; a restart at step 2 ends as
   the run does. Two n walls in one plane (a .poly splitting a face, horizontal, or
   vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both their normal
-  velocities on their common edge; on a generated lon/lat chunk's meridian wall n0, code
-  11 holds what code 1 holds, and on an imported mesh's n2 it is refused. Surface
-  diffusion on a chunk holds as on a sector (above).
+  velocities on their common edge, also where a free-slip top (code 1) meets them and holds
+  its radial velocity (the block turned, 1e-4 to 5e-11 rad apart, also under PT); on a
+  generated lon/lat chunk's meridian wall n0, code 11 holds what code 1 holds, and on an
+  imported mesh's n2 it is refused. Surface diffusion on a chunk holds as on a sector (above).
 - shell (with --exe3d): mesh.chunk_option 2 starts with its spheres where they belong, no
   walls and its volume to 1%; lithostatic, forced remeshes keep its pressure and its bottom;
   one read from a .poly keeps its cavity; with free-slip spheres a rigid rotation about a
@@ -978,6 +979,51 @@ def check_chunk_walls(tmp):
                '(%g, %g m/s)' % (tilt, v2, v3), ok,
                '%d edge nodes, v.n2 %s, v.n3 %s m/s'
                % (edge.sum(), ' '.join('%.6g' % q for q in a2), ' '.join('%.6g' % q for q in a3)))
+    # the same split moved off the axes (its corner at (1000, 200, 250) km) and turned 0.71 rad
+    # about (1, 2, 3), n3 turned off n2's plane, and the top holding 0.01 m/s out along each
+    # node's radius (code 1): where the top meets both walls, the three hold together, outward
+    # positive (n3 1e-4 and 5e-7 rad off with -3e-7 m/s against n2's 0, up to 0.6 m/s along
+    # their edge; 5e-9 and 5e-11 rad off, both -3e-7 m/s), in a step and in a PT step
+    lift = 0.01
+    axis = np.array([1, 2, 3]) / math.sqrt(14)
+    cross = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    turn = np.eye(3) + math.sin(0.71) * cross + (1 - math.cos(0.71)) * cross @ cross
+    for (tilt, v2, v3), method in [(c, m) for c in ((1e-4, 0, -3e-7), (5e-7, 0, -3e-7),
+                                                    (5e-9, -3e-7, -3e-7), (5e-11, -3e-7, -3e-7))
+                                   for m in ('DR', 'PT')]:
+        name = 'rsplit%s%d' % (method, round(-np.log10(tilt)))
+        split_poly(folder / (name + '.poly'), lambda x, y, z: tuple(turn @ (
+            x, y + 200e3, z + 250e3 + (tilt * y if z == 0 and y > 0 else 0))))
+        cfg = case(mesh={'chunk_option': 1, 'meshing_option': 90, 'poly_filename': name + '.poly',
+                         'resolution': 50e3},
+                   bc={'vbc_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': lift, 'vbc_n0': 'fff',
+                       'vbc_val_n0': '[0,0,0]', 'vbc_n1': 'fff', 'vbc_val_n1': '[0,0,0]',
+                       'vbc_val_n2': v2, 'vbc_val_n3': v3})
+        if method == 'PT':
+            cfg['control'].update(has_PT='yes', PT_max_iter='20000', PT_relative_tolerance='1e-10',
+                                  PT_absolute_tolerance='0')
+        cfg['sim']['modelname'] = name
+        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        tilt_name = '%g rad apart under a free-slip top, %s' % (tilt, method)
+        if not ran('chunk: two n walls ' + tilt_name, r):
+            continue
+        d = Dynearthsol(str(folder / name))
+        x0 = d.read_field(0, 'coordinate')
+        f = d.read_field(0, 'bcflag').astype(int)
+        out = {}
+        for bit in (256, 512):
+            w = x0[(f & bit) != 0]
+            m = np.linalg.svd(w - w.mean(axis=0), full_matrices=False)[2][-1]
+            out[bit] = m if m @ (w.mean(axis=0) - x0.mean(axis=0)) > 0 else -m
+        corner = (f & (32 | 256 | 512)) == (32 | 256 | 512)
+        v = d.read_field(1, 'velocity')[corner]
+        up = x0[corner] / np.linalg.norm(x0[corner], axis=1)[:, None]
+        held = np.c_[v @ out[256], v @ out[512], np.einsum('ij,ij->i', v, up)]
+        off = np.abs(held - [v2, v3, lift]).max() if corner.any() else np.inf
+        expect('chunk: where a free-slip top meets two n walls %s, all three hold '
+               '(%g, %g, %g m/s)' % (tilt_name, v2, v3, lift), off < 1e-9 * lift,
+               '%d nodes, (v.n2, v.n3, v.r) %s m/s'
+               % (corner.sum(), '; '.join(' '.join('%.6g' % q for q in h) for h in held)))
     # code 11 on an imported mesh's n2 (horizontal here: no horizontal part) is refused
     cfg = case(mesh={'chunk_option': 0, 'lon_min': 0, 'lon_max': 10, 'lat_min': -10, 'lat_max': 10,
                      'meshing_option': 90, 'poly_filename': 'split.poly', 'resolution': 50e3},

@@ -399,6 +399,42 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
                                    bool horizontal_current, bool chunk_edge = false,
                                    double earlier_normal = 0)
 {
+#ifdef THREED
+    // Chunk walls meet at any angle. With a the earlier wall's normal and b the part of n off a,
+    // made unit (taken off a twice, so that b is orthogonal to a to round-off even where a.n
+    // rounds to 1), the edge is e = a x b and v = (v.e) e + v_a a + (v_n - (n.a) v_a) / (n.b) b:
+    // a velocity along an edge of nearly parallel walls then keeps both normal values. The walls
+    // count as one, the later one's normal value held, where n is within 1e-12 rad of a. PT's
+    // projector (normalized) takes the same map; a horizontal normal (code 11) takes the one below.
+    if (chunk_edge && !horizontal_earlier && !horizontal_current) {
+        ConstArrayAccessor a = (*var.bnormals)[ic];
+        double b[NDIMS], left = 0;
+        for (int d=0; d<NDIMS; ++d) b[d] = n[d];
+        for (int pass=0; pass<2; ++pass) {
+            double ba = 0;
+            for (int d=0; d<NDIMS; ++d) ba += b[d]*a[d];
+            for (int d=0; d<NDIMS; ++d) b[d] -= ba*a[d];
+        }
+        for (int d=0; d<NDIMS; ++d) left += b[d]*b[d];
+        if (left < 1e-24) {
+            double vn = 0;
+            for (int d=0; d<NDIMS; ++d) vn += v[d]*n[d];
+            for (int d=0; d<NDIMS; ++d) v[d] += (prescribed_normal - vn)*n[d];
+            return;
+        }
+        for (int d=0; d<NDIMS; ++d) b[d] /= std::sqrt(left);
+        const double e[NDIMS] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+        double ve_unit = 0, nb = 0, k = 0;
+        for (int d=0; d<NDIMS; ++d) {
+            ve_unit += v[d]*e[d];
+            nb += n[d]*b[d];
+            k += n[d]*a[d];
+        }
+        const double beta = (prescribed_normal - k*earlier_normal) / nb;
+        for (int d=0; d<NDIMS; ++d) v[d] = ve_unit*e[d] + earlier_normal*a[d] + beta*b[d];
+        return;
+    }
+#endif
     if (normalized) {
         // Add the new affine normal constraint while preserving the normal
         // component fixed by the earlier boundary. This retains imposed motion
@@ -437,40 +473,8 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
     const int slot = var.edge_slot[ic*nbdrytypes + ib];
     if (slot < 0) return;
     const double* edge = &var.edge_vec[slot*NDIMS];
-    double ve = 0, ee = 0;
-    for (int d=0; d<NDIMS; ++d) {
-        ve += v[d]*edge[d];
-        ee += edge[d]*edge[d];
-    }
-#ifdef THREED
-    // Chunk walls meet at any angle, so the edge (cross product of their normals) is not a unit
-    // vector: project onto it normalized and add back both held normal velocities, with a the
-    // earlier wall's normal and w = n - (a.n) a: v = (v.e) e + v_a a + (v_n - (a.n) v_a) w / |w|^2.
-    if (chunk_edge) {
-        ConstArrayAccessor a = (*var.bnormals)[ic];
-        const double c[NDIMS] = {a[1]*n[2] - a[2]*n[1], a[2]*n[0] - a[0]*n[2], a[0]*n[1] - a[1]*n[0]};
-        const double s2 = c[0]*c[0] + c[1]*c[1] + c[2]*c[2];
-        if (s2 < 1e-24) {   // walls in one plane: the later wall's normal value
-            double vn = 0;
-            for (int d=0; d<NDIMS; ++d) vn += v[d]*n[d];
-            for (int d=0; d<NDIMS; ++d) v[d] += (prescribed_normal - vn)*n[d];
-            return;
-        }
-        ve /= ee;
-        for (int d=0; d<NDIMS; ++d) v[d] = ve*edge[d];
-        if (earlier_normal != 0 || prescribed_normal != 0) {
-            double k = 0;
-            for (int d=0; d<NDIMS; ++d) k += a[d]*n[d];
-            // w = (a x n) x a = n - (a.n) a from cross products: orthogonal to a, and w.n = s2,
-            // to round-off even where a.n rounds to 1
-            const double w[NDIMS] = {c[1]*a[2] - c[2]*a[1], c[2]*a[0] - c[0]*a[2],
-                                     c[0]*a[1] - c[1]*a[0]};
-            const double beta = (prescribed_normal - k*earlier_normal) / s2;
-            for (int d=0; d<NDIMS; ++d) v[d] += earlier_normal*a[d] + beta*w[d];
-        }
-        return;
-    }
-#endif
+    double ve = 0;
+    for (int d=0; d<NDIMS; ++d) ve += v[d]*edge[d];
     for (int d=0; d<NDIMS; ++d) v[d] = ve*edge[d];
 }
 }
@@ -557,20 +561,28 @@ void normal_part(ConstArrayAccessor n, bool horizontal, double r[NDIMS])
 }
 
 // Removes from r its parts along the first k vectors of the orthonormal basis, and puts r.r
-// in left; returns whether more than rounding is left.
+// in left; returns whether more than tiny of r's own r.r (rounding, by default) is left. Where
+// most of r went, what is left carries the rounding of r's size, so the parts are removed
+// again (twice is enough; Daniel, Gragg, Kaufman and Stewart 1976).
 #pragma acc routine seq
-bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left)
+bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
+                  double tiny = 1e-12)
 {
     double before = 0;
     for (int d=0; d<NDIMS; ++d) before += r[d] * r[d];
-    for (int j=0; j<k; ++j) {
-        double rb = 0;
-        for (int d=0; d<NDIMS; ++d) rb += r[d] * basis[j][d];
-        for (int d=0; d<NDIMS; ++d) r[d] -= rb * basis[j][d];
+    left = before;
+    for (int pass=0; pass<2; ++pass) {
+        const double start = left;
+        for (int j=0; j<k; ++j) {
+            double rb = 0;
+            for (int d=0; d<NDIMS; ++d) rb += r[d] * basis[j][d];
+            for (int d=0; d<NDIMS; ++d) r[d] -= rb * basis[j][d];
+        }
+        left = 0;
+        for (int d=0; d<NDIMS; ++d) left += r[d] * r[d];
+        if (left >= 0.5 * start) break;
     }
-    left = 0;
-    for (int d=0; d<NDIMS; ++d) left += r[d] * r[d];
-    return left > 1e-12 * before;
+    return left > tiny * before;
 }
 
 // Sets v.n of n boundary ib (over the horizontal components, for 11) to target by the
@@ -986,7 +998,10 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
 
         // a sphere holding its normal: the velocity along the node's outward radius, by the
         // smallest change that keeps what the walls at the node hold (a moved wall's plane no
-        // longer holds the radius); a wall holding every component keeps the node
+        // longer holds the radius); a wall holding every component keeps the node. Two walls
+        // count as one where the chunk-edge step took them as one, below 1e-12 rad apart (the
+        // squared sine below 1e-24).
+        const double tiny = 1e-24;
         for (int b=iboundz0; b<=iboundz1 && any_radial; ++b) {
             if (!(flag & (1U << b)) || !radial[b]) continue;
             double basis[NDIMS][NDIMS], left;
@@ -998,7 +1013,7 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                 if (meets[ic] == MEETS_HELD) all_held = true;
                 double r[NDIMS];
                 normal_part((*var.bnormals)[ic], horizontal[ic], r);
-                if (all_held || !remove_parts(basis, k, r, left)) continue;
+                if (all_held || !remove_parts(basis, k, r, left, tiny)) continue;
                 for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / std::sqrt(left);
                 ++k;
             }
