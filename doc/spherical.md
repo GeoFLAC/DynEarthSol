@@ -1,0 +1,73 @@
+# Spherical domains
+
+`mesh.geometry_option = 1` runs a domain centred at the origin, with gravity pointing
+to the centre and "up" along the radius. Depth and elevation are measured from the sphere
+of radius `mesh.outer_radius`; `mesh.zlength` is the shell's thickness. The default,
+`mesh.geometry_option = 0`, is the box, and its results do not change.
+
+## Domains
+
+| | `mesh` parameters | sides |
+|---|---|---|
+| 2D sector | `angle_min`, `angle_max` (degrees from +z toward +x, at most 180 apart for remeshing option 13) | n0 at `angle_min`, n1 at `angle_max` |
+| 2D full annulus | `angle_max - angle_min = 360` | none |
+| 3D longitude-latitude chunk (`chunk_option = 0`) | `lon_min`, `lon_max`, `lat_min`, `lat_max` (z toward the north pole, x toward longitude 0) | n0, n1 on the meridians; y0, y1 on the parallels (cones, held at rest) |
+| 3D great-circle chunk (`chunk_option = 1`) | `chunk_center_lon`, `chunk_center_lat`, `chunk_azimuth`, and `xlength`, `ylength` along its centre lines at `outer_radius` | n0 to n3, planes through the centre |
+| 3D full shell (`chunk_option = 2`) | | none |
+
+In every domain z0 is the inner sphere and z1 the outer one. `meshing_option = 1`
+generates the mesh with its top and bottom nodes on their spheres (a shell's spheres are
+cubed spheres, nodes about `resolution` apart on the outer one); 90 and 91 read a `.poly`
+file in the same centred coordinates, and a full shell's `.poly` keeps its central cavity.
+
+## Boundary conditions
+
+On a sphere, free and fixed at rest mean what they do on a box side. Code 1 (or the
+letters `v` then `f`) holds the velocity along each node's radius, outward positive, and
+leaves the tangents free: free slip. Such a sphere carries the lithostatic support on its
+facets, as a free side wall does, so the pressure inside does not push its nodes along
+the chords between them. Other codes and tractions are refused on the spheres.
+
+The walls n0 to n3 take codes 1, 3, 11 and 13 or letters in the frame of their normal,
+as a box's slant boundaries do; codes 11 and 13 (horizontal normal) only on a generated
+longitude-latitude chunk's meridian walls.
+
+A full annulus or shell whose spheres hold no tangential velocity (free or code 1) can
+turn as a whole: each step removes the rigid rotation of its velocity, weighted by the
+nodal masses. The sums are exact, so the removal gives the same result on any number of
+threads, MPI ranks or GPUs.
+
+## Remeshing
+
+| | options |
+|---|---|
+| 2D | 0, 1 (restores the bottom arc), 12 (n0 radial through its top corner), 13 (restores the bottom arc and the radial walls n0 and n1) |
+| 3D | 0, 1 (restores the bottom sphere); 13 in a great-circle chunk (also restores its four walls) |
+
+## Supported and refused options
+
+Supported with `geometry_option = 1`: thermal diffusion with a held bottom temperature
+(`bc.has_bottom_temperature`), surface processes option 1 (not in a full shell), the
+elastic foundation, `ic.temperature_option` 0, 1, 2, 90 (a field given on its own
+triangles or tetrahedra in global coordinates) and 936, `ic.mattype_option` 0, 1 and
+936 (Geodynamic World Builder; not in a full shell), weak zones laid out along a 2D
+sector's arc, `mat.phase_change_option` 3 in 2D, and PT (`control.has_PT`), except in a
+full annulus or shell that turns freely. OpenMP, MPI (`usempi=1`) and OpenACC builds run
+these domains.
+
+Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
+diffusion, hydration processes, other weak-zone, temperature, material and phase-change
+options, and the remeshing options not listed above. The Winkler foundation, water loading
+and the default weak zone are off unless the cfg sets them.
+
+## Output
+
+Every save of a spherical run carries a nodal `elevation`, `|x| - outer_radius`.
+`2vtk.py` then takes the horizon as the initial elevation and the location as the
+initial angle (2D, `location_angle`) or longitude and latitude (3D), in degrees.
+
+## Checks
+
+`tests/functional/sph/check_sph.py --exe dynearthsol2d --exe3d dynearthsol3d` runs the
+spherical checks (some need an HDF5 build and h5py); `tests/functional/mpi/run_mpi.py`
+and `run_gpu_mpi.py` include spherical MPI and GPU cases.

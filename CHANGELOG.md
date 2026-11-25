@@ -17,6 +17,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.geometry_option = 1` runs spherical domains centred at the origin, with gravity
+  toward the centre: a 2D sector or full annulus, or a 3D longitude-latitude chunk,
+  great-circle chunk or full shell (`mesh.chunk_option`). On a sphere, code 1 holds the
+  radial velocity alone (free slip), and a full annulus or shell that turns freely loses its
+  rigid rotation each step. Saves carry each node's `elevation`; see `doc/spherical.md`.
 - A side's velocity boundary condition can be given as letters, one per
   component of the side's frame (outward normal, then two tangents): `v` holds
   the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
