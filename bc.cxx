@@ -105,7 +105,7 @@ bool supported(const BC &bc, int i, bool free_normal)
 
 
 // The spheres of mesh.geometry_option 1 (BOUNDZ0, BOUNDZ1) whose radial velocity is held at zero
-// for the whole run, the top only without surface processes: they keep their radius.
+// for the whole run, the top only without surface processes: whatever shape they have, they keep.
 uint held_spheres(const Param &param)
 {
     if (param.mesh.geometry_option != 1) return 0;
@@ -604,6 +604,28 @@ bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], doub
     return left > tiny * before;
 }
 
+// An orthonormal basis (its first k vectors) of the normals that the walls at a node on a sphere
+// hold, as its radial velocity must keep them; false where a wall there holds more than its
+// normal, which then takes the node. Two walls count as one where the chunk-edge step took them
+// as one, below 1e-12 rad apart (the squared sine below 1e-24).
+#pragma acc routine seq
+bool held_wall_basis(const Variables &var, uint flag, const int *meets, const bool *horizontal,
+                     double basis[NDIMS][NDIMS], int &k)
+{
+    k = 0;
+    for (int ic=iboundx0; ic<nbdrytypes; ++ic) {
+        if (ic == iboundz0 || ic == iboundz1 || !(flag & (1U << ic)) ||
+            meets[ic] == MEETS_FREE) continue;
+        if (meets[ic] == MEETS_HELD) return false;
+        double r[NDIMS], left;
+        normal_part((*var.bnormals)[ic], horizontal[ic], r);
+        if (!remove_parts(basis, k, r, left, 1e-24)) continue;
+        for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / std::sqrt(left);
+        ++k;
+    }
+    return true;
+}
+
 // Sets v.n of n boundary ib (over the horizontal components, for 11) to target by the
 // smallest change that keeps the global components in axes and, before ib at the node, the
 // normals (horizontal normals, for 11) of the n boundaries; nothing where n lies in what they
@@ -1017,26 +1039,12 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
 
         // a sphere holding its normal: the velocity along the node's outward radius, by the
         // smallest change that keeps what the walls at the node hold (a moved wall's plane no
-        // longer holds the radius); a wall holding every component keeps the node. Two walls
-        // count as one where the chunk-edge step took them as one, below 1e-12 rad apart (the
-        // squared sine below 1e-24).
-        const double tiny = 1e-24;
+        // longer holds the radius); a wall holding every component keeps the node.
         for (int b=iboundz0; b<=iboundz1 && any_radial; ++b) {
             if (!(flag & (1U << b)) || !radial[b]) continue;
             double basis[NDIMS][NDIMS], left;
-            int k = 0;
-            bool all_held = false;
-            for (int ic=iboundx0; ic<nbdrytypes; ++ic) {
-                if (ic == iboundz0 || ic == iboundz1 || !(flag & (1U << ic)) ||
-                    meets[ic] == MEETS_FREE) continue;
-                if (meets[ic] == MEETS_HELD) all_held = true;
-                double r[NDIMS];
-                normal_part((*var.bnormals)[ic], horizontal[ic], r);
-                if (all_held || !remove_parts(basis, k, r, left, tiny)) continue;
-                for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / std::sqrt(left);
-                ++k;
-            }
-            if (all_held) continue;
+            int k;
+            if (!held_wall_basis(var, flag, meets, horizontal, basis, k)) continue;
             ConstArrayAccessor x = (*var.coord)[i];
             double r2 = 0, vx = 0;
             for (int d=0; d<NDIMS; ++d) {
@@ -1284,6 +1292,73 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 #ifdef NPROF
     nvtxRangePop();
 #endif
+}
+
+
+// A node on a sphere held at zero radial velocity (held_spheres) steps along the sphere's tangent,
+// which carries it out by (v dt)^2 / 2r: put it back at the radius it had, by the smallest change
+// along its radius that keeps the normals the walls at the node hold. A wall holding more than
+// its normal takes the node, its radius included: the node keeps the step that wall's velocity
+// gave it (walls_moving_nodes). Called on the coordinates just stepped by vel and dt.
+void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
+{
+    const uint spheres = held_spheres(param);
+    if (!spheres) return;
+    SideConditions c;
+    side_conditions(param, var, false, c);
+    const int *meets = c.meets;
+    const bool *horizontal = c.horizontal;
+    const double dt = var.dt;
+    const int mpi_ne = mpi_node_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, coord, meets, horizontal) \
+        firstprivate(spheres, dt, mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        copyin(meets[0:nbdrytypes], horizontal[0:nbdrytypes]) firstprivate(spheres, dt, mpi_ne)
+    for (int i=0; i<mpi_ne; ++i) {
+        const uint flag = (*var.bcflag)[i];
+        if (!(flag & spheres)) continue;
+        double basis[NDIMS][NDIMS], left;
+        int k;
+        if (!held_wall_basis(var, flag, meets, horizontal, basis, k)) continue;
+        ArrayAccessor x = coord[i];
+        ConstArrayAccessor v = (*var.vel)[i];
+        double r2 = 0, x2 = 0, p[NDIMS];
+        for (int d=0; d<NDIMS; ++d) {
+            const double before = x[d] - v[d] * dt;
+            r2 += before * before;
+            x2 += x[d] * x[d];
+        }
+        for (int d=0; d<NDIMS; ++d) p[d] = x[d] / std::sqrt(x2);
+        if (!remove_parts(basis, k, p, left)) continue;   // the walls hold the radius
+        // |x + s p| = r: left s^2 + 2 xp s + x2 - r2 = 0, the root nearer zero
+        double xp = 0;
+        for (int d=0; d<NDIMS; ++d) xp += x[d] * p[d];
+        const double c0 = x2 - r2, disc = xp * xp - left * c0;
+        if (disc < 0) continue;
+        const double s = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
+        for (int d=0; d<NDIMS; ++d) x[d] += s * p[d];
+    }
+}
+
+
+// The flags of the walls holding more than their normal velocity now, not all of it zero (a
+// value held at 0 stays 0 under a period table): at a node they share with a sphere, their
+// velocity, not the sphere's radial one, moves the node (apply_conditions), and off the sphere.
+uint walls_moving_nodes(const Param &param, const Variables &var)
+{
+    SideConditions c;
+    side_conditions(param, var, false, c);
+    uint walls = 0;
+    for (int i=0; i<nbdrytypes; ++i) {
+        if (i == iboundz0 || i == iboundz1 || c.meets[i] != MEETS_HELD) continue;
+        const SideBC &s = param.bc.side[i];
+        bool moving = false;
+        for (int d=0; d<NDIMS; ++d) moving = moving || (s.type[d] == 'v' && s.value[d] != 0);
+        if (moving) walls |= 1U << i;
+    }
+    return walls;
 }
 
 // An n boundary that holds only its normal velocity takes the force along its normal as its

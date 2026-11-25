@@ -4036,24 +4036,85 @@ void create_markers(const Param& param, Variables& var)
 
 
 // mesh.geometry_option 1: the nodes of the boundaries in flags (BOUNDZ1, BOUNDZ0) back on their
-// spheres along their radii. A mesher's points on the flat facets lie up to a facet's sag,
-// L^2 / 8R, inside; a radial move keeps a node on every wall, as all walls pass the centre.
-void put_on_spheres(const Param &param, Variables &var, uint flags)
+// spheres along their radii, at r_top and r_bottom (by default outer_radius and outer_radius -
+// zlength). A mesher's points on the flat facets lie up to a facet's sag, L^2 / 8R, inside; a
+// radial move keeps a node on every wall that passes the centre, as generated walls do. With
+// wall_normals (the planes of the n walls), a node on n walls goes along its radius less their
+// normals instead, staying in their planes. Nodes on a wall in skip go to that wall's radius in
+// wall_radius (by sphere: [0] the bottom, [1] the top), and stay where it is 0, not given, or
+// they are on two such walls.
+void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top, double r_bottom,
+                    uint skip, const array_t *wall_normals, const double (*wall_radius)[nbdrytypes])
 {
     const double r_out = param.mesh.outer_radius;
+    if (r_top <= 0) r_top = r_out;
+    if (r_bottom <= 0) r_bottom = r_out - param.mesh.zlength;
     double_vec radius(var.nnode, 0);
+    uint_vec walls(var.nnode, 0), skipped(var.nnode, 0);
+    std::vector<char> top(var.nnode, 0);
+    const uint n_walls = BOUNDN0 | BOUNDN1 | BOUNDN2 | BOUNDN3;
     for (int s=0; s<var.nseg; ++s) {
-        const uint f = static_cast<uint>((*var.segflag)[s][0]) & flags;
-        if (!f) continue;
-        for (int j=0; j<NODES_PER_FACET; ++j)
-            radius[(*var.segment)[s][j]] = (f & BOUNDZ1) ? r_out : r_out - param.mesh.zlength;
+        const uint g = static_cast<uint>((*var.segflag)[s][0]);
+        const uint f = g & flags;
+        for (int j=0; j<NODES_PER_FACET; ++j) {
+            const int n = (*var.segment)[s][j];
+            if (f) {
+                radius[n] = (f & BOUNDZ1) ? r_top : r_bottom;
+                top[n] = (f & BOUNDZ1) != 0;
+            }
+            if (wall_normals) walls[n] |= g & n_walls;
+            skipped[n] |= g & skip;
+        }
+    }
+    for (int n=0; n<var.nnode; ++n) {
+        const uint w = skipped[n];
+        if (!w || radius[n] == 0) continue;
+        const bool one = (w & (w - 1)) == 0;
+        int b = 0;
+        while (!(w & (1U << b))) ++b;
+        radius[n] = (one && wall_radius) ? wall_radius[top[n]][b] : 0;
     }
     for (int n=0; n<var.nnode; ++n) {
         if (radius[n] == 0) continue;
         double x[NDIMS];
         for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[n][d];
-        const double scale = radius[n] / (r_out + elevation(r_out, x));
-        for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d] * scale;
+        if (!walls[n]) {
+            const double scale = radius[n] / (r_out + elevation(r_out, x));
+            for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d] * scale;
+            continue;
+        }
+        // p: the radius less its parts along the walls' normals (an orthonormal basis e)
+        double e[NDIMS][NDIMS], p[NDIMS], x2 = 0;
+        int k = 0;
+        for (int d=0; d<NDIMS; ++d) x2 += x[d] * x[d];
+        for (int d=0; d<NDIMS; ++d) p[d] = x[d] / std::sqrt(x2);
+        for (int ib=iboundn0; ib<=iboundn3 && k<NDIMS; ++ib) {
+            if (!(walls[n] & (1U << ib))) continue;
+            double w[NDIMS], ww = 0;
+            for (int d=0; d<NDIMS; ++d) w[d] = (*wall_normals)[ib][d];
+            for (int j=0; j<k; ++j) {
+                double we = 0;
+                for (int d=0; d<NDIMS; ++d) we += w[d] * e[j][d];
+                for (int d=0; d<NDIMS; ++d) w[d] -= we * e[j][d];
+            }
+            for (int d=0; d<NDIMS; ++d) ww += w[d] * w[d];
+            if (ww < 1e-12) continue;   // in the planes already kept
+            for (int d=0; d<NDIMS; ++d) e[k][d] = w[d] / std::sqrt(ww);
+            double pe = 0;
+            for (int d=0; d<NDIMS; ++d) pe += p[d] * e[k][d];
+            for (int d=0; d<NDIMS; ++d) p[d] -= pe * e[k][d];
+            ++k;
+        }
+        // |x + s p| = radius: pp s^2 + 2 xp s + x2 - radius^2 = 0, the root nearer zero
+        double pp = 0, xp = 0;
+        for (int d=0; d<NDIMS; ++d) {
+            pp += p[d] * p[d];
+            xp += x[d] * p[d];
+        }
+        const double c0 = x2 - radius[n] * radius[n], disc = xp * xp - pp * c0;
+        if (pp < 1e-12 || disc < 0) continue;   // the walls hold the radius
+        const double step = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
+        for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d] + step * p[d];
     }
 }
 

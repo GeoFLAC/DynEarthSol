@@ -24,7 +24,9 @@ void create_neighbor(Variables& var);
 void create_elemmarkers(const Param&, Variables&);
 void create_markers(const Param&, Variables&);
 void create_new_mesh(const Param&, Variables&);
-void put_on_spheres(const Param &param, Variables &var, uint flags);
+void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top = 0,
+                    double r_bottom = 0, uint skip = 0, const array_t *wall_normals = nullptr,
+                    const double (*wall_radius)[nbdrytypes] = nullptr);
 void create_equilateral_elem(const Variables& var, int_vec &connectivity);
 void create_equilateral_segments(const Variables& var, int_vec &segments, int_vec &segflags);
 template <typename T_in, typename T_out>

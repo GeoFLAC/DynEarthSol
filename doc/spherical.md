@@ -45,9 +45,17 @@ threads, MPI ranks or GPUs.
 | 3D | 0, 1 (restores the bottom sphere); 13 in a great-circle chunk (also restores its four walls) |
 
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
-moved, on an elastic or Winkler foundation, keeps the difference as volume. A sphere whose
-radial velocity is held at zero for the whole run (the top only without surface processes)
-goes back on its sphere after every remesh, whatever nodes the mesher moved.
+moved, on an elastic or Winkler foundation, keeps the difference as volume. A boundary
+whose radial velocity is held at zero for the whole run (the top only without surface
+processes) keeps each node's radius as the node slides along it, put back along what the
+walls at the node leave free. If it lies on a sphere (to 1e-9 of the radius), it goes back on
+that sphere after every remesh, whatever nodes the mesher moved, a node on a wall within the
+wall's plane; one with relief keeps it. A wall holding more than its normal velocity, not all of
+it zero (code 3 pushing in, for one), moves the nodes it shares with such a sphere itself, off
+the sphere where its velocity leads, and a remesh judges the sphere without them. An n wall
+moving along its normal carries them onto another sphere: they, and any node the mesher adds
+between them, go to its radius within the wall's plane. Nodes that share no radius stay where
+the wall and the mesher put them. Such a wall at rest keeps its nodes on the sphere.
 
 Conservative MMG remeshing keeps the quiet top nodes and the bottom nodes where they are, so
 a free surface is not re-tessellated at each remesh. Under a free-slip sphere the nodes slide

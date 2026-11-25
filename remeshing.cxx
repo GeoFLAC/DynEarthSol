@@ -5209,6 +5209,47 @@ struct OldMesh {
     {}
 };
 
+// The radius of the sphere the old mesh's boundary flag (BOUNDZ0 or BOUNDZ1) lies on, or 0 when
+// its nodes are not on one: spread over 1e-9 of the radius (a millimetre on a 1000 km annulus).
+// A held node keeps its radius as it moves (keep_held_radii), so a sphere stays one to rounding;
+// its nodes on the walls in skip, which move them, are left out. For each such n wall, wall_r
+// takes the one radius its nodes on the boundary share, if they do, or 0: a plane moved along its
+// normal carries the points it shares with a sphere onto another sphere.
+double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r[nbdrytypes])
+{
+    std::vector<uint> at(old.coord.size(), 0);
+    for (std::size_t s = 0; s < old.segment.size(); ++s) {
+        const uint w = static_cast<uint>(old.segflag[s][0]) & skip;
+        if (w)
+            for (int j = 0; j < NODES_PER_FACET; ++j) at[old.segment[s][j]] |= w;
+    }
+    const double big = std::numeric_limits<double>::max();
+    double rmin = big, rmax = 0, wmin[nbdrytypes], wmax[nbdrytypes];
+    for (int b = 0; b < nbdrytypes; ++b) { wmin[b] = big; wmax[b] = 0; }
+    for (std::size_t s = 0; s < old.segment.size(); ++s) {
+        if (!(static_cast<uint>(old.segflag[s][0]) & flag)) continue;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = old.segment[s][j];
+            double r2 = 0;
+            for (int d = 0; d < NDIMS; ++d) r2 += old.coord[n][d] * old.coord[n][d];
+            const double r = std::sqrt(r2);
+            if (!at[n]) {
+                rmin = std::min(rmin, r);
+                rmax = std::max(rmax, r);
+            }
+            for (int b = 0; b < nbdrytypes; ++b) {
+                if (!(at[n] & (1U << b))) continue;
+                wmin[b] = std::min(wmin[b], r);
+                wmax[b] = std::max(wmax[b], r);
+            }
+        }
+    }
+    for (int b = 0; b < nbdrytypes; ++b)
+        wall_r[b] = (b >= iboundn0 && b <= iboundn3 && wmax[b] > 0 &&
+                     wmax[b] - wmin[b] <= 1e-9 * wmax[b]) ? 0.5 * (wmin[b] + wmax[b]) : 0;
+    return (rmax > 0 && rmax - rmin <= 1e-9 * rmax) ? 0.5 * (rmin + rmax) : 0;
+}
+
 } // anonymous namespace
 
 
@@ -5386,14 +5427,26 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #endif
 
         // Options 1, 11 and 13 restored the bottom to its sphere: so do the points the mesher
-        // added on its facets. A sphere held at its radius goes back on it too, wherever the
-        // mesher moved its nodes.
+        // added on its facets. A boundary held at zero radial velocity that lay on a sphere
+        // goes back on that sphere, wherever the mesher moved its nodes; one with relief keeps it.
+        // Its nodes on n walls go back within the walls' planes. Those on a wall that moves them
+        // (walls_moving_nodes) go back to the radius they share, which the wall's moves gave
+        // them, or, if they share none, stay where the wall and the mesher put them.
         if (param.mesh.geometry_option == 1) {
-            uint spheres = held_spheres(param);
-            if (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 11 ||
-                param.mesh.remeshing_option == 13)
-                spheres |= BOUNDZ0;
-            if (spheres) put_on_spheres(param, var, spheres);
+            const uint restored = (param.mesh.remeshing_option == 1 ||
+                                   param.mesh.remeshing_option == 11 ||
+                                   param.mesh.remeshing_option == 13) ? BOUNDZ0 : 0;
+            if (restored) put_on_spheres(param, var, restored);
+            const uint held = held_spheres(param) & ~restored;
+            const uint moving = held ? walls_moving_nodes(param, var) : 0;
+            double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
+            const double r_top =
+                (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1]) : 0;
+            const double r_bottom =
+                (held & BOUNDZ0) ? old_sphere_radius(old, BOUNDZ0, moving, wall_r[0]) : 0;
+            const uint snap = (r_top > 0 ? BOUNDZ1 : 0) | (r_bottom > 0 ? BOUNDZ0 : 0);
+            if (snap)
+                put_on_spheres(param, var, snap, r_top, r_bottom, moving, var.bnormals, wall_r);
         }
 
         // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.

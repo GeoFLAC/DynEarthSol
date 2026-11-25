@@ -128,11 +128,11 @@ def angle_of(xz):
     return np.arctan2(xz[:, 0], xz[:, 1])
 
 
-def annulus_poly(path, radius):
-    """A full annulus of outer radius radius with 35 km of relief on top."""
+def annulus_poly(path, radius, relief=35e3):
+    """A full annulus of outer radius radius with relief (35 km) on top."""
     n = 256
     ang = 2 * np.pi * (0.5 + np.arange(n)) / n
-    top = radius + 35e3 * np.sin(9 * ang)
+    top = radius + relief * np.sin(9 * ang)
     pts = np.concatenate((top[:, None] * np.c_[np.sin(ang), np.cos(ang)],
                           0.9 * radius * np.c_[np.sin(ang), np.cos(ang)]))
     lines = ['%d 2 0 0' % len(pts)]
@@ -339,6 +339,23 @@ def check_free_slip(tmp):
             expect('free slip, %s: where n0 meets the %s, n0 moves in at the push' % (label, side),
                    edge.any() and off.max() < 1e-9 * push,
                    '%d nodes, off by up to %.3g m/s' % (edge.sum(), off.max() if edge.any() else np.inf))
+
+
+def slanted_sector_poly(path, radius, thickness, top, bottom, n=8):
+    """A sector whose top arc spans the angles top and its bottom arc the angles bottom (degrees
+    from z), n points each on their circles: where the spans differ, the straight walls n0 and n1
+    miss the centre."""
+    at, ab = (np.radians(np.linspace(*span, n)) for span in (top, bottom))
+    pts = np.concatenate([radius * np.c_[np.sin(at), np.cos(at)],
+                          (radius - thickness) * np.c_[np.sin(ab), np.cos(ab)]])
+    segs = [(i, i + 1, 32) for i in range(n - 1)] + [(n + i, n + i + 1, 16) for i in range(n - 1)]
+    segs += [(n, 0, 64), (2 * n - 1, n - 1, 128)]
+    mid = np.radians((top[0] + top[1] + bottom[0] + bottom[1]) / 4)
+    lines = ['%d 2 0 0' % len(pts)] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
+    lines += ['%d 1' % len(segs)] + ['%d %d %d %d' % ((k,) + sg) for k, sg in enumerate(segs)]
+    lines += ['0', '1', '0 %.17g %.17g 0 -1' % ((radius - thickness / 2) * math.sin(mid),
+                                                (radius - thickness / 2) * math.cos(mid))]
+    path.write_text('\n'.join(lines) + '\n')
 
 
 def uneven_annulus_poly(path, outer, inner, n=128):
@@ -1054,7 +1071,201 @@ def check_held_spheres(tmp):
                len(frames) > 0 and max(top, bottom) < 1e-6 * radius / 1e6,
                '%d remeshes, top up to %.3g m, bottom up to %.3g m off'
                % (len(frames), top, bottom))
+    # a top moved out by 1 m, then held from a restart, stays at its new radius through a remesh
+    mesh = {'angle_min': 0, 'angle_max': 360, 'zlength': 100e3}
+    cfg = case(sim={'max_steps': 1, 'checkpoint_frame_interval': 1},
+               mesh=mesh, control={'has_moving_mesh': 'yes'},
+               bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 1e-3})
+    cfg['sim']['modelname'] = 'heldseed'
+    if ran('held spheres, top moved out by 1 m',
+           run_des(exe, tmp / 'held', 'heldseed', cfg, timeout=600, check=False)):
+        cfg = case(sim={'max_steps': 2, 'has_output_during_remeshing': 'yes',
+                        'is_restarting': 'yes', 'restarting_from_modelname': 'heldseed',
+                        'restarting_from_frame': 1},
+                   mesh=dict(mesh, remeshing_option=0, min_quality=0.99),
+                   control={'has_moving_mesh': 'yes'},
+                   bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0})
+        cfg['sim']['modelname'] = 'heldmoved'
+        if ran('held spheres, then held from a restart',
+               run_des(exe, tmp / 'held', 'heldmoved', cfg, timeout=600, check=False)):
+            d = Dynearthsol(str(tmp / 'held' / 'heldmoved'))
+            top = lambda fr: d.read_field(fr, 'elevation')[
+                (d.read_field(fr, 'bcflag').astype(int) & 32) != 0]
+            frames = after_remesh(d)
+            e = top(frames[-1]) if frames else np.zeros(1)
+            expect('held spheres, a top held from a restart stays at its radius through a remesh',
+                   len(frames) > 0 and np.abs(e - 1).max() < 1e-6,
+                   '%d remeshes, top elevation %.6g to %.6g m (1 m before)'
+                   % (len(frames), e.min(), e.max()))
+    # an imported top held at rest keeps its relief (35 km, and 25 cm) through a remesh
+    for height in (35e3, 0.25):
+        name = 'heldrelief%g' % height
+        poly = tmp / 'held' / (name + '.poly')
+        annulus_poly(poly, 1e6, height)
+        cfg = case(sim={'max_steps': 1, 'has_output_during_remeshing': 'yes'},
+                   mesh={'meshing_option': 90, 'poly_filename': poly, 'zlength': 100e3,
+                         'angle_min': 0, 'angle_max': 360, 'remeshing_option': 0,
+                         'min_quality': 0.99},
+                   control={'has_moving_mesh': 'yes'},
+                   bc={'vbc_z0': 3, 'vbc_val_z0': 0, 'vbc_z1': 3, 'vbc_val_z1': 0})
+        cfg['sim']['modelname'] = name
+        label = 'held spheres, imported top with %g m of relief' % height
+        if not ran(label, run_des(exe, tmp / 'held', name, cfg, timeout=600, check=False)):
+            continue
+        d = Dynearthsol(str(tmp / 'held' / name))
+        relief = lambda fr: np.abs(d.read_field(fr, 'elevation')[
+            (d.read_field(fr, 'bcflag').astype(int) & 32) != 0]).max()
+        frames = after_remesh(d)
+        kept = relief(frames[-1]) / relief(0) if frames else 0
+        expect('%s: a remesh keeps it' % label, kept > 0.9,
+               '%d remeshes, largest |elevation| %.4g m of %.4g m'
+               % (len(frames), relief(frames[-1]) if frames else 0, relief(0)))
+    # a sector pushed in through n0 slides its held top and bottom along them, by up to 70 m a
+    # step (inertial_scaling 100): each node keeps its radius, and a remesh keeps the sphere's.
+    # Where n0 meets them, n0 holding its normal (code 1) moves the node in with the rest of n0
+    # and the sphere keeps its radius; n0 holding every component (3, with MMG free to move the
+    # top and bottom nodes) takes the node as it takes the rest of n0, off the sphere, and the
+    # rest of the sphere stays one.
+    for code, pin in ((1, 'yes'), (3, 'no')):
+        name = 'heldslide%d' % code
+        cfg = case(sim={'max_steps': 20, 'output_step_interval': 10,
+                        'has_output_during_remeshing': 'yes'},
+                   mesh={'remeshing_option': 0, 'quality_check_step_interval': 10,
+                         'min_quality': 0.99, 'mmg_remesh_pin_surface': pin},
+                   control={'has_moving_mesh': 'yes', 'fixed_dt': 0, 'inertial_scaling': 100},
+                   bc={'vbc_n0': code, 'vbc_val_n0': 1e-9, 'vbc_z0': 1, 'vbc_val_z0': 0,
+                       'vbc_z1': 1, 'vbc_val_z1': 0})
+        cfg['sim']['modelname'] = name
+        label = 'held spheres, a sector pushed in through n0 (code %d)' % code
+        if not ran(label, run_des(exe, tmp / 'held', name, cfg, timeout=600, check=False)):
+            continue
+        d = Dynearthsol(str(tmp / 'held' / name))
+        off = 0
+        for fr in d.frames:
+            r = np.linalg.norm(d.read_field(fr, 'coordinate'), axis=1)
+            f = d.read_field(fr, 'bcflag').astype(int)
+            keep = (f & 64) == 0 if code == 3 else True
+            off = max(off, np.abs(r[((f & 32) != 0) & keep] - 1e6).max(),
+                      np.abs(r[((f & 16) != 0) & keep] - 850e3).max())
+        slid = np.linalg.norm(d.read_field(1, 'displacement')[
+            (d.read_field(1, 'bcflag').astype(int) & 32) != 0], axis=1).max()
+        expect('%s: top and bottom%s keep their radii' % (label, ' off n0' if code == 3 else ''),
+               len(after_remesh(d)) > 0 and off < 1e-6,
+               'top nodes slid up to %.3g m in 10 steps, %d remeshes, up to %.3g m off'
+               % (slid, len(after_remesh(d)), off))
+        corner_steps(d, label, code)
+    # n0 slanted (top 35-70, bottom 55-90 degrees, the top's nodes only at the corners of the
+    # .poly, on its circle) and holding every component: a node it shares with the held top
+    # moves as the rest of n0, though that takes it off the top's radius, and a remesh (MMG free
+    # to move the top and bottom nodes) leaves it where n0 took it
+    poly = tmp / 'held' / 'slanted.poly'
+    slanted_sector_poly(poly, 1e6, 100e3, (35, 70), (55, 90))
+    cfg = case(sim={'max_steps': 10, 'output_step_interval': 5,
+                    'has_output_during_remeshing': 'yes'},
+               mesh={'meshing_option': 90, 'poly_filename': poly, 'zlength': 100e3,
+                     'resolution': 100e3, 'min_angle': 0, 'remeshing_option': 0,
+                     'quality_check_step_interval': 5, 'min_quality': 0.99,
+                     'mmg_remesh_pin_surface': 'no'},
+               control={'has_moving_mesh': 'yes', 'fixed_dt': 1},
+               bc={'vbc_n0': 3, 'vbc_val_n0': 1e-4, 'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1,
+                   'vbc_val_z1': 0})
+    cfg['sim']['modelname'] = 'heldslant'
+    label = 'held spheres, n0 slanted holding every component'
+    if ran(label, run_des(exe, tmp / 'held', 'heldslant', cfg, timeout=600, check=False)):
+        d = Dynearthsol(str(tmp / 'held' / 'heldslant'))
+        corner_steps(d, label, 3)
+        moved = 0
+        for after in after_remesh(d):
+            before = d.frames[d.steps.index(d.steps[d.frames.index(after)])]
+            corners = []
+            for fr in (before, after):
+                f = d.read_field(fr, 'bcflag').astype(int)
+                corners.append(d.read_field(fr, 'coordinate')[((f & 64) != 0) & ((f & 48) != 0)])
+            moved = max(moved, np.linalg.norm(corners[1][:, None] - corners[0][None],
+                                              axis=2).min(axis=1).max())
+        expect('%s: a remesh leaves the nodes n0 shares with the top and bottom' % label,
+               len(after_remesh(d)) > 0 and moved < 1e-8,
+               '%d remeshes, moved up to %.3g m' % (len(after_remesh(d)), moved))
+    # a wall holding every component at rest keeps its nodes on the held spheres: they, and the
+    # nodes the mesher adds between them, go back on the spheres with the rest. A great-circle
+    # chunk's n0, and a lon/lat chunk's parallels y0 and y1. Moving, slowly (50 nm before the
+    # first remesh), n0 carries its nodes on a sphere onto another: they, and the nodes the
+    # mesher adds between them, go to the radius they share, the rest back on the spheres.
+    great = {'xlength': 1200e3, 'ylength': 800e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+             'chunk_center_lat': 36, 'chunk_azimuth': 30}
+    chunks = [('a great-circle chunk with n0', 64, great, 0,
+               {'vbc_n0': 3, 'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0}),
+              ('a lon/lat chunk with y0 and y1', 12,
+               {'chunk_option': 0, 'lon_min': 120, 'lon_max': 135, 'lat_min': 30, 'lat_max': 42},
+               0, {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}),
+              ('a great-circle chunk with n0', 64, great, 1e-8,
+               {'vbc_n0': 3, 'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})]
+    for k, (what, walls, mesh, push, bc) in enumerate(chunks if a.exe3d else []):
+        cfg = case(sim={'max_steps': 15, 'output_step_interval': 5,
+                        'has_output_during_remeshing': 'yes'},
+                   mesh=dict(mesh, outer_radius=6371e3, zlength=300e3, resolution=100e3,
+                             remeshing_option=10, quality_check_step_interval=5,
+                             min_quality=0.99, mmg_remesh_pin_surface='no'),
+                   control={'has_moving_mesh': 'yes', 'fixed_dt': 1, 'inertial_scaling': 100},
+                   bc=dict(bc, vbc_val_n0=push, vbc_z0=1, vbc_val_z0=0, vbc_z1=1, vbc_val_z1=0))
+        name = 'heldrest%d' % k
+        cfg['sim']['modelname'] = name
+        label = 'held spheres, %s holding every component %s' % (
+            what, 'moving in at %g m/s' % push if push else 'at rest')
+        if not ran(label, run_des(Path(a.exe3d), tmp / 'held', name, cfg, timeout=600,
+                                  check=False)):
+            continue
+        d = Dynearthsol(str(tmp / 'held' / name))
+        off = spread = kept = 0
+        shared = {}   # by frame and side: the radius of n0's nodes on that sphere
+        for fr in d.frames:
+            r = np.linalg.norm(d.read_field(fr, 'coordinate'), axis=1)
+            f = d.read_field(fr, 'bcflag').astype(int)
+            on = (f & walls) != 0
+            if push:
+                for side in (16, 32):
+                    rw = r[((f & side) != 0) & on]
+                    spread = max(spread, rw.max() - rw.min())
+                    shared[fr, side] = rw
+            keep = ((f & 48) != 0) & (~on if push else True)
+            off = max(off, np.abs(r - np.where((f & 32) != 0, 6371e3, 6071e3))[keep].max())
+        # a remesh keeps the radius they shared just before it, at the same time
+        for after in after_remesh(d) if push else []:
+            before = d.frames[d.steps.index(d.steps[d.frames.index(after)])]
+            for side in (16, 32):
+                kept = max(kept, np.abs(shared[after, side] -
+                                        np.median(shared[before, side])).max())
+        expect('%s: top and bottom%s on their spheres%s' % (
+                   label, ' off n0' if push else ', the walls\' nodes included,',
+                   ', the nodes n0 shares with each on the radius they shared before each remesh'
+                   if push else ''),
+               len(after_remesh(d)) > 0 and off < 1e-6 and spread < 1e-6 and kept < 1e-6,
+               '%d remeshes, up to %.3g m off%s' % (
+                   len(after_remesh(d)), off,
+                   ', n0\'s nodes on each %.3g m apart, %.3g m from that radius'
+                   % (spread, kept) if push else ''))
 
+
+def corner_steps(d, label, code):
+    """Where n0 meets the top or bottom, the step to frame 1 against the rest of n0's (or, with
+    no other node on n0, n0's velocity times the time): along n0's normal for code 1, whole for
+    code 3."""
+    x0 = d.read_field(0, 'coordinate')
+    f = d.read_field(0, 'bcflag').astype(int)
+    n0 = np.linalg.svd(x0[(f & 64) != 0] - x0[(f & 64) != 0].mean(axis=0),
+                       full_matrices=False)[2][-1]
+    step = d.read_field(1, 'coordinate') - x0
+    wall = d.read_field(1, 'velocity')[(f & 64) != 0].mean(axis=0) * d.time[1]
+    if code == 1:
+        step, wall = (step @ n0)[:, None], np.array([wall @ n0])
+    edge = ((f & 64) != 0) & ((f & 48) != 0)
+    rest = ((f & 64) != 0) & ((f & 48) == 0)
+    rest = np.median(step[rest], axis=0) if rest.any() else wall
+    gap = np.linalg.norm(step[edge] - rest, axis=1) if edge.any() else np.array([np.inf])
+    expect('%s: where n0 meets the top and bottom, the node %s the rest of n0' % (
+               label, 'moves in with' if code == 1 else 'steps as'),
+           gap.max() < 1e-8, '%d nodes, %.3g m from the rest of n0 (its step %.6g m)'
+           % (edge.sum(), gap.max(), np.linalg.norm(rest)))
 
 def check_option13_taper(tmp):
     # n0 held moving in at 1e-9 m/s, tapered to 0 at the bottom over 150 km (code 3): in one step

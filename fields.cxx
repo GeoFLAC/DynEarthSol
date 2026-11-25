@@ -830,7 +830,7 @@ void update_velocity(const Variables& var, array_t& vel)
 #endif
 }
 
-void update_coordinate(const Variables& var, array_t& coord)
+void update_coordinate(const Param& param, const Variables& var, array_t& coord)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Coordinate, var, 0.0)) return;
@@ -856,6 +856,7 @@ void update_coordinate(const Variables& var, array_t& coord)
         }
         
     }
+    keep_held_radii(param, var, coord);
 #ifdef NPROF_DETAIL
     nvtxRangePop();
 #endif

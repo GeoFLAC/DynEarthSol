@@ -403,10 +403,10 @@ static void declare_parameters(opt::Registry &cfg,
          "coarsen the elements on the top; corners on side walls stay pinned. Use it where nodes "
          "slide along the top or bottom and crowd there, as under a free-slip sphere in mantle "
          "convection: pinned, the crowded elements cannot be rebuilt and every quality check "
-         "remeshes again. A sphere of mesh.geometry_option 1 held at its radius, and the bottom "
-         "under remeshing_option 1, 11 or 13, go back on their spheres after a remesh either way; "
-         "any other moved surface keeps MMG's, within mmg_hausd_factor * resolution of the old "
-         "one.")
+         "remeshes again. With mesh.geometry_option 1, a boundary held at zero radial velocity "
+         "that lies on a sphere, and the bottom under remeshing_option 1, 11 or 13, go back on "
+         "their spheres after a remesh either way; any other moved surface keeps MMG's, within "
+         "mmg_hausd_factor * resolution of the old one.")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
          "During remeshing the element stress is a Deborah-number-weighted blend of "

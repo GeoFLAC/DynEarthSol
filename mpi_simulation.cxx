@@ -1177,7 +1177,7 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::Coordinate:
-            update_coordinate(var, *var.coord);
+            update_coordinate(param, var, *var.coord);
             exchange(MpiEntity::Node, {{var.coord->data(), NDIMS}});
             break;
         case MpiOp::Rotation:

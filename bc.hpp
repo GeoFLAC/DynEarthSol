@@ -4,6 +4,8 @@
 bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
 uint held_spheres(const Param &param);
+void keep_held_radii(const Param &param, const Variables &var, array_t &coord);
+uint walls_moving_nodes(const Param &param, const Variables &var);
 double find_max_vbc(const BC &bc);
 void create_boundary_normals(const Param &param, const Variables &var, array_t &bnormals,
                              double_vec& edge_vec, int* edge_slot);

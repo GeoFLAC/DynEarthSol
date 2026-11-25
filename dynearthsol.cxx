@@ -805,7 +805,7 @@ void update_mesh(const Param& param, Variables& var)
     nvtxRangePush(__FUNCTION__);
 #endif
 
-    update_coordinate(var, *var.coord);
+    update_coordinate(param, var, *var.coord);
 
     // Surface processes are timed whole: under MPI, with the boundary gather below
     // and the op's own gather to rank zero and redistribution.
