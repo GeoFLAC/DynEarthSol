@@ -597,6 +597,7 @@ struct MpiSimulation::Impl {
     mpi_host_vector<unsigned char> bytes;
     mpi_host_vector<double> send, recv, scatter, reduced;
     mpi_host_vector<int> reduced_int, send_int, recv_int;
+    mpi_host_vector<long long> reduced_long;
     int_vec counts, offsets, queries_n, queries_e;
     array_t average_coord;
     tensor_t average_strain, average_stress;
@@ -1722,6 +1723,10 @@ int MpiSimulation::sum(int value) {
     MPI_Allreduce(&value, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     impl_->communication_s += MPI_Wtime() - start;
     return total;
+}
+
+void MpiSimulation::sum(long long* data, int count) {
+    impl_->allreduce(data, count, MPI_LONG_LONG, MPI_SUM, impl_->reduced_long);
 }
 
 void MpiSimulation::maximum(int* data, int count) {

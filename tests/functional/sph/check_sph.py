@@ -16,6 +16,8 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - free slip: code 1 on a sector's arcs (and, with --exe3d, a great-circle chunk's bottom)
   holds every node's radial velocity at 0 while n0 pushes the domain along it, and keeps
   n0's push where they meet.
+- net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
+  its checkpoint's velocity is gone after one step.
 - option 13: under remeshing_option 13 the sector starts with its top and bottom on their
   arcs; n0 and n1 pushed in are back on their radial lines after each remesh, with their
   bottom corners on the bottom arc, and a restart at step 2 ends where the run does, to
@@ -314,6 +316,42 @@ def check_free_slip(tmp):
             expect('free slip, %s: where n0 meets the %s, n0 moves in at the push' % (label, side),
                    edge.any() and off.max() < 1e-9 * push,
                    '%d nodes, off by up to %.3g m/s' % (edge.sum(), off.max() if edge.any() else np.inf))
+
+
+def check_net_rotation(tmp):
+    """A full annulus with free-slip arcs turns freely: a rigid rotation added to the velocity
+    of its checkpoint (nothing else moves it) is gone after one step."""
+    try:
+        import h5py
+    except ImportError:
+        print('SKIP net rotation: needs h5py')
+        return
+    cfg = case(mesh={'angle_min': 0, 'angle_max': 360, 'resolution': 50e3},
+               bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
+    if not ran('net rotation seed', run(tmp / 'nr', 'nrseed', cfg)):
+        return
+    save = tmp / 'nr' / 'nrseed.save.000000.vtkhdf'
+    if not save.is_file():
+        print('SKIP net rotation: needs HDF5 output (hdf5=1)')
+        return
+    omega = 1e-9   # rad/s: 1 mm/s at the outer arc
+    with h5py.File(save, 'r+') as f:
+        x = f['coordinate'][:]
+        v = omega * np.c_[-x[:, 1], x[:, 0]]
+        f['velocity'][:] = v
+        if 'VTKHDF/grid/PointData/velocity' in f:
+            w = f['VTKHDF/grid/PointData/velocity'][:]
+            w[:, :2] = v
+            f['VTKHDF/grid/PointData/velocity'][:] = w
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='nrseed',
+                      restarting_from_frame='0', max_steps='1')
+    if not ran('net rotation, turned', run(tmp / 'nr', 'nrturned', cfg)):
+        return
+    d = Dynearthsol(str(tmp / 'nr' / 'nrturned'))
+    left = np.abs(d.read_field(d.frames[-1], 'velocity')).max()
+    expect('net rotation: a rigid rotation of a free-slip annulus is gone after one step',
+           left < 1e-9 * omega * 1e6, 'largest velocity left %.3g m/s of %.3g' % (left, omega * 1e6))
 
 
 def check_option13(tmp):
@@ -1044,6 +1082,7 @@ try:
     check_restart(tmp)
     check_elastic(tmp)
     check_free_slip(tmp)
+    check_net_rotation(tmp)
     check_option13(tmp)
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)

@@ -1064,6 +1064,99 @@ void apply_changed_vbcs(const Param &param, const Variables &var, const double_v
     }
 }
 
+namespace {
+
+// A full annulus whose arcs hold no tangential velocity (free, or code 1) can turn as a whole.
+bool turns_freely(const Param &param, const Variables &var)
+{
+#ifdef THREED
+    (void)param; (void)var;
+    return false;
+#else
+    if (param.mesh.geometry_option != 1 || !is_full_annulus(param.mesh)) return false;
+    for (int i=iboundz0; i<=iboundz1; ++i) {
+        const SideBC &s = param.bc.side[i];
+        for (int d=1; d<NDIMS; ++d)
+            if (s.type[d] == 'v' && var.time <= s.release_time) return false;
+    }
+    return true;
+#endif
+}
+
+// Removes the velocity's rigid rotation about the centre, weighted by the nodal masses, from a
+// domain that turns freely. The sums are 64-bit integers on a common scale, so they are exact
+// and the same for any number of threads or ranks.
+void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
+{
+#ifndef THREED
+    if (!turns_freely(param, var)) return;
+    const int ne = mpi_node_end(var);   // the owned nodes
+    double lmax = 0, imax = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne) reduction(max:lmax, imax)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:lmax, imax) async
+    for (int i=0; i<ne; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double m = (*var.mass)[i];
+        lmax = std::max(lmax, std::fabs(m * (x[0] * vel[i][1] - x[1] * vel[i][0])));
+        imax = std::max(imax, m * (x[0] * x[0] + x[1] * x[1]));
+    }
+    #pragma acc wait
+    double global = var.nnode;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        double limits[] = {lmax, imax};
+        var.mpi->maximum(limits, 2);
+        lmax = limits[0];
+        imax = limits[1];
+        global = var.mpi->global_nodes();
+    }
+#endif
+    if (lmax == 0 || imax == 0) return;
+    // each term within 2^62 / nodes, so the sum within 2^62
+    const double lscale = std::ldexp(1.0, 62) / (lmax * global);
+    const double iscale = std::ldexp(1.0, 62) / (imax * global);
+    long long lsum = 0, isum = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne, lscale, iscale) \
+        reduction(+:lsum, isum)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:lsum, isum) async
+    for (int i=0; i<ne; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double m = (*var.mass)[i];
+        lsum += std::llround(m * (x[0] * vel[i][1] - x[1] * vel[i][0]) * lscale);
+        isum += std::llround(m * (x[0] * x[0] + x[1] * x[1]) * iscale);
+    }
+    #pragma acc wait
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        long long sums[] = {lsum, isum};
+        var.mpi->sum(sums, 2);
+        lsum = sums[0];
+        isum = sums[1];
+    }
+#endif
+    const double omega = (lsum / lscale) / (isum / iscale);
+    const int nn = var.nnode;   // ghosts too
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(nn, omega)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<nn; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        vel[i][0] += omega * x[1];
+        vel[i][1] -= omega * x[0];
+    }
+    #pragma acc wait
+#else
+    (void)param; (void)var; (void)vel;
+#endif
+}
+
+} // anonymous namespace
+
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool homogeneous, bool normalized)
 {
 #ifdef USEMPI
@@ -1076,6 +1169,7 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     SideConditions c;
     side_conditions(param, var, homogeneous, c);
     apply_conditions(param, var, c, vel, normalized);
+    if (!homogeneous && !normalized) remove_net_rotation(param, var, vel);
 #ifdef NPROF
     nvtxRangePop();
 #endif

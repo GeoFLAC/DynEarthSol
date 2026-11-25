@@ -61,6 +61,7 @@ public:
     void sum(double* data, int count);
     void maximum(double* data, int count);
     int sum(int value);
+    void sum(long long* data, int count);
     void maximum(int* data, int count);
     void report();
     // The manifest's [runtime.mpi] fields, gathered from every rank at start.
