@@ -33,9 +33,10 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   mantle_temperature (with the inner arc insulated it would cool towards Ts instead); and
   the bottom is at mantle_temperature in the first frame, where the half-space start is
   11 K short of it, and right after each remesh (options 10 and 11).
-- external temperature: ic.temperature_option 90 on a full annulus gives back a field
-  linear in x and z to round-off; a missing file, a node without a temperature or a row
-  without its temperature stops the run (exit 20, 12, 12) before the interpolation.
+- external temperature: ic.temperature_option 90 on a full annulus (and, with --exe3d, a
+  full shell) gives back a field linear in the coordinates to round-off; a missing file, a
+  node without a temperature or a row without its temperature stops the run (exit 20, 12,
+  12) before the interpolation.
 - surface diffusion: under surface_process_option 1 a Gaussian bump laid over a sector's arc
   diffuses as on a box and keeps the domain's area, and the sediment markers deposited on its
   flanks record their depth below sea level and their slope from up; with an adaptive dt the
@@ -831,8 +832,8 @@ def check_external_temperature(tmp):
     tri = []
     for i in range(nr - 1):
         for j in range(nphi):
-            a, b = i * nphi + j, i * nphi + (j + 1) % nphi
-            tri += [(a, b, b + nphi), (a, b + nphi, a + nphi)]
+            n0, n1 = i * nphi + j, i * nphi + (j + 1) % nphi
+            tri += [(n0, n1, n1 + nphi), (n0, n1 + nphi, n0 + nphi)]
     tri = np.array(tri)
     cw = ((x[tri[:, 1]] - x[tri[:, 0]]) * (z[tri[:, 2]] - z[tri[:, 0]]) -
           (z[tri[:, 1]] - z[tri[:, 0]]) * (x[tri[:, 2]] - x[tri[:, 0]])) < 0
@@ -866,6 +867,33 @@ def check_external_temperature(tmp):
         r = run(folder, 'bad', cfg)
         expect('external temperature: %s exits %d' % (what, code), r.returncode == code,
                'exit %d' % r.returncode)
+
+    if not a.exe3d:
+        return
+    # a full shell's own tetrahedra, from a run without option 90, carry the input field
+    field3 = lambda x: 1000 + 1e-4 * x[:, 0] - 2e-4 * x[:, 1] + 3e-4 * x[:, 2]
+    cfg = case(mesh={'chunk_option': 2, 'zlength': h, 'resolution': 100e3})
+    cfg['sim']['modelname'] = 'ext3seed'
+    if not ran('external temperature, shell seed',
+               run_des(Path(a.exe3d), folder, 'ext3seed', cfg, timeout=600, check=False)):
+        return
+    d = Dynearthsol(str(folder / 'ext3seed'))
+    x = d.read_field(0, 'coordinate')
+    xyz = ['%.17g %.17g %.17g' % tuple(p) for p in x]
+    (folder / 'ext3.T').write_text(''.join('%s %.17g\n' % (p, t) for p, t in zip(xyz, field3(x))))
+    (folder / 'ext3.nodes').write_text('\n'.join(xyz) + '\n')
+    (folder / 'ext3.conn').write_text(''.join('%d %d %d %d\n' % tuple(t)
+                                              for t in d.read_field(0, 'connectivity')))
+    cfg['ic'].update(temperature_option='90', Temp_filename='ext3.T', Nodes_filename='ext3.nodes',
+                     Connectivity_filename='ext3.conn')
+    cfg['sim']['modelname'] = 'ext3'
+    if not ran('external temperature, shell',
+               run_des(Path(a.exe3d), folder, 'ext3', cfg, timeout=600, check=False)):
+        return
+    d = Dynearthsol(str(folder / 'ext3'))
+    err = np.abs(d.read_field(0, 'temperature') - field3(d.read_field(0, 'coordinate'))).max()
+    expect('external temperature: option 90 gives back a field linear in x, y and z on a full '
+           'shell', err < 1e-6, 'largest difference %.3g K' % err)
 
 
 def check_chunk13(tmp):

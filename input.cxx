@@ -2628,11 +2628,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED
-            // 936: gwb.cxx hands a 3D chunk's points to a spherical world as they are
+            // 936: gwb.cxx hands a 3D chunk's points to a spherical world as they are; 90
+            // interpolates a field given on its own tetrahedra in global coordinates
             {p.ic.weakzone_option != 0 && p.ic.weakzone_option != 936,
              "ic.weakzone_option other than 0 or 936"},
-            {p.ic.temperature_option > 2 && p.ic.temperature_option != 936,
-             "ic.temperature_option other than 0, 1, 2 or 936"},
+            {p.ic.temperature_option > 2 && p.ic.temperature_option != 90 &&
+             p.ic.temperature_option != 936,
+             "ic.temperature_option other than 0, 1, 2, 90 or 936"},
             {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
              "ic.mattype_option other than 0, 1 or 936"},
 #else
