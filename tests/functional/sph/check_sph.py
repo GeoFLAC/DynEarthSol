@@ -1023,23 +1023,26 @@ def check_shell(tmp):
 
 
 def check_held_spheres(tmp):
-    """Free-slip spheres held at their radii stay on them through forced remeshes: a remesh that
-    moves their nodes puts them back."""
+    """Free-slip spheres held at their radii stay on them through forced remeshes, with the top
+    and bottom nodes pinned (the default) and unpinned (mesh.mmg_remesh_pin_surface = no): a
+    remesh that moves their nodes puts them back."""
     runs = [('annulus', exe, 1e6, 150e3, {'angle_min': 0, 'angle_max': 360, 'resolution': 25e3})]
     if a.exe3d:
         runs.append(('shell', Path(a.exe3d), 6371e3, 2890e3,
                      {'outer_radius': 6371e3, 'zlength': 2890e3, 'resolution': 500e3,
                       'chunk_option': 2}))
-    for what, program, radius, thickness, mesh in runs:
+    for what, program, radius, thickness, mesh, pinned in [r + (p,) for r in runs
+                                                         for p in (True, False)]:
         cfg = case(sim={'max_steps': 15, 'output_step_interval': 5,
                         'has_output_during_remeshing': 'yes'},
                    mesh=dict(mesh, remeshing_option=1, quality_check_step_interval=5,
-                             min_quality=0.99),
+                             min_quality=0.99, **({} if pinned else
+                                                  {'mmg_remesh_pin_surface': 'no'})),
                    control={'gravity': 10, 'has_moving_mesh': 'yes'},
                    bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0})
-        name = 'held%s' % what
+        name = 'held%s%s' % (what, '' if pinned else 'free')
         cfg['sim']['modelname'] = name
-        label = 'held spheres, %s' % what
+        label = 'held spheres, %s%s' % (what, '' if pinned else ', top and bottom unpinned')
         if not ran(label, run_des(program, tmp / 'held', name, cfg, timeout=600, check=False)):
             continue
         d = Dynearthsol(str(tmp / 'held' / name))

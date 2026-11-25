@@ -210,6 +210,7 @@ struct Mesh {
     double mmg_remesh_defensive_tiny_ratio;
     double mmg_remesh_defensive_quality_ratio;
     double mmg_remesh_size_recovery_ratio;
+    bool mmg_remesh_pin_surface;
 
     // Deborah-number-weighted blend of NN-remapped vs SPR-recovered stress at remeshing
     double remesh_deborah_min;

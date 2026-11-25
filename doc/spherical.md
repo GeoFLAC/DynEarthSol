@@ -47,7 +47,15 @@ threads, MPI ranks or GPUs.
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
 moved, on an elastic or Winkler foundation, keeps the difference as volume. A sphere whose
 radial velocity is held at zero for the whole run (the top only without surface processes)
-goes back on its sphere after every remesh, whatever nodes the mesher moved. A domain pushed in
+goes back on its sphere after every remesh, whatever nodes the mesher moved.
+
+Conservative MMG remeshing keeps the quiet top nodes and the bottom nodes where they are, so
+a free surface is not re-tessellated at each remesh. Under a free-slip sphere the nodes slide
+along it and crowd where the flow converges; pinned, the crowded elements cannot be rebuilt,
+and a long convection run comes to remesh at nearly every quality check (a full shell at Ra
+7000: 150 to 200 remeshes per output after 0.07 d^2/kappa). `mesh.mmg_remesh_pin_surface = no`
+lets MMG move the top and bottom nodes that lie on no other boundary, and size recovery
+coarsen the elements on the top. A domain pushed in
 through a wall then needs its dynamic relaxation fast enough that the column does not ring on
 its foundation: a 600 x 300 x 200 km great-circle chunk with 5 cm/yr of inflow through one
 wall, on a Winkler bottom under option 13, oscillated radially at up to 76 cm/yr and rose

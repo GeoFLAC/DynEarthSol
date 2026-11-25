@@ -395,6 +395,18 @@ static void declare_parameters(opt::Registry &cfg,
          "field exists, except on a top-surface node or a region boundary ('[weakzone]' log lines). "
          "0 disables all three; otherwise must be > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
+        ("mesh.mmg_remesh_pin_surface", opt::value<bool>(&p.mesh.mmg_remesh_pin_surface)->default_value(true),
+         "yes (default): conservative MMG remeshing keeps every quiet top node and every bottom "
+         "node where it is, and size recovery (mmg_remesh_size_recovery_ratio) skips the elements "
+         "on the top, so a free surface's topography is not re-tessellated at each remesh. no: MMG "
+         "may move the top and bottom nodes that lie on no other boundary and size recovery may "
+         "coarsen the elements on the top; corners on side walls stay pinned. Use it where nodes "
+         "slide along the top or bottom and crowd there, as under a free-slip sphere in mantle "
+         "convection: pinned, the crowded elements cannot be rebuilt and every quality check "
+         "remeshes again. A sphere of mesh.geometry_option 1 held at its radius, and the bottom "
+         "under remeshing_option 1, 11 or 13, go back on their spheres after a remesh either way; "
+         "any other moved surface keeps MMG's, within mmg_hausd_factor * resolution of the old "
+         "one.")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
          "During remeshing the element stress is a Deborah-number-weighted blend of "

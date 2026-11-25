@@ -1664,9 +1664,16 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
     }
 #endif
 
+    const bool pin = param.mesh.mmg_remesh_pin_surface;
     for (int n = 0; n < nnode; ++n) {
         const uint f = (*var.bcflag)[n];
         if (!f) continue;
+        // Unpinned (mmg_remesh_pin_surface = no), the top and bottom nodes on no other boundary
+        // move: crowded there by sliding, they could not be rebuilt otherwise.
+        if (!pin && ((f & BOUND_ANY) == BOUNDZ1 || (f & BOUND_ANY) == BOUNDZ0)) {
+            free_node(m, n, 3);
+            continue;
+        }
         // Quiet lid nodes stay pinned: no flatten_* restores the free surface, a collapse removes
         // top nodes only in R7's region, and R1 frees a broken surface element's nodes. Freed,
         // they let MMG re-tessellate the whole top row at every remesh (field diffusion, topography
@@ -2002,7 +2009,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
         const bool fossil_fine = (esize[e] * ratio < ach);   // finer than envelope -> coarsen
         const bool oversized   = r5_oversized(esize[e], tgt);  // >= 2x its target -> split
         if (!fossil_fine && !oversized) continue;             // within the legal size band
-        if (is_top_elem[e]) { ++n_top_skipped; continue; }
+        if (is_top_elem[e] && param.mesh.mmg_remesh_pin_surface) { ++n_top_skipped; continue; }
         if (fixed_band_elem[e]) { ++n_fixed_skipped; continue; }  // wall + 4 rings of a fixed side
         bool on_interface = (elem_mat[e] < 0);
         for (int i = 0; i < NODES_PER_ELEM && !on_interface; ++i) {
@@ -2014,9 +2021,13 @@ void rule_size_recovery(const Param &param, const Variables &var,
         if (on_interface) { ++n_mat_skipped; continue; }
         if (m.elem_grade[e] != ELEM_FREE) { if (fossil_fine) ++n_freed; else ++n_oversized; }
         m.elem_grade[e] = ELEM_FREE;
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            if (!((*var.bcflag)[conn[i]] & clamp_side_bits) && !((*var.bcflag)[conn[i]] & BOUNDZ0))
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const uint f = (*var.bcflag)[conn[i]];
+            const bool pinned_bottom = (f & BOUNDZ0) &&
+                (param.mesh.mmg_remesh_pin_surface || (f & BOUND_ANY) != BOUNDZ0);
+            if (!(f & clamp_side_bits) && !pinned_bottom)
                 free_node(m, conn[i], 5);
+        }
     }
     const bool verbose = param.mesh.meshing_verbosity >= 0;
     if ((n_freed || n_oversized || n_top_skipped || n_mat_skipped || n_fixed_skipped) && verbose)
