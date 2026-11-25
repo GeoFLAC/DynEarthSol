@@ -2243,10 +2243,7 @@ void compute_pt_factors(const Param& param, const Variables& var,
     #pragma acc wait
     const int ee = mpi_element_end(var), nn = mpi_node_end(var);
     const bool adaptive = param.control.PT_option == 1;
-    double length = std::max(param.mesh.xlength, param.mesh.zlength);
-#ifdef THREED
-    length = std::max(length, param.mesh.ylength);
-#endif
+    double length = domain_length(param);
     if (!(length > 0 && var.dt > 0 && std::isfinite(var.dt)))
         die_together(EXIT_CONFIG_VALUE, "PT requires positive domain length and physical dt.");
     int bad = 0;

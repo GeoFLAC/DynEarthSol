@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_GEOMETRY_HPP
 #define DYNEARTHSOL3D_GEOMETRY_HPP
 
+#include <algorithm>
 #include <cmath>
 
 // "Up" and depth for mesh.geometry_option. In a box (0) up is +z and the elevation of x is
@@ -82,6 +83,28 @@ inline double along_surface(const Param &param, ConstArrayAccessor x)
     for (int d=0; d<NDIMS; ++d) c[d] = x[d];
     return along_surface(top_radius(param), middle_angle(param), c);
 #endif
+}
+
+// The domain's longest extent: a box's longest side; with geometry_option 1, the larger of the
+// thickness and the longest arc along the top surface, at most half a great circle.
+inline double domain_length(const Param &param)
+{
+    const Mesh &m = param.mesh;
+    if (m.geometry_option == 0) {
+        double length = std::max(m.xlength, m.zlength);
+#ifdef THREED
+        length = std::max(length, m.ylength);
+#endif
+        return length;
+    }
+#ifdef THREED
+    const double arc = m.chunk_option == 1 ? std::max(m.xlength, m.ylength)
+        : m.chunk_option == 2 ? M_PI * m.outer_radius
+        : m.outer_radius * std::max(m.lon_max - m.lon_min, m.lat_max - m.lat_min) * DEG2RAD;
+#else
+    const double arc = m.outer_radius * (m.angle_max - m.angle_min) * DEG2RAD;
+#endif
+    return std::max(std::min(arc, M_PI * m.outer_radius), m.zlength);
 }
 
 // Unit vector against gravity at x.

@@ -14,6 +14,7 @@
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "bc.hpp"
+#include "geometry.hpp"
 
 
 static void declare_parameters(opt::Registry &cfg,
@@ -2604,6 +2605,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             return s.type[0] == 'v' && s.stress_axis < 0;
         };
         const SideBC *side = p.bc.side;
+        const double never = std::numeric_limits<double>::max();
 
         // These read "up" as +z or the box's walls and bottom plane: refuse them rather than run
         // them in the wrong frame.
@@ -2667,7 +2669,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #endif
             {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
             {p.control.has_hydration_processes, "control.has_hydration_processes"},
-            {p.control.has_PT, "control.has_PT"},
+            // PT holds each node's constraints, not the rigid turn that apply_vbcs takes out of
+            // a domain whose spheres hold no tangential velocity (free or code 1, or released)
+            {p.control.has_PT &&
+             (is_full_annulus(p.mesh) || is_full_shell(p.mesh)) &&
+             !(at_rest(side[iboundz0]) && side[iboundz0].release_time == never) &&
+             !(at_rest(side[iboundz1]) && side[iboundz1].release_time == never),
+             "control.has_PT in a full annulus or shell whose spheres can both slide"},
             {!free_side(side[iboundz0]) && !at_rest(side[iboundz0]) && !radial(side[iboundz0]),
              "bc.vbc_z0 or bc.stress_bc_z0 other than free, fixed at rest or holding the radial "
              "velocity only"},

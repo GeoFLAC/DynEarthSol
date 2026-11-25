@@ -49,10 +49,11 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
 # 2D sector with both walls pushed in under remeshing_option 13, surface option 1 and a held
 # bottom temperature; a full annulus under remeshing_option 1 on an elastic foundation; a
 # great-circle chunk (3D) with n0 pushed in under 13, surface option 1 and a free-slip bottom; a
-# full shell (3D) as the annulus, which turns freely. A mesh check every 10 of 40 steps remeshes
-# (any boundary distortion), so the steps between them run on the ranks, surface diffusion and
-# the removal of the net rotation included.
-SPHERICAL = ("sector", "annulus", "chunk", "shell")
+# full shell (3D) as the annulus, which turns freely; and the sector under PT and gravity, n0
+# pushed in 1e-9 m/s and n1 free under its lithostatic support. A mesh check every 10 of 40
+# steps remeshes (any boundary distortion), so the steps between them run on the ranks, surface
+# diffusion and the removal of the net rotation included.
+SPHERICAL = ("sector", "annulus", "chunk", "shell", "sector-pt")
 
 
 def configure_spherical(name):
@@ -75,6 +76,11 @@ def configure_spherical(name):
         "shell": (3, dict(mesh=dict(resolution="75e3", chunk_option="2", remeshing_option="1"),
                           control=dict(gravity="10", ref_pressure_option="1"),
                           bc=dict(vbc_z0="0", has_elastic_foundation="yes"))),
+        "sector-pt": (2, dict(mesh=dict(remeshing_option="13"),
+                              control=dict(has_PT="yes", PT_max_iter="20000",
+                                           PT_relative_tolerance="1e-8", fixed_dt="1e10",
+                                           gravity="10"),
+                              bc=dict(vbc_val_n0="-1e-9", vbc_n1="ff", vbc_val_n1="[0, 0]"))),
     }
     ndims, sections = changes[name]
     cfg = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))

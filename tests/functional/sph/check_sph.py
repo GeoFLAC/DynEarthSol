@@ -18,6 +18,10 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   along it, and keeps n0's push where they meet.
 - net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
   its checkpoint's velocity is gone after one step.
+- PT: one quasi-static step of an unloaded elastic full annulus held at the bottom (and, with
+  --exe3d, of a great-circle chunk with free-slip walls) compacts it as the analytic shell
+  does; a sector pushed in on n0, n1 free under its lithostatic support, takes the same step
+  when its checkpoint is turned by 52.5 degrees; a full annulus that turns freely is refused.
 - option 13: under remeshing_option 13 the sector starts with its top and bottom on their
   arcs; n0 and n1 pushed in are back on their radial lines after each remesh, with their
   bottom corners on the bottom arc, and a restart at step 2 ends where the run does, to
@@ -362,6 +366,127 @@ def check_net_rotation(tmp):
     left = np.abs(d.read_field(d.frames[-1], 'velocity')).max()
     expect('net rotation: a rigid rotation of a free-slip annulus is gone after one step',
            left < 1e-9 * omega * 1e6, 'largest velocity left %.3g m/s of %.3g' % (left, omega * 1e6))
+
+
+# PT (control.has_PT): one quasi-static step, the mesh moving with it
+PT = {'has_PT': 'yes', 'PT_max_iter': 20000, 'PT_relative_tolerance': 1e-10,
+      'PT_absolute_tolerance': 0, 'has_moving_mesh': 'yes', 'fixed_dt': 1e6}
+# an elastic material whose reference material is almost massless: the run starts without the
+# lithostatic stress, and gravity compacts it
+UNLOADED = {'rheology_type': 'elastic', 'num_materials': 2, 'mattype_ref': 1,
+            'rho0': '[3300, 3.3e-3]', 'alpha': '[0, 0]', 'bulk_modulus': '[1e11, 1e5]',
+            'shear_modulus': '[3e10, 3e4]', 'visc_exponent': '[1, 1]',
+            'visc_coefficient': '[1e-20, 1e-20]', 'visc_activation_energy': '[0, 0]',
+            'heat_capacity': '[1000, 1000]', 'therm_cond': '[3, 3]'}
+
+
+def compaction(g, outer, inner, ndims):
+    """u(r) of an elastic shell inner < r < outer (UNLOADED's material) under inward gravity g,
+    held at inner and free on top, in plane strain (2D) or spherically (3D):
+    u = A r^2 + B r + C r^(1-ndims), A = rho g / ((ndims + 1) M)."""
+    k, rho, K, mu = ndims - 1, 3300., 1e11, 3e10
+    M, lam = K + 4 * mu / 3, K - 2 * mu / 3
+    A = rho * g / ((k + 2) * M)
+    # u(inner) = 0 and sigma_rr(outer) = M u' + k lam u / r = 0
+    B, C = np.linalg.solve([[inner, inner ** -k], [M + k * lam, k * (lam - M) / outer ** (k + 1)]],
+                           [-A * inner ** 2, -A * outer * (2 * M + k * lam)])
+    return lambda r: A * r ** 2 + B * r + C * r ** -k
+
+
+def expect_compaction(what, d, g, outer, inner, ndims):
+    x0, x = d.read_field(0, 'coordinate'), d.read_field(d.frames[-1], 'coordinate')
+    r0 = np.linalg.norm(x0, axis=1)
+    ur = np.einsum('ij,ij->i', x - x0, x0 / r0[:, None])
+    u = compaction(g, outer, inner, ndims)(r0)
+    scale = np.abs(u).max()
+    err = (ur - u) / scale
+    rms, top = np.sqrt((err ** 2).mean()), np.abs(err).max()
+    expect(what, rms < 0.02 * (ndims - 1) and top < 0.05 * (ndims - 1),
+           'radial displacement off by rms %.3g, up to %.3g of %.3g m' % (rms, top, scale))
+
+
+# the vectors a 2D checkpoint turns with its mesh
+TURNED = ('coordinate', 'coord0', 'velocity', 'force', 'displacement', 'Points', 'markerset.coord',
+          'boundary normals')
+
+
+def check_pt(tmp):
+    """PT on spherical meshes. One step of an unloaded elastic full annulus (2D), and of a
+    great-circle chunk with free-slip walls (3D), held at the bottom, compacts under gravity as
+    the analytic shell does. A sector pushed in on n0, its n1 free and supported by the
+    lithostatic pressure at the facets' candidate height, gives the same step when its
+    checkpoint is turned by 52.5 degrees. A full annulus whose arcs can both slide turns freely,
+    which PT cannot hold: refused."""
+    cfg = case(mesh={'angle_min': 0, 'angle_max': 360, 'zlength': 300e3},
+               control=dict(PT, gravity=0.1), mat=UNLOADED)
+    if ran('PT, annulus', run(tmp / 'pt', 'ptann', cfg)):
+        expect_compaction('PT, annulus: one step compacts it as plane strain does',
+                          Dynearthsol(str(tmp / 'pt' / 'ptann')), 0.1, 1e6, 700e3, 2)
+    cfg['bc'].update(vbc_z0='1', vbc_val_z0='0')
+    r = run(tmp / 'pt', 'ptfree', cfg)
+    expect('PT, annulus with free-slip arcs: refused', r.returncode == 11 and
+           'spheres can both slide' in r.stdout, 'exit %d' % r.returncode)
+    if a.exe3d:
+        cfg = case(mesh={'zlength': 300e3, 'xlength': 600e3, 'ylength': 600e3, 'resolution': 50e3,
+                         'chunk_option': 1},
+                   control=dict(PT, gravity=0.1), mat=UNLOADED,
+                   bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
+        cfg['sim']['modelname'] = 'ptchunk'
+        r = run_des(Path(a.exe3d), tmp / 'pt', 'ptchunk', cfg, timeout=600, check=False)
+        if ran('PT, chunk', r):
+            expect_compaction('PT, chunk with free-slip walls: one step compacts it as a sphere '
+                              'does', Dynearthsol(str(tmp / 'pt' / 'ptchunk')), 0.1, 1e6, 700e3, 3)
+
+    try:
+        import h5py
+    except ImportError:
+        print('SKIP PT, turned sector: needs h5py')
+        return
+    base = dict(control={'gravity': 10}, mat={'rheology_type': 'elastic'},
+                bc={'vbc_val_n0': -1e-3, 'vbc_n1': 'ff', 'vbc_val_n1': '[0, 0]'},
+                sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
+    if not ran('PT, sector seed', run(tmp / 'pt', 'ptseed', case(**base))):
+        return
+    save = tmp / 'pt' / 'ptseed.save.000000.vtkhdf'
+    if not save.is_file():
+        print('SKIP PT, turned sector: needs HDF5 output (hdf5=1)')
+        return
+    turn = math.radians(-52.5)
+    rot = np.array([[math.cos(turn), math.sin(turn)], [-math.sin(turn), math.cos(turn)]])
+    steps = {}
+    for label, angles in (('same', (35, 70)), ('turned', (-17.5, 17.5))):
+        folder = tmp / ('pt-' + label)
+        folder.mkdir()
+        for f in (tmp / 'pt').glob('ptseed.*'):
+            shutil.copy2(f, folder / f.name)
+        if label == 'turned':
+            # every stored vector, the walls' normals and the markers' positions included
+            for path in (folder / save.name, folder / 'ptseed.chkpt.000000.vtkhdf'):
+                with h5py.File(path, 'r+') as f:
+                    names = []
+                    f.visititems(lambda name, obj: names.append(name)
+                                 if isinstance(obj, h5py.Dataset) else None)
+                    for name in names:
+                        leaf = name.split('/')[-1]
+                        if leaf in ('angle min', 'angle max'):
+                            f[name][...] = angles[leaf == 'angle max']
+                        elif leaf in TURNED and not f[name].is_virtual:   # a view of another
+                            x = f[name][:]
+                            xy = x.reshape(-1, 2) if x.ndim == 1 else x
+                            xy[:, :2] = xy[:, :2] @ rot.T
+                            f[name][...] = xy.reshape(x.shape)
+        cfg = case(**dict(base, mesh={'angle_min': angles[0], 'angle_max': angles[1]},
+                          control=dict(PT, gravity=10),
+                          sim={'is_restarting': 'yes', 'restarting_from_modelname': 'ptseed',
+                               'restarting_from_frame': 0, 'max_steps': 1}))
+        if not ran('PT, sector %s' % label, run(folder, 'pt', cfg)):
+            return
+        d = Dynearthsol(str(folder / 'pt'))
+        steps[label] = d.read_field(d.frames[-1], 'coordinate') - d.read_field(0, 'coordinate')
+    big = np.abs(steps['same']).max()
+    off = np.abs(steps['same'] @ rot.T - steps['turned']).max() / big
+    expect('PT, sector: turned by 52.5 degrees, its step turns with it', off < 1e-6,
+           'off by up to %.3g of the largest displacement, %.3g m' % (off, big))
 
 
 def check_option13(tmp):
@@ -1247,6 +1372,7 @@ try:
     check_elastic(tmp)
     check_free_slip(tmp)
     check_net_rotation(tmp)
+    check_pt(tmp)
     check_option13(tmp)
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)

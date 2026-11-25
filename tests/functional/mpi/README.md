@@ -68,7 +68,7 @@ rise may differ by 1e-12 of the radius and a surface dh by 1e-6 of itself, the
 rounding of radius-sized coordinates. It compares complete finite floating datasets within `1e-8`,
 integer/topology datasets exactly, every saved frame/checkpoint, and multi-GPU
 outputs against the one-GPU control. Restart checks (`--restart`) resume non-averaged
-MMG runs, and the spherical sector and chunk at frame 2, from their own checkpoints
+MMG runs, and the spherical sectors and chunk at frame 2, from their own checkpoints
 and compare equivalent CPU continuations. Averaged
 parent restarts reset their averaging window and are not included as trajectory
 restart controls. The reports retain physical UUIDs, and every GPU run logs its
@@ -86,7 +86,8 @@ averaging across remeshing, empty partitions, the per-side BC table (letters,
 tractions, an oblique boundary and a restart that changes a condition), and
 `mesh.geometry_option 1`: a sector, a full annulus, a great-circle chunk and a full
 shell, remeshed and, in the sector and chunk, with surface diffusion between mesh
-checks; the annulus and the shell turn freely, so their net rotation is removed.
+checks; the annulus and the shell turn freely, so their net rotation is removed; and
+the sector again under PT, one wall pushed and the other free under lithostatic support.
 No extra simulation cfg parameter is needed. The `[mpi][partition]` log rows
 report each rank's ownership ([reading the MPI log](../../../doc/mpi.md#reading-the-mpi-log)).
 
