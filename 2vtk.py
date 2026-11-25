@@ -90,6 +90,8 @@ os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
 
 import h5py
 from scipy import spatial
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import breadth_first_order
 from numpy.linalg  import eigh
 from fractions import Fraction
 from Dynearthsol import Dynearthsol
@@ -170,6 +172,9 @@ npmajor = int(npversion[0])
 npminor = int(npversion[1])
 if npmajor < 1 or (npmajor == 1 and npminor < 8):
     eigh_vectorized = False
+
+
+MELT_3D = '-melt takes the depth below a 2D surface; a 3D spherical run has none.'
 
 
 def calculate_derived_data(des, frame):
@@ -277,14 +282,39 @@ def calculate_derived_data(des, frame):
 
         melting = np.zeros(sI.shape)
 
-        # find surface
         bcflag = des.read_field(frame, 'bcflag')
-        filter = Filter()
-        surfx, surfz = filter.node(coord[:,0],coord[:,1],bcflag)
-        orders = np.argsort(surfx)
-        surface = np.vstack((surfx[orders],surfz[orders]))
-        
-        depth = np.interp(ecoord[:,0], surface[0], surface[1]) - ecoord[:,1]
+        if elevation is None:
+            # find surface
+            filter = Filter()
+            surfx, surfz = filter.node(coord[:,0],coord[:,1],bcflag)
+            orders = np.argsort(surfx)
+            surface = np.vstack((surfx[orders],surfz[orders]))
+
+            depth = np.interp(ecoord[:,0], surface[0], surface[1]) - ecoord[:,1]
+        elif des.ndims == 3:
+            raise ValueError(MELT_3D)
+        else:
+            # the depth along the radius below the top (BOUNDZ1) at the same angle, around a full
+            # annulus periodically. A sector's angles run on through its mesh from an end of the
+            # top, so an element past the top's ends (under a slanting wall) takes the end on its
+            # own side.
+            radius = np.median(np.linalg.norm(coord, axis=1) - elevation)
+            top = (bcflag & 32) != 0
+            ends = top_arc(connectivity, top)[1]
+            full = len(ends) == 0
+            direction = lambda x: np.arctan2(x[:,0], x[:,1])   # from +z toward +x
+            if full:
+                node_angle, elem_angle = direction(coord), direction(ecoord)
+            elif len(ends) == 2:
+                node_angle = unwrapped_angles(coord, connectivity, ends[0])
+                near = node_angle[connectivity].mean(axis=1)
+                elem_angle = near + np.remainder(direction(ecoord) - near + np.pi, 2*np.pi) - np.pi
+            else:
+                raise ValueError('the top of frame %d has %d ends, not 0 or 2' % (frame, len(ends)))
+            orders = np.argsort(node_angle[top])
+            surf = np.interp(elem_angle, node_angle[top][orders], elevation[top][orders],
+                             period=2*np.pi if full else None)
+            depth = surf - (np.linalg.norm(ecoord, axis=1) - radius)
         pressure = depth * 9.8 * 2900.
         
         melting[:] = -1000
@@ -293,6 +323,37 @@ def calculate_derived_data(des, frame):
         cell_data['melting'] = (melting, 1)
         
     return point_data, cell_data
+
+def top_arc(connectivity, top):
+    '''The top's boundary edges in a 2D mesh (on one element, both nodes on the top) and the
+    nodes on one such edge: none around a full annulus, an open arc's two ends in a sector.'''
+    nnode = len(top)
+    pairs = np.sort(connectivity.astype(np.int64)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2),
+                    axis=1)
+    keys, count = np.unique(pairs[:, 0] * nnode + pairs[:, 1], return_counts=True)
+    edges = np.c_[keys // nnode, keys % nnode][count == 1]
+    edges = edges[top[edges].all(axis=1)]
+    ends = np.flatnonzero(np.bincount(edges.ravel(), minlength=nnode) == 1)
+    return edges, ends
+
+
+def unwrapped_angles(coord, connectivity, root):
+    '''Each node's angle (from +z toward +x) carried on from root along the mesh's edges without
+    a jump: for a 2D mesh that does not go around the centre, as a sector's does not.'''
+    nnode = len(coord)
+    theta = np.arctan2(coord[:,0], coord[:,1])
+    pairs = connectivity.astype(np.int64)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    graph = coo_matrix((np.ones(len(pairs)), (pairs[:,0], pairs[:,1])), shape=(nnode, nnode))
+    _, parent = breadth_first_order(graph.tocsr(), root, directed=False,
+                                    return_predecessors=True)
+    parent[parent < 0] = root   # the root, and any node no element uses
+    # the turn from each node's parent, summed up to the root by pointer jumping
+    turn = np.remainder(theta - theta[parent] + np.pi, 2*np.pi) - np.pi
+    up = parent
+    while (up != root).any():
+        turn, up = turn + turn[up], up[up]
+    return theta[root] + turn
+
 
 def unlinked(filename):
     '''filename with any link there removed, so writing it replaces a parent's file.'''
@@ -740,6 +801,18 @@ def main(modelname, start, end, delta):
         end = len(frames)
 
     selected = series[start:end:delta]
+    # -melt takes the depth below a 2D surface: any selected 3D frame that carries the elevation
+    # (a spherical run's) stops the command here, before a worker converts or updates a frame
+    if output_melting:
+        for d, i in selected:
+            if d.ndims != 3:
+                continue
+            try:
+                d.read_field(d.frames[i], 'elevation')
+            except KeyError:
+                continue
+            print('Error: ' + MELT_3D, file=sys.stderr)
+            sys.exit(1)
     # a parent's files go under its own name, to be linked or listed as ours, unless -copy
     # writes them under ours; -u updates every frame in its own file whatever the name
     def own_prefix(d):

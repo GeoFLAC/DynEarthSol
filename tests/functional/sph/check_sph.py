@@ -22,7 +22,7 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   push along their mean normal; released, a top takes a free top's step.
 - output: every save of a sector (and a chunk) carries each node's elevation; 2vtk.py takes
   the horizon as the initial elevation and the location as the initial angle, or longitude
-  and latitude (with scipy).
+  and latitude, and -melt the depth along the radius (refused in 3D) (with scipy).
 - net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
   its checkpoint's velocity is gone after one step.
 - PT: one quasi-static step of an unloaded elastic full annulus held at the bottom (and, with
@@ -73,6 +73,7 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   tilted axis is gone after one step.
 """
 import argparse
+import hashlib
 import math
 import shutil
 import subprocess
@@ -553,6 +554,37 @@ def check_pt(tmp):
            'off by up to %.3g of the largest displacement, %.3g m' % (off, big))
 
 
+def wide_sector_poly(path, radius, thickness, half=175, tilt=0, turn=0, split=False, drop=0):
+    """A sector from -half to +half degrees, then turned by turn degrees, 35 km of relief on
+    its top and the top's nodes packed between -105 and -75 degrees: the top's mean direction
+    is not the sector's middle. The bottom arc turned by tilt degrees slants the straight walls
+    n0 and n1; split, the walls' upper halves are n2 and n3; the top's end on n1 drop lower."""
+    top = np.radians(np.concatenate([np.linspace(-half, -105, 15), np.linspace(-105, -75, 61)[1:],
+                                     np.linspace(-75, half, 50)[1:]]))
+    bottom = np.radians(np.linspace(-half, half, 71) + tilt)
+    rt = radius + 35e3 * np.sin(5 * top)
+    rt[[0, -1]] = radius, radius - drop
+    top, bottom = top + np.radians(turn), bottom + np.radians(turn)
+    pts = np.concatenate([rt[:, None] * np.c_[np.sin(top), np.cos(top)],
+                          (radius - thickness) * np.c_[np.sin(bottom), np.cos(bottom)]])
+    nt, nb = len(top), len(bottom)
+    segs = [(i, i + 1, 32) for i in range(nt - 1)] + \
+        [(nt + i, nt + i + 1, 16) for i in range(nb - 1)]
+    if split:
+        middle = 0.5 * (pts[[nt, nt + nb - 1]] + pts[[0, nt - 1]])
+        pts = np.concatenate([pts, middle])
+        n = nt + nb
+        segs += [(nt, n, 64), (n, 0, 256), (nt + nb - 1, n + 1, 128), (n + 1, nt - 1, 512)]
+    else:
+        segs += [(nt, 0, 64), (nt + nb - 1, nt - 1, 128)]
+    lines = ['%d 2 0 0' % len(pts)] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
+    lines += ['%d 1' % len(segs)] + ['%d %d %d %d' % ((k,) + sg) for k, sg in enumerate(segs)]
+    inside = (radius - thickness / 2) * np.array([math.sin(math.radians(turn)),
+                                                  math.cos(math.radians(turn))])
+    lines += ['0', '1', '0 %.17g %.17g 0 -1' % tuple(inside)]
+    path.write_text('\n'.join(lines) + '\n')
+
+
 def check_output(tmp):
     """Every save of a sector (and, with --exe3d, a chunk) carries each node's elevation,
     |x| - outer_radius; 2vtk.py takes the horizon as the initial elevation and the initial
@@ -589,7 +621,9 @@ def check_output(tmp):
             continue
         if des2vtk is None:
             continue
-        point, _ = des2vtk.calculate_derived_data(d, 1)
+        des2vtk.output_melting = angles is not None   # 2D only; a 3D spherical run is refused
+        point, cell = des2vtk.calculate_derived_data(d, 1)
+        des2vtk.output_melting = False
         horizon = point['horizon'][0] - d.read_field(0, 'elevation')
         if angles:
             loc = point['location_angle'][0]
@@ -602,6 +636,140 @@ def check_output(tmp):
         expect('output, %s: 2vtk.py gives the initial elevation as the horizon and the initial '
                'location' % label, np.abs(horizon).max() < 1e-6 and where,
                'horizon off by up to %.3g m; %s' % (np.abs(horizon).max(), detail))
+        if angles:
+            # -melt: the melting index at each element's depth below the top, R - |x| here
+            c = x[d.read_field(1, 'connectivity')].mean(axis=1)
+            depth = 1e6 - np.linalg.norm(c, axis=1)
+            T = d.read_field(1, 'temperature')[d.read_field(1, 'connectivity')].mean(axis=1)
+            melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
+            off = np.abs(cell['melting'][0] - melt).max()
+            expect('output, sector: 2vtk.py -melt takes the depth along the radius', off < 1e-6,
+                   'melting index off by up to %.3g' % off)
+            # and below a top with relief in a sector of 350 degrees whose top nodes crowd on
+            # one side, with radial walls, with walls slanted by 20 degrees and the top's ends
+            # 10 km apart, and turned by 90 degrees with the walls' upper halves n2 and n3, the
+            # depth taken along the arc from the top's end on n0; past the top's end on n1, under
+            # the slanted wall, that end's
+            for k, (tilt, turn, split) in enumerate(((0, 0, False), (20, 0, False), (0, 90, True))):
+                wide = 'outwide%d' % k
+                wide_sector_poly(tmp / 'out' / (wide + '.poly'), 1e6, 100e3, tilt=tilt, turn=turn,
+                                 split=split, drop=10e3 if tilt else 0)
+                cfg = case(mesh={'angle_min': turn - 175, 'angle_max': turn + 175, 'zlength': 100e3,
+                                 'meshing_option': 90, 'poly_filename': wide + '.poly'})
+                cfg['sim']['modelname'] = wide
+                what = 'wide sector, walls slanted %d degrees%s' % (
+                    tilt, ', turned 90 degrees, tops of the walls n2 and n3' if split else '')
+                if not ran('output, ' + what, run_des(exe, tmp / 'out', wide, cfg, timeout=600,
+                                                       check=False)):
+                    continue
+                w = Dynearthsol(str(tmp / 'out' / wide))
+                xw, cw = w.read_field(1, 'coordinate'), w.read_field(1, 'connectivity')
+                fw, ew = w.read_field(1, 'bcflag').astype(int), w.read_field(1, 'elevation')
+                from_n0 = lambda p: np.remainder(np.arctan2(p[:, 0], p[:, 1]) -
+                                                 math.radians(turn - 175), 2 * np.pi)
+                top = (fw & 32) != 0
+                order = np.argsort(from_n0(xw[top]))
+                c = xw[cw].mean(axis=1)
+                # an element within 30 degrees past the n0 end's angle but outside the straight
+                # wall n0 is past the top's other end
+                ray = lambda deg, r: r * np.array([math.sin(math.radians(deg)),
+                                                   math.cos(math.radians(deg))])
+                p0, q0 = ray(turn - 175, 1e6), ray(turn - 175 + tilt, 0.9e6)
+                side = lambda p: np.sign((q0[0] - p0[0]) * (p[..., 1] - p0[1]) -
+                                         (q0[1] - p0[1]) * (p[..., 0] - p0[0]))
+                s_c = from_n0(c)
+                inside = ray(turn - 175 + tilt / 2 + 2, 0.95e6)   # next to n0's middle
+                s_c[(s_c < np.pi / 6) & (side(c) != side(inside))] += 2 * np.pi
+                depth = np.interp(s_c, from_n0(xw[top])[order], ew[top][order]) - \
+                    (np.linalg.norm(c, axis=1) - 1e6)
+                T = w.read_field(1, 'temperature')[cw].mean(axis=1)
+                melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
+                des2vtk.output_melting = True
+                _, cell = des2vtk.calculate_derived_data(w, 1)
+                des2vtk.output_melting = False
+                off = np.abs(cell['melting'][0] - melt)
+                expect('output, %s: 2vtk.py -melt follows its top along the arc' % what,
+                       off.max() < 1e-6, '%d of %d elements off by more than 1e-6, up to %.3g'
+                       % ((off > 1e-6).sum(), len(off), off.max()))
+            # and on a mesh with more nodes than an int32 node pair key holds (46341^2 > 2^31)
+            cfg = case(mesh={'resolution': 0.9e3})
+            cfg['sim']['modelname'] = 'outbig'
+            if ran('output, sector of 0.9 km', run_des(exe, tmp / 'out', 'outbig', cfg,
+                                                       timeout=600, check=False)):
+                b = Dynearthsol(str(tmp / 'out' / 'outbig'))
+                xb, cb = b.read_field(0, 'coordinate'), b.read_field(0, 'connectivity')
+                top = (b.read_field(0, 'bcflag').astype(int) & 32) != 0
+                edges, ends = des2vtk.top_arc(cb, top)
+                expect('output, sector of 0.9 km: 2vtk.py finds each top edge and the two ends',
+                       len(xb) > 46341 and len(edges) == top.sum() - 1 and len(ends) == 2,
+                       '%d nodes, %d of %d top edges, %d ends'
+                       % (len(xb), len(edges), top.sum() - 1, len(ends)))
+                c = xb[cb].mean(axis=1)
+                depth = 1e6 - np.linalg.norm(c, axis=1)
+                T = b.read_field(0, 'temperature')[cb].mean(axis=1)
+                melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
+                des2vtk.output_melting = True
+                _, cell = des2vtk.calculate_derived_data(b, 0)
+                des2vtk.output_melting = False
+                off = np.abs(cell['melting'][0] - melt).max()
+                expect('output, sector of 0.9 km: 2vtk.py -melt takes the depth along the radius',
+                       off < 1e-6, 'melting index off by up to %.3g' % off)
+                try:
+                    r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py'), '-melt',
+                                        '-ncpu', '1', 'outbig', '0', '0'], cwd=tmp / 'out',
+                                       capture_output=True, text=True, timeout=300)
+                    code = r.returncode
+                except subprocess.TimeoutExpired:
+                    code = None
+                expect('output, sector of 0.9 km: 2vtk.py -melt converts it', code == 0,
+                       'exit %s' % code)
+        else:
+            # refused before a frame is converted, not in a worker the converter waits for
+            try:
+                r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py'), '-melt',
+                                    '-ncpu', '1', name, '0', '1'], cwd=tmp / 'out',
+                                   capture_output=True, text=True, timeout=120)
+                code, said = r.returncode, 'a 3D spherical run has none' in r.stderr
+            except subprocess.TimeoutExpired:
+                code, said = None, False
+            written = sorted(p.name for p in (tmp / 'out').glob(name + '.0*.vt*'))
+            expect('output, chunk: 2vtk.py -melt stops at once', code not in (0, None) and said
+                   and not written, 'exit %s, %d files written' % (code, len(written)))
+            # also where only some selected frames carry the elevation (a copy of the run with
+            # it taken out of frame 1): in each mode, before a frame is converted or updated
+            try:
+                import h5py
+            except ImportError:
+                h5py = None
+            if h5py is None or not (tmp / 'out' / (name + '.save.000001.vtkhdf')).is_file():
+                print('SKIP output, 2vtk.py -melt on mixed frames: needs h5py and HDF5 output')
+                continue
+            for f in (tmp / 'out').glob(name + '.*'):
+                shutil.copy2(f, tmp / 'out' / f.name.replace(name, 'mix' + name, 1))
+            with h5py.File(tmp / 'out' / ('mix' + name + '.save.000001.vtkhdf'), 'r+') as f:
+                for key in ('elevation', 'VTKHDF/grid/PointData/elevation'):
+                    if key in f:
+                        del f[key]
+            frames = [tmp / 'out' / ('mix%s.save.%06d.vtkhdf' % (name, k)) for k in (0, 1)]
+            digest = lambda: [hashlib.sha256(f.read_bytes()).hexdigest() for f in frames]
+            before = digest()
+            for mode in ([], ['-u'], ['-hdf']):
+                try:
+                    r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py')] + mode +
+                                       ['-melt', '-ncpu', '1', 'mix' + name, '0', '1'],
+                                       cwd=tmp / 'out', capture_output=True, text=True, timeout=120)
+                    code, said = r.returncode, 'a 3D spherical run has none' in r.stderr
+                except subprocess.TimeoutExpired:
+                    code, said = None, False
+                written = sorted((tmp / 'out').glob('mix' + name + '.0*.vt*')) + \
+                    sorted((tmp / 'out').glob('mix' + name + '*.series'))
+                same = digest() == before
+                expect('output, chunk: 2vtk.py %s-melt on frames with and without the elevation '
+                       'stops first' % ''.join(m + ' ' for m in mode),
+                       code not in (0, None) and said and not written and same,
+                       'exit %s, %s, %d files written, frames %s'
+                       % (code, 'refused' if said else 'no refusal', len(written),
+                          'unchanged' if same else 'changed'))
 
 
 def check_option13(tmp):
