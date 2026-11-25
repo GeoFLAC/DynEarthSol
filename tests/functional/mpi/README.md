@@ -65,9 +65,10 @@ both dimensions, and the `mesh.geometry_option 1` cases of `run_mpi.py`. Two bui
 can mesh a sector's or a chunk's walls differently at the start, so those CPU and GPU
 runs both continue from the CPU run's first checkpoint; a displacement or a wall's top
 rise may differ by 1e-12 of the radius and a surface dh by 1e-6 of itself, the
-rounding of radius-sized coordinates. It compares complete finite floating datasets within `1e-8`,
-integer/topology datasets exactly, every saved frame/checkpoint, and multi-GPU
-outputs against the one-GPU control. Restart checks (`--restart`) resume non-averaged
+rounding of radius-sized coordinates, and the PT residual force, what the iteration
+leaves below its threshold, by a tenth of its largest value. It compares complete
+finite floating datasets within `1e-8`, integer/topology datasets exactly, every
+saved frame/checkpoint, and multi-GPU outputs against the one-GPU control. Restart checks (`--restart`) resume non-averaged
 MMG runs, and the spherical sectors and chunk at frame 2, from their own checkpoints
 and compare equivalent CPU continuations. Averaged
 parent restarts reset their averaging window and are not included as trajectory

@@ -69,7 +69,9 @@ def device_records(log,ranks):
     if any(not re.fullmatch('[0-9a-f]{32}',row['uuid']) or
            row.get('halo_transport')!='host_staged' for row in rows):
         raise RuntimeError('Missing physical GPU or unexpected transport')
-    if 'kernel=GPU' not in log or '[mpi][kernel] name=Stress' not in log:
+    # A dynamic-relaxation step runs the Stress op, a PT step the PhysicalPT op.
+    if 'kernel=GPU' not in log or not ('[mpi][kernel] name=Stress' in log or
+                                       '[mpi][kernel] name=PhysicalPT' in log):
         raise RuntimeError('The complete compact GPU MPI timestep backend was not exercised')
     # Every rank's GPU must run the force update, or that rank fell back to the host.
     launched={int(device) for device in
@@ -119,7 +121,9 @@ def main():
         if ranks:command=shlex.split(a.launcher)+['-n',str(ranks)]+command
         if ranks:settings.update(NV_ACC_NOTIFY='1',NVCOMPILER_ACC_NOTIFY='1')
         (folder/'command.json').write_text(json.dumps(command,indent=2)+'\n')
-        log,wall=execute(command,folder,settings)
+        # A PT step on a small mesh is a few thousand short iterations, each launching kernels
+        # that the launch log records: on GPUs it takes minutes, not seconds.
+        log,wall=execute(command,folder,settings,timeout=900 if ranks else 180)
         if 'Ending simulation.' not in log:raise RuntimeError('Run did not finish: '+name)
         return folder,log,metrics(log,wall)
     try:
@@ -196,10 +200,13 @@ def main():
                 # radius-sized values, and a remesh remaps coord0 with barycentric weights that
                 # round to ~1e-13: both may differ by 1e-12 of R. The surface dh and its volume
                 # come from elevations that each carry R's rounding, 1e-9 m on the Earth: a
-                # relative 1e-6 of them is a relief of a millimetre.
+                # relative 1e-6 of them is a relief of a millimetre. The PT residual force is
+                # what the iteration leaves below its threshold, which the order of the device's
+                # sums changes: it is compared to a tenth of its largest value.
                 far=1e-12*float(cfg['mesh']['outer_radius'])
                 tolerances={'side_prof_top_rise':(a.rtol,far),'displacement':(a.rtol,far),
-                            'surface dh':(1e-6,0.0),'dv surface acc':(1e-6,0.0)}
+                            'surface dh':(1e-6,0.0),'dv surface acc':(1e-6,0.0),
+                            'PT residual force':(0.1,0.0)}
                 # option 13 keeps each wall's side profile in the checkpoint: each GPU run resumes
                 # from its own frame 2, against the CPU run's frame 2 resumed on the CPU
                 restart_reference=None
