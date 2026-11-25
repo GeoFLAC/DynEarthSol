@@ -13,12 +13,12 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - elastic: bc.has_elastic_foundation pulls a bottom moved 10 m outward back along the
   radius, and adds nothing when the mesh is only turned by 1 degree (HDF5 output only:
   the case edits a saved frame).
-- option 13: under remeshing_option 13, n0 and n1 pushed in are back on their radial lines
-  after each remesh, with their bottom corners on the bottom arc, and a restart at step 2
-  ends where the run does, to the rounding of the coordinates; a restart under 13 of a run
-  that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build); a tapered
-  n0 pushed in a micron restores its nodes off the bottom, each at the push times the taper
-  at its height.
+- option 13: under remeshing_option 13 the sector starts with its top and bottom on their
+  arcs; n0 and n1 pushed in are back on their radial lines after each remesh, with their
+  bottom corners on the bottom arc, and a restart at step 2 ends where the run does, to
+  the rounding of the coordinates; a restart under 13 of a run that option 12 turned n0 in
+  brings n0 back to angle_min (needs a usemmg=1 build); a tapered n0 pushed in a micron
+  restores its nodes off the bottom, each at the push times the taper at its height.
 - bottom temperature: under bc.has_bottom_temperature a full annulus conducts to the
   steady profile T(r) = Ts + dT ln(r/ro) / ln(ri/ro), its inner arc held at
   mantle_temperature (with the inner arc insulated it would cool towards Ts instead); and
@@ -32,21 +32,22 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   flanks record their depth below sea level and their slope from up; with an adaptive dt the
   diffusion stays stable, also with the 2D terrigenous and marine ratios at 1000 and on a
   restart that raises the diffusivity 1e5 times.
-- chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
-  centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
-  degrees, and a restart that turns it stops (exit 22). Remeshed (option 11, MMG), a
-  lithostatic chunk keeps its pressure: right after each remesh the rms error is below
-  1e-3 rho g H (a remap whose surface grid ignores the chunk's frame is off by 0.09), and
-  its bottom nodes are on the bottom sphere or within a facet's sag of it. Under option 13,
-  with n0 and n2 pushed out, each remesh puts the four walls back on their planes, the n0-n2
-  edge on its radial line, and the walls' bottom edges on the bottom sphere (within a facet's
-  sag); with n0 and n2 pushed in, material enters through them with its displacement the push
-  along each wall's normal, and none along the wall (0.3 mm and 1 um a step too); beside a
-  free n2, every n0 node, edges included, moves in at the held speed; a horizontal-normal code
-  (11) on a wall is refused; a restart at step 2 ends as the run does. Two n walls in one plane (a .poly splitting a face,
-  horizontal, or vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both
-  their normal velocities on their common edge; on a generated lon/lat chunk's meridian wall
-  n0, code 11 holds what code 1 holds, and on an imported mesh's n2 it is refused. Surface
+- chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through
+  the centre, its top and bottom on their spheres, and the volume of its great-circle
+  rectangle, the same at azimuths 0 and 30 degrees, and a restart that turns it stops
+  (exit 22). Remeshed (option 11, MMG), a lithostatic chunk keeps its pressure: right
+  after each remesh the rms error is below 1e-3 rho g H (a remap whose surface grid
+  ignores the chunk's frame is off by 0.09), and its bottom nodes are on the bottom
+  sphere. Under option 13, with n0 and n2 pushed out, each remesh puts the four walls back
+  on their planes, the n0-n2 edge on its radial line, and the walls' bottom edges on the
+  bottom sphere; with n0 and n2 pushed in, material enters through them with its
+  displacement the push along each wall's normal, and none along the wall (0.3 mm and 1 um
+  a step too); beside a free n2, every n0 node, edges included, moves in at the held
+  speed; a horizontal-normal code (11) on a wall is refused; a restart at step 2 ends as
+  the run does. Two n walls in one plane (a .poly splitting a face, horizontal, or
+  vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both their normal
+  velocities on their common edge; on a generated lon/lat chunk's meridian wall n0, code
+  11 holds what code 1 holds, and on an imported mesh's n2 it is refused. Surface
   diffusion on a chunk holds as on a sector (above).
 """
 import argparse
@@ -246,6 +247,16 @@ def after_remesh(d):
     return [frs[-1] for frs in last.values() if len(frs) > 1]
 
 
+def off_spheres(d, fr, radius, thickness):
+    """Largest distance of the top nodes from the outer circle or sphere, and of the bottom
+    nodes from the inner one."""
+    x = d.read_field(fr, 'coordinate')
+    f = d.read_field(fr, 'bcflag').astype(int)
+    r = np.linalg.norm(x, axis=1)
+    return (np.abs(r[(f & 32) != 0] - radius).max(),
+            np.abs(r[(f & 16) != 0] - (radius - thickness)).max())
+
+
 def wall_offsets(d, fr):
     """Largest distance of n0 and n1 nodes from their radial lines at 35 and 70 degrees, and of
     the walls' bottom corners from the bottom arc."""
@@ -269,6 +280,9 @@ def check_option13(tmp):
     if not ran('option 13 with n0 and n1 pushed in', run(tmp / 'o13', 'o13', cfg)):
         return
     d = Dynearthsol(str(tmp / 'o13' / 'o13'))
+    top, bottom = off_spheres(d, 0, 1e6, 150e3)
+    expect('option 13: the sector starts with its top and bottom on their arcs',
+           max(top, bottom) < 1e-6, 'top %.3g m, bottom %.3g m off' % (top, bottom))
     frames = after_remesh(d)
     worst = np.max([sum(wall_offsets(d, fr)[0]) for fr in frames]) if frames else np.inf
     corner = np.max([wall_offsets(d, fr)[1] for fr in frames]) if frames else np.inf
@@ -343,6 +357,9 @@ def check_chunk(tmp):
                   for bit in (64, 128, 256, 512))
         expect('chunk, azimuth %d: its four walls are on planes through the centre' % az,
                off < 1e-6 and not (f & 12).any(), 'largest offset %.3g m' % off)
+        top, bottom = off_spheres(d, 0, radius, thickness)
+        expect('chunk, azimuth %d: it starts with its top and bottom on their spheres' % az,
+               max(top, bottom) < 1e-6, 'top %.3g m, bottom %.3g m off' % (top, bottom))
     ta, tb = math.tan(0.5 * xl / radius), math.tan(0.5 * yl / radius)
     exact = 4 * math.atan(ta * tb / math.sqrt(1 + ta**2 + tb**2)) * (radius**3 - (radius - thickness)**3) / 3
     expect('chunk: its volume is the great-circle rectangle\'s, at any azimuth',
@@ -388,14 +405,9 @@ def check_chunk(tmp):
     expect('chunk: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H)',
            len(after) > 0 and worst < 1e-3, '%d remeshes, rms error after them up to %.3g'
            % (len(after), worst))
-    sag = 100e3**2 / (8 * (radius - thickness))   # a 100 km facet's below its sphere
-    off = []
-    for fr in frames:
-        x = d.read_field(fr, 'coordinate')
-        bottom = (d.read_field(fr, 'bcflag').astype(int) & 16) != 0
-        off.append(np.abs(np.linalg.norm(x[bottom], axis=1) - (radius - thickness)).max())
-    expect('chunk: option 11 keeps the bottom on its sphere, to a facet\'s sag (%.0f m)' % sag,
-           len(off) > 0 and max(off) < sag, 'largest offset %.3g m' % (max(off) if off else np.inf))
+    off = [off_spheres(d, fr, radius, thickness)[1] for fr in frames]
+    expect('chunk: option 1 keeps the bottom on its sphere',
+           len(off) > 0 and max(off) < 1e-6, 'largest offset %.3g m' % (max(off) if off else np.inf))
 
 
 def check_option13_taper(tmp):
@@ -562,7 +574,6 @@ def check_chunk13(tmp):
     frames = after_remesh(d)
     res = [offsets(fr) for fr in frames]
     drift = offsets(frames[-1] - 1)[0] if frames else 0
-    sag = 100e3**2 / (8 * (radius - thickness))
     expect('chunk, option 13: the walls are back on their planes after each remesh',
            len(res) > 0 and max(r[0] for r in res) < 1e-6 and not any(r[3] for r in res),
            'largest offset %.3g m after %d remeshes (%.3g m just before the last)'
@@ -570,8 +581,8 @@ def check_chunk13(tmp):
     expect('chunk, option 13: the n0-n2 edge is back on its radial line',
            len(res) > 0 and max(r[1] for r in res) < 1e-6,
            'largest %.3g m off' % (max(r[1] for r in res) if res else np.inf))
-    expect('chunk, option 13: the walls\' bottom edges are on the bottom sphere, to a facet\'s '
-           'sag (%.0f m)' % sag, len(res) > 0 and max(r[2] for r in res) < sag,
+    expect('chunk, option 13: the walls\' bottom edges are on the bottom sphere',
+           len(res) > 0 and max(r[2] for r in res) < 1e-6,
            'largest %.3g m off' % (max(r[2] for r in res) if res else np.inf))
 
     # pushed in 0.3 m a step: after 4 steps the material on a wall came in 1.2 m along its normal

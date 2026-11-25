@@ -5374,6 +5374,13 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }        
 #endif
 
+        // Options 1, 11 and 13 restored the bottom to its sphere: so do the points the mesher
+        // added on its facets.
+        if (param.mesh.geometry_option == 1 && (param.mesh.remeshing_option == 1 ||
+                                                param.mesh.remeshing_option == 11 ||
+                                                param.mesh.remeshing_option == 13))
+            put_on_spheres(param, var, BOUNDZ0);
+
         // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.
         int old_ntop_facets = 0;
         for (int i=0; i<old_nseg; ++i)

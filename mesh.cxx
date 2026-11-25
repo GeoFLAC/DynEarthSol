@@ -2109,6 +2109,11 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
                    static_cast<int>(segflags.size()), segments.data(), segflags.data(),
                    nregions, regattr.data(), elem_size, 0);
+    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
+    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
+    // another unless one does, so the fold test alone (no segments) suffices.
+    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
+                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
 }
 
 #else
@@ -2214,6 +2219,11 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
                    static_cast<int>(segflags.size()), segments.data(), segflags.data(),
                    nregions, regattr.data(), elem_size, 3);
+    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
+    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
+    // another unless one does, so the fold test alone (no segments) suffices.
+    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
+                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
 }
 #endif
 
@@ -3918,6 +3928,29 @@ void create_markers(const Param& param, Variables& var)
     if (param.control.has_hydration_processes) {
         var.hydrous_marker_index = var.markersets.size();
         var.markersets.push_back(new MarkerSet(std::string("hydrous-markerset")));
+    }
+}
+
+
+// mesh.geometry_option 1: the nodes of the boundaries in flags (BOUNDZ1, BOUNDZ0) back on their
+// spheres along their radii. A mesher's points on the flat facets lie up to a facet's sag,
+// L^2 / 8R, inside; a radial move keeps a node on every wall, as all walls pass the centre.
+void put_on_spheres(const Param &param, Variables &var, uint flags)
+{
+    const double r_out = param.mesh.outer_radius;
+    double_vec radius(var.nnode, 0);
+    for (int s=0; s<var.nseg; ++s) {
+        const uint f = static_cast<uint>((*var.segflag)[s][0]) & flags;
+        if (!f) continue;
+        for (int j=0; j<NODES_PER_FACET; ++j)
+            radius[(*var.segment)[s][j]] = (f & BOUNDZ1) ? r_out : r_out - param.mesh.zlength;
+    }
+    for (int n=0; n<var.nnode; ++n) {
+        if (radius[n] == 0) continue;
+        double x[NDIMS];
+        for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[n][d];
+        const double scale = radius[n] / (r_out + elevation(r_out, x));
+        for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d] * scale;
     }
 }
 

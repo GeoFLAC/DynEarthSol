@@ -6,6 +6,8 @@ void remesh(const Param&, Variables&, int);
 void initialize_elem_size_n(const Variables&, double_vec &);
 void detect_side_profile(const Param&, Variables&, uint side_bits);
 double side_wall_top_z(const Param&, const Variables&, int t);
+void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &connectivity,
+                       int nelem, const segment_t &segment, const segflag_t &segflag, int nseg);
 
 // Along-strike coordinate of point x (indexed by axis) on restored side wall t: y on the x walls,
 // x on the y walls; on a great-circle chunk's wall, the arc at mesh.outer_radius from the chunk's
