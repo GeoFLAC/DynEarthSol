@@ -296,6 +296,15 @@ def off_spheres(d, fr, radius, thickness):
             np.abs(r[(f & 16) != 0] - (radius - thickness)).max())
 
 
+def lithostatic_rms(d, fr, radius, thickness, rho, g):
+    """RMS pressure error normalized by the pressure at full depth."""
+    x = d.read_field(fr, 'coordinate')
+    s = d.read_field(fr, 'stress')
+    depth = radius - np.linalg.norm(x[d.read_field(fr, 'connectivity')].mean(axis=1), axis=1)
+    err = (-(s[:, 0] + s[:, 1] + s[:, 2]) / 3 - rho * g * depth) / (rho * g * thickness)
+    return np.sqrt((err**2).mean())
+
+
 def wall_offsets(d, fr):
     """Largest distance of n0 and n1 nodes from their radial lines at 35 and 70 degrees, and of
     the walls' bottom corners from the bottom arc."""
@@ -934,15 +943,8 @@ def check_chunk(tmp):
         return
     d = Dynearthsol(str(tmp / 'gc' / 'gcremesh'))
     rho, g = 3300, 10
-
-    def rms(fr):
-        x = d.read_field(fr, 'coordinate')
-        s = d.read_field(fr, 'stress')
-        depth = radius - np.linalg.norm(x[d.read_field(fr, 'connectivity')].mean(axis=1), axis=1)
-        err = (-(s[:, 0] + s[:, 1] + s[:, 2]) / 3 - rho * g * depth) / (rho * g * thickness)
-        return np.sqrt((err**2).mean())
     frames = after_remesh(d)
-    after = [rms(fr) for fr in frames]
+    after = [lithostatic_rms(d, fr, radius, thickness, rho, g) for fr in frames]
     worst = max(after) if after else np.inf
     expect('chunk: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H)',
            len(after) > 0 and worst < 1e-3, '%d remeshes, rms error after them up to %.3g'
@@ -997,15 +999,8 @@ def check_shell(tmp):
     expect('shell: its volume is the shell\'s, to its flat facets (below 1%)',
            abs(vol / exact - 1) < 1e-2, 'volume / exact - 1 = %.3g' % (vol / exact - 1))
     rho, g = 3300, 10
-
-    def rms(fr):
-        x = d.read_field(fr, 'coordinate')
-        s = d.read_field(fr, 'stress')
-        depth = radius - np.linalg.norm(x[d.read_field(fr, 'connectivity')].mean(axis=1), axis=1)
-        err = (-(s[:, 0] + s[:, 1] + s[:, 2]) / 3 - rho * g * depth) / (rho * g * thickness)
-        return np.sqrt((err**2).mean())
     frames = after_remesh(d)
-    after = [rms(fr) for fr in frames]
+    after = [lithostatic_rms(d, fr, radius, thickness, rho, g) for fr in frames]
     off = [off_spheres(d, fr, radius, thickness)[1] for fr in frames]
 
     # read from a .poly, the shell keeps its cavity

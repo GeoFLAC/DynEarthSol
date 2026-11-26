@@ -854,7 +854,6 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
 #endif
 #endif
     bool chunk_edges = param.mesh.geometry_option == 1;   // walls meet at edges through the centre
-    // a sphere holding its normal only (radial_normal), as the record c gives it
     bool radial[nbdrytypes] = {};
     bool any_radial = false;
     for (int b=iboundz0; b<=iboundz1 && chunk_edges; ++b) {

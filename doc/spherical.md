@@ -79,18 +79,13 @@ An n wall moving along its normal carries them onto another sphere: they, and an
 mesher adds between them, go to its radius within the wall's plane. Nodes that share no radius
 stay where the wall and the mesher put them. Such a wall at rest keeps its nodes on the sphere.
 
-Conservative MMG remeshing keeps the quiet top nodes and the bottom nodes where they are, so
-a free surface is not re-tessellated at each remesh. Under a free-slip sphere the nodes slide
-along it and crowd where the flow converges; pinned, the crowded elements cannot be rebuilt,
-and a long convection run comes to remesh at nearly every quality check (a full shell at Ra
-7000: 150 to 200 remeshes per output after 0.07 d^2/kappa). `mesh.mmg_remesh_pin_surface = no`
-lets MMG move the top and bottom nodes that lie on no other boundary, and size recovery
-coarsen the elements on the top. A domain pushed in
-through a wall then needs its dynamic relaxation fast enough that the column does not ring on
-its foundation: a 600 x 300 x 200 km great-circle chunk with 5 cm/yr of inflow through one
-wall, on a Winkler bottom under option 13, oscillated radially at up to 76 cm/yr and rose
-4.5 km within 10 kyr with `control.inertial_scaling` 1e4 (the default is 1e5), and rose about
-1 km in 100 kyr, without oscillating, with 1e2.
+By default, the MMG boundary rule pins quiet top nodes and bottom nodes, and size recovery
+skips top elements. Set `mesh.mmg_remesh_pin_surface = no` to let MMG move nodes that lie only
+on the top or bottom and apply size recovery to top elements. This redistributes nodes where
+tangential flow crowds them on a free-slip sphere.
+
+For wall inflow above a Winkler foundation, check radial velocity and uplift across
+remeshes. Persistent radial oscillations call for a smaller `control.inertial_scaling`.
 
 ## Supported and refused options
 

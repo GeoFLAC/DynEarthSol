@@ -1463,10 +1463,8 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
     }
 #ifdef THREED
     // SPHERES (mesh.geometry_option 1): clamp the metric on the top and on the bottom to each
-    // sphere's sphere_edge_cap, the chord that sags by sphere_sag_limit over sqrt(2). Only a shell
-    // thin for its resolution reaches it. MMG raises targets to its smallest size, though:
-    // validate_parameters refuses a moving mesh where an edge that long, within the domain's
-    // diagonal, would sag past the limit on either sphere.
+    // sphere's sphere_edge_cap; only a shell thin for its resolution reaches it. MMG raises
+    // targets to its smallest size, which validate_parameters checks against the same limit.
     if (param.mesh.geometry_option == 1) {
         const Mesh &m = param.mesh;
         const double cap_top = sphere_edge_cap(m, m.outer_radius);
@@ -1685,8 +1683,7 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
     for (int n = 0; n < nnode; ++n) {
         const uint f = (*var.bcflag)[n];
         if (!f) continue;
-        // Unpinned (mmg_remesh_pin_surface = no), the top and bottom nodes on no other boundary
-        // move: crowded there by sliding, they could not be rebuilt otherwise.
+        // Let MMG redistribute nodes crowded by tangential flow.
         if (!pin && ((f & BOUND_ANY) == BOUNDZ1 || (f & BOUND_ANY) == BOUNDZ0)) {
             free_node(m, n, 3);
             continue;
