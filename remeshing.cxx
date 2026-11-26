@@ -1461,6 +1461,23 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
             if ((*var.bcflag)[n] & side_bits)
                 metric[n] = std::min(metric[n], res);
     }
+#ifdef THREED
+    // SPHERES (mesh.geometry_option 1): clamp the metric on the top and on the bottom to each
+    // sphere's sphere_edge_cap, the chord that sags by sphere_sag_limit over sqrt(2). Only a shell
+    // thin for its resolution reaches it. MMG raises targets to its smallest size, though:
+    // validate_parameters refuses a moving mesh where an edge that long, within the domain's
+    // diagonal, would sag past the limit on either sphere.
+    if (param.mesh.geometry_option == 1) {
+        const Mesh &m = param.mesh;
+        const double cap_top = sphere_edge_cap(m, m.outer_radius);
+        const double cap_bottom = sphere_edge_cap(m, m.outer_radius - m.zlength);
+        #pragma omp parallel for default(none) shared(var, metric, cap_top, cap_bottom)
+        for (int n = 0; n < var.nnode; n++) {
+            if ((*var.bcflag)[n] & BOUNDZ1) metric[n] = std::min(metric[n], cap_top);
+            if ((*var.bcflag)[n] & BOUNDZ0) metric[n] = std::min(metric[n], cap_bottom);
+        }
+    }
+#endif
 }
 
 // ============================================================================
@@ -5447,6 +5464,15 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             const uint snap = (r_top > 0 ? BOUNDZ1 : 0) | (r_bottom > 0 ? BOUNDZ0 : 0);
             if (snap)
                 put_on_spheres(param, var, snap, r_top, r_bottom, moving, var.bnormals, wall_r);
+#ifdef THREED
+            // validate_parameters checks mesh.resolution against the shell's thickness, but MMG
+            // sizes can run past it: check the spheres the nodes went back on, before the fields
+            // are interpolated onto the mesh.
+            require_shell_on_spheres(param, var, r_top,
+                                     restored ? param.mesh.outer_radius - param.mesh.zlength
+                                              : r_bottom,
+                                     "a remesh", "Use a finer mesh.resolution.");
+#endif
         }
 
         // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.

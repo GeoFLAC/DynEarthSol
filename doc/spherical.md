@@ -27,7 +27,20 @@ gets nodes about 45 km apart at any coarser `resolution`); and no latitude wall 
 longitude-latitude chunk bows toward the pole by more than a tenth of a latitude spacing. A
 mesh that still has a folded or nearly flat element once its nodes are on the spheres is made
 again on a finer grid, up to six times; after that the run stops and asks for a finer
-`resolution` or `max_ratio > 0`.
+`resolution` or `max_ratio > 0`. A remesh sizes elements from `resolution`: where the chord of
+an edge that long, or of the domain's diagonal if shorter, would sag past a tenth of an
+element's height across the shell, a moving mesh (`control.has_moving_mesh`) is refused, at a
+restart too. MMG's sizes can still run past `resolution`: each 3D remesh holds them on each
+sphere to the chord that sags by that tenth there (over √2, for MMG's longer edges), and a
+moving mesh is refused where MMG's smallest size (from `smallest_size`) would still draw edges
+on either sphere that sag past it: about √2 times that long, as an estimate no longer than the
+domain's diagonal nor than a square's across its narrower side. Each remesh, and MMG's
+refinement of the initial mesh (`mesh.use_mmg_init`), check the spheres the nodes are put back
+on: if an element centre lies outside the shell (above the top, or below the bottom's flat
+facets: a centre may lie below the bottom sphere, above a facet cutting under it), or the chord
+between a boundary edge's ends sags past that tenth (from the angle between them, whatever
+radius a moving wall gave either end), the run stops. On a 3D `.poly`, whose boundary there is
+nothing to check against, `use_mmg_init` is refused.
 
 ## Boundary conditions
 
@@ -61,10 +74,10 @@ walls at the node leave free. If it lies on a sphere (to 1e-9 of the radius), it
 that sphere after every remesh, whatever nodes the mesher moved, a node on a wall within the
 wall's plane; one with relief keeps it. A wall holding more than its normal velocity, not all of
 it zero (code 3 pushing in, for one), moves the nodes it shares with such a sphere itself, off
-the sphere where its velocity leads, and a remesh judges the sphere without them. An n wall
-moving along its normal carries them onto another sphere: they, and any node the mesher adds
-between them, go to its radius within the wall's plane. Nodes that share no radius stay where
-the wall and the mesher put them. Such a wall at rest keeps its nodes on the sphere.
+the sphere where its velocity leads, and a remesh finds the sphere's radius without them.
+An n wall moving along its normal carries them onto another sphere: they, and any node the
+mesher adds between them, go to its radius within the wall's plane. Nodes that share no radius
+stay where the wall and the mesher put them. Such a wall at rest keeps its nodes on the sphere.
 
 Conservative MMG remeshing keeps the quiet top nodes and the bottom nodes where they are, so
 a free surface is not re-tessellated at each remesh. Under a free-slip sphere the nodes slide

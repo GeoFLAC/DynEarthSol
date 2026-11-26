@@ -85,6 +85,24 @@ inline double along_surface(const Param &param, ConstArrayAccessor x)
 #endif
 }
 
+// The most a chord of a spherical shell's top or bottom may sag: a tenth of an element's height
+// across the shell (mesh.zlength over its layers of about mesh.resolution). The generated 3D mesh
+// keeps to it, a remesh is held to it and checked against it.
+inline double sphere_sag_limit(const Mesh &m)
+{
+    return 0.1 * m.zlength / std::max(1.0, std::ceil(m.zlength / m.resolution));
+}
+
+// The longest MMG target on a sphere of radius r of a 3D spherical shell: the chord that sags by
+// sphere_sag_limit, over sqrt(2) for the edges MMG makes up to about that much longer than their
+// target. None (infinity) where that sag reaches r, as no chord sags past it.
+inline double sphere_edge_cap(const Mesh &m, double r)
+{
+    const double sag = sphere_sag_limit(m);
+    if (sag >= r) return HUGE_VAL;
+    return std::sqrt(2.0) * std::sqrt(2 * r * sag - sag * sag);
+}
+
 // PT's damping length. A box's longest side. With geometry_option 1, the larger of the thickness
 // and the longest arc along the top surface (at most half a great circle), but at most three times
 // the thickness: a shell held on a sphere converges fastest near twice its thickness, a sector

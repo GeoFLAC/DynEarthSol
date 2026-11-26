@@ -2069,8 +2069,7 @@ static bool sags_through(const Mesh &m, double diagonal)
 // the side of a square cell whose diagonal sags a tenth of the element height across the shell
 static double fine_cell_side(const Mesh &m)
 {
-    const double layers = std::max(1.0, std::ceil(m.zlength / m.resolution));
-    return 2 * std::acos(1 - 0.1 * m.zlength / layers / m.outer_radius) / std::sqrt(2.0);
+    return 2 * std::acos(1 - sphere_sag_limit(m) / m.outer_radius) / std::sqrt(2.0);
 }
 
 // The first element that turns against the others or is nearly flat (|6V| below 1e-6 of its
@@ -2127,6 +2126,19 @@ static void require_sound_mesh(const Variables &var)
                   << "cubed.\n";
         die(EXIT_MESH_QUALITY);
     }
+}
+
+// MMG's refinement of the initial mesh (mesh.use_mmg_init) places the boundary itself, within its
+// Hausdorff distance of TetGen's, and on a thin shell can leave elements outside the spheres. It
+// is checked once the nodes are on the spheres; a finer grid would not help, as MMG sizes from
+// mesh.resolution.
+static void require_mmg_init_in_shell(const Param &param, const Variables &var)
+{
+    const Mesh &m = param.mesh;
+    if (!m.use_mmg_init) return;
+    require_shell_on_spheres(param, var, m.outer_radius, m.outer_radius - m.zlength,
+                             "mesh.use_mmg_init", "Use mesh.use_mmg_init = no, or a finer "
+                             "mesh.resolution.");
 }
 #endif
 
@@ -2299,6 +2311,7 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
         n += std::max(1, n / 4);
     }
     require_sound_mesh(var);
+    require_mmg_init_in_shell(param, var);
 }
 
 // mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk whose surface is the
@@ -2461,6 +2474,7 @@ static void new_mesh_spherical(const Param& param, Variables& var)
         nlat += std::max(1, nlat / 4);
     }
     require_sound_mesh(var);
+    require_mmg_init_in_shell(param, var);
 }
 #endif
 
@@ -4176,6 +4190,102 @@ void create_markers(const Param& param, Variables& var)
         var.markersets.push_back(new MarkerSet(std::string("hydrous-markerset")));
     }
 }
+
+
+#ifdef THREED
+// Every element centre inside the shell, and no edge of a boundary facet on a sphere whose
+// radius is known (r_top, r_bottom; 0: not checked) sagging past a tenth of an element's height
+// across the shell (the grid's own bound, fine_cell_side), or the run stops with what made the
+// mesh and what to change. The bottom's facets are flat, below its sphere: an element standing
+// low on one has its centre below the sphere too, so a centre is held to the lowest point of
+// the bottom's facets. A moving wall's nodes on a sphere sit at a radius of their own
+// (put_on_spheres): an edge's sag is that of the sphere's chord between its two ends'
+// directions, and a centre is held to the highest of the top sphere and its own nodes on it.
+void require_shell_on_spheres(const Param &param, const Variables &var, double r_top,
+                              double r_bottom, const char *what, const char *advice)
+{
+    const double limit = sphere_sag_limit(param.mesh);
+    const array_t &x = *var.coord;
+    auto radius = [&](int n) {
+        return std::sqrt(x[n][0]*x[n][0] + x[n][1]*x[n][1] + x[n][2]*x[n][2]);
+    };
+    // a node's boundaries from the facets it is on: right after a remesh var.bcflag still
+    // describes the old mesh, and the first mesh has none yet
+    std::vector<uint> on(var.nnode, 0);
+    for (int s=0; s<var.nseg; ++s)
+        for (int i=0; i<NDIMS; ++i)
+            on[(*var.segment)[s][i]] |= static_cast<uint>((*var.segflag)[s][0]);
+    auto dot = [](const double *u, const double *v) { return u[0]*v[0] + u[1]*v[1] + u[2]*v[2]; };
+    // the distance from the centre to the nearest point of segment uv
+    auto to_segment = [&](const double *u, const double *v) {
+        const double w[3] = {v[0] - u[0], v[1] - u[1], v[2] - u[2]};
+        const double t = std::max(0.0, std::min(1.0, -dot(u, w) / dot(w, w)));
+        const double q[3] = {u[0] + t*w[0], u[1] + t*w[1], u[2] + t*w[2]};
+        return std::sqrt(dot(q, q));
+    };
+    // the bottom's lowest point: the nearest to the centre of each of its facets, the foot of
+    // the perpendicular from the centre if that falls inside the facet, else on an edge
+    double floor_r = r_bottom;
+    for (int s=0; s<var.nseg && r_bottom > 0; ++s) {
+        if (!(static_cast<uint>((*var.segflag)[s][0]) & BOUNDZ0)) continue;
+        double v[3][3];   // copied: under SOA a node's components are not contiguous
+        for (int i=0; i<NODES_PER_FACET; ++i)
+            for (int d=0; d<3; ++d) v[i][d] = x[(*var.segment)[s][i]][d];
+        double near = std::min({to_segment(v[0], v[1]), to_segment(v[1], v[2]),
+                                to_segment(v[2], v[0])});
+        const double a[3] = {v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]};
+        const double b[3] = {v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]};
+        const double n[3] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+        const double h = dot(v[0], n) / dot(n, n), foot[3] = {h*n[0], h*n[1], h*n[2]};
+        bool inside = true;
+        for (int i=0; i<3; ++i) {
+            const double *p = v[i], *q = v[(i+1) % 3];
+            const double pq[3] = {q[0] - p[0], q[1] - p[1], q[2] - p[2]};
+            const double pf[3] = {foot[0] - p[0], foot[1] - p[1], foot[2] - p[2]};
+            const double side[3] = {pq[1]*pf[2] - pq[2]*pf[1], pq[2]*pf[0] - pq[0]*pf[2],
+                                    pq[0]*pf[1] - pq[1]*pf[0]};
+            inside = inside && dot(side, n) >= 0;
+        }
+        if (inside) near = std::sqrt(dot(foot, foot));
+        floor_r = std::min(floor_r, near);
+    }
+    int outside = 0;
+    for (int e=0; e<var.nelem; ++e) {
+        double c[3] = {0, 0, 0}, hi = r_top;
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            const int n = (*var.connectivity)[e][i];
+            for (int d=0; d<3; ++d) c[d] += x[n][d] / NODES_PER_ELEM;
+            if (on[n] & BOUNDZ1) hi = std::max(hi, radius(n));
+        }
+        const double r = std::sqrt(dot(c, c));
+        outside += ((r_bottom > 0 && r < floor_r) || (r_top > 0 && r > hi));
+    }
+    double sag = 0;
+    for (int s=0; s<var.nseg; ++s) {
+        const uint flag = static_cast<uint>((*var.segflag)[s][0]);
+        const double known = (flag & BOUNDZ1) ? r_top : (flag & BOUNDZ0) ? r_bottom : 0;
+        if (known <= 0) continue;
+        for (int i=0; i<NDIMS; ++i) {
+            const int ia = (*var.segment)[s][i], ib = (*var.segment)[s][(i+1) % NDIMS];
+            double a[3], b[3];   // copied: under SOA a node's components are not contiguous
+            for (int d=0; d<3; ++d) { a[d] = x[ia][d]; b[d] = x[ib][d]; }
+            const double cross[3] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2],
+                                     a[0]*b[1] - a[1]*b[0]};
+            const double angle = std::atan2(std::sqrt(cross[0]*cross[0] + cross[1]*cross[1] +
+                                                      cross[2]*cross[2]),
+                                            a[0]*b[0] + a[1]*b[1] + a[2]*b[2]);
+            sag = std::max(sag, known * (1 - std::cos(0.5 * angle)));
+        }
+    }
+    if (outside || sag > limit) {
+        std::cerr << "Error: " << what << " left " << outside << " of " << var.nelem
+                  << " element centres outside the shell and boundary edges sagging up to " << sag
+                  << ", against a tenth of an element's height across the shell, " << limit
+                  << ". " << advice << "\n";
+        die(EXIT_MESH_QUALITY);
+    }
+}
+#endif
 
 
 // mesh.geometry_option 1: the nodes of the boundaries in flags (BOUNDZ1, BOUNDZ0) back on their

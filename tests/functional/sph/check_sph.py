@@ -52,7 +52,7 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
 - chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through
   the centre, its top and bottom on their spheres, and the volume of its great-circle
   rectangle, the same at azimuths 0 and 30 degrees, and a restart that turns it stops
-  (exit 22). Remeshed (option 11, MMG), a lithostatic chunk keeps its pressure: right
+  (exit 22). Remeshed (option 1, MMG), a lithostatic chunk keeps its pressure: right
   after each remesh the rms error is below 1e-3 rho g H (a remap whose surface grid
   ignores the chunk's frame is off by 0.09), and its bottom nodes are on the bottom
   sphere. Under option 13, with n0 and n2 pushed out, each remesh puts the four walls back
@@ -269,6 +269,21 @@ def after_remesh(d):
     for fr, st in zip(d.frames, d.steps):
         last.setdefault(st, []).append(fr)
     return [frs[-1] for frs in last.values() if len(frs) > 1]
+
+
+def bottom_floor(x, c, f, n=40):
+    """The radius of the lowest point of the faces whose three nodes are on the bottom sphere
+    (bcflag z0), sampled n times along each side: flat, they lie below the sphere, and an element
+    centre may be below the sphere but not below them."""
+    on = (f & 16) != 0
+    w = np.array([(i, j, n - i - j) for i in range(n + 1) for j in range(n + 1 - i)], float) / n
+    low = np.inf
+    for tri in itertools.combinations(range(4), 3):
+        m = on[c[:, list(tri)]].all(axis=1)
+        if m.any():
+            low = min(low, np.linalg.norm(np.einsum('sv,kvd->ksd', w, x[c[m][:, list(tri)]]),
+                                          axis=2).min())
+    return low
 
 
 def off_spheres(d, fr, radius, thickness):
@@ -1008,6 +1023,13 @@ def check_shell(tmp):
         expect('shell: one read from a .poly keeps its cavity (two octahedra, 4/3 (R^3 - r^3))',
                abs(vp / (4 * (1e18 - 1.25e17) / 3) - 1) < 1e-9,
                'volume %.6g m^3 (filled: %.6g)' % (vp, 4e18 / 3))
+    # MMG's refinement of the initial mesh would move that boundary, which has nothing to be
+    # checked against: refused
+    pcfg['mesh']['use_mmg_init'] = 'yes'
+    pcfg['sim']['modelname'] = 'shellpolymmg'
+    r = run_des(Path(a.exe3d), tmp / 'shell', 'shellpolymmg', pcfg, timeout=600, check=False)
+    expect('shell: a .poly with mesh.use_mmg_init is refused',
+           r.returncode == 11 and 'use mesh.use_mmg_init = no' in r.stdout, 'exit %d' % r.returncode)
     expect('shell: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H) and the '
            'bottom on its sphere', len(after) > 0 and max(after) < 1e-3 and max(off) < 1e-6,
            '%d remeshes, rms error after them up to %.3g, bottom up to %.3g m off'
@@ -1211,7 +1233,7 @@ def check_held_spheres(tmp):
         cfg = case(sim={'max_steps': 15, 'output_step_interval': 5,
                         'has_output_during_remeshing': 'yes'},
                    mesh=dict(mesh, outer_radius=6371e3, zlength=300e3, resolution=100e3,
-                             remeshing_option=10, quality_check_step_interval=5,
+                             remeshing_option=0, quality_check_step_interval=5,
                              min_quality=0.99, mmg_remesh_pin_surface='no'),
                    control={'has_moving_mesh': 'yes', 'fixed_dt': 1, 'inertial_scaling': 100},
                    bc=dict(bc, vbc_val_n0=push, vbc_z0=1, vbc_val_z0=0, vbc_z1=1, vbc_val_z1=0))
@@ -1251,6 +1273,36 @@ def check_held_spheres(tmp):
                    len(after_remesh(d)), off,
                    ', n0\'s nodes on each %.3g m apart, %.3g m from that radius'
                    % (spread, kept) if push else ''))
+    # n0 moving has carried its top line 12 km down (its first frame edited so): a restart that
+    # remeshes at once keeps the line there, the check after the remesh leaving out the nodes
+    # a moving wall put at its own radius.
+    seed = tmp / 'held' / 'heldrest2'
+    h5py = None
+    if a.exe3d and not Path(str(seed) + '.save.000000.vtkhdf').is_file():
+        print('SKIP held spheres, n0 restarted 12 km down: needs HDF5 output (edits a saved frame)')
+    elif a.exe3d:
+        try:
+            import h5py
+        except ImportError:
+            print('SKIP held spheres, n0 restarted 12 km down: needs h5py')
+        if h5py:
+            for ext in ('info', 'save.000000.vtkhdf', 'chkpt.000000.vtkhdf', 'manifest'):
+                shutil.copyfile('%s.%s' % (seed, ext), tmp / 'held' / ('heldlow.' + ext))
+            with h5py.File(tmp / 'held' / 'heldlow.save.000000.vtkhdf', 'r+') as f:
+                x = f['coordinate'][:]
+                b = f['bcflag'][:].reshape(-1).astype(int)
+                x[((b & 32) != 0) & ((b & 64) != 0)] *= 1 - 12e3 / 6371e3
+                f['coordinate'][:] = x
+                if 'VTKHDF/grid/Points' in f:
+                    f['VTKHDF/grid/Points'][:] = x
+            cfg['sim'].update(modelname='heldlowrun', max_steps='1', output_step_interval='1',
+                              is_restarting='yes', restarting_from_modelname='heldlow',
+                              restarting_from_frame='0')
+            cfg['mesh']['quality_check_step_interval'] = '1'
+            r = run_des(Path(a.exe3d), tmp / 'held', 'heldlowrun', cfg, timeout=600, check=False)
+            expect('held spheres, n0 restarted with its top line 12 km down: a remesh, and no '
+                   'stop by the sphere check', r.returncode == 0 and 'Remeshing finished'
+                   in r.stdout, 'exit %d' % r.returncode)
 
 
 def corner_steps(d, label, code):
@@ -2058,13 +2110,232 @@ def check_coarse_arcs(tmp):
                'and walls, the volume within 10%', out == 0 and abs(volume / exact - 1) < 0.1,
                '%d of %d element centres outside, at r %.4g to %.4g km; volume %+.2f%%'
                % (out, len(lat), r.min() / 1e3, r.max() / 1e3, 100 * (volume / exact - 1)))
+    # A remesh (in 3D always by MMG) sizes elements from mesh.resolution: where the chord of an
+    # edge that long, or of the domain's diagonal if shorter, sags past a tenth of an element's
+    # height across the shell, a moving mesh is refused, also from a checkpoint made without one.
+    great = {'chunk_option': 1, 'xlength': 610865, 'ylength': 610865}
+    thin15 = dict(great, outer_radius=ro, zlength=15e3, resolution=300e3)
+    walls = {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}
+    moving, mmg = {'has_moving_mesh': 'yes'}, {'use_mmg_init': 'yes'}
+    restart = {'is_restarting': 'yes', 'restarting_from_modelname': 'coarsethin',
+               'restarting_from_frame': 0}
+    for what, more, bc, sim in (
+            ('lon/lat chunk 5 km thick, 300 km, on a moving mesh', mesh, walls, {}),
+            ('the same restarted from its run without one', mesh, walls, restart),
+            ('great-circle chunk 15 km thick, 300 km, on a moving mesh', thin15, {}, {}),
+            ('great-circle chunk 35 km wide, 1.6 km thick, 200 km, on a moving mesh (its '
+             'diagonal sags by 306 m)', dict(thin15, xlength=35e3, ylength=35e3, zlength=1.6e3,
+                                             resolution=200e3), {}, {})):
+        cfg = case(mesh=more, control=moving, bc=bc, sim=sim)
+        cfg['sim']['modelname'] = 'coarserefused'
+        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarserefused', cfg, timeout=600, check=False)
+        expect('coarse arcs, %s: refused' % what,
+               r.returncode == 11 and 'is too coarse to remesh' in r.stdout, 'exit %d' % r.returncode)
+    # MMG's sizes can run past mesh.resolution: at 30 km (and smallest_size 0.3) a remesh of the
+    # chunk 35 km wide and 1.6 km thick would make edges about 40 km long on its spheres, sagging
+    # past 160 m. The metric on the spheres is held to the chord that sags 160 m (over sqrt 2):
+    # the remeshes run, and after each every element centre stays between the spheres and no
+    # edge on one sags past 160 m, with n0 and n1 still, moving in, and restarted with their
+    # lines a metre or two off the spheres (the first frame edited so).
+    sphere_bc = {'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0}
+    thin = dict(thin15, xlength=35e3, ylength=35e3, zlength=1.6e3, resolution=30e3,
+                smallest_size=0.3, remeshing_option=0, quality_check_step_interval=1,
+                min_quality=0.99, mmg_remesh_pin_surface='no')
+
+    def held_to_spheres(what, name, r, thickness=1.6e3, limit=160):
+        if not ran('coarse arcs, %s' % what, r):
+            return
+        d = Dynearthsol(str(tmp / 'coarse' / name))
+        frames, out, below, sag, inner = after_remesh(d), 0, -np.inf, 0.0, ro - thickness
+        for fr in frames:
+            x, c = d.read_field(fr, 'coordinate'), d.read_field(fr, 'connectivity')
+            f = d.read_field(fr, 'bcflag').astype(int)
+            cr = np.linalg.norm(x[c].mean(axis=1), axis=1)
+            out += np.count_nonzero((cr < min(inner, bottom_floor(x, c, f))) | (cr > ro))
+            below = max(below, (inner - cr).max())
+            for flag, radius in ((32, ro), (16, inner)):   # z1, z0
+                on = (f & flag) != 0
+                for i, j in itertools.combinations(range(4), 2):
+                    m = on[c[:, i]] & on[c[:, j]]
+                    p, q = x[c[m, i]], x[c[m, j]]
+                    angle = np.arctan2(np.linalg.norm(np.cross(p, q), axis=1), (p * q).sum(axis=1))
+                    sag = max(sag, (radius * (1 - np.cos(0.5 * angle))).max(initial=0))
+        expect('coarse arcs, %s: after each remesh every element centre inside the shell, no edge '
+               'on a sphere sagging past %g m' % (what, limit), len(frames) > 0 and out == 0 and
+               sag <= limit, '%d remeshes, %d element centres outside, the lowest %.1f m from the '
+               'inner sphere, largest sag %.1f m' % (len(frames), out, below, sag))
+
+    for moved, bc, dt in (('', sphere_bc, 0),
+                          (', n0 and n1 moving', dict(sphere_bc, vbc_n0=3, vbc_val_n0=1e-8,
+                                                      vbc_n1=3, vbc_val_n1=1e-8), 1)):
+        cfg = case(mesh=thin, control=dict(moving, gravity=0, fixed_dt=dt),
+                   sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, bc=bc)
+        cfg['sim']['modelname'] = 'coarseremesh'
+        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarseremesh', cfg, timeout=600, check=False)
+        held_to_spheres('great-circle chunk 35 km wide, 1.6 km thick, 30 km%s, remeshed' % moved,
+                        'coarseremesh', r)
+    seed = tmp / 'coarse' / 'coarseremesh'
+    h5py = None
+    if not Path(str(seed) + '.save.000000.vtkhdf').is_file():
+        print('SKIP coarse arcs, walls\' lines off the spheres: needs HDF5 output (edits a saved '
+              'frame)')
+    else:
+        try:
+            import h5py
+        except ImportError:
+            print('SKIP coarse arcs, walls\' lines off the spheres: needs h5py')
+    if h5py:
+        for ext in ('info', 'save.000000.vtkhdf', 'chkpt.000000.vtkhdf', 'manifest'):
+            shutil.copyfile('%s.%s' % (seed, ext), tmp / 'coarse' / ('coarseoff.' + ext))
+        with h5py.File(tmp / 'coarse' / 'coarseoff.save.000000.vtkhdf', 'r+') as f:
+            x = f['coordinate'][:]
+            b = f['bcflag'][:].reshape(-1).astype(int)
+            for side, dr in ((32, 1.0), (16, 2.0)):
+                m = ((b & side) != 0) & ((b & (64 | 128)) != 0)
+                x[m] *= (1 + dr / np.linalg.norm(x[m], axis=1))[:, None]
+            f['coordinate'][:] = x
+            if 'VTKHDF/grid/Points' in f:
+                f['VTKHDF/grid/Points'][:] = x
+        cfg['sim'].update(modelname='coarseoffrun', is_restarting='yes',
+                          restarting_from_modelname='coarseoff', restarting_from_frame='0')
+        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarseoffrun', cfg, timeout=600, check=False)
+        held_to_spheres('the same with the walls\' lines 1 and 2 m off the spheres, restarted',
+                        'coarseoffrun', r)
+    # MMG raises every target to its smallest size and draws edges up to about sqrt(2) times it:
+    # with smallest_size 0.45 (26.3 km) the 35 km chunk's inner sphere would sag 173 m, and the
+    # run is refused before it starts; a chunk 5 km wide has no room for such an edge, and runs.
+    walls_in = dict(sphere_bc, vbc_n0=3, vbc_val_n0=1e-8, vbc_n1=3, vbc_val_n1=1e-8)
+    cfg = case(mesh=dict(thin, smallest_size=0.45), control=dict(moving, gravity=0, fixed_dt=1),
+               sim={'max_steps': 2}, bc=walls_in)
+    cfg['sim']['modelname'] = 'coarsefloor'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsefloor', cfg, timeout=600, check=False)
+    expect('coarse arcs, the 35 km chunk with smallest_size 0.45, MMG\'s smallest size too long '
+           'for its inner sphere: refused', r.returncode == 11 and
+           "MMG's smallest element size" in r.stdout, 'exit %d' % r.returncode)
+    # At one angle the outer sphere sags more: a chunk 90 km wide and 20 km thick at 125 km with
+    # smallest_size 0.5 would sag 1984 m on the inner sphere but 2024 m on the top, past 2000 m,
+    # and is refused; 89.48 km wide, its diagonal between the generator's corners sags 1998 m on
+    # the top, and it remeshes.
+    for wide in (90e3, 89480):
+        cfg = case(mesh=dict(thin, xlength=wide, ylength=wide, zlength=20e3, resolution=125e3,
+                             smallest_size=0.5), control=dict(moving, gravity=0),
+                   sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'})
+        cfg['sim']['modelname'] = name = 'coarsefloortop%d' % wide
+        r = run_des(Path(a.exe3d), tmp / 'coarse', name, cfg, timeout=600, check=False)
+        what = ('a chunk %g km wide, 20 km thick, 125 km, smallest_size 0.5' % (wide / 1e3))
+        if wide == 90e3:
+            expect('coarse arcs, %s, its top sagging past the tenth: refused' % what,
+                   r.returncode == 11 and "MMG's smallest element size" in r.stdout,
+                   'exit %d' % r.returncode)
+        else:
+            held_to_spheres(what + ', remeshed', name, r, thickness=20e3, limit=2000)
+    # A thick chunk keeps its inner sphere's edges to that sphere's cap when remeshed, though an
+    # edge as long as mesh.resolution would sag past the limit there: 900 km thick, 850 km wide
+    # at 150 km on a 1000 km sphere remeshes.
+    cfg = case(mesh=dict(thin, xlength=850e3, ylength=850e3, zlength=900e3, resolution=150e3,
+                         smallest_size=0.01), control=dict(moving, gravity=0),
+               sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'})
+    cfg['sim']['modelname'] = 'coarsethick'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsethick', cfg, timeout=600, check=False)
+    held_to_spheres('a chunk 900 km thick, 850 km wide, 150 km, remeshed', 'coarsethick', r,
+                    thickness=900e3, limit=15e3)
+    # Reaching to 15 km from the centre, a 350 km wide chunk at 150 km has a bottom about 5 km
+    # across, two flat facets up to 450 m below its sphere: an element standing low on one has
+    # its centre below the sphere (112 m) but above the facets, and the chunk remeshes.
+    cfg = case(mesh=dict(thin, xlength=350e3, ylength=350e3, zlength=985e3, resolution=150e3,
+                         smallest_size=0.01), control=dict(moving, gravity=0, fixed_dt=1),
+               sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, bc=walls_in)
+    cfg['sim']['modelname'] = 'coarsedeep'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsedeep', cfg, timeout=600, check=False)
+    held_to_spheres('a chunk 985 km thick, 350 km wide, 150 km, walls moving in, remeshed',
+                    'coarsedeep', r, thickness=985e3, limit=985e3 / 7 / 10)
+    # A lon/lat chunk wide in longitude is widest between two points half a turn apart at one
+    # latitude, not at its corners: 359 by 3 degrees at 60 N, 4 km thick, its 125 km edges would
+    # sag 1955 m on the top, past 400 m, and it is refused. A ring 1 degree wide, 20 km thick,
+    # has no room across it for edges as long as MMG's smallest size (113.6 km) at
+    # smallest_size 0.5, and remeshes, 350 or 359 degrees long.
+    ring = dict(thin, chunk_option=0, lon_min=0, lat_min=60, resolution=125e3)
+    for lon, lat, thick, smallest in ((359, 63, 4e3, 0.5), (350, 61, 20e3, 0.5),
+                                      (359, 61, 20e3, 0.5)):
+        cfg = case(mesh=dict(ring, lon_max=lon, lat_max=lat, zlength=thick, smallest_size=smallest),
+                   control=dict(moving, gravity=0, fixed_dt=1),
+                   sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'},
+                   bc=dict(walls_in, **walls))
+        cfg['sim']['modelname'] = name = 'coarsering%d_%dkm' % (lon, thick / 1e3)
+        r = run_des(Path(a.exe3d), tmp / 'coarse', name, cfg, timeout=600, check=False)
+        what = ('a lon/lat chunk %d by %d degrees at 60 N, %g km thick, 125 km, smallest_size %g'
+                % (lon, lat - 60, thick / 1e3, smallest))
+        if thick < 20e3:
+            expect('coarse arcs, %s, its edges sagging past the tenth: refused' % what,
+                   r.returncode == 11 and 'is too coarse to remesh' in r.stdout,
+                   'exit %d' % r.returncode)
+        else:
+            held_to_spheres(what + ', remeshed', name, r, thickness=thick, limit=2000)
+    cfg = case(mesh=dict(thin, smallest_size=0.45, xlength=5e3, ylength=5e3),
+               control=dict(moving, gravity=0, fixed_dt=1),
+               sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, bc=walls_in)
+    cfg['sim']['modelname'] = 'coarsefloor5'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsefloor5', cfg, timeout=600, check=False)
+    held_to_spheres('a chunk 5 km wide with smallest_size 0.45, remeshed', 'coarsefloor5', r)
+    # Without a moving mesh the restart runs, with mesh.use_mmg_init too: that builds a first mesh
+    # only, and the restart reads its mesh.
+    cfg = case(mesh=dict(mesh, **mmg), bc=walls, sim=restart)
+    cfg['sim']['modelname'] = 'coarserestart'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarserestart', cfg, timeout=600, check=False)
+    expect('coarse arcs, the 5 km chunk restarted with mesh.use_mmg_init and no moving mesh runs',
+           r.returncode == 0, 'exit %d' % r.returncode)
+    # MMG's refinement of the initial mesh places the boundary itself. Where it leaves a boundary
+    # edge sagging past a tenth of an element's height across the shell, or an element centre
+    # outside the shell, the run stops once the nodes are on the spheres (exit 42); elsewhere the
+    # mesh holds both, centres standing low on a bottom facet below the sphere but above the facet
+    # (a build without MMG turns use_mmg_init off and runs).
+    for what, more, bad in (
+            ('great-circle chunk 15 km thick, 300 km', thin15, True),
+            ('great-circle chunk 300 km wide, 15 km thick, 200 km',
+             dict(thin15, xlength=300e3, ylength=300e3, resolution=200e3), False),
+            ('great-circle chunk 25 km thick, 300 km', dict(thin15, zlength=25e3), False),
+            ('great-circle chunk 30 km thick, 100 km', dict(thin15, zlength=30e3, resolution=100e3),
+             False),
+            ('great-circle chunk 300 km wide, 24 km thick, 100 km',
+             dict(thin15, xlength=300e3, ylength=300e3, zlength=24e3, resolution=100e3), False),
+            ('great-circle chunk 35 km wide, 15 km thick, 200 km',
+             dict(thin15, xlength=35e3, ylength=35e3, resolution=200e3), False)):
+        cfg = case(mesh=dict(more, **mmg))
+        cfg['sim']['modelname'] = 'coarsemmg'
+        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsemmg', cfg, timeout=600, check=False)
+        what += ', mesh.use_mmg_init'
+        if bad:
+            expect('coarse arcs, %s: stopped' % what,
+                   r.returncode == 42 and 'mesh.use_mmg_init left' in r.stdout,
+                   'exit %d' % r.returncode)
+            continue
+        if not ran('coarse arcs, %s' % what, r):
+            continue
+        ri, height = ro - more['zlength'], more['zlength'] / math.ceil(more['zlength'] /
+                                                                         more['resolution'])
+        d = Dynearthsol(str(tmp / 'coarse' / 'coarsemmg'))
+        x, c = d.read_field(0, 'coordinate'), d.read_field(0, 'connectivity')
+        f = d.read_field(0, 'bcflag').astype(int)
+        cr = np.linalg.norm(x[c].mean(axis=1), axis=1)
+        out = np.count_nonzero((cr < min(ri, bottom_floor(x, c, f))) | (cr > ro))
+        sag = 0.0
+        for flag, radius in ((32, ro), (16, ri)):   # z1, z0
+            on = (f & flag) != 0
+            for i, j in itertools.combinations(range(4), 2):
+                m = on[c[:, i]] & on[c[:, j]]
+                if m.any():
+                    mid = 0.5 * (x[c[m, i]] + x[c[m, j]])
+                    sag = max(sag, (radius - np.linalg.norm(mid, axis=1)).max())
+        expect('coarse arcs, %s: every element centre inside the shell, no edge on a sphere '
+               'sagging past %g km' % (what, 0.1 * height / 1e3), out == 0 and sag <= 0.1 * height,
+               '%d of %d element centres outside (%d below the inner sphere); largest sag %.3g km'
+               % (out, len(cr), np.count_nonzero(cr < ri), sag / 1e3))
     # Full shells, and a thin great-circle chunk, meshed far more coarsely than they are thick.
     # TetGen can leave a point on a facet that the projection onto the spheres pushes through
     # its elements, or a flat element between two radial lines, which collapses the automatic
     # time step: the mesh is checked and, if need be, made again on a finer grid, the last one
     # too. Every element between the spheres, none flat (|6V| under 1e-6 of its longest edge
     # cubed), the first automatic step not collapsed.
-    great = {'chunk_option': 1, 'xlength': 610865, 'ylength': 610865}
     for thick, res, extra in ((800e3, 1700e3, {}), (250e3, 800e3, {'max_ratio': 0}),
                               (750e3, 800e3, {}), (125e3, 800e3, {}),
                               (275e3, 550e3, {'max_ratio': 0}), (15e3, 300e3, great)):

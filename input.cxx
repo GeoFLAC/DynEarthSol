@@ -2575,6 +2575,94 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         else if (p.mesh.chunk_option != 2)
             die(EXIT_CONFIG_VALUE, "mesh.chunk_option must be 0, 1 or 2.");
+        // A remesh (in 3D always by MMG) sizes elements from mesh.resolution. Where the chord of
+        // an edge that long, or of the domain's diagonal if shorter, would sag past a tenth of an
+        // element's height across the shell (the most the generated mesh lets its spheres sag,
+        // mesh.cxx fine_cell_side), remeshing would leave elements below a thin shell's inner
+        // sphere. Checked here, so that a restart is refused as a fresh start is
+        // (mesh.use_mmg_init only builds the first mesh, and is checked there).
+        if (p.control.has_moving_mesh) {
+            const Mesh &m = p.mesh;
+            const double ro = m.outer_radius, ri = ro - m.zlength;
+            // the domain's diagonal, the largest angle between two of its points (no shorter
+            // edge bounds a shell): for a great-circle chunk, between two corners as the generator
+            // places them; and the angle across its narrower side (a shell has none)
+            double diag = M_PI, narrow = M_PI;
+            if (m.meshing_option == 1 && m.chunk_option == 1) {
+                diag = 2 * std::atan(std::hypot(std::tan(0.5 * m.xlength / ro),
+                                                std::tan(0.5 * m.ylength / ro)));
+                narrow = std::min(m.xlength, m.ylength) / ro;
+            }
+            else if (m.meshing_option == 1 && m.chunk_option == 0) {
+                // for a lon/lat chunk, between two points as far apart in longitude as it allows,
+                // up to half a turn, at the latitudes of its edges, or at an edge and the latitude
+                // facing it across the axis (a = -b half a turn apart, when the chunk spans that)
+                const double lat[2] = {m.lat_min * DEG2RAD, m.lat_max * DEG2RAD};
+                const double c = std::cos(std::min((m.lon_max - m.lon_min) * DEG2RAD, M_PI));
+                double cos_diag = 1;
+                for (double a : lat) {
+                    for (double b : lat)
+                        cos_diag = std::min(cos_diag, std::sin(a) * std::sin(b) +
+                                                      std::cos(a) * std::cos(b) * c);
+                    const double b = std::atan2(-std::sin(a), -std::cos(a) * c);
+                    if (b >= lat[0] && b <= lat[1])
+                        cos_diag = std::min(cos_diag, -std::hypot(std::sin(a), std::cos(a) * c));
+                }
+                diag = std::acos(std::max(-1.0, cos_diag));
+                // its latitude span, or its longitude span along its longest parallel
+                const double widest = (lat[0] <= 0 && lat[1] >= 0) ? 1 :
+                                      std::max(std::cos(lat[0]), std::cos(lat[1]));
+                narrow = std::min(lat[1] - lat[0],
+                                  std::min((m.lon_max - m.lon_min) * DEG2RAD, M_PI) * widest);
+            }
+            const double limit = sphere_sag_limit(m);
+            // the sag of a chord len long, but no longer than the domain's diagonal, nor, if
+            // given, than an angle cap, on a sphere of radius r
+            auto sag = [&](double len, double r, double cap = M_PI) {
+                const double a = std::min({2 * std::asin(std::min(1.0, 0.5 * len / r)), diag, cap});
+                return r * (1 - std::cos(0.5 * a));
+            };
+            // on the top: below it the remesh holds MMG's targets to each sphere's sphere_edge_cap
+            const double by_res = sag(m.resolution, ro);
+            if (by_res > limit) {
+                std::cerr << "Error: mesh.resolution " << m.resolution << " is too coarse to remesh "
+                          << "(control.has_moving_mesh) a shell " << m.zlength << " thick: the chord "
+                          << "of an edge that long sags by " << by_res << ", past a tenth of an "
+                          << "element's height across the shell, " << limit << ". Use a "
+                          << "finer mesh.resolution, or control.has_moving_mesh = no.\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+            // MMG raises every target to its smallest size (mmg_adapt's hmin) and draws edges up
+            // to about sqrt(2) times their target where the domain has room for them: as an
+            // estimate, no longer than its diagonal, nor than a square's across its narrower side
+            // (a chunk 35 km square drew 1.49 hmin, a ring 1 degree wide and 350 long edges
+            // sagging under 300 m where sqrt(2) hmin would sag 3.3 km). Such an edge must not sag
+            // past the limit on either sphere (at one angle the outer sags more, at one length the
+            // inner); the check after each remesh stops what the estimate misses.
+            const double hmin = std::pow(m.smallest_size, 1.0 / NDIMS) * m.resolution *
+                                std::pow(m.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+            const double room = std::sqrt(2.0) * narrow;
+            const double by_mmg = std::max(sag(std::sqrt(2.0) * hmin, ro, room),
+                                           sag(std::sqrt(2.0) * hmin, ri, room));
+            if (by_mmg > limit) {
+                std::cerr << "Error: MMG's smallest element size, " << hmin << " (from "
+                          << "mesh.smallest_size, mesh.resolution and "
+                          << "mesh.mmg_remesh_defensive_tiny_ratio), lets a remesh draw edges on the "
+                          << "spheres whose chord sags by " << by_mmg << ", past a tenth of an "
+                          << "element's height across the shell, " << limit << ". Use a "
+                          << "smaller mesh.smallest_size or a finer mesh.resolution, or "
+                          << "control.has_moving_mesh = no.\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+        }
+        // MMG's refinement of the initial mesh moves the boundary within its Hausdorff distance:
+        // a generated mesh is checked against its spheres afterwards (mesh.cxx
+        // require_mmg_init_in_shell), an imported one has nothing to be checked against.
+        if (p.mesh.use_mmg_init && !p.sim.is_restarting &&
+            (p.mesh.meshing_option == 90 || p.mesh.meshing_option == 91))
+            die(EXIT_CONFIG_VALUE, "mesh.use_mmg_init lets MMG move a spherical .poly's boundary, "
+                "which cannot then be checked: use mesh.use_mmg_init = no with mesh.meshing_option "
+                "90 or 91.");
 #else
         const double span = p.mesh.angle_max - p.mesh.angle_min;
         if (!(span > 0 && span <= 360))

@@ -24,6 +24,10 @@ void create_neighbor(Variables& var);
 void create_elemmarkers(const Param&, Variables&);
 void create_markers(const Param&, Variables&);
 void create_new_mesh(const Param&, Variables&);
+#ifdef THREED
+void require_shell_on_spheres(const Param &param, const Variables &var, double r_top,
+                              double r_bottom, const char *what, const char *advice);
+#endif
 void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top = 0,
                     double r_bottom = 0, uint skip = 0, const array_t *wall_normals = nullptr,
                     const double (*wall_radius)[nbdrytypes] = nullptr);
