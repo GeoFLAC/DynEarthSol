@@ -2057,6 +2057,29 @@ def check_coarse_arcs(tmp):
         expect('coarse arcs, %s at 5000 km: every element inside it' % what, out == 0,
                '%d of %d element centres outside, at %.4g to %.4g degrees'
                % (out, len(ang), ang.min(), ang.max()))
+    # A thin 2D shell on a 1000 km circle at 300 km: the chords of its arcs would sag 11 km
+    # (annulus) or 5 km (35 degree sector), through a shell 5 km thick, and past half of one
+    # 15 or 7 km thick, where a triangle with two nodes on the inner arc has its centre below it.
+    # The arcs are split until no chord sags more than a tenth of the element height, and with
+    # Triangle's angle bound off (mesh.min_angle 0) every element centre stays between the
+    # circles.
+    for what, hi, thick in (('annulus', 360, 5e3), ('sector, 35 degrees', 35, 5e3),
+                            ('annulus', 360, 15e3), ('sector, 35 degrees', 35, 7e3)):
+        what = '2D %s %g km thick at 300 km, mesh.min_angle 0' % (what, thick / 1e3)
+        cfg = case(mesh={'outer_radius': 1e6, 'zlength': thick, 'resolution': 300e3,
+                         'min_angle': 0, 'angle_min': 0, 'angle_max': hi})
+        name = 'coarsethin2d%d_%d' % (hi, thick / 1e3)
+        cfg['sim']['modelname'] = name
+        r = run_des(exe, tmp / 'coarse', name, cfg, timeout=150, check=False)
+        if not ran('coarse arcs, %s' % what, r):
+            continue
+        d = Dynearthsol(str(tmp / 'coarse' / name))
+        cr = np.linalg.norm(d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
+                            .mean(axis=1), axis=1)
+        out = np.count_nonzero((cr < 1e6 - thick) | (cr > 1e6))
+        expect('coarse arcs, %s: every element centre between the circles' % what, out == 0,
+               '%d of %d element centres outside, at r %.7g to %.7g km'
+               % (out, len(cr), cr.min() / 1e3, cr.max() / 1e3))
     if not a.exe3d:
         return
     # A narrow parallel: 70 degrees of longitude between 78 and 80 N on a 1000 km sphere, nodes

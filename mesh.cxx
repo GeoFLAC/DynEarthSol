@@ -2171,8 +2171,19 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     };
 
     const int nmin = arc_pieces(span);
-    const int n_out = std::max(nmin, static_cast<int>(std::ceil(r_out * span / m.resolution)));
-    const int n_in = std::max(nmin, static_cast<int>(std::ceil(r_in * span / m.resolution)));
+    int n_out = std::max(nmin, static_cast<int>(std::ceil(r_out * span / m.resolution)));
+    int n_in = std::max(nmin, static_cast<int>(std::ceil(r_in * span / m.resolution)));
+    // Each arc is split until no chord sags below it more than a tenth of the element height
+    // across the shell (sphere_sag_limit, as in 3D's fine_cell_side): a triangle with two nodes
+    // on the inner arc has its centre below that circle once the chord between them sags past
+    // about half the thickness, and Triangle spans a thin shell with such triangles at
+    // mesh.min_angle = 0. A shell thick for its resolution keeps its arcs.
+    const double limit = sphere_sag_limit(m);
+    auto pieces = [&](double r) {
+        return static_cast<int>(std::ceil(span / (2 * std::acos(std::max(-1.0, 1 - limit / r)))));
+    };
+    n_out = std::max(n_out, pieces(r_out));
+    n_in = std::max(n_in, pieces(r_in));
     if (full) {
         for (int k=0; k<n_out; ++k) add_point(r_out, a0 + span * k / n_out);
         for (int k=0; k<n_in; ++k) add_point(r_in, a0 + span * k / n_in);
