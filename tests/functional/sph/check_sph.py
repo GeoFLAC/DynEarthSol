@@ -2080,6 +2080,30 @@ def check_coarse_arcs(tmp):
         expect('coarse arcs, %s: every element centre between the circles' % what, out == 0,
                '%d of %d element centres outside, at r %.7g to %.7g km'
                % (out, len(cr), cr.min() / 1e3, cr.max() / 1e3))
+    # Remeshing option 1 takes a domain for necked through, and stops the run, at a remesh that
+    # finds a top node less than smallest_size^(1/2) * resolution above the bottom. A sector
+    # 115 km thick at 1700 km (170 km) is warned of at the start and stops at its first remesh;
+    # one 20 km thick at 250 km (25 km), 5 degrees wide, is warned of and runs, never remeshing;
+    # at smallest_size 0.004 (107.5 km) the first runs with no warning, as does the 20 km one at
+    # 80 km with smallest_size 0.0625, its thickness that distance exactly.
+    for what, hi, thick, res, smallest, code, warned in (
+            ('sector 115 km thick at 1700 km', 35, 115e3, 1700e3, 0.01, 42, True),
+            ('sector 5 degrees, 20 km thick at 250 km', 5, 20e3, 250e3, 0.01, 0, True),
+            ('sector 115 km thick at 1700 km', 35, 115e3, 1700e3, 0.004, 0, False),
+            ('sector 5 degrees, 20 km thick at 80 km', 5, 20e3, 80e3, 0.0625, 0, False)):
+        what = '2D %s on a moving mesh, remeshing option 1, smallest_size %g' % (what, smallest)
+        cfg = case(mesh={'outer_radius': 1e6, 'zlength': thick, 'resolution': res,
+                         'min_angle': 0, 'angle_min': 0, 'angle_max': hi, 'remeshing_option': 1,
+                         'smallest_size': smallest},
+                   control={'has_moving_mesh': 'yes'}, sim={'max_steps': 4})
+        name = 'coarseneck%d_%d' % (hi, smallest * 1000)
+        cfg['sim']['modelname'] = name
+        r = run_des(exe, tmp / 'coarse', name, cfg, timeout=150, check=False)
+        stopped = 'The model domain has necked through' in r.stdout
+        expect('coarse arcs, %s: %s, %s' % (what, 'warned' if warned else 'no warning',
+                                            'stops at its remesh' if code else 'runs'),
+               r.returncode == code and ('Warning: the shell' in r.stdout) == warned and
+               stopped == bool(code), 'exit %d' % r.returncode)
     if not a.exe3d:
         return
     # A narrow parallel: 70 degrees of longitude between 78 and 80 N on a 1000 km sphere, nodes

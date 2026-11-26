@@ -2679,6 +2679,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "control.surface_process_option diffuses between the two ends of "
                 "the surface, which a full annulus does not have.");
 #endif
+        // Remeshing options 1, 11 and 13 restore the bottom, and stop the run as necked through
+        // at a remesh that finds a top node less than smallest_size^(1/NDIMS) * resolution above
+        // it (remeshing.cxx flatten_bottom): a shell thinner than that is warned of.
+        const int restore = p.mesh.remeshing_option;
+        if (p.control.has_moving_mesh && (restore == 1 || restore == 11 || restore == 13)) {
+            const double neck = std::pow(p.mesh.smallest_size, 1.0 / NDIMS) * p.mesh.resolution;
+            if (p.mesh.zlength < neck)
+                std::cerr << "Warning: the shell, " << p.mesh.zlength << " thick, is thinner than "
+                          << "smallest_size^(1/NDIMS) * resolution, " << neck << ": "
+                          << "mesh.remeshing_option " << restore << " stops the run as necked "
+                          << "through at a remesh that finds a top node less than that above the "
+                          << "bottom. A finer mesh.resolution, a smaller mesh.smallest_size, or "
+                          << "mesh.remeshing_option 0 or 10 avoids that.\n";
+        }
         if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
             p.mesh.meshing_option != 91)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 takes mesh.meshing_option 1, 90 or 91.");
