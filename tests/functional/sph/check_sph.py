@@ -494,9 +494,9 @@ TURNED = ('coordinate', 'coord0', 'velocity', 'force', 'displacement', 'Points',
 
 
 def check_pt(tmp):
-    """PT on spherical meshes. One step of an unloaded elastic full annulus (2D), and of a
-    great-circle chunk with free-slip walls (3D), held at the bottom, compacts under gravity as
-    the analytic shell does. A sector pushed in on n0, its n1 free and supported by the
+    """PT on spherical meshes. One step of an unloaded elastic full annulus (2D, at 25 and 12.5
+    km), and of a great-circle chunk with free-slip walls (3D), held at the bottom, compacts under
+    gravity as the analytic shell does. A sector pushed in on n0, its n1 free and supported by the
     lithostatic pressure at the facets' candidate height, gives the same step when its
     checkpoint is turned by 52.5 degrees. A full annulus whose arcs can both slide turns freely,
     which PT cannot hold: refused."""
@@ -505,6 +505,12 @@ def check_pt(tmp):
     if ran('PT, annulus', run(tmp / 'pt', 'ptann', cfg)):
         expect_compaction('PT, annulus: one step compacts it as plane strain does',
                           Dynearthsol(str(tmp / 'pt' / 'ptann')), 0.1, 1e6, 700e3, 2)
+    # at 12.5 km, 250 elements along half the circle: a damping length of the arc stalls
+    resolution, cfg['mesh']['resolution'] = cfg['mesh']['resolution'], '12500'
+    if ran('PT, annulus at 12.5 km', run(tmp / 'pt', 'ptann125', cfg)):
+        expect_compaction('PT, annulus at 12.5 km: one step compacts it as plane strain does',
+                          Dynearthsol(str(tmp / 'pt' / 'ptann125')), 0.1, 1e6, 700e3, 2)
+    cfg['mesh']['resolution'] = resolution
     cfg['bc'].update(vbc_z0='1', vbc_val_z0='0')
     r = run(tmp / 'pt', 'ptfree', cfg)
     expect('PT, annulus with free-slip arcs: refused', r.returncode == 11 and

@@ -85,8 +85,10 @@ inline double along_surface(const Param &param, ConstArrayAccessor x)
 #endif
 }
 
-// The domain's longest extent: a box's longest side; with geometry_option 1, the larger of the
-// thickness and the longest arc along the top surface, at most half a great circle.
+// PT's damping length. A box's longest side. With geometry_option 1, the larger of the thickness
+// and the longest arc along the top surface (at most half a great circle), but at most three times
+// the thickness: a shell held on a sphere converges fastest near twice its thickness, a sector
+// pushed at a wall near its arc, and a much longer arc stalls accelerated PT on fine meshes.
 inline double domain_length(const Param &param)
 {
     const Mesh &m = param.mesh;
@@ -104,7 +106,7 @@ inline double domain_length(const Param &param)
 #else
     const double arc = m.outer_radius * (m.angle_max - m.angle_min) * DEG2RAD;
 #endif
-    return std::max(std::min(arc, M_PI * m.outer_radius), m.zlength);
+    return std::min(std::max(std::min(arc, M_PI * m.outer_radius), m.zlength), 3 * m.zlength);
 }
 
 // Unit vector against gravity at x.
