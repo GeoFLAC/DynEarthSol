@@ -2049,6 +2049,87 @@ static int arc_pieces(double span)
     return static_cast<int>(std::ceil(span / (2 * M_PI / 3) - 1e-9));
 }
 
+#ifdef THREED
+// A 3D shell's sphere grid comes from the resolution. Where the chords of its cells, diagonals
+// included, would sag below their sphere through more than three quarters of the shell's
+// thickness, the mesh would fold or leave the shell; there the grid is refined until no chord
+// sags more than a tenth of the element height across the shell (zlength over its layers).
+static double centre_angle(const double a[3], const double b[3])
+{
+    const double dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    const double aa = a[0]*a[0] + a[1]*a[1] + a[2]*a[2], bb = b[0]*b[0] + b[1]*b[1] + b[2]*b[2];
+    return std::acos(std::max(-1.0, std::min(1.0, dot / std::sqrt(aa * bb))));
+}
+
+static bool sags_through(const Mesh &m, double diagonal)
+{
+    return m.outer_radius * (1 - std::cos(0.5 * diagonal)) > 0.75 * m.zlength;
+}
+
+// the side of a square cell whose diagonal sags a tenth of the element height across the shell
+static double fine_cell_side(const Mesh &m)
+{
+    const double layers = std::max(1.0, std::ceil(m.zlength / m.resolution));
+    return 2 * std::acos(1 - 0.1 * m.zlength / layers / m.outer_radius) / std::sqrt(2.0);
+}
+
+// The first element that turns against the others or is nearly flat (|6V| below 1e-6 of its
+// longest edge cubed; a tetrahedron TetGen accepts is far from that), or -1.
+static int first_unsound_element(const Variables &var)
+{
+    const array_t &x = *var.coord;
+    int positive = 0;
+    std::vector<double> det(var.nelem);
+    for (int e=0; e<var.nelem; ++e) {
+        const auto c = (*var.connectivity)[e];
+        double v[3][3], longest = 0;
+        for (int k=0; k<3; ++k)
+            for (int d=0; d<3; ++d) v[k][d] = x[c[k+1]][d] - x[c[0]][d];
+        for (int i=0; i<NODES_PER_ELEM; ++i)
+            for (int j=0; j<i; ++j) {
+                double l2 = 0;
+                for (int d=0; d<3; ++d) l2 += (x[c[i]][d] - x[c[j]][d]) * (x[c[i]][d] - x[c[j]][d]);
+                longest = std::max(longest, l2);
+            }
+        det[e] = v[0][0] * (v[1][1]*v[2][2] - v[1][2]*v[2][1]) - v[0][1] * (v[1][0]*v[2][2] - v[1][2]*v[2][0]) +
+                 v[0][2] * (v[1][0]*v[2][1] - v[1][1]*v[2][0]);
+        if (std::fabs(det[e]) < 1e-6 * longest * std::sqrt(longest)) return e;
+        positive += det[e] > 0;
+    }
+    if (positive == 0 || positive == var.nelem) return -1;
+    for (int e=0; e<var.nelem; ++e)
+        if ((det[e] > 0) != (2 * positive > var.nelem)) return e;
+    return -1;
+}
+
+static void discard_mesh(Variables &var)
+{
+    delete var.coord; delete var.connectivity; delete var.segment; delete var.segflag;
+    delete var.regattr;
+    var.coord = nullptr; var.connectivity = nullptr; var.segment = nullptr; var.segflag = nullptr;
+    var.regattr = nullptr;
+}
+
+// After the last grid: stop at a fold (check_mesh_tangle reports it) or a flat element.
+static void require_sound_mesh(const Variables &var)
+{
+    const int e = first_unsound_element(var);
+    if (e >= 0)
+        std::cerr << "Error: the initial spherical mesh has a folded or flat element on every grid "
+                  << "tried; use a finer mesh.resolution, or mesh.max_ratio > 0 for TetGen to "
+                  << "improve its elements.\n";
+    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
+    // another unless one does, so the fold test alone (no segments) suffices.
+    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
+                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+    if (e >= 0) {
+        std::cerr << "Error: element #" << e << " is flat: |6V| is below 1e-6 of its longest edge "
+                  << "cubed.\n";
+        die(EXIT_MESH_QUALITY);
+    }
+}
+#endif
+
 
 #ifndef THREED
 // mesh.geometry_option 1, meshing_option 1 (2D): the annulus centred at the origin of the
@@ -2137,79 +2218,94 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
     const Mesh &m = param.mesh;
     const double r_out = m.outer_radius;
     const double r_in = m.outer_radius - m.zlength;
-    const int n = std::max(1, static_cast<int>(std::ceil(0.5 * M_PI * r_out / m.resolution)));
+    int n = std::max(1, static_cast<int>(std::ceil(0.5 * M_PI * r_out / m.resolution)));
+    auto t = [&n](int i) { return std::tan(0.25 * M_PI * (2.0 * i / n - 1)); };
+    double widest = 0;   // the widest diagonal of a cell on a face
+    for (int i=0; i<n; ++i)
+        for (int j=0; j<n; ++j) {
+            const double a[3] = {t(i), t(j), 1}, b[3] = {t(i+1), t(j+1), 1};
+            const double c[3] = {t(i+1), t(j), 1}, d[3] = {t(i), t(j+1), 1};
+            widest = std::max({widest, centre_angle(a, b), centre_angle(c, d)});
+        }
+    if (sags_through(m, widest))
+        n = std::max(n, static_cast<int>(std::ceil(0.5 * M_PI / fine_cell_side(m))));
 
-    // One direction per point (a, b, c) of the cube's surface lattice, [0, n]^3: a point on an
-    // edge or a corner is shared by the faces that meet there.
-    std::map<std::array<int,3>, int> id;
-    std::vector<double> dirs;
-    auto t = [n](int i) { return std::tan(0.25 * M_PI * (2.0 * i / n - 1)); };
-    auto node = [&](const std::array<int,3> &p) {
-        auto it = id.find(p);
-        if (it != id.end()) return it->second;
-        const double v[3] = {t(p[0]), t(p[1]), t(p[2])};
-        const double len = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
-        const int k = static_cast<int>(dirs.size()) / 3;
-        for (int d=0; d<3; ++d) dirs.push_back(v[d] / len);
-        id[p] = k;
-        return k;
-    };
-    // the faces' quads: axis k at 0 or n, the other two over the grid
-    std::vector<int> quads;
-    const int di[4] = {0, 1, 1, 0}, dj[4] = {0, 0, 1, 1};
-    for (int k=0; k<3; ++k)
-        for (int side : {0, n})
-            for (int i=0; i<n; ++i)
-                for (int j=0; j<n; ++j)
-                    for (int q=0; q<4; ++q) {
-                        std::array<int,3> p;
-                        p[k] = side;
-                        p[(k + 1) % 3] = i + di[q];
-                        p[(k + 2) % 3] = j + dj[q];
-                        quads.push_back(node(p));
-                    }
+    // A coarse grid can leave TetGen a point on a facet that the projection onto the sphere
+    // pushes through its elements, or a flat element between two radial lines; another grid
+    // meshes differently, so a finer one is tried, six times at most.
+    for (int attempt = 0; ; ++attempt) {
+        // One direction per point (a, b, c) of the cube's surface lattice, [0, n]^3: a point on an
+        // edge or a corner is shared by the faces that meet there.
+        std::map<std::array<int,3>, int> id;
+        std::vector<double> dirs;
+        auto node = [&](const std::array<int,3> &p) {
+            auto it = id.find(p);
+            if (it != id.end()) return it->second;
+            const double v[3] = {t(p[0]), t(p[1]), t(p[2])};
+            const double len = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+            const int k = static_cast<int>(dirs.size()) / 3;
+            for (int d=0; d<3; ++d) dirs.push_back(v[d] / len);
+            id[p] = k;
+            return k;
+        };
+        // the faces' quads: axis k at 0 or n, the other two over the grid
+        std::vector<int> quads;
+        const int di[4] = {0, 1, 1, 0}, dj[4] = {0, 0, 1, 1};
+        for (int k=0; k<3; ++k)
+            for (int side : {0, n})
+                for (int i=0; i<n; ++i)
+                    for (int j=0; j<n; ++j)
+                        for (int q=0; q<4; ++q) {
+                            std::array<int,3> p;
+                            p[k] = side;
+                            p[(k + 1) % 3] = i + di[q];
+                            p[(k + 2) % 3] = j + dj[q];
+                            quads.push_back(node(p));
+                        }
 
-    // the outer sphere's points, then the inner one's; each quad two triangles on each sphere
-    const int np = static_cast<int>(dirs.size()) / 3;
-    std::vector<double> points(2 * dirs.size());
-    for (std::size_t i=0; i<dirs.size(); ++i) {
-        points[i] = r_out * dirs[i];
-        points[dirs.size() + i] = r_in * dirs[i];
-    }
-    std::vector<int> segments, segflags;
-    for (int sphere=0; sphere<2; ++sphere)
-        for (std::size_t q=0; q<quads.size(); q+=4) {
-            const int off = sphere ? np : 0;
-            const int tri[2][3] = {{quads[q], quads[q+1], quads[q+2]}, {quads[q], quads[q+2], quads[q+3]}};
-            for (const auto &tr : tri) {
-                for (int v : tr) segments.push_back(v + off);
-                segflags.push_back(sphere ? BOUNDZ0 : BOUNDZ1);
+        // the outer sphere's points, then the inner one's; each quad two triangles on each sphere
+        const int np = static_cast<int>(dirs.size()) / 3;
+        std::vector<double> points(2 * dirs.size());
+        for (std::size_t i=0; i<dirs.size(); ++i) {
+            points[i] = r_out * dirs[i];
+            points[dirs.size() + i] = r_in * dirs[i];
+        }
+        std::vector<int> segments, segflags;
+        for (int sphere=0; sphere<2; ++sphere)
+            for (std::size_t q=0; q<quads.size(); q+=4) {
+                const int off = sphere ? np : 0;
+                const int tri[2][3] = {{quads[q], quads[q+1], quads[q+2]}, {quads[q], quads[q+2], quads[q+3]}};
+                for (const auto &tr : tri) {
+                    for (int v : tr) segments.push_back(v + off);
+                    segflags.push_back(sphere ? BOUNDZ0 : BOUNDZ1);
+                }
             }
+
+        // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
+        const int attr_ndata = NDIMS+2;
+        const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
+        std::vector<double> regattr(nregions * attr_ndata);
+        for (int i = 0; i < nregions; i++) {
+            regattr[i * attr_ndata + 2] = r_out - 0.5 * m.zlength;
+            regattr[i * attr_ndata + 4] = -1;
         }
 
-    // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
-    const int attr_ndata = NDIMS+2;
-    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
-    std::vector<double> regattr(nregions * attr_ndata);
-    for (int i = 0; i < nregions; i++) {
-        regattr[i * attr_ndata + 2] = r_out - 0.5 * m.zlength;
-        regattr[i * attr_ndata + 4] = -1;
+        const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
+        points_to_mesh(param, var, 2 * np, points.data(), static_cast<int>(segflags.size()),
+                       segments.data(), segflags.data(), nregions, regattr.data(), elem_size, 3);
+        put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
+        if (attempt == 6 || first_unsound_element(var) < 0) break;
+        discard_mesh(var);
+        n += std::max(1, n / 4);
     }
-
-    const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
-    points_to_mesh(param, var, 2 * np, points.data(), static_cast<int>(segflags.size()),
-                   segments.data(), segflags.data(), nregions, regattr.data(), elem_size, 3);
-    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
-    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
-    // another unless one does, so the fold test alone (no segments) suffices.
-    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
-                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+    require_sound_mesh(var);
 }
 
 // mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk whose surface is the
 // boundary of a longitude x latitude x radius grid, nodes about mesh.resolution apart along its
-// widest parallel. The outer sphere is BOUNDZ1, the inner BOUNDZ0, the longitude walls n0 and
-// n1 and the latitude walls (cones) BOUNDY0 and BOUNDY1. With mesh.chunk_option 1 the grid is in
+// widest parallel, closer where the spheres' chords would sag through the shell or a latitude
+// wall would bow too far between them. The outer sphere is BOUNDZ1, the inner BOUNDZ0, the
+// longitude walls n0 and n1 and the latitude walls (cones) BOUNDY0 and BOUNDY1. With mesh.chunk_option 1 the grid is in
 // angles a, b along the axes x, y at its centre c (points c + tan(a) x + tan(b) y): n0 to n3.
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
@@ -2230,94 +2326,141 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const double ha = 0.5 * m.xlength / r_out, hb = 0.5 * m.ylength / r_out;
     double cen[3], ax[3], ay[3];
     chunk_frame(m, cen, ax, ay);
-    const int nlon = std::max(arc_pieces(great ? 2 * ha : dlon),
-                              static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
-                                                         r_out * cos_max * dlon / m.resolution)));
-    const int nlat = std::max(arc_pieces(great ? 2 * hb : dlat),
-                              static_cast<int>(std::ceil(great ? m.ylength / m.resolution :
-                                                         r_out * dlat / m.resolution)));
+    int nlat = std::max(arc_pieces(great ? 2 * hb : dlat),
+                        static_cast<int>(std::ceil(great ? m.ylength / m.resolution :
+                                                   r_out * dlat / m.resolution)));
+    int nlon = std::max(arc_pieces(great ? 2 * ha : dlon),
+                        static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
+                                                   r_out * cos_max * dlon / m.resolution)));
+    // the direction of grid node (i, j) of an nx x ny grid
+    auto direction = [&](int i, int j, int nx, int ny, double v[3]) {
+        if (great) {
+            const double ta = std::tan(-ha + 2 * ha * i / nx), tb = std::tan(-hb + 2 * hb * j / ny);
+            for (int d=0; d<3; ++d) v[d] = cen[d] + ta * ax[d] + tb * ay[d];
+            return;
+        }
+        const double lon = lon0 + dlon * i / nx, lat = lat0 + dlat * j / ny;
+        v[0] = std::cos(lat) * std::cos(lon);
+        v[1] = std::cos(lat) * std::sin(lon);
+        v[2] = std::sin(lat);
+    };
+    double widest = 0;   // the widest diagonal of a grid cell
+    for (int i=0; i<(great ? nlon : 1); ++i)   // a lon/lat chunk's cells along a parallel are alike
+        for (int j=0; j<nlat; ++j) {
+            double a[3], b[3], c[3], d[3];
+            direction(i, j, nlon, nlat, a);
+            direction(i + 1, j + 1, nlon, nlat, b);
+            direction(i + 1, j, nlon, nlat, c);
+            direction(i, j + 1, nlon, nlat, d);
+            widest = std::max({widest, centre_angle(a, b), centre_angle(c, d)});
+        }
+    if (sags_through(m, widest)) {
+        // along the widest parallel, the side between longitude nodes is the great-circle one
+        const double side = fine_cell_side(m);
+        const double lon_side = great ? side : 2 * std::asin(std::min(1.0, std::sin(0.5 * side) / cos_max));
+        nlat = std::max(nlat, static_cast<int>(std::ceil((great ? 2 * hb : dlat) / side)));
+        nlon = std::max(nlon, static_cast<int>(std::ceil((great ? 2 * ha : dlon) / lon_side)));
+    }
+    // A latitude wall, a cone, runs between longitude nodes as chords, which bow toward the pole;
+    // on a narrow parallel at a coarse resolution a wall could bow past the other one. Cut the
+    // longitudes finer until no wall bows by more than a tenth of a latitude spacing.
+    if (!great) {
+        auto bow = [&](int n) {
+            double most = 0;
+            for (double lat : {lat0, lat0 + dlat})
+                most = std::max(most, std::atan(std::tan(std::fabs(lat)) / std::cos(0.5 * dlon / n)) -
+                                      std::fabs(lat));
+            return most;
+        };
+        while (bow(nlon) > 0.1 * dlat / nlat) ++nlon;
+    }
     const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
     const uint flag_j0 = great ? BOUNDN2 : BOUNDY0, flag_j1 = great ? BOUNDN3 : BOUNDY1;
 
-    // Number the grid nodes on the chunk's surface only.
-    auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
-    std::vector<int> id((nlon + 1) * (nlat + 1) * (nr + 1), -1);
-    std::vector<double> points;
-    for (int k=0; k<=nr; ++k)
-        for (int j=0; j<=nlat; ++j)
-            for (int i=0; i<=nlon; ++i) {
-                if (i != 0 && i != nlon && j != 0 && j != nlat && k != 0 && k != nr) continue;
-                const double r = r_in + m.zlength * k / nr;
-                id[grid(i, j, k)] = static_cast<int>(points.size()) / NDIMS;
-                if (great) {
-                    const double ta = std::tan(-ha + 2 * ha * i / nlon);
-                    const double tb = std::tan(-hb + 2 * hb * j / nlat);
-                    double v[3], v2 = 0;
-                    for (int d=0; d<3; ++d) {
-                        v[d] = cen[d] + ta * ax[d] + tb * ay[d];
-                        v2 += v[d] * v[d];
+    // As for the full shell, a grid whose mesh comes out with a fold or a flat element after the
+    // projection is replaced by a finer one, six times at most.
+    for (int attempt = 0; ; ++attempt) {
+        // Number the grid nodes on the chunk's surface only.
+        auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
+        std::vector<int> id((nlon + 1) * (nlat + 1) * (nr + 1), -1);
+        std::vector<double> points;
+        for (int k=0; k<=nr; ++k)
+            for (int j=0; j<=nlat; ++j)
+                for (int i=0; i<=nlon; ++i) {
+                    if (i != 0 && i != nlon && j != 0 && j != nlat && k != 0 && k != nr) continue;
+                    const double r = r_in + m.zlength * k / nr;
+                    id[grid(i, j, k)] = static_cast<int>(points.size()) / NDIMS;
+                    if (great) {
+                        const double ta = std::tan(-ha + 2 * ha * i / nlon);
+                        const double tb = std::tan(-hb + 2 * hb * j / nlat);
+                        double v[3], v2 = 0;
+                        for (int d=0; d<3; ++d) {
+                            v[d] = cen[d] + ta * ax[d] + tb * ay[d];
+                            v2 += v[d] * v[d];
+                        }
+                        for (int d=0; d<3; ++d) points.push_back(r * v[d] / std::sqrt(v2));
+                        continue;
                     }
-                    for (int d=0; d<3; ++d) points.push_back(r * v[d] / std::sqrt(v2));
-                    continue;
+                    const double lon = lon0 + dlon * i / nlon;
+                    const double lat = lat0 + dlat * j / nlat;
+                    points.push_back(r * std::cos(lat) * std::cos(lon));
+                    points.push_back(r * std::cos(lat) * std::sin(lon));
+                    points.push_back(r * std::sin(lat));
                 }
-                const double lon = lon0 + dlon * i / nlon;
-                const double lat = lat0 + dlat * j / nlat;
-                points.push_back(r * std::cos(lat) * std::cos(lon));
-                points.push_back(r * std::cos(lat) * std::sin(lon));
-                points.push_back(r * std::sin(lat));
+
+        std::vector<int> segments, segflags;
+        // the two triangles of the quad a-b-c-d, in order around it
+        auto quad = [&](int a, int b, int c, int d, int flag) {
+            const int tri[2][3] = {{a, b, c}, {a, c, d}};
+            for (const auto &t : tri) {
+                segments.insert(segments.end(), t, t + 3);
+                segflags.push_back(flag);
             }
+        };
+        for (int j=0; j<nlat; ++j)
+            for (int i=0; i<nlon; ++i) {
+                quad(id[grid(i,j,nr)], id[grid(i+1,j,nr)], id[grid(i+1,j+1,nr)], id[grid(i,j+1,nr)], BOUNDZ1);
+                quad(id[grid(i,j,0)], id[grid(i+1,j,0)], id[grid(i+1,j+1,0)], id[grid(i,j+1,0)], BOUNDZ0);
+            }
+        for (int k=0; k<nr; ++k) {
+            for (int j=0; j<nlat; ++j) {
+                quad(id[grid(0,j,k)], id[grid(0,j+1,k)], id[grid(0,j+1,k+1)], id[grid(0,j,k+1)], BOUNDN0);
+                quad(id[grid(nlon,j,k)], id[grid(nlon,j+1,k)], id[grid(nlon,j+1,k+1)], id[grid(nlon,j,k+1)], BOUNDN1);
+            }
+            for (int i=0; i<nlon; ++i) {
+                quad(id[grid(i,0,k)], id[grid(i+1,0,k)], id[grid(i+1,0,k+1)], id[grid(i,0,k+1)], flag_j0);
+                quad(id[grid(i,nlat,k)], id[grid(i+1,nlat,k)], id[grid(i+1,nlat,k+1)], id[grid(i,nlat,k+1)], flag_j1);
+            }
+        }
 
-    std::vector<int> segments, segflags;
-    // the two triangles of the quad a-b-c-d, in order around it
-    auto quad = [&](int a, int b, int c, int d, int flag) {
-        const int tri[2][3] = {{a, b, c}, {a, c, d}};
-        for (const auto &t : tri) {
-            segments.insert(segments.end(), t, t + 3);
-            segflags.push_back(flag);
+        // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
+        const int attr_ndata = NDIMS+2;
+        const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
+        std::vector<double> regattr(nregions * attr_ndata);
+        const double r_mid = r_out - 0.5 * m.zlength;
+        const double lon_mid = lon0 + 0.5 * dlon, lat_mid = lat0 + 0.5 * dlat;
+        const double mid[3] = {great ? cen[0] : std::cos(lat_mid) * std::cos(lon_mid),
+                               great ? cen[1] : std::cos(lat_mid) * std::sin(lon_mid),
+                               great ? cen[2] : std::sin(lat_mid)};
+        for (int i = 0; i < nregions; i++) {
+            regattr[i * attr_ndata] = r_mid * mid[0];
+            regattr[i * attr_ndata + 1] = r_mid * mid[1];
+            regattr[i * attr_ndata + 2] = r_mid * mid[2];
+            regattr[i * attr_ndata + 3] = 0;
+            regattr[i * attr_ndata + 4] = -1;
         }
-    };
-    for (int j=0; j<nlat; ++j)
-        for (int i=0; i<nlon; ++i) {
-            quad(id[grid(i,j,nr)], id[grid(i+1,j,nr)], id[grid(i+1,j+1,nr)], id[grid(i,j+1,nr)], BOUNDZ1);
-            quad(id[grid(i,j,0)], id[grid(i+1,j,0)], id[grid(i+1,j+1,0)], id[grid(i,j+1,0)], BOUNDZ0);
-        }
-    for (int k=0; k<nr; ++k) {
-        for (int j=0; j<nlat; ++j) {
-            quad(id[grid(0,j,k)], id[grid(0,j+1,k)], id[grid(0,j+1,k+1)], id[grid(0,j,k+1)], BOUNDN0);
-            quad(id[grid(nlon,j,k)], id[grid(nlon,j+1,k)], id[grid(nlon,j+1,k+1)], id[grid(nlon,j,k+1)], BOUNDN1);
-        }
-        for (int i=0; i<nlon; ++i) {
-            quad(id[grid(i,0,k)], id[grid(i+1,0,k)], id[grid(i+1,0,k+1)], id[grid(i,0,k+1)], flag_j0);
-            quad(id[grid(i,nlat,k)], id[grid(i+1,nlat,k)], id[grid(i+1,nlat,k+1)], id[grid(i,nlat,k+1)], flag_j1);
-        }
+
+        const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
+        points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
+                       static_cast<int>(segflags.size()), segments.data(), segflags.data(),
+                       nregions, regattr.data(), elem_size, 3);
+        put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
+        if (attempt == 6 || first_unsound_element(var) < 0) break;
+        discard_mesh(var);
+        nlon += std::max(1, nlon / 4);
+        nlat += std::max(1, nlat / 4);
     }
-
-    // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
-    const int attr_ndata = NDIMS+2;
-    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
-    std::vector<double> regattr(nregions * attr_ndata);
-    const double r_mid = r_out - 0.5 * m.zlength;
-    const double lon_mid = lon0 + 0.5 * dlon, lat_mid = lat0 + 0.5 * dlat;
-    const double mid[3] = {great ? cen[0] : std::cos(lat_mid) * std::cos(lon_mid),
-                           great ? cen[1] : std::cos(lat_mid) * std::sin(lon_mid),
-                           great ? cen[2] : std::sin(lat_mid)};
-    for (int i = 0; i < nregions; i++) {
-        regattr[i * attr_ndata] = r_mid * mid[0];
-        regattr[i * attr_ndata + 1] = r_mid * mid[1];
-        regattr[i * attr_ndata + 2] = r_mid * mid[2];
-        regattr[i * attr_ndata + 3] = 0;
-        regattr[i * attr_ndata + 4] = -1;
-    }
-
-    const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
-    points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
-                   static_cast<int>(segflags.size()), segments.data(), segflags.data(),
-                   nregions, regattr.data(), elem_size, 3);
-    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
-    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
-    // another unless one does, so the fold test alone (no segments) suffices.
-    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
-                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+    require_sound_mesh(var);
 }
 #endif
 

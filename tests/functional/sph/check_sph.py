@@ -2004,6 +2004,86 @@ def check_coarse_arcs(tmp):
         expect('coarse arcs, %s at 5000 km: every element inside it' % what, out == 0,
                '%d of %d element centres outside, at %.4g to %.4g degrees'
                % (out, len(ang), ang.min(), ang.max()))
+    if not a.exe3d:
+        return
+    # A narrow parallel: 70 degrees of longitude between 78 and 80 N on a 1000 km sphere, nodes
+    # 300 km apart. The latitude walls bow toward the pole between longitude nodes, each by at
+    # most a tenth of a latitude spacing: every element stays between them and the volume
+    # within 10% of the chunk's.
+    lat0, lat1, ro, ri = 78, 80, 1e6, 600e3
+    mesh = {'chunk_option': 0, 'outer_radius': ro, 'zlength': ro - ri, 'lon_min': 0, 'lon_max': 70,
+            'lat_min': lat0, 'lat_max': lat1, 'resolution': 300e3}
+    cfg = case(mesh=mesh, bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0})
+    cfg['sim']['modelname'] = 'coarsenorth'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsenorth', cfg, timeout=150, check=False)
+    if ran('coarse arcs, lon/lat chunk at 78-80 N, 300 km', r):
+        d = Dynearthsol(str(tmp / 'coarse' / 'coarsenorth'))
+        p = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
+        c = p.mean(axis=1)
+        lat = np.degrees(np.arcsin(c[:, 2] / np.linalg.norm(c, axis=1)))
+        out = np.count_nonzero((lat < lat0) | (lat > lat1))
+        volume = np.abs(np.linalg.det(p[:, 1:] - p[:, :1])).sum() / 6
+        exact = (ro**3 - ri**3) / 3 * math.radians(70) * (math.sin(math.radians(lat1)) -
+                                                          math.sin(math.radians(lat0)))
+        expect('coarse arcs, lon/lat chunk at 78-80 N, 300 km: every element between its latitude '
+               'walls, the volume within 10%', out == 0 and abs(volume / exact - 1) < 0.1,
+               '%d of %d element centres outside, at %.4g to %.4g N; volume %+.2f%%'
+               % (out, len(lat), lat.min(), lat.max(), 100 * (volume / exact - 1)))
+    # A thin shell: 5 km thick, 120 degrees of longitude between 20 and 22 N on a 1000 km sphere,
+    # nodes 300 km apart. The spheres' chords sag toward the centre between nodes, each by at
+    # most a tenth of the element height across the shell: the mesh does not fold, every element
+    # stays between the spheres and the walls, and the volume within 10% of the chunk's.
+    lat0, lat1, ri = 20, 22, ro - 5e3
+    mesh = dict(mesh, zlength=ro - ri, lon_max=120, lat_min=lat0, lat_max=lat1)
+    cfg = case(mesh=mesh, bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0})
+    cfg['sim']['modelname'] = 'coarsethin'
+    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsethin', cfg, timeout=600, check=False)
+    if ran('coarse arcs, lon/lat chunk 5 km thick, 300 km', r):
+        d = Dynearthsol(str(tmp / 'coarse' / 'coarsethin'))
+        p = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
+        c = p.mean(axis=1)
+        r = np.linalg.norm(c, axis=1)
+        lat = np.degrees(np.arcsin(c[:, 2] / r))
+        out = np.count_nonzero((lat < lat0) | (lat > lat1) | (r < ri) | (r > ro))
+        volume = np.abs(np.linalg.det(p[:, 1:] - p[:, :1])).sum() / 6
+        exact = (ro**3 - ri**3) / 3 * math.radians(120) * (math.sin(math.radians(lat1)) -
+                                                           math.sin(math.radians(lat0)))
+        expect('coarse arcs, lon/lat chunk 5 km thick, 300 km: every element between its spheres '
+               'and walls, the volume within 10%', out == 0 and abs(volume / exact - 1) < 0.1,
+               '%d of %d element centres outside, at r %.4g to %.4g km; volume %+.2f%%'
+               % (out, len(lat), r.min() / 1e3, r.max() / 1e3, 100 * (volume / exact - 1)))
+    # Full shells, and a thin great-circle chunk, meshed far more coarsely than they are thick.
+    # TetGen can leave a point on a facet that the projection onto the spheres pushes through
+    # its elements, or a flat element between two radial lines, which collapses the automatic
+    # time step: the mesh is checked and, if need be, made again on a finer grid, the last one
+    # too. Every element between the spheres, none flat (|6V| under 1e-6 of its longest edge
+    # cubed), the first automatic step not collapsed.
+    great = {'chunk_option': 1, 'xlength': 610865, 'ylength': 610865}
+    for thick, res, extra in ((800e3, 1700e3, {}), (250e3, 800e3, {'max_ratio': 0}),
+                              (750e3, 800e3, {}), (125e3, 800e3, {}),
+                              (275e3, 550e3, {'max_ratio': 0}), (15e3, 300e3, great)):
+        what = '%s %g km thick at %d km%s' % ('great-circle chunk' if extra is great else
+                                              'full shell', thick / 1e3, res / 1e3,
+                                              ', max_ratio 0' if 'max_ratio' in extra else '')
+        cfg = case(mesh=dict({'chunk_option': 2, 'outer_radius': ro, 'zlength': thick,
+                              'resolution': res}, **extra),
+                   bc={'vbc_z0': 3, 'vbc_val_z0': 0}, control={'fixed_dt': 0})
+        cfg['sim']['modelname'] = 'coarseshell'
+        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarseshell', cfg, timeout=600, check=False)
+        if ran('coarse arcs, %s' % what, r):
+            d = Dynearthsol(str(tmp / 'coarse' / 'coarseshell'))
+            p = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
+            r = np.linalg.norm(p.mean(axis=1), axis=1)
+            out = np.count_nonzero((r < ro - thick) | (r > ro))
+            e = p[:, 1:] - p[:, :1]
+            longest = np.max([np.linalg.norm(p[:, i] - p[:, j], axis=1)
+                              for i in range(4) for j in range(i)], axis=0)
+            flat = np.abs(np.linalg.det(e)) / longest ** 3
+            dt = np.loadtxt(tmp / 'coarse' / 'coarseshell.info', ndmin=2)[-1, 3]
+            expect('coarse arcs, %s: every element between its spheres, none flat, the step not '
+                   'collapsed' % what, out == 0 and flat.min() >= 1e-6 and dt > 1,
+                   '%d of %d element centres outside; smallest |6V| / L^3 %.3g; first dt %.3g s'
+                   % (out, len(r), flat.min(), dt))
 
 
 def check_sector_diffusion(tmp):

@@ -19,6 +19,15 @@ In every domain z0 is the inner sphere and z1 the outer one. `meshing_option = 1
 generates the mesh with its top and bottom nodes on their spheres (a shell's spheres are
 cubed spheres, nodes about `resolution` apart on the outer one); 90 and 91 read a `.poly`
 file in the same centred coordinates, and a full shell's `.poly` keeps its central cavity.
+In 3D the nodes come closer than `resolution` where a coarse mesh would misshape a thin or
+narrow domain. Where the chords of the spheres' grid cells, diagonals included, would sag
+through more than three quarters of the shell's thickness, the grid is refined until none sags
+by more than a tenth of the element height across the shell (a 5 km shell on a 1000 km sphere
+gets nodes about 45 km apart at any coarser `resolution`); and no latitude wall of a
+longitude-latitude chunk bows toward the pole by more than a tenth of a latitude spacing. A
+mesh that still has a folded or nearly flat element once its nodes are on the spheres is made
+again on a finer grid, up to six times; after that the run stops and asks for a finer
+`resolution` or `max_ratio > 0`.
 
 ## Boundary conditions
 
