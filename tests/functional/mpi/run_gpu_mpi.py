@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import tempfile
+import time
 
 from run_mpi import SPHERICAL, configure, configure_spherical, execute, metrics
 
@@ -56,6 +58,126 @@ def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='re
                 floating_differences=differences,rtol=rtol)
 
 
+# A kernel launch record of the OpenACC launch log: the marker and its fields, so that two records,
+# or a record and other output, written into one line are told apart. A source path may hold
+# spaces: it runs to the next field, function= or line=, within its record.
+TRACE=re.compile(r'launch CUDA kernel(?:\s+file=(?P<file>(?:(?!launch CUDA kernel).)+?)(?=\s+(?:function|line)=))?'
+                 r'(?P<fields>(?:\s+(?:function=\S+|(?:line|device|threadid|queue|num_gangs|num_workers|'
+                 r'vector_length)=\d+|(?:grid|block)=[\dx]+|shared memory=\d+))+)')
+
+
+class Launches:
+    """The OpenACC launch log (NV_ACC_NOTIFY), a record per kernel launch, runs to gigabytes on a
+    PT case: its records are counted and left out of the run's log but for each device's first
+    force update, other output on their lines kept, and a line at the log's end records the
+    count and those devices."""
+    def __init__(self):self.count=0;self.force=set()
+    def __call__(self,line):
+        if 'launch CUDA kernel' not in line:return line
+        kept,other,end=[],[],0
+        for m in TRACE.finditer(line):
+            other.append(line[end:m.start()]);end=m.end();self.count+=1
+            # its fields after the path, which may hold spaces or 'device=' too
+            fields=dict(token.split('=',1) for token in m.group('fields').split() if '=' in token)
+            device=fields.get('device','')
+            if 'update_force' in fields.get('function','') and device.isdigit() and int(device) not in self.force:
+                self.force.add(int(device));kept.append(m.group(0)+'\n')
+        other.append(line[end:])
+        rest=''.join(other).strip()
+        return ''.join(kept)+(rest+'\n' if rest else '')
+    def summary(self):
+        return '[trace] launch CUDA kernel lines={} update_force devices={}\n'.format(
+            self.count,','.join(str(d) for d in sorted(self.force)))
+
+
+def execute_traced(command,folder,env,timeout):
+    """execute with the launch trace left out of run.log (Launches) and its summary at the log's
+    end, also when the command fails or runs out of time."""
+    trace=Launches()
+    try:log,wall=execute(command,folder,env,timeout=timeout,sift=trace)
+    finally:
+        with (folder/'run.log').open('a') as stream:stream.write(trace.summary())
+    return log+trace.summary(),wall
+
+
+def check_log_filter(folder,env):
+    """The trace filter keeps each record's own device and the output beside it, a failed run's
+    log its exit and summary; the time limit holds for a command that closes its output and runs
+    on, or leaves a detached process holding it, and leaves nothing of the command running; the
+    wait keeps no core busy and reaps the command for a process waiting on that; an error in the
+    filter fails the run."""
+    t=Launches()
+    kept=(t('launch CUDA kernel function=update_force_x device=0 launch CUDA kernel function=other device=1\n')+
+          t('launch CUDA kernel function=other device=0 Error: mesh quality\n')+
+          t('launch CUDA kernel  file=/device=1/a.cxx function=_Z12update_force line=1 device=0 threadid=1 queue=0 num_gangs=2 '
+            'num_workers=1 vector_length=128 grid=2 block=128 shared memory=2048\n')+
+          t('launch CUDA kernel  file=/a b/device=0 c.cxx function=_Z12update_force line=1 device=2 threadid=1 num_gangs=2 '
+            'num_workers=1 vector_length=128 grid=2 block=128\n'))
+    if (t.count!=5 or t.force!={0,2} or
+        kept!='launch CUDA kernel function=update_force_x device=0\nError: mesh quality\n'
+              'launch CUDA kernel  file=/a b/device=0 c.cxx function=_Z12update_force line=1 device=2 threadid=1 '
+              'num_gangs=2 num_workers=1 vector_length=128 grid=2 block=128\n'):
+        raise RuntimeError('Launch trace filter: {} records, devices {}, kept {!r}'.format(t.count,sorted(t.force),kept))
+    folder=folder.resolve();folder.mkdir();failed=folder/'failed';failed.mkdir()
+    child=("print('launch CUDA kernel file=/a.cxx function=_Z12update_force line=1 device=0',flush=True);"
+           "print('launch CUDA kernel file=/a.cxx function=other line=2 device=0',flush=True);"
+           "print('[DES exit 42] mesh quality',flush=True);raise SystemExit(42)")
+    try:execute_traced([sys.executable,'-c',child],failed,env,timeout=60)
+    except RuntimeError:
+        text=(failed/'run.log').read_text()
+        if '[DES exit 42]' not in text or 'lines=2 update_force devices=0' not in text:
+            raise RuntimeError('A failed run\'s log lacks its exit or trace summary: '+text[-300:])
+    else:raise RuntimeError('A command exiting 42 passed')
+    for code in ('import os,time;os.close(1);os.close(2);time.sleep(30)',
+                 'import subprocess,sys;subprocess.Popen([sys.executable,"-c","import time;time.sleep(20)"],'
+                 'start_new_session=True)'):
+        start=time.perf_counter()
+        try:execute([sys.executable,'-c',code],folder,env,timeout=1,sift=Launches())
+        except RuntimeError as error:
+            if 'Timed out' in str(error) and time.perf_counter()-start<10:continue
+            raise
+        raise RuntimeError('A command ran past its time limit: '+code)
+    # after a time-out nothing of the command runs on, a rank that ignores SIGTERM included: it
+    # would leave its mark after the SIGKILL that follows the time-out by 5 s
+    (folder/'ignore.py').write_text('import signal,sys,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+                                    'time.sleep(8)\nopen(sys.argv[1],"w").close()\n')
+    (folder/'launch.py').write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable]+sys.argv[1:])\n'
+                                    'time.sleep(60)\n')
+    mark=folder/'ran-on';start=time.perf_counter()
+    try:execute([sys.executable,str(folder/'launch.py'),str(folder/'ignore.py'),str(mark)],folder,env,timeout=1,sift=Launches())
+    except RuntimeError as error:
+        if 'Timed out' not in str(error):raise
+    else:raise RuntimeError('A command ran past its time limit')
+    time.sleep(max(0.0,9-(time.perf_counter()-start)))
+    if mark.exists():raise RuntimeError('A rank ignoring SIGTERM ran on after the time-out')
+    # waiting for a command that closed its output keeps no core busy
+    cpu=time.process_time()
+    execute([sys.executable,'-c','import os,time;os.close(1);os.close(2);time.sleep(1)'],folder,env,timeout=5,sift=Launches())
+    if time.process_time()-cpu>0.5:raise RuntimeError('Waiting for a command that closed its output kept a core busy')
+    # a process the command started may wait for the command to be reaped before it ends
+    (folder/'after.py').write_text('import os,sys,time\np=int(sys.argv[1])\nwhile True:\n'
+                                   '    try:os.kill(p,0)\n    except ProcessLookupError:break\n'
+                                   '    except PermissionError:pass\n    time.sleep(0.01)\n'
+                                   'print("launcher reaped",flush=True)\n')
+    log,_=execute([sys.executable,'-c','import os,subprocess,sys;subprocess.Popen([sys.executable,sys.argv[1],str(os.getpid())])',
+                   str(folder/'after.py')],folder,env,timeout=10,sift=Launches())
+    if 'launcher reaped' not in log:raise RuntimeError('The command\'s own process was not reaped in time')
+    # an error in the filter fails the run
+    def broken(line):raise ValueError('filter failed')
+    try:execute([sys.executable,'-c','print("diagnostic")'],folder,env,timeout=60,sift=broken)
+    except RuntimeError as error:
+        if 'Filtering the output failed' not in str(error):raise
+    else:raise RuntimeError('A failing log filter passed')
+
+
+def launches(log):
+    """The kernel launches a run's log records (Launches.summary): their count, and the devices
+    that ran the force update."""
+    m=re.search(r'\[trace\] launch CUDA kernel lines=(\d+) update_force devices=([\d,]*)',log)
+    if not m:return 0,set()
+    return int(m.group(1)),{int(d) for d in m.group(2).split(',') if d}
+
+
 def device_records(log,ranks):
     rows=[dict(re.findall(r'(\w+)=(\S+)',line)) for line in
           re.findall(r'\[mpi\]\[device\] (.*)',log)]
@@ -74,8 +196,7 @@ def device_records(log,ranks):
                                        '[mpi][kernel] name=PhysicalPT' in log):
         raise RuntimeError('The complete compact GPU MPI timestep backend was not exercised')
     # Every rank's GPU must run the force update, or that rank fell back to the host.
-    launched={int(device) for device in
-              re.findall(r'launch CUDA kernel .*function=\S*update_force\S* .*device=(\d+)',log)}
+    launched=launches(log)[1]
     idle=sorted({int(row['device']) for row in rows}-launched)
     if idle:raise RuntimeError('No GPU force update on device(s) {}'.format(idle))
     return rows
@@ -114,6 +235,7 @@ def main():
     save()
     env=dict(os.environ,OMP_NUM_THREADS='1',OMP_DYNAMIC='FALSE',OPENBLAS_NUM_THREADS='1')
     env['PYTHONPATH']=str(ROOT)+os.pathsep+env.get('PYTHONPATH','')
+    check_log_filter(work/'log-filter',env);print('launch trace filter and time limit PASS',flush=True)
     def run(name,cfg,executable,ranks=None):
         folder=work/name;folder.mkdir()
         with (folder/'model.cfg').open('w') as stream:cfg.write(stream)
@@ -123,7 +245,7 @@ def main():
         (folder/'command.json').write_text(json.dumps(command,indent=2)+'\n')
         # A PT step on a small mesh is a few thousand short iterations, each launching kernels
         # that the launch log records: on GPUs it takes minutes, not seconds.
-        log,wall=execute(command,folder,settings,timeout=900 if ranks else 180)
+        log,wall=(execute_traced if ranks else execute)(command,folder,settings,timeout=900 if ranks else 180)
         if 'Ending simulation.' not in log:raise RuntimeError('Run did not finish: '+name)
         return folder,log,metrics(log,wall)
     try:
@@ -165,7 +287,7 @@ def main():
                     if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
                     if ranks==1:single=current
                     report['checks'].append(dict(case=label,ranks=ranks,devices=devices,timing=timing,comparisons=checks,
-                                                 kernel_trace_lines=log.count('launch CUDA kernel')))
+                                                 kernel_trace_lines=launches(log)[0]))
                     save();print(label,'ranks',ranks,'full physical outputs/checkpoints PASS',flush=True)
                     if restart_reference:
                         cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(current/'result'),
@@ -233,7 +355,7 @@ def main():
                     if ranks==1:single=current
                     report['checks'].append(dict(case=label,ranks=ranks,devices=device_records(log,ranks),
                                                  timing=timing,comparisons=checks,
-                                                 kernel_trace_lines=log.count('launch CUDA kernel')))
+                                                 kernel_trace_lines=launches(log)[0]))
                     save();print(label,'ranks',ranks,'full physical outputs/checkpoints PASS',flush=True)
                     if restart_reference:
                         restart_from(current,2)

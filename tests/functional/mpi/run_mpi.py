@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -96,20 +97,79 @@ def configure_spherical(name):
         cfg[section].update(values)
     return ndims, cfg
 
-def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180):
+def stop_group(process, grace=5):
+    """SIGTERM to the command's process group, then, after grace seconds, SIGKILL to whatever of
+    it is left: a launcher's ranks too, even if they ignore SIGTERM or outlive the launcher."""
+    # an ended launcher is reaped first: its zombie would still count in the group, and some
+    # systems refuse to signal a group of zombies (EPERM), as if it were gone
+    gone = (ProcessLookupError, PermissionError)
+    process.poll()
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except gone:
+        process.wait()
+        return
+    end = time.perf_counter() + grace
+    while time.perf_counter() < end:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except gone:
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except gone:
+            pass
+    process.wait()
+
+
+def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180,
+            sift=None):
+    """Run command in directory with its output in logname. sift, if given, sees each line of
+    the output and returns what of it the log keeps (to leave out a trace gigabytes long); an
+    error in it fails the run."""
     start = time.perf_counter()
     with (directory / logname).open("w") as log:
-        process = subprocess.Popen(command, cwd=directory, env=env, stdout=log,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen(command, cwd=directory, env=env,
+                                   stdout=subprocess.PIPE if sift else log,
+                                   stderr=subprocess.STDOUT, start_new_session=True,
+                                   text=sift is not None, errors="replace" if sift else None)
+        reader, failure = None, []
+        if sift:
+            def read():
+                try:
+                    for line in process.stdout:
+                        log.write(sift(line))
+                except BaseException as error:   # reported by the caller
+                    failure.append(error)
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
         try:
-            returncode = process.wait(timeout=timeout)
+            if reader:
+                # the command, reaped as soon as it ends (a process it started may wait for
+                # that), and the end of its output, which a process it detached may hold open,
+                # both within the limit
+                while process.poll() is None or reader.is_alive():
+                    if failure:
+                        break
+                    remaining = timeout - (time.perf_counter() - start)
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if reader.is_alive():
+                        reader.join(min(0.05, remaining))
+                    else:   # the output is done: block on the command, not poll it
+                        process.wait(timeout=remaining)
+                if failure:
+                    stop_group(process)
+                    raise RuntimeError(f"Filtering the output failed: {command_text(command)}; "
+                                       f"log: {directory / logname}") from failure[0]
+                returncode = process.returncode
+            else:
+                returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            stop_group(process)
             raise RuntimeError(f"Timed out: {command_text(command)}; log: {directory / logname}")
     elapsed = time.perf_counter() - start
     log = (directory / logname).read_text()
