@@ -22,6 +22,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   great-circle chunk or full shell (`mesh.chunk_option`). On a sphere, code 1 holds the
   radial velocity alone (free slip), and a full annulus or shell that turns freely loses its
   rigid rotation each step. Saves carry each node's `elevation`; see `doc/spherical.md`.
+- `bc.has_bottom_temperature` holds the bottom boundary (z0; the inner arc or
+  sphere of a spherical domain) at `bc.mantle_temperature`, from the first
+  frame on and through remeshing. Off, the default, no heat flows through the
+  bottom, and remeshing options 1, 2, 11 and 13 still set a rebuilt bottom to
+  the initial field's highest temperature.
+- `mesh.mmg_remesh_pin_surface = no` lets conservative MMG remeshing move the
+  top and bottom nodes that lie on no other boundary and coarsen the elements
+  on the top, for flows that crowd nodes along a free-slip sphere; corners on
+  side walls stay pinned. The default `yes` keeps the old behaviour.
 - A side's velocity boundary condition can be given as letters, one per
   component of the side's frame (outward normal, then two tangents): `v` holds
   the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
@@ -286,6 +295,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- `ic.temperature_option = 90` checks its three files. It stops with exit 20 on
+  a file it cannot open, and with exit 12, naming the line, node or element, on
+  a row that does not read as numbers, a node without a temperature, an element
+  with a node out of range, an input node in no element, or an element without
+  area or volume; these used to crash, give NaN, or pass silently (a missing
+  temperature read as 0 K). A clockwise input triangle (2D) no longer gives a
+  node on one of its corners another corner's temperature; counter-clockwise
+  inputs give the same temperatures as before.
+- `Dynearthsol.read_markers` returns the markers' `genesis` from binary saves,
+  as it did from HDF5 ones.
 - A restart no longer stops with "boundary 6 is curved" when an oblique (`n`)
   boundary has bent since the start, as code 1 can at its corners: checkpoints
   carry the boundary normals of the starting mesh, and the restart keeps them.
