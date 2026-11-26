@@ -22,6 +22,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   great-circle chunk or full shell (`mesh.chunk_option`). On a sphere, code 1 holds the
   radial velocity alone (free slip), and a full annulus or shell that turns freely loses its
   rigid rotation each step. Saves carry each node's `elevation`; see `doc/spherical.md`.
+  In 3D, a moving mesh whose `mesh.resolution` or `mesh.smallest_size` would let a remesh
+  draw edges on the spheres sagging past a tenth of an element's height across the shell is
+  refused at the start; a remesh, or MMG's first mesh, stops the run when an edge on a sphere
+  sags past that, or an element centre lies above the top sphere or below the bottom's facets.
 - `bc.has_bottom_temperature` holds the bottom boundary (z0; the inner arc or
   sphere of a spherical domain) at `bc.mantle_temperature`, from the first
   frame on and through remeshing. Off, the default, no heat flows through the
