@@ -1412,7 +1412,7 @@ def check_bottom_temperature(tmp):
 def check_external_temperature(tmp):
     ro, h = 1e6, 300e3
     field = lambda x, z: 1000 + 1e-4 * x + 2e-4 * z
-    # a ring triangulation 1 km past both arcs (its chords sag 0.3 km), counter-clockwise
+    # a ring triangulation 1 km past both arcs (its chords sag 0.3 km)
     nr, nphi = 13, 128
     r = np.linspace(ro - h - 1e3, ro + 1e3, nr)[:, None]
     ang = 2 * np.pi * np.arange(nphi) / nphi
@@ -1423,9 +1423,6 @@ def check_external_temperature(tmp):
             n0, n1 = i * nphi + j, i * nphi + (j + 1) % nphi
             tri += [(n0, n1, n1 + nphi), (n0, n1 + nphi, n0 + nphi)]
     tri = np.array(tri)
-    cw = ((x[tri[:, 1]] - x[tri[:, 0]]) * (z[tri[:, 2]] - z[tri[:, 0]]) -
-          (z[tri[:, 1]] - z[tri[:, 0]]) * (x[tri[:, 2]] - x[tri[:, 0]])) < 0
-    tri[cw] = tri[cw][:, ::-1]
     folder = tmp / 'ext'
     folder.mkdir(parents=True, exist_ok=True)
     xyz = ['%.6f %.6f' % p for p in zip(x, z)]

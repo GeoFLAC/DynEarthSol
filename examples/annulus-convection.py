@@ -30,5 +30,4 @@ with open('annulus-convection.conn', 'w') as f:
     for i in range(nr - 1):
         for j in range(nphi):
             a, b = i * nphi + j, i * nphi + (j + 1) % nphi
-            # counter-clockwise, as the reader expects
             f.write('%d %d %d\n%d %d %d\n' % (a, b + nphi, b, a, a + nphi, b + nphi))
