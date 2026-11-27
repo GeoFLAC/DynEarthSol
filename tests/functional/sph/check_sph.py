@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parents[2]))
-from des_test_utils import read_config, run_des  # noqa: E402
+from des_test_utils import build_ndims, read_config, run_des  # noqa: E402
 from Dynearthsol import Dynearthsol  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
@@ -36,6 +36,11 @@ exe = Path(a.exe).resolve()
 exe3d = Path(a.exe3d).resolve() if a.exe3d else None
 failures = []
 
+# the great-circle chunk (mesh.chunk_option 1) of the 3D checks
+CHUNK = {'outer_radius': 6371e3, 'zlength': 300e3, 'xlength': 1200e3, 'ylength': 800e3,
+         'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+         'chunk_center_lat': 36, 'chunk_azimuth': 30}
+
 
 def expect(what, ok, detail=''):
     print('%s %s%s' % ('PASS' if ok else 'FAIL', what, (': ' + detail) if detail else ''), flush=True)
@@ -45,17 +50,17 @@ def expect(what, ok, detail=''):
 
 def case(**sections):
     """sector.cfg with the given {section: {key: value}} changes."""
-    cfg = read_config(HERE / 'sector.cfg')
+    cfg = read_config(HERE / 'sector.cfg', inline_comment_prefixes=('#', ';'))
     for s, kv in sections.items():
         for k, v in kv.items():
             cfg[s][k] = str(v)
     return cfg
 
 
-def run(folder, name, cfg, program=None, timeout=600, **kw):
+def run(folder, name, cfg, program=None, timeout=600):
     """Runs cfg as model name in folder with program (the 2D build by default)."""
     cfg['sim']['modelname'] = name
-    return run_des(program or exe, folder, name, cfg, timeout=timeout, check=False, **kw)
+    return run_des(program or exe, folder, name, cfg, timeout=timeout, check=False)
 
 
 def ran(what, result):
@@ -246,8 +251,7 @@ def check_elastic(tmp):
     for label in ('radial', 'turned'):
         folder = tmp / ('el-' + label)
         folder.mkdir()
-        for f in (tmp / 'el').glob('seed.*'):
-            shutil.copy2(f, folder / f.name)
+        copy_frame0(tmp / 'el' / 'seed', folder, 'seed')
         with h5py.File(folder / save.name, 'r+') as f:
             x = f['coordinate'][:]
             bottom = (f['bcflag'][:].reshape(-1).astype(int) & 16) != 0
@@ -361,10 +365,7 @@ def check_free_slip(tmp):
     cases = [('sector', exe, {}, {'vbc_z1': 1, 'vbc_val_z1': lift}, {'has_moving_mesh': 'yes'},
               ((16, 'bottom', 0.), (32, 'top', lift)))]
     if exe3d:
-        cases.append(('chunk', exe3d,
-                      {'outer_radius': 6371e3, 'zlength': 300e3, 'xlength': 1200e3,
-                       'ylength': 800e3, 'resolution': 100e3, 'chunk_option': 1,
-                       'chunk_center_lon': 127.5, 'chunk_center_lat': 36, 'chunk_azimuth': 30},
+        cases.append(('chunk', exe3d, CHUNK,
                       {'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0}, {},
                       ((16, 'bottom', 0.),)))
     for label, program, mesh, bc, control, sides in cases:
@@ -582,8 +583,7 @@ def check_pt(tmp):
     for label, angles in (('same', (35, 70)), ('turned', (-17.5, 17.5))):
         folder = tmp / ('pt-' + label)
         folder.mkdir()
-        for f in (tmp / 'pt').glob('ptseed.*'):
-            shutil.copy2(f, folder / f.name)
+        copy_frame0(tmp / 'pt' / 'ptseed', folder, 'ptseed')
         if label == 'turned':
             # every stored vector, the walls' normals and the markers' positions included
             for path in (folder / save.name, folder / 'ptseed.chkpt.000000.vtkhdf'):
@@ -642,15 +642,39 @@ def wide_sector_poly(path, radius, thickness, half=175, tilt=0, turn=0, split=Fa
     write_poly(path, pts, segs, inside)
 
 
+def melt_off(des2vtk, d, frame, depth):
+    """How far 2vtk.py -melt's melting index of each element in frame of the run d is from the
+    index of the element's mean temperature at depth (m below the top, one per element)."""
+    T = d.read_field(frame, 'temperature')[d.read_field(frame, 'connectivity')].mean(axis=1)
+    melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
+    des2vtk.output_melting = True
+    try:
+        _, cell = des2vtk.calculate_derived_data(d, frame)
+    finally:
+        des2vtk.output_melting = False
+    return np.abs(cell['melting'][0] - melt)
+
+
+def convert(folder, args, timeout=120):
+    """Runs 2vtk.py with args in folder: its exit code (None past timeout seconds) and its
+    stderr."""
+    try:
+        r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py')] + args, cwd=folder,
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, ''
+    return r.returncode, r.stderr
+
+
 def check_output(tmp):
     """Every save of a sector (and, with --exe3d, a chunk) carries each node's elevation,
     |x| - outer_radius; 2vtk.py takes the horizon as the initial elevation and the initial
     location as the sector's angle, or the chunk's longitude and latitude (needs scipy)."""
-    runs = [('sector', exe, {}, (35, 70))]
+    runs = [('sector', exe, {})]
     if exe3d:
         runs.append(('chunk', exe3d,
                      {'chunk_option': 1, 'xlength': 600e3, 'ylength': 400e3, 'resolution': 100e3,
-                      'chunk_center_lon': 127.5, 'chunk_center_lat': 36}, None))
+                      'chunk_center_lon': 127.5, 'chunk_center_lat': 36}))
     try:
         import importlib.util
         spec = importlib.util.spec_from_file_location('des2vtk', HERE.parents[2] / '2vtk.py')
@@ -659,7 +683,7 @@ def check_output(tmp):
     except ImportError as e:
         print('SKIP output, 2vtk.py: %s' % e)
         des2vtk = None
-    for label, program, mesh, angles in runs:
+    for label, program, mesh in runs:
         cfg = case(mesh=mesh, bc={'vbc_n2': 1, 'vbc_n3': 1} if program != exe else {})
         name = 'out' + label
         if not ran('output, %s' % label,
@@ -677,28 +701,25 @@ def check_output(tmp):
             continue
         if des2vtk is None:
             continue
-        des2vtk.output_melting = angles is not None   # 2D only; a 3D spherical run is refused
-        point, cell = des2vtk.calculate_derived_data(d, 1)
-        des2vtk.output_melting = False
+        point, _ = des2vtk.calculate_derived_data(d, 1)
         horizon = point['horizon'][0] - d.read_field(0, 'elevation')
-        if angles:
-            loc = point['location_angle'][0]
-            where = loc.min() >= angles[0] - 1e-9 and loc.max() <= angles[1] + 1e-9
-            detail = 'angles %.6g to %.6g degrees' % (loc.min(), loc.max())
+        # each node's initial location, from its coordinates in frame 0: its angle from +z toward
+        # +x (2D), or its longitude and latitude (3D), in degrees
+        x0 = d.read_field(0, 'coordinate')
+        if program == exe:
+            loc = {'location_angle': np.degrees(angle_of(x0))}
         else:
-            lon, lat = point['longitude'][0], point['latitude'][0]
-            where = abs(lon.mean() - 127.5) < 1 and abs(lat.mean() - 36) < 1
-            detail = 'mean longitude %.4g, latitude %.4g degrees' % (lon.mean(), lat.mean())
+            loc = {'longitude': np.degrees(np.arctan2(x0[:, 1], x0[:, 0])),
+                   'latitude': np.degrees(np.arcsin(x0[:, 2] / np.linalg.norm(x0, axis=1)))}
+        where = max(np.abs((point[k][0] - v + 180) % 360 - 180).max() for k, v in loc.items())
         expect('output, %s: 2vtk.py gives the initial elevation as the horizon and the initial '
-               'location' % label, np.abs(horizon).max() < 1e-6 and where,
-               'horizon off by up to %.3g m; %s' % (np.abs(horizon).max(), detail))
-        if angles:
+               'location' % label, np.abs(horizon).max() < 1e-6 and where < 1e-9,
+               'horizon off by up to %.3g m; %s off by up to %.3g degrees'
+               % (np.abs(horizon).max(), ' and '.join(loc), where))
+        if program == exe:
             # -melt: the melting index at each element's depth below the top, R - |x| here
             c = x[d.read_field(1, 'connectivity')].mean(axis=1)
-            depth = 1e6 - np.linalg.norm(c, axis=1)
-            T = d.read_field(1, 'temperature')[d.read_field(1, 'connectivity')].mean(axis=1)
-            melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
-            off = np.abs(cell['melting'][0] - melt).max()
+            off = melt_off(des2vtk, d, 1, 1e6 - np.linalg.norm(c, axis=1)).max()
             expect('output, sector: 2vtk.py -melt takes the depth along the radius', off < 1e-6,
                    'melting index off by up to %.3g' % off)
             # and below a top with relief in a sector of 350 degrees whose top nodes crowd on
@@ -736,12 +757,7 @@ def check_output(tmp):
                 s_c[(s_c < np.pi / 6) & (side(c) != side(inside))] += 2 * np.pi
                 depth = np.interp(s_c, from_n0(xw[top])[order], ew[top][order]) - \
                     (np.linalg.norm(c, axis=1) - 1e6)
-                T = w.read_field(1, 'temperature')[cw].mean(axis=1)
-                melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
-                des2vtk.output_melting = True
-                _, cell = des2vtk.calculate_derived_data(w, 1)
-                des2vtk.output_melting = False
-                off = np.abs(cell['melting'][0] - melt)
+                off = melt_off(des2vtk, w, 1, depth)
                 expect('output, %s: 2vtk.py -melt follows its top along the arc' % what,
                        off.max() < 1e-6, '%d of %d elements off by more than 1e-6, up to %.3g'
                        % ((off > 1e-6).sum(), len(off), off.max()))
@@ -757,33 +773,17 @@ def check_output(tmp):
                        '%d nodes, %d of %d top edges, %d ends'
                        % (len(xb), len(edges), top.sum() - 1, len(ends)))
                 c = xb[cb].mean(axis=1)
-                depth = 1e6 - np.linalg.norm(c, axis=1)
-                T = b.read_field(0, 'temperature')[cb].mean(axis=1)
-                melt = (T - 273 + depth * 3e-4) - (1120 + 680 / 7e9 * depth * 9.8 * 2900)
-                des2vtk.output_melting = True
-                _, cell = des2vtk.calculate_derived_data(b, 0)
-                des2vtk.output_melting = False
-                off = np.abs(cell['melting'][0] - melt).max()
+                off = melt_off(des2vtk, b, 0, 1e6 - np.linalg.norm(c, axis=1)).max()
                 expect('output, sector of 0.9 km: 2vtk.py -melt takes the depth along the radius',
                        off < 1e-6, 'melting index off by up to %.3g' % off)
-                try:
-                    r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py'), '-melt',
-                                        '-ncpu', '1', 'outbig', '0', '0'], cwd=tmp / 'out',
-                                       capture_output=True, text=True, timeout=300)
-                    code = r.returncode
-                except subprocess.TimeoutExpired:
-                    code = None
+                code, _ = convert(tmp / 'out', ['-melt', '-ncpu', '1', 'outbig', '0', '0'],
+                                  timeout=300)
                 expect('output, sector of 0.9 km: 2vtk.py -melt converts it', code == 0,
                        'exit %s' % code)
         else:
             # refused before a frame is converted, not in a worker the converter waits for
-            try:
-                r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py'), '-melt',
-                                    '-ncpu', '1', name, '0', '1'], cwd=tmp / 'out',
-                                   capture_output=True, text=True, timeout=120)
-                code, said = r.returncode, 'a 3D spherical run has none' in r.stderr
-            except subprocess.TimeoutExpired:
-                code, said = None, False
+            code, err = convert(tmp / 'out', ['-melt', '-ncpu', '1', name, '0', '1'])
+            said = 'a 3D spherical run has none' in err
             written = sorted(p.name for p in (tmp / 'out').glob(name + '.0*.vt*'))
             expect('output, chunk: 2vtk.py -melt stops at once', code not in (0, None) and said
                    and not written, 'exit %s, %d files written' % (code, len(written)))
@@ -806,13 +806,9 @@ def check_output(tmp):
             digest = lambda: [hashlib.sha256(f.read_bytes()).hexdigest() for f in frames]
             before = digest()
             for mode in ([], ['-u'], ['-hdf']):
-                try:
-                    r = subprocess.run([sys.executable, str(HERE.parents[2] / '2vtk.py')] + mode +
-                                       ['-melt', '-ncpu', '1', 'mix' + name, '0', '1'],
-                                       cwd=tmp / 'out', capture_output=True, text=True, timeout=120)
-                    code, said = r.returncode, 'a 3D spherical run has none' in r.stderr
-                except subprocess.TimeoutExpired:
-                    code, said = None, False
+                code, err = convert(tmp / 'out',
+                                    mode + ['-melt', '-ncpu', '1', 'mix' + name, '0', '1'])
+                said = 'a 3D spherical run has none' in err
                 written = sorted((tmp / 'out').glob('mix' + name + '.0*.vt*')) + \
                     sorted((tmp / 'out').glob('mix' + name + '*.series'))
                 same = digest() == before
@@ -822,6 +818,29 @@ def check_output(tmp):
                        'exit %s, %s, %d files written, frames %s'
                        % (code, 'refused' if said else 'no refusal', len(written),
                           'unchanged' if same else 'changed'))
+
+
+def expect_restart_at_2(what, folder, name, cfg, program, how, fields, limit, within=''):
+    """Runs cfg (4 steps, output each step) checkpointed as model name in folder, labelled what
+    and how, and restarted from its frame 2 as name + 'r': the restart ends at the run's last
+    step, each of fields there at most limit(field, its largest value in the run) from the
+    run's."""
+    units = {'coordinate': 'm', 'displacement': 'm', 'stress': 'Pa', 'temperature': 'K'}
+    cfg['sim'].update({'has_output_during_remeshing': 'no', 'checkpoint_frame_interval': '1'})
+    if not ran('%s%s, checkpointed' % (what, how), run(folder, name, cfg, program)):
+        return
+    cfg['sim'].update({'is_restarting': 'yes', 'restarting_from_modelname': name,
+                       'restarting_from_frame': '2'})
+    if not ran('%s restarted at step 2' % what, run(folder, name + 'r', cfg, program)):
+        return
+    full, again = (Dynearthsol(str(folder / n)) for n in (name, name + 'r'))
+    last = {f: full.read_field(full.frames[-1], f) for f in fields}
+    diff = {f: np.abs(last[f] - again.read_field(again.frames[-1], f)).max() for f in fields}
+    expect('%s: a restart at step 2 ends where the run does at step 4%s' % (what, within),
+           full.steps[-1] == again.steps[-1] and
+           all(diff[f] <= limit(f, np.abs(last[f]).max()) for f in fields),
+           'step %d / %d; %s apart' % (full.steps[-1], again.steps[-1], ', '.join(
+               '%s %.3g %s' % (f, diff[f], units[f]) for f in fields)))
 
 
 def check_option13(tmp):
@@ -850,28 +869,13 @@ def check_option13(tmp):
            corner < 1e-8, 'largest %.3g m off' % corner)
 
     # the same, restarted at step 2 (the walls' radial normals and side profiles read back): it
-    # ends where the run does at step 4, to the rounding of the coordinates (a GPU build may round
-    # a few positions differently after a restart)
-    cfg['sim'].update({'has_output_during_remeshing': 'no', 'checkpoint_frame_interval': '1'})
-    if not ran('option 13, checkpointed', run(tmp / 'o13', 'o13s', cfg)):
-        return
-    cfg['sim'].update({'is_restarting': 'yes', 'restarting_from_modelname': 'o13s',
-                       'restarting_from_frame': '2'})
-    if not ran('option 13 restarted at step 2', run(tmp / 'o13', 'o13r', cfg)):
-        return
-    full, again = (Dynearthsol(str(tmp / 'o13' / n)) for n in ('o13s', 'o13r'))
-    diff = {f: np.abs(full.read_field(full.frames[-1], f) - again.read_field(again.frames[-1], f)).max()
-            for f in ('coordinate', 'displacement', 'stress', 'temperature')}
-    ulp = 4 * np.spacing(1e6)   # the sector's outer radius
-    within = {f: 4 * np.spacing(np.abs(full.read_field(full.frames[-1], f)).max())
-              for f in ('stress', 'temperature')}
-    expect('option 13: a restart at step 2 ends where the run does at step 4, to 4 ulp of the radius '
-           '(stress and temperature of their largest values)',
-           full.steps[-1] == again.steps[-1] and max(diff['coordinate'], diff['displacement']) <= ulp
-           and all(diff[f] <= within[f] for f in within),
-           'step %d / %d; coordinate %.3g m, displacement %.3g m, stress %.3g Pa, temperature '
-           '%.3g K apart' % (full.steps[-1], again.steps[-1], diff['coordinate'],
-                             diff['displacement'], diff['stress'], diff['temperature']))
+    # ends where the run does at step 4, to the rounding of the coordinates, 4 ulp of the
+    # sector's outer radius
+    expect_restart_at_2('option 13', tmp / 'o13', 'o13s', cfg, exe, '',
+                        ('coordinate', 'displacement', 'stress', 'temperature'),
+                        lambda f, top: 4 * np.spacing(1e6 if f in ('coordinate', 'displacement')
+                                                      else top),
+                        ', to 4 ulp of the radius (stress and temperature of their largest values)')
 
     # option 12 turns n0 through its top corner; a restart under 13 brings it back to 35 degrees
     cfg = case(sim={'max_steps': 2, 'checkpoint_frame_interval': 1},
@@ -897,13 +901,12 @@ def check_option13(tmp):
 def check_chunk(tmp):
     """A great-circle chunk: its walls, spheres and volume as generated, a restart that turns it
     refused, and its pressure and bottom kept through remeshes under option 1."""
-    radius, thickness, xl, yl = 6371e3, 300e3, 1200e3, 800e3
+    radius, thickness, xl, yl = (CHUNK[k] for k in ('outer_radius', 'zlength', 'xlength',
+                                                    'ylength'))
     vol = {}
     for az in (0, 30):
         cfg = case(sim={'max_steps': 1, 'checkpoint_frame_interval': 1},
-                   mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
-                         'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-                         'chunk_center_lat': 36, 'chunk_azimuth': az},
+                   mesh=dict(CHUNK, chunk_azimuth=az),
                    bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
         name = 'gc%d' % az
         r = run(tmp / 'gc', name, cfg, exe3d)
@@ -929,9 +932,7 @@ def check_chunk(tmp):
            % (vol[30] / exact - 1, vol[0] / vol[30] - 1))
     cfg = case(sim={'max_steps': 2, 'is_restarting': 'yes', 'restarting_from_modelname': 'gc30',
                     'restarting_from_frame': 1},
-               mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
-                     'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-                     'chunk_center_lat': 36, 'chunk_azimuth': 40},
+               mesh=dict(CHUNK, chunk_azimuth=40),
                bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
     r = run(tmp / 'gc', 'gcturned', cfg, exe3d)
     expect('chunk: a restart that turns the chunk exits 22', r.returncode == 22,
@@ -940,10 +941,8 @@ def check_chunk(tmp):
     # lithostatic from the start; every 5th step remeshes (min_quality 0.99) and puts the bottom
     # back on its sphere
     cfg = case(sim={'max_steps': 15, 'output_step_interval': 5, 'has_output_during_remeshing': 'yes'},
-               mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
-                     'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 1,
-                     'quality_check_step_interval': 5, 'min_quality': 0.99},
+               mesh=dict(CHUNK, remeshing_option=1, quality_check_step_interval=5,
+                         min_quality=0.99),
                control={'gravity': 10, 'has_moving_mesh': 'yes'},
                bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
     r = run(tmp / 'gc', 'gcremesh', cfg, exe3d)
@@ -1196,20 +1195,19 @@ def check_held_spheres(tmp):
     # chunk's n0, and a lon/lat chunk's parallels y0 and y1. Moving, slowly (50 nm before the
     # first remesh), n0 carries its nodes on a sphere onto another: they, and the nodes the
     # mesher adds between them, go to the radius they share, the rest back on the spheres.
-    great = {'xlength': 1200e3, 'ylength': 800e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-             'chunk_center_lat': 36, 'chunk_azimuth': 30}
-    chunks = [('a great-circle chunk with n0', 64, great, 0,
+    outer, inner = CHUNK['outer_radius'], CHUNK['outer_radius'] - CHUNK['zlength']
+    lonlat = {k: CHUNK[k] for k in ('outer_radius', 'zlength', 'resolution')}
+    chunks = [('a great-circle chunk with n0', 64, CHUNK, 0,
                {'vbc_n0': 3, 'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0}),
               ('a lon/lat chunk with y0 and y1', 12,
-               {'chunk_option': 0, 'lon_min': 120, 'lon_max': 135, 'lat_min': 30, 'lat_max': 42},
+               dict(lonlat, chunk_option=0, lon_min=120, lon_max=135, lat_min=30, lat_max=42),
                0, {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}),
-              ('a great-circle chunk with n0', 64, great, 1e-8,
+              ('a great-circle chunk with n0', 64, CHUNK, 1e-8,
                {'vbc_n0': 3, 'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})]
     for k, (what, walls, mesh, push, bc) in enumerate(chunks if exe3d else []):
         cfg = case(sim={'max_steps': 15, 'output_step_interval': 5,
                         'has_output_during_remeshing': 'yes'},
-                   mesh=dict(mesh, outer_radius=6371e3, zlength=300e3, resolution=100e3,
-                             remeshing_option=0, quality_check_step_interval=5,
+                   mesh=dict(mesh, remeshing_option=0, quality_check_step_interval=5,
                              min_quality=0.99, mmg_remesh_pin_surface='no'),
                    control={'has_moving_mesh': 'yes', 'fixed_dt': 1, 'inertial_scaling': 100},
                    bc=dict(bc, vbc_val_n0=push, vbc_z0=1, vbc_val_z0=0, vbc_z1=1, vbc_val_z1=0))
@@ -1231,7 +1229,7 @@ def check_held_spheres(tmp):
                     spread = max(spread, rw.max() - rw.min())
                     shared[fr, side] = rw
             keep = ((f & 48) != 0) & (~on if push else True)
-            off = max(off, np.abs(r - np.where((f & 32) != 0, 6371e3, 6071e3))[keep].max())
+            off = max(off, np.abs(r - np.where((f & 32) != 0, outer, inner))[keep].max())
         # a remesh keeps the radius they shared just before it, at the same time
         for after in after_remesh(d) if push else []:
             before = d.frames[d.steps.index(d.steps[d.frames.index(after)])]
@@ -1259,7 +1257,7 @@ def check_held_spheres(tmp):
             with h5py.File(tmp / 'held' / 'heldlow.save.000000.vtkhdf', 'r+') as f:
                 x = f['coordinate'][:]
                 b = f['bcflag'][:].reshape(-1).astype(int)
-                x[((b & 32) != 0) & ((b & 64) != 0)] *= 1 - 12e3 / 6371e3
+                x[((b & 32) != 0) & ((b & 64) != 0)] *= 1 - 12e3 / outer
                 set_nodal(f, 'coordinate', x)
             cfg['sim'].update(max_steps='1', output_step_interval='1',
                               is_restarting='yes', restarting_from_modelname='heldlow',
@@ -1291,6 +1289,17 @@ def corner_steps(d, label, code):
            gap.max() < 1e-8, '%d nodes, %.3g m from the rest of n0 (its step %.6g m)'
            % (edge.sum(), gap.max(), np.linalg.norm(rest)))
 
+
+def restored(log):
+    """The nodes and elements that the first '[restore] ... in through n0' line of the run's log
+    reports, 0 and -1 without one."""
+    rep = [l for l in Path(log).read_text().splitlines()
+           if '[restore]' in l and 'in through n0' in l]
+    if not rep:
+        return 0, -1
+    return int(rep[0].split('[restore]')[1].split()[0]), int(rep[0].split('node(s),')[1].split()[0])
+
+
 def check_option13_taper(tmp):
     # n0 held moving in at 1e-9 m/s, tapered to 0 at the bottom over 150 km (code 3): in one step
     # every n0 node off the bottom moved in, by up to a micron, and must be restored as inflow
@@ -1304,9 +1313,7 @@ def check_option13_taper(tmp):
     d = Dynearthsol(str(tmp / 'o13t' / 'o13t'))
     f = d.read_field(d.frames[-1], 'bcflag').astype(int)
     on = ((f & 64) != 0) & ((f & 16) == 0)
-    rep = [l for l in (tmp / 'o13t' / 'o13t.log').read_text().splitlines()
-           if '[restore]' in l and 'in through n0' in l]
-    nodes = int(rep[0].split('[restore]')[1].split()[0]) if rep else 0
+    nodes, _ = restored(tmp / 'o13t' / 'o13t.log')
     expect('option 13: a tapered n0 pushed in a micron restores its nodes off the bottom',
            nodes >= on.sum(), '%d of %d n0 nodes off the bottom restored' % (nodes, on.sum()))
     # each came in by the push times the taper at its height above the bottom (all 150 km here)
@@ -1484,9 +1491,6 @@ def check_external_temperature(tmp):
     turned = np.array([[np.cos(p), -np.sin(p), 0], [np.sin(p), np.cos(p), 0], [0, 0, 1]]) @ \
         np.array([[1, 0, 0], [0, np.cos(q), -np.sin(q)], [0, np.sin(q), np.cos(q)]])
     seed = None
-    chunk = {'outer_radius': 6371e3, 'zlength': 300e3, 'xlength': 1200e3, 'ylength': 800e3,
-             'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-             'chunk_center_lat': 36, 'chunk_azimuth': 30}
     for k, (what, pts, order) in enumerate((
             ('in order 0 1 2 3', corners, '0 1 2 3'), ('in order 1 0 2 3', corners, '1 0 2 3'),
             ('split in four, one 0.1 mm thin', np.vstack([corners, [0, 0, -19999999.9999]]), four),
@@ -1508,7 +1512,7 @@ def check_external_temperature(tmp):
                                                     % (tuple(p) + (t,))
                                                     for p, t in zip(pts, field1(pts))))
         (folder / (name + '.conn')).write_text(order + '\n')
-        cfg = case(mesh=chunk,
+        cfg = case(mesh=CHUNK,
                    ic={'temperature_option': 90, 'Temp_filename': name + '.T',
                        'Nodes_filename': name + '.nodes', 'Connectivity_filename': name + '.conn'})
         r = run(folder, name, cfg, exe3d)
@@ -1529,7 +1533,7 @@ def check_external_temperature(tmp):
     if seed is not None:
         i = len(seed) // 2
         wrong = own_temperature(exe3d, 'thin3', seed[i] + np.array(
-            [[0, 0, 0], [2**30, 2**30, 0], [2**30, 0, 2**30], [0, 2**-24, 0]]), chunk, i)
+            [[0, 0, 0], [2**30, 2**30, 0], [2**30, 0, 2**30], [0, 2**-24, 0]]), CHUNK, i)
         expect('external temperature: a thin tetrahedron on a node of the run gives it its own '
                '1000 K in all 24 orders of its nodes', not wrong, '; '.join(wrong) or 'all 1000 K')
     # a full shell's own tetrahedra, from a run without option 90, carry the input field
@@ -1559,13 +1563,10 @@ def check_external_temperature(tmp):
 def check_chunk13(tmp):
     """remeshing_option 13 on a great-circle chunk: its walls, edges and bottom edges restored after
     each remesh, material entering along pushed walls' normals, and a restart."""
-    radius, thickness, xl, yl = 6371e3, 300e3, 1200e3, 800e3
+    radius, thickness = CHUNK['outer_radius'], CHUNK['zlength']
     # n0 and n2 pushed out 0.3 m a step; every step remeshes
     cfg = case(sim={'max_steps': 4, 'has_output_during_remeshing': 'yes'},
-               mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
-                     'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
-                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 13,
-                     'min_quality': 0.99},
+               mesh=dict(CHUNK, remeshing_option=13, min_quality=0.99),
                control={'has_moving_mesh': 'yes'},
                bc={'vbc_val_n0': 3e-4, 'vbc_n2': 1, 'vbc_val_n2': 3e-4, 'vbc_n3': 1,
                    'vbc_val_n3': 0, 'vbc_z0': 0, 'has_winkler_foundation': 'yes'})
@@ -1682,10 +1683,7 @@ def check_chunk13(tmp):
         f = d.read_field(d.frames[-1], 'bcflag').astype(int)
         on = (f & 64) != 0   # its bottom corners too: the bottom is free
         a0 = d.read_field(d.frames[-1], 'displacement')[on] @ m0
-        rep = [l for l in (tmp / 'gc13' / (name + '.log')).read_text().splitlines()
-               if '[restore]' in l and 'in through n0' in l]
-        nodes = int(rep[0].split('[restore]')[1].split()[0]) if rep else 0
-        elems = int(rep[0].split('node(s),')[1].split()[0]) if rep else -1
+        nodes, elems = restored(tmp / 'gc13' / (name + '.log'))
         expect('chunk, option 13: material entering through n0 %g m a step is restored as '
                'inflow' % push, nodes >= on.sum() and np.abs(a0 + push).max() < 0.05 * push,
                '%d of %d n0 nodes restored, %.4g..%.4g um in after the remesh'
@@ -1708,23 +1706,8 @@ def check_chunk13(tmp):
     # n0 pushed in, restarted at step 2 (its side profile and wall shift read back): it ends
     # where the run does at step 4
     cfg['bc']['vbc_val_n0'], cfg['bc']['vbc_val_n2'] = '-3e-4', '0'
-    cfg['sim'].update({'has_output_during_remeshing': 'no', 'checkpoint_frame_interval': '1'})
-    r = run(tmp / 'gc13', 'gc13s', cfg, exe3d)
-    if not ran('chunk, option 13 with n0 pushed in, checkpointed', r):
-        return
-    cfg['sim'].update({'is_restarting': 'yes', 'restarting_from_modelname': 'gc13s',
-                       'restarting_from_frame': '2'})
-    r = run(tmp / 'gc13', 'gc13r', cfg, exe3d)
-    if not ran('chunk, option 13 restarted at step 2', r):
-        return
-    full, again = (Dynearthsol(str(tmp / 'gc13' / n)) for n in ('gc13s', 'gc13r'))
-    diff = {f: np.abs(full.read_field(full.frames[-1], f) - again.read_field(again.frames[-1], f)).max()
-            for f in ('coordinate', 'displacement', 'temperature')}
-    expect('chunk, option 13: a restart at step 2 ends where the run does at step 4',
-           full.steps[-1] == again.steps[-1] and max(diff.values()) < 1e-6,
-           'step %d / %d; coordinate %.3g m, displacement %.3g m, temperature %.3g K apart'
-           % (full.steps[-1], again.steps[-1], diff['coordinate'], diff['displacement'],
-              diff['temperature']))
+    expect_restart_at_2('chunk, option 13', tmp / 'gc13', 'gc13s', cfg, exe3d, ' with n0 pushed in',
+                        ('coordinate', 'displacement', 'temperature'), lambda f, top: 1e-6)
 
 def split_poly(path, turn):
     """A block whose face z = 0 is split at y = 0 into n2 and n3 (parallel normals), its points
@@ -1929,12 +1912,11 @@ def expect_stable(what, d, curved, radius):
            z.max() <= 2e3 * (1 + 1e-9) and z.min() > -50, 'top %.4g..%.4g m' % (z.min(), z.max()))
 
 
-def diffusion_case(name, mesh, bc, kappa, steps, dt=1e6):
+def diffusion_case(mesh, bc, kappa, steps, dt=1e6):
     cfg = case(sim={'max_steps': steps, 'output_step_interval': steps}, mesh=mesh, bc=bc,
                control={'surface_process_option': 1, 'surface_diffusivity': kappa,
                         'fixed_dt': dt, 'has_moving_mesh': 'yes'})
     cfg['markers'] = {'markers_per_element': '60'}
-    cfg['sim']['modelname'] = name
     return cfg
 
 
@@ -1956,13 +1938,12 @@ def check_chunk_diffusion(tmp):
             mesh['geometry_option'] = 0
             bc = {k: v for s in ('x0', 'x1', 'y0', 'y1')
                   for k, v in (('vbc_' + s, 1), ('vbc_val_' + s, 0))}
-        r = run(folder, name, diffusion_case(name, mesh, bc, 40, 50), exe3d)
+        r = run(folder, name, diffusion_case(mesh, bc, 40, 50), exe3d)
         if not ran('%s, surface_process_option 1' % ('chunk' if chunk else '3D box'), r):
             return
         res[name] = bump_run(Dynearthsol(str(folder / name)), chunk, radius)
         if chunk:
-            r = run(folder, 'dchunkadapt', diffusion_case('dchunkadapt', mesh, bc, 40, 20, dt=0),
-                    exe3d)
+            r = run(folder, 'dchunkadapt', diffusion_case(mesh, bc, 40, 20, dt=0), exe3d)
             if ran('chunk, surface_process_option 1, adaptive dt', r):
                 expect_stable('chunk', Dynearthsol(str(folder / 'dchunkadapt')), True, radius)
     expect_bump('chunk', res['dchunk'], res['dbox'], 2 * math.pi * 40e3**2 * 2e3, 'm^3')
@@ -2340,7 +2321,7 @@ def check_sector_diffusion(tmp):
         else:
             mesh['geometry_option'] = 0
             bc = {'vbc_x0': 1, 'vbc_val_x0': 0, 'vbc_x1': 1, 'vbc_val_x1': 0}
-        r = run(folder, name, diffusion_case(name, mesh, bc, 5, 200))
+        r = run(folder, name, diffusion_case(mesh, bc, 5, 200))
         if not ran('%s, surface_process_option 1' % ('sector' if bc == {} else '2D box'), r):
             return
         res[name] = bump_run(Dynearthsol(str(folder / name)), name == 'ssector', radius)
@@ -2349,21 +2330,28 @@ def check_sector_diffusion(tmp):
     expect_bump('sector', res['ssector'], res['sbox'], math.sqrt(2 * math.pi) * 40e3 * 2e3, 'm^2')
     # adaptive dt: at 5 m^2/s; with the terrigenous and marine ratios at 1000, which scale the 2D
     # update; and restarted at 500 m^2/s from a checkpoint written at 0.005 m^2/s
-    cfg = diffusion_case('ssectoradapt', sector_mesh, sector_bc, 5, 20, dt=0)
+    cfg = diffusion_case(sector_mesh, sector_bc, 5, 20, dt=0)
     if ran('sector, surface_process_option 1, adaptive dt', run(folder, 'ssectoradapt', cfg)):
         expect_stable('sector', Dynearthsol(str(folder / 'ssectoradapt')), True, radius)
     cfg['control'].update(surf_diff_ratio_terrig='1000', surf_diff_ratio_marine='1000')
     if ran('sector, ratios 1000, adaptive dt', run(folder, 'ssectorratio', cfg)):
         expect_stable('sector, ratios 1000', Dynearthsol(str(folder / 'ssectorratio')), True, radius)
-    cfg = diffusion_case('ssectorseed', sector_mesh, sector_bc, 0.005, 1, dt=0)
+    cfg = diffusion_case(sector_mesh, sector_bc, 0.005, 1, dt=0)
     cfg['sim']['checkpoint_frame_interval'] = '1'
     if ran('sector, checkpoint at 0.005 m^2/s', run(folder, 'ssectorseed', cfg)):
-        cfg = diffusion_case('ssectorhot', sector_mesh, sector_bc, 500, 2, dt=0)
+        cfg = diffusion_case(sector_mesh, sector_bc, 500, 2, dt=0)
         cfg['sim'].update(is_restarting='yes', restarting_from_modelname='ssectorseed',
                           restarting_from_frame='0')
         if ran('sector, restarted at 500 m^2/s', run(folder, 'ssectorhot', cfg)):
             expect_stable('sector, restarted at 500 m^2/s', Dynearthsol(str(folder / 'ssectorhot')),
                           True, radius)
+
+for program, option, want in ((exe, '--exe', 2), (exe3d, '--exe3d', 3)):
+    if program:
+        built = build_ndims(program)
+        expect('%s is a %dD build' % (option, want), built == want, 'it is %dD' % built)
+if failures:
+    sys.exit('%d check(s) failed' % len(failures))
 
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))
 tmp.mkdir(parents=True, exist_ok=True)
