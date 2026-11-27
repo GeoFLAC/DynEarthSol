@@ -217,7 +217,7 @@ def calculate_derived_data(des, frame):
         r, r0 = np.linalg.norm(coord, axis=1), np.linalg.norm(coord0, axis=1)
         point_data['horizon'] = (elevation - r + r0, 1)
         if des.ndims == 2:
-            point_data['location_angle'] = (np.degrees(np.arctan2(coord0[:,0], coord0[:,1])), 1)
+            point_data['location_angle'] = (np.degrees(angle_from_z(coord0)), 1)
         else:
             point_data['longitude'] = (np.degrees(np.arctan2(coord0[:,1], coord0[:,0])), 1)
             point_data['latitude'] = (np.degrees(np.arcsin(coord0[:,2] / r0)), 1)
@@ -298,17 +298,16 @@ def calculate_derived_data(des, frame):
             # annulus periodically. A sector's angles run on through its mesh from an end of the
             # top, so an element past the top's ends (under a slanting wall) takes the end on its
             # own side.
-            radius = np.median(np.linalg.norm(coord, axis=1) - elevation)
+            radius = np.median(r - elevation)
             top = (bcflag & 32) != 0
             ends = top_arc(connectivity, top)[1]
             full = len(ends) == 0
-            direction = lambda x: np.arctan2(x[:,0], x[:,1])   # from +z toward +x
             if full:
-                node_angle, elem_angle = direction(coord), direction(ecoord)
+                node_angle, elem_angle = angle_from_z(coord), angle_from_z(ecoord)
             elif len(ends) == 2:
                 node_angle = unwrapped_angles(coord, connectivity, ends[0])
                 near = node_angle[connectivity].mean(axis=1)
-                elem_angle = near + np.remainder(direction(ecoord) - near + np.pi, 2*np.pi) - np.pi
+                elem_angle = near + np.remainder(angle_from_z(ecoord) - near + np.pi, 2*np.pi) - np.pi
             else:
                 raise ValueError('the top of frame %d has %d ends, not 0 or 2' % (frame, len(ends)))
             orders = np.argsort(node_angle[top])
@@ -324,12 +323,21 @@ def calculate_derived_data(des, frame):
         
     return point_data, cell_data
 
+def angle_from_z(x):
+    '''The angle of each 2D point x from +z toward +x, in radians.'''
+    return np.arctan2(x[:,0], x[:,1])
+
+
+def element_edges(connectivity):
+    '''The three edges of each 2D element, as node pairs.'''
+    return connectivity.astype(np.int64)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+
+
 def top_arc(connectivity, top):
     '''The top's boundary edges in a 2D mesh (on one element, both nodes on the top) and the
     nodes on one such edge: none around a full annulus, an open arc's two ends in a sector.'''
     nnode = len(top)
-    pairs = np.sort(connectivity.astype(np.int64)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2),
-                    axis=1)
+    pairs = np.sort(element_edges(connectivity), axis=1)
     keys, count = np.unique(pairs[:, 0] * nnode + pairs[:, 1], return_counts=True)
     edges = np.c_[keys // nnode, keys % nnode][count == 1]
     edges = edges[top[edges].all(axis=1)]
@@ -341,8 +349,8 @@ def unwrapped_angles(coord, connectivity, root):
     '''Each node's angle (from +z toward +x) carried on from root along the mesh's edges without
     a jump: for a 2D mesh that does not go around the centre, as a sector's does not.'''
     nnode = len(coord)
-    theta = np.arctan2(coord[:,0], coord[:,1])
-    pairs = connectivity.astype(np.int64)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    theta = angle_from_z(coord)
+    pairs = element_edges(connectivity)
     graph = coo_matrix((np.ones(len(pairs)), (pairs[:,0], pairs[:,1])), shape=(nnode, nnode))
     _, parent = breadth_first_order(graph.tocsr(), root, directed=False,
                                     return_predecessors=True)
