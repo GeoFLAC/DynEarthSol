@@ -12,7 +12,6 @@ on:
       - '.zenodo.json'
       - 'CITATION.cff'
       - '*.md'
-      - '*.py'
   pull_request:
     branches: [ "master" ]
     paths-ignore:
@@ -21,7 +20,6 @@ on:
       - '.zenodo.json'
       - 'CITATION.cff'
       - '*.md'
-      - '*.py'
 
 env:
   # The Geodynamic World Builder commit built and tested against; bump it deliberately.
@@ -75,11 +73,13 @@ jobs:
       working-directory: ./tests/functional
       run: |
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
-          --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d.cfg
+          --exe ../../dynearthsol2d --ndims 2 --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d.cfg
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
-          --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d-sector.cfg
+          --exe ../../dynearthsol2d --ndims 2 --gwb-dat "$HOME/gwb/bin/gwb-dat" \
+          gwb/gwb-2d-sector.cfg
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
-          --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" --world gwb-2d-sph.wb \
+          --exe ../../dynearthsol2d --ndims 2 --gwb-dat "$HOME/gwb/bin/gwb-dat" \
+          --world gwb-2d-sph.wb \
           gwb/gwb-2d-sector.cfg
 
     - name: make 3d with gwb
@@ -89,13 +89,13 @@ jobs:
       working-directory: ./tests/functional
       run: |
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
-          --exe ../../dynearthsol3d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d.cfg
+          --exe ../../dynearthsol3d --ndims 3 --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d.cfg
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
-          --exe ../../dynearthsol3d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d-sph.cfg
+          --exe ../../dynearthsol3d --ndims 3 --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d-sph.cfg
 
     - name: make 2d without gwb
       run: make ndims=2 -j 4
 
     - name: test that a build without gwb refuses option 936
       working-directory: ./tests/functional
-      run: python3 gwb/check_gwb.py --exe ../../dynearthsol2d --unsupported gwb/gwb-2d.cfg
+      run: python3 gwb/check_gwb.py --exe ../../dynearthsol2d --ndims 2 --unsupported gwb/gwb-2d.cfg

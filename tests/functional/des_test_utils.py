@@ -2,6 +2,7 @@
 import configparser
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -9,6 +10,16 @@ def checkpoint_file(path):
     """The .vtkhdf file of a save or checkpoint path; None if it does not exist."""
     hdf = Path(str(path) + '.vtkhdf')
     return hdf if hdf.is_file() else None
+
+
+def build_ndims(exe):
+    """The dimension the DES executable exe was built for, from the build.snapshot.options line
+    it embeds (runtime_info.cxx)."""
+    m = re.search(rb'build\.snapshot\.options *: *ndims=([23]) ', Path(exe).read_bytes())
+    if not m:
+        raise ValueError('%s embeds no build.snapshot.options line with ndims: not a DES '
+                         'executable' % exe)
+    return int(m.group(1))
 
 
 def read_config(source=None, **kwargs):

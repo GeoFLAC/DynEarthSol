@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check DES initial conditions from a Geodynamic World Builder world against GWB itself.
 
-    check_gwb.py --exe ../../dynearthsol2d --gwb-dat GWB_DAT [--world WB] gwb/gwb-2d.cfg
-    check_gwb.py --exe ../../dynearthsol2d --unsupported gwb/gwb-2d.cfg
+    check_gwb.py --exe ../../dynearthsol2d --ndims 2 --gwb-dat GWB_DAT [--world WB] gwb/gwb-2d.cfg
+    check_gwb.py --exe ../../dynearthsol2d --ndims 2 --unsupported gwb/gwb-2d.cfg
 
 --world takes a world beside the cfg in place of its gwb_filename.
 
@@ -56,12 +56,16 @@ import tempfile
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..'))
 sys.path.insert(0, os.path.join(HERE, '..', '..', '..'))
+from des_test_utils import build_ndims, run_des
 from Dynearthsol import Dynearthsol
 
 ap = argparse.ArgumentParser()
 ap.add_argument('cfg')
 ap.add_argument('--exe', required=True)
+ap.add_argument('--ndims', type=int, choices=(2, 3), required=True,
+                help="the dimension of --exe, checked against its build and its output")
 ap.add_argument('--gwb-dat')
 ap.add_argument('--unsupported', action='store_true')
 ap.add_argument('--world', help="a world beside the cfg in place of its gwb_filename")
@@ -76,7 +80,7 @@ def key(name):
     return m.group(1) if m else None
 
 
-ndims = 3 if exe.endswith('3d') else 2
+ndims = a.ndims
 world = os.path.join(os.path.dirname(os.path.abspath(a.cfg)), a.world or key('gwb_filename'))
 zlength = float(key('zlength'))
 sector = key('geometry_option') == '1'   # a 2D sector or a 3D chunk
@@ -91,17 +95,16 @@ failures = []
 
 def run(tmp, world_path, weakzone_option=None, extra='', settings=None):
     """Run the cfg for 0 steps in tmp with gwb_filename = world_path, the values of settings
-    for its keys, and extra appended; return the exit code."""
+    for its keys (each of which the cfg must set), and extra appended; return the exit code."""
     text = re.sub(r'^(\s*gwb_filename\s*=).*$', r'\1 ' + world_path, cfg_text, flags=re.M)
     for k, v in (settings or {}).items():
-        text = re.sub(r'^(\s*%s\s*=).*$' % re.escape(k), r'\g<1> %s' % v, text, flags=re.M)
+        text, found = re.subn(r'^(\s*%s\s*=).*$' % re.escape(k), r'\g<1> %s' % v, text, flags=re.M)
+        if not found:
+            raise KeyError('%s sets no %s' % (a.cfg, k))
     text = re.sub(r'^\s*max_time_in_yr\s*=.*$', 'max_steps = 0', text, flags=re.M)
     if weakzone_option is not None:
         text = re.sub(r'^(\s*weakzone_option\s*=).*$', r'\g<1> %d' % weakzone_option, text, flags=re.M)
-    with open(os.path.join(tmp, 'run.cfg'), 'w') as f:
-        f.write(text + extra)
-    with open(os.path.join(tmp, 'run.log'), 'w') as log:
-        return subprocess.call([exe, 'run.cfg'], cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
+    return run_des(exe, tmp, 'run', text + extra, timeout=600, check=False).returncode
 
 
 def expect(what, ok, detail=''):
@@ -223,6 +226,11 @@ def tag_canary_world():
             faults)
 
 
+built = build_ndims(exe)
+expect('--exe is a %dD build, as --ndims says' % ndims, built == ndims, 'it is %dD' % built)
+if built != ndims:
+    sys.exit('%d check(s) failed' % len(failures))
+
 tmp = tempfile.mkdtemp(prefix='gwb-check-')
 try:
     if a.unsupported:
@@ -237,6 +245,10 @@ try:
         expect('DES runs with option 936', code == 0, 'exit %d' % code)
         if code == 0:
             d = Dynearthsol(os.path.join(tmp, key('modelname')))
+            expect('the run is %dD, as --ndims says' % ndims, d.ndims == ndims,
+                   'its output is %dD' % d.ndims)
+            if d.ndims != ndims:
+                sys.exit('%d check(s) failed' % len(failures))
             xyz = d.read_field(0, 'coordinate')
             T = d.read_field(0, 'temperature')
             Tg, _, _ = gwb_query(xyz, nmat)
