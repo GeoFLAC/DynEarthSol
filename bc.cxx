@@ -1339,6 +1339,7 @@ void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
         const double s = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
         for (int d=0; d<NDIMS; ++d) x[d] += s * p[d];
     }
+    #pragma acc wait   // the loop copies meets and horizontal in from c, which ends here
 }
 
 
