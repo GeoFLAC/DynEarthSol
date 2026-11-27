@@ -5,6 +5,11 @@ bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
 uint held_spheres(const Param &param);
 void keep_held_radii(const Param &param, const Variables &var, array_t &coord);
+#pragma acc routine seq
+bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
+                  double tiny = 1e-12);
+#pragma acc routine seq
+bool slide_to_radius(double x[NDIMS], double r2, const double basis[NDIMS][NDIMS], int k);
 uint walls_moving_nodes(const Param &param, const Variables &var);
 double find_max_vbc(const BC &bc);
 void create_boundary_normals(const Param &param, const Variables &var, array_t &bnormals,

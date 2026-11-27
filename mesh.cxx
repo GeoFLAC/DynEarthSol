@@ -44,6 +44,7 @@
 #include "sortindex.hpp"
 #include "utils.hpp"
 #include "geometry.hpp"
+#include "bc.hpp"
 #include "mesh.hpp"
 #include "mmg_utils.hpp"
 #include "markerset.hpp"
@@ -4319,42 +4320,23 @@ void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top
         double x[NDIMS];
         for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[n][d];
         if (!walls[n]) {
-            const double scale = radius[n] / (r_out + elevation(r_out, x));
-            for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d] * scale;
+            put_at_radius(radius[n], (*var.coord)[n]);
             continue;
         }
-        // p: the radius less its parts along the walls' normals (an orthonormal basis e)
-        double e[NDIMS][NDIMS], p[NDIMS], x2 = 0;
+        // an orthonormal basis e of the walls' normals, two walls counting as one as in
+        // held_wall_basis
+        double e[NDIMS][NDIMS], left;
         int k = 0;
-        for (int d=0; d<NDIMS; ++d) x2 += x[d] * x[d];
-        for (int d=0; d<NDIMS; ++d) p[d] = x[d] / std::sqrt(x2);
         for (int ib=iboundn0; ib<=iboundn3 && k<NDIMS; ++ib) {
             if (!(walls[n] & (1U << ib))) continue;
-            double w[NDIMS], ww = 0;
+            double w[NDIMS];
             for (int d=0; d<NDIMS; ++d) w[d] = (*wall_normals)[ib][d];
-            for (int j=0; j<k; ++j) {
-                double we = 0;
-                for (int d=0; d<NDIMS; ++d) we += w[d] * e[j][d];
-                for (int d=0; d<NDIMS; ++d) w[d] -= we * e[j][d];
-            }
-            for (int d=0; d<NDIMS; ++d) ww += w[d] * w[d];
-            if (ww < 1e-12) continue;   // in the planes already kept
-            for (int d=0; d<NDIMS; ++d) e[k][d] = w[d] / std::sqrt(ww);
-            double pe = 0;
-            for (int d=0; d<NDIMS; ++d) pe += p[d] * e[k][d];
-            for (int d=0; d<NDIMS; ++d) p[d] -= pe * e[k][d];
+            if (!remove_parts(e, k, w, left, 1e-24)) continue;   // in the planes already kept
+            for (int d=0; d<NDIMS; ++d) e[k][d] = w[d] / std::sqrt(left);
             ++k;
         }
-        // |x + s p| = radius: pp s^2 + 2 xp s + x2 - radius^2 = 0, the root nearer zero
-        double pp = 0, xp = 0;
-        for (int d=0; d<NDIMS; ++d) {
-            pp += p[d] * p[d];
-            xp += x[d] * p[d];
-        }
-        const double c0 = x2 - radius[n] * radius[n], disc = xp * xp - pp * c0;
-        if (pp < 1e-12 || disc < 0) continue;   // the walls hold the radius
-        const double step = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
-        for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d] + step * p[d];
+        if (slide_to_radius(x, radius[n] * radius[n], e, k))
+            for (int d=0; d<NDIMS; ++d) (*var.coord)[n][d] = x[d];
     }
 }
 

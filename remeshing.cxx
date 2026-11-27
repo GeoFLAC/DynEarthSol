@@ -142,7 +142,7 @@ void flatten_bottom(const uint_vec &old_bcflag, double *qcoord, double radius,
             if (radius == 0)
                 p[NDIMS-1] = bottom;
             else
-                for (int d=0; d<NDIMS; ++d) p[d] *= (radius + bottom) / (radius + z);
+                put_at_radius(radius + bottom, p);
         }
         else if (flag & BOUNDZ1 && z < bottom + floors.hmin) {
             // A top node within hmin of (or below) the restored bottom: the domain has necked

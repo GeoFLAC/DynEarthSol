@@ -577,13 +577,15 @@ void normal_part(ConstArrayAccessor n, bool horizontal, double r[NDIMS])
     for (int d=0; d<NDIMS; ++d) r[d] = (horizontal && d == NDIMS-1) ? 0 : n[d];
 }
 
+} // anonymous namespace
+
 // Removes from r its parts along the first k vectors of the orthonormal basis, and puts r.r
 // in left; returns whether more than tiny of r's own r.r (rounding, by default) is left. Where
 // most of r went, what is left carries the rounding of r's size, so the parts are removed
 // again (twice is enough; Daniel, Gragg, Kaufman and Stewart 1976).
 #pragma acc routine seq
 bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
-                  double tiny = 1e-12)
+                  double tiny)
 {
     double before = 0;
     for (int d=0; d<NDIMS; ++d) before += r[d] * r[d];
@@ -601,6 +603,28 @@ bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], doub
     }
     return left > tiny * before;
 }
+
+// Moves x onto the sphere of squared radius r2 along p, its unit radius less its parts along the
+// first k vectors of the orthonormal basis (what walls at x hold), by the root of |x + s p|^2 = r2
+// nearer zero; false, leaving x, where the walls hold the radius or no such step reaches it.
+#pragma acc routine seq
+bool slide_to_radius(double x[NDIMS], double r2, const double basis[NDIMS][NDIMS], int k)
+{
+    double x2 = 0, p[NDIMS], left;
+    for (int d=0; d<NDIMS; ++d) x2 += x[d] * x[d];
+    for (int d=0; d<NDIMS; ++d) p[d] = x[d] / std::sqrt(x2);
+    if (!remove_parts(basis, k, p, left)) return false;
+    // left s^2 + 2 xp s + x2 - r2 = 0
+    double xp = 0;
+    for (int d=0; d<NDIMS; ++d) xp += x[d] * p[d];
+    const double c0 = x2 - r2, disc = xp * xp - left * c0;
+    if (disc < 0) return false;
+    const double s = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
+    for (int d=0; d<NDIMS; ++d) x[d] += s * p[d];
+    return true;
+}
+
+namespace {
 
 // An orthonormal basis (its first k vectors) of the normals that the walls at a node on a sphere
 // hold, as its radial velocity must keep them; false where a wall there holds more than its
@@ -1313,26 +1337,18 @@ void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
     for (int i=0; i<mpi_ne; ++i) {
         const uint flag = (*var.bcflag)[i];
         if (!(flag & spheres)) continue;
-        double basis[NDIMS][NDIMS], left;
+        double basis[NDIMS][NDIMS];
         int k;
         if (!held_wall_basis(var, flag, meets, horizontal, basis, k)) continue;
-        ArrayAccessor x = coord[i];
         ConstArrayAccessor v = (*var.vel)[i];
-        double r2 = 0, x2 = 0, p[NDIMS];
+        double x[NDIMS], r2 = 0;
         for (int d=0; d<NDIMS; ++d) {
+            x[d] = coord[i][d];
             const double before = x[d] - v[d] * dt;
             r2 += before * before;
-            x2 += x[d] * x[d];
         }
-        for (int d=0; d<NDIMS; ++d) p[d] = x[d] / std::sqrt(x2);
-        if (!remove_parts(basis, k, p, left)) continue;   // the walls hold the radius
-        // |x + s p| = r: left s^2 + 2 xp s + x2 - r2 = 0, the root nearer zero
-        double xp = 0;
-        for (int d=0; d<NDIMS; ++d) xp += x[d] * p[d];
-        const double c0 = x2 - r2, disc = xp * xp - left * c0;
-        if (disc < 0) continue;
-        const double s = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
-        for (int d=0; d<NDIMS; ++d) x[d] += s * p[d];
+        if (!slide_to_radius(x, r2, basis, k)) continue;
+        for (int d=0; d<NDIMS; ++d) coord[i][d] = x[d];
     }
     #pragma acc wait   // the loop copies meets and horizontal in from c, which ends here
 }
