@@ -411,6 +411,10 @@ void create_boundary_edges(const Param &param, const Variables &var, double_vec&
 
 
 namespace {
+// The velocity at a node of boundaries ic and ib that keeps both their normal values. Chunk walls
+// meet at any angle: with a the earlier normal and b the unit part of n off a (taken off twice,
+// orthogonal to a to round-off), v = (v.e) e + v_a a + (v_n - (n.a) v_a) / (n.b) b along the edge
+// e = a x b; walls within 1e-12 rad (a heuristic) count as one, the later value held.
 #pragma acc routine seq
 void project_boundary_intersection(const Variables& var, int ic, int ib,
                                    ConstArrayAccessor n, ArrayAccessor v, bool normalized,
@@ -419,12 +423,6 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
                                    double earlier_normal = 0)
 {
 #ifdef THREED
-    // Chunk walls meet at any angle. With a the earlier wall's normal and b the part of n off a,
-    // made unit (taken off a twice, so that b is orthogonal to a to round-off even where a.n
-    // rounds to 1), the edge is e = a x b and v = (v.e) e + v_a a + (v_n - (n.a) v_a) / (n.b) b:
-    // a velocity along an edge of nearly parallel walls then keeps both normal values. The walls
-    // count as one, the later one's normal value held, where n is within 1e-12 rad of a. PT's
-    // projector (normalized) takes the same map; a horizontal normal (code 11) takes the one below.
     if (chunk_edge && !horizontal_earlier && !horizontal_current) {
         ConstArrayAccessor a = (*var.bnormals)[ic];
         double b[NDIMS], left = 0;
@@ -1037,8 +1035,7 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
         //
 
         // a sphere holding its normal: the velocity along the node's outward radius, by the
-        // smallest change that keeps what the walls at the node hold (a moved wall's plane no
-        // longer holds the radius); a wall holding every component keeps the node.
+        // smallest change that keeps what its walls hold (held_wall_basis)
         for (int b=iboundz0; b<=iboundz1 && any_radial; ++b) {
             if (!(flag & (1U << b)) || !radial[b]) continue;
             double basis[NDIMS][NDIMS], left;
@@ -1296,9 +1293,8 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 
 // A node on a sphere held at zero radial velocity (held_spheres) steps along the sphere's tangent,
 // which carries it out by (v dt)^2 / 2r: put it back at the radius it had, by the smallest change
-// along its radius that keeps the normals the walls at the node hold. A wall holding more than
-// its normal takes the node, its radius included: the node keeps the step that wall's velocity
-// gave it (walls_moving_nodes). Called on the coordinates just stepped by vel and dt.
+// along its radius that keeps the normals its walls hold (held_wall_basis). Called on the
+// coordinates just stepped by vel and dt.
 void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
 {
     const uint spheres = held_spheres(param);
@@ -1343,9 +1339,9 @@ void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
 }
 
 
-// The flags of the walls holding more than their normal velocity now, not all of it zero (a
-// value held at 0 stays 0 under a period table): at a node they share with a sphere, their
-// velocity, not the sphere's radial one, moves the node (apply_conditions), and off the sphere.
+// The flags of the walls holding more than their normal velocity now, not all of it zero (a value
+// held at 0 stays 0 under a period table): such a wall takes a node it shares with a sphere
+// (held_wall_basis), which then leaves the sphere.
 uint walls_moving_nodes(const Param &param, const Variables &var)
 {
     SideConditions c;
@@ -1361,12 +1357,11 @@ uint walls_moving_nodes(const Param &param, const Variables &var)
     return walls;
 }
 
-// An n boundary that holds only its normal velocity takes the force along its normal as its
-// reaction, and a sphere holding its radial velocity (radial_normal) the force along the radius.
-// apply_damping works per Cartesian component, so on an oblique boundary that force would also
-// damp the motion along it: remove it first. Boundaries holding every component or a horizontal
-// normal (11, 13) keep it, as does every boundary under damping options 0 and 2, which do not
-// damp per component.
+// Remove the force along the held normal of an n boundary holding only that, and along the radius
+// of a sphere holding its radial velocity (radial_normal): it is their reaction, and apply_damping,
+// per Cartesian component, would let it damp the motion along an oblique boundary. Boundaries
+// holding every component or a horizontal normal (11, 13) keep it, as all do under damping
+// options 0 and 2, which do not damp per component.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
     const int option = param.control.damping_option;
@@ -1434,11 +1429,8 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     #pragma acc wait
 
     for (int i=0; i<nbdrytypes; i++) {
-        // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water
-        // loading; and a sphere holding its radial velocity alone (free slip) until released.
-        // Its facets are chords, so the pressure inside pushes each node along their mean
-        // normal, not quite along the radius it holds: the support, normal to each facet, takes
-        // the lithostatic part of that push away from the free tangents.
+        // a free normal (side wall, z0 on Winkler, z1 under water), or a free-slip sphere until
+        // released, whose chord facets' support takes the lithostatic push off its tangents
         if (!param.bc.side[i].support &&
             !(radial_normal(param, i) && var.time <= param.bc.side[i].release_time)) continue;
 

@@ -274,8 +274,8 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 int_vec frontier(nn_elem, nn_elem + nn_nelem);
                 // Track the element where q is least outside (highest min bary coord).
                 // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
-                // If curved, the nearest node's elements are tested too, and q up to 1e-8 off
-                // counts as on a face: nodes on remeshed oblique walls sit ~1e-9 off the old facets.
+                // If curved, the nearest node's elements are tested too, and q up to 1e-8 (a
+                // heuristic) off counts as on a face: remeshed oblique walls sit off the old facets.
                 int    best_e_bfs    = curved ? best_e_patch : ((nn_nelem == 0) ? 0 : nn_elem[0]);
                 double best_min_bary = curved ? best_patch_bary : -1e30;
 

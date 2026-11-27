@@ -2575,18 +2575,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         else if (p.mesh.chunk_option != 2)
             die(EXIT_CONFIG_VALUE, "mesh.chunk_option must be 0, 1 or 2.");
-        // A remesh (in 3D always by MMG) sizes elements from mesh.resolution. Where the chord of
-        // an edge that long, or of the domain's diagonal if shorter, would sag past a tenth of an
-        // element's height across the shell (the most the generated mesh lets its spheres sag,
-        // mesh.cxx fine_cell_side), remeshing would leave elements below a thin shell's inner
-        // sphere. Checked here, so that a restart is refused as a fresh start is
-        // (mesh.use_mmg_init only builds the first mesh, and is checked there).
+        // A moving mesh whose remeshed edges would sag past sphere_sag_limit is refused here, so
+        // a restart is refused as a fresh start is (use_mmg_init is checked on its own mesh).
         if (p.control.has_moving_mesh) {
             const Mesh &m = p.mesh;
             const double ro = m.outer_radius, ri = ro - m.zlength;
-            // the domain's diagonal, the largest angle between two of its points (no shorter
-            // edge bounds a shell): for a great-circle chunk, between two corners as the generator
-            // places them; and the angle across its narrower side (a shell has none)
+            // the largest angle between two points of the domain, and the angle across its
+            // narrower side (a shell bounds neither)
             double diag = M_PI, narrow = M_PI;
             if (m.meshing_option == 1 && m.chunk_option == 1) {
                 diag = 2 * std::atan(std::hypot(std::tan(0.5 * m.xlength / ro),
@@ -2594,9 +2589,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 narrow = std::min(m.xlength, m.ylength) / ro;
             }
             else if (m.meshing_option == 1 && m.chunk_option == 0) {
-                // for a lon/lat chunk, between two points as far apart in longitude as it allows,
-                // up to half a turn, at the latitudes of its edges, or at an edge and the latitude
-                // facing it across the axis (a = -b half a turn apart, when the chunk spans that)
+                // longitudes apart by the span, up to half a turn; latitudes at the edges, or an
+                // edge and the latitude facing it across the axis
                 const double lat[2] = {m.lat_min * DEG2RAD, m.lat_max * DEG2RAD};
                 const double c = std::cos(std::min((m.lon_max - m.lon_min) * DEG2RAD, M_PI));
                 double cos_diag = 1;
@@ -2616,8 +2610,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                                   std::min((m.lon_max - m.lon_min) * DEG2RAD, M_PI) * widest);
             }
             const double limit = sphere_sag_limit(m);
-            // the sag of a chord len long, but no longer than the domain's diagonal, nor, if
-            // given, than an angle cap, on a sphere of radius r
+            // the sag on a sphere of radius r of a chord len long, its angle capped by diag and cap
             auto sag = [&](double len, double r, double cap = M_PI) {
                 const double a = std::min({2 * std::asin(std::min(1.0, 0.5 * len / r)), diag, cap});
                 return r * (1 - std::cos(0.5 * a));
@@ -2632,13 +2625,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "finer mesh.resolution, or control.has_moving_mesh = no.\n";
                 die(EXIT_CONFIG_VALUE);
             }
-            // MMG raises every target to its smallest size (mmg_adapt's hmin) and draws edges up
-            // to about sqrt(2) times their target where the domain has room for them: as an
-            // estimate, no longer than its diagonal, nor than a square's across its narrower side
-            // (a chunk 35 km square drew 1.49 hmin, a ring 1 degree wide and 350 long edges
-            // sagging under 300 m where sqrt(2) hmin would sag 3.3 km). Such an edge must not sag
-            // past the limit on either sphere (at one angle the outer sags more, at one length the
-            // inner); the check after each remesh stops what the estimate misses.
+            // MMG's edges reach sqrt(2) times its hmin (mmg_adapt, MMG3D_LOPTL_DEL), at most diag or
+            // a square across the narrower side (an estimate); none may sag past the limit.
             const double hmin = std::pow(m.smallest_size, 1.0 / NDIMS) * m.resolution *
                                 std::pow(m.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
             const double room = std::sqrt(2.0) * narrow;
@@ -2679,9 +2667,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "control.surface_process_option diffuses between the two ends of "
                 "the surface, which a full annulus does not have.");
 #endif
-        // Remeshing options 1, 11 and 13 restore the bottom, and stop the run as necked through
-        // at a remesh that finds a top node less than smallest_size^(1/NDIMS) * resolution above
-        // it (remeshing.cxx flatten_bottom): a shell thinner than that is warned of.
+        // flatten_bottom (options 1, 11, 13) stops a remesh that finds a top node within
+        // smallest_size^(1/NDIMS) * resolution of the bottom: warn of a thinner shell.
         const int restore = p.mesh.remeshing_option;
         if (p.control.has_moving_mesh && (restore == 1 || restore == 11 || restore == 13)) {
             const double neck = std::pow(p.mesh.smallest_size, 1.0 / NDIMS) * p.mesh.resolution;
@@ -2775,7 +2762,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
              "bc.vbc_n0 to bc.vbc_n3 codes 11 or 13 (other than on the n0 and n1 of a generated "
              "lon/lat chunk)"},
 #ifdef THREED
-            // a full shell's closed surface: neither checked there yet
+            // not supported on a full shell's closed surface
             {p.mesh.chunk_option == 2 && p.control.surface_process_option != 0,
              "control.surface_process_option in a full shell (mesh.chunk_option 2)"},
             {p.mesh.chunk_option == 2 && (p.ic.weakzone_option == 936 ||

@@ -5223,12 +5223,10 @@ struct OldMesh {
     {}
 };
 
-// The radius of the sphere the old mesh's boundary flag (BOUNDZ0 or BOUNDZ1) lies on, or 0 when
-// its nodes are not on one: spread over 1e-9 of the radius (a millimetre on a 1000 km annulus).
-// A held node keeps its radius as it moves (keep_held_radii), so a sphere stays one to rounding;
-// its nodes on the walls in skip, which move them, are left out. For each such n wall, wall_r
-// takes the one radius its nodes on the boundary share, if they do, or 0: a plane moved along its
-// normal carries the points it shares with a sphere onto another sphere.
+// The radius of the sphere the old mesh's boundary flag (BOUNDZ0 or BOUNDZ1) lies on to 1e-9 of it
+// (held nodes keep their radii, keep_held_radii), or 0, leaving out its nodes on the walls in skip.
+// For each such n wall, wall_r takes the one radius its nodes on the boundary share, or 0: a plane
+// moved along its normal carries the points it shares with a sphere onto another sphere.
 double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r[nbdrytypes])
 {
     std::vector<uint> at(old.coord.size(), 0);
@@ -5440,12 +5438,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }        
 #endif
 
-        // Options 1, 11 and 13 restored the bottom to its sphere: so do the points the mesher
-        // added on its facets. A boundary held at zero radial velocity that lay on a sphere
-        // goes back on that sphere, wherever the mesher moved its nodes; one with relief keeps it.
-        // Its nodes on n walls go back within the walls' planes. Those on a wall that moves them
-        // (walls_moving_nodes) go back to the radius they share, which the wall's moves gave
-        // them, or, if they share none, stay where the wall and the mesher put them.
+        // the bottom options 1, 11 and 13 restored, and each held boundary that lay on a sphere,
+        // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it
         if (param.mesh.geometry_option == 1) {
             const uint restored = (param.mesh.remeshing_option == 1 ||
                                    param.mesh.remeshing_option == 11 ||
@@ -5462,9 +5456,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             if (snap)
                 put_on_spheres(param, var, snap, r_top, r_bottom, moving, var.bnormals, wall_r);
 #ifdef THREED
-            // validate_parameters checks mesh.resolution against the shell's thickness, but MMG
-            // sizes can run past it: check the spheres the nodes went back on, before the fields
-            // are interpolated onto the mesh.
+            // MMG's sizes can run past what validate_parameters checks: check the spheres before
+            // the fields are interpolated onto the mesh
             require_shell_on_spheres(param, var, r_top,
                                      restored ? param.mesh.outer_radius - param.mesh.zlength
                                               : r_bottom,

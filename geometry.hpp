@@ -5,9 +5,9 @@
 #include <cmath>
 
 // "Up" and depth for mesh.geometry_option. In a box (0) up is +z and the elevation of x is
-// x[NDIMS-1] exactly, so box runs stay bit-exact. With 1 (centred at the origin) up is radial
-// and the elevation is |x| - mesh.outer_radius. Both are negative below the top surface.
-// The forms taking radius read 0 as a box, for code that keeps no Param.
+// x[NDIMS-1] exactly. With 1 (centred at the origin) up is radial and the elevation is
+// |x| - mesh.outer_radius. Both are negative below the top surface. The forms taking radius
+// read 0 as a box, for code that keeps no Param.
 inline double top_radius(const Param &param)
 {
     return param.mesh.geometry_option == 0 ? 0 : param.mesh.outer_radius;
@@ -85,17 +85,16 @@ inline double along_surface(const Param &param, ConstArrayAccessor x)
 #endif
 }
 
-// The most a chord of a spherical shell's top or bottom may sag: a tenth of an element's height
-// across the shell (mesh.zlength over its layers of about mesh.resolution). The generated 3D mesh
-// keeps to it, a remesh is held to it and checked against it.
+// The most a chord of a spherical shell's top or bottom may sag: a tenth (a heuristic) of an
+// element's height across the shell, mesh.zlength over its layers of about mesh.resolution.
 inline double sphere_sag_limit(const Mesh &m)
 {
     return 0.1 * m.zlength / std::max(1.0, std::ceil(m.zlength / m.resolution));
 }
 
 // The longest MMG target on a sphere of radius r of a 3D spherical shell: the chord that sags by
-// sphere_sag_limit, over sqrt(2) for the edges MMG makes up to about that much longer than their
-// target. None (infinity) where that sag reaches r, as no chord sags past it.
+// sphere_sag_limit, over sqrt(2) for MMG's edges up to that much longer than their target
+// (MMG3D_LOPTL_DEL). None (infinity) where that sag reaches r, as no chord sags past it.
 inline double sphere_edge_cap(const Mesh &m, double r)
 {
     const double sag = sphere_sag_limit(m);
@@ -103,10 +102,9 @@ inline double sphere_edge_cap(const Mesh &m, double r)
     return std::sqrt(2.0) * std::sqrt(2 * r * sag - sag * sag);
 }
 
-// PT's damping length. A box's longest side. With geometry_option 1, the larger of the thickness
-// and the longest arc along the top surface (at most half a great circle), but at most three times
-// the thickness: a shell held on a sphere converges fastest near twice its thickness, a sector
-// pushed at a wall near its arc, and a much longer arc stalls accelerated PT on fine meshes.
+// PT's damping length: a box's longest side; with geometry_option 1 the larger of the thickness
+// and the longest arc of the top (at most half a great circle), capped at three times the
+// thickness (a heuristic).
 inline double domain_length(const Param &param)
 {
     const Mesh &m = param.mesh;

@@ -2050,10 +2050,7 @@ static int arc_pieces(double span)
 }
 
 #ifdef THREED
-// A 3D shell's sphere grid comes from the resolution. Where the chords of its cells, diagonals
-// included, would sag below their sphere through more than three quarters of the shell's
-// thickness, the mesh would fold or leave the shell; there the grid is refined until no chord
-// sags more than a tenth of the element height across the shell (zlength over its layers).
+// the angle at the centre between two directions
 static double centre_angle(const double a[3], const double b[3])
 {
     const double dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
@@ -2061,19 +2058,21 @@ static double centre_angle(const double a[3], const double b[3])
     return std::acos(std::max(-1.0, std::min(1.0, dot / std::sqrt(aa * bb))));
 }
 
+// whether a cell diagonal's chord would sag through three quarters (a heuristic) of the shell,
+// where its mesh would fold or leave the shell: such a grid is refined to fine_cell_side
 static bool sags_through(const Mesh &m, double diagonal)
 {
     return m.outer_radius * (1 - std::cos(0.5 * diagonal)) > 0.75 * m.zlength;
 }
 
-// the side of a square cell whose diagonal sags a tenth of the element height across the shell
+// the side of a square cell whose diagonal sags by sphere_sag_limit
 static double fine_cell_side(const Mesh &m)
 {
     return 2 * std::acos(1 - sphere_sag_limit(m) / m.outer_radius) / std::sqrt(2.0);
 }
 
-// The first element that turns against the others or is nearly flat (|6V| below 1e-6 of its
-// longest edge cubed; a tetrahedron TetGen accepts is far from that), or -1.
+// The first element that turns against the others or is nearly flat (|6V| below 1e-6, a
+// heuristic, of its longest edge cubed), or -1.
 static int first_unsound_element(const Variables &var)
 {
     const array_t &x = *var.coord;
@@ -2173,11 +2172,8 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const int nmin = arc_pieces(span);
     int n_out = std::max(nmin, static_cast<int>(std::ceil(r_out * span / m.resolution)));
     int n_in = std::max(nmin, static_cast<int>(std::ceil(r_in * span / m.resolution)));
-    // Each arc is split until no chord sags below it more than a tenth of the element height
-    // across the shell (sphere_sag_limit, as in 3D's fine_cell_side): a triangle with two nodes
-    // on the inner arc has its centre below that circle once the chord between them sags past
-    // about half the thickness, and Triangle spans a thin shell with such triangles at
-    // mesh.min_angle = 0. A shell thick for its resolution keeps its arcs.
+    // Split each arc until no chord sags past sphere_sag_limit, or a thin shell's triangles
+    // (mesh.min_angle 0) put their centres below the inner arc.
     const double limit = sphere_sag_limit(m);
     auto pieces = [&](double r) {
         return static_cast<int>(std::ceil(span / (2 * std::acos(std::max(-1.0, 1 - limit / r)))));
@@ -2253,9 +2249,8 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
     if (sags_through(m, widest))
         n = std::max(n, static_cast<int>(std::ceil(0.5 * M_PI / fine_cell_side(m))));
 
-    // A coarse grid can leave TetGen a point on a facet that the projection onto the sphere
-    // pushes through its elements, or a flat element between two radial lines; another grid
-    // meshes differently, so a finer one is tried, six times at most.
+    // A coarse grid can leave a point that the projection pushes through its elements, or a flat
+    // element: a finer grid, meshed differently, is tried, six times (a heuristic) at most.
     for (int attempt = 0; ; ++attempt) {
         // One direction per point (a, b, c) of the cube's surface lattice, [0, n]^3: a point on an
         // edge or a corner is shared by the faces that meet there.
@@ -2325,12 +2320,11 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
     require_mmg_init_in_shell(param, var);
 }
 
-// mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk whose surface is the
-// boundary of a longitude x latitude x radius grid, nodes about mesh.resolution apart along its
-// widest parallel, closer where the spheres' chords would sag through the shell or a latitude
-// wall would bow too far between them. The outer sphere is BOUNDZ1, the inner BOUNDZ0, the
-// longitude walls n0 and n1 and the latitude walls (cones) BOUNDY0 and BOUNDY1. With mesh.chunk_option 1 the grid is in
-// angles a, b along the axes x, y at its centre c (points c + tan(a) x + tan(b) y): n0 to n3.
+// mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk bounded by a longitude x
+// latitude x radius grid, nodes about mesh.resolution apart along its widest parallel: spheres
+// BOUNDZ1 and BOUNDZ0, longitude walls n0 and n1, latitude walls (cones) BOUNDY0 and BOUNDY1.
+// With mesh.chunk_option 1 the grid is in angles a, b along the axes x, y at its centre c
+// (points c + tan(a) x + tan(b) y), walls n0 to n3.
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
     const Mesh &m = param.mesh;
@@ -2385,9 +2379,8 @@ static void new_mesh_spherical(const Param& param, Variables& var)
         nlat = std::max(nlat, static_cast<int>(std::ceil((great ? 2 * hb : dlat) / side)));
         nlon = std::max(nlon, static_cast<int>(std::ceil((great ? 2 * ha : dlon) / lon_side)));
     }
-    // A latitude wall, a cone, runs between longitude nodes as chords, which bow toward the pole;
-    // on a narrow parallel at a coarse resolution a wall could bow past the other one. Cut the
-    // longitudes finer until no wall bows by more than a tenth of a latitude spacing.
+    // A latitude wall's chords bow toward the pole, past the other wall on a narrow parallel:
+    // cut the longitudes until none bows by more than a tenth (a heuristic) of a latitude spacing.
     if (!great) {
         auto bow = [&](int n) {
             double most = 0;
@@ -2401,8 +2394,7 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
     const uint flag_j0 = great ? BOUNDN2 : BOUNDY0, flag_j1 = great ? BOUNDN3 : BOUNDY1;
 
-    // As for the full shell, a grid whose mesh comes out with a fold or a flat element after the
-    // projection is replaced by a finer one, six times at most.
+    // As for the full shell, a grid whose mesh folds or flattens is replaced by a finer one.
     for (int attempt = 0; ; ++attempt) {
         // Number the grid nodes on the chunk's surface only.
         auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
@@ -4204,14 +4196,11 @@ void create_markers(const Param& param, Variables& var)
 
 
 #ifdef THREED
-// Every element centre inside the shell, and no edge of a boundary facet on a sphere whose
-// radius is known (r_top, r_bottom; 0: not checked) sagging past a tenth of an element's height
-// across the shell (the grid's own bound, fine_cell_side), or the run stops with what made the
-// mesh and what to change. The bottom's facets are flat, below its sphere: an element standing
-// low on one has its centre below the sphere too, so a centre is held to the lowest point of
-// the bottom's facets. A moving wall's nodes on a sphere sit at a radius of their own
-// (put_on_spheres): an edge's sag is that of the sphere's chord between its two ends'
-// directions, and a centre is held to the highest of the top sphere and its own nodes on it.
+// Stop with what made the mesh and what to change unless every element centre lies above the
+// lowest point of the bottom's flat facets and below the top sphere (or its own nodes on it),
+// and no boundary edge on a sphere of known radius (r_top, r_bottom; 0: not checked) sags past
+// sphere_sag_limit, measured from the angle between its ends (a moving wall's nodes sit at
+// radii of their own, put_on_spheres).
 void require_shell_on_spheres(const Param &param, const Variables &var, double r_top,
                               double r_bottom, const char *what, const char *advice)
 {
@@ -4299,14 +4288,11 @@ void require_shell_on_spheres(const Param &param, const Variables &var, double r
 #endif
 
 
-// mesh.geometry_option 1: the nodes of the boundaries in flags (BOUNDZ1, BOUNDZ0) back on their
-// spheres along their radii, at r_top and r_bottom (by default outer_radius and outer_radius -
-// zlength). A mesher's points on the flat facets lie up to a facet's sag, L^2 / 8R, inside; a
-// radial move keeps a node on every wall that passes the centre, as generated walls do. With
-// wall_normals (the planes of the n walls), a node on n walls goes along its radius less their
-// normals instead, staying in their planes. Nodes on a wall in skip go to that wall's radius in
-// wall_radius (by sphere: [0] the bottom, [1] the top), and stay where it is 0, not given, or
-// they are on two such walls.
+// Put the nodes of the boundaries in flags (BOUNDZ1, BOUNDZ0) back on their spheres, at r_top and
+// r_bottom (0: outer_radius and outer_radius - zlength), along their radii, or with wall_normals
+// along their radii less those normals, staying in the planes of their n walls. Nodes on one wall
+// in skip go to its radius in wall_radius ([0] bottom, [1] top); with none given, or 0, or on two
+// such walls, they stay.
 void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top, double r_bottom,
                     uint skip, const array_t *wall_normals, const double (*wall_radius)[nbdrytypes])
 {

@@ -188,7 +188,7 @@ struct Mesh {
     double outer_radius;
     double angle_min, angle_max;  // 2D geometry_option 1: degrees from +z toward +x
     double lon_min, lon_max, lat_min, lat_max;  // 3D geometry_option 1: degrees
-    int chunk_option;             // 3D geometry_option 1: 0 = lon/lat chunk, 1 = great-circle chunk
+    int chunk_option;             // 3D geometry_option 1: 0 lon/lat, 1 great-circle, 2 full shell
     double chunk_center_lon, chunk_center_lat, chunk_azimuth;  // chunk_option 1: degrees
     double resolution;
     double smallest_size;

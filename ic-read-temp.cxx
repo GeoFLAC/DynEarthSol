@@ -205,13 +205,8 @@ void read_external_temperature_from_comsol(const Param &param,
     compute_volume(input_coord, input_connectivity, volume);
     //print(std::cout, volume);
     #pragma acc wait
-    // The barycentric weights divide by each element's volume as its nodes run, which
-    // compute_volume gives in 3D; its 2D area is unsigned and takes the sign of its nodes' turn
-    // here. Where that volume is no more than the rounding its own terms leave (Shewchuk's
-    // orient3d and orient2d bounds), it is taken again from the node whose edges leave the least
-    // rounding, the same node for any order of the element's nodes, with the sign of that order.
-    // An element whose volume is within even that rounding has none to divide by, its nodes on
-    // a plane (a line in 2D), and is refused; a thin element with one is kept.
+    // Signed volumes (2D areas signed by their nodes' turn); one within its rounding (Shewchuk's
+    // orient bounds) is retaken from the node leaving the least, and refused if still within it.
     const double eps = std::numeric_limits<double>::epsilon();
     for (int m=0; m<nelem; ++m) {
         ConstConnAccessor conn = input_connectivity[m];
