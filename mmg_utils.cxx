@@ -135,8 +135,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     // hmin < hmax.
     const double res   = mesh.resolution;
     const double hmax  = std::pow(mesh.largest_size,  1.0 / NDIMS) * res;
-    const double hmin  = std::pow(mesh.smallest_size, 1.0 / NDIMS) * res
-                         * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+    const double hmin  = mmg_hmin(mesh);
     const double hausd = mesh.mmg_hausd_factor * res;
 
     // The contract: a required element's nodes are required.

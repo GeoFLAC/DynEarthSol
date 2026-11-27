@@ -50,8 +50,7 @@ const double sizefactor = 0.433;
 #endif
 
 // Size floors from mesh.smallest_size, in mesh units: every remesh size test built on
-// smallest_size reads them here, except MMG's edge floor: mmg_adapt (mmg_utils.cxx) derives
-// MMG's hmin/hmax itself, hmin raised by mmg_remesh_defensive_tiny_ratio. Keep the two in step.
+// smallest_size reads them here, except MMG's edge floor, mmg_hmin (mmg_utils.hpp).
 struct RefineFloors {
     double hmin;          // trigger edge length  = smallest_size^(1/NDIMS) * resolution
     double smallest_vol;  // min element measure  = smallest_size * sizefactor * resolution^NDIMS
@@ -60,7 +59,7 @@ struct RefineFloors {
 RefineFloors refine_floors(const Mesh &m)
 {
     RefineFloors f;
-    f.hmin         = std::pow(m.smallest_size, 1.0/NDIMS) * m.resolution;
+    f.hmin         = remesh_min_edge(m);
     f.smallest_vol = m.smallest_size * sizefactor * std::pow(m.resolution, NDIMS);
     f.min_dist     = std::pow(m.smallest_size * sizefactor, 1.0/NDIMS) * m.resolution;
     return f;
@@ -264,10 +263,7 @@ void flatten_chunk_walls(const uint_vec &old_bcflag, double *qcoord, const doubl
             const double d = (l[0]*p[0] + l[1]*p[1] + l[2]*p[2]) / (ln * ln);
             for (int k=0; k<NDIMS; ++k) p[k] = d * l[k];
         }
-        if (non > 0 && (old_bcflag[i] & BOUNDZ0)) {
-            const double sc = bottom_radius / std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]);
-            for (int k=0; k<NDIMS; ++k) p[k] *= sc;
-        }
+        if (non > 0 && (old_bcflag[i] & BOUNDZ0)) put_at_radius(bottom_radius, p);
         for (int t=0; t<NSIDEWALL; ++t) {
             const double *m = wall[t];
             if (!(old_bcflag[i] & (BOUNDN0 << t)) && m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > -min_dist) {
@@ -5647,12 +5643,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             int n = (*var.bnodes[iboundz0])[i];
             if (radius == 0)
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-            else {
-                double r2 = 0;
-                for (int d=0; d<NDIMS; ++d) r2 += (*var.coord0)[n][d] * (*var.coord0)[n][d];
-                const double scale = (radius - param.mesh.zlength) / std::sqrt(r2);
-                for (int d=0; d<NDIMS; ++d) (*var.coord0)[n][d] *= scale;
-            }
+            else
+                put_at_radius(radius - param.mesh.zlength, (*var.coord0)[n]);
             // Reest temperature of the bottom nodes to mantle temperature
             (*var.temperature)[n] = var.bottom_temperature;
         }
@@ -5698,12 +5690,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             for (int d=0; d<nd; ++d)
                 (*var.coord0)[n][d] =
                     (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-            if (sector) {
-                double r2 = 0;
-                for (int d=0; d<NDIMS; ++d) r2 += (*var.coord0)[n][d] * (*var.coord0)[n][d];
-                const double scale = bottom_radius / std::sqrt(r2);
-                for (int d=0; d<NDIMS; ++d) (*var.coord0)[n][d] *= scale;
-            }
+            if (sector) put_at_radius(bottom_radius, (*var.coord0)[n]);
         }
     }
 #ifdef NPROF_DETAIL

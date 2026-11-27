@@ -1,8 +1,21 @@
 #ifndef DYNEARTHSOL3D_MMG_UTILS_HPP
 #define DYNEARTHSOL3D_MMG_UTILS_HPP
 
+#include <cmath>
 #include <vector>
 #include "parameters.hpp"
+
+// The shortest edge a remesh keeps, smallest_size^(1/NDIMS) * resolution (refine_floors), and
+// MMG's hmin, that raised by mmg_remesh_defensive_tiny_ratio^(1/NDIMS) (mmg_adapt).
+inline double remesh_min_edge(const Mesh &mesh)
+{
+    return std::pow(mesh.smallest_size, 1.0 / NDIMS) * mesh.resolution;
+}
+
+inline double mmg_hmin(const Mesh &mesh)
+{
+    return remesh_min_edge(mesh) * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+}
 
 // The input of one mmg_adapt pass. Index arrays are 0-based; mmg_adapt never writes them.
 struct MMGInput {

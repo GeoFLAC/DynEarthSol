@@ -2233,6 +2233,29 @@ double worst_elem_quality(const array_t &coord, const conn_t &connectivity,
     return q;
 }
 
+// PT's damping length: a box's longest side; with geometry_option 1 the larger of the thickness
+// and the longest arc of the top (at most half a great circle), capped at three times the
+// thickness (a heuristic).
+static double domain_length(const Param &param)
+{
+    const Mesh &m = param.mesh;
+    if (m.geometry_option == 0) {
+        double length = std::max(m.xlength, m.zlength);
+#ifdef THREED
+        length = std::max(length, m.ylength);
+#endif
+        return length;
+    }
+#ifdef THREED
+    const double arc = m.chunk_option == 1 ? std::max(m.xlength, m.ylength)
+        : m.chunk_option == 2 ? M_PI * m.outer_radius
+        : m.outer_radius * std::max(m.lon_max - m.lon_min, m.lat_max - m.lat_min) * DEG2RAD;
+#else
+    const double arc = m.outer_radius * (m.angle_max - m.angle_min) * DEG2RAD;
+#endif
+    return std::min(std::max(std::min(arc, M_PI * m.outer_radius), m.zlength), 3 * m.zlength);
+}
+
 void compute_pt_factors(const Param& param, const Variables& var,
                         double_vec& stress_fraction, double_vec& mobility,
                         double_vec& height, double_vec& effective_viscosity)

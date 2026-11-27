@@ -15,6 +15,7 @@
 #include "utils.hpp"
 #include "bc.hpp"
 #include "geometry.hpp"
+#include "mmg_utils.hpp"
 
 
 static void declare_parameters(opt::Registry &cfg,
@@ -2613,7 +2614,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // the sag on a sphere of radius r of a chord len long, its angle capped by diag and cap
             auto sag = [&](double len, double r, double cap = M_PI) {
                 const double a = std::min({2 * std::asin(std::min(1.0, 0.5 * len / r)), diag, cap});
-                return r * (1 - std::cos(0.5 * a));
+                return chord_sag(r, a);
             };
             // on the top: below it the remesh holds MMG's targets to each sphere's sphere_edge_cap
             const double by_res = sag(m.resolution, ro);
@@ -2627,8 +2628,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             // MMG's edges reach sqrt(2) times its hmin (mmg_adapt, MMG3D_LOPTL_DEL), at most diag or
             // a square across the narrower side (an estimate); none may sag past the limit.
-            const double hmin = std::pow(m.smallest_size, 1.0 / NDIMS) * m.resolution *
-                                std::pow(m.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+            const double hmin = mmg_hmin(m);
             const double room = std::sqrt(2.0) * narrow;
             const double by_mmg = std::max(sag(std::sqrt(2.0) * hmin, ro, room),
                                            sag(std::sqrt(2.0) * hmin, ri, room));
@@ -2671,7 +2671,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // smallest_size^(1/NDIMS) * resolution of the bottom: warn of a thinner shell.
         const int restore = p.mesh.remeshing_option;
         if (p.control.has_moving_mesh && (restore == 1 || restore == 11 || restore == 13)) {
-            const double neck = std::pow(p.mesh.smallest_size, 1.0 / NDIMS) * p.mesh.resolution;
+            const double neck = remesh_min_edge(p.mesh);
             if (p.mesh.zlength < neck)
                 std::cerr << "Warning: the shell, " << p.mesh.zlength << " thick, is thinner than "
                           << "smallest_size^(1/NDIMS) * resolution, " << neck << ": "
@@ -2775,7 +2775,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // PT holds each node's constraints, not the rigid turn that apply_vbcs takes out of
             // a domain whose spheres hold no tangential velocity (free or code 1, or released)
             {p.control.has_PT &&
-             (is_full_annulus(p.mesh) || is_full_shell(p.mesh)) &&
+             is_closed_domain(p.mesh) &&
              !(at_rest(side[iboundz0]) && side[iboundz0].release_time == never) &&
              !(at_rest(side[iboundz1]) && side[iboundz1].release_time == never),
              "control.has_PT in a full annulus or shell whose spheres can both slide"},

@@ -1860,6 +1860,16 @@ void new_mesh_regular(const Param& param, Variables& var)
 }
 
 
+// The element size Triangle (an area) or TetGen (a volume) is held to for mesh.resolution.
+static double typical_elem_size(const Mesh &m)
+{
+#ifdef THREED
+    return 0.7 * m.resolution * m.resolution * m.resolution;
+#else
+    return 1.5 * m.resolution * m.resolution;
+#endif
+}
+
 void new_mesh_uniform_resolution(const Param& param, Variables& var)
 {
     int npoints = 4 * (NDIMS - 1); // 2D:4;  3D:8
@@ -1914,7 +1924,7 @@ void new_mesh_uniform_resolution(const Param& param, Variables& var)
         init_segflags[2] = BOUNDX1;
         init_segflags[3] = BOUNDZ1;
 
-        elem_size = 1.5 * param.mesh.resolution * param.mesh.resolution;
+        elem_size = typical_elem_size(param.mesh);
 
         // Need to modify when nregions > 1.
         for (int i = 0; i < nregions; i++) {
@@ -2016,8 +2026,7 @@ void new_mesh_uniform_resolution(const Param& param, Variables& var)
         init_segflags[4] = BOUNDY1;
         init_segflags[5] = BOUNDZ1;
 
-        elem_size = 0.7 * param.mesh.resolution
-            * param.mesh.resolution * param.mesh.resolution;
+        elem_size = typical_elem_size(param.mesh);
 
         // Need to modify when nregions > 1. Using .poly file might be better.
         for (int i = 0; i < nregions; i++) {
@@ -2049,6 +2058,41 @@ static int arc_pieces(double span)
     return static_cast<int>(std::ceil(span / (2 * M_PI / 3) - 1e-9));
 }
 
+// The regions of new_mesh_uniform_resolution, their seeds all at seed, inside the domain.
+static std::vector<double> region_seeds(const Param &param, const double seed[NDIMS])
+{
+    const int attr_ndata = NDIMS+2;
+    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
+    std::vector<double> regattr(nregions * attr_ndata);
+    for (int i = 0; i < nregions; i++) {
+        for (int d = 0; d < NDIMS; d++) regattr[i * attr_ndata + d] = seed[d];
+        regattr[i * attr_ndata + NDIMS] = 0;
+        regattr[i * attr_ndata + NDIMS + 1] = -1;
+    }
+    return regattr;
+}
+
+// Meshes a spherical domain's boundary and puts its top and bottom nodes on their spheres.
+static void mesh_on_spheres(const Param &param, Variables &var, const std::vector<double> &points,
+                            const std::vector<int> &segments, const std::vector<int> &segflags,
+                            const double seed[NDIMS], int vertex_per_polygon)
+{
+    const std::vector<double> regattr = region_seeds(param, seed);
+    points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
+                   static_cast<int>(segflags.size()), segments.data(), segflags.data(),
+                   static_cast<int>(regattr.size()) / (NDIMS+2), regattr.data(),
+                   typical_elem_size(param.mesh), vertex_per_polygon);
+    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
+}
+
+// Stops at a fold of the initial mesh. An element thinner than a facet's sag would turn inside
+// out; no boundary segment can cross another unless one does, so no segments are tested.
+static void check_initial_fold(const Variables &var)
+{
+    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
+                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+}
+
 #ifdef THREED
 // the angle at the centre between two directions
 static double centre_angle(const double a[3], const double b[3])
@@ -2062,13 +2106,13 @@ static double centre_angle(const double a[3], const double b[3])
 // where its mesh would fold or leave the shell: such a grid is refined to fine_cell_side
 static bool sags_through(const Mesh &m, double diagonal)
 {
-    return m.outer_radius * (1 - std::cos(0.5 * diagonal)) > 0.75 * m.zlength;
+    return chord_sag(m.outer_radius, diagonal) > 0.75 * m.zlength;
 }
 
 // the side of a square cell whose diagonal sags by sphere_sag_limit
 static double fine_cell_side(const Mesh &m)
 {
-    return 2 * std::acos(1 - sphere_sag_limit(m) / m.outer_radius) / std::sqrt(2.0);
+    return sag_angle(m.outer_radius, sphere_sag_limit(m)) / std::sqrt(2.0);
 }
 
 // The first element that turns against the others or is nearly flat (|6V| below 1e-6, a
@@ -2108,6 +2152,17 @@ static void discard_mesh(Variables &var)
     var.regattr = nullptr;
 }
 
+// Whether to keep the mesh of a 3D spherical generator's grid: one with no folded or flat
+// element, or the seventh grid (six retries, a heuristic). Else it is discarded for a finer grid,
+// meshed differently: a coarse grid can leave a point that the projection pushes through its
+// elements.
+static bool keep_grid_mesh(Variables &var, int attempt)
+{
+    if (attempt == 6 || first_unsound_element(var) < 0) return true;
+    discard_mesh(var);
+    return false;
+}
+
 // After the last grid: stop at a fold (check_mesh_tangle reports it) or a flat element.
 static void require_sound_mesh(const Variables &var)
 {
@@ -2116,10 +2171,7 @@ static void require_sound_mesh(const Variables &var)
         std::cerr << "Error: the initial spherical mesh has a folded or flat element on every grid "
                   << "tried; use a finer mesh.resolution, or mesh.max_ratio > 0 for TetGen to "
                   << "improve its elements.\n";
-    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
-    // another unless one does, so the fold test alone (no segments) suffices.
-    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
-                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+    check_initial_fold(var);
     if (e >= 0) {
         std::cerr << "Error: element #" << e << " is flat: |6V| is below 1e-6 of its longest edge "
                   << "cubed.\n";
@@ -2176,7 +2228,7 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     // (mesh.min_angle 0) put their centres below the inner arc.
     const double limit = sphere_sag_limit(m);
     auto pieces = [&](double r) {
-        return static_cast<int>(std::ceil(span / (2 * std::acos(std::max(-1.0, 1 - limit / r)))));
+        return static_cast<int>(std::ceil(span / sag_angle(r, limit)));
     };
     n_out = std::max(n_out, pieces(r_out));
     n_in = std::max(n_in, pieces(r_in));
@@ -2202,28 +2254,11 @@ static void new_mesh_spherical(const Param& param, Variables& var)
         for (int k=0; k<n_side; ++k, ++i) link(i, (i+1) % npoints, BOUNDN0);
     }
 
-    // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
-    const int attr_ndata = NDIMS+2;
-    const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
-    std::vector<double> regattr(nregions * attr_ndata);
     const double r_mid = r_out - 0.5 * m.zlength;
     const double a_mid = a0 + 0.5 * span;
-    for (int i = 0; i < nregions; i++) {
-        regattr[i * attr_ndata] = r_mid * std::sin(a_mid);
-        regattr[i * attr_ndata + 1] = r_mid * std::cos(a_mid);
-        regattr[i * attr_ndata + 2] = 0;
-        regattr[i * attr_ndata + 3] = -1;
-    }
-
-    const double elem_size = 1.5 * m.resolution * m.resolution;
-    points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
-                   static_cast<int>(segflags.size()), segments.data(), segflags.data(),
-                   nregions, regattr.data(), elem_size, 0);
-    put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
-    // An element thinner than a facet's sag would turn inside out; no boundary segment can cross
-    // another unless one does, so the fold test alone (no segments) suffices.
-    check_mesh_tangle("initial mesh, its top and bottom on their spheres", *var.coord,
-                      *var.connectivity, var.nelem, *var.segment, *var.segflag, 0);
+    const double seed[NDIMS] = {r_mid * std::sin(a_mid), r_mid * std::cos(a_mid)};
+    mesh_on_spheres(param, var, points, segments, segflags, seed, 0);
+    check_initial_fold(var);
 }
 
 #else
@@ -2249,8 +2284,6 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
     if (sags_through(m, widest))
         n = std::max(n, static_cast<int>(std::ceil(0.5 * M_PI / fine_cell_side(m))));
 
-    // A coarse grid can leave a point that the projection pushes through its elements, or a flat
-    // element: a finer grid, meshed differently, is tried, six times (a heuristic) at most.
     for (int attempt = 0; ; ++attempt) {
         // One direction per point (a, b, c) of the cube's surface lattice, [0, n]^3: a point on an
         // edge or a corner is shared by the faces that meet there.
@@ -2299,21 +2332,9 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
                 }
             }
 
-        // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
-        const int attr_ndata = NDIMS+2;
-        const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
-        std::vector<double> regattr(nregions * attr_ndata);
-        for (int i = 0; i < nregions; i++) {
-            regattr[i * attr_ndata + 2] = r_out - 0.5 * m.zlength;
-            regattr[i * attr_ndata + 4] = -1;
-        }
-
-        const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
-        points_to_mesh(param, var, 2 * np, points.data(), static_cast<int>(segflags.size()),
-                       segments.data(), segflags.data(), nregions, regattr.data(), elem_size, 3);
-        put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
-        if (attempt == 6 || first_unsound_element(var) < 0) break;
-        discard_mesh(var);
+        const double seed[NDIMS] = {0, 0, r_out - 0.5 * m.zlength};
+        mesh_on_spheres(param, var, points, segments, segflags, seed, 3);
+        if (keep_grid_mesh(var, attempt)) break;
         n += std::max(1, n / 4);
     }
     require_sound_mesh(var);
@@ -2394,7 +2415,6 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
     const uint flag_j0 = great ? BOUNDN2 : BOUNDY0, flag_j1 = great ? BOUNDN3 : BOUNDY1;
 
-    // As for the full shell, a grid whose mesh folds or flattens is replaced by a finer one.
     for (int attempt = 0; ; ++attempt) {
         // Number the grid nodes on the chunk's surface only.
         auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
@@ -2407,13 +2427,9 @@ static void new_mesh_spherical(const Param& param, Variables& var)
                     const double r = r_in + m.zlength * k / nr;
                     id[grid(i, j, k)] = static_cast<int>(points.size()) / NDIMS;
                     if (great) {
-                        const double ta = std::tan(-ha + 2 * ha * i / nlon);
-                        const double tb = std::tan(-hb + 2 * hb * j / nlat);
                         double v[3], v2 = 0;
-                        for (int d=0; d<3; ++d) {
-                            v[d] = cen[d] + ta * ax[d] + tb * ay[d];
-                            v2 += v[d] * v[d];
-                        }
+                        direction(i, j, nlon, nlat, v);
+                        for (int d=0; d<3; ++d) v2 += v[d] * v[d];
                         for (int d=0; d<3; ++d) points.push_back(r * v[d] / std::sqrt(v2));
                         continue;
                     }
@@ -2449,30 +2465,14 @@ static void new_mesh_spherical(const Param& param, Variables& var)
             }
         }
 
-        // Same regions as new_mesh_uniform_resolution: one seed, inside the domain.
-        const int attr_ndata = NDIMS+2;
-        const int nregions = (param.ic.mattype_option == 0) ? param.mat.nmat : 1;
-        std::vector<double> regattr(nregions * attr_ndata);
         const double r_mid = r_out - 0.5 * m.zlength;
         const double lon_mid = lon0 + 0.5 * dlon, lat_mid = lat0 + 0.5 * dlat;
         const double mid[3] = {great ? cen[0] : std::cos(lat_mid) * std::cos(lon_mid),
                                great ? cen[1] : std::cos(lat_mid) * std::sin(lon_mid),
                                great ? cen[2] : std::sin(lat_mid)};
-        for (int i = 0; i < nregions; i++) {
-            regattr[i * attr_ndata] = r_mid * mid[0];
-            regattr[i * attr_ndata + 1] = r_mid * mid[1];
-            regattr[i * attr_ndata + 2] = r_mid * mid[2];
-            regattr[i * attr_ndata + 3] = 0;
-            regattr[i * attr_ndata + 4] = -1;
-        }
-
-        const double elem_size = 0.7 * m.resolution * m.resolution * m.resolution;
-        points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
-                       static_cast<int>(segflags.size()), segments.data(), segflags.data(),
-                       nregions, regattr.data(), elem_size, 3);
-        put_on_spheres(param, var, BOUNDZ0 | BOUNDZ1);
-        if (attempt == 6 || first_unsound_element(var) < 0) break;
-        discard_mesh(var);
+        const double seed[NDIMS] = {r_mid * mid[0], r_mid * mid[1], r_mid * mid[2]};
+        mesh_on_spheres(param, var, points, segments, segflags, seed, 3);
+        if (keep_grid_mesh(var, attempt)) break;
         nlon += std::max(1, nlon / 4);
         nlat += std::max(1, nlat / 4);
     }
@@ -2729,12 +2729,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
      *    when meshing_option=91, the unit is mesh.resolution^dim.
      */
 
-#ifdef THREED
-    const double std_elem_size = 0.7 * param.mesh.resolution
-        * param.mesh.resolution * param.mesh.resolution;
-#else
-    const double std_elem_size = 1.5 * param.mesh.resolution * param.mesh.resolution;
-#endif
+    const double std_elem_size = typical_elem_size(param.mesh);
 
     std::FILE *fp = std::fopen(param.mesh.poly_filename.c_str(), "r");
     if (! fp) {
@@ -2989,9 +2984,8 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
     double *pcoord, *pregattr;
     int *pconnectivity, *psegment, *psegflag;
 
-    // a full shell encloses the origin, which is not part of the domain
     const double origin[NDIMS] = {};
-    const int nholes = is_full_shell(param.mesh) ? 1 : 0;
+    const int nholes = is_closed_domain(param.mesh) ? 1 : 0;
     if (param.mesh.use_mmg_init) {
         // Step 1: scale volume for coarse TetGen mesh
         double coarse_max_elem_size = max_elem_size;
@@ -3429,11 +3423,10 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
                                int *&pconnectivity, int *&psegment, int *&psegflag,
                                double *&pregattr)
 {
+    const double origin[NDIMS] = {};
+    const int nholes = is_closed_domain(mesh) ? 1 : 0;
 #ifdef THREED
 
-    // A full shell encloses the origin, which is not part of the domain.
-    const double origin[NDIMS] = {};
-    const int nholes = is_full_shell(mesh) ? 1 : 0;
     tetrahedralize_polyhedron(mesh.max_ratio,
                               mesh.min_tet_angle, max_elem_size,
                               vertex_per_polygon,
@@ -3450,9 +3443,6 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
 
 #else
 
-    // A full annulus encloses the origin, which is not part of the domain.
-    const double origin[NDIMS] = {};
-    const int nholes = is_full_annulus(mesh) ? 1 : 0;
     triangulate_polygon(mesh.min_angle, max_elem_size,
                         mesh.meshing_verbosity, mesh.max_steiner_factor,
                         npoints, n_init_segments, points,
@@ -4274,7 +4264,7 @@ void require_shell_on_spheres(const Param &param, const Variables &var, double r
             const double angle = std::atan2(std::sqrt(cross[0]*cross[0] + cross[1]*cross[1] +
                                                       cross[2]*cross[2]),
                                             a[0]*b[0] + a[1]*b[1] + a[2]*b[2]);
-            sag = std::max(sag, known * (1 - std::cos(0.5 * angle)));
+            sag = std::max(sag, chord_sag(known, angle));
         }
     }
     if (outside || sag > limit) {
@@ -4322,7 +4312,7 @@ void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top
         const bool one = (w & (w - 1)) == 0;
         int b = 0;
         while (!(w & (1U << b))) ++b;
-        radius[n] = (one && wall_radius) ? wall_radius[top[n]][b] : 0;
+        radius[n] = (one && wall_radius) ? wall_radius[top[n] ? 1 : 0][b] : 0;
     }
     for (int n=0; n<var.nnode; ++n) {
         if (radius[n] == 0) continue;

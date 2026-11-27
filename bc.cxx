@@ -1133,7 +1133,7 @@ namespace {
 // a whole.
 bool turns_freely(const Param &param, const Variables &var)
 {
-    if (!is_full_annulus(param.mesh) && !is_full_shell(param.mesh)) return false;
+    if (!is_closed_domain(param.mesh)) return false;
     for (int i=iboundz0; i<=iboundz1; ++i) {
         const SideBC &s = param.bc.side[i];
         for (int d=1; d<NDIMS; ++d)
@@ -1224,8 +1224,8 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
     #pragma acc wait
     long long sums[] = {l0, i00};
 #endif
-    const int nsum = sizeof(sums) / sizeof(sums[0]);
 #ifdef USEMPI
+    const int nsum = sizeof(sums) / sizeof(sums[0]);
     if (var.mpi && var.mpi->in_kernel()) var.mpi->sum(sums, nsum);
 #endif
     double omega[NDIMS == 3 ? 3 : 1];
@@ -1250,7 +1250,6 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
 #else
     omega[0] = (sums[0] / ls) / (sums[1] / is);
 #endif
-    (void)nsum;
     const int nn = var.nnode;   // ghosts too
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vel) firstprivate(nn, omega)
@@ -1588,7 +1587,8 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
     if (param.bc.has_elastic_foundation) {
         /* A restoration force on the bottom nodes proportional to total vertical displacement:
-         * in a sector the change of radius, along the radius, so a tangential move adds none */
+         * with mesh.geometry_option 1 the change of radius, along the radius, so a tangential
+         * move adds none */
         for (auto i=var.bnodes[iboundz0]->begin(); i<var.bnodes[iboundz0]->end(); ++i) {
             int n = *i;
             double x[NDIMS], x0[NDIMS], up[NDIMS];
@@ -1597,8 +1597,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 x0[d] = (*var.coord0)[n][d];
             }
             up_direction(param, x, up);
-            const double u = (param.mesh.geometry_option == 0) ? x[NDIMS-1] - x0[NDIMS-1] :
-                             elevation(param, x) - elevation(param, x0);
+            const double u = elevation(param, x) - elevation(param, x0);
             for (int d=0; d<NDIMS; ++d)
                 force[n][d] -= param.bc.elastic_foundation_constant * u * up[d];
         }

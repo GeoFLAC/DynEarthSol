@@ -58,6 +58,12 @@ inline bool is_full_shell(const Mesh &mesh)
 #endif
 }
 
+// A full annulus or shell: it encloses the origin, which is not part of it.
+inline bool is_closed_domain(const Mesh &mesh)
+{
+    return is_full_annulus(mesh) || is_full_shell(mesh);
+}
+
 // Where x lies along a 2D top surface, which orders it: x[0] in a box; with geometry_option 1,
 // the arc length at mesh.outer_radius from the middle angle mid (radians from +z toward +x) of
 // the sector, positive toward angle_max. A full annulus is cut at angle_min.
@@ -85,6 +91,29 @@ inline double along_surface(const Param &param, ConstArrayAccessor x)
 #endif
 }
 
+// The sag of a chord between two points angle apart (radians) on a sphere of radius r.
+inline double chord_sag(double r, double angle)
+{
+    return r * (1 - std::cos(0.5 * angle));
+}
+
+// The angle between two points on a sphere of radius r whose chord sags by sag; pi from 2r up.
+inline double sag_angle(double r, double sag)
+{
+    return 2 * std::acos(std::max(-1.0, 1 - sag / r));
+}
+
+// Moves x along its radius onto the sphere of radius r.
+#pragma acc routine seq
+template <class X>
+inline void put_at_radius(double r, X x)
+{
+    double r2 = 0;
+    for (int d=0; d<NDIMS; ++d) r2 += x[d] * x[d];
+    const double scale = r / std::sqrt(r2);
+    for (int d=0; d<NDIMS; ++d) x[d] *= scale;
+}
+
 // The most a chord of a spherical shell's top or bottom may sag: a tenth (a heuristic) of an
 // element's height across the shell, mesh.zlength over its layers of about mesh.resolution.
 inline double sphere_sag_limit(const Mesh &m)
@@ -100,29 +129,6 @@ inline double sphere_edge_cap(const Mesh &m, double r)
     const double sag = sphere_sag_limit(m);
     if (sag >= r) return HUGE_VAL;
     return std::sqrt(2.0) * std::sqrt(2 * r * sag - sag * sag);
-}
-
-// PT's damping length: a box's longest side; with geometry_option 1 the larger of the thickness
-// and the longest arc of the top (at most half a great circle), capped at three times the
-// thickness (a heuristic).
-inline double domain_length(const Param &param)
-{
-    const Mesh &m = param.mesh;
-    if (m.geometry_option == 0) {
-        double length = std::max(m.xlength, m.zlength);
-#ifdef THREED
-        length = std::max(length, m.ylength);
-#endif
-        return length;
-    }
-#ifdef THREED
-    const double arc = m.chunk_option == 1 ? std::max(m.xlength, m.ylength)
-        : m.chunk_option == 2 ? M_PI * m.outer_radius
-        : m.outer_radius * std::max(m.lon_max - m.lon_min, m.lat_max - m.lat_min) * DEG2RAD;
-#else
-    const double arc = m.outer_radius * (m.angle_max - m.angle_min) * DEG2RAD;
-#endif
-    return std::min(std::max(std::min(arc, M_PI * m.outer_radius), m.zlength), 3 * m.zlength);
 }
 
 // Unit vector against gravity at x.

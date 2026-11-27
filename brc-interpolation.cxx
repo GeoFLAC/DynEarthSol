@@ -16,6 +16,18 @@ namespace { // anonymous namespace
 
 typedef Array2D<double,NODES_PER_ELEM> brc_t;
 
+// How far inside an element a point lies: its smallest barycentric coordinate r, the last being
+// 1 less the others (negative outside).
+double min_bary_coord(const double *r)
+{
+    double min_bary = r[0], last = 1.0;
+    for (int d = 0; d < NDIMS; d++) {
+        if (r[d] < min_bary) min_bary = r[d];
+        last -= r[d];
+    }
+    return (last < min_bary) ? last : min_bary;
+}
+
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
                        const double_vec &source, double_vec &target, int ntarget)
@@ -237,12 +249,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 // std::cout << '\n';
                     goto found;
                 }
-                double min_bary = r[0], last = 1.0;
-                for (int d = 0; d < NDIMS; d++) {
-                    if (r[d] < min_bary) min_bary = r[d];
-                    last -= r[d];
-                }
-                if (last < min_bary) min_bary = last;
+                const double min_bary = min_bary_coord(r);
                 if (min_bary > best_patch_bary) {
                     best_patch_bary = min_bary;
                     best_e_patch = e;
@@ -293,13 +300,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
                                 int candidate = np_elem[jj];
                                 if (!visited.insert(candidate).second) continue;
                                 bary.transform(q, candidate, r);
-                                // min bary coord = how far inside (negative means outside)
-                                double min_bary = r[0];
-                                for (int d = 1; d < NDIMS; d++)
-                                    if (r[d] < min_bary) min_bary = r[d];
-                                double last = 1.0;
-                                for (int d = 0; d < NDIMS; d++) last -= r[d];
-                                if (last < min_bary) min_bary = last;
+                                const double min_bary = min_bary_coord(r);
                                 if (min_bary > best_min_bary) {
                                     best_min_bary = min_bary;
                                     best_e_bfs = candidate;
