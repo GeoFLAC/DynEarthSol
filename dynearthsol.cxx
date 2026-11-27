@@ -1376,7 +1376,10 @@ int main(int argc, const char* argv[])
             // Before update_mesh(): its compute_mass() then sees the converted
             // composition, for the next step and for a restart from this step,
             // which rebuilds the masses from it.
+            int_vec2D before;
+            if (var.mat->has_retention) before = *var.elemmarkers;
             phase_changes(param, var);
+            if (var.mat->has_retention) check_retention_phase_change(var, before);
 #ifdef USEMPI
             if (!var.mpi || !var.mpi->distributed())
 #endif

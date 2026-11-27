@@ -88,6 +88,17 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
+- Richards transport uses the retention law selected by `mat.retention_model`
+  (van Genuchten–Mualem, Brooks–Corey–Burdine or Gardner) for each material.
+  Saturation enters Bishop effective stress and the partly saturated bulk
+  weight. `ic.hydrostatic_head` sets the initial hydrostatic water table.
+  Remeshing conserves water content, which is the saturated Biot content
+  where every node is wet, and reports domain exchange and prescribed-pressure
+  reactions. In a mixed element, each material holds water in proportion to
+  its pore volume. Retention needs `control.is_quasi_static`. A run stops
+  when a phase change would alter the saturation at a node's pressure, or
+  when an undrained initial load leaves a node below a retention law's
+  air-entry pressure.
 
 - Vertical rate-controlled wells in `[fluid_source]` share one period table
   that scales every rate. Screens and point sources move with the
@@ -102,6 +113,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Analytical comparisons report pressure and settlement for 2D/3D Terzaghi
   consolidation. Two-well checks verify small-strain superposition and
   scheduled-volume closure. See `benchmarks/poromechanics/README.md`.
+
+- Infiltration, Bishop stress and gravity drainage checks enforce pressure,
+  settlement and fluid balance error limits against independent reference
+  solutions. With `--check-convergence`, the Bishop column and drainage
+  checks also refine the mesh and the timestep separately. Retention laws in
+  their saturated range must reproduce saturated flow bit for bit.
 
 - Independent Theis analytical benchmark reference for pumping, injection,
   rate changes and shut-in, with standalone checks requiring NumPy/SciPy.

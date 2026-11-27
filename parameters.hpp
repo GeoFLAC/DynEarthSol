@@ -594,6 +594,12 @@ struct Mat {
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
     double_vec grain_compressibility = {0.0};  // Inverse solid grain bulk modulus, in 1/Pa.
+    // Unsaturated retention: 0 saturated, 1 van Genuchten-Mualem,
+    // 2 Brooks-Corey-Burdine, 3 Gardner
+    int_vec retention_model;
+    double_vec retention_alpha;      // 1/Pa
+    double_vec retention_n;          // van Genuchten n or Brooks-Corey index
+    double_vec residual_saturation;
 
     // rate-and-state friction parameters
     double_vec direct_a;

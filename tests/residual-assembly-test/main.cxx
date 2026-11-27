@@ -2143,6 +2143,66 @@ static void test_darcy_gravity_limit() {
         m->var.strain=nullptr;
         m->param.control.has_poroelastic_pressure_feedback=feedback;
     }
+    {
+        const double alpha = .6, retention_alpha = 2e-4;
+        const double target = -5000, interpolated = -1000, pending = -125;
+        const auto bishop = [retention_alpha](double pressure) {
+            return pressure*std::exp(retention_alpha*std::min(0.0,pressure));
+        };
+        m->strain.resize(ne,0.0);
+        m->var.strain = &m->strain;
+        p.biot_coeff = {alpha};
+        p.retention_model = {retention_gardner};
+        p.retention_alpha = {retention_alpha};
+        p.retention_n = {0};
+        p.residual_saturation = {.1};
+        p.is_plane_strain = NDIMS == 2;
+        double_vec stressyy(ne,0.0);
+        m->var.stressyy = &stressyy;
+        m->param.control.is_quasi_static = false;
+        (*flags)[0] = BOUNDZ1;
+        m->param.bc.hbc_type[iboundz1] = hbc_hold_initial_pressure;
+        reset_material(*m);
+        for (bool feedback : {false,true}) {
+            m->param.control.has_poroelastic_pressure_feedback = feedback;
+            for (bool pt : {true,false}) {
+                m->param.control.has_PT = pt;
+                const double interpolated_pending = feedback && pt ? pending+250 : pending;
+                m->pressure.assign(nn,target);
+                m->pressure_increment.assign(nn,pending);
+                ContentRemap remap(m->param,m->var);
+                remap.transfer(m->param,m->var,m->coord,m->connectivity);
+                for (int n = 1; n < nn; ++n) {
+                    m->pressure[n] = interpolated;
+                    m->pressure_increment[n] = interpolated_pending;
+                }
+                for (int e = 0; e < ne; ++e)
+                    for (int d = 0; d < NSTR; ++d) m->stress[e][d] = 0;
+                stressyy.assign(ne,0.0);
+                remap.restore(m->param,m->var,*rate);
+                check("retentive remap preserves Dirichlet pressure",m->pressure[0],target);
+                for (int n = 1; n < nn; ++n) {
+                    check("retentive remap restores free-node content",m->pressure[n],target);
+                    check("retentive remap restores pending pressure",m->pressure_increment[n],pending);
+                }
+                for (int e = 0; e < ne; ++e) {
+                    double before = 0, after = 0;
+                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                        const int n = m->connectivity[e][j];
+                        const double offset = pt ? (n == 0 ? pending : interpolated_pending) : 0;
+                        before += bishop((n == 0 ? target : interpolated)+offset);
+                        after += bishop(m->pressure[n]+(pt ? m->pressure_increment[n] : 0));
+                    }
+                    for (int d = 0; d < NDIMS; ++d)
+                        check("retentive remap preserves effective stress",
+                              m->stress[e][d]+alpha*after/NODES_PER_ELEM,alpha*before/NODES_PER_ELEM);
+                    if (p.is_plane_strain)
+                        check("retentive remap preserves transverse effective stress",
+                              stressyy[e]+alpha*after/NODES_PER_ELEM,alpha*before/NODES_PER_ELEM);
+                }
+            }
+        }
+    }
     delete m->var.mat; delete flags; delete old_mean; delete rate; delete mass; delete m;
 }
 

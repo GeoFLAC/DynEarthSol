@@ -2114,6 +2114,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
 
+        // Centroid interpolations, each gated on the branch that reads it: ungated they cost
+        // 2 + NDIMS nodal gathers per element per step in every run. Absolute pressure
+        // is needed by Bishop increments and the effective-stress strength criterion.
         double dpp = 0.0;
         double pore_pressure_shift = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
@@ -2126,7 +2129,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (increment || mean) {
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
-            dpp = pressure.increment * alpha;
+            dpp = pressure.bishop * alpha;
             pore_pressure_shift = pressure.mean * (strength ? var.mat->failure_pressure_coeff(e) : alpha);
         }
 

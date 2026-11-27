@@ -360,6 +360,27 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     bin.write_point_array(*var.ppressure, "pore pressure");
     if (var.porosity)
         bin.write_cell_array(*var.porosity, "porosity");
+    if (param_.control.has_hydraulic_diffusion && var.mat->has_retention) {
+        double_vec saturation(var.nelem), effective_saturation(var.nelem), relperm(var.nelem), density(var.nelem);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, saturation, effective_saturation, relperm, density)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+        for (int e = 0; e < var.nelem; ++e) {
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            const int_vec &markers = (*var.elemmarkers)[e];
+            double se, s;
+            const double kr = element_mean_kr(*var.mat, markers, conn, *var.ppressure, &se, &s);
+            saturation[e] = s;
+            effective_saturation[e] = se;
+            relperm[e] = kr;
+            density[e] = hydraulic_bulk_density(*var.mat, e, s);
+        }
+        bin.write_cell_array(saturation, "saturation");
+        bin.write_cell_array(effective_saturation, "effective saturation");
+        bin.write_cell_array(relperm, "relative permeability");
+        bin.write_cell_array(density, "bulk density");
+    }
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
 
     bin.write_cell_array(*var.plstrain, "plastic strain");

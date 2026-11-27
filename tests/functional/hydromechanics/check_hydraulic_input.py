@@ -62,6 +62,36 @@ def check_biot_inputs(exe, folder, base):
     print('PASS: inconsistent pair rejected and zero-porosity solid runs without pressure')
 
 
+def check_retention_inputs(exe, folder, base):
+    """Retention needs quasi-static mass; the undrained load applies only to saturated nodes."""
+    cfg = read_config(base)
+    cfg['sim']['max_steps'] = '1'
+    cfg['control'].update(has_PT='false', gravity='10', fixed_dt='.01')
+    # Water table at the base of the 1 m column: up to 10 kPa suction above it.
+    cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='-1', weakzone_option='0',
+                     has_body_force_adjustment='false')
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0', stress_bc='0')
+    cfg['mat'].update(retention_model='[1]', retention_alpha='[1e-4]', retention_n='[2]')
+    inertia = copy.deepcopy(cfg)
+    inertia['control']['is_quasi_static'] = 'false'
+    expect_exit(exe, folder, 'retention-inertia', inertia, 11, timeout=10, message='is_quasi_static')
+    model = run_model(exe, folder, cfg, 'retention-suction', timeout=20)
+    z = model.read_field(0, 'coordinate')[:, -1]
+    hydrostatic = -1000*10*(z+1)
+    assert hydrostatic.min() < -9e3
+    np.testing.assert_allclose(model.read_field(0, 'pore pressure'), hydrostatic, rtol=1e-13, atol=1e-9)
+    loaded = copy.deepcopy(cfg)
+    loaded['ic']['undrained_uniaxial_load'] = '1e5'
+    expect_exit(exe, folder, 'retention-suction-load', loaded, 11, timeout=10, message='air entry')
+    # Brooks-Corey stays saturated above -1/alpha = -100 kPa.
+    loaded['mat'].update(retention_model='[2]', retention_alpha='[1e-5]')
+    model = run_model(exe, folder, loaded, 'retention-saturated-load', timeout=20)
+    phi, kd, g, kf, load = .3, 1e7, 1e7, 2.17e9, 1e5
+    excess = load / ((kd+4*g/3)*phi/kf + 1)
+    np.testing.assert_allclose(model.read_field(0, 'pore pressure'), hydrostatic+excess, rtol=1e-13)
+    print('PASS: retention rejects physical inertia and undrained loading below air entry')
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     cases = [('biot_coeff', 0.2),
@@ -107,16 +137,29 @@ def main():
         expect_exit(exe, tmp, 'duplicate-load', cfg, 11, timeout=10,
                     message='Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.')
         extra = [
-            ({'hbc_z1': '4'}, 'Hydraulic boundary types must be 0, 1, 2 or 3'),
-            ({'num_hbc_period_z1': '2', 'hbc_period_z1_time_in_yr': '[1,0]',
-              'hbc_period_z1_ratio': '[1,1]'}, 'bc.hbc_period_z1_time_in_yr must be non-decreasing'),
+            ('bc', {'hbc_z1': '4'}, 'Hydraulic boundary types must be 0, 1, 2 or 3'),
+            ('bc', {'num_hbc_period_z1': '2', 'hbc_period_z1_time_in_yr': '[1,0]',
+                    'hbc_period_z1_ratio': '[1,1]'}, 'bc.hbc_period_z1_time_in_yr must be non-decreasing'),
+            ('ic', {'hydrostatic_head': 'nan'}, None),
+            ('ic', {'hydrostatic_head': 'inf'}, None),
+            ('ic', {'hydrostatic_head': '-inf'}, None),
+            ('mat', {'retention_model': '[4]'}, None),
+            ('mat', {'retention_model': '[1]', 'retention_alpha': '[0]'}, None),
+            ('mat', {'retention_model': '[1]', 'retention_n': '[1]'}, None),
+            ('mat', {'retention_model': '[2]', 'retention_n': '[0]'}, None),
+            ('mat', {'retention_model': '[3]', 'residual_saturation': '[1]'}, None),
         ]
-        for updates, message in extra:
+        for section, updates, message in extra:
             cfg = read_config(base)
-            cfg['bc'].update(updates)
+            cfg[section].update(updates)
             expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10, message=message)
-        print(f'PASS: {len(cases) + len(extra) + len(invalid_keys) + 7} invalid hydraulic inputs rejected before initialization')
+        cfg = read_config(base)
+        cfg['mat']['retention_model'] = '[1]'
+        cfg['ic']['porosity_by_mattype'] = '[0]'
+        expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10)
+        print(f'PASS: {len(cases) + len(extra) + len(invalid_keys) + 8} invalid hydraulic inputs rejected before initialization')
         check_biot_inputs(exe, Path(tmp), base)
+        check_retention_inputs(exe, Path(tmp), base)
 
 
 if __name__ == '__main__':

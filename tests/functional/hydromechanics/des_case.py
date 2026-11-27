@@ -47,12 +47,39 @@ def refinement_within_budget(errors, limit):
                for coarse, fine in zip(errors, errors[1:]))
 
 
+def refinement_report(cases, paths, limits):
+    """Each metric's errors along each refinement path, with refinement_within_budget.
+
+    cases maps a case key to its result; paths maps a path name to its case keys
+    from coarse to fine; limits maps a metric to its final error budget."""
+    report = {}
+    for name, keys in paths.items():
+        report[name] = {}
+        for metric, limit in limits.items():
+            errors = [cases[key][metric] for key in keys]
+            report[name][metric] = dict(errors=errors, limit=limit,
+                                        passed=refinement_within_budget(errors, limit))
+    return report
+
+
+def refinement_failures(report):
+    """The path and metric of each failed entry of refinement_report, with its errors."""
+    return [f'{name} {metric}: {entry["errors"]}' for name, metrics in report.items()
+            for metric, entry in metrics.items() if not entry['passed']]
+
+
 def set_material_options(cfg, props, **mat_options):
     """Set one material's properties and reference porosity in their input sections."""
     cfg['mat'].update({MATERIAL_KEYS[name]: f'[{value!r}]' for name, value in props.items()
                        if name in MATERIAL_KEYS}, **mat_options)
     if 'porosity' in props:
         cfg['ic']['porosity_by_mattype'] = f"[{props['porosity']!r}]"
+
+
+def assert_accuracy(case, **limits):
+    for metric, limit in limits.items():
+        error = case[metric]
+        assert 0 <= error <= limit, f'Expected {metric} in [0, {limit:g}], got {error:.6g}'
 
 
 def initial_porosity(cfg):
@@ -175,6 +202,25 @@ def restart_check(executable, cfg_or_path, case, steps, restart_frame, require_r
     command += ['--require-remesh']*require_remesh + ['--require-stationary']*require_stationary
     env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
     return run_solver(command, log=case.parent/(case.name+'.log'), env=env, check=True, timeout=timeout)
+
+
+def retention_options(*laws):
+    """[mat] retention lists for one unsaturated_reference.Retention law per material."""
+    from unsaturated_reference import MODELS
+    return dict(retention_model=json.dumps([MODELS.index(law.model)+1 for law in laws]),
+                retention_alpha=json.dumps([law.alpha for law in laws]),
+                residual_saturation=json.dumps([law.sr for law in laws]),
+                retention_n=json.dumps([law.n if law.n is not None else 2.0 for law in laws]))
+
+
+def layer_strain(coord, conn, ezz, h, origin, height):
+    """Mean element ezz in each structured layer of thickness h from z = origin."""
+    distance = np.abs(coord[conn][:, :, -1].mean(axis=1) - origin)
+    layer = np.floor(distance/h).astype(int)
+    n = int(round(height/h))
+    count = np.bincount(layer, minlength=n).astype(float)
+    assert len(count) == n and count.min() > 0, 'the column mesh must be structured in layers of height h'
+    return np.bincount(layer, weights=ezz, minlength=n)/count
 
 
 def hydraulic_substeps(x, conn, storage, mobility, dt):

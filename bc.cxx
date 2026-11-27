@@ -2147,7 +2147,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             // The pore load uses the retained pressure at the mechanical time.
             const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
                                                    lagged, true);
-            const double shift = var.mat->alpha_biot(e) * (p.mean + p.increment) * added;
+            const double shift = var.mat->alpha_biot(e) * (p.mean + p.bishop) * added;
             for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
             if (plane_strain) (*var.stressyy)[e] -= shift;
         }
