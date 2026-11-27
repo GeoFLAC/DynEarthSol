@@ -2063,10 +2063,10 @@ void new_mesh_refined_zone(const Param& param, Variables& var)
     // An empty zone gives the mesher coincident corners and zero-length segments.
     auto check_width = [d](const char *axis, double lo, double hi, double length) {
         if (lo < hi) return;
-        std::cerr << "Error: mesh.resolution = " << d << " leaves no refined zone along " << axis
-                  << ": the zone keeps one resolution from each end of mesh." << axis << "length = "
-                  << length << ". Lower mesh.resolution or widen mesh.refined_zone" << axis << ".\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mesh.resolution = ", d, " leaves no refined zone along ",
+                  axis, ": the zone keeps one resolution from each end of mesh.", axis,
+                  "length = ", length, ". Lower mesh.resolution or widen mesh.refined_zone", axis,
+                  ".");
     };
     check_width("x", x0, x1, Lx);
 #ifdef THREED
@@ -2266,14 +2266,11 @@ void my_fgets(char *buffer, std::size_t size, std::FILE *fp,
         ++ lineno;
         s = std::fgets(buffer, size, fp);
         if (! s) {
-            std::cerr << "Error: reading line " << lineno
-                      << " of '" << filename << "'\n";
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "reading line ", lineno, " of '", filename, "'");
         }
         if (std::strlen(buffer) == size-1 && buffer[size-2] != '\n') {
-            std::cerr << "Error: reading line " << lineno
-                      << " of '" << filename << "', line is too long.\n";
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "reading line ", lineno, " of '", filename,
+                      "', line is too long.");
         }
 
         // check for blank lines and comments
@@ -2306,8 +2303,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
 
     std::FILE *fp = std::fopen(param.mesh.poly_filename.c_str(), "r");
     if (! fp) {
-        std::cerr << "Error: Cannot open poly_filename '" << param.mesh.poly_filename << "'\n";
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "Cannot open poly_filename '", param.mesh.poly_filename, "'");
     }
 
     int lineno = 0;
@@ -2322,17 +2318,15 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int dim, nattr, nbdrym;
         n = std::sscanf(buffer, "%d %d %d %d", &npoints, &dim, &nattr, &nbdrym);
         if (n != 4) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
 
         if (dim != NDIMS ||
             nattr != 0 ||
             nbdrym != 0) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2349,14 +2343,12 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         n = std::sscanf(buffer, "%d %lf %lf", &k, x, x+1);
 #endif
         if (n != NDIMS+1) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (k != i) {
-            std::cerr << "Error: node number is continuous from 0 at line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "node number is continuous from 0 at line ", lineno,
+                      " of '", param.mesh.poly_filename, "'");
         }
     }
 
@@ -2368,15 +2360,13 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int has_bdryflag;
         n = std::sscanf(buffer, "%d %d", &n_init_segments, &has_bdryflag);
         if (n != 2) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
 
         if (has_bdryflag != 1) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2391,23 +2381,20 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int npolygons, nholes, bdryflag;
         n = std::sscanf(buffer, "%d %d %d", &npolygons, &nholes, &bdryflag);
         if (n != 3) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (npolygons <= 0 ||
             nholes != 0) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
         if (bdryflag == 0) goto flag_ok;
         for (int j=0; j<nbdrytypes; j++) {
             if (bdryflag == 1 << j) goto flag_ok;
         }
-        std::cerr << "Error: bdry_flag has multiple bits set in line " << lineno
-                  << " of '" << param.mesh.poly_filename << "'\n";
-        die(EXIT_CONFIG_DATA);
+        die_error(EXIT_CONFIG_DATA, "bdry_flag has multiple bits set in line ", lineno, " of '",
+                  param.mesh.poly_filename, "'");
     flag_ok:
         init_segflags[i] = bdryflag;
 
@@ -2423,30 +2410,26 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
             int nvertex;
             // A failed read leaves its int unset, and every read after it too.
             if (!(inbuf >> nvertex)) {
-                std::cerr << "Error: parsing line " << lineno << " of '"
-                          << param.mesh.poly_filename << "'\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '",
+                          param.mesh.poly_filename, "'");
             }
             if (nvertex < NODES_PER_FACET || nvertex > 9999) {
-                std::cerr << "Error: unsupported number of polygon points in line " << lineno
-                          << " of '" << param.mesh.poly_filename << "'\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "unsupported number of polygon points in line ",
+                          lineno, " of '", param.mesh.poly_filename, "'");
             }
 
             f.polygonlist[j].vertexlist = new int[nvertex];
             f.polygonlist[j].numberofvertices = nvertex;
             for (int k=0; k<nvertex; k++) {
                 if (!(inbuf >> f.polygonlist[j].vertexlist[k])) {
-                    std::cerr << "Error: line " << lineno << " of '" << param.mesh.poly_filename
-                              << "' has fewer than the " << nvertex << " polygon points it announces\n";
-                    die(EXIT_CONFIG_DATA);
+                    die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", param.mesh.poly_filename,
+                              "' has fewer than the ", nvertex, " polygon points it announces");
                 }
                 if (f.polygonlist[j].vertexlist[k] < 0 ||
                     f.polygonlist[j].vertexlist[k] >= npoints) {
-                    std::cerr << "Error: segment contains out-of-range node # [0-" << npoints
-                              <<"] in line " << lineno << " of '"
-                              << param.mesh.poly_filename << "'\n";
-                    die(EXIT_CONFIG_DATA);
+                    die_error(EXIT_CONFIG_DATA, "segment contains out-of-range node # [0-",
+                              npoints, "] in line ", lineno, " of '", param.mesh.poly_filename,
+                              "'");
                 }
             }
         }
@@ -2461,17 +2444,15 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int junk, bdryflag;
         n = std::sscanf(buffer, "%d %d %d %d", &junk, x, x+1, &bdryflag);
         if (n != NODES_PER_FACET+2) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (bdryflag == 0) goto flag_ok;
         for (int j=0; j<nbdrytypes; j++) {
             if (bdryflag == 1 << j) goto flag_ok;
         }
-        std::cerr << "Error: bdry_flag has multiple bits set in line " << lineno
-                  << " of '" << param.mesh.poly_filename << "'\n";
-        die(EXIT_CONFIG_DATA);
+        die_error(EXIT_CONFIG_DATA, "bdry_flag has multiple bits set in line ", lineno, " of '",
+                  param.mesh.poly_filename, "'");
     flag_ok:
         init_segflags[i] = bdryflag;
     }
@@ -2479,10 +2460,8 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int *x = &init_segments[i*NODES_PER_FACET];
         for (int j=0; j<NODES_PER_FACET; j++) {
             if (x[j] < 0 || x[j] >= npoints) {
-                std::cerr << "Error: segment contains out-of-range node # [0-" << npoints
-                          <<"] in line " << lineno << " of '"
-                          << param.mesh.poly_filename << "'\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "segment contains out-of-range node # [0-", npoints,
+                          "] in line ", lineno, " of '", param.mesh.poly_filename, "'");
             }
         }
     }
@@ -2495,15 +2474,13 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int nholes;
         n = std::sscanf(buffer, "%d", &nholes);
         if (n != 1) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
 
         if (nholes != 0) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2514,14 +2491,12 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
 
         n = std::sscanf(buffer, "%d", &nregions);
         if (n != 1) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (nregions <= 0) {
-            std::cerr << "Error: nregions <= 0, at line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "nregions <= 0, at line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2539,9 +2514,8 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         n = std::sscanf(buffer, "%d %lf %lf %lf %lf", &junk, x, x+1, x+2, x+3);
 #endif
         if (n != NDIMS+3) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'. "<<NDIMS+3<<" values should be given but only "<<n<<" found.\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'. ", NDIMS+3, " values should be given but only ", n, " found.");
         }
 
         if ( x[NDIMS] < 0 || x[NDIMS] >= param.mat.nmat ) {
@@ -2665,8 +2639,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
                          &IO_word_size, /* IO word size */
                          &version); /* ExodusII library version */
     if (exoid < 0) {
-        std::cerr << "Error: Cannot open exo_filename '" << param.mesh.exo_filename << "'\n";
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "Cannot open exo_filename '", param.mesh.exo_filename, "'");
     }
 
     // Read database parameters.
@@ -2677,8 +2650,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     error = ex_get_init (exoid, title, &num_dim, &num_nodes, &num_elem,
                          &num_elem_blk, &num_node_sets, &num_side_sets);
     if( error != 0 ) {
-        std::cerr << "Error: Unable to read database parameters from '" << param.mesh.exo_filename << std::endl;
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "Unable to read database parameters from '", param.mesh.exo_filename);
     }
     var.nnode = num_nodes;
     var.nelem = num_elem;
@@ -2700,8 +2672,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
 
     error = ex_get_coord (exoid, x, y, z);
     if( error != 0 ) {
-        std::cerr << "Error: Unable to read coordinates from '" << param.mesh.exo_filename << "'\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "Unable to read coordinates from '", param.mesh.exo_filename, "'");
     }
 
     // assign node coordinates to var.coord.
@@ -2731,8 +2702,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     // - Read element block ids.
     error = ex_get_ids (exoid, EX_ELEM_BLOCK, ids);
     if( error != 0 ) {
-        std::cerr << "Error: Unable to get element block ids." << std::endl;
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "Unable to get element block ids.");
     }
     // - Read element block parameters.
     for (int i=0; i<num_elem_blk; i++) {
@@ -2746,8 +2716,9 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
             die(EXIT_IO_RW);
         }
         if( NODES_PER_ELEM != num_nodes_per_elem[i] ) {
-            std::cerr << "Error: Element has " << num_nodes_per_elem[i] << " nodes per element but should have "<<NODES_PER_ELEM<<" because element type should be uniformly tetrahedral."<< std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Element has ", num_nodes_per_elem[i],
+                      " nodes per element but should have ", NODES_PER_ELEM,
+                      " because element type should be uniformly tetrahedral.");
         }
     }
 
@@ -2814,16 +2785,14 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     // - Read side set ids.
     error = ex_get_ids (exoid, EX_SIDE_SET, ids);
     if( error != 0 ) {
-            std::cerr << "Error: Unable to get side set ids." << std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Unable to get side set ids.");
     }
     var.nseg = 0;
     for(int i=0; i<num_side_sets; i++) {
         error = ex_get_set_param (exoid, EX_SIDE_SET, ids[i], &(num_sides_in_set[i]),
                                        &(num_df_in_set[i]));
         if( error != 0 ) {
-            std::cerr << "Error: Unable to read "<<i<<"-th side set parameters." << std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Unable to read ", i, "-th side set parameters.");
         }
         var.nseg += num_sides_in_set[i];
     }
@@ -2851,8 +2820,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
         // Note: The # of elements is same as # of sides!
         error = ex_get_set (exoid, EX_SIDE_SET, ids[i], elem_list[i], side_list[i]);
         if( error != 0 ) {
-            std::cerr << "Error: Unable to read "<< i <<"-th side set." << std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Unable to read ", i, "-th side set.");
         }
         if (num_df_in_set != nullptr) {
             error = ex_get_set_dist_fact (exoid, EX_SIDE_SET, ids[i], dist_fact[i]);
@@ -3534,8 +3502,7 @@ void create_boundary_facets(Variables& var)
             }
         }
         if (!found) {
-            std::cerr << "Error: " << i << "-th segment is not on any element\n";
-            die(EXIT_INTERNAL_UNREACHABLE);
+            die_error(EXIT_INTERNAL_UNREACHABLE, i, "-th segment is not on any element");
         }
     }
 

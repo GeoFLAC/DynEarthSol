@@ -304,9 +304,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin_save.read_scalar(var.nelem, "nelem");
             bin_save.read_scalar(var.nseg, "nseg");
         } else {
-            std::cerr << "Error: cannot read frame metadata from " << filename
-                      << " and " << filename_save << " has none embedded.\n";
-            die(EXIT_IO_RESTART);
+            die_error(EXIT_IO_RESTART, "cannot read frame metadata from ", filename, " and ",
+                      filename_save, " has none embedded.");
         }
     }
 

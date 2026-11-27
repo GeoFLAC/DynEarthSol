@@ -3142,8 +3142,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
         flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -3377,8 +3376,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -3915,13 +3913,12 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
             bool oppB = (d1 >  tolB && d2 < -tolB) || (d1 < -tolB && d2 >  tolB);
             bool oppA = (d3 >  tolA && d4 < -tolA) || (d3 < -tolA && d4 >  tolA);
             if (oppA && oppB) {
-                std::cerr << "Error: tangled mesh (" << when << "): boundary segments #" << s
-                          << " [flag " << segflag[s][0] << "] (" << p1[0] << "," << p1[1] << ")-("
-                          << p2[0] << "," << p2[1] << ") and #" << t << " [flag " << segflag[t][0]
-                          << "] (" << p3[0] << "," << p3[1] << ")-(" << p4[0] << "," << p4[1]
-                          << ") cross.\n       The free surface has self-collapsed (self-intersecting "
-                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.\n";
-                die(EXIT_MESH_QUALITY);
+                die_error(EXIT_MESH_QUALITY, "tangled mesh (", when, "): boundary segments #", s,
+                          " [flag ", segflag[s][0], "] (", p1[0], ",", p1[1], ")-(", p2[0], ",",
+                          p2[1], ") and #", t, " [flag ", segflag[t][0], "] (", p3[0], ",", p3[1],
+                          ")-(", p4[0], ",", p4[1],
+                          ") cross.\n       The free surface has self-collapsed (self-intersecting "
+                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.");
             }
         }
     }
@@ -4904,8 +4901,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
                     old.segment, old.segflag);
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }
 #else  // if 2d
         if (param.mesh.meshing_elem_shape == 0) {
@@ -4921,8 +4918,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
                 old.segment, old.segflag);
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }        
 #endif
 

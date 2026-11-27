@@ -750,8 +750,8 @@ static void change_phases(const Param& param, Variables& var)
 #endif
     if (is_error) {
         // validate_parameters() admits only the options this dispatch implements.
-        std::cerr << "Error: unknown phase_change_option: " << param.mat.phase_change_option << '\n';
-        die(EXIT_INTERNAL_UNREACHABLE);
+        die_error(EXIT_INTERNAL_UNREACHABLE, "unknown phase_change_option: ",
+                  param.mat.phase_change_option);
     }
 
 }

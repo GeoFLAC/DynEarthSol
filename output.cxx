@@ -120,8 +120,7 @@ void Output::write_info(const Variables& var, double dt)
         f = std::fopen(filename.c_str(), "a");
 
     if (f == nullptr) {
-        std::cerr << "Error: cannot open file '" << filename << "' for writing\n";
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "cannot open file '", filename, "' for writing");
     }
 
     if (std::fputs(buffer, f) == EOF) {
