@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Check DES initial conditions from a Geodynamic World Builder world against GWB itself.
 
-    check_gwb.py --exe ../../dynearthsol2d --gwb-dat GWB_DAT gwb/gwb-2d.cfg
+    check_gwb.py --exe ../../dynearthsol2d --gwb-dat GWB_DAT [--world WB] gwb/gwb-2d.cfg
     check_gwb.py --exe ../../dynearthsol2d --unsupported gwb/gwb-2d.cfg
+
+--world takes a world beside the cfg in place of its gwb_filename.
 
 The first form runs the cfg for 0 steps (temperature_option, mattype_option and
 weakzone_option 936) and compares its frame 0 with gwb-dat, GWB's point-query
@@ -62,6 +64,7 @@ ap.add_argument('cfg')
 ap.add_argument('--exe', required=True)
 ap.add_argument('--gwb-dat')
 ap.add_argument('--unsupported', action='store_true')
+ap.add_argument('--world', help="a world beside the cfg in place of its gwb_filename")
 a = ap.parse_args()
 exe = os.path.abspath(a.exe)
 with open(a.cfg) as f:
@@ -74,7 +77,7 @@ def key(name):
 
 
 ndims = 3 if exe.endswith('3d') else 2
-world = os.path.join(os.path.dirname(os.path.abspath(a.cfg)), key('gwb_filename'))
+world = os.path.join(os.path.dirname(os.path.abspath(a.cfg)), a.world or key('gwb_filename'))
 zlength = float(key('zlength'))
 sector = key('geometry_option') == '1'   # a 2D sector or a 3D chunk
 if sector:
