@@ -33,6 +33,7 @@ ap.add_argument('--exe3d', help='a 3D build, for the great-circle chunk checks')
 ap.add_argument('--keep', help='run in this folder and keep it')
 a = ap.parse_args()
 exe = Path(a.exe).resolve()
+exe3d = Path(a.exe3d).resolve() if a.exe3d else None
 failures = []
 
 
@@ -51,9 +52,10 @@ def case(**sections):
     return cfg
 
 
-def run(folder, name, cfg, **kw):
+def run(folder, name, cfg, program=None, timeout=600, **kw):
+    """Runs cfg as model name in folder with program (the 2D build by default)."""
     cfg['sim']['modelname'] = name
-    return run_des(exe, folder, name, cfg, timeout=600, check=False, **kw)
+    return run_des(program or exe, folder, name, cfg, timeout=timeout, check=False, **kw)
 
 
 def ran(what, result):
@@ -61,8 +63,91 @@ def ran(what, result):
     return result.returncode == 0
 
 
+def h5py_or_skip(what):
+    """h5py, or None once a SKIP line for what is printed."""
+    try:
+        import h5py
+    except ImportError:
+        print('SKIP %s: needs h5py' % what)
+        return None
+    return h5py
+
+
+def hdf5_frame0(stem, what):
+    """The HDF5 save of frame 0 of the model at path stem, or None once a SKIP line for what is
+    printed."""
+    save = Path('%s.save.000000.vtkhdf' % stem)
+    if save.is_file():
+        return save
+    print('SKIP %s: no HDF5 save of frame 0' % what)
+    return None
+
+
+def copy_frame0(stem, folder, name):
+    """Frame 0 of the model at path stem (info, save, checkpoint, manifest) copied as model name."""
+    for ext in ('info', 'save.000000.vtkhdf', 'chkpt.000000.vtkhdf', 'manifest'):
+        shutil.copyfile('%s.%s' % (stem, ext), folder / ('%s.%s' % (name, ext)))
+
+
+def set_nodal(f, name, value):
+    """Writes the nodal field name ('coordinate' or a point field) of an open HDF5 save, and its
+    VTKHDF copy where the save has one (3 columns in 2D)."""
+    f[name][:] = value
+    vtk = 'VTKHDF/grid/Points' if name == 'coordinate' else 'VTKHDF/grid/PointData/' + name
+    if vtk in f:
+        v = f[vtk][:]
+        v[:, :value.shape[1]] = value
+        f[vtk][:] = v
+
+
+def plane_normal(p):
+    """The unit normal of the plane through the origin that best fits the points p (rows)."""
+    return np.linalg.svd(p, full_matrices=False)[2][-1]
+
+
+def outward_normals(x, f, bits):
+    """The outward unit normals of the walls bits, each a plane fitted to its nodes."""
+    out = {}
+    for bit in bits:
+        w = x[(f & bit) != 0]
+        m = plane_normal(w - w.mean(axis=0))
+        out[bit] = m if m @ (w.mean(axis=0) - x.mean(axis=0)) > 0 else -m
+    return out
+
+
 def angle_of(xz):
     return np.arctan2(xz[:, 0], xz[:, 1])
+
+
+def mesh_volume(x, conn):
+    """The total volume (2D: area) of the elements conn on the nodes x."""
+    e = x[conn[:, 1:]] - x[conn[:, :1]]
+    if x.shape[1] == 3:
+        return np.abs(np.einsum('ij,ij->i', e[:, 0], np.cross(e[:, 1], e[:, 2]))).sum() / 6
+    return np.abs(e[:, 0, 0] * e[:, 1, 1] - e[:, 0, 1] * e[:, 1, 0]).sum() / 2
+
+
+def write_poly(path, pts, bounds, seed, size=-1):
+    """A .poly of the nodes pts (2 or 3 coordinates each) and the boundaries bounds, (nodes, flag)
+    pairs (a segment's two nodes in 2D, a facet's polygon in 3D), without holes; one region,
+    seeded at seed, its elements up to size (-1: no limit)."""
+    nd = len(pts[0])
+    lines = ['%d %d 0 0' % (len(pts), nd)]
+    lines += ['%d' % i + ''.join(' %.17g' % v for v in q) for i, q in enumerate(pts)]
+    lines.append('%d 1' % len(bounds))
+    for k, (nodes, flag) in enumerate(bounds):
+        if nd == 2:
+            lines.append('%d %d %d %d' % (k, nodes[0], nodes[1], flag))
+        else:
+            lines += ['1 0 %d' % flag, '%d %s' % (len(nodes), ' '.join(map(str, nodes)))]
+    lines += ['0', '1', '0' + ''.join(' %.17g' % v for v in seed) + ' 0 %.17g' % size]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def ring_bounds(n):
+    """A full annulus's top (32) and bottom (16) segments, each ring of n nodes, the top first."""
+    return [((i, (i + 1) % n), 32) for i in range(n)] + \
+        [((n + i, n + (i + 1) % n), 16) for i in range(n)]
 
 
 def annulus_poly(path, radius, relief=35e3):
@@ -72,13 +157,7 @@ def annulus_poly(path, radius, relief=35e3):
     top = radius + relief * np.sin(9 * ang)
     pts = np.concatenate((top[:, None] * np.c_[np.sin(ang), np.cos(ang)],
                           0.9 * radius * np.c_[np.sin(ang), np.cos(ang)]))
-    lines = ['%d 2 0 0' % len(pts)]
-    lines += ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
-    lines += ['%d 1' % (2 * n)]
-    lines += ['%d %d %d 32' % (i, i, (i + 1) % n) for i in range(n)]
-    lines += ['%d %d %d 16' % (i + n, i + n, (i + 1) % n + n) for i in range(n)]
-    lines += ['0', '1', '0 0 %.17g 0 -1' % (0.95 * radius)]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, ring_bounds(n), (0, 0.95 * radius))
 
 
 def check_seam(tmp):
@@ -149,10 +228,8 @@ def check_restart(tmp):
 def check_elastic(tmp):
     """bc.has_elastic_foundation pulls a bottom moved outward back along the radius, and adds
     nothing to a mesh that is only turned (HDF5 output: the case edits a saved frame)."""
-    try:
-        import h5py
-    except ImportError:
-        print('SKIP elastic: needs h5py')
+    h5py = h5py_or_skip('elastic')
+    if not h5py:
         return
     k = 1e11
     # gravity on: apply_stress_bcs, which adds the foundation, does nothing without it
@@ -161,9 +238,8 @@ def check_elastic(tmp):
                 sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
     if not ran('elastic seed', run(tmp / 'el', 'seed', case(**base))):
         return
-    save = tmp / 'el' / 'seed.save.000000.vtkhdf'
-    if not save.is_file():
-        print('SKIP elastic: needs HDF5 output (hdf5=1)')
+    save = hdf5_frame0(tmp / 'el' / 'seed', 'elastic')
+    if not save:
         return
     turn = math.radians(1)
     rot = np.array([[math.cos(turn), -math.sin(turn)], [math.sin(turn), math.cos(turn)]])
@@ -179,11 +255,7 @@ def check_elastic(tmp):
                 x[bottom] += 10 * x[bottom] / np.linalg.norm(x[bottom], axis=1)[:, None]
             else:
                 x = x @ rot.T
-            f['coordinate'][:] = x
-            if 'VTKHDF/grid/Points' in f:
-                p = f['VTKHDF/grid/Points'][:]
-                p[:, :2] = x
-                f['VTKHDF/grid/Points'][:] = p
+            set_nodal(f, 'coordinate', x)
         force = {}
         for on in ('no', 'yes'):
             cfg = case(**dict(base, sim={'is_restarting': 'yes', 'restarting_from_modelname': 'seed',
@@ -271,8 +343,8 @@ def check_free_slip(tmp):
     push, lift = 3e-4, 1e-4
     cases = [('sector', exe, {}, {'vbc_z1': 1, 'vbc_val_z1': lift}, {'has_moving_mesh': 'yes'},
               ((16, 'bottom', 0.), (32, 'top', lift)))]
-    if a.exe3d:
-        cases.append(('chunk', Path(a.exe3d),
+    if exe3d:
+        cases.append(('chunk', exe3d,
                       {'outer_radius': 6371e3, 'zlength': 300e3, 'xlength': 1200e3,
                        'ylength': 800e3, 'resolution': 100e3, 'chunk_option': 1,
                        'chunk_center_lon': 127.5, 'chunk_center_lat': 36, 'chunk_azimuth': 30},
@@ -282,8 +354,7 @@ def check_free_slip(tmp):
         cfg = case(sim={'max_steps': 4}, mesh=mesh, control=control,
                    bc=dict(bc, vbc_val_n0=-push, vbc_z0=1, vbc_val_z0=0))
         name = 'fs' + label
-        cfg['sim']['modelname'] = name
-        r = run_des(program, tmp / 'fs', name, cfg, timeout=600, check=False)
+        r = run(tmp / 'fs', name, cfg, program)
         if not ran('free slip, %s' % label, r):
             continue
         d = Dynearthsol(str(tmp / 'fs' / name))
@@ -295,8 +366,8 @@ def check_free_slip(tmp):
         vr = np.einsum('ij,ij->i', v, up)
         vt = np.linalg.norm(v - vr[:, None] * up, axis=1)
         x0 = d.read_field(0, 'coordinate')
-        n0 = np.linalg.svd(x0[(d.read_field(0, 'bcflag').astype(int) & 64) != 0],
-                           full_matrices=False)[2][-1]   # the starting wall passes the centre
+        # the starting wall passes the centre
+        n0 = plane_normal(x0[(d.read_field(0, 'bcflag').astype(int) & 64) != 0])
         for bit, side, held in sides:
             on = (f & bit) != 0
             off = np.abs(vr[on] - held).max()
@@ -318,25 +389,18 @@ def slanted_sector_poly(path, radius, thickness, top, bottom, n=8):
     at, ab = (np.radians(np.linspace(*span, n)) for span in (top, bottom))
     pts = np.concatenate([radius * np.c_[np.sin(at), np.cos(at)],
                           (radius - thickness) * np.c_[np.sin(ab), np.cos(ab)]])
-    segs = [(i, i + 1, 32) for i in range(n - 1)] + [(n + i, n + i + 1, 16) for i in range(n - 1)]
-    segs += [(n, 0, 64), (2 * n - 1, n - 1, 128)]
+    segs = [((i, i + 1), 32) for i in range(n - 1)] + [((n + i, n + i + 1), 16) for i in range(n - 1)]
+    segs += [((n, 0), 64), ((2 * n - 1, n - 1), 128)]
     mid = np.radians((top[0] + top[1] + bottom[0] + bottom[1]) / 4)
-    lines = ['%d 2 0 0' % len(pts)] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
-    lines += ['%d 1' % len(segs)] + ['%d %d %d %d' % ((k,) + sg) for k, sg in enumerate(segs)]
-    lines += ['0', '1', '0 %.17g %.17g 0 -1' % ((radius - thickness / 2) * math.sin(mid),
-                                                (radius - thickness / 2) * math.cos(mid))]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, segs, ((radius - thickness / 2) * math.sin(mid),
+                                 (radius - thickness / 2) * math.cos(mid)))
 
 
 def uneven_annulus_poly(path, outer, inner, n=128):
     """A full annulus whose arcs' nodes alternate 0.6 and 1.4 times their mean spacing."""
     ang = 2 * np.pi * (np.arange(n) + 0.2 * (-1) ** np.arange(n)) / n
     pts = np.concatenate([r * np.c_[np.sin(ang), np.cos(ang)] for r in (outer, inner)])
-    lines = ['%d 2 0 0' % len(pts)] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
-    lines += ['%d 1' % (2 * n)] + ['%d %d %d 32' % (i, i, (i + 1) % n) for i in range(n)]
-    lines += ['%d %d %d 16' % (i + n, i + n, (i + 1) % n + n) for i in range(n)]
-    lines += ['0', '1', '0 0 %.17g 0 -1' % (0.5 * (outer + inner))]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, ring_bounds(n), (0, 0.5 * (outer + inner)))
 
 
 def check_free_slip_support(tmp):
@@ -350,15 +414,14 @@ def check_free_slip_support(tmp):
     uneven_annulus_poly(folder / 'uneven.poly', 1e6, 700e3)
     runs = [('annulus', exe, {'angle_min': 0, 'angle_max': 360, 'meshing_option': 90,
                               'poly_filename': 'uneven.poly'})]
-    if a.exe3d:
-        runs.append(('shell', Path(a.exe3d), {'chunk_option': 2, 'resolution': 100e3}))
+    if exe3d:
+        runs.append(('shell', exe3d, {'chunk_option': 2, 'resolution': 100e3}))
     for label, program, mesh in runs:
         cfg = case(mesh=dict(mesh, zlength=300e3), control={'gravity': 10},
                    bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
                    mat={'rheology_type': 'elastic'})
-        cfg['sim']['modelname'] = label
         if not ran('free slip under pressure, %s' % label,
-                   run_des(program, folder, label, cfg, timeout=600, check=False)):
+                   run(folder, label, cfg, program)):
             continue
         d = Dynearthsol(str(folder / label))
         x, F = d.read_field(1, 'coordinate'), d.read_field(1, 'force')
@@ -386,29 +449,21 @@ def check_free_slip_support(tmp):
 def check_net_rotation(tmp):
     """A full annulus with free-slip arcs turns freely: a rigid rotation added to the velocity
     of its checkpoint (nothing else moves it) is gone after one step."""
-    try:
-        import h5py
-    except ImportError:
-        print('SKIP net rotation: needs h5py')
+    h5py = h5py_or_skip('net rotation')
+    if not h5py:
         return
     cfg = case(mesh={'angle_min': 0, 'angle_max': 360, 'resolution': 50e3},
                bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
                sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
     if not ran('net rotation seed', run(tmp / 'nr', 'nrseed', cfg)):
         return
-    save = tmp / 'nr' / 'nrseed.save.000000.vtkhdf'
-    if not save.is_file():
-        print('SKIP net rotation: needs HDF5 output (hdf5=1)')
+    save = hdf5_frame0(tmp / 'nr' / 'nrseed', 'net rotation')
+    if not save:
         return
     omega = 1e-9   # rad/s: 1 mm/s at the outer arc
     with h5py.File(save, 'r+') as f:
         x = f['coordinate'][:]
-        v = omega * np.c_[-x[:, 1], x[:, 0]]
-        f['velocity'][:] = v
-        if 'VTKHDF/grid/PointData/velocity' in f:
-            w = f['VTKHDF/grid/PointData/velocity'][:]
-            w[:, :2] = v
-            f['VTKHDF/grid/PointData/velocity'][:] = w
+        set_nodal(f, 'velocity', omega * np.c_[-x[:, 1], x[:, 0]])
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='nrseed',
                       restarting_from_frame='0', max_steps='1')
     if not ran('net rotation, turned', run(tmp / 'nr', 'nrturned', cfg)):
@@ -483,30 +538,26 @@ def check_pt(tmp):
     r = run(tmp / 'pt', 'ptfree', cfg)
     expect('PT, annulus with free-slip arcs: refused', r.returncode == 11 and
            'spheres can both slide' in r.stdout, 'exit %d' % r.returncode)
-    if a.exe3d:
+    if exe3d:
         cfg = case(mesh={'zlength': 300e3, 'xlength': 600e3, 'ylength': 600e3, 'resolution': 50e3,
                          'chunk_option': 1},
                    control=dict(PT, gravity=0.1), mat=UNLOADED,
                    bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
-        cfg['sim']['modelname'] = 'ptchunk'
-        r = run_des(Path(a.exe3d), tmp / 'pt', 'ptchunk', cfg, timeout=600, check=False)
+        r = run(tmp / 'pt', 'ptchunk', cfg, exe3d)
         if ran('PT, chunk', r):
             expect_compaction('PT, chunk with free-slip walls: one step compacts it as a sphere '
                               'does', Dynearthsol(str(tmp / 'pt' / 'ptchunk')), 0.1, 1e6, 700e3, 3)
 
-    try:
-        import h5py
-    except ImportError:
-        print('SKIP PT, turned sector: needs h5py')
+    h5py = h5py_or_skip('PT, turned sector')
+    if not h5py:
         return
     base = dict(control={'gravity': 10}, mat={'rheology_type': 'elastic'},
                 bc={'vbc_val_n0': -1e-3, 'vbc_n1': 'ff', 'vbc_val_n1': '[0, 0]'},
                 sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
     if not ran('PT, sector seed', run(tmp / 'pt', 'ptseed', case(**base))):
         return
-    save = tmp / 'pt' / 'ptseed.save.000000.vtkhdf'
-    if not save.is_file():
-        print('SKIP PT, turned sector: needs HDF5 output (hdf5=1)')
+    save = hdf5_frame0(tmp / 'pt' / 'ptseed', 'PT, turned sector')
+    if not save:
         return
     turn = math.radians(-52.5)
     rot = np.array([[math.cos(turn), math.sin(turn)], [-math.sin(turn), math.cos(turn)]])
@@ -560,21 +611,18 @@ def wide_sector_poly(path, radius, thickness, half=175, tilt=0, turn=0, split=Fa
     pts = np.concatenate([rt[:, None] * np.c_[np.sin(top), np.cos(top)],
                           (radius - thickness) * np.c_[np.sin(bottom), np.cos(bottom)]])
     nt, nb = len(top), len(bottom)
-    segs = [(i, i + 1, 32) for i in range(nt - 1)] + \
-        [(nt + i, nt + i + 1, 16) for i in range(nb - 1)]
+    segs = [((i, i + 1), 32) for i in range(nt - 1)] + \
+        [((nt + i, nt + i + 1), 16) for i in range(nb - 1)]
     if split:
         middle = 0.5 * (pts[[nt, nt + nb - 1]] + pts[[0, nt - 1]])
         pts = np.concatenate([pts, middle])
         n = nt + nb
-        segs += [(nt, n, 64), (n, 0, 256), (nt + nb - 1, n + 1, 128), (n + 1, nt - 1, 512)]
+        segs += [((nt, n), 64), ((n, 0), 256), ((nt + nb - 1, n + 1), 128), ((n + 1, nt - 1), 512)]
     else:
-        segs += [(nt, 0, 64), (nt + nb - 1, nt - 1, 128)]
-    lines = ['%d 2 0 0' % len(pts)] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
-    lines += ['%d 1' % len(segs)] + ['%d %d %d %d' % ((k,) + sg) for k, sg in enumerate(segs)]
+        segs += [((nt, 0), 64), ((nt + nb - 1, nt - 1), 128)]
     inside = (radius - thickness / 2) * np.array([math.sin(math.radians(turn)),
                                                   math.cos(math.radians(turn))])
-    lines += ['0', '1', '0 %.17g %.17g 0 -1' % tuple(inside)]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, segs, inside)
 
 
 def check_output(tmp):
@@ -582,8 +630,8 @@ def check_output(tmp):
     |x| - outer_radius; 2vtk.py takes the horizon as the initial elevation and the initial
     location as the sector's angle, or the chunk's longitude and latitude (needs scipy)."""
     runs = [('sector', exe, {}, (35, 70))]
-    if a.exe3d:
-        runs.append(('chunk', Path(a.exe3d),
+    if exe3d:
+        runs.append(('chunk', exe3d,
                      {'chunk_option': 1, 'xlength': 600e3, 'ylength': 400e3, 'resolution': 100e3,
                       'chunk_center_lon': 127.5, 'chunk_center_lat': 36}, None))
     try:
@@ -597,9 +645,8 @@ def check_output(tmp):
     for label, program, mesh, angles in runs:
         cfg = case(mesh=mesh, bc={'vbc_n2': 1, 'vbc_n3': 1} if program != exe else {})
         name = 'out' + label
-        cfg['sim']['modelname'] = name
         if not ran('output, %s' % label,
-                   run_des(program, tmp / 'out', name, cfg, timeout=600, check=False)):
+                   run(tmp / 'out', name, cfg, program)):
             continue
         d = Dynearthsol(str(tmp / 'out' / name))
         x = d.read_field(1, 'coordinate')
@@ -648,11 +695,9 @@ def check_output(tmp):
                                  split=split, drop=10e3 if tilt else 0)
                 cfg = case(mesh={'angle_min': turn - 175, 'angle_max': turn + 175, 'zlength': 100e3,
                                  'meshing_option': 90, 'poly_filename': wide + '.poly'})
-                cfg['sim']['modelname'] = wide
                 what = 'wide sector, walls slanted %d degrees%s' % (
                     tilt, ', turned 90 degrees, tops of the walls n2 and n3' if split else '')
-                if not ran('output, ' + what, run_des(exe, tmp / 'out', wide, cfg, timeout=600,
-                                                       check=False)):
+                if not ran('output, ' + what, run(tmp / 'out', wide, cfg)):
                     continue
                 w = Dynearthsol(str(tmp / 'out' / wide))
                 xw, cw = w.read_field(1, 'coordinate'), w.read_field(1, 'connectivity')
@@ -685,9 +730,7 @@ def check_output(tmp):
                        % ((off > 1e-6).sum(), len(off), off.max()))
             # and on a mesh with more nodes than an int32 node pair key holds (46341^2 > 2^31)
             cfg = case(mesh={'resolution': 0.9e3})
-            cfg['sim']['modelname'] = 'outbig'
-            if ran('output, sector of 0.9 km', run_des(exe, tmp / 'out', 'outbig', cfg,
-                                                       timeout=600, check=False)):
+            if ran('output, sector of 0.9 km', run(tmp / 'out', 'outbig', cfg)):
                 b = Dynearthsol(str(tmp / 'out' / 'outbig'))
                 xb, cb = b.read_field(0, 'coordinate'), b.read_field(0, 'connectivity')
                 top = (b.read_field(0, 'bcflag').astype(int) & 32) != 0
@@ -846,17 +889,15 @@ def check_chunk(tmp):
                          'chunk_center_lat': 36, 'chunk_azimuth': az},
                    bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
         name = 'gc%d' % az
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), tmp / 'gc', name, cfg, timeout=600, check=False)
+        r = run(tmp / 'gc', name, cfg, exe3d)
         if not ran('chunk, azimuth %d' % az, r):
             return
         d = Dynearthsol(str(tmp / 'gc' / name))
         x = d.read_field(0, 'coordinate')
         c = d.read_field(0, 'connectivity')
         f = d.read_field(0, 'bcflag').astype(int)
-        p, q, s, w = (x[c[:, i]] for i in range(4))
-        vol[az] = np.abs(np.einsum('ij,ij->i', q - p, np.cross(s - p, w - p))).sum() / 6
-        off = max(np.abs(x[(f & bit) != 0] @ np.linalg.svd(x[(f & bit) != 0], full_matrices=False)[2][-1]).max()
+        vol[az] = mesh_volume(x, c)
+        off = max(np.abs(x[(f & bit) != 0] @ plane_normal(x[(f & bit) != 0])).max()
                   for bit in (64, 128, 256, 512))
         expect('chunk, azimuth %d: its four walls are on planes through the centre' % az,
                off < 1e-6 and not (f & 12).any(), 'largest offset %.3g m' % off)
@@ -875,8 +916,7 @@ def check_chunk(tmp):
                      'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
                      'chunk_center_lat': 36, 'chunk_azimuth': 40},
                bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
-    cfg['sim']['modelname'] = 'gcturned'
-    r = run_des(Path(a.exe3d), tmp / 'gc', 'gcturned', cfg, timeout=600, check=False)
+    r = run(tmp / 'gc', 'gcturned', cfg, exe3d)
     expect('chunk: a restart that turns the chunk exits 22', r.returncode == 22,
            'exit %d' % r.returncode)
 
@@ -889,8 +929,7 @@ def check_chunk(tmp):
                      'quality_check_step_interval': 5, 'min_quality': 0.99},
                control={'gravity': 10, 'has_moving_mesh': 'yes'},
                bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
-    cfg['sim']['modelname'] = 'gcremesh'
-    r = run_des(Path(a.exe3d), tmp / 'gc', 'gcremesh', cfg, timeout=600, check=False)
+    r = run(tmp / 'gc', 'gcremesh', cfg, exe3d)
     if not ran('chunk remeshed every 5 steps', r):
         return
     d = Dynearthsol(str(tmp / 'gc' / 'gcremesh'))
@@ -910,17 +949,10 @@ def octahedra_poly(path, outer, inner):
     """A full shell between two octahedra centred at the origin: z1 (32) outside, z0 (16) inside."""
     dirs = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
     faces = ((0, 2, 4), (2, 1, 4), (1, 3, 4), (3, 0, 4), (2, 0, 5), (1, 2, 5), (3, 1, 5), (0, 3, 5))
-    lines = ['12 3 0 0']
-    for k, r in enumerate((outer, inner)):
-        lines += ['%d %.17g %.17g %.17g' % (6 * k + i, r * u, r * v, r * w)
-                  for i, (u, v, w) in enumerate(dirs)]
-    lines.append('16 1')
-    for k, flag in ((0, 32), (1, 16)):
-        for f in faces:
-            lines += ['1 0 %d' % flag, '3 %d %d %d' % tuple(6 * k + v for v in f)]
+    pts = [(r * u, r * v, r * w) for r in (outer, inner) for u, v, w in dirs]
+    facets = [([6 * k + v for v in f], flag) for k, flag in ((0, 32), (1, 16)) for f in faces]
     t = (outer + inner) / 6   # t (1, 1, 1) lies between the two
-    lines += ['0', '1', '0 %.17g %.17g %.17g 0 %.17g' % (t, t, t, 1e-3 * outer**3)]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, facets, (t, t, t), 1e-3 * outer**3)
 
 
 def check_shell(tmp):
@@ -932,16 +964,14 @@ def check_shell(tmp):
     cfg = case(sim={'max_steps': 15, 'output_step_interval': 5, 'has_output_during_remeshing': 'yes'},
                mesh=dict(mesh, remeshing_option=1, quality_check_step_interval=5, min_quality=0.99),
                control={'gravity': 10, 'has_moving_mesh': 'yes'})
-    cfg['sim']['modelname'] = 'shell'
-    r = run_des(Path(a.exe3d), tmp / 'shell', 'shell', cfg, timeout=600, check=False)
+    r = run(tmp / 'shell', 'shell', cfg, exe3d)
     if not ran('shell remeshed every 5 steps', r):
         return
     d = Dynearthsol(str(tmp / 'shell' / 'shell'))
     x = d.read_field(0, 'coordinate')
     c = d.read_field(0, 'connectivity')
     f = d.read_field(0, 'bcflag').astype(int)
-    p, q, u, w = (x[c[:, i]] for i in range(4))
-    vol = np.abs(np.einsum('ij,ij->i', q - p, np.cross(u - p, w - p))).sum() / 6
+    vol = mesh_volume(x, c)
     exact = 4 * math.pi * (radius**3 - (radius - thickness)**3) / 3
     top, bottom = off_spheres(d, 0, radius, thickness)
     expect('shell: it starts with its spheres where they belong and no walls',
@@ -960,21 +990,16 @@ def check_shell(tmp):
     octahedra_poly(poly, 1e6, 5e5)
     pcfg = case(mesh={'outer_radius': 1e6, 'zlength': 5e5, 'resolution': 100e3, 'chunk_option': 2,
                       'meshing_option': 90, 'poly_filename': poly})
-    pcfg['sim']['modelname'] = 'shellpoly'
-    if ran('shell from a .poly', run_des(Path(a.exe3d), tmp / 'shell', 'shellpoly', pcfg,
-                                          timeout=600, check=False)):
+    if ran('shell from a .poly', run(tmp / 'shell', 'shellpoly', pcfg, exe3d)):
         dp = Dynearthsol(str(tmp / 'shell' / 'shellpoly'))
-        xp = dp.read_field(0, 'coordinate')
-        p, q, u, w = (xp[dp.read_field(0, 'connectivity')[:, i]] for i in range(4))
-        vp = np.abs(np.einsum('ij,ij->i', q - p, np.cross(u - p, w - p))).sum() / 6
+        vp = mesh_volume(dp.read_field(0, 'coordinate'), dp.read_field(0, 'connectivity'))
         expect('shell: one read from a .poly keeps its cavity (two octahedra, 4/3 (R^3 - r^3))',
                abs(vp / (4 * (1e18 - 1.25e17) / 3) - 1) < 1e-9,
                'volume %.6g m^3 (filled: %.6g)' % (vp, 4e18 / 3))
     # MMG's refinement of the initial mesh would move that boundary, which has nothing to be
     # checked against: refused
     pcfg['mesh']['use_mmg_init'] = 'yes'
-    pcfg['sim']['modelname'] = 'shellpolymmg'
-    r = run_des(Path(a.exe3d), tmp / 'shell', 'shellpolymmg', pcfg, timeout=600, check=False)
+    r = run(tmp / 'shell', 'shellpolymmg', pcfg, exe3d)
     expect('shell: a .poly with mesh.use_mmg_init is refused',
            r.returncode == 11 and 'use mesh.use_mmg_init = no' in r.stdout, 'exit %d' % r.returncode)
     expect('shell: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H) and the '
@@ -982,31 +1007,23 @@ def check_shell(tmp):
            '%d remeshes, rms error after them up to %.3g, bottom up to %.3g m off'
            % (len(after), max(after) if after else np.inf, max(off) if off else np.inf))
 
-    try:
-        import h5py
-    except ImportError:
-        print('SKIP shell rotation: needs h5py')
+    h5py = h5py_or_skip('shell rotation')
+    if not h5py:
         return
     cfg = case(mesh=mesh, bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
                sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
-    cfg['sim']['modelname'] = 'shellseed'
-    if not ran('shell rotation seed', run_des(Path(a.exe3d), tmp / 'shell', 'shellseed', cfg,
-                                              timeout=600, check=False)):
+    if not ran('shell rotation seed', run(tmp / 'shell', 'shellseed', cfg, exe3d)):
         return
-    save = tmp / 'shell' / 'shellseed.save.000000.vtkhdf'
-    if not save.is_file():
-        print('SKIP shell rotation: needs HDF5 output (hdf5=1)')
+    save = hdf5_frame0(tmp / 'shell' / 'shellseed', 'shell rotation')
+    if not save:
         return
     omega = 1e-9 * np.array([0.3, 0.5, 0.8])   # rad/s, a tilted axis
     with h5py.File(save, 'r+') as fh:
         x = fh['coordinate'][:]
-        fh['velocity'][:] = np.cross(omega, x)
-        if 'VTKHDF/grid/PointData/velocity' in fh:
-            fh['VTKHDF/grid/PointData/velocity'][:] = np.cross(omega, x)
+        set_nodal(fh, 'velocity', np.cross(omega, x))
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='shellseed',
-                      restarting_from_frame='0', max_steps='1', modelname='shellturned')
-    if not ran('shell rotation, turned', run_des(Path(a.exe3d), tmp / 'shell', 'shellturned', cfg,
-                                                 timeout=600, check=False)):
+                      restarting_from_frame='0', max_steps='1')
+    if not ran('shell rotation, turned', run(tmp / 'shell', 'shellturned', cfg, exe3d)):
         return
     d = Dynearthsol(str(tmp / 'shell' / 'shellturned'))
     left = np.abs(d.read_field(d.frames[-1], 'velocity')).max()
@@ -1020,8 +1037,8 @@ def check_held_spheres(tmp):
     and bottom nodes pinned (the default) and unpinned (mesh.mmg_remesh_pin_surface = no): a
     remesh that moves their nodes puts them back."""
     runs = [('annulus', exe, 1e6, 150e3, {'angle_min': 0, 'angle_max': 360, 'resolution': 25e3})]
-    if a.exe3d:
-        runs.append(('shell', Path(a.exe3d), 6371e3, 2890e3,
+    if exe3d:
+        runs.append(('shell', exe3d, 6371e3, 2890e3,
                      {'outer_radius': 6371e3, 'zlength': 2890e3, 'resolution': 500e3,
                       'chunk_option': 2}))
     for what, program, radius, thickness, mesh, pinned in [r + (p,) for r in runs
@@ -1034,9 +1051,8 @@ def check_held_spheres(tmp):
                    control={'gravity': 10, 'has_moving_mesh': 'yes'},
                    bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0})
         name = 'held%s%s' % (what, '' if pinned else 'free')
-        cfg['sim']['modelname'] = name
         label = 'held spheres, %s%s' % (what, '' if pinned else ', top and bottom unpinned')
-        if not ran(label, run_des(program, tmp / 'held', name, cfg, timeout=600, check=False)):
+        if not ran(label, run(tmp / 'held', name, cfg, program)):
             continue
         d = Dynearthsol(str(tmp / 'held' / name))
         frames = after_remesh(d)
@@ -1052,18 +1068,16 @@ def check_held_spheres(tmp):
     cfg = case(sim={'max_steps': 1, 'checkpoint_frame_interval': 1},
                mesh=mesh, control={'has_moving_mesh': 'yes'},
                bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 1e-3})
-    cfg['sim']['modelname'] = 'heldseed'
     if ran('held spheres, top moved out by 1 m',
-           run_des(exe, tmp / 'held', 'heldseed', cfg, timeout=600, check=False)):
+           run(tmp / 'held', 'heldseed', cfg)):
         cfg = case(sim={'max_steps': 2, 'has_output_during_remeshing': 'yes',
                         'is_restarting': 'yes', 'restarting_from_modelname': 'heldseed',
                         'restarting_from_frame': 1},
                    mesh=dict(mesh, remeshing_option=0, min_quality=0.99),
                    control={'has_moving_mesh': 'yes'},
                    bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0})
-        cfg['sim']['modelname'] = 'heldmoved'
         if ran('held spheres, then held from a restart',
-               run_des(exe, tmp / 'held', 'heldmoved', cfg, timeout=600, check=False)):
+               run(tmp / 'held', 'heldmoved', cfg)):
             d = Dynearthsol(str(tmp / 'held' / 'heldmoved'))
             top = lambda fr: d.read_field(fr, 'elevation')[
                 (d.read_field(fr, 'bcflag').astype(int) & 32) != 0]
@@ -1084,9 +1098,8 @@ def check_held_spheres(tmp):
                          'min_quality': 0.99},
                    control={'has_moving_mesh': 'yes'},
                    bc={'vbc_z0': 3, 'vbc_val_z0': 0, 'vbc_z1': 3, 'vbc_val_z1': 0})
-        cfg['sim']['modelname'] = name
         label = 'held spheres, imported top with %g m of relief' % height
-        if not ran(label, run_des(exe, tmp / 'held', name, cfg, timeout=600, check=False)):
+        if not ran(label, run(tmp / 'held', name, cfg)):
             continue
         d = Dynearthsol(str(tmp / 'held' / name))
         relief = lambda fr: np.abs(d.read_field(fr, 'elevation')[
@@ -1111,9 +1124,8 @@ def check_held_spheres(tmp):
                    control={'has_moving_mesh': 'yes', 'fixed_dt': 0, 'inertial_scaling': 100},
                    bc={'vbc_n0': code, 'vbc_val_n0': 1e-9, 'vbc_z0': 1, 'vbc_val_z0': 0,
                        'vbc_z1': 1, 'vbc_val_z1': 0})
-        cfg['sim']['modelname'] = name
         label = 'held spheres, a sector pushed in through n0 (code %d)' % code
-        if not ran(label, run_des(exe, tmp / 'held', name, cfg, timeout=600, check=False)):
+        if not ran(label, run(tmp / 'held', name, cfg)):
             continue
         d = Dynearthsol(str(tmp / 'held' / name))
         # the nodes of sphere bit checked: with code 3, those off n0
@@ -1146,9 +1158,8 @@ def check_held_spheres(tmp):
                control={'has_moving_mesh': 'yes', 'fixed_dt': 1},
                bc={'vbc_n0': 3, 'vbc_val_n0': 1e-4, 'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1,
                    'vbc_val_z1': 0})
-    cfg['sim']['modelname'] = 'heldslant'
     label = 'held spheres, n0 slanted holding every component'
-    if ran(label, run_des(exe, tmp / 'held', 'heldslant', cfg, timeout=600, check=False)):
+    if ran(label, run(tmp / 'held', 'heldslant', cfg)):
         d = Dynearthsol(str(tmp / 'held' / 'heldslant'))
         corner_steps(d, label, 3)
         moved = 0
@@ -1177,7 +1188,7 @@ def check_held_spheres(tmp):
                0, {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}),
               ('a great-circle chunk with n0', 64, great, 1e-8,
                {'vbc_n0': 3, 'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})]
-    for k, (what, walls, mesh, push, bc) in enumerate(chunks if a.exe3d else []):
+    for k, (what, walls, mesh, push, bc) in enumerate(chunks if exe3d else []):
         cfg = case(sim={'max_steps': 15, 'output_step_interval': 5,
                         'has_output_during_remeshing': 'yes'},
                    mesh=dict(mesh, outer_radius=6371e3, zlength=300e3, resolution=100e3,
@@ -1186,11 +1197,9 @@ def check_held_spheres(tmp):
                    control={'has_moving_mesh': 'yes', 'fixed_dt': 1, 'inertial_scaling': 100},
                    bc=dict(bc, vbc_val_n0=push, vbc_z0=1, vbc_val_z0=0, vbc_z1=1, vbc_val_z1=0))
         name = 'heldrest%d' % k
-        cfg['sim']['modelname'] = name
         label = 'held spheres, %s holding every component %s' % (
             what, 'moving in at %g m/s' % push if push else 'at rest')
-        if not ran(label, run_des(Path(a.exe3d), tmp / 'held', name, cfg, timeout=600,
-                                  check=False)):
+        if not ran(label, run(tmp / 'held', name, cfg, exe3d)):
             continue
         d = Dynearthsol(str(tmp / 'held' / name))
         off = spread = kept = 0
@@ -1225,29 +1234,21 @@ def check_held_spheres(tmp):
     # remeshes at once keeps the line there, the check after the remesh leaving out the nodes
     # a moving wall put at its own radius.
     seed = tmp / 'held' / 'heldrest2'
-    h5py = None
-    if a.exe3d and not Path(str(seed) + '.save.000000.vtkhdf').is_file():
-        print('SKIP held spheres, n0 restarted 12 km down: needs HDF5 output (edits a saved frame)')
-    elif a.exe3d:
-        try:
-            import h5py
-        except ImportError:
-            print('SKIP held spheres, n0 restarted 12 km down: needs h5py')
+    what = 'held spheres, n0 restarted 12 km down'
+    if exe3d and hdf5_frame0(seed, what):
+        h5py = h5py_or_skip(what)
         if h5py:
-            for ext in ('info', 'save.000000.vtkhdf', 'chkpt.000000.vtkhdf', 'manifest'):
-                shutil.copyfile('%s.%s' % (seed, ext), tmp / 'held' / ('heldlow.' + ext))
+            copy_frame0(seed, tmp / 'held', 'heldlow')
             with h5py.File(tmp / 'held' / 'heldlow.save.000000.vtkhdf', 'r+') as f:
                 x = f['coordinate'][:]
                 b = f['bcflag'][:].reshape(-1).astype(int)
                 x[((b & 32) != 0) & ((b & 64) != 0)] *= 1 - 12e3 / 6371e3
-                f['coordinate'][:] = x
-                if 'VTKHDF/grid/Points' in f:
-                    f['VTKHDF/grid/Points'][:] = x
-            cfg['sim'].update(modelname='heldlowrun', max_steps='1', output_step_interval='1',
+                set_nodal(f, 'coordinate', x)
+            cfg['sim'].update(max_steps='1', output_step_interval='1',
                               is_restarting='yes', restarting_from_modelname='heldlow',
                               restarting_from_frame='0')
             cfg['mesh']['quality_check_step_interval'] = '1'
-            r = run_des(Path(a.exe3d), tmp / 'held', 'heldlowrun', cfg, timeout=600, check=False)
+            r = run(tmp / 'held', 'heldlowrun', cfg, exe3d)
             expect('held spheres, n0 restarted with its top line 12 km down: a remesh, and no '
                    'stop by the sphere check', r.returncode == 0 and 'Remeshing finished'
                    in r.stdout, 'exit %d' % r.returncode)
@@ -1259,8 +1260,7 @@ def corner_steps(d, label, code):
     code 3."""
     x0 = d.read_field(0, 'coordinate')
     f = d.read_field(0, 'bcflag').astype(int)
-    n0 = np.linalg.svd(x0[(f & 64) != 0] - x0[(f & 64) != 0].mean(axis=0),
-                       full_matrices=False)[2][-1]
+    n0 = plane_normal(x0[(f & 64) != 0] - x0[(f & 64) != 0].mean(axis=0))
     step = d.read_field(1, 'coordinate') - x0
     wall = d.read_field(1, 'velocity')[(f & 64) != 0].mean(axis=0) * d.time[1]
     if code == 1:
@@ -1418,7 +1418,7 @@ def check_external_temperature(tmp):
            r.returncode == 12 and 'element %d ' % len(tri) in (r.stdout or ''),
            'exit %d' % r.returncode)
 
-    def own_temperature(exe, name, pts, mesh, node):
+    def own_temperature(program, name, pts, mesh, node):
         # pts[0] is node `node` of the run: 1000 K there and 1400 K at the others; the orders of
         # the element's nodes that do not give that node its own 1000 K
         rows = [' '.join('%.17g' % v for v in q) for q in pts]
@@ -1432,8 +1432,7 @@ def check_external_temperature(tmp):
             cfg = case(mesh=mesh, ic={'temperature_option': 90, 'Temp_filename': name + '.T',
                                       'Nodes_filename': name + '.nodes',
                                       'Connectivity_filename': name + '.conn'})
-            cfg['sim']['modelname'] = name
-            r = run_des(Path(exe), folder, name, cfg, timeout=600, check=False)
+            r = run(folder, name, cfg, program)
             t = (Dynearthsol(str(folder / name)).read_field(0, 'temperature')[node]
                  if r.returncode == 0 else None)
             if not (t is not None and np.isfinite(t) and abs(t - 1000) <= 1e-6):
@@ -1451,7 +1450,7 @@ def check_external_temperature(tmp):
         expect('external temperature: %s on a node of the run gives it its own 1000 K in all 6 '
                'orders of its nodes' % what, not wrong, '; '.join(wrong) or 'all 1000 K')
 
-    if not a.exe3d:
+    if not exe3d:
         return
     # one tetrahedron around a great-circle chunk carries a linear field in either orientation,
     # and so do the four it splits into at a point 0.1 mm or 10 um off its base, one of them
@@ -1495,8 +1494,7 @@ def check_external_temperature(tmp):
         cfg = case(mesh=chunk,
                    ic={'temperature_option': 90, 'Temp_filename': name + '.T',
                        'Nodes_filename': name + '.nodes', 'Connectivity_filename': name + '.conn'})
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        r = run(folder, name, cfg, exe3d)
         if 'plane' in what:
             expect('external temperature: one tetrahedron %s exits 12 naming it' % what,
                    r.returncode == 12 and 'element 0 ' in (r.stdout or ''),
@@ -1513,16 +1511,15 @@ def check_external_temperature(tmp):
     # over long edges rounds away take it again from the node on the run's
     if seed is not None:
         i = len(seed) // 2
-        wrong = own_temperature(a.exe3d, 'thin3', seed[i] + np.array(
+        wrong = own_temperature(exe3d, 'thin3', seed[i] + np.array(
             [[0, 0, 0], [2**30, 2**30, 0], [2**30, 0, 2**30], [0, 2**-24, 0]]), chunk, i)
         expect('external temperature: a thin tetrahedron on a node of the run gives it its own '
                '1000 K in all 24 orders of its nodes', not wrong, '; '.join(wrong) or 'all 1000 K')
     # a full shell's own tetrahedra, from a run without option 90, carry the input field
     field3 = lambda x: 1000 + 1e-4 * x[:, 0] - 2e-4 * x[:, 1] + 3e-4 * x[:, 2]
     cfg = case(mesh={'chunk_option': 2, 'zlength': h, 'resolution': 100e3})
-    cfg['sim']['modelname'] = 'ext3seed'
     if not ran('external temperature, shell seed',
-               run_des(Path(a.exe3d), folder, 'ext3seed', cfg, timeout=600, check=False)):
+               run(folder, 'ext3seed', cfg, exe3d)):
         return
     d = Dynearthsol(str(folder / 'ext3seed'))
     x = d.read_field(0, 'coordinate')
@@ -1533,9 +1530,8 @@ def check_external_temperature(tmp):
                                               for t in d.read_field(0, 'connectivity')))
     cfg['ic'].update(temperature_option='90', Temp_filename='ext3.T', Nodes_filename='ext3.nodes',
                      Connectivity_filename='ext3.conn')
-    cfg['sim']['modelname'] = 'ext3'
     if not ran('external temperature, shell',
-               run_des(Path(a.exe3d), folder, 'ext3', cfg, timeout=600, check=False)):
+               run(folder, 'ext3', cfg, exe3d)):
         return
     d = Dynearthsol(str(folder / 'ext3'))
     err = np.abs(d.read_field(0, 'temperature') - field3(d.read_field(0, 'coordinate'))).max()
@@ -1556,15 +1552,13 @@ def check_chunk13(tmp):
                control={'has_moving_mesh': 'yes'},
                bc={'vbc_val_n0': 3e-4, 'vbc_n2': 1, 'vbc_val_n2': 3e-4, 'vbc_n3': 1,
                    'vbc_val_n3': 0, 'vbc_z0': 0, 'has_winkler_foundation': 'yes'})
-    cfg['sim']['modelname'] = 'gc13'
-    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13', cfg, timeout=600, check=False)
+    r = run(tmp / 'gc13', 'gc13', cfg, exe3d)
     if not ran('chunk, option 13 with n0 and n2 pushed out', r):
         return
     d = Dynearthsol(str(tmp / 'gc13' / 'gc13'))
     x = d.read_field(0, 'coordinate')
     f = d.read_field(0, 'bcflag').astype(int)
-    normal = {bit: np.linalg.svd(x[(f & bit) != 0], full_matrices=False)[2][-1]
-              for bit in (64, 128, 256, 512)}
+    normal = {bit: plane_normal(x[(f & bit) != 0]) for bit in (64, 128, 256, 512)}
     edge = np.cross(normal[64], normal[256])
     edge /= np.linalg.norm(edge)
 
@@ -1601,8 +1595,7 @@ def check_chunk13(tmp):
         cfg['bc']['vbc_val_n0'] = '-3e-4'
         cfg['bc']['vbc_val_n2'] = '-3e-4' if 256 in walls else '0'
         name = 'gc13in%d' % len(walls)
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), tmp / 'gc13', name, cfg, timeout=600, check=False)
+        r = run(tmp / 'gc13', name, cfg, exe3d)
         if not ran('chunk, option 13 with %s pushed in' % names, r):
             continue
         d = Dynearthsol(str(tmp / 'gc13' / name))
@@ -1630,8 +1623,8 @@ def check_chunk13(tmp):
     # n0 pushed in beside a free n2: before the first remesh every n0 node, its edges with n2 and
     # n3 too, moves in at the held speed (a remesh would hide it: it rebuilds the edge's coord0)
     cfg['bc'].update({'vbc_val_n0': '-3e-4', 'vbc_n2': 'fff', 'vbc_val_n2': '[0,0,0]'})
-    cfg['sim'].update({'max_steps': '1', 'modelname': 'gc13free'})
-    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13free', cfg, timeout=600, check=False)
+    cfg['sim']['max_steps'] = '1'
+    r = run(tmp / 'gc13', 'gc13free', cfg, exe3d)
     if ran('chunk, option 13 with n0 pushed in beside a free n2', r):
         d = Dynearthsol(str(tmp / 'gc13' / 'gc13free'))
         f0 = d.read_field(d.frames[0], 'bcflag').astype(int)
@@ -1649,8 +1642,7 @@ def check_chunk13(tmp):
                % (on.sum(), edges[0].sum(), edges[1].sum(), (f[on] != f0[on]).sum(), vn.min(),
                   vn.max()))
     cfg['bc'].update({'vbc_n2': '11', 'vbc_val_n2': '0'})
-    cfg['sim']['modelname'] = 'gc13code11'
-    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13code11', cfg, timeout=600, check=False)
+    r = run(tmp / 'gc13', 'gc13code11', cfg, exe3d)
     expect('chunk: a wall\'s horizontal-normal code (11) is refused', r.returncode == 11,
            'exit %d' % r.returncode)
     cfg['bc'].update({'vbc_n2': '1', 'vbc_val_n2': '0'})
@@ -1663,9 +1655,9 @@ def check_chunk13(tmp):
     for speed, name in ((3e-7, 'gc13slow'), (1e-9, 'gc13slow9')):
         push = speed * 1000
         cfg['bc'].update({'vbc_val_n0': '%g' % -speed, 'vbc_n2': '1', 'vbc_val_n2': '0'})
-        cfg['sim'].update({'max_steps': '1', 'modelname': name})
+        cfg['sim']['max_steps'] = '1'
         cfg['mesh']['meshing_verbosity'] = '0'
-        r = run_des(Path(a.exe3d), tmp / 'gc13', name, cfg, timeout=600, check=False)
+        r = run(tmp / 'gc13', name, cfg, exe3d)
         del cfg['mesh']['meshing_verbosity']
         if not ran('chunk, option 13 with n0 pushed in %g m' % push, r):
             continue
@@ -1700,13 +1692,12 @@ def check_chunk13(tmp):
     # where the run does at step 4
     cfg['bc']['vbc_val_n0'], cfg['bc']['vbc_val_n2'] = '-3e-4', '0'
     cfg['sim'].update({'has_output_during_remeshing': 'no', 'checkpoint_frame_interval': '1'})
-    cfg['sim']['modelname'] = 'gc13s'
-    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13s', cfg, timeout=600, check=False)
+    r = run(tmp / 'gc13', 'gc13s', cfg, exe3d)
     if not ran('chunk, option 13 with n0 pushed in, checkpointed', r):
         return
     cfg['sim'].update({'is_restarting': 'yes', 'restarting_from_modelname': 'gc13s',
-                       'restarting_from_frame': '2', 'modelname': 'gc13r'})
-    r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13r', cfg, timeout=600, check=False)
+                       'restarting_from_frame': '2'})
+    r = run(tmp / 'gc13', 'gc13r', cfg, exe3d)
     if not ran('chunk, option 13 restarted at step 2', r):
         return
     full, again = (Dynearthsol(str(tmp / 'gc13' / n)) for n in ('gc13s', 'gc13r'))
@@ -1730,12 +1721,7 @@ def split_poly(path, turn):
               (six(lambda q: idx(q // 3, q % 3, 1)), 4),
               ([idx(0, 0, 0), idx(1, 0, 0), idx(1, 1, 0), idx(0, 1, 0)], 256),
               ([idx(0, 1, 0), idx(1, 1, 0), idx(1, 2, 0), idx(0, 2, 0)], 512)]
-    lines = ['%d 3 0 0' % len(pts)] + ['%d %.17g %.17g %.17g' % ((i,) + p) for i, p in enumerate(pts)]
-    lines += ['%d 1' % len(facets)]
-    for poly, flag in facets:
-        lines += ['1 0 %d' % flag, '%d %s' % (len(poly), ' '.join(map(str, poly)))]
-    lines += ['0', '1', '0 %.17g %.17g %.17g 0 1e14' % turn(925e3, 0, 50e3)]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, facets, turn(925e3, 0, 50e3), 1e14)
 
 
 def check_chunk_walls(tmp):
@@ -1751,8 +1737,7 @@ def check_chunk_walls(tmp):
                          'resolution': 50e3},
                    bc=dict({'vbc_z0': 0, 'vbc_n0': 'fff', 'vbc_val_n0': '[0,0,0]', 'vbc_n1': 'fff',
                             'vbc_val_n1': '[0,0,0]'}, **extra))
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        r = run(folder, name, cfg, exe3d)
         expect('chunk: two n walls in one %s plane%s run (no 0/0 at their common edge)'
                % ('vertical' if name == 'vsplit' else 'horizontal',
                   ', both pushed in,' if extra else ''), r.returncode == 0,
@@ -1768,18 +1753,13 @@ def check_chunk_walls(tmp):
                          'resolution': 50e3},
                    bc={'vbc_z0': 0, 'vbc_n0': 'fff', 'vbc_val_n0': '[0,0,0]', 'vbc_n1': 'fff',
                        'vbc_val_n1': '[0,0,0]', 'vbc_val_n2': v2, 'vbc_val_n3': v3})
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        r = run(folder, name, cfg, exe3d)
         if not ran('chunk: two n walls %g rad apart' % tilt, r):
             continue
         d = Dynearthsol(str(folder / name))
         x0 = d.read_field(0, 'coordinate')
         f = d.read_field(0, 'bcflag').astype(int)
-        out = {}
-        for bit in (256, 512):
-            w = x0[(f & bit) != 0]
-            m = np.linalg.svd(w - w.mean(axis=0), full_matrices=False)[2][-1]
-            out[bit] = m if m @ (w.mean(axis=0) - x0.mean(axis=0)) > 0 else -m
+        out = outward_normals(x0, f, (256, 512))
         edge = ((f & 256) != 0) & ((f & 512) != 0) & ((f & (4 | 16 | 32 | 64 | 128)) == 0)
         v = d.read_field(1, 'velocity')[edge]
         a2, a3 = v @ out[256], v @ out[512]
@@ -1811,19 +1791,14 @@ def check_chunk_walls(tmp):
         if method == 'PT':
             cfg['control'].update(has_PT='yes', PT_max_iter='20000', PT_relative_tolerance='1e-10',
                                   PT_absolute_tolerance='0')
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), folder, name, cfg, timeout=600, check=False)
+        r = run(folder, name, cfg, exe3d)
         tilt_name = '%g rad apart under a free-slip top, %s' % (tilt, method)
         if not ran('chunk: two n walls ' + tilt_name, r):
             continue
         d = Dynearthsol(str(folder / name))
         x0 = d.read_field(0, 'coordinate')
         f = d.read_field(0, 'bcflag').astype(int)
-        out = {}
-        for bit in (256, 512):
-            w = x0[(f & bit) != 0]
-            m = np.linalg.svd(w - w.mean(axis=0), full_matrices=False)[2][-1]
-            out[bit] = m if m @ (w.mean(axis=0) - x0.mean(axis=0)) > 0 else -m
+        out = outward_normals(x0, f, (256, 512))
         corner = (f & (32 | 256 | 512)) == (32 | 256 | 512)
         v = d.read_field(1, 'velocity')[corner]
         up = x0[corner] / np.linalg.norm(x0[corner], axis=1)[:, None]
@@ -1838,8 +1813,7 @@ def check_chunk_walls(tmp):
                      'meshing_option': 90, 'poly_filename': 'split.poly', 'resolution': 50e3},
                bc={'vbc_z0': 0, 'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0,
                    'vbc_n2': 11, 'vbc_val_n2': -3e-4, 'vbc_n3': 'fff', 'vbc_val_n3': '[0,0,0]'})
-    cfg['sim']['modelname'] = 'split11'
-    r = run_des(Path(a.exe3d), folder, 'split11', cfg, timeout=600, check=False)
+    r = run(folder, 'split11', cfg, exe3d)
     expect('lon/lat chunk from a .poly: code 11 on n2 is refused', r.returncode == 11,
            'exit %d' % r.returncode)
 
@@ -1851,8 +1825,7 @@ def check_chunk_walls(tmp):
                    bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0, 'vbc_z0': 0,
                        'vbc_n0': code, 'vbc_val_n0': -3e-4})
         name = 'll%d' % code
-        cfg['sim']['modelname'] = name
-        r = run_des(Path(a.exe3d), tmp / 'll', name, cfg, timeout=600, check=False)
+        r = run(tmp / 'll', name, cfg, exe3d)
         if not ran('lon/lat chunk, n0 code %d' % code, r):
             return
         vel[code] = Dynearthsol(str(tmp / 'll' / name)).read_field(1, 'velocity')
@@ -1890,13 +1863,8 @@ def bump_poly(path, chunk, radius, half=0.15, depth=50e3, n=24, sigma=40e3, heig
         edge = [(at, m) if side < 2 else (m, at) for m in range(n + 1)]
         facets.append(([idx(i, j, 1) for i, j in edge] + [idx(i, j, 0) for i, j in edge[::-1]],
                        flag))
-    lines = ['%d 3 0 0' % len(pts)] + ['%d %.17g %.17g %.17g' % ((i,) + p) for i, p in enumerate(pts)]
-    lines += ['%d 1' % len(facets)]
-    for poly, flag in facets:
-        lines += ['1 0 %d' % flag, '%d %s' % (len(poly), ' '.join(map(str, poly)))]
     inside = (radius - depth / 2, 0, 0) if chunk else (0, 0, -depth / 2)
-    lines += ['0', '1', '0 %.17g %.17g %.17g 0 4e12' % inside]
-    path.write_text('\n'.join(lines) + '\n')
+    write_poly(path, pts, facets, inside, 4e12)
 
 
 def bump_run(d, curved, radius):
@@ -1909,11 +1877,7 @@ def bump_run(d, curved, radius):
         x = d.read_field(fr, 'coordinate')
         z = np.linalg.norm(x, axis=1) - radius if curved else x[:, -1]
         peak.append(z[top].max())
-        e = x[c[:, 1:]] - x[c[:, :1]]
-        if x.shape[1] == 3:
-            vol.append(np.abs(np.einsum('ij,ij->i', e[:, 0], np.cross(e[:, 1], e[:, 2]))).sum() / 6)
-        else:
-            vol.append(np.abs(e[:, 0, 0] * e[:, 1, 1] - e[:, 0, 1] * e[:, 1, 0]).sum() / 2)
+        vol.append(mesh_volume(x, c))
     m = d.read_markers(d.frames[-1], 'markerset')
     dep = m['markerset.genesis'] == 2
     return peak[1] / peak[0], vol[1] - vol[0], (dep.sum(), m['markerset.z'][dep],
@@ -1975,15 +1939,13 @@ def check_chunk_diffusion(tmp):
             mesh['geometry_option'] = 0
             bc = {k: v for s in ('x0', 'x1', 'y0', 'y1')
                   for k, v in (('vbc_' + s, 1), ('vbc_val_' + s, 0))}
-        r = run_des(Path(a.exe3d), folder, name, diffusion_case(name, mesh, bc, 40, 50), timeout=600,
-                    check=False)
+        r = run(folder, name, diffusion_case(name, mesh, bc, 40, 50), exe3d)
         if not ran('%s, surface_process_option 1' % ('chunk' if chunk else '3D box'), r):
             return
         res[name] = bump_run(Dynearthsol(str(folder / name)), chunk, radius)
         if chunk:
-            r = run_des(Path(a.exe3d), folder, 'dchunkadapt',
-                        diffusion_case('dchunkadapt', mesh, bc, 40, 20, dt=0), timeout=600,
-                        check=False)
+            r = run(folder, 'dchunkadapt', diffusion_case('dchunkadapt', mesh, bc, 40, 20, dt=0),
+                    exe3d)
             if ran('chunk, surface_process_option 1, adaptive dt', r):
                 expect_stable('chunk', Dynearthsol(str(folder / 'dchunkadapt')), True, radius)
     expect_bump('chunk', res['dchunk'], res['dbox'], 2 * math.pi * 40e3**2 * 2e3, 'm^3')
@@ -1994,17 +1956,16 @@ def check_coarse_arcs(tmp):
     of 180 degrees or more closes the mesh the other way round, or through the centre."""
     runs = [('sector, %d degrees' % span, exe, {'angle_min': 0, 'angle_max': span}, {})
             for span in (240, 180)]
-    if a.exe3d:
-        runs.append(('lon/lat chunk, 240 degrees of longitude', Path(a.exe3d),
+    if exe3d:
+        runs.append(('lon/lat chunk, 240 degrees of longitude', exe3d,
                      {'chunk_option': 0, 'lon_min': 0, 'lon_max': 240, 'lat_min': -10,
                       'lat_max': 10},
                      {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}))
     for k, (what, program, mesh, bc) in enumerate(runs):
         cfg = case(mesh=dict(mesh, resolution=5e6), bc=bc)
         name = 'coarse%d' % k
-        cfg['sim']['modelname'] = name
         try:
-            r = run_des(program, tmp / 'coarse', name, cfg, timeout=150, check=False)
+            r = run(tmp / 'coarse', name, cfg, program, timeout=150)
         except subprocess.TimeoutExpired:
             expect('coarse arcs, %s runs' % what, False, 'no mesh in 150 s')
             continue
@@ -2032,8 +1993,7 @@ def check_coarse_arcs(tmp):
         cfg = case(mesh={'outer_radius': 1e6, 'zlength': thick, 'resolution': 300e3,
                          'min_angle': 0, 'angle_min': 0, 'angle_max': hi})
         name = 'coarsethin2d%d_%d' % (hi, thick / 1e3)
-        cfg['sim']['modelname'] = name
-        r = run_des(exe, tmp / 'coarse', name, cfg, timeout=150, check=False)
+        r = run(tmp / 'coarse', name, cfg, timeout=150)
         if not ran('coarse arcs, %s' % what, r):
             continue
         d = Dynearthsol(str(tmp / 'coarse' / name))
@@ -2060,14 +2020,13 @@ def check_coarse_arcs(tmp):
                          'smallest_size': smallest},
                    control={'has_moving_mesh': 'yes'}, sim={'max_steps': 4})
         name = 'coarseneck%d_%d' % (hi, smallest * 1000)
-        cfg['sim']['modelname'] = name
-        r = run_des(exe, tmp / 'coarse', name, cfg, timeout=150, check=False)
+        r = run(tmp / 'coarse', name, cfg, timeout=150)
         stopped = 'The model domain has necked through' in r.stdout
         expect('coarse arcs, %s: %s, %s' % (what, 'warned' if warned else 'no warning',
                                             'stops at its remesh' if code else 'runs'),
                r.returncode == code and ('Warning: the shell' in r.stdout) == warned and
                stopped == bool(code), 'exit %d' % r.returncode)
-    if not a.exe3d:
+    if not exe3d:
         return
     # A narrow parallel: 70 degrees of longitude between 78 and 80 N on a 1000 km sphere, nodes
     # 300 km apart. The latitude walls bow toward the pole between longitude nodes, each by at
@@ -2077,15 +2036,14 @@ def check_coarse_arcs(tmp):
     mesh = {'chunk_option': 0, 'outer_radius': ro, 'zlength': ro - ri, 'lon_min': 0, 'lon_max': 70,
             'lat_min': lat0, 'lat_max': lat1, 'resolution': 300e3}
     cfg = case(mesh=mesh, bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0})
-    cfg['sim']['modelname'] = 'coarsenorth'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsenorth', cfg, timeout=150, check=False)
+    r = run(tmp / 'coarse', 'coarsenorth', cfg, exe3d, timeout=150)
     if ran('coarse arcs, lon/lat chunk at 78-80 N, 300 km', r):
         d = Dynearthsol(str(tmp / 'coarse' / 'coarsenorth'))
-        p = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
-        c = p.mean(axis=1)
+        x, conn = d.read_field(0, 'coordinate'), d.read_field(0, 'connectivity')
+        c = x[conn].mean(axis=1)
         lat = np.degrees(np.arcsin(c[:, 2] / np.linalg.norm(c, axis=1)))
         out = np.count_nonzero((lat < lat0) | (lat > lat1))
-        volume = np.abs(np.linalg.det(p[:, 1:] - p[:, :1])).sum() / 6
+        volume = mesh_volume(x, conn)
         exact = (ro**3 - ri**3) / 3 * math.radians(70) * (math.sin(math.radians(lat1)) -
                                                           math.sin(math.radians(lat0)))
         expect('coarse arcs, lon/lat chunk at 78-80 N, 300 km: every element between its latitude '
@@ -2099,16 +2057,15 @@ def check_coarse_arcs(tmp):
     lat0, lat1, ri = 20, 22, ro - 5e3
     mesh = dict(mesh, zlength=ro - ri, lon_max=120, lat_min=lat0, lat_max=lat1)
     cfg = case(mesh=mesh, bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0})
-    cfg['sim']['modelname'] = 'coarsethin'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsethin', cfg, timeout=600, check=False)
+    r = run(tmp / 'coarse', 'coarsethin', cfg, exe3d)
     if ran('coarse arcs, lon/lat chunk 5 km thick, 300 km', r):
         d = Dynearthsol(str(tmp / 'coarse' / 'coarsethin'))
-        p = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
-        c = p.mean(axis=1)
+        x, conn = d.read_field(0, 'coordinate'), d.read_field(0, 'connectivity')
+        c = x[conn].mean(axis=1)
         r = np.linalg.norm(c, axis=1)
         lat = np.degrees(np.arcsin(c[:, 2] / r))
         out = np.count_nonzero((lat < lat0) | (lat > lat1) | (r < ri) | (r > ro))
-        volume = np.abs(np.linalg.det(p[:, 1:] - p[:, :1])).sum() / 6
+        volume = mesh_volume(x, conn)
         exact = (ro**3 - ri**3) / 3 * math.radians(120) * (math.sin(math.radians(lat1)) -
                                                            math.sin(math.radians(lat0)))
         expect('coarse arcs, lon/lat chunk 5 km thick, 300 km: every element between its spheres '
@@ -2132,8 +2089,7 @@ def check_coarse_arcs(tmp):
              'diagonal sags by 306 m)', dict(thin15, xlength=35e3, ylength=35e3, zlength=1.6e3,
                                              resolution=200e3), {}, {})):
         cfg = case(mesh=more, control=moving, bc=bc, sim=sim)
-        cfg['sim']['modelname'] = 'coarserefused'
-        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarserefused', cfg, timeout=600, check=False)
+        r = run(tmp / 'coarse', 'coarserefused', cfg, exe3d)
         expect('coarse arcs, %s: refused' % what,
                r.returncode == 11 and 'is too coarse to remesh' in r.stdout, 'exit %d' % r.returncode)
     # MMG's sizes can run past mesh.resolution: at 30 km (and smallest_size 0.3) a remesh of the
@@ -2175,35 +2131,24 @@ def check_coarse_arcs(tmp):
                                                       vbc_n1=3, vbc_val_n1=1e-8), 1)):
         cfg = case(mesh=thin, control=dict(moving, gravity=0, fixed_dt=dt),
                    sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, bc=bc)
-        cfg['sim']['modelname'] = 'coarseremesh'
-        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarseremesh', cfg, timeout=600, check=False)
+        r = run(tmp / 'coarse', 'coarseremesh', cfg, exe3d)
         held_to_spheres('great-circle chunk 35 km wide, 1.6 km thick, 30 km%s, remeshed' % moved,
                         'coarseremesh', r)
     seed = tmp / 'coarse' / 'coarseremesh'
-    h5py = None
-    if not Path(str(seed) + '.save.000000.vtkhdf').is_file():
-        print('SKIP coarse arcs, walls\' lines off the spheres: needs HDF5 output (edits a saved '
-              'frame)')
-    else:
-        try:
-            import h5py
-        except ImportError:
-            print('SKIP coarse arcs, walls\' lines off the spheres: needs h5py')
+    what = 'coarse arcs, walls\' lines off the spheres'
+    h5py = hdf5_frame0(seed, what) and h5py_or_skip(what)
     if h5py:
-        for ext in ('info', 'save.000000.vtkhdf', 'chkpt.000000.vtkhdf', 'manifest'):
-            shutil.copyfile('%s.%s' % (seed, ext), tmp / 'coarse' / ('coarseoff.' + ext))
+        copy_frame0(seed, tmp / 'coarse', 'coarseoff')
         with h5py.File(tmp / 'coarse' / 'coarseoff.save.000000.vtkhdf', 'r+') as f:
             x = f['coordinate'][:]
             b = f['bcflag'][:].reshape(-1).astype(int)
             for side, dr in ((32, 1.0), (16, 2.0)):
                 m = ((b & side) != 0) & ((b & (64 | 128)) != 0)
                 x[m] *= (1 + dr / np.linalg.norm(x[m], axis=1))[:, None]
-            f['coordinate'][:] = x
-            if 'VTKHDF/grid/Points' in f:
-                f['VTKHDF/grid/Points'][:] = x
-        cfg['sim'].update(modelname='coarseoffrun', is_restarting='yes',
-                          restarting_from_modelname='coarseoff', restarting_from_frame='0')
-        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarseoffrun', cfg, timeout=600, check=False)
+            set_nodal(f, 'coordinate', x)
+        cfg['sim'].update(is_restarting='yes', restarting_from_modelname='coarseoff',
+                          restarting_from_frame='0')
+        r = run(tmp / 'coarse', 'coarseoffrun', cfg, exe3d)
         held_to_spheres('the same with the walls\' lines 1 and 2 m off the spheres, restarted',
                         'coarseoffrun', r)
     # MMG raises every target to its smallest size and draws edges up to about sqrt(2) times it:
@@ -2212,8 +2157,7 @@ def check_coarse_arcs(tmp):
     walls_in = dict(sphere_bc, vbc_n0=3, vbc_val_n0=1e-8, vbc_n1=3, vbc_val_n1=1e-8)
     cfg = case(mesh=dict(thin, smallest_size=0.45), control=dict(moving, gravity=0, fixed_dt=1),
                sim={'max_steps': 2}, bc=walls_in)
-    cfg['sim']['modelname'] = 'coarsefloor'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsefloor', cfg, timeout=600, check=False)
+    r = run(tmp / 'coarse', 'coarsefloor', cfg, exe3d)
     expect('coarse arcs, the 35 km chunk with smallest_size 0.45, MMG\'s smallest size too long '
            'for its inner sphere: refused', r.returncode == 11 and
            "MMG's smallest element size" in r.stdout, 'exit %d' % r.returncode)
@@ -2225,8 +2169,8 @@ def check_coarse_arcs(tmp):
         cfg = case(mesh=dict(thin, xlength=wide, ylength=wide, zlength=20e3, resolution=125e3,
                              smallest_size=0.5), control=dict(moving, gravity=0),
                    sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'})
-        cfg['sim']['modelname'] = name = 'coarsefloortop%d' % wide
-        r = run_des(Path(a.exe3d), tmp / 'coarse', name, cfg, timeout=600, check=False)
+        name = 'coarsefloortop%d' % wide
+        r = run(tmp / 'coarse', name, cfg, exe3d)
         what = ('a chunk %g km wide, 20 km thick, 125 km, smallest_size 0.5' % (wide / 1e3))
         if wide == 90e3:
             expect('coarse arcs, %s, its top sagging past the tenth: refused' % what,
@@ -2240,8 +2184,7 @@ def check_coarse_arcs(tmp):
     cfg = case(mesh=dict(thin, xlength=850e3, ylength=850e3, zlength=900e3, resolution=150e3,
                          smallest_size=0.01), control=dict(moving, gravity=0),
                sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'})
-    cfg['sim']['modelname'] = 'coarsethick'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsethick', cfg, timeout=600, check=False)
+    r = run(tmp / 'coarse', 'coarsethick', cfg, exe3d)
     held_to_spheres('a chunk 900 km thick, 850 km wide, 150 km, remeshed', 'coarsethick', r,
                     thickness=900e3, limit=15e3)
     # Reaching to 15 km from the centre, a 350 km wide chunk at 150 km has a bottom about 5 km
@@ -2250,8 +2193,7 @@ def check_coarse_arcs(tmp):
     cfg = case(mesh=dict(thin, xlength=350e3, ylength=350e3, zlength=985e3, resolution=150e3,
                          smallest_size=0.01), control=dict(moving, gravity=0, fixed_dt=1),
                sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, bc=walls_in)
-    cfg['sim']['modelname'] = 'coarsedeep'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsedeep', cfg, timeout=600, check=False)
+    r = run(tmp / 'coarse', 'coarsedeep', cfg, exe3d)
     held_to_spheres('a chunk 985 km thick, 350 km wide, 150 km, walls moving in, remeshed',
                     'coarsedeep', r, thickness=985e3, limit=985e3 / 7 / 10)
     # A lon/lat chunk wide in longitude is widest between two points half a turn apart at one
@@ -2266,8 +2208,8 @@ def check_coarse_arcs(tmp):
                    control=dict(moving, gravity=0, fixed_dt=1),
                    sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'},
                    bc=dict(walls_in, **walls))
-        cfg['sim']['modelname'] = name = 'coarsering%d_%dkm' % (lon, thick / 1e3)
-        r = run_des(Path(a.exe3d), tmp / 'coarse', name, cfg, timeout=600, check=False)
+        name = 'coarsering%d_%dkm' % (lon, thick / 1e3)
+        r = run(tmp / 'coarse', name, cfg, exe3d)
         what = ('a lon/lat chunk %d by %d degrees at 60 N, %g km thick, 125 km, smallest_size %g'
                 % (lon, lat - 60, thick / 1e3, smallest))
         if thick < 20e3:
@@ -2279,14 +2221,12 @@ def check_coarse_arcs(tmp):
     cfg = case(mesh=dict(thin, smallest_size=0.45, xlength=5e3, ylength=5e3),
                control=dict(moving, gravity=0, fixed_dt=1),
                sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, bc=walls_in)
-    cfg['sim']['modelname'] = 'coarsefloor5'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsefloor5', cfg, timeout=600, check=False)
+    r = run(tmp / 'coarse', 'coarsefloor5', cfg, exe3d)
     held_to_spheres('a chunk 5 km wide with smallest_size 0.45, remeshed', 'coarsefloor5', r)
     # Without a moving mesh the restart runs, with mesh.use_mmg_init too: that builds a first mesh
     # only, and the restart reads its mesh.
     cfg = case(mesh=dict(mesh, **mmg), bc=walls, sim=restart)
-    cfg['sim']['modelname'] = 'coarserestart'
-    r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarserestart', cfg, timeout=600, check=False)
+    r = run(tmp / 'coarse', 'coarserestart', cfg, exe3d)
     expect('coarse arcs, the 5 km chunk restarted with mesh.use_mmg_init and no moving mesh runs',
            r.returncode == 0, 'exit %d' % r.returncode)
     # MMG's refinement of the initial mesh places the boundary itself. Where it leaves a boundary
@@ -2306,8 +2246,7 @@ def check_coarse_arcs(tmp):
             ('great-circle chunk 35 km wide, 15 km thick, 200 km',
              dict(thin15, xlength=35e3, ylength=35e3, resolution=200e3), False)):
         cfg = case(mesh=dict(more, **mmg))
-        cfg['sim']['modelname'] = 'coarsemmg'
-        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarsemmg', cfg, timeout=600, check=False)
+        r = run(tmp / 'coarse', 'coarsemmg', cfg, exe3d)
         what += ', mesh.use_mmg_init'
         if bad:
             expect('coarse arcs, %s: stopped' % what,
@@ -2350,8 +2289,7 @@ def check_coarse_arcs(tmp):
         cfg = case(mesh=dict({'chunk_option': 2, 'outer_radius': ro, 'zlength': thick,
                               'resolution': res}, **extra),
                    bc={'vbc_z0': 3, 'vbc_val_z0': 0}, control={'fixed_dt': 0})
-        cfg['sim']['modelname'] = 'coarseshell'
-        r = run_des(Path(a.exe3d), tmp / 'coarse', 'coarseshell', cfg, timeout=600, check=False)
+        r = run(tmp / 'coarse', 'coarseshell', cfg, exe3d)
         if ran('coarse arcs, %s' % what, r):
             d = Dynearthsol(str(tmp / 'coarse' / 'coarseshell'))
             p = d.read_field(0, 'coordinate')[d.read_field(0, 'connectivity')]
@@ -2379,10 +2317,8 @@ def check_sector_diffusion(tmp):
     pts = list(zip(xs, top)) + [(width, -depth), (0, -depth)]
     n = len(pts)
     flags = [32] * 60 + [2, 16, 1]
-    lines = ['%d 2 0 0' % n] + ['%d %.17g %.17g' % (i, x, z) for i, (x, z) in enumerate(pts)]
-    lines += ['%d 1' % n] + ['%d %d %d %d' % (i, i, (i + 1) % n, flags[i]) for i in range(n)]
-    lines += ['0', '1', '0 %.17g %.17g 0 -1' % (width / 2, -depth / 2)]
-    (folder / 'sbox.poly').write_text('\n'.join(lines) + '\n')
+    write_poly(folder / 'sbox.poly', pts, [((i, (i + 1) % n), flags[i]) for i in range(n)],
+               (width / 2, -depth / 2))
     out = subprocess.run([sys.executable, str(HERE.parents[2] / 'utils' / 'poly_over_arc.py'),
                           str(folder / 'sbox.poly'), str(folder / 'ssector.poly'),
                           '--outer-radius', str(radius), '--angle-min', '40', '--max-length', '6e3'],
@@ -2445,7 +2381,7 @@ try:
     check_sector_diffusion(tmp)
     check_coarse_arcs(tmp)
     check_held_spheres(tmp)
-    if a.exe3d:
+    if exe3d:
         check_chunk(tmp)
         check_chunk13(tmp)
         check_chunk_walls(tmp)
