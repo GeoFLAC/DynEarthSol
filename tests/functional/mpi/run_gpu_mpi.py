@@ -248,6 +248,41 @@ def main():
         log,wall=(execute_traced if ranks else execute)(command,folder,settings,timeout=900 if ranks else 180)
         if 'Ending simulation.' not in log:raise RuntimeError('Run did not finish: '+name)
         return folder,log,metrics(log,wall)
+    def restart_from(cfg,source,frame):
+        cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(source/'result'),
+                          restarting_from_frame=str(frame))
+    def check_ranks(label,cfg,suffix,reference,baseline,frames,restart_reference,restart_frame,
+                    continuation,rewind,tolerances=lambda frame:None):
+        """Each rank count's GPU run against the CPU reference and the one-GPU run over frames;
+        with restart_reference, its restart from its own frame restart_frame against that over
+        continuation, rewind() then resetting cfg."""
+        single=None
+        for ranks in sorted(a.ranks):
+            current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
+            devices=device_records(log,ranks);checks=[]
+            for kind in ('save','chkpt'):
+                for frame in frames:
+                    checks.append(compare_fields(reference,current,frame,kind,a.rtol,tolerances=tolerances(frame)))
+                    if single:compare_fields(single,current,frame,kind,a.rtol,tolerances=tolerances(frame))
+            if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
+            if ranks==1:single=current
+            report['checks'].append(dict(case=label,ranks=ranks,devices=devices,timing=timing,comparisons=checks,
+                                         kernel_trace_lines=launches(log)[0]))
+            save();print(label,'ranks',ranks,'full physical outputs/checkpoints PASS',flush=True)
+            if restart_reference:
+                restart_from(cfg,current,restart_frame)
+                resumed,resume_log,resume_timing=run(label+'-gpu'+str(ranks)+'-restart',cfg,
+                                                     executables['gpu'+suffix],ranks)
+                resume_checks=[compare_fields(restart_reference,resumed,frame,kind,a.rtol,
+                                              tolerances=tolerances(frame))
+                               for kind in ('save','chkpt') for frame in continuation]
+                for frame in continuation:
+                    compare_fields(current,resumed,frame,rtol=a.rtol,tolerances=tolerances(frame))
+                report['checks'].append(dict(case=label+'-restart',ranks=ranks,
+                                             devices=device_records(resume_log,ranks),timing=resume_timing,
+                                             comparisons=resume_checks,checkpoint_source=str(current)))
+                rewind()
+                save();print(label,'ranks',ranks,'own checkpoint restart PASS',flush=True)
     try:
         for dim in ((2,3) if a.cpu3d else (2,)):
             suffix='' if dim==2 else '3d'
@@ -270,38 +305,14 @@ def main():
                 # Averaged output restarts reset the parent's averaging window;
                 # use non-averaged MMG checkpoints for trajectory restart checks.
                 if a.restart and case=='remesh':
-                    cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(reference/'result'),
-                                      restarting_from_frame=str(restart_frame))
+                    restart_from(cfg,reference,restart_frame)
                     restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])
                     for frame in continuation:
                         compare_fields(reference,restart_reference,frame,rtol=a.rtol)
                     cfg['sim']['is_restarting']='no'
-                single=None
-                for ranks in sorted(a.ranks):
-                    current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
-                    devices=device_records(log,ranks);checks=[]
-                    for kind in ('save','chkpt'):
-                        for frame in range(a.steps//a.output_interval+1):
-                            checks.append(compare_fields(reference,current,frame,kind,a.rtol))
-                            if single:compare_fields(single,current,frame,kind,a.rtol)
-                    if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
-                    if ranks==1:single=current
-                    report['checks'].append(dict(case=label,ranks=ranks,devices=devices,timing=timing,comparisons=checks,
-                                                 kernel_trace_lines=launches(log)[0]))
-                    save();print(label,'ranks',ranks,'full physical outputs/checkpoints PASS',flush=True)
-                    if restart_reference:
-                        cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(current/'result'),
-                                          restarting_from_frame=str(restart_frame))
-                        resumed,resume_log,resume_timing=run(label+'-gpu'+str(ranks)+'-restart',cfg,
-                                                             executables['gpu'+suffix],ranks)
-                        resume_checks=[compare_fields(restart_reference,resumed,frame,kind,a.rtol)
-                                       for kind in ('save','chkpt') for frame in continuation]
-                        for frame in continuation:compare_fields(current,resumed,frame,rtol=a.rtol)
-                        report['checks'].append(dict(case=label+'-restart',ranks=ranks,
-                                                     devices=device_records(resume_log,ranks),timing=resume_timing,
-                                                     comparisons=resume_checks,checkpoint_source=str(current)))
-                        cfg['sim']['is_restarting']='no'
-                        save();print(label,'ranks',ranks,'own checkpoint restart PASS',flush=True)
+                def rewind():cfg['sim']['is_restarting']='no'
+                check_ranks(label,cfg,suffix,reference,baseline,range(a.steps//a.output_interval+1),
+                            restart_reference,restart_frame,continuation,rewind)
         # mesh.geometry_option 1 (run_mpi.configure_spherical). Two builds can mesh the curved
         # walls differently at the start (option 13 refines them with MMG), so the CPU and the
         # GPU runs both continue from the CPU run's first checkpoint, and every later output
@@ -313,10 +324,7 @@ def main():
                 suffix='' if dim==2 else '3d';label='spherical-'+name
                 start,_,baseline=run(label+'-cpu-start',cfg,executables['cpu'+suffix])
                 if not baseline['remeshes']:raise RuntimeError('Spherical case did not remesh: '+label)
-                def restart_from(source,frame):
-                    cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(source/'result'),
-                                      restarting_from_frame=str(frame))
-                restart_from(start,0)
+                restart_from(cfg,start,0)
                 reference,reference_log,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
                 # Differences of radius-sized values (a wall's top rise |x| - R, a displacement)
                 # may differ by 1e-12 of R, a displacement once more per remesh, which remaps coord0;
@@ -333,38 +341,12 @@ def main():
                 # from its own frame 2, against the CPU run's frame 2 resumed on the CPU
                 restart_reference=None
                 if a.restart and name not in ('annulus','shell'):
-                    restart_from(reference,2)
+                    restart_from(cfg,reference,2)
                     restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])
                     for frame in (3,4):compare_fields(reference,restart_reference,frame,rtol=a.rtol)
-                    restart_from(start,0)
-                single=None
-                for ranks in sorted(a.ranks):
-                    current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
-                    checks=[compare_fields(reference,current,frame,kind,a.rtol,tolerances=tolerances(frame))
-                            for kind in ('save','chkpt') for frame in range(1,5)]
-                    if single:
-                        for kind in ('save','chkpt'):
-                            for frame in range(1,5):
-                                compare_fields(single,current,frame,kind,a.rtol,tolerances=tolerances(frame))
-                    if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
-                    if ranks==1:single=current
-                    report['checks'].append(dict(case=label,ranks=ranks,devices=device_records(log,ranks),
-                                                 timing=timing,comparisons=checks,
-                                                 kernel_trace_lines=launches(log)[0]))
-                    save();print(label,'ranks',ranks,'full physical outputs/checkpoints PASS',flush=True)
-                    if restart_reference:
-                        restart_from(current,2)
-                        resumed,resume_log,resume_timing=run(label+'-gpu'+str(ranks)+'-restart',cfg,
-                                                             executables['gpu'+suffix],ranks)
-                        resume_checks=[compare_fields(restart_reference,resumed,frame,kind,a.rtol,
-                                                      tolerances=tolerances(frame))
-                                       for kind in ('save','chkpt') for frame in (3,4)]
-                        for frame in (3,4):compare_fields(current,resumed,frame,rtol=a.rtol,tolerances=tolerances(frame))
-                        report['checks'].append(dict(case=label+'-restart',ranks=ranks,
-                                                     devices=device_records(resume_log,ranks),timing=resume_timing,
-                                                     comparisons=resume_checks,checkpoint_source=str(current)))
-                        restart_from(start,0)
-                        save();print(label,'ranks',ranks,'own checkpoint restart PASS',flush=True)
+                    restart_from(cfg,start,0)
+                check_ranks(label,cfg,suffix,reference,baseline,range(1,5),restart_reference,2,(3,4),
+                            lambda:restart_from(cfg,start,0),tolerances)
     except Exception as error:
         report['failure']=str(error);save();raise
     report.update(completed=True,all_passed=True);save()
