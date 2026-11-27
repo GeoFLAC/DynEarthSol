@@ -163,9 +163,7 @@ void update_temperature(const Param &param, const Variables &var,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
@@ -261,9 +259,6 @@ void update_temperature(const Param &param, const Variables &var,
 //        else
 //            temperature[n] -= tdot[n] * var.dt / (*var.tmass)[n];
 //    }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 // Function to check if a node is a boundary node
@@ -287,9 +282,7 @@ void update_pore_pressure(const Param &param, const Variables &var,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
     // Initialize diff_max_local for reduction
     double diff_max_local = 1.0e-38;
@@ -402,9 +395,6 @@ void update_pore_pressure(const Param &param, const Variables &var,
     if (var.mpi && var.mpi->in_kernel()) diff_max_local = var.mpi->maximum(diff_max_local);
 #endif
     var.mat->hydro_diff_max = diff_max_local;
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 void update_strain_rate(const Variables& var, tensor_t& strain_rate)
@@ -415,9 +405,7 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, strain_rate) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
@@ -485,17 +473,12 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
             s[n] += 0.5 * (v[i][1] * shpdz[i] + v[i][2] * shpdy[i]);
 #endif
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
 void apply_damping(const Param& param, const Variables& var, array_t& force)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // flatten 2d arrays to simplify indexing
     const double small_vel = 1e-13;
 
@@ -585,9 +568,6 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
             std::cerr << "Error: unknown damping_option: " << param.control.damping_option << '\n';
         die_together(EXIT_CONFIG_VALUE);
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 /*
@@ -628,9 +608,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
@@ -741,9 +719,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     
     #pragma acc wait
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 double calculate_residual_force(const Variables& var, array_t& force_residual)
@@ -754,9 +729,7 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     double l2 = 0.0;
     double num = var.nnode * NDIMS;
 #ifdef USEMPI
@@ -773,9 +746,6 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 
     #pragma acc wait
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) l2 = var.mpi->sum(l2);
 #endif
@@ -791,9 +761,7 @@ void update_velocity(const Variables& var, array_t& vel)
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vel) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
@@ -803,9 +771,6 @@ void update_velocity(const Variables& var, array_t& vel)
         for (int j=0;j<NDIMS;j++)
             vel[i][j] += var.dt * (*var.force)[i][j] / (*var.mass)[i];
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 void update_coordinate(const Variables& var, array_t& coord)
@@ -816,9 +781,7 @@ void update_coordinate(const Variables& var, array_t& coord)
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // double* x = var.coord->data();
     // const double* v = var.vel->data();
 
@@ -834,9 +797,6 @@ void update_coordinate(const Variables& var, array_t& coord)
         }
         
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -889,9 +849,7 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     // The spin rate tensor, W, and the Cauchy stress tensor, S, are
     //     [  0  w3  w4]     [s0 s3 s4]
     // W = [-w3   0  w5],  S=[s3 s1 s5].
@@ -960,7 +918,4 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 
 #endif
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }

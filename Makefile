@@ -691,6 +691,7 @@ INCS =	\
 	output.hpp \
 	parameters.hpp \
 	phasechanges.hpp \
+	profile_range.hpp \
 	pseudo_transient.hpp \
 	remesh-scratch.hpp \
 	remeshing.hpp \

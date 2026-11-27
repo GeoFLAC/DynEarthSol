@@ -22,9 +22,7 @@ namespace {
                                int_vec &idx_changed, int_vec &changed,
                                bool is_surface)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         double eps = 1e-15;
         int nqueries = is_surface ? var.bfacets[iboundz1]->size() : var.nelem;
@@ -67,9 +65,6 @@ namespace {
             }
         }
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     void find_acm_elem_ratios(const Variables &var,
@@ -83,9 +78,7 @@ namespace {
                               int_vec &changed,
                               bool is_surface)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         const int neta0 = is_surface ? 20 : 10; // larger neta0, more accurate mapping
         const int neta1 = neta0 + 1; // different from neta0 to prevent the temporary point falling the edge of elements
         const int neta2 = neta0;
@@ -312,9 +305,6 @@ namespace {
         
         if (nblocks > 1) printf("\n");
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -330,9 +320,7 @@ namespace {
                                double_vec &empty_vec,
                                bool is_surface)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         int_vec changed;
         int old_npoint = old_connectivity.size();
@@ -370,9 +358,6 @@ namespace {
 
         find_acm_elem_ratios(var, bary, is_changed, kdtree, old_npoint, elems_vec, ratios_vec, empty_vec, changed, is_surface);
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -435,9 +420,7 @@ namespace {
                       double_vec &target,
                       int ntarget)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
         #pragma omp parallel default(none) shared(idx, source, \
@@ -469,9 +452,6 @@ namespace {
                 }
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -484,9 +464,7 @@ namespace {
                       tensor_t &target,
                       int ntarget)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
         #pragma omp parallel default(none) shared(idx, source, \
@@ -522,9 +500,6 @@ namespace {
                 }
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -537,9 +512,7 @@ namespace {
                                     const double_vec &empty_vec,
                                     bool is_surface = false)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         if (is_surface) {
             const int nfacet = idx.size();
 
@@ -647,9 +620,6 @@ namespace {
             // var.stress_old = b;
         }
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 } // anonymous namespace
@@ -662,9 +632,7 @@ void nearest_neighbor_interpolation(Variables &var,
                                     RemeshScratch &rs,
                                     const bool is_surface)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     {
         int nqueries;
 
@@ -727,7 +695,4 @@ void nearest_neighbor_interpolation(Variables &var,
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
