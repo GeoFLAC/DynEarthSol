@@ -24,13 +24,16 @@ thin or narrow domain. A generated mesh that still has a folded or nearly flat e
 nodes are on the spheres is made again on finer grids; if none is sound the run stops and asks
 for a finer `resolution` or `max_ratio > 0`.
 
-A moving mesh (`control.has_moving_mesh`) is refused at startup, and at a restart, where edges
-of `resolution`, or MMG's smallest edges (from `smallest_size`), would sag on the spheres by
-more than a tenth of an element's height across the shell: a finer `resolution` or a smaller
-`smallest_size` avoids it. A remesh, or MMG's refinement of the initial mesh
-(`mesh.use_mmg_init`), that leaves an element centre outside the shell or a boundary edge
-sagging past that tenth stops the run. `use_mmg_init` is refused on a 3D `.poly`, which has
-no spheres to be checked against.
+A moving mesh (`control.has_moving_mesh`) is refused at startup, and at a restart, where an
+edge of `resolution`, taken no longer than the domain's diagonal, would sag on the top sphere
+by more than a tenth of an element's height across the shell, or where MMG's smallest edges
+(from `smallest_size`), taken no longer than the diagonal nor than a square across its
+narrower side, would sag past that on either sphere: a finer `resolution` or a smaller
+`smallest_size` avoids it. A remesh, or
+MMG's refinement of the initial mesh (`mesh.use_mmg_init`), stops the run if it leaves an
+element centre above the top or below the bottom's flat facets, or an edge on a sphere sagging
+past that tenth. `use_mmg_init` is refused on a 3D `.poly`, which has no spheres to be checked
+against.
 
 ## Boundary conditions
 

@@ -97,7 +97,7 @@ inline double chord_sag(double r, double angle)
     return r * (1 - std::cos(0.5 * angle));
 }
 
-// The angle between two points on a sphere of radius r whose chord sags by sag; pi from 2r up.
+// The angle between two points on a sphere of radius r whose chord sags by sag; 2 pi from 2r up.
 inline double sag_angle(double r, double sag)
 {
     return 2 * std::acos(std::max(-1.0, 1 - sag / r));
