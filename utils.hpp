@@ -6,6 +6,7 @@
 #include <cmath>
 #include <iostream>
 #include <vector>
+#include <utility>
 #include <cfloat>
 #include <math.h>
 #include <iomanip>
@@ -44,6 +45,19 @@ template <typename... Args>
 // abort cuts it short. The same as die() without MPI. Use it only where every rank takes
 // the same branch, or a rank that never gets here leaves the others waiting.
 [[noreturn]] void die_together(ExitCode code, const char* msg = nullptr);
+
+
+// Replace the object that p points to by a new T(args...), for example
+//   renew(var.mass, var.nnode);
+// The new object is built before the old one is deleted, so if the allocation throws, p still
+// points to the old object.
+template <typename T, typename... Args>
+void renew(T*& p, Args&&... args)
+{
+    T* fresh = new T(std::forward<Args>(args)...);
+    delete p;
+    p = fresh;
+}
 
 
 static void print(std::ostream& os, const double& x)

@@ -3315,22 +3315,15 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
     );
     for (size_t i=0;i<ntop;i++)
         top_nodes[i] = top_tmp[top_ind[i]];
-    delete surfinfo.top_nodes;
-    surfinfo.top_nodes =  new int_vec(top_nodes.begin(),top_nodes.end());
+    renew(surfinfo.top_nodes, top_nodes.begin(),top_nodes.end());
 
-    delete surfinfo.dh;
-    surfinfo.dh = new double_vec(ntop,0.);
-    delete surfinfo.dhacc;
-    surfinfo.dhacc = new double_vec(var.nnode,0);
-    delete surfinfo.top_facet_elems;
-    surfinfo.top_facet_elems = new int_vec(etop,0);
-    delete surfinfo.elem_and_nodes;
-    surfinfo.elem_and_nodes = new segment_t(etop);
+    renew(surfinfo.dh, ntop,0.);
+    renew(surfinfo.dhacc, var.nnode,0);
+    renew(surfinfo.top_facet_elems, etop,0);
+    renew(surfinfo.elem_and_nodes, etop);
 
-    delete surfinfo.total_dx;
-    surfinfo.total_dx = new double_vec(var.nnode,0.);
-    delete surfinfo.total_slope;
-    surfinfo.total_slope = new double_vec(var.nnode,0.);
+    renew(surfinfo.total_dx, var.nnode,0.);
+    renew(surfinfo.total_slope, var.nnode,0.);
 
     index_surface(var, surfinfo);
 }

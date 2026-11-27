@@ -5040,8 +5040,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     var.last_remesh_time = var.time;
 
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
-    delete var.plstrain_remesh;
-    var.plstrain_remesh = new double_vec(*var.plstrain);
+    renew(var.plstrain_remesh, *var.plstrain);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 

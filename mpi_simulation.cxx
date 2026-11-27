@@ -1004,14 +1004,10 @@ struct MpiSimulation::Impl {
         SurfaceInfo& surf = var.surfinfo;
         surf.etop = var.bfacets[iboundz1]->size();
         create_surface_connectivity(var);
-        delete surf.top_facet_elems;
-        surf.top_facet_elems = new int_vec(surf.etop, 0);
-        delete surf.elem_and_nodes;
-        surf.elem_and_nodes = new segment_t(surf.etop);
-        delete surf.total_dx;
-        surf.total_dx = new double_vec(var.nnode, 0.);
-        delete surf.total_slope;
-        surf.total_slope = new double_vec(var.nnode, 0.);
+        renew(surf.top_facet_elems, surf.etop, 0);
+        renew(surf.elem_and_nodes, surf.etop);
+        renew(surf.total_dx, var.nnode, 0.);
+        renew(surf.total_slope, var.nnode, 0.);
         index_surface(var, surf);
         surf.surf_diff = param.control.surface_diffusivity;
         surf.base_level = param.control.surf_base_level;
