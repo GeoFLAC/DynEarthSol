@@ -168,8 +168,10 @@ def check_seam(tmp):
         mt[amin] = m['markerset.mattype'][order]
     same = len(mt[0]) == len(mt[-90])
     diff = np.count_nonzero(mt[0] != mt[-90]) if same else -1
-    expect('seam: moving angle_min changes no marker\'s material', same and diff == 0,
-           '%d of %d markers differ, %d compacted' % (diff, len(mt[0]), np.count_nonzero(mt[0] == 1)))
+    compacted = np.count_nonzero(mt[0] == 1)
+    expect('seam: moving angle_min changes no marker\'s material, some compacted',
+           same and diff == 0 and compacted > 0,
+           '%d of %d markers differ, %d compacted' % (diff, len(mt[0]), compacted))
 
 
 def check_weak_zone(tmp):
@@ -857,8 +859,12 @@ def check_option13(tmp):
     diff = {f: np.abs(full.read_field(full.frames[-1], f) - again.read_field(again.frames[-1], f)).max()
             for f in ('coordinate', 'displacement', 'stress', 'temperature')}
     ulp = 4 * np.spacing(1e6)   # the sector's outer radius
-    expect('option 13: a restart at step 2 ends where the run does at step 4, to 4 ulp of the radius',
-           full.steps[-1] == again.steps[-1] and max(diff['coordinate'], diff['displacement']) <= ulp,
+    within = {f: 4 * np.spacing(np.abs(full.read_field(full.frames[-1], f)).max())
+              for f in ('stress', 'temperature')}
+    expect('option 13: a restart at step 2 ends where the run does at step 4, to 4 ulp of the radius '
+           '(stress and temperature of their largest values)',
+           full.steps[-1] == again.steps[-1] and max(diff['coordinate'], diff['displacement']) <= ulp
+           and all(diff[f] <= within[f] for f in within),
            'step %d / %d; coordinate %.3g m, displacement %.3g m, stress %.3g Pa, temperature '
            '%.3g K apart' % (full.steps[-1], again.steps[-1], diff['coordinate'],
                              diff['displacement'], diff['stress'], diff['temperature']))
@@ -1164,17 +1170,18 @@ def check_held_spheres(tmp):
         if not ran(label, run_des(exe, tmp / 'held', name, cfg, timeout=600, check=False)):
             continue
         d = Dynearthsol(str(tmp / 'held' / name))
+        # the nodes of sphere bit checked: with code 3, those off n0
+        held = lambda f, bit: ((f & bit) != 0) & (((f & 64) == 0) if code == 3 else True)
         off = 0
         for fr in d.frames:
             r = np.linalg.norm(d.read_field(fr, 'coordinate'), axis=1)
             f = d.read_field(fr, 'bcflag').astype(int)
-            keep = (f & 64) == 0 if code == 3 else True
-            off = max(off, np.abs(r[((f & 32) != 0) & keep] - 1e6).max(),
-                      np.abs(r[((f & 16) != 0) & keep] - 850e3).max())
+            off = max(off, np.abs(r[held(f, 32)] - 1e6).max(), np.abs(r[held(f, 16)] - 850e3).max())
         slid = np.linalg.norm(d.read_field(1, 'displacement')[
-            (d.read_field(1, 'bcflag').astype(int) & 32) != 0], axis=1).max()
-        expect('%s: top and bottom%s keep their radii' % (label, ' off n0' if code == 3 else ''),
-               len(after_remesh(d)) > 0 and off < 1e-6,
+            held(d.read_field(1, 'bcflag').astype(int), 32)], axis=1).max()
+        expect('%s: top and bottom%s keep their radii as the top slides'
+               % (label, ' off n0' if code == 3 else ''),
+               len(after_remesh(d)) > 0 and off < 1e-6 and slid > 100,
                'top nodes slid up to %.3g m in 10 steps, %d remeshes, up to %.3g m off'
                % (slid, len(after_remesh(d)), off))
         corner_steps(d, label, code)
@@ -1678,15 +1685,20 @@ def check_chunk13(tmp):
     r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13free', cfg, timeout=600, check=False)
     if ran('chunk, option 13 with n0 pushed in beside a free n2', r):
         d = Dynearthsol(str(tmp / 'gc13' / 'gc13free'))
+        f0 = d.read_field(d.frames[0], 'bcflag').astype(int)
+        on = (f0 & 64) != 0   # n0 as generated, and its edges with n2 and n3
+        edges = [on & ((f0 & w) != 0) for w in (256, 512)]
         fr = [f for f, st in zip(d.frames, d.steps) if st == 1][0]   # before the remesh
         f = d.read_field(fr, 'bcflag').astype(int)
-        on = (f & 64) != 0
         vn = d.read_field(fr, 'velocity')[on] @ m0
-        edge = ((f & (256 | 512))[on] != 0)
-        expect('chunk, option 13: every n0 node, edges included, moves in at the held 3e-4 m/s '
-               'before the remesh', np.abs(vn + 3e-4).max() < 1e-9 * 3e-4 + 1e-15,
-               '%d nodes (%d on an edge), normal velocity %.6g..%.6g m/s'
-               % (on.sum(), edge.sum(), vn.min(), vn.max()))
+        expect('chunk, option 13: every n0 node, both edges included, keeps its walls and moves in '
+               'at the held 3e-4 m/s before the remesh',
+               all(e.any() for e in edges) and np.array_equal(f[on], f0[on]) and
+               np.abs(vn + 3e-4).max() < 1e-9 * 3e-4 + 1e-15,
+               '%d nodes (%d and %d on the n2 and n3 edges), %d with other walls than at the start, '
+               'normal velocity %.6g..%.6g m/s'
+               % (on.sum(), edges[0].sum(), edges[1].sum(), (f[on] != f0[on]).sum(), vn.min(),
+                  vn.max()))
     cfg['bc'].update({'vbc_n2': '11', 'vbc_val_n2': '0'})
     cfg['sim']['modelname'] = 'gc13code11'
     r = run_des(Path(a.exe3d), tmp / 'gc13', 'gc13code11', cfg, timeout=600, check=False)
