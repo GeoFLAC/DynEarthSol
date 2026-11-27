@@ -27,6 +27,15 @@ struct PointSourceBalance {
     void check() const;
 };
 
+// Visit each current-mesh contribution once. The rate has volume/time units
+// for fluid sources and energy/time units for heat sources; the receiver owns
+// conversion to physical inventories.
+using PointSourceSink = void (*)(int point, int node, double rate, void *context);
+void deposit_point_sources(const Injection &injection, const PointSourceOwners &owners,
+                           const Variables &var, double origin, double start, double stop,
+                           PointSourceSink sink, void *context,
+                           const double_vec *scale = nullptr, bool peak_rate = false);
+
 // Mean source rate over an accepted (possibly subcycled) interval. Positive
 // rates supply fluid volume or heat; start and stop are seconds relative to origin.
 // scale, if given, multiplies each point's rate (one entry per point).

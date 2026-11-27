@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check fluid content, Biot stress, and exact continuation across remeshes.
 
-Fixed saturated material properties only. Across each remesh the mobile
+Fixed saturated properties include optional matrix storage. Across each remesh the mobile
 content changes only by what the domain change removes and adds, as DES
 reports it; a remesh that is not meant to change the domain changes its
 volume by at most 1e-6, and the moving-domain controls, a rigid translation,
@@ -71,6 +71,8 @@ def configuration(case, saturation_law=None):
     if case in ('explicit', 'gvs'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
+    if case == 'matrix':
+        cfg['mat'].update(matrix_storage='[1e-9]', matrix_exchange='[1e-12]')
     if case in ('uncoupled', 'uncoupled-thermal'):
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
     if saturation_law is not None:
@@ -175,7 +177,11 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
             beta -= alpha*bulk*expansion/mean_stress_modulus(dim, bulk, shear)
         temperature = model.read_field(frame, 'temperature')[cells].mean(axis=1)
         mobile -= float(volume@(beta*(temperature-cfg.getfloat('bc', 'surface_temperature'))))
-    result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
+    matrix = 0.
+    if cfg.has_option('mat', 'matrix_storage'):
+        matrix = float(volume@(model.read_field(frame, 'matrix pressure') *
+                                average(json.loads(cfg['mat']['matrix_storage']))))
+    result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile, matrix=matrix,
                   max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
     if saturation_law is not None:
         result['wet'] = bool(np.any(saturation == 1))
@@ -703,6 +709,8 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
         r'(?:Biot|Unsaturated) content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+); '
         r'dp \[Pa\] = (\S+);', log)]
     mobile_changes = [added-removed+reaction for removed, added, reaction, _ in budgets]
+    matrix_changes = [added-removed for removed, added in (map(float, m) for m in re.findall(
+                          r'Matrix content remap: removed/added \[m\^\d\] = (\S+) (\S+)', log))]
     assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
     if case in ('porosity', 'stiff-fluid'):
         assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
@@ -732,6 +740,9 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
         defect = after['mobile']-before['mobile']-mobile_changes[i]
         defects.append(abs(defect)/scale)
         assert defects[-1] < 1e-10, (case, a['frame'], b['frame'], defect)
+        matrix_change = matrix_changes[i] if matrix_changes else 0.
+        np.testing.assert_allclose(after['matrix']-before['matrix'], matrix_change,
+                                   rtol=0, atol=1e-10*abs(before['matrix'])+1e-15)
     if case == 'compacted':
         # The remesh reaches a state where the content would fall as the
         # free pressure rises if the dilatation weight followed it.
@@ -767,7 +778,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     records = []
     saturation_law = SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1) if args.unsaturated else None
-    cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs',
+    cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs', 'matrix',
                                                     'thermal', 'uncoupled', 'uncoupled-thermal', 'domain-add', 'domain-remove',
                                                     'domain-prescribed', 'porosity', 'stiff-fluid')
     for case in cases:

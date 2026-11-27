@@ -266,6 +266,7 @@ struct Control {
     bool has_darcy_heat_advection;
     bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
+    int hydraulic_content_model = 0;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;
@@ -643,8 +644,13 @@ struct Mat {
     double_vec dilation_angle0, dilation_angle1;
 
     // hydraulic parameters
+    int porosity_model;
+    int permeability_model;
+    double_vec permeability_exponent;
+    double_vec pore_healing_time, pore_healing_temperature, pore_healing_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
+    double_vec matrix_storage, matrix_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_heat_capacity;
     double_vec fluid_alpha; // pore fluid thermal expansivity
@@ -1168,9 +1174,21 @@ struct Variables {
     double_vec *dppressure = nullptr; // delta pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
     double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step
+    double_vec *matrix_pressure = nullptr; // immobile reservoir pressure per element
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
+    double_vec *pore_strain = nullptr; // porosity history; physical steps only
+    double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
+    double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain
+    double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
+    double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
+    bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress
+    double_vec *solid_mass = nullptr; // material mass carried by nodes (kg; kg/m in 2D)
+    double_vec *solid_capacity = nullptr; // material heat capacity carried by nodes (J/K; J/m/K)
+    double_vec *pending_temperature = nullptr; // accepted increment awaiting mechanical consumption
+    double_vec *energy_balance = nullptr; // sensible energy change, sources, carried heat, boundary reactions, error
+    double fluid_reference_temperature = 0; // EOS reference, preserved when temperature boundaries change
     double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)
     PointSourceOwners fluid_points, heat_points;
     WellPieces well_pieces;

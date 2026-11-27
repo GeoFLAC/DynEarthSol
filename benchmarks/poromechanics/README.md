@@ -37,6 +37,8 @@ python3 tests/functional/hydromechanics/check_averaged_aquifer_reference.py -v
 python3 tests/functional/hydromechanics/check_unsaturated_reference.py -v
 python3 tests/functional/hydromechanics/check_wells.py ./dynearthsol2d benchmarks/poromechanics/results/wells-2d
 python3 tests/functional/hydromechanics/check_wells.py ./dynearthsol3d benchmarks/poromechanics/results/wells-3d --ndims 3
+python3 tests/functional/hydromechanics/check_poroperm.py ./dynearthsol2d benchmarks/poromechanics/results/poroperm-2d
+python3 tests/functional/hydromechanics/check_poroperm.py ./dynearthsol3d benchmarks/poromechanics/results/poroperm-3d
 python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechanics/results/baseline
 ```
 
@@ -78,6 +80,9 @@ python3 tests/functional/hydromechanics/check_theis.py ./dynearthsol3d benchmark
 The [implementation guide](https://geoflac.github.io/DynEarthSol/docs/developer/source-layout) describes physical-step
 ownership and restart boundaries. `check_boundaries.py` verifies scheduled
 top/side flux and pressure, balance and checkpoint continuation.
+`check_poroperm.py` checks evolving properties and exact restart on fixed and remeshed domains.
+Run it with `--permeability-model 2` and run `check_recovery.py` with the 2D
+and 3D executables for manual power-law and plastic pore-recovery checks.
 
 For partly saturated flow, `check_bishop_cell.py`, `check_bishop_column.py`
 and `check_unsaturated_drainage.py` enforce reference error bounds on the
@@ -139,6 +144,15 @@ conduction and resume a nonzero-step checkpoint. Enable Boussinesq buoyancy
 with `control.has_darcy_thermal_buoyancy`. The default conduction path uses
 one update per physical step. Coupled thermal runs split a prescribed step
 if it exceeds the explicit conduction bound.
+
+With evolving porosity and linear Biot content, remeshing
+interpolates pressure and porosity without a global fluid inventory
+constraint. The finite-density model remaps water and sensible heat.
+Its hydrostatic initialization integrates the exponential density law from
+the water table, using a depth profile of horizontally averaged temperature.
+The assembled Darcy flux can have a spatial discretization residual on a
+finite mesh. `check_mass.py --cases hydrostatic` checks the isothermal
+closed-form pressure and measures the resulting pressure drift.
 
 The [multi-well Theis benchmark](https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/groundwater-flow/theis-wells)
 records the small-strain superposition limits, acceptance budgets and

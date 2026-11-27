@@ -2242,7 +2242,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
         const bool porous = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const bool coupled = has_hydraulic_diffusion && porous;
-        const bool increment = coupled && !viscous_material;
+        const bool increment = coupled && !viscous_material && !var.fluid_pressure_consumed;
         const bool strength = porous && (var.mat->rheol_type & MatProps::rh_plastic);
         const bool mean = strength || (coupled && viscous_material);
         const bool strain_volume = trial_reference_geometry || coupled;
@@ -2294,7 +2294,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (var.mat->is_plane_strain) syy -= thermal;
         }
 
-        const double pore_start_trace = plastic_pore_coefficient != 0
+        const double pore_start_trace = (plastic_pore_coefficient != 0 || var.pore_plastic_increment)
             ? trace(s) + (var.mat->is_plane_strain ? syy : 0) : 0;
 
         // anti-mesh locking correction on strain rate
@@ -2351,6 +2351,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // mesh by the nearest-neighbour remap at each remesh, growing a spurious nonzero halo
         // that diffuses out of the yielding zones. Resetting to 0 makes it a true per-step rate.
         delta_plstrain[e] = 0.;
+        if (var.pore_plastic_increment) (*var.pore_plastic_increment)[e] = 0;
 
 #ifndef ACC
         if (uses_ti) {
@@ -2603,13 +2604,17 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         }
         const bool yielded = delta_plstrain[e] > 0;
-        if (yielded && plastic_pore_coefficient != 0) {
+        if (yielded && (plastic_pore_coefficient != 0 || var.pore_plastic_increment)) {
             const int dim = var.mat->is_plane_strain ? 3 : NDIMS;
             const double shear = var.mat->shearm(e);
             const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
             const double final_trace = trace(s) + (var.mat->is_plane_strain ? syy : 0);
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
-            (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * (trace(de) - elastic_volume);
+            const double plastic_volume = trace(de) - elastic_volume;
+            if (plastic_pore_coefficient != 0)
+                (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * plastic_volume;
+            if (var.pore_plastic_increment && !initial_equilibrium)
+                (*var.pore_plastic_increment)[e] = plastic_volume;
         }
         if (shear_heating) {
             double heat = 0;
