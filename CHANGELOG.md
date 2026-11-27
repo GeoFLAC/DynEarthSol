@@ -19,13 +19,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 - `mesh.geometry_option = 1` runs spherical domains centred at the origin, with gravity
   toward the centre: a 2D sector or full annulus, or a 3D longitude-latitude chunk,
-  great-circle chunk or full shell (`mesh.chunk_option`). On a sphere, code 1 holds the
-  radial velocity alone (free slip), and a full annulus or shell that turns freely loses its
-  rigid rotation each step. Saves carry each node's `elevation`; see `doc/spherical.md`.
-  In 3D, a moving mesh whose `mesh.resolution` or `mesh.smallest_size` would let a remesh
-  draw edges on the spheres sagging past a tenth of an element's height across the shell is
-  refused at the start; a remesh, or MMG's first mesh, stops the run when an edge on a sphere
-  sags past that, or an element centre lies above the top sphere or below the bottom's facets.
+  great-circle chunk or full shell (`mesh.chunk_option`). Code 1 on a sphere is free slip,
+  and saves carry each node's `elevation`; see `doc/spherical.md`.
 - `bc.has_bottom_temperature` holds the bottom boundary (z0; the inner arc or
   sphere of a spherical domain) at `bc.mantle_temperature`, from the first
   frame on and through remeshing. Off, the default, no heat flows through the
@@ -299,14 +294,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- `ic.temperature_option = 90` checks its three files. It stops with exit 20 on
-  a file it cannot open, and with exit 12, naming the line, node or element, on
-  a row that does not read as numbers, a node without a temperature, an element
-  with a node out of range, an input node in no element, or an element without
-  area or volume; these used to crash, give NaN, or pass silently (a missing
-  temperature read as 0 K). A clockwise input triangle (2D) no longer gives a
-  node on one of its corners another corner's temperature; counter-clockwise
-  inputs give the same temperatures as before.
+- `ic.temperature_option = 90` stops with exit 20 on a file it cannot open and
+  with exit 12, naming the row, node or element, on input it cannot use, where
+  it used to crash, give NaN or pass silently. A clockwise input triangle (2D)
+  now gives a node on its corner that node's own temperature.
 - `Dynearthsol.read_markers` returns the markers' `genesis` from binary saves,
   as it did from HDF5 ones.
 - A restart no longer stops with "boundary 6 is curved" when an oblique (`n`)
