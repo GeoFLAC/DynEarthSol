@@ -318,15 +318,10 @@ def main():
                                       restarting_from_frame=str(frame))
                 restart_from(start,0)
                 reference,reference_log,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
-                # A wall's top rise (|x| - R) and a displacement (x - coord0) are differences of
-                # radius-sized values: both may differ by 1e-12 of R. Each remesh remaps coord0 with
-                # barycentric weights that round to ~1e-13, so a displacement may differ by that
-                # once per remesh before the frame (the chunk: 2.2, 6.9 and 9.8 um after 1, 2 and
-                # 3 remeshes, its coordinates 4 nm apart). The surface
-                # dh and its volume come from elevations that each carry R's rounding, 1e-9 m on
-                # the Earth: a relative 1e-6 of them is a relief of a millimetre. The PT residual
-                # force is what the iteration leaves below its threshold, which the order of the
-                # device's sums changes: it is compared to a tenth of its largest value.
+                # Differences of radius-sized values (a wall's top rise |x| - R, a displacement)
+                # may differ by 1e-12 of R, a displacement once more per remesh, which remaps coord0;
+                # surface dh and its volume carry R's rounding in each elevation; the PT residual is
+                # what the iteration leaves below its threshold, which the device's sum order moves.
                 far=1e-12*float(cfg['mesh']['outer_radius'])
                 def tolerances(frame):
                     end=reference_log.find('Output # {},'.format(frame))

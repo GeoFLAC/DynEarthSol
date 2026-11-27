@@ -3,7 +3,7 @@
 `mesh.geometry_option = 1` runs a domain centred at the origin, with gravity pointing
 to the centre and "up" along the radius. Depth and elevation are measured from the sphere
 of radius `mesh.outer_radius`; `mesh.zlength` is the shell's thickness. The default,
-`mesh.geometry_option = 0`, is the box, and its results do not change.
+`mesh.geometry_option = 0`, is the box.
 
 ## Domains
 
@@ -19,28 +19,18 @@ In every domain z0 is the inner sphere and z1 the outer one. `meshing_option = 1
 generates the mesh with its top and bottom nodes on their spheres (a shell's spheres are
 cubed spheres, nodes about `resolution` apart on the outer one); 90 and 91 read a `.poly`
 file in the same centred coordinates, and a full shell's `.poly` keeps its central cavity.
-In 3D the nodes come closer than `resolution` where a coarse mesh would misshape a thin or
-narrow domain. Where the chords of the spheres' grid cells, diagonals included, would sag
-through more than three quarters of the shell's thickness, the grid is refined until none sags
-by more than a tenth of the element height across the shell (a 5 km shell on a 1000 km sphere
-gets nodes about 45 km apart at any coarser `resolution`); and no latitude wall of a
-longitude-latitude chunk bows toward the pole by more than a tenth of a latitude spacing. A
-mesh that still has a folded or nearly flat element once its nodes are on the spheres is made
-again on a finer grid, up to six times; after that the run stops and asks for a finer
-`resolution` or `max_ratio > 0`. A remesh sizes elements from `resolution`: where the chord of
-an edge that long, or of the domain's diagonal if shorter, would sag past a tenth of an
-element's height across the shell, a moving mesh (`control.has_moving_mesh`) is refused, at a
-restart too. MMG's sizes can still run past `resolution`: each 3D remesh holds them on each
-sphere to the chord that sags by that tenth there (over √2, for MMG's longer edges), and a
-moving mesh is refused where MMG's smallest size (from `smallest_size`) would still draw edges
-on either sphere that sag past it: about √2 times that long, as an estimate no longer than the
-domain's diagonal nor than a square's across its narrower side. Each remesh, and MMG's
-refinement of the initial mesh (`mesh.use_mmg_init`), check the spheres the nodes are put back
-on: if an element centre lies outside the shell (above the top, or below the bottom's flat
-facets: a centre may lie below the bottom sphere, above a facet cutting under it), or the chord
-between a boundary edge's ends sags past that tenth (from the angle between them, whatever
-radius a moving wall gave either end), the run stops. On a 3D `.poly`, whose boundary there is
-nothing to check against, `use_mmg_init` is refused.
+In 3D the generated nodes come closer than `resolution` where a coarse grid would misshape a
+thin or narrow domain. A generated mesh that still has a folded or nearly flat element once its
+nodes are on the spheres is made again on finer grids; if none is sound the run stops and asks
+for a finer `resolution` or `max_ratio > 0`.
+
+A moving mesh (`control.has_moving_mesh`) is refused at startup, and at a restart, where edges
+of `resolution`, or MMG's smallest edges (from `smallest_size`), would sag on the spheres by
+more than a tenth of an element's height across the shell: a finer `resolution` or a smaller
+`smallest_size` avoids it. A remesh, or MMG's refinement of the initial mesh
+(`mesh.use_mmg_init`), that leaves an element centre outside the shell or a boundary edge
+sagging past that tenth stops the run. `use_mmg_init` is refused on a 3D `.poly`, which has
+no spheres to be checked against.
 
 ## Boundary conditions
 
@@ -67,17 +57,12 @@ threads, MPI ranks or GPUs.
 | 3D | 0, 1 (restores the bottom sphere); 13 in a great-circle chunk (also restores its four walls) |
 
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
-moved, on an elastic or Winkler foundation, keeps the difference as volume. A boundary
+moved, on an elastic or Winkler foundation, keeps the difference as volume. A top or bottom
 whose radial velocity is held at zero for the whole run (the top only without surface
-processes) keeps each node's radius as the node slides along it, put back along what the
-walls at the node leave free. If it lies on a sphere (to 1e-9 of the radius), it goes back on
-that sphere after every remesh, whatever nodes the mesher moved, a node on a wall within the
-wall's plane; one with relief keeps it. A wall holding more than its normal velocity, not all of
-it zero (code 3 pushing in, for one), moves the nodes it shares with such a sphere itself, off
-the sphere where its velocity leads, and a remesh finds the sphere's radius without them.
-An n wall moving along its normal carries them onto another sphere: they, and any node the
-mesher adds between them, go to its radius within the wall's plane. Nodes that share no radius
-stay where the wall and the mesher put them. Such a wall at rest keeps its nodes on the sphere.
+processes) keeps each node's radius as the nodes slide, and one on a sphere stays on it through
+remeshes. A wall holding more than its normal velocity (code 3 pushing in, for one) takes the
+nodes it shares with such a sphere where its velocity leads, off the sphere; an n wall moving
+along its normal takes them to another radius.
 
 By default, the MMG boundary rule pins quiet top nodes and bottom nodes, and size recovery
 skips top elements. Set `mesh.mmg_remesh_pin_surface = no` to let MMG move nodes that lie only
@@ -113,8 +98,8 @@ initial angle (2D, `location_angle`) or longitude and latitude (3D), in degrees.
 
 `examples/annulus-convection.cfg` is isoviscous convection in a full annulus at Ra = 1e4,
 started from a field that `examples/annulus-convection.py` writes for
-`ic.temperature_option 90`. Its header gives ASPECT's steady Nusselt number, RMS velocity
-and mean temperature for the same case, and this case's at 100 km.
+`ic.temperature_option 90`. The manual's annulus-convection benchmark compares it with
+ASPECT.
 
 ## Checks
 

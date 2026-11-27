@@ -1,76 +1,12 @@
 #!/usr/bin/env python3
-"""Checks of 2D spherical runs (mesh.geometry_option 1) that the box tests cannot see.
+"""Checks of spherical runs (mesh.geometry_option 1) that the box tests cannot see.
 
 usage: check_sph.py --exe ../../dynearthsol2d [--exe3d ../../dynearthsol3d] [--keep DIR]
 
-Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its case:
-- seam: phase_change_option 3 compacts sediment by its depth below the surface. On one
-  full annulus with 35 km of relief, moving angle_min from 0 to -90 degrees must not
-  change any marker's material: the surface runs on across angle_min.
-- weak zone: a Gaussian weak zone centred on angle_min of a full annulus and wider than it
-  must give every element the Gaussian of its nearest periodic image.
-- restart: a restart that changes mesh.zlength stops (exit 22); one that keeps it runs.
-- elastic: bc.has_elastic_foundation pulls a bottom moved 10 m outward back along the
-  radius, and adds nothing when the mesh is only turned by 1 degree (HDF5 output only:
-  the case edits a saved frame).
-- free slip: code 1 on a moving sector's arcs (0 and 0.1 mm/s out) and, with --exe3d, a
-  great-circle chunk's bottom holds every node's radial velocity while n0 pushes the domain
-  along it, and keeps n0's push where they meet.
-- free slip under pressure: lithostatic and at rest, a full annulus whose free-slip arcs'
-  nodes are unevenly spaced (and, with --exe3d, a full shell) has no larger tangential force
-  on its bottom nodes than inside: the lithostatic support on the chords takes the pressure's
-  push along their mean normal; released, a top takes a free top's step.
-- output: every save of a sector (and a chunk) carries each node's elevation; 2vtk.py takes
-  the horizon as the initial elevation and the location as the initial angle, or longitude
-  and latitude, and -melt the depth along the radius (refused in 3D) (with scipy).
-- net rotation: a full annulus with free-slip arcs turns freely; a rigid rotation added to
-  its checkpoint's velocity is gone after one step.
-- PT: one quasi-static step of an unloaded elastic full annulus held at the bottom (and, with
-  --exe3d, of a great-circle chunk with free-slip walls) compacts it as the analytic shell
-  does; a sector pushed in on n0, n1 free under its lithostatic support, takes the same step
-  when its checkpoint is turned by 52.5 degrees; a full annulus that turns freely is refused.
-- option 13: under remeshing_option 13 the sector starts with its top and bottom on their
-  arcs; n0 and n1 pushed in are back on their radial lines after each remesh, with their
-  bottom corners on the bottom arc, and a restart at step 2 ends where the run does, to
-  the rounding of the coordinates; a restart under 13 of a run that option 12 turned n0 in
-  brings n0 back to angle_min (needs a usemmg=1 build); a tapered n0 pushed in a micron
-  restores its nodes off the bottom, each at the push times the taper at its height.
-- bottom temperature: under bc.has_bottom_temperature a full annulus conducts to the
-  steady profile T(r) = Ts + dT ln(r/ro) / ln(ri/ro), its inner arc held at
-  mantle_temperature (with the inner arc insulated it would cool towards Ts instead); and
-  the bottom is at mantle_temperature in the first frame, where the half-space start is
-  11 K short of it, and right after each remesh (options 10 and 11).
-- external temperature: ic.temperature_option 90 on a full annulus (and, with --exe3d, a
-  full shell) gives back a field linear in the coordinates to round-off; a missing file, a
-  node without a temperature, a row without its temperature or a node in no triangle stops
-  the run (exit 20, 12, 12, 12) before the interpolation.
-- surface diffusion: under surface_process_option 1 a Gaussian bump laid over a sector's arc
-  diffuses as on a box and keeps the domain's area, and the sediment markers deposited on its
-  flanks record their depth below sea level and their slope from up; with an adaptive dt the
-  diffusion stays stable, also with the 2D terrigenous and marine ratios at 1000 and on a
-  restart that raises the diffusivity 1e5 times.
-- chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through
-  the centre, its top and bottom on their spheres, and the volume of its great-circle
-  rectangle, the same at azimuths 0 and 30 degrees, and a restart that turns it stops
-  (exit 22). Remeshed (option 1, MMG), a lithostatic chunk keeps its pressure: right
-  after each remesh the rms error is below 1e-3 rho g H (a remap whose surface grid
-  ignores the chunk's frame is off by 0.09), and its bottom nodes are on the bottom
-  sphere. Under option 13, with n0 and n2 pushed out, each remesh puts the four walls back
-  on their planes, the n0-n2 edge on its radial line, and the walls' bottom edges on the
-  bottom sphere; with n0 and n2 pushed in, material enters through them with its
-  displacement the push along each wall's normal, and none along the wall (0.3 mm and 1 um
-  a step too); beside a free n2, every n0 node, edges included, moves in at the held
-  speed; a horizontal-normal code (11) on a wall is refused; a restart at step 2 ends as
-  the run does. Two n walls in one plane (a .poly splitting a face, horizontal, or
-  vertical with both pushed in) run, and two 5e-7 or 5e-9 rad apart hold both their normal
-  velocities on their common edge, also where a free-slip top (code 1) meets them and holds
-  its radial velocity (the block turned, 1e-4 to 5e-11 rad apart, also under PT); on a
-  generated lon/lat chunk's meridian wall n0, code 11 holds what code 1 holds, and on an
-  imported mesh's n2 it is refused. Surface diffusion on a chunk holds as on a sector (above).
-- shell (with --exe3d): mesh.chunk_option 2 starts with its spheres where they belong, no
-  walls and its volume to 1%; lithostatic, forced remeshes keep its pressure and its bottom;
-  one read from a .poly keeps its cavity; with free-slip spheres a rigid rotation about a
-  tilted axis is gone after one step.
+Each check_* function edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its
+cases and prints PASS or FAIL for each property it holds, with what it measured. --exe3d adds
+the 3D chunk and shell checks. A check that needs h5py, an HDF5 save or scipy prints SKIP
+without them.
 """
 import argparse
 import hashlib
@@ -146,6 +82,8 @@ def annulus_poly(path, radius, relief=35e3):
 
 
 def check_seam(tmp):
+    """phase_change_option 3 compacts sediment by its depth below the surface: on a full annulus
+    with relief, moving angle_min changes no marker's material."""
     poly = tmp / 'annulus.poly'
     annulus_poly(poly, 1e6)
     mt = {}
@@ -175,6 +113,8 @@ def check_seam(tmp):
 
 
 def check_weak_zone(tmp):
+    """A Gaussian weak zone centred on angle_min of a full annulus, and wider than it, gives each
+    element the Gaussian of its nearest periodic image."""
     radius, thickness, sigma, peak = 1e6, 150e3, 1.4e6, 0.1
     cfg = case(mesh={'angle_min': 0, 'angle_max': 360, 'zlength': thickness, 'resolution': 20e3},
                ic={'weakzone_option': 3, 'weakzone_xcenter': 0, 'weakzone_zcenter': 0.5,
@@ -193,6 +133,7 @@ def check_weak_zone(tmp):
 
 
 def check_restart(tmp):
+    """A restart that changes mesh.zlength stops (exit 22); one that keeps it runs."""
     cfg = case(sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
     if not ran('restart seed', run(tmp / 'rs', 'seed', cfg)):
         return
@@ -206,6 +147,8 @@ def check_restart(tmp):
 
 
 def check_elastic(tmp):
+    """bc.has_elastic_foundation pulls a bottom moved outward back along the radius, and adds
+    nothing to a mesh that is only turned (HDF5 output: the case edits a saved frame)."""
     try:
         import h5py
     except ImportError:
@@ -401,8 +344,7 @@ def check_free_slip_support(tmp):
     inside pushes each one along its facets' mean normal, off its radius. Lithostatic, at rest,
     a full annulus whose arcs' nodes alternate 0.6 and 1.4 times their spacing (and, with
     --exe3d, a full shell, its cubed spheres uneven near the cube's corners) has no larger
-    tangential force on its bottom nodes than the discretization leaves inside (without the
-    support on the chords, 117 and 3.3 times it)."""
+    tangential force on its bottom nodes than the discretization leaves inside."""
     folder = tmp / 'fss'
     folder.mkdir(parents=True, exist_ok=True)
     uneven_annulus_poly(folder / 'uneven.poly', 1e6, 700e3)
@@ -823,6 +765,8 @@ def check_output(tmp):
 
 
 def check_option13(tmp):
+    """remeshing_option 13 on a sector: its pushed walls are back on their radial lines after each
+    remesh, a restart ends where the run does, and after option 12 it brings n0 back."""
     # both walls pushed in, 0.3 m a step, enough to put a corner projected onto its wall
     # (0.3 m)^2 / (2 x 850 km) = 5e-8 m inside the bottom arc; every step remeshes
     cfg = case(sim={'max_steps': 4, 'has_output_during_remeshing': 'yes'},
@@ -846,8 +790,8 @@ def check_option13(tmp):
            corner < 1e-8, 'largest %.3g m off' % corner)
 
     # the same, restarted at step 2 (the walls' radial normals and side profiles read back): it
-    # ends where the run does at step 4, to the rounding of the coordinates (bit for bit on a CPU;
-    # a GPU build rounds a few positions differently after a restart)
+    # ends where the run does at step 4, to the rounding of the coordinates (a GPU build may round
+    # a few positions differently after a restart)
     cfg['sim'].update({'has_output_during_remeshing': 'no', 'checkpoint_frame_interval': '1'})
     if not ran('option 13, checkpointed', run(tmp / 'o13', 'o13s', cfg)):
         return
@@ -891,6 +835,8 @@ def check_option13(tmp):
 
 
 def check_chunk(tmp):
+    """A great-circle chunk: its walls, spheres and volume as generated, a restart that turns it
+    refused, and its pressure and bottom kept through remeshes under option 1."""
     radius, thickness, xl, yl = 6371e3, 300e3, 1200e3, 800e3
     vol = {}
     for az in (0, 30):
@@ -1362,6 +1308,8 @@ def check_option13_taper(tmp):
 
 
 def check_bottom_temperature(tmp):
+    """bc.has_bottom_temperature on a full annulus: the inner arc stays at mantle_temperature, also
+    after each remesh, and the annulus conducts to the steady log(r) profile."""
     ro, h, ts, tb = 1e6, 300e3, 400.0, 1400.0
     ri = ro - h
     # 4000 steps of 2.5e13 s (half DES's own diffusion limit): one diffusion time h^2/kappa,
@@ -1410,6 +1358,8 @@ def check_bottom_temperature(tmp):
 
 
 def check_external_temperature(tmp):
+    """ic.temperature_option 90 gives back a field linear in the coordinates on a full annulus (and
+    a full shell), and stops on a missing or malformed input."""
     ro, h = 1e6, 300e3
     field = lambda x, z: 1000 + 1e-4 * x + 2e-4 * z
     # a ring triangulation 1 km past both arcs (its chords sag 0.3 km)
@@ -1594,6 +1544,8 @@ def check_external_temperature(tmp):
 
 
 def check_chunk13(tmp):
+    """remeshing_option 13 on a great-circle chunk: its walls, edges and bottom edges restored after
+    each remesh, material entering along pushed walls' normals, and a restart."""
     radius, thickness, xl, yl = 6371e3, 300e3, 1200e3, 800e3
     # n0 and n2 pushed out 0.3 m a step; every step remeshes
     cfg = case(sim={'max_steps': 4, 'has_output_during_remeshing': 'yes'},
@@ -1705,9 +1657,9 @@ def check_chunk13(tmp):
     cfg['sim']['max_steps'] = '4'
 
     # n0 pushed in 0.3 mm, or 1 um, in one step: its new nodes are outside the old mesh by about
-    # round-off (barycentric -1e-9, -1e-11 on 100 km elements), and must still be restored as
-    # inflow, each coming in by the push (the restore reports them; the displacement alone would
-    # not tell at 0.3 mm, the old coord0 extrapolating to it under a uniform push)
+    # round-off, and must still be restored as inflow, each coming in by the push (the restore
+    # reports them; the displacement alone would not tell at 0.3 mm, the old coord0 extrapolating
+    # to it under a uniform push)
     for speed, name in ((3e-7, 'gc13slow'), (1e-9, 'gc13slow9')):
         push = speed * 1000
         cfg['bc'].update({'vbc_val_n0': '%g' % -speed, 'vbc_n2': '1', 'vbc_val_n2': '0'})
@@ -1787,6 +1739,8 @@ def split_poly(path, turn):
 
 
 def check_chunk_walls(tmp):
+    """Two n walls in one plane, nearly coplanar walls holding both normal velocities on their edge,
+    and code 11 on a lon/lat chunk's meridian wall but not on an imported mesh's."""
     folder = tmp / 'split'
     folder.mkdir(parents=True, exist_ok=True)
     split_poly(folder / 'split.poly', lambda x, y, z: (x, y, z))

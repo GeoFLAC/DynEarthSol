@@ -61,18 +61,16 @@ python3 tests/functional/mpi/run_gpu_mpi.py \
 ```
 
 The GPU driver checks fixed, repeated-MMG, hydraulic and averaged-output cases in
-both dimensions, and the `mesh.geometry_option 1` cases of `run_mpi.py`. Two builds
-can mesh a sector's or a chunk's walls differently at the start, so those CPU and GPU
-runs both continue from the CPU run's first checkpoint; a displacement or a wall's top
-rise may differ by 1e-12 of the radius and a surface dh by 1e-6 of itself, the
-rounding of radius-sized coordinates, and the PT residual force, what the iteration
-leaves below its threshold, by a tenth of its largest value. It compares complete
-finite floating datasets within `1e-8`, integer/topology datasets exactly, every
-saved frame/checkpoint, and multi-GPU outputs against the one-GPU control. Restart checks (`--restart`) resume non-averaged
-MMG runs, and the spherical sectors and chunk at frame 2, from their own checkpoints
-and compare equivalent CPU continuations. Averaged
+both dimensions. It compares complete finite floating datasets within `1e-8`,
+integer/topology datasets exactly, every saved frame/checkpoint, and multi-GPU
+outputs against the one-GPU control. Restart checks resume non-averaged MMG runs
+from their own checkpoints and compare equivalent CPU continuations. Averaged
 parent restarts reset their averaging window and are not included as trajectory
-restart controls. The reports retain physical UUIDs, and every GPU run logs its
+restart controls. The `spherical` cases are the `mesh.geometry_option 1` cases of
+`run_mpi.py`, which the CPU and the GPU both continue from the CPU run's first
+checkpoint; `--restart` resumes the sectors and the chunk at frame 2, and `tolerances`
+in `run_gpu_mpi.py` lists the fields compared within the rounding of radius-sized
+coordinates. The reports retain physical UUIDs, and every GPU run logs its
 OpenACC kernel launches: each rank's GPU must run the force update, or the check
 fails. That log names no host, so the driver requires all GPU ranks on one host.
 
@@ -84,11 +82,8 @@ global management state. Ownership is rebuilt after every MMG remesh. See the
 
 `run_mpi.py` defaults to ranks 1/2/3/4/6/8 and also checks hybrid OpenMP,
 averaging across remeshing, empty partitions, the per-side BC table (letters,
-tractions, an oblique boundary and a restart that changes a condition), and
-`mesh.geometry_option 1`: a sector, a full annulus, a great-circle chunk and a full
-shell, remeshed and, in the sector and chunk, with surface diffusion between mesh
-checks; the annulus and the shell turn freely, so their net rotation is removed; and
-the sector again under PT, one wall pushed and the other free under lithostatic support.
+tractions, an oblique boundary and a restart that changes a condition), and the
+`mesh.geometry_option 1` cases of `configure_spherical`.
 No extra simulation cfg parameter is needed. The `[mpi][partition]` log rows
 report each rank's ownership ([reading the MPI log](../../../doc/mpi.md#reading-the-mpi-log)).
 
