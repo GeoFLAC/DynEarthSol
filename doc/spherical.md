@@ -79,17 +79,18 @@ remeshes. Persistent radial oscillations call for a smaller `control.inertial_sc
 
 Supported with `geometry_option = 1`: thermal diffusion with a held bottom temperature
 (`bc.has_bottom_temperature`), surface processes option 1 (not in a full shell), the
-elastic foundation, `ic.temperature_option` 0, 1, 2, 90 (a field given on its own
-triangles or tetrahedra in global coordinates) and 936, `ic.mattype_option` 0, 1 and
-936 (Geodynamic World Builder; not in a full shell), weak zones laid out along a 2D
-sector's arc, `mat.phase_change_option` 3 in 2D, and PT (`control.has_PT`), except in a
-full annulus or shell that turns freely. OpenMP, MPI (`usempi=1`) and OpenACC builds run
-these domains.
+elastic foundation and the Winkler foundation (along the radius), `ic.temperature_option`
+0, 1, 2, 90 (a field given on its own triangles or tetrahedra in global coordinates) and
+936, `ic.mattype_option` 0, 1 and 936, weak zones laid out along a 2D sector's arc or
+given by `ic.weakzone_option` 936 (936 is Geodynamic World Builder, refused in a full
+shell), `mat.phase_change_option` 3 in 2D, and PT (`control.has_PT`), except in a full
+annulus or shell that turns freely. OpenMP, MPI (`usempi=1`) and OpenACC builds run these
+domains.
 
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
 diffusion, hydration processes, other weak-zone, temperature, material and phase-change
-options, and the remeshing options not listed above. The Winkler foundation, water loading
-and the default weak zone are off unless the cfg sets them.
+options, and the remeshing options not listed above. The Winkler foundation and the weak
+zone are off unless the cfg sets them.
 
 ## Output
 
