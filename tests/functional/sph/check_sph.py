@@ -303,6 +303,23 @@ def bottom_floor(x, c, f, n=40):
     return low
 
 
+def shell_misfit(x, c, f, ro, ri):
+    """Of a 3D shell's mesh between radii ro and ri: its element centres' radii, the number of
+    them outside the shell (below the bottom's facets too), and the largest sag of an edge on
+    the top or bottom sphere, from the angle between its ends."""
+    cr = np.linalg.norm(x[c].mean(axis=1), axis=1)
+    out = np.count_nonzero((cr < min(ri, bottom_floor(x, c, f))) | (cr > ro))
+    sag = 0.0
+    for flag, radius in ((32, ro), (16, ri)):   # z1, z0
+        on = (f & flag) != 0
+        for i, j in itertools.combinations(range(4), 2):
+            m = on[c[:, i]] & on[c[:, j]]
+            p, q = x[c[m, i]], x[c[m, j]]
+            angle = np.arctan2(np.linalg.norm(np.cross(p, q), axis=1), (p * q).sum(axis=1))
+            sag = max(sag, (radius * (1 - np.cos(0.5 * angle))).max(initial=0))
+    return cr, out, sag
+
+
 def off_spheres(d, fr, radius, thickness):
     """Largest distance of the top nodes from the outer circle or sphere, and of the bottom
     nodes from the inner one."""
@@ -2109,18 +2126,9 @@ def check_coarse_arcs(tmp):
         d = Dynearthsol(str(tmp / 'coarse' / name))
         frames, out, below, sag, inner = after_remesh(d), 0, -np.inf, 0.0, ro - thickness
         for fr in frames:
-            x, c = d.read_field(fr, 'coordinate'), d.read_field(fr, 'connectivity')
-            f = d.read_field(fr, 'bcflag').astype(int)
-            cr = np.linalg.norm(x[c].mean(axis=1), axis=1)
-            out += np.count_nonzero((cr < min(inner, bottom_floor(x, c, f))) | (cr > ro))
-            below = max(below, (inner - cr).max())
-            for flag, radius in ((32, ro), (16, inner)):   # z1, z0
-                on = (f & flag) != 0
-                for i, j in itertools.combinations(range(4), 2):
-                    m = on[c[:, i]] & on[c[:, j]]
-                    p, q = x[c[m, i]], x[c[m, j]]
-                    angle = np.arctan2(np.linalg.norm(np.cross(p, q), axis=1), (p * q).sum(axis=1))
-                    sag = max(sag, (radius * (1 - np.cos(0.5 * angle))).max(initial=0))
+            cr, n, s = shell_misfit(d.read_field(fr, 'coordinate'), d.read_field(fr, 'connectivity'),
+                                    d.read_field(fr, 'bcflag').astype(int), ro, inner)
+            out, below, sag = out + n, max(below, (inner - cr).max()), max(sag, s)
         expect('coarse arcs, %s: after each remesh every element centre inside the shell, no edge '
                'on a sphere sagging past %g m' % (what, limit), len(frames) > 0 and out == 0 and
                sag <= limit, '%d remeshes, %d element centres outside, the lowest %.1f m from the '
@@ -2232,8 +2240,9 @@ def check_coarse_arcs(tmp):
     # MMG's refinement of the initial mesh places the boundary itself. Where it leaves a boundary
     # edge sagging past a tenth of an element's height across the shell, or an element centre
     # outside the shell, the run stops once the nodes are on the spheres (exit 42); elsewhere the
-    # mesh holds both, centres standing low on a bottom facet below the sphere but above the facet
-    # (a build without MMG turns use_mmg_init off and runs).
+    # mesh holds both, its top and bottom nodes on their spheres, centres standing low on a bottom
+    # facet below the sphere but above the facet (a build without MMG turns use_mmg_init off and
+    # runs).
     for what, more, bad in (
             ('great-circle chunk 15 km thick, 300 km', thin15, True),
             ('great-circle chunk 300 km wide, 15 km thick, 200 km',
@@ -2258,22 +2267,16 @@ def check_coarse_arcs(tmp):
         ri, height = ro - more['zlength'], more['zlength'] / math.ceil(more['zlength'] /
                                                                          more['resolution'])
         d = Dynearthsol(str(tmp / 'coarse' / 'coarsemmg'))
-        x, c = d.read_field(0, 'coordinate'), d.read_field(0, 'connectivity')
-        f = d.read_field(0, 'bcflag').astype(int)
-        cr = np.linalg.norm(x[c].mean(axis=1), axis=1)
-        out = np.count_nonzero((cr < min(ri, bottom_floor(x, c, f))) | (cr > ro))
-        sag = 0.0
-        for flag, radius in ((32, ro), (16, ri)):   # z1, z0
-            on = (f & flag) != 0
-            for i, j in itertools.combinations(range(4), 2):
-                m = on[c[:, i]] & on[c[:, j]]
-                if m.any():
-                    mid = 0.5 * (x[c[m, i]] + x[c[m, j]])
-                    sag = max(sag, (radius - np.linalg.norm(mid, axis=1)).max())
-        expect('coarse arcs, %s: every element centre inside the shell, no edge on a sphere '
-               'sagging past %g km' % (what, 0.1 * height / 1e3), out == 0 and sag <= 0.1 * height,
-               '%d of %d element centres outside (%d below the inner sphere); largest sag %.3g km'
-               % (out, len(cr), np.count_nonzero(cr < ri), sag / 1e3))
+        cr, out, sag = shell_misfit(d.read_field(0, 'coordinate'), d.read_field(0, 'connectivity'),
+                                    d.read_field(0, 'bcflag').astype(int), ro, ri)
+        top, bottom = off_spheres(d, 0, ro, more['zlength'])
+        expect('coarse arcs, %s: its top and bottom nodes on their spheres, every element centre '
+               'inside the shell, no edge on a sphere sagging past %g km'
+               % (what, 0.1 * height / 1e3),
+               max(top, bottom) < 1e-6 and out == 0 and sag <= 0.1 * height,
+               'top %.3g m, bottom %.3g m off; %d of %d element centres outside (%d below the '
+               'inner sphere); largest sag %.3g km'
+               % (top, bottom, out, len(cr), np.count_nonzero(cr < ri), sag / 1e3))
     # Full shells, and a thin great-circle chunk, meshed far more coarsely than they are thick.
     # TetGen can leave a point on a facet that the projection onto the spheres pushes through
     # its elements, or a flat element between two radial lines, which collapses the automatic
