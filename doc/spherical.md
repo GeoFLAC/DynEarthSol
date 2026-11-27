@@ -82,10 +82,11 @@ Supported with `geometry_option = 1`: thermal diffusion with a held bottom tempe
 elastic foundation and the Winkler foundation (along the radius), `ic.temperature_option`
 0, 1, 2, 90 (a field given on its own triangles or tetrahedra in global coordinates) and
 936, `ic.mattype_option` 0, 1 and 936, weak zones laid out along a 2D sector's arc or
-given by `ic.weakzone_option` 936 (936 is Geodynamic World Builder, refused in a full
-shell), `mat.phase_change_option` 3 in 2D, and PT (`control.has_PT`), except in a full
-annulus or shell that turns freely. OpenMP, MPI (`usempi=1`) and OpenACC builds run these
-domains.
+given by `ic.weakzone_option` 936, `mat.phase_change_option` 3 in 2D, and PT
+(`control.has_PT`), except in a full annulus or shell that turns freely. OpenMP, MPI
+(`usempi=1`) and OpenACC builds run these domains. The 936 options read a Geodynamic World Builder world: in a 2D sector a cartesian
+world laid over the arc, or a spherical one of radius `outer_radius` in a sector of at most
+180 degrees; in a 3D chunk a spherical one only; none in a full shell.
 
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
 diffusion, hydration processes, other weak-zone, temperature, material and phase-change
