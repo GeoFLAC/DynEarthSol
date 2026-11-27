@@ -310,6 +310,14 @@ struct SideBC {
     double stress_value;         // Pa
 };
 
+// Whether side s holds every velocity component at 0 and has no stress boundary condition.
+inline bool at_rest(const SideBC &s)
+{
+    for (int d=0; d<NDIMS; ++d)
+        if (s.type[d] != 'v' || s.value[d] != 0) return false;
+    return s.stress_axis < 0;
+}
+
 // The frame of each side wall and z side as signed global axes: +-(axis + 1), so -1 is -x.
 // 2D global axes are x and z.
 #ifdef THREED
@@ -905,6 +913,14 @@ void sector_wall_normal(const Mesh &mesh, int t, P &&n)
 }
 #endif
 
+// The angle of the point (x, z) in the x-z plane from angle a, both in radians from +z toward +x,
+// in [-pi, pi].
+#pragma acc routine seq
+inline double xz_angle_from(double x, double z, double a)
+{
+    return std::remainder(std::atan2(x, z) - a, 2 * M_PI);
+}
+
 // Where x lies across wall t, in the coordinate whose restored plane is side_wall_plane(): the
 // wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line,
 // inward positive at n0 and outward at n1, as at x0 and x1; past 90 degrees into the sector, the
@@ -924,7 +940,7 @@ double side_wall_coord(const Mesh &mesh, int t, const P &x)
     const double gap = 2 * M_PI - (mesh.angle_max - mesh.angle_min) * DEG2RAD;
     const double r = std::sqrt(x[0]*x[0] + x[NDIMS-1]*x[NDIMS-1]);
     // the angle from the wall into the sector, cut in the middle of the gap
-    double a = std::remainder(std::atan2(x[0], x[NDIMS-1]) - wall, 2 * M_PI);
+    double a = xz_angle_from(x[0], x[NDIMS-1], wall);
     if (t == 1) a = -a;
     if (a < -gap / 2) a += 2 * M_PI;
     const double inward = a < M_PI / 2 ? r * std::sin(a) : r;

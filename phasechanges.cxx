@@ -652,7 +652,7 @@ void build_serpentinization_grid(const Param& param, Variables& var)
         for (int d=0; d<NDIMS; d++) q[d] = points[i][d];
         points[i][NDIMS-1] = topo.zeff(q);   // read horizontal q first, then overwrite z
 #ifndef THREED
-        points[i][0] = topo.along(q);        // x in a box; along the top surface in a sector
+        points[i][0] = topo.along(q);
 #endif
     }
 

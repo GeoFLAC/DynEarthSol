@@ -683,8 +683,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
                 tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy_up[1]) * vol;
 #endif
-                // horizontal rows: nonzero only with geometry_option 1, added apart so that a
-                // box's sums keep their order
+                // the body force's horizontal rows, nonzero with geometry_option 1 only
                 if (param.mesh.geometry_option != 0)
                     for (int d=0; d<NDIMS-1; ++d)
                         tr[i+NODES_PER_ELEM*d] += buoy_up[d] * vol;

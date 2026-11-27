@@ -117,8 +117,8 @@ void world_point(const Param &param, const double *x, double p[NDIMS], double &d
     const double angle = along_surface(radius, middle_angle(param), x) / radius +
                          0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
     if (world_spherical) {
-        // GWB takes the angle back with atan2, within 180 degrees either way (gwb_build refuses a
-        // wider sector): keep the rounding of a 180 degree sector's far wall from folding it back.
+        // keep the rounding of the far wall of a 180 degree sector, the widest gwb_build allows,
+        // from folding it back
         const double a = std::min(angle, M_PI);
         p[0] = (radius + z) * std::cos(a);
         p[NDIMS-1] = (radius + z) * std::sin(a);

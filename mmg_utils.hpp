@@ -17,6 +17,9 @@ inline double mmg_hmin(const Mesh &mesh)
     return remesh_min_edge(mesh) * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
 }
 
+// The most by which MMG3D draws an edge longer than its target: sqrt(2) (MMG3D_LOPTL_DEL).
+inline double mmg_edge_stretch() { return std::sqrt(2.0); }
+
 // The input of one mmg_adapt pass. Index arrays are 0-based; mmg_adapt never writes them.
 struct MMGInput {
     int nnode, nelem, nseg;

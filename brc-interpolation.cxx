@@ -28,6 +28,11 @@ double min_bary_coord(const double *r)
     return (last < min_bary) ? last : min_bary;
 }
 
+// A point whose min_bary_coord is above -ON_FACE lies on a face of the element, to round-off; above
+// -ON_CURVED_FACE with mesh.geometry_option 1, whose remeshed oblique walls sit off the old facets
+// (a heuristic).
+constexpr double ON_FACE = 1e-10, ON_CURVED_FACE = 1e-8;
+
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
                        const double_vec &source, double_vec &target, int ntarget)
@@ -235,9 +240,9 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 goto found;
             }
 
-            // loop over (old) elements surrounding nn to find
-            // the element that is enclosing q; track how far q is outside each (min bary coord)
-            // for the on-face test below, which these elements must enter as the BFS's do
+            // loop over (old) elements surrounding nn to find the element that is enclosing q;
+            // if curved, track how far q is outside each (min bary coord) for the on-face test
+            // below, which these elements must enter as the BFS's do
             best_e_patch    = (nn_nelem == 0) ? 0 : nn_elem[0];
             best_patch_bary = -1e30;
             for (int j=0; j<nn_nelem; j++) {
@@ -249,6 +254,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 // std::cout << '\n';
                     goto found;
                 }
+                if (!curved) continue;
                 const double min_bary = min_bary_coord(r);
                 if (min_bary > best_patch_bary) {
                     best_patch_bary = min_bary;
@@ -281,8 +287,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
                 int_vec frontier(nn_elem, nn_elem + nn_nelem);
                 // Track the element where q is least outside (highest min bary coord).
                 // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
-                // If curved, the nearest node's elements are tested too, and q up to 1e-8 (a
-                // heuristic) off counts as on a face: remeshed oblique walls sit off the old facets.
+                // If curved, the nearest node's elements are tested too (ON_CURVED_FACE).
                 int    best_e_bfs    = curved ? best_e_patch : ((nn_nelem == 0) ? 0 : nn_elem[0]);
                 double best_min_bary = curved ? best_patch_bary : -1e30;
 
@@ -315,13 +320,12 @@ void prepare_interpolation(const Param& param, const Variables &var,
                     }
                     frontier = std::move(next_frontier);
                 }
-                // BFS exhausted without finding q.
-                // best_min_bary > -1e-10 (-1e-8 if curved): q is numerically on a face (FP
-                //   tolerance missed it) — use best_e_bfs directly, no fallback needed.
-                if (best_min_bary > (curved ? -1e-8 : -1e-10)) {
+                // BFS exhausted without finding q. On a face (ON_FACE, ON_CURVED_FACE), q takes
+                // best_e_bfs directly, no fallback needed.
+                if (best_min_bary > -(curved ? ON_CURVED_FACE : ON_FACE)) {
                     e = best_e_bfs;
                     bary.transform(q, e, r);
-                    if (outside_nodes && best_min_bary <= -1e-10)
+                    if (outside_nodes && best_min_bary <= -ON_FACE)
                         (*outside_nodes)[i] = 2;   // still outside for option 13's inflow restore
                     goto found;
                 }

@@ -1001,7 +1001,7 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
             P = -trace((*var.stress)[(*_elem)[m]]) / NDIMS;
         for (int d=0; d<NDIMS-1; ++d) xzeff[d] = p[d];
 #ifndef THREED
-        xzeff[0] = topo.along(p);   // x in a box; along the top surface in a sector
+        xzeff[0] = topo.along(p);
 #endif
         xzeff[NDIMS-1] = Z;
 }

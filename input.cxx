@@ -2626,12 +2626,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "finer mesh.resolution, or control.has_moving_mesh = no.\n";
                 die(EXIT_CONFIG_VALUE);
             }
-            // MMG's edges reach sqrt(2) times its hmin (mmg_adapt, MMG3D_LOPTL_DEL), at most diag or
+            // MMG's edges reach mmg_edge_stretch() times its hmin, at most diag or the diagonal of
             // a square across the narrower side (an estimate); none may sag past the limit.
             const double hmin = mmg_hmin(m);
             const double room = std::sqrt(2.0) * narrow;
-            const double by_mmg = std::max(sag(std::sqrt(2.0) * hmin, ro, room),
-                                           sag(std::sqrt(2.0) * hmin, ri, room));
+            const double by_mmg = std::max(sag(mmg_edge_stretch() * hmin, ro, room),
+                                           sag(mmg_edge_stretch() * hmin, ri, room));
             if (by_mmg > limit) {
                 std::cerr << "Error: MMG's smallest element size, " << hmin << " (from "
                           << "mesh.smallest_size, mesh.resolution and "
@@ -2689,11 +2689,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // Global components are not radial and tangential on a curved boundary: there "free" and
         // "fixed at rest" mean the same, by codes or by letters (read from the side table), and a
         // held normal (code 1, or v then f) is the radial velocity.
-        auto at_rest = [](const SideBC &s) {
-            for (int d=0; d<NDIMS; ++d)
-                if (s.type[d] != 'v' || s.value[d] != 0) return false;
-            return s.stress_axis < 0;
-        };
         auto free_side = [](const SideBC &s) {
             for (int d=0; d<NDIMS; ++d)
                 if (s.type[d] != 'f') return false;
@@ -2717,7 +2712,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // 2D with MMG).
 #ifdef THREED
             // MMG3D keeps a chunk's curved top and bottom; 1 restores the bottom sphere, 13 also
-            // a great-circle chunk's planar walls (a lon/lat chunk's latitude walls are cones)
+            // a great-circle chunk's walls (sector_side_walls)
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
              !(p.mesh.remeshing_option == 13 && p.mesh.chunk_option == 1),
              "mesh.remeshing_option other than 0 or 1 in 3D, or 13 in a great-circle chunk"},
@@ -2728,25 +2723,17 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #endif
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
+            // 936: gwb.cxx places the points in the world (world_point); 90 interpolates a field
+            // given on its own mesh in global coordinates. ic.cxx lays 2D weak zones over the arc.
 #ifdef THREED
-            // 936: gwb.cxx hands a 3D chunk's points to a spherical world as they are; 90
-            // interpolates a field given on its own tetrahedra in global coordinates
             {p.ic.weakzone_option != 0 && p.ic.weakzone_option != 936,
              "ic.weakzone_option other than 0 or 936"},
-            {p.ic.temperature_option > 2 && p.ic.temperature_option != 90 &&
-             p.ic.temperature_option != 936,
-             "ic.temperature_option other than 0, 1, 2, 90 or 936"},
-            {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
-             "ic.mattype_option other than 0, 1 or 936"},
-#else
-            // ic.cxx lays the weak zones out over the arc and gwb.cxx places the world (936); 90
-            // interpolates a field given on its own triangulation in global coordinates
-            {p.ic.temperature_option > 2 && p.ic.temperature_option != 90 &&
-             p.ic.temperature_option != 936,
-             "ic.temperature_option other than 0, 1, 2, 90 or 936"},
-            {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
-             "ic.mattype_option other than 0, 1 or 936"},
 #endif
+            {p.ic.temperature_option > 2 && p.ic.temperature_option != 90 &&
+             p.ic.temperature_option != 936,
+             "ic.temperature_option other than 0, 1, 2, 90 or 936"},
+            {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
+             "ic.mattype_option other than 0, 1 or 936"},
 #ifdef THREED
             {p.mat.phase_change_option != 0, "mat.phase_change_option != 0"},
 #else
@@ -2786,8 +2773,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
              "bc.vbc_z1 or bc.stress_bc_z1 other than free, fixed at rest or holding the radial "
              "velocity only"},
 #ifdef THREED
-            // A lon/lat chunk's latitude walls are cones; free, one would take the box's
-            // lithostatic support.
+            // A free latitude wall of a lon/lat chunk would take the box's lithostatic support.
             {p.mesh.chunk_option == 0 && !at_rest(side[iboundy0]),
              "bc.vbc_y0 or bc.stress_bc_y0 other than fixed at rest (the lat_min wall)"},
             {p.mesh.chunk_option == 0 && !at_rest(side[iboundy1]),

@@ -8,6 +8,12 @@ void detect_side_profile(const Param&, Variables&, uint side_bits);
 double side_wall_top_z(const Param&, const Variables&, int t);
 void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &connectivity,
                        int nelem, const segment_t &segment, const segflag_t &segflag, int nseg);
+// Element e's signed measure m (2x area in 2D, 6x volume in 3D) and tol, rel times its longest
+// edge^NDIMS.
+void signed_measure_tol(const array_t &coord, const conn_t &connectivity, int e, double rel,
+                        double &m, double &tol);
+// The fold test of check_mesh_tangle: the first element wound against the majority, or -1.
+int first_folded_element(const array_t &coord, const conn_t &connectivity, int nelem);
 
 // Along-strike coordinate of point x (indexed by axis) on restored side wall t: y on the x walls,
 // x on the y walls; on a great-circle chunk's wall, the arc at mesh.outer_radius from the chunk's
@@ -18,7 +24,7 @@ inline double side_wall_strike(const Mesh &mesh, const X &x, int t)
 {
 #ifdef THREED
     if (sector_side_walls(mesh)) {
-        double m[3], e[3], g[3];
+        double m[NDIMS], e[NDIMS], g[NDIMS];
         chunk_wall_frame(mesh, t, m, e, g);
         return mesh.outer_radius * std::atan2(g[0]*x[0] + g[1]*x[1] + g[2]*x[2],
                                               e[0]*x[0] + e[1]*x[1] + e[2]*x[2]);

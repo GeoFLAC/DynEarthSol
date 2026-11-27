@@ -556,7 +556,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
 
     // In a 2D sector the zone is laid out as in a box over the arc: x is the distance along the top
     // surface from the angle_min side, xlength that arc's length, and z the elevation.
-    const bool sector = param.mesh.geometry_option != 0;
+    const bool sector = NDIMS == 2 && param.mesh.geometry_option != 0;
     const double half_arc = 0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD *
                             param.mesh.outer_radius;
     const double xlength = sector ? 2 * half_arc : param.mesh.xlength;

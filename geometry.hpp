@@ -76,7 +76,7 @@ inline double middle_angle(const Param &param)
 inline double along_surface(double radius, double mid, const double *x)
 {
     if (radius == 0) return x[0];
-    return radius * std::remainder(std::atan2(x[0], x[NDIMS-1]) - mid, 2 * M_PI);
+    return radius * xz_angle_from(x[0], x[NDIMS-1], mid);
 }
 
 #pragma acc routine seq
@@ -97,12 +97,6 @@ inline double chord_sag(double r, double angle)
     return r * (1 - std::cos(0.5 * angle));
 }
 
-// The angle between two points on a sphere of radius r whose chord sags by sag; 2 pi from 2r up.
-inline double sag_angle(double r, double sag)
-{
-    return 2 * std::acos(std::max(-1.0, 1 - sag / r));
-}
-
 // Moves x along its radius onto the sphere of radius r.
 #pragma acc routine seq
 template <class X>
@@ -119,16 +113,6 @@ inline void put_at_radius(double r, X x)
 inline double sphere_sag_limit(const Mesh &m)
 {
     return 0.1 * m.zlength / std::max(1.0, std::ceil(m.zlength / m.resolution));
-}
-
-// The longest MMG target on a sphere of radius r of a 3D spherical shell: the chord that sags by
-// sphere_sag_limit, over sqrt(2) for MMG's edges up to that much longer than their target
-// (MMG3D_LOPTL_DEL). None (infinity) where that sag reaches r, as no chord sags past it.
-inline double sphere_edge_cap(const Mesh &m, double r)
-{
-    const double sag = sphere_sag_limit(m);
-    if (sag >= r) return HUGE_VAL;
-    return std::sqrt(2.0) * std::sqrt(2 * r * sag - sag * sag);
 }
 
 // Unit vector against gravity at x.
@@ -198,8 +182,7 @@ struct SurfaceTopo {
     // The 3-D grid is on (u, v), its heights elevation(rchunk, p); in a box u = x and v = y. In a
     // chunk both are distances at the outer radius: a great-circle chunk's gnomonic coordinates
     // along xax and yax at its centre cen; a lon/lat chunk's longitude and latitude from lonc and
-    // latc, the longitude scaled by cos(latc), each latitude row's east-west wave numbers then
-    // divided by cos(lat) / cos(latc).
+    // latc, the longitude scaled by cos(latc).
     double rchunk = 0;            // a chunk's outer radius; 0 in a box
     bool lonlat = false;          // a lon/lat chunk
     double cen[3] = {0, 0, 0}, xax[3] = {0, 0, 0}, yax[3] = {0, 0, 0};

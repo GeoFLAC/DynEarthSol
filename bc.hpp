@@ -3,11 +3,26 @@
 
 bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
+#ifndef THREED
+double lowest_elevation(const Param &param, const Variables &var);
+// A held normal value v tapered across the bottom shear zone of this thickness (SideBC::taper):
+// times dz / thickness where the height dz above the lowest node (lowest_elevation) is below it.
+#pragma acc routine seq
+inline double bottom_taper(double v, double dz, double thickness)
+{
+    return (thickness > 0. && dz < thickness) ? v * dz / thickness : v;
+}
+#endif
 uint held_spheres(const Param &param);
 void keep_held_radii(const Param &param, const Variables &var, array_t &coord);
 #pragma acc routine seq
 bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
                   double tiny = 1e-12);
+#pragma acc routine seq
+bool add_to_basis(double basis[NDIMS][NDIMS], int &k, double r[NDIMS], double tiny = 1e-12);
+// Two wall normals count as one where what is left of one off the other (add_to_basis) is below
+// this part of its squared length: the squared sine of 1e-12 rad between them, a heuristic.
+constexpr double SAME_WALL_SIN2 = 1e-24;
 #pragma acc routine seq
 bool slide_to_radius(double x[NDIMS], double r2, const double basis[NDIMS][NDIMS], int k);
 uint walls_moving_nodes(const Param &param, const Variables &var);
