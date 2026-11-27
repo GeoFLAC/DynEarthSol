@@ -2108,7 +2108,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
 // active region. Active = plastic strain still GROWING (R2, against plstrain_remesh), not
 // accumulated: every re-adapted element is re-interpolated, so keying on the accumulated strain
 // would smear the whole band at every remesh. A fossil band is carried verbatim (is_changed == 0).
-// The collapse path (remap non-NULL) renumbers the mesh: steps (1)-(4) below. R6 is needed
+// The collapse path (remap non-null) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
 void mark_quiet_required(const Param &param, const Variables &var,
@@ -2439,7 +2439,7 @@ void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &
         if (attempt >= 3) {   // 4 MMG passes: heuristic cap, untuned
             // Retries exhausted: keep the last mesh, but say so when it is still bad --
             // a silent bad element re-triggers remeshing a few steps later.
-            const int nbad = collect_bad_output(param, out, NULL, NULL);
+            const int nbad = collect_bad_output(param, out, nullptr, nullptr);
             if (nbad)
                 std::cout << "      [quality] WARNING: retries exhausted; keeping a mesh with "
                           << nbad << " below-min_quality/tiny element(s) "

@@ -271,7 +271,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     std::snprintf(filename, 255, "%s.info", param.sim.restarting_from_modelname.c_str());
     bool got_meta = false;
     std::FILE *f = std::fopen(filename, "r");
-    if (f != NULL) {
+    if (f != nullptr) {
         int frame, steps, nnode, nelem, nseg;
         while (1) {
             int n = std::fscanf(f, "%d %d %*f %*f %*f %d %d %d\n",

@@ -707,14 +707,14 @@ void triangulate_polygon
         std::cout << "The meshing option is: " << options << '\n';
 
     in.pointlist = const_cast<double*>(points);
-    in.pointattributelist = NULL;
-    in.pointmarkerlist = NULL;
+    in.pointattributelist = nullptr;
+    in.pointmarkerlist = nullptr;
     in.numberofpoints = npoints;
     in.numberofpointattributes = 0;
 
-    in.trianglelist = NULL;
-    in.triangleattributelist = NULL;
-    in.trianglearealist = NULL;
+    in.trianglelist = nullptr;
+    in.triangleattributelist = nullptr;
+    in.trianglearealist = nullptr;
     in.numberoftriangles = 0;
     in.numberofcorners = 3;
     in.numberoftriangleattributes = 0;
@@ -723,28 +723,28 @@ void triangulate_polygon
     in.segmentmarkerlist = const_cast<int*>(segflags);
     in.numberofsegments = nsegments;
 
-    in.holelist = NULL;
+    in.holelist = nullptr;
     in.numberofholes = 0;
 
     in.numberofregions = nregions;
     if( nregions > 0 )
         in.regionlist = const_cast<double*>(regionattributes);
     else
-        in.regionlist = NULL;
+        in.regionlist = nullptr;
 
-    out.pointlist = NULL;
-    out.pointattributelist = NULL;
-    out.pointmarkerlist = NULL;
-    out.trianglelist = NULL;
-    out.triangleattributelist = NULL;
-    out.neighborlist = NULL;
-    out.segmentlist = NULL;
-    out.segmentmarkerlist = NULL;
-    out.edgelist = NULL;
-    out.edgemarkerlist = NULL;
+    out.pointlist = nullptr;
+    out.pointattributelist = nullptr;
+    out.pointmarkerlist = nullptr;
+    out.trianglelist = nullptr;
+    out.triangleattributelist = nullptr;
+    out.neighborlist = nullptr;
+    out.segmentlist = nullptr;
+    out.segmentmarkerlist = nullptr;
+    out.edgelist = nullptr;
+    out.edgemarkerlist = nullptr;
 
     /*******************************/
-    triangulate(options.data(), &in, &out, NULL);
+    triangulate(options.data(), &in, &out, nullptr);
     /*******************************/
 
     *noutpoints = out.numberofpoints;
@@ -1639,14 +1639,14 @@ void tetrahedralize_polyhedron
     //
 
     // NOTE: all tetgenio pointers will need to be
-    // reset to NULL to prevent double-free error
+    // reset to null to prevent double-free error
     tetgenio in;
     in.pointlist = const_cast<double*>(points);
     in.numberofpoints = npoints;
 
-    tetgenio::polygon *polys = NULL;
+    tetgenio::polygon *polys = nullptr;
     tetgenio::facet *fl;
-    if (facets == NULL) {
+    if (facets == nullptr) {
         polys = new tetgenio::polygon[nsegments];
         for (int i=0; i<nsegments; ++i) {
             polys[i].vertexlist = const_cast<int*>(&segments[i*vertex_per_polygon]);
@@ -1657,7 +1657,7 @@ void tetrahedralize_polyhedron
         for (int i=0; i<nsegments; ++i) {
             fl[i].polygonlist = &polys[i];
             fl[i].numberofpolygons = 1;
-            fl[i].holelist = NULL;
+            fl[i].holelist = nullptr;
             fl[i].numberofholes = 0;
         }
     }
@@ -1669,46 +1669,46 @@ void tetrahedralize_polyhedron
     in.facetmarkerlist = const_cast<int*>(segflags);
     in.numberoffacets = nsegments;
 
-    in.holelist = NULL;
+    in.holelist = nullptr;
     in.numberofholes = 0;
 
     in.numberofregions = nregions;
     if( nregions > 0 )
         in.regionlist = const_cast<double*>(regionattributes);
     else
-        in.regionlist = NULL;
+        in.regionlist = nullptr;
 
     tetgenio out;
     /*******************************/
-    tetrahedralize(options.data(), &in, &out, NULL, NULL);
+    tetrahedralize(options.data(), &in, &out, nullptr, nullptr);
     /*******************************/
 
-    // the destructor of tetgenio will free any non-NULL pointer
-    // set in.pointers to NULL to prevent double-free
-    in.pointlist = NULL;
-    in.facetmarkerlist = NULL;
-    in.facetlist = NULL;
-    in.regionlist = NULL;
-    if (facets == NULL) {
+    // the destructor of tetgenio will free any non-null pointer
+    // set in.pointers to null to prevent double-free
+    in.pointlist = nullptr;
+    in.facetmarkerlist = nullptr;
+    in.facetlist = nullptr;
+    in.regionlist = nullptr;
+    if (facets == nullptr) {
         delete [] polys;
         delete [] fl;
     }
 
     *noutpoints = out.numberofpoints;
     *outpoints = out.pointlist;
-    out.pointlist = NULL;
+    out.pointlist = nullptr;
 
     *ntriangles = out.numberoftetrahedra;
     *triangles = out.tetrahedronlist;
-    out.tetrahedronlist = NULL;
+    out.tetrahedronlist = nullptr;
 
     *noutsegments = out.numberoftrifaces;
     *outsegments = out.trifacelist;
     *outsegflags = out.trifacemarkerlist;
     *outregattr = out.tetrahedronattributelist;
-    out.trifacelist = NULL;
-    out.trifacemarkerlist = NULL;
-    out.tetrahedronattributelist = NULL;
+    out.trifacelist = nullptr;
+    out.trifacemarkerlist = nullptr;
+    out.tetrahedronattributelist = nullptr;
 
 }
 #endif
@@ -2413,7 +2413,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
 
         f.polygonlist = new tetgenio::polygon[npolygons];
         f.numberofpolygons = npolygons;
-        f.holelist = NULL;
+        f.holelist = nullptr;
         f.numberofholes = 0;
 
         for (int j=0; j<npolygons; j++) {
@@ -2596,7 +2596,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
                                   param.mesh.meshing_verbosity,
                                   0, // HARDCODED optlevel=0 for coarse mesh
                                   npoints, n_init_segments, points,
-                                  NULL, init_segflags,
+                                  nullptr, init_segflags,
                                   facets,
                                   nregions, coarse_regattr_ptr,
                                   &var.nnode, &var.nelem, &var.nseg,
@@ -2615,7 +2615,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
                                   param.mesh.meshing_verbosity,
                                   param.mesh.tetgen_optlevel,
                                   npoints, n_init_segments, points,
-                                  NULL, init_segflags,
+                                  nullptr, init_segflags,
                                   facets,
                                   nregions, regattr,
                                   &var.nnode, &var.nelem, &var.nseg,
@@ -2854,7 +2854,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
             std::cerr << "Error: Unable to read "<< i <<"-th side set." << std::endl;
             die(EXIT_IO_RW);
         }
-        if (num_df_in_set != NULL) {
+        if (num_df_in_set != nullptr) {
             error = ex_get_set_dist_fact (exoid, EX_SIDE_SET, ids[i], dist_fact[i]);
             if( error != 0 ) {
                 std::cerr << "Error: Unable to read "<< i;
@@ -3010,7 +3010,7 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
                               mesh.tetgen_optlevel,
                               npoints, n_init_segments, points,
                               init_segments, init_segflags,
-                              NULL,
+                              nullptr,
                               n_regions, regattr,
                               &nnode, &nelem, &nseg,
                               &pcoord, &pconnectivity,
@@ -3068,7 +3068,7 @@ void discard_internal_segments(int &nseg, segment_t &segment, segflag_t &segflag
 void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
                       segment_t &segment, regattr_t *regattr, double_vec *init_elem_size_n)
 /* Note: the last argument is a pointer to regional attribute. If the pointer
- * is not NULL (when the initial mesh is created, before creating markers),
+ * is not null (when the initial mesh is created, before creating markers),
  * regattr is renumbered.
  */
 {
@@ -3172,7 +3172,7 @@ void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
     }
     segment = std::move(seg2);
 
-    if (regattr != NULL) {
+    if (regattr != nullptr) {
         regattr_t regattr2(nelem);
         for(int i=0; i<nelem; i++) {
             int n = el_idx[i];

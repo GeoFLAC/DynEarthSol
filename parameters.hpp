@@ -744,14 +744,14 @@ struct Support {
                         // left empty when only element ids are needed, and then
                         // local() must not be called
 
-    const int* arr  = NULL;
-    const int* idx  = NULL;
-    const int* lidx = NULL;
+    const int* arr  = nullptr;
+    const int* idx  = nullptr;
+    const int* lidx = nullptr;
 
     void rebind() {
         arr  = arr_data.data();
         idx  = idx_data.data();
-        lidx = lidx_data.empty() ? NULL : lidx_data.data();
+        lidx = lidx_data.empty() ? nullptr : lidx_data.data();
     }
 
     #pragma acc routine seq

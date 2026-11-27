@@ -518,7 +518,7 @@ void MarkerSet::random_markers( const Param& param, Variables &var, int genesis 
     if (param.markers.random_seed)
         srand(param.markers.random_seed);
     else
-        srand(time(NULL));
+        srand(time(nullptr));
 
     // Generate particles in each element.
     for( int e = 0; e < ne; e++ )

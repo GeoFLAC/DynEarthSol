@@ -25,8 +25,8 @@ std::string model_location(const std::string& modelname)
 {
     const std::size_t slash = modelname.rfind('/');
     const bool bare = (slash == std::string::npos);
-    char *dir = realpath(bare ? "." : modelname.substr(0, slash + 1).c_str(), NULL);
-    if (dir == NULL) return modelname;
+    char *dir = realpath(bare ? "." : modelname.substr(0, slash + 1).c_str(), nullptr);
+    if (dir == nullptr) return modelname;
     const std::string location = std::string(dir) + "/" + modelname.substr(bare ? 0 : slash + 1);
     std::free(dir);
     return location;
@@ -119,7 +119,7 @@ void Output::write_info(const Variables& var, double dt)
     else
         f = std::fopen(filename.c_str(), "a");
 
-    if (f == NULL) {
+    if (f == nullptr) {
         std::cerr << "Error: cannot open file '" << filename << "' for writing\n";
         die(EXIT_IO_OPEN);
     }
