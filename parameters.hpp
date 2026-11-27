@@ -21,60 +21,51 @@
 class GoSPLDriver;
 #endif
 
-typedef std::pair<int,int> int_pair;
-typedef std::pair<double,double> double_pair;
-typedef std::unordered_map<int,int> int_map;
-typedef std::vector<int_map> int_map2D;
+using int_pair = std::pair<int,int>;
+using double_pair = std::pair<double,double>;
+using int_map = std::unordered_map<int,int>;
+using int_map2D = std::vector<int_map>;
 
-typedef std::vector<double> double_vec;
-typedef std::vector<int> int_vec;
-typedef std::vector<int_vec> int_vec2D;
-typedef std::vector<double_vec> double_vec2D;
-typedef std::vector<uint> uint_vec;
-typedef std::vector<unsigned char> uchar_vec;
-typedef std::vector<bool> bool_vec;
-typedef std::vector<size_t> size_t_vec;
-typedef std::vector<int_pair> int_pair_vec;
+using double_vec = std::vector<double>;
+using int_vec = std::vector<int>;
+using int_vec2D = std::vector<int_vec>;
+using double_vec2D = std::vector<double_vec>;
+using uint_vec = std::vector<uint>;
+using uchar_vec = std::vector<unsigned char>;
+using bool_vec = std::vector<bool>;
+using size_t_vec = std::vector<size_t>;
+using int_pair_vec = std::vector<int_pair>;
 
-typedef Array2D<double,NDIMS> array_t;
-typedef Array2D<double,NSTR> tensor_t;
-typedef Array2D<double,NODES_PER_ELEM> shapefn;
-typedef Array2D<double,1> regattr_t;
-typedef Array2D<double,NODES_PER_ELEM*3> elem_cache;
+using array_t = Array2D<double,NDIMS>;
+using tensor_t = Array2D<double,NSTR>;
+using shapefn = Array2D<double,NODES_PER_ELEM>;
+using regattr_t = Array2D<double,1>;
+using elem_cache = Array2D<double,NODES_PER_ELEM*3>;
 
-typedef Array2D<int,NODES_PER_ELEM> conn_t;
-typedef Array2D<int,NDIMS> segment_t;
-typedef Array2D<int,1> segflag_t;
-typedef Array2D<int,NODES_PER_CELL> regular_t;
-typedef nanoflann::KNNResultSet<double> KNNResultSet;
+using conn_t = Array2D<int,NODES_PER_ELEM>;
+using segment_t = Array2D<int,NDIMS>;
+using segflag_t = Array2D<int,1>;
+using regular_t = Array2D<int,NODES_PER_CELL>;
+using KNNResultSet = nanoflann::KNNResultSet<double>;
 
-typedef array_t::Accessor ArrayAccessor;
-typedef tensor_t::Accessor TensorAccessor;
-typedef shapefn::Accessor ShapefnAccessor;
-// typedef regattr_t::Accessor RegattrAccessor;
-typedef elem_cache::Accessor ElemCacheAccessor;
+using ArrayAccessor = array_t::Accessor;
+using TensorAccessor = tensor_t::Accessor;
+using ShapefnAccessor = shapefn::Accessor;
+using ElemCacheAccessor = elem_cache::Accessor;
 
-typedef conn_t::Accessor ConnAccessor;
-typedef segment_t::Accessor SegmentAccessor;
-// typedef segflag_t::Accessor SegflagAccessor;
-// typedef regular_t::Accessor RegularAccessor;
+using ConnAccessor = conn_t::Accessor;
+using SegmentAccessor = segment_t::Accessor;
 
-typedef array_t::ConstAccessor ConstArrayAccessor;
-typedef tensor_t::ConstAccessor ConstTensorAccessor;
-typedef shapefn::ConstAccessor ConstShapefnAccessor;
-// typedef regattr_t::ConstAccessor ConstRegattrAccessor;
-typedef elem_cache::ConstAccessor ConstElemCacheAccessor;
+using ConstArrayAccessor = array_t::ConstAccessor;
+using ConstTensorAccessor = tensor_t::ConstAccessor;
+using ConstShapefnAccessor = shapefn::ConstAccessor;
+using ConstElemCacheAccessor = elem_cache::ConstAccessor;
 
-typedef conn_t::ConstAccessor ConstConnAccessor;
-typedef segment_t::ConstAccessor ConstSegmentAccessor;
-// typedef segflag_t::ConstAccessor ConstSegflagAccessor;
-typedef regular_t::ConstAccessor ConstRegularAccessor;
+using ConstConnAccessor = conn_t::ConstAccessor;
+using ConstSegmentAccessor = segment_t::ConstAccessor;
+using ConstRegularAccessor = regular_t::ConstAccessor;
 
-typedef array_t::ConstIndirectAccessor ConstArrayIndirectAccessor;
-// typedef tensor_t::ConstIndirectAccessor ConstTensorIndirectAccessor;
-// typedef shapefn::ConstIndirectAccessor ConstShapefnIndirectAccessor;
-// typedef regattr_t::ConstIndirectAccessor ConstRegattrIndirectAccessor;
-// typedef elem_cache::ConstIndirectAccessor ConstElemCacheIndirectAccessor;
+using ConstArrayIndirectAccessor = array_t::ConstIndirectAccessor;
 
 class Output;
 #ifdef USEMPI
@@ -138,10 +129,10 @@ struct ElemMarkerInfo {
         }
 };
 
-typedef std::vector<neighbor> neighbor_vec;
-typedef std::vector<MarkerUpdate> MU_vec;
-typedef std::vector<AppendMarkerData> AMD_vec;
-typedef std::vector<ElemMarkerInfo> EMI_vec;
+using neighbor_vec = std::vector<neighbor>;
+using MU_vec = std::vector<MarkerUpdate>;
+using AMD_vec = std::vector<AppendMarkerData>;
+using EMI_vec = std::vector<ElemMarkerInfo>;
 
 //
 // Structures for input parameters

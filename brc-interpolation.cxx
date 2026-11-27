@@ -14,7 +14,7 @@
 
 namespace { // anonymous namespace
 
-typedef Array2D<double,NODES_PER_ELEM> brc_t;
+using brc_t = Array2D<double,NODES_PER_ELEM>;
 
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,

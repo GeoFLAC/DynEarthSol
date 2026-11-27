@@ -197,8 +197,8 @@ const char* env_value(const char* name)
 
 // The .manifest uses the input files' own layout: "[section]" then "key = value".
 // A value may contain spaces (cpu_model, compiler) but never a newline.
-typedef std::pair<std::string, std::string> Field;
-typedef std::vector<Field> Fields;
+using Field = std::pair<std::string, std::string>;
+using Fields = std::vector<Field>;
 
 void add(Fields& fs, const std::string& key, const std::string& value)
 {

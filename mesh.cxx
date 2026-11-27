@@ -1059,7 +1059,7 @@ static void mmg_refine_init_mesh_2d(
                 const int n = ck[e*NODES_PER_ELEM + k];
                 if (node_ref[n] != eref[e]) on_iface[n] = 1;
             }
-        typedef std::array<double, NDIMS> Point;
+        using Point = std::array<double, NDIMS>;
         auto point_at = [](const double *x) -> Point {
             Point p; std::copy(x, x + NDIMS, p.begin()); return p; };
         std::set<Point> vertex;   // exact: Triangle copies the input coordinates
@@ -3481,7 +3481,7 @@ void create_boundary_facets(Variables& var)
     // Element facets whose nodes share a boundary flag, sorted by their node
     // ids, then by element and facet: the first match of a key is the one a
     // scan over all elements would find.
-    typedef std::array<int,NODES_PER_FACET> facet_key;
+    using facet_key = std::array<int,NODES_PER_FACET>;
     struct Candidate {
         facet_key key;
         int e, f;

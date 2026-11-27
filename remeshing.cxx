@@ -2499,7 +2499,7 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
                                        bool verbose, int_vec *fold = nullptr)
 {
     // faces of the surviving elements: sorted node set -> {owner count, the owner's node order}
-    typedef std::array<int, NODES_PER_FACET> Facet;
+    using Facet = std::array<int, NODES_PER_FACET>;
     std::map<Facet, std::pair<int, Facet>> faces;
     for (int e = 0; e < ne; ++e)
         for (int f = 0; f < FACETS_PER_ELEM; ++f) {

@@ -72,7 +72,7 @@ struct ManifestSection {
     std::string name;
     std::vector<std::pair<std::string, std::string> > fields;
 };
-typedef std::vector<ManifestSection> Manifest;
+using Manifest = std::vector<ManifestSection>;
 
 // The [runtime.*] sections, then the embedded block as [build.*] sections: composed once,
 // so file and screen agree.
