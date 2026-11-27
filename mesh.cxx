@@ -2258,6 +2258,18 @@ void new_mesh_refined_zone(const Param& param, Variables& var)
 }
 
 
+// A segment's boundary flag is 0 or one of the nbdrytypes bits.
+static void check_bdryflag(int bdryflag, int lineno, const std::string &filename)
+{
+    if (bdryflag == 0) return;
+    for (int j=0; j<nbdrytypes; j++) {
+        if (bdryflag == 1 << j) return;
+    }
+    die_error(EXIT_CONFIG_DATA, "bdry_flag has multiple bits set in line ", lineno, " of '",
+              filename, "'");
+}
+
+
 void my_fgets(char *buffer, std::size_t size, std::FILE *fp,
               int &lineno, const std::string &filename)
 {
@@ -2389,13 +2401,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
             die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
                       param.mesh.poly_filename, "'");
         }
-        if (bdryflag == 0) goto flag_ok;
-        for (int j=0; j<nbdrytypes; j++) {
-            if (bdryflag == 1 << j) goto flag_ok;
-        }
-        die_error(EXIT_CONFIG_DATA, "bdry_flag has multiple bits set in line ", lineno, " of '",
-                  param.mesh.poly_filename, "'");
-    flag_ok:
+        check_bdryflag(bdryflag, lineno, param.mesh.poly_filename);
         init_segflags[i] = bdryflag;
 
         f.polygonlist = new tetgenio::polygon[npolygons];
@@ -2447,13 +2453,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
             die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
                       "'");
         }
-        if (bdryflag == 0) goto flag_ok;
-        for (int j=0; j<nbdrytypes; j++) {
-            if (bdryflag == 1 << j) goto flag_ok;
-        }
-        die_error(EXIT_CONFIG_DATA, "bdry_flag has multiple bits set in line ", lineno, " of '",
-                  param.mesh.poly_filename, "'");
-    flag_ok:
+        check_bdryflag(bdryflag, lineno, param.mesh.poly_filename);
         init_segflags[i] = bdryflag;
     }
     for (int i=0; i<n_init_segments; i++) {
