@@ -294,6 +294,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- An n boundary that holds only its normal velocity no longer has its normal
+  force damped with the rest: under `control.damping_option` 1, 3 and 4 the
+  damping slowed the motion along a wall whose normal is not along an axis.
+  Results with such a wall change; other boxes keep theirs.
+- The time step is bounded by the explicit surface diffusion
+  (`surface_process_option` 1 and 102), so a high surface diffusivity no
+  longer makes the top blow up; at the default diffusivity the bound is far
+  above the usual time step.
 - `ic.temperature_option = 90` stops with exit 20 on a file it cannot open and
   with exit 12, naming the row, node or element, on input it cannot use, where
   it used to crash, give NaN or pass silently. A clockwise input triangle (2D)
