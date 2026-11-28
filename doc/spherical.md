@@ -49,8 +49,8 @@ longitude-latitude chunk's meridian walls.
 
 A full annulus or shell whose spheres hold no tangential velocity (free or code 1) can
 turn as a whole: each step removes the rigid rotation of its velocity, weighted by the
-nodal masses. The sums are exact, so the removal gives the same result on any number of
-threads, MPI ranks or GPUs.
+nodal masses. The removal gives the same result on any number of threads, MPI ranks or
+GPUs.
 
 ## Remeshing
 
@@ -103,11 +103,10 @@ initial angle (2D, `location_angle`) or longitude and latitude (3D), in degrees.
 
 `examples/annulus-convection.cfg` is isoviscous convection in a full annulus at Ra = 1e4,
 started from a field that `examples/annulus-convection.py` writes for
-`ic.temperature_option 90`. The manual's annulus-convection benchmark compares it with
-ASPECT.
+`ic.temperature_option 90`. Its header gives the setup and how to run it.
 
 ## Checks
 
 `tests/functional/sph/check_sph.py --exe dynearthsol2d --exe3d dynearthsol3d` runs the
-spherical checks (some need an HDF5 build and h5py); `tests/functional/mpi/run_mpi.py`
-and `run_gpu_mpi.py` include spherical MPI and GPU cases.
+spherical checks (some need an HDF5 build and h5py, the `2vtk.py` checks scipy);
+`tests/functional/mpi/run_mpi.py` and `run_gpu_mpi.py` include spherical MPI and GPU cases.
