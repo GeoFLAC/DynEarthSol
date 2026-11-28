@@ -1203,8 +1203,11 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
         global = var.mpi->global_nodes();
     }
 #endif
-    if (lmax == 0 || imax == 0) return;
-    // each term within 2^62 / nodes, so each sum within 2^62
+    // each term within 2^62 / nodes, so each sum within 2^62. A rotation whose terms are too small
+    // for that scale to be finite (none at all, or some 1e-290 kg m^2/s and less) stays; the test
+    // compares before dividing, as -ffast-math (opt=3) may drop a test of the quotient.
+    const double smallest = std::ldexp(1.0, 62) / std::numeric_limits<double>::max();
+    if (!(lmax * global > smallest && imax * global > smallest)) return;
     const double ls = std::ldexp(1.0, 62) / (lmax * global);
     const double is = std::ldexp(1.0, 62) / (imax * global);
 #ifdef THREED
@@ -1251,11 +1254,12 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
 #endif
     double omega[NDIMS * (NDIMS - 1) / 2];   // the rotation's components
 #ifdef THREED
-    // I omega = L by Cramer's rule (I symmetric, positive definite in a shell)
-    const double L[NDIMS] = {sums[0] / ls, sums[1] / ls, sums[2] / ls};
-    const double I[NDIMS][NDIMS] = {{sums[3] / is, sums[6] / is, sums[7] / is},
-                                    {sums[6] / is, sums[4] / is, sums[8] / is},
-                                    {sums[7] / is, sums[8] / is, sums[5] / is}};
+    // I omega = L by Cramer's rule (I symmetric, positive definite in a shell), solved on the
+    // integer sums, whose determinants stay in range at any radius, and scaled by is / ls
+    const double L[NDIMS] = {double(sums[0]), double(sums[1]), double(sums[2])};
+    const double I[NDIMS][NDIMS] = {{double(sums[3]), double(sums[6]), double(sums[7])},
+                                    {double(sums[6]), double(sums[4]), double(sums[8])},
+                                    {double(sums[7]), double(sums[8]), double(sums[5])}};
     auto det = [](const double (*a)[NDIMS]) {
         return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
                a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
@@ -1266,7 +1270,7 @@ void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
         double a[NDIMS][NDIMS];
         for (int r=0; r<NDIMS; ++r)
             for (int k=0; k<NDIMS; ++k) a[r][k] = (k == c) ? L[r] : I[r][k];
-        omega[c] = det(a) / di;
+        omega[c] = det(a) / di * (is / ls);
     }
 #else
     omega[0] = (sums[0] / ls) / (sums[1] / is);
