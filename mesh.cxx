@@ -2209,7 +2209,7 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const double r_in = m.outer_radius - m.zlength;
     const double a0 = m.angle_min * DEG2RAD;
     const bool full = is_full_annulus(m);
-    const double span = full ? 2 * M_PI : (m.angle_max - m.angle_min) * DEG2RAD;
+    const double span = full ? 2 * M_PI : sector_span(m) * DEG2RAD;
 
     std::vector<double> points;
     std::vector<int> segments, segflags;

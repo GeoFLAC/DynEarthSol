@@ -43,7 +43,7 @@ inline bool is_full_annulus(const Mesh &mesh)
 #ifdef THREED
     return false;   // angle_min and angle_max are 2D only
 #else
-    return mesh.geometry_option == 1 && mesh.angle_max - mesh.angle_min >= 360;
+    return mesh.geometry_option == 1 && sector_span(mesh) >= 360;
 #endif
 }
 

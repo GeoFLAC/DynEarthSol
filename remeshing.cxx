@@ -347,7 +347,7 @@ void flatten_n0_corner(const uint_vec &old_bcflag, double *qcoord, double gap,
 SectorLines sector_lines_of(const Param &param, const Variables &var)
 {
     SectorLines l{};
-    l.gap = 2 * M_PI - (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
+    l.gap = 2 * M_PI - sector_span(param.mesh) * DEG2RAD;
     l.nwall = (l.gap > 0) ? NSIDEWALL : 0;
     for (int t=0; t<NSIDEWALL; ++t)
         for (int d=0; d<NDIMS; ++d) l.wall[t][d] = (*var.bnormals)[iboundn0 + t][d];

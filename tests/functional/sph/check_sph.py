@@ -257,6 +257,20 @@ def check_restart(tmp):
            '%.3g m/s, %.3g m/s in the checkpoint' % (after, before))
 
 
+def check_round_spans(tmp):
+    """Angles 180 or 360 degrees apart to their rounding (76.1 to 256.1) are read as that."""
+    folder = tmp / 'spans'
+    cfg = case(mesh={'angle_min': 76.1, 'angle_max': 256.1, 'remeshing_option': 13})
+    ran('a 76.1 to 256.1 degree sector (180 to its rounding) under option 13',
+        run(folder, 'half', cfg))
+    cfg = case(mesh={'angle_min': 152.2, 'angle_max': 512.2})
+    if ran('a 152.2 to 512.2 degree annulus (360 to its rounding)', run(folder, 'ring', cfg)):
+        f = Dynearthsol(str(folder / 'ring')).read_field(0, 'bcflag').astype(int)
+        walls = np.count_nonzero(f & (64 | 128))   # n0, n1
+        expect('152.2 to 512.2 degrees: a full annulus, no node on a wall', walls == 0,
+               '%d wall nodes' % walls)
+
+
 def check_elastic(tmp):
     """bc.has_elastic_foundation pulls a bottom moved outward back along the radius, and adds
     nothing to a mesh that is only turned (HDF5 output: the case edits a saved frame)."""
@@ -2386,6 +2400,7 @@ try:
     check_seam(tmp)
     check_weak_zone(tmp)
     check_restart(tmp)
+    check_round_spans(tmp)
     check_elastic(tmp)
     check_free_slip(tmp)
     check_free_slip_support(tmp)

@@ -2652,7 +2652,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 "which cannot then be checked: use mesh.use_mmg_init = no with mesh.meshing_option "
                 "90 or 91.");
 #else
-        const double span = p.mesh.angle_max - p.mesh.angle_min;
+        const double span = sector_span(p.mesh);
         if (!(span > 0 && span <= 360))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
                 "mesh.angle_min <= 360.");

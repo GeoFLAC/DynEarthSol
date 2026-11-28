@@ -2251,7 +2251,7 @@ static double domain_length(const Param &param)
         : m.chunk_option == 2 ? M_PI * m.outer_radius
         : m.outer_radius * std::max(m.lon_max - m.lon_min, m.lat_max - m.lat_min) * DEG2RAD;
 #else
-    const double arc = m.outer_radius * (m.angle_max - m.angle_min) * DEG2RAD;
+    const double arc = m.outer_radius * sector_span(m) * DEG2RAD;
 #endif
     return std::min(std::max(std::min(arc, M_PI * m.outer_radius), m.zlength), 3 * m.zlength);
 }

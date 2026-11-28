@@ -2,6 +2,7 @@
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -873,6 +874,18 @@ inline double side_wall_plane(const Mesh &mesh, int t)   // restored plane coord
     return SIDEWALL_AXIS[t] == 0 ? mesh.xlength : mesh.ylength;
 }
 
+// The degrees from a 2D sector's angle_min to its angle_max: 180 or 360 where the difference is
+// that to the rounding of the two angles (76.1 to 256.1 differs by 180.00000000000003).
+inline double sector_span(const Mesh &mesh)
+{
+    const double span = mesh.angle_max - mesh.angle_min;
+    const double rounding = 4 * std::numeric_limits<double>::epsilon() *
+                            std::fmax(std::fabs(mesh.angle_min), std::fabs(mesh.angle_max));
+    if (std::fabs(span - 180) <= rounding) return 180;
+    if (std::fabs(span - 360) <= rounding) return 360;
+    return span;
+}
+
 #ifndef THREED
 // The outward unit normal of a 2D sector's wall t (0 = n0 at angle_min, 1 = n1 at angle_max), the
 // radial line remeshing_option 13 restores it onto.
@@ -937,7 +950,7 @@ double side_wall_coord(const Mesh &mesh, int t, const P &x)
     return t % 2 == 0 ? -out : out;
 #else
     const double wall = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
-    const double gap = 2 * M_PI - (mesh.angle_max - mesh.angle_min) * DEG2RAD;
+    const double gap = 2 * M_PI - sector_span(mesh) * DEG2RAD;
     const double r = std::sqrt(x[0]*x[0] + x[NDIMS-1]*x[NDIMS-1]);
     // the angle from the wall into the sector, cut in the middle of the gap
     double a = xz_angle_from(x[0], x[NDIMS-1], wall);

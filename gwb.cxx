@@ -115,7 +115,7 @@ void world_point(const Param &param, const double *x, double p[NDIMS], double &d
     for (int d=0; d<NDIMS; ++d) p[d] = x[d];
 #else
     const double angle = along_surface(radius, middle_angle(param), x) / radius +
-                         0.5 * (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
+                         0.5 * sector_span(param.mesh) * DEG2RAD;
     if (world_spherical) {
         // keep the rounding of the far wall of a 180 degree sector, the widest gwb_build allows,
         // from folding it back
@@ -180,10 +180,10 @@ void gwb_build(const Param &param)
 #else
     // GWB takes a 2D point's angle from the cross section's start with atan2, within 180
     // degrees either way: a point farther along a wider sector would fold back behind the start.
-    if (world_spherical && param.mesh.angle_max - param.mesh.angle_min > 180) {
+    if (world_spherical && sector_span(param.mesh) > 180) {
         std::cerr << "Error: a spherical Geodynamic World Builder world takes a 2D sector of at "
                      "most 180 degrees; mesh.angle_min to angle_max spans "
-                  << param.mesh.angle_max - param.mesh.angle_min << ".\n";
+                  << sector_span(param.mesh) << ".\n";
         die(EXIT_CONFIG_VALUE);
     }
 #endif

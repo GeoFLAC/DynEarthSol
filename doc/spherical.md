@@ -24,6 +24,9 @@ thin or narrow domain. A generated mesh that still has a folded or nearly flat e
 nodes are on the spheres is made again on finer grids; if none is sound the run stops and asks
 for a finer `resolution` or `max_ratio > 0`.
 
+Two angles that differ by 180 or 360 degrees to their rounding (76.1 and 256.1) differ by
+exactly that.
+
 A moving mesh (`control.has_moving_mesh`) is refused at startup, and at a restart, where an
 edge of `resolution`, taken no longer than the domain's diagonal, would sag on the top sphere
 by more than a tenth of an element's height across the shell, or where MMG's smallest edges
