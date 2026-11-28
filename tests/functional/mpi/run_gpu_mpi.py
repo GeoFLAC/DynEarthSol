@@ -3,12 +3,14 @@
 
 Use the site's scheduler allocation and compatible MPI launcher on one host. Full
 physical HDF5 arrays are checked, including vectors/tensors and checkpoints;
-integer data and topology must be exact, floating data finite within the normal
-DES 1e-8 relative-field criterion. Timings here are not scaling measurements.
+integer data and topology must be exact, floating data finite and within --rtol
+of each field's largest value, except the fields that the spherical cases'
+tolerances list. Timings here are not scaling measurements.
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,13 +19,15 @@ import sys
 import tempfile
 import time
 
-from run_mpi import SPHERICAL, configure, configure_spherical, execute, metrics
+from run_mpi import (SPHERICAL, configure, configure_spherical, execute, metrics, output_frames,
+                     restart_from)
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='result', tolerances=None):
-    # tolerances: {dataset name: (rtol, atol)}, an error up to rtol times its largest value plus atol
+    # tolerances: {dataset name: (rtol, atol)}, an error up to rtol times its largest value plus
+    # atol
     import h5py
     import numpy as np
     name = '{}.{}.{:06d}.vtkhdf'.format(prefix,kind,frame)
@@ -216,6 +220,9 @@ def main():
     p.add_argument('--output-interval',type=int,default=19)
     p.add_argument('--rtol',type=float,default=1e-8)
     p.add_argument('--restart',action='store_true',help='Resume remeshed GPU checkpoints and compare equivalent CPU restarts')
+    # A PT step on a small mesh is a few thousand short iterations, each launching kernels that
+    # the launch log records: on GPUs it takes minutes, not seconds.
+    p.add_argument('--timeout',type=float,default=900,help='Seconds each GPU run may take')
     p.add_argument('--workdir',type=Path,required=True)
     a=p.parse_args()
     if bool(a.cpu3d)!=bool(a.gpu3d):p.error('Provide both 3D executables')
@@ -223,6 +230,7 @@ def main():
     if a.steps<1 or a.output_interval<1 or a.steps%a.output_interval:p.error('Steps must be a positive multiple of output interval')
     if a.restart and a.steps//a.output_interval<4:p.error('Restart checks require at least four output intervals')
     if not 0<a.rtol<=1e-8:p.error('rtol must be positive and no larger than 1e-8')
+    if not 0<a.timeout<math.inf:p.error('timeout must be a positive number of seconds')
     a.workdir.mkdir(parents=True,exist_ok=True)
     work=Path(tempfile.mkdtemp(prefix='gpu-mpi-',dir=str(a.workdir))).resolve()
     print('Artifacts:',work,flush=True)
@@ -243,14 +251,10 @@ def main():
         if ranks:command=shlex.split(a.launcher)+['-n',str(ranks)]+command
         if ranks:settings.update(NV_ACC_NOTIFY='1',NVCOMPILER_ACC_NOTIFY='1')
         (folder/'command.json').write_text(json.dumps(command,indent=2)+'\n')
-        # A PT step on a small mesh is a few thousand short iterations, each launching kernels
-        # that the launch log records: on GPUs it takes minutes, not seconds.
-        log,wall=(execute_traced if ranks else execute)(command,folder,settings,timeout=900 if ranks else 180)
+        if ranks:log,wall=execute_traced(command,folder,settings,a.timeout)
+        else:log,wall=execute(command,folder,settings)
         if 'Ending simulation.' not in log:raise RuntimeError('Run did not finish: '+name)
         return folder,log,metrics(log,wall)
-    def restart_from(cfg,source,frame):
-        cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(source/'result'),
-                          restarting_from_frame=str(frame))
     def check_ranks(label,cfg,suffix,reference,baseline,frames,restart_reference,restart_frame,
                     continuation,rewind,tolerances=lambda frame:None):
         """Each rank count's GPU run against the CPU reference and the one-GPU run over frames;
@@ -300,8 +304,8 @@ def main():
                 reference,_,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
                 if moving and not baseline['remeshes']:raise RuntimeError('Remesh case did not remesh: '+label)
                 restart_reference=None
-                restart_frame=a.steps//a.output_interval//2
-                continuation=range(restart_frame+1,a.steps//a.output_interval+1)
+                frames,restart_frame=output_frames(cfg)
+                continuation=frames[restart_frame+1:]
                 # Averaged output restarts reset the parent's averaging window;
                 # use non-averaged MMG checkpoints for trajectory restart checks.
                 if a.restart and case=='remesh':
@@ -311,8 +315,8 @@ def main():
                         compare_fields(reference,restart_reference,frame,rtol=a.rtol)
                     cfg['sim']['is_restarting']='no'
                 def rewind():cfg['sim']['is_restarting']='no'
-                check_ranks(label,cfg,suffix,reference,baseline,range(a.steps//a.output_interval+1),
-                            restart_reference,restart_frame,continuation,rewind)
+                check_ranks(label,cfg,suffix,reference,baseline,frames,restart_reference,restart_frame,
+                            continuation,rewind)
         # mesh.geometry_option 1 (run_mpi.configure_spherical). Two builds can mesh the curved
         # walls differently at the start (option 13 refines them with MMG), so the CPU and the
         # GPU runs both continue from the CPU run's first checkpoint, and every later output
@@ -322,14 +326,16 @@ def main():
                 dim,cfg=configure_spherical(name)
                 if dim==3 and not a.cpu3d:continue
                 suffix='' if dim==2 else '3d';label='spherical-'+name
+                frames,middle=output_frames(cfg)
                 start,_,baseline=run(label+'-cpu-start',cfg,executables['cpu'+suffix])
                 if not baseline['remeshes']:raise RuntimeError('Spherical case did not remesh: '+label)
                 restart_from(cfg,start,0)
                 reference,reference_log,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
-                # Differences of radius-sized values (a wall's top rise |x| - R, a displacement)
-                # may differ by 1e-12 of R, a displacement once more per remesh, which remaps coord0;
-                # surface dh and its volume carry R's rounding in each elevation; the PT residual is
-                # what the iteration leaves below its threshold, which the device's sum order moves.
+                # Values that are differences of radius-sized ones (a wall's top rise |x| - R, a
+                # displacement) differ by up to 1e-12 of R, a displacement once more per remesh,
+                # which remaps coord0; surface dh and its volume carry R's rounding in each
+                # elevation. The PT residual is what the iteration leaves below its threshold,
+                # which the device's sum order moves: it is held to a tenth of its largest value.
                 far=1e-12*float(cfg['mesh']['outer_radius'])
                 def tolerances(frame):
                     end=reference_log.find('Output # {},'.format(frame))
@@ -338,15 +344,15 @@ def main():
                             'surface dh':(1e-6,0.0),'dv surface acc':(1e-6,0.0),
                             'PT residual force':(0.1,0.0)}
                 # option 13 keeps each wall's side profile in the checkpoint: each GPU run resumes
-                # from its own frame 2, against the CPU run's frame 2 resumed on the CPU
+                # from its own middle frame, against the CPU run's resumed on the CPU
                 restart_reference=None
-                if a.restart and name not in ('annulus','shell'):
-                    restart_from(cfg,reference,2)
+                if a.restart and int(cfg['mesh']['remeshing_option'])==13:
+                    restart_from(cfg,reference,middle)
                     restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])
-                    for frame in (3,4):compare_fields(reference,restart_reference,frame,rtol=a.rtol)
+                    for frame in frames[middle+1:]:compare_fields(reference,restart_reference,frame,rtol=a.rtol)
                     restart_from(cfg,start,0)
-                check_ranks(label,cfg,suffix,reference,baseline,range(1,5),restart_reference,2,(3,4),
-                            lambda:restart_from(cfg,start,0),tolerances)
+                check_ranks(label,cfg,suffix,reference,baseline,frames[1:],restart_reference,middle,
+                            frames[middle+1:],lambda:restart_from(cfg,start,0),tolerances)
     except Exception as error:
         report['failure']=str(error);save();raise
     report.update(completed=True,all_passed=True);save()

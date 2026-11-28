@@ -61,16 +61,16 @@ python3 tests/functional/mpi/run_gpu_mpi.py \
 ```
 
 The GPU driver checks fixed, repeated-MMG, hydraulic and averaged-output cases in
-both dimensions. It compares complete finite floating datasets within `1e-8`,
+both dimensions. It compares complete finite floating datasets within `--rtol`,
 integer/topology datasets exactly, every saved frame/checkpoint, and multi-GPU
 outputs against the one-GPU control. Restart checks resume non-averaged MMG runs
 from their own checkpoints and compare equivalent CPU continuations. Averaged
 parent restarts reset their averaging window and are not included as trajectory
 restart controls. The `spherical` cases are the `mesh.geometry_option 1` cases of
 `run_mpi.py`, which the CPU and the GPU both continue from the CPU run's first
-checkpoint; `--restart` resumes the sectors and the chunk at frame 2, and `tolerances`
-in `run_gpu_mpi.py` lists the fields compared within the rounding of radius-sized
-coordinates. The reports retain physical UUIDs, and every GPU run logs its
+checkpoint; `--restart` resumes the `remeshing_option 13` cases at their middle
+frame. `tolerances` in `run_gpu_mpi.py` lists the spherical fields compared
+otherwise, and why. The reports retain physical UUIDs, and every GPU run logs its
 OpenACC kernel launches: each rank's GPU must run the force update, or the check
 fails. That log names no host, so the driver requires all GPU ranks on one host.
 

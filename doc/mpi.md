@@ -67,7 +67,8 @@ Use the project's supported NVHPC SDK and target the installed GPU architecture.
 Keep MPI/SDK runtimes separate when staging libraries: an HDF5 library directory
 containing an older SDK can make a newer compiler link the old OpenACC runtime.
 
-The validation drivers retain full-field and checkpoint comparisons at `1e-8`,
+The validation drivers retain full-field and checkpoint comparisons at `1e-8`
+(except the spherical fields that `tolerances` in `run_gpu_mpi.py` lists),
 integer/topology equality and GPU identities, and require each rank's GPU to run
 the force update in its OpenACC launch log. Short 2D/3D fixed, MMG, hydraulic,
 averaged-output and `mesh.geometry_option 1` cases exercise GPU MPI. Non-averaged
