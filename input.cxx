@@ -2550,6 +2550,31 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.geometry_option != 0) {
         if (p.mesh.geometry_option != 1)
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option must be 0 (box) or 1 (spherical).");
+        // Every number that shapes the domain is finite, and every angle within two turns of 0,
+        // where the rounding of its radians stays far below any node spacing.
+        const struct { const char *name; double value; bool angle; } shape[] = {
+            {"mesh.outer_radius", p.mesh.outer_radius, false},
+            {"mesh.zlength", p.mesh.zlength, false},
+            {"mesh.resolution", p.mesh.resolution, false},
+#ifdef THREED
+            {"mesh.lon_min", p.mesh.lon_min, true}, {"mesh.lon_max", p.mesh.lon_max, true},
+            {"mesh.lat_min", p.mesh.lat_min, true}, {"mesh.lat_max", p.mesh.lat_max, true},
+            {"mesh.chunk_center_lon", p.mesh.chunk_center_lon, true},
+            {"mesh.chunk_center_lat", p.mesh.chunk_center_lat, true},
+            {"mesh.chunk_azimuth", p.mesh.chunk_azimuth, true},
+#else
+            {"mesh.angle_min", p.mesh.angle_min, true}, {"mesh.angle_max", p.mesh.angle_max, true},
+#endif
+        };
+        for (const auto &s : shape)
+            if (!(std::fabs(s.value) <= (s.angle ? 720 : std::numeric_limits<double>::max()))) {
+                std::cerr << "Error: mesh.geometry_option = 1 needs " << s.name
+                          << (s.angle ? " within two turns of 0 (-720 to 720 degrees)" : " finite")
+                          << "; it is " << s.value << ".\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+        if (!(p.mesh.resolution > 0))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.resolution > 0.");
         if (!(p.mesh.zlength > 0 && p.mesh.outer_radius > p.mesh.zlength))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.outer_radius > "
                 "mesh.zlength > 0 (mesh.zlength is the shell thickness).");

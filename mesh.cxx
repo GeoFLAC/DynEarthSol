@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <new>
 #include <string>
 #include <sstream>
 #include <set>
@@ -1685,7 +1686,25 @@ void tetrahedralize_polyhedron
 
     tetgenio out;
     /*******************************/
-    tetrahedralize(options.data(), &in, &out, NULL, NULL);
+    // TetGen built as a library (TETLIBRARY) throws its code where it would exit, 1 being out of
+    // memory, and its own allocations throw std::bad_alloc
+    auto out_of_memory = [] {
+        std::cerr << "Error: TetGen ran out of memory. A domain much narrower than mesh.resolution "
+                     "in one direction needs elements as small as that width throughout.\n";
+        die(EXIT_RUNTIME_RESOURCE);
+    };
+    try {
+        tetrahedralize(options.data(), &in, &out, NULL, NULL);
+    }
+    catch (int code) {
+        if (code == 1) out_of_memory();
+        std::cerr << "Error: TetGen stopped with code " << code
+                  << (code == 2 ? ": an internal error." : ": it cannot mesh this boundary.") << '\n';
+        die(EXIT_MESH_TETGEN);
+    }
+    catch (const std::bad_alloc &) {
+        out_of_memory();
+    }
     /*******************************/
 
     // the destructor of tetgenio will free any non-NULL pointer
@@ -2069,11 +2088,110 @@ static int arc_pieces(double span)
     return static_cast<int>(std::ceil(span / (2 * M_PI / 3) - 1e-9));
 }
 
-// Meshes a spherical domain's boundary and puts its top and bottom nodes on their spheres.
+// Below a billionth of mesh.outer_radius, a width of a spherical domain or an edge of its
+// boundary is near the rounding of its nodes' coordinates, where Triangle and TetGen fail.
+static double pinched(const Mesh &m)
+{
+    return 1e-9 * m.outer_radius;
+}
+
+// Stops a spherical domain too narrow to mesh. inside is its narrowest width in radians, measured
+// where it is widest (a parallel by a pole can be far narrower), gap the gap a sector or chunk
+// leaves open, and solid the solid angle it spans at the centre (3D). It stops where its
+// thickness, or either width at the inner radius, is below pinched(); and in 3D where TetGen
+// would fill it with more elements than an int numbers with their nodes, elements about as small
+// as the domain is thick or wide at their radius, six to a cube of that side (Triangle meshes a
+// narrow 2D domain).
+static void require_wide(const Mesh &m, double inside, double gap, double solid)
+{
+    const double r_out = m.outer_radius, r_in = r_out - m.zlength, h = m.zlength;
+    const double across = std::min(h, inside * r_in);
+    const double narrowest = std::min(across, gap * r_in);
+    // the width is inside * r below the radius where it reaches the thickness, h above it
+    const double r0 = std::min(std::max(h / inside, r_in), r_out);
+    const double elements = 6 * solid * (std::log(r0 / r_in) / (inside * inside * inside) +
+                                         (r_out * r_out * r_out - r0 * r0 * r0) / (3 * h * h * h));
+    const bool crowded = NDIMS == 3 &&
+        !(elements * NODES_PER_ELEM <= std::numeric_limits<int>::max());
+    if (narrowest < pinched(m) || crowded) {
+        std::cerr << "Error: the spherical domain is "
+                  << (crowded ? across : narrowest) << " m across at its narrowest (its thickness "
+                  << "mesh.zlength, a width at its inner radius, or the gap it leaves open), ";
+        if (crowded)
+            std::cerr << "so narrow for its size that TetGen would fill it with some " << elements
+                      << " elements, more than an int numbers with their nodes.\n";
+        else
+            std::cerr << "less than a billionth of mesh.outer_radius: too narrow to mesh.\n";
+        die(EXIT_CONFIG_VALUE);
+    }
+}
+
+// ceil(x) as the number of pieces of a spherical domain's boundary, at most 2^27 so that the
+// boundary's nodes and their coordinates number within an int.
+static int pieces_of(double x)
+{
+    if (!(x <= (1 << 27))) {
+        std::cerr << "Error: the initial mesh of the spherical domain would cut a boundary into "
+                  << x << " pieces (from mesh.resolution, or the sag limit of a thin shell), more "
+                  << "than 2^27: use a coarser mesh.resolution.\n";
+        die(EXIT_CONFIG_VALUE);
+    }
+    return static_cast<int>(std::ceil(x));
+}
+
+// Stops a spherical domain's grid of n nodes whose coordinates would not number within an int.
+static void require_numbered(double n)
+{
+    if (n * NDIMS > std::numeric_limits<int>::max()) {
+        std::cerr << "Error: the initial mesh of the spherical domain would lay out a grid of " << n
+                  << " nodes, more than an int numbers with their coordinates: use a coarser "
+                  << "mesh.resolution.\n";
+        die(EXIT_CONFIG_VALUE);
+    }
+}
+
+// Meshes a spherical domain's boundary and puts its top and bottom nodes on their spheres. It
+// stops before the mesher at a boundary edge shorter than pinched(), and in 3D at a facet whose
+// shortest side is under a millionth of its longest, a sliver TetGen's boundary recovery fails
+// or crawls on: the domain narrows to a point there, by a pole or as a great-circle chunk nearly
+// pi * mesh.outer_radius wide.
 static void mesh_on_spheres(const Param &param, Variables &var, const std::vector<double> &points,
                             const std::vector<int> &segments, const std::vector<int> &segflags,
                             const double seed[NDIMS], int vertex_per_polygon)
 {
+    const std::size_t nv = segments.size() / segflags.size();   // nodes per segment or facet
+    double shortest = std::numeric_limits<double>::max();
+    double thinnest = 1, sides[2] = {0, 0};   // a facet's shortest over longest side, and those
+    for (std::size_t s=0; s<segments.size(); s+=nv) {
+        double lo = std::numeric_limits<double>::max(), hi = 0;
+        for (std::size_t k=0; k<nv; ++k) {
+            const double *a = &points[NDIMS * segments[s + k]];
+            const double *b = &points[NDIMS * segments[s + (k + 1) % nv]];
+            double len2 = 0;
+            for (int d=0; d<NDIMS; ++d) len2 += (a[d] - b[d]) * (a[d] - b[d]);
+            lo = std::min(lo, std::sqrt(len2));
+            hi = std::max(hi, std::sqrt(len2));
+        }
+        shortest = std::min(shortest, lo);
+        if (NDIMS == 3 && lo < thinnest * hi) {
+            thinnest = lo / hi;
+            sides[0] = lo;
+            sides[1] = hi;
+        }
+    }
+    if (shortest < pinched(param.mesh) || thinnest < 1e-6) {
+        std::cerr << "Error: the spherical domain's boundary has ";
+        if (shortest < pinched(param.mesh))
+            std::cerr << "an edge " << shortest << " m long, less than a billionth of "
+                      << "mesh.outer_radius";
+        else
+            std::cerr << "a facet " << sides[1] << " m long and " << sides[0] << " m wide, a "
+                      << "sliver TetGen fails on";
+        std::cerr << ": the domain narrows to a point there. Keep mesh.lat_min and lat_max off "
+                  << "the poles, and a great-circle chunk's mesh.xlength and ylength well below "
+                  << "pi * mesh.outer_radius.\n";
+        die(EXIT_CONFIG_VALUE);
+    }
     const std::vector<double> regattr = region_seeds(param, seed);
     points_to_mesh(param, var, static_cast<int>(points.size()) / NDIMS, points.data(),
                    static_cast<int>(segflags.size()), segments.data(), segflags.data(),
@@ -2210,6 +2328,8 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const double a0 = m.angle_min * DEG2RAD;
     const bool full = is_full_annulus(m);
     const double span = full ? 2 * M_PI : sector_span(m) * DEG2RAD;
+    const double inf = std::numeric_limits<double>::infinity();
+    require_wide(m, full ? inf : span, full ? inf : 2 * M_PI - span, 0);
 
     std::vector<double> points;
     std::vector<int> segments, segflags;
@@ -2224,16 +2344,18 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     };
 
     const int nmin = arc_pieces(span);
-    int n_out = std::max(nmin, static_cast<int>(std::ceil(r_out * span / m.resolution)));
-    int n_in = std::max(nmin, static_cast<int>(std::ceil(r_in * span / m.resolution)));
+    int n_out = std::max(nmin, pieces_of(r_out * span / m.resolution));
+    int n_in = std::max(nmin, pieces_of(r_in * span / m.resolution));
     // Split each arc until no chord sags past sphere_sag_limit, or a thin shell's triangles
     // (mesh.min_angle 0) put their centres below the inner arc.
     const double limit = sphere_sag_limit(m);
     auto pieces = [&](double r) {
-        return static_cast<int>(std::ceil(span / sag_angle(r, limit)));
+        return pieces_of(span / sag_angle(r, limit));
     };
     n_out = std::max(n_out, pieces(r_out));
     n_in = std::max(n_in, pieces(r_in));
+    const int n_side = full ? 0 : std::max(1, pieces_of(m.zlength / m.resolution));
+    require_numbered(n_out + n_in + 2.0 * n_side);
     if (full) {
         for (int k=0; k<n_out; ++k) add_point(r_out, a0 + span * k / n_out);
         for (int k=0; k<n_in; ++k) add_point(r_in, a0 + span * k / n_in);
@@ -2243,7 +2365,6 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     else {
         // One closed polygon: the outer arc from angle_min to angle_max, down the angle_max
         // wall, the inner arc back to angle_min, and up the angle_min wall.
-        const int n_side = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
         for (int k=0; k<=n_out; ++k) add_point(r_out, a0 + span * k / n_out);
         for (int k=1; k<n_side; ++k) add_point(r_out - m.zlength * k / n_side, a0 + span);
         for (int k=0; k<=n_in; ++k) add_point(r_in, a0 + span * (n_in - k) / n_in);
@@ -2274,13 +2395,19 @@ static void new_mesh_full_shell(const Param& param, Variables& var)
     const Mesh &m = param.mesh;
     const double r_out = m.outer_radius;
     const double r_in = m.outer_radius - m.zlength;
-    int n = std::max(1, static_cast<int>(std::ceil(0.5 * M_PI * r_out / m.resolution)));
+    const double inf = std::numeric_limits<double>::infinity();
+    require_wide(m, inf, inf, 4 * M_PI);
+    int n = std::max(1, pieces_of(0.5 * M_PI * r_out / m.resolution));
+    // the cube's surface lattice on both spheres, checked before the sag scan of its cells
+    auto require_lattice = [&n] { require_numbered(2 * (6.0 * n * n + 2)); };
+    require_lattice();
     auto t = [&n](int i) { return std::tan(0.25 * M_PI * (2.0 * i / n - 1)); };
     auto corner = [&t](int i, int j, double v[3]) { v[0] = t(i); v[1] = t(j); v[2] = 1; };
     if (sags_through(m, n, n, corner))
-        n = std::max(n, static_cast<int>(std::ceil(0.5 * M_PI / fine_cell_side(m))));
+        n = std::max(n, pieces_of(0.5 * M_PI / fine_cell_side(m)));
 
     for (int attempt = 0; ; ++attempt) {
+        require_lattice();
         // One direction per point (a, b, c) of the cube's surface lattice, [0, n]^3: a point on an
         // edge or a corner is shared by the faces that meet there.
         std::map<std::array<int,3>, int> id;
@@ -2358,12 +2485,22 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     const double ha = 0.5 * m.xlength / r_out, hb = 0.5 * m.ylength / r_out;
     double cen[3], ax[3], ay[3];
     chunk_frame(m, cen, ax, ay);
+    // the solid angle of the chunk at the centre
+    const double ta = std::tan(ha), tb = std::tan(hb);
+    const double solid = great ? 4 * std::atan(ta * tb / std::sqrt(1 + ta * ta + tb * tb))
+                               : dlon * (std::sin(lat0 + dlat) - std::sin(lat0));
+    require_wide(m, great ? 2 * std::min(ha, hb) : std::min(dlat, cos_max * dlon),
+                 great ? std::numeric_limits<double>::infinity() : cos_max * (2 * M_PI - dlon),
+                 solid);
     int nlat = std::max(arc_pieces(great ? 2 * hb : dlat),
-                        static_cast<int>(std::ceil(great ? m.ylength / m.resolution :
-                                                   r_out * dlat / m.resolution)));
+                        pieces_of(great ? m.ylength / m.resolution : r_out * dlat / m.resolution));
     int nlon = std::max(arc_pieces(great ? 2 * ha : dlon),
-                        static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
-                                                   r_out * cos_max * dlon / m.resolution)));
+                        pieces_of(great ? m.xlength / m.resolution :
+                                          r_out * cos_max * dlon / m.resolution));
+    const int nr = std::max(1, pieces_of(m.zlength / m.resolution));
+    // the grid, checked before the sag scan of its cells
+    auto require_grid = [&] { require_numbered((nlon + 1.0) * (nlat + 1) * (nr + 1)); };
+    require_grid();
     // the direction of grid node (i, j) of an nx x ny grid
     auto direction = [&](int i, int j, int nx, int ny, double v[3]) {
         if (great) {
@@ -2382,8 +2519,8 @@ static void new_mesh_spherical(const Param& param, Variables& var)
         // along the widest parallel, the side between longitude nodes is the great-circle one
         const double side = fine_cell_side(m);
         const double lon_side = great ? side : 2 * std::asin(std::min(1.0, std::sin(0.5 * side) / cos_max));
-        nlat = std::max(nlat, static_cast<int>(std::ceil((great ? 2 * hb : dlat) / side)));
-        nlon = std::max(nlon, static_cast<int>(std::ceil((great ? 2 * ha : dlon) / lon_side)));
+        nlat = std::max(nlat, pieces_of((great ? 2 * hb : dlat) / side));
+        nlon = std::max(nlon, pieces_of((great ? 2 * ha : dlon) / lon_side));
     }
     // A latitude wall's chords bow toward the pole, past the other wall on a narrow parallel:
     // cut the longitudes until none bows by more than a tenth (a heuristic) of a latitude spacing.
@@ -2397,10 +2534,10 @@ static void new_mesh_spherical(const Param& param, Variables& var)
         };
         while (bow(nlon) > 0.1 * dlat / nlat) ++nlon;
     }
-    const int nr = std::max(1, static_cast<int>(std::ceil(m.zlength / m.resolution)));
     const uint flag_j0 = great ? BOUNDN2 : BOUNDY0, flag_j1 = great ? BOUNDN3 : BOUNDY1;
 
     for (int attempt = 0; ; ++attempt) {
+        require_grid();
         // Number the grid nodes on the chunk's surface only.
         auto grid = [=](int i, int j, int k) { return (k * (nlat + 1) + j) * (nlon + 1) + i; };
         std::vector<int> id((nlon + 1) * (nlat + 1) * (nr + 1), -1);

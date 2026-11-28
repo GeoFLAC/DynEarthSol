@@ -25,7 +25,13 @@ nodes are on the spheres is made again on finer grids; if none is sound the run 
 for a finer `resolution` or `max_ratio > 0`.
 
 Two angles that differ by 180 or 360 degrees to their rounding (76.1 and 256.1) differ by
-exactly that.
+exactly that. Every angle lies within two turns of 0 (-720 to 720 degrees). `meshing_option = 1`
+stops before meshing a domain whose thickness, width (at its inner radius) or open gap is under
+a billionth of `outer_radius`; in 3D, one so thin or narrow for its volume that TetGen would
+fill it with more elements than an `int` numbers with their nodes; one that narrows to a point
+(a latitude next to a pole, a great-circle chunk nearly `pi * outer_radius` wide), where a
+boundary edge is under a billionth of `outer_radius` or, in 3D, a boundary facet's shortest side
+under 1e-6 of its longest; and one whose grid would number more nodes than an `int` holds.
 
 A moving mesh (`control.has_moving_mesh`) is refused at startup, and at a restart, where an
 edge of `resolution`, taken no longer than the domain's diagonal, would sag on the top sphere

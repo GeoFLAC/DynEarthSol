@@ -271,6 +271,78 @@ def check_round_spans(tmp):
                '%d wall nodes' % walls)
 
 
+def check_shape_limits(tmp):
+    """A domain the generators cannot mesh stops before them (exit 11 within a minute), saying
+    what is wrong; lon/lat chunks 0.0002 degrees short of a pole (its facets there 1e-4 as wide
+    as long), 0.0005 degrees short of a full turn, and 2 degrees square down to 4 km from the
+    centre (139 m wide there) run."""
+    folder = tmp / 'limits'
+    lonlat = {'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0}
+    great = {'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0}
+    small = {'outer_radius': 1e6, 'zlength': 150e3, 'resolution': 125e3}
+    pole = dict(outer_radius=1e6, zlength=20e3, resolution=10e3, chunk_option=0, lon_min=0,
+                lon_max=70, lat_max=-88, max_ratio=0)
+    if exe3d:
+        ran('a lon/lat chunk 0.0002 degrees short of the pole',
+            run(folder, 'pole', case(mesh=dict(pole, lat_min=-89.9998), bc=lonlat), exe3d))
+        turn = dict(small, chunk_option=0, lon_min=0, lon_max=359.9995, lat_min=0, lat_max=2,
+                    max_ratio=0)
+        ran('a lon/lat chunk 0.0005 degrees short of a full turn',
+            run(folder, 'turn', case(mesh=turn, bc=lonlat), exe3d))
+        deep = dict(outer_radius=1e6, zlength=996e3, resolution=30e3, chunk_option=0, lon_min=0,
+                    lon_max=2, lat_min=0, lat_max=2, max_ratio=0)
+        ran('a lon/lat chunk 2 degrees square down to 4 km from the centre',
+            run(folder, 'deep', case(mesh=deep, bc=lonlat), exe3d))
+
+    turns = 360 * 2**40
+    refused = [
+        (exe, 'angles 2^40 turns out', {'angle_min': 36 + turns, 'angle_max': 72 + turns}, {},
+         'within two turns of 0'),
+        (exe, 'an infinite outer radius', {'outer_radius': 'inf'}, {}, 'outer_radius finite'),
+        (exe, 'resolution 0', {'resolution': 0}, {}, 'mesh.resolution > 0'),
+        (exe, 'a sector 1e-14 degrees wide', {'angle_min': 45, 'angle_max': 45.00000000000001},
+         {}, 'too narrow to mesh'),
+        (exe, 'a shell 2e-10 m thick', {'zlength': 2e-10}, {}, 'too narrow to mesh'),
+        (exe, 'a 20 m thick annulus at 0.1 mm resolution',
+         {'angle_min': 0, 'angle_max': 360, 'zlength': 20, 'resolution': 1e-4}, {}, 'pieces'),
+    ]
+    if exe3d:
+        refused += [
+            (exe3d, 'a great-circle chunk at azimuth nan', dict(CHUNK, chunk_azimuth='nan'),
+             great, 'chunk_azimuth within two turns'),
+            (exe3d, 'a lon/lat chunk 1e-14 degrees short of the pole',
+             dict(small, chunk_option=0, lon_min=0, lon_max=70, lat_min=88,
+                  lat_max=89.99999999999999), lonlat, 'narrows to a point'),
+            (exe3d, 'a lon/lat chunk 1e-6 degrees short of the pole, its facets slivers there',
+             dict(pole, lat_min=-89.999999, max_ratio=2), lonlat, 'a sliver TetGen'),
+            (exe3d, 'a lon/lat chunk 1e-5 degrees wide at 10 km resolution',
+             dict(pole, lon_max=1e-5, lat_min=0, lat_max=2), lonlat,
+             'elements, more than an int numbers'),
+            (exe3d, 'a lon/lat chunk 0.00185 degrees wide narrowing toward the pole',
+             dict(pole, lon_max=0.00185, lat_min=88, lat_max=89.95), lonlat,
+             'elements, more than an int numbers'),
+            (exe3d, 'a great-circle chunk 10 m wide at 125 km resolution',
+             dict(CHUNK, xlength=10, ylength=200e3, **small), great,
+             'elements, more than an int numbers'),
+            (exe3d, 'a great-circle chunk pi * outer_radius wide to its rounding',
+             dict(CHUNK, xlength=3141592.6535897925, ylength=200e3, **small), great,
+             'narrows to a point'),
+            (exe3d, 'a great-circle chunk of 12900 grid cells each way',
+             dict(CHUNK, xlength=1290e3, ylength=1290e3, zlength=1290e3, resolution=100), great,
+             'nodes, more than an int numbers'),
+            (exe3d, 'a full shell at 100 m resolution',
+             dict(CHUNK, chunk_option=2, zlength=1290e3, resolution=100), {},
+             'nodes, more than an int numbers'),
+        ]
+    for program, what, mesh, bc, says in refused:
+        try:
+            r = run(folder, 'refused', case(mesh=mesh, bc=bc), program, timeout=60)
+            code, said = r.returncode, says in r.stdout
+        except subprocess.TimeoutExpired:
+            code, said = None, False
+        expect('%s is refused' % what, code == 11 and said, 'exit %s' % code)
+
+
 def check_elastic(tmp):
     """bc.has_elastic_foundation pulls a bottom moved outward back along the radius, and adds
     nothing to a mesh that is only turned (HDF5 output: the case edits a saved frame)."""
@@ -2401,6 +2473,7 @@ try:
     check_weak_zone(tmp)
     check_restart(tmp)
     check_round_spans(tmp)
+    check_shape_limits(tmp)
     check_elastic(tmp)
     check_free_slip(tmp)
     check_free_slip_support(tmp)
