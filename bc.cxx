@@ -2339,6 +2339,21 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     }
 }
 
+// Raise every top node below surf_base_level back up to it.
+static void fill_to_base_level(const Variables& var, const array_t& coord)
+{
+    const double base_level = var.surfinfo.base_level;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, coord, base_level)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0;i<var.surfinfo.ntop;i++) {
+        const double z = coord[(*var.surfinfo.top_nodes)[i]][NDIMS-1];
+        if (z < base_level)
+            (*var.surfinfo.dh)[i] = base_level - z;
+    }
+}
+
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
 {
 #ifndef ACC
@@ -2354,6 +2369,9 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         break;
     case 1:
         simple_diffusion(var);
+        break;
+    case 2:
+        fill_to_base_level(var, coord);
         break;
 #ifdef HAS_GOSPL_CPP_INTERFACE
     case 11:

@@ -746,6 +746,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.surface_process_option", opt::value<int>(&p.control.surface_process_option)->default_value(0),
          "What kind of surface processes? 0: no surface processes. "
          "1: using simple diffusion to modify surface topography. "
+         "2: fill up: raise every top node below control.surf_base_level back to it, depositing sediment. "
          "11: using GoSPL landscape evolution model. "
          "101: custom function. "
          "102: diffusion plus terrigenous and, when their rates are positive, hemipelagic and pelagic "
@@ -3396,9 +3397,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // its first surface update, and a fixed mesh never reaches one.
         {
             const int s = p.control.surface_process_option;
-            if (s != 0 && s != 1 && s != 11 && s != 101 && s != 102) {
+            if (s != 0 && s != 1 && s != 2 && s != 11 && s != 101 && s != 102) {
                 std::ostringstream msg;
-                msg << "control.surface_process_option = " << s << " is not one of 0, 1, 11, 101 and 102.";
+                msg << "control.surface_process_option = " << s << " is not one of 0, 1, 2, 11, 101 and 102.";
                 die(EXIT_CONFIG_VALUE, msg.str().c_str());
             }
 #ifndef HAS_GOSPL_CPP_INTERFACE

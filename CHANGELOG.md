@@ -112,6 +112,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `bc.consistent_pressure_load` integrates water, Winkler and side-support
   pressure against nodal shape functions at every timestep, including across
   remeshing. Water loads are clipped at the waterline.
+- `surface_process_option = 2` fills the surface up to `surf_base_level`: every
+  top node below it is raised back to it and the space becomes sediment.
+  `examples/fill-up-sedimentation/` shows the layering by marker deposit time.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -473,10 +476,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   rules it out ([#171]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
-  inputs. `--help` no longer lists `surface_process_option = 2`, which was never
-  implemented. It, and any value other than 0, 1, 11, 101 and 102, now stops at
-  input with exit 11, as do 11 in a build without GoSPL (exit 31) and 102 in 3D
-  (exit 30); they used to stop at the first surface update, and a fixed-mesh run
+  inputs. A `surface_process_option` other than 0, 1, 2, 11, 101 and 102 now
+  stops at input with exit 11, as do 11 in a build without GoSPL (exit 31) and
+  102 in 3D (exit 30); they used to stop at the first surface update, and a fixed-mesh run
   ended normally without any surface process ([#138]).
 - For code built on DynEarthSol: the strength functions of `MatProps`
   (`plastic_props`, `plastic_props_rsf`, `piece_strength`, `strength_here`,
