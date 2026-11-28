@@ -217,17 +217,44 @@ def check_weak_zone(tmp):
 
 
 def check_restart(tmp):
-    """A restart that changes mesh.zlength stops (exit 22); one that keeps it runs."""
-    cfg = case(sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes'})
+    """A restart that changes mesh.zlength stops (exit 22); one that keeps it runs. A restart
+    that holds the free top's radial velocity (vbc_z1 1) starts with it 0."""
+    # both walls pushed in on a moving mesh, which gives the free top a radial velocity
+    pushed = {'control': {'has_moving_mesh': 'yes', 'fixed_dt': 1},
+              'bc': {'vbc_val_n0': -1e-3, 'vbc_val_n1': -1e-3}}
+    cfg = case(sim={'max_steps': 2, 'checkpoint_frame_interval': 1,
+                    'has_initial_checkpoint': 'yes'}, **pushed)
     if not ran('restart seed', run(tmp / 'rs', 'seed', cfg)):
         return
     for dz, code in ((0, 0), (20e3, 22)):
         cfg = case(sim={'max_steps': 2, 'is_restarting': 'yes', 'restarting_from_modelname': 'seed',
                         'restarting_from_frame': 0},
-                   mesh={'zlength': 150e3 + dz})
+                   mesh={'zlength': 150e3 + dz}, **pushed)
         r = run(tmp / 'rs', 're%d' % dz, cfg)
         expect('restart with zlength %+g km exits %d' % (dz / 1e3, code), r.returncode == code,
                'exit %d' % r.returncode)
+
+    cfg = case(sim={'max_steps': 3, 'is_restarting': 'yes', 'restarting_from_modelname': 'seed',
+                    'restarting_from_frame': 2}, **pushed)
+    cfg['bc'].update({'vbc_z1': '1', 'vbc_val_z1': '0'})
+    if not ran('restart holding the top radially', run(tmp / 'rs', 'radial', cfg)):
+        return
+
+    def top_radial(name):
+        """The largest radial velocity of the top nodes off the walls at frame 2 of model name,
+        and the largest speed there."""
+        d = Dynearthsol(str(tmp / 'rs' / name))
+        x, v = d.read_field(2, 'coordinate'), d.read_field(2, 'velocity')
+        top = d.read_field(2, 'bcflag').astype(int).ravel() == 32   # z1 alone
+        vr = np.abs((v * x).sum(axis=1) / np.linalg.norm(x, axis=1))[top]
+        return vr.max(), np.linalg.norm(v[top], axis=1).max()
+
+    before = top_radial('seed')[0]
+    after, speed = top_radial('radial')
+    expect('a restart that holds the free top radially (vbc_z1 1) starts with its radial '
+           'velocity 0, to 4 ulp of its largest speed',
+           after <= 4 * np.spacing(speed) < before,
+           '%.3g m/s, %.3g m/s in the checkpoint' % (after, before))
 
 
 def check_elastic(tmp):
