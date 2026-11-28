@@ -20,6 +20,10 @@ inline double mmg_hmin(const Mesh &mesh)
 // The most by which MMG3D draws an edge longer than its target: sqrt(2) (MMG3D_LOPTL_DEL).
 inline double mmg_edge_stretch() { return std::sqrt(2.0); }
 
+#ifdef THREED
+double sphere_edge_cap(const Mesh &mesh, double radius);
+#endif
+
 // The input of one mmg_adapt pass. Index arrays are 0-based; mmg_adapt never writes them.
 struct MMGInput {
     int nnode, nelem, nseg;

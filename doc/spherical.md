@@ -20,9 +20,16 @@ generates the mesh with its top and bottom nodes on their spheres (a shell's sph
 cubed spheres, nodes about `resolution` apart on the outer one); 90 and 91 read a `.poly`
 file in the same centred coordinates, and a full shell's `.poly` keeps its central cavity.
 In 3D the generated nodes come closer than `resolution` where a coarse grid would misshape a
-thin or narrow domain. A generated mesh that still has a folded or nearly flat element once its
-nodes are on the spheres is made again on finer grids; if none is sound the run stops and asks
-for a finer `resolution` or `max_ratio > 0`.
+thin or narrow domain. A great-circle chunk triangulates the surface in stereographic
+coordinates and connects copies of that triangulation at successive radii into tetrahedra.
+The four walls follow their great circles, and radial spacing accounts for the tangential
+mesh size. With `use_mmg_init = yes`, MMG adapts this mesh from a coarser spacing. The
+shell's geometry bounds both the target edge length on the spheres and MMG's tolerance
+for moving the initial boundary.
+
+The TetGen-generated spherical meshes retry with finer grids if the projected mesh has a
+folded or nearly flat element. If they fail, use a finer `resolution` or `max_ratio > 0`.
+The `max_ratio` and `min_tet_angle` options set quality bounds for TetGen.
 
 Two angles that differ by 180 or 360 degrees to their rounding (76.1 and 256.1) differ by
 exactly that. Every angle lies within two turns of 0 (-720 to 720 degrees). `meshing_option = 1`
@@ -77,8 +84,9 @@ nodes it shares with such a sphere where its velocity leads, off the sphere; an 
 along its normal takes them to another radius.
 
 By default, the MMG boundary rule pins quiet top nodes and bottom nodes, and size recovery
-skips top elements. Set `mesh.mmg_remesh_pin_surface = no` to let MMG move nodes that lie only
-on the top or bottom and apply size recovery to top elements. This redistributes nodes where
+skips top elements. In a great-circle chunk it also preserves the deformed edge where the top
+meets a side. Set `mesh.mmg_remesh_pin_surface = no` to let MMG move nodes that lie only on the
+top or bottom and apply size recovery to top elements. This redistributes nodes where
 tangential flow crowds them on a free-slip sphere.
 
 For wall inflow above a Winkler foundation, check radial velocity and uplift across

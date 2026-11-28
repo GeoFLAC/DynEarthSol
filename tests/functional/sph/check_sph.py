@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -1716,9 +1717,8 @@ def check_chunk13(tmp):
            len(res) > 0 and max(r[2] for r in res) < 1e-6,
            'largest %.3g m off' % (max(r[2] for r in res) if res else np.inf))
 
-    # pushed in 0.3 m a step: after 4 steps the material on a wall came in 1.2 m along its normal
-    # and moved < 5% of that along it (n0 alone), and on the edge of two such walls along both
-    # normals (n0 and n2)
+    # Push in 0.3 m a step. The normal displacement is prescribed on both walls; the
+    # tangential displacement of a free-slip wall responds to the mechanics.
     push = 4 * 0.3
     m0, m2 = (n if n @ x.mean(axis=0) < 0 else -n for n in (normal[64], normal[256]))
     for walls in ((64,), (64, 256)):
@@ -1736,12 +1736,26 @@ def check_chunk13(tmp):
         if len(walls) == 1:
             on = (f & 64) != 0
             a0 = u[on] @ m0
-            along = np.linalg.norm(u[on] - np.outer(a0, m0), axis=1)
-            expect('chunk, option 13: material entering through n0 came in %.1f m along its normal '
-                   'and < 5%% of that along it, its edges too' % push,
-                   np.abs(a0 + push).max() < 0.05 * push and along.max() < 0.05 * push,
-                   '%d n0 nodes %.4g..%.4g m in, up to %.3g m along'
-                   % (on.sum(), -a0.max(), -a0.min(), along.max()))
+            expect('chunk, option 13: material entering through n0 came in %.1f m along its normal'
+                   % push, on.any() and np.abs(a0 + push).max() < 0.05 * push,
+                   '%d n0 nodes %.4g..%.4g m in' % (on.sum(), -a0.max(), -a0.min()))
+
+            def rim_radii(frame):
+                flags = d.read_field(frame, 'bcflag').astype(int)
+                rim = (flags & (32 | 64)) == (32 | 64)
+                x = d.read_field(frame, 'coordinate')[rim]
+                strike = m2 - (m2 @ m0) * m0
+                return np.linalg.norm(x, axis=1)[np.argsort(x @ strike)]
+
+            error = []
+            for after in after_remesh(d):
+                before, after_radii = rim_radii(after - 1), rim_radii(after)
+                error.append(np.abs(before - after_radii).max()
+                             if len(before) and len(before) == len(after_radii) else np.inf)
+            expect('chunk, option 13: a remesh keeps the radial positions of the pinned top-n0 edge',
+                   bool(error) and max(error) < 1e-6,
+                   '%d remeshes, maximum radial change %.3g m'
+                   % (len(error), max(error, default=np.inf)))
         else:
             both = ((f & 64) != 0) & ((f & 256) != 0)
             e0, e2 = u[both] @ m0, u[both] @ m2
@@ -1750,6 +1764,22 @@ def check_chunk13(tmp):
                    'normal' % push, both.any() and worst < 0.05 * push,
                    '%d edge nodes, %.4g..%.4g m along n0, %.4g..%.4g m along n2'
                    % (both.sum(), -e0.max(), -e0.min(), -e2.max(), -e2.min()))
+
+    # Slow the pseudo wave speed so the prescribed normal motion dominates this
+    # test of restoring the reference position, including at the ends of n0.
+    kinematic = deepcopy(cfg)
+    kinematic['control']['inertial_scaling'] = '1e3'
+    kinematic['bc']['vbc_val_n2'] = '0'
+    r = run(tmp / 'gc13', 'gc13kinematic', kinematic, exe3d)
+    if ran('chunk, option 13 with kinematic n0 inflow', r):
+        d = Dynearthsol(str(tmp / 'gc13' / 'gc13kinematic'))
+        f = d.read_field(d.frames[-1], 'bcflag').astype(int)
+        u = d.read_field(d.frames[-1], 'displacement')[(f & 64) != 0]
+        a0 = u @ m0
+        along = np.linalg.norm(u - np.outer(a0, m0), axis=1)
+        expect('chunk, option 13: kinematic n0 inflow restores the wall and edge displacements',
+               len(u) > 0 and np.abs(a0 + push).max() < 0.05 * push
+               and along.max() < 0.05 * push, 'up to %.3g m along the wall' % along.max())
 
     # n0 pushed in beside a free n2: before the first remesh every n0 node, its edges with n2 and
     # n3 too, moves in at the held speed (a remesh would hide it: it rebuilds the edge's coord0)
@@ -2331,31 +2361,21 @@ def check_coarse_arcs(tmp):
     r = run(tmp / 'coarse', 'coarserestart', cfg, exe3d)
     expect('coarse arcs, the 5 km chunk restarted with mesh.use_mmg_init and no moving mesh runs',
            r.returncode == 0, 'exit %d' % r.returncode)
-    # MMG's refinement of the initial mesh places the boundary itself. Where it leaves a boundary
-    # edge sagging past a tenth of an element's height across the shell, or an element centre
-    # outside the shell, the run stops once the nodes are on the spheres (exit 42); elsewhere the
-    # mesh holds both, its top and bottom nodes on their spheres, centres standing low on a bottom
-    # facet below the sphere but above the facet (a build without MMG turns use_mmg_init off and
-    # runs).
-    for what, more, bad in (
-            ('great-circle chunk 15 km thick, 300 km', thin15, True),
+    # MMG adapts the seed under the shell's geometric size and boundary limits. The centres may
+    # lie below the inner sphere where they still lie above its flat boundary facets.
+    for what, more in (
+            ('great-circle chunk 15 km thick, 300 km', thin15),
             ('great-circle chunk 300 km wide, 15 km thick, 200 km',
-             dict(thin15, xlength=300e3, ylength=300e3, resolution=200e3), False),
-            ('great-circle chunk 25 km thick, 300 km', dict(thin15, zlength=25e3), False),
-            ('great-circle chunk 30 km thick, 100 km', dict(thin15, zlength=30e3, resolution=100e3),
-             False),
+             dict(thin15, xlength=300e3, ylength=300e3, resolution=200e3)),
+            ('great-circle chunk 25 km thick, 300 km', dict(thin15, zlength=25e3)),
+            ('great-circle chunk 30 km thick, 100 km', dict(thin15, zlength=30e3, resolution=100e3)),
             ('great-circle chunk 300 km wide, 24 km thick, 100 km',
-             dict(thin15, xlength=300e3, ylength=300e3, zlength=24e3, resolution=100e3), False),
+             dict(thin15, xlength=300e3, ylength=300e3, zlength=24e3, resolution=100e3)),
             ('great-circle chunk 35 km wide, 15 km thick, 200 km',
-             dict(thin15, xlength=35e3, ylength=35e3, resolution=200e3), False)):
+             dict(thin15, xlength=35e3, ylength=35e3, resolution=200e3))):
         cfg = case(mesh=dict(more, **mmg))
         r = run(tmp / 'coarse', 'coarsemmg', cfg, exe3d)
         what += ', mesh.use_mmg_init'
-        if bad:
-            expect('coarse arcs, %s: stopped' % what,
-                   r.returncode == 42 and 'mesh.use_mmg_init left' in r.stdout,
-                   'exit %d' % r.returncode)
-            continue
         if not ran('coarse arcs, %s' % what, r):
             continue
         ri, height = ro - more['zlength'], more['zlength'] / math.ceil(more['zlength'] /
@@ -2401,6 +2421,44 @@ def check_coarse_arcs(tmp):
                    'collapsed' % what, out == 0 and flat.min() >= 1e-6 and dt > 1,
                    '%d of %d element centres outside; smallest |6V| / L^3 %.3g; first dt %.3g s'
                    % (out, len(r), flat.min(), dt))
+
+
+def check_wide_chunk(tmp):
+    ro, thickness = 1e6, 150e3
+    half = math.radians(89.5)
+    c, s = math.cos(half), math.sin(half)
+    # Centre (1, 0, 0), local east (0, 1, 0), and north (0, 0, 1).
+    planes = np.array([[-s, -c, 0], [-s, c, 0], [-s, 0, -c], [-s, 0, c]])
+    mesh = dict(CHUNK, outer_radius=ro, zlength=thickness, xlength=2*ro*half,
+                ylength=2*ro*half, chunk_center_lat=0, chunk_center_lon=0, chunk_azimuth=0,
+                resolution=125e3, min_quality=0.99, remeshing_option=13)
+    bc = {'vbc_z1': 1, 'vbc_val_z1': 0, 'vbc_z0': 1, 'vbc_val_z0': 0}
+    for init in ('no', 'yes'):
+        name = 'wide-' + init
+        what = '179 by 179 degree chunk, use_mmg_init = ' + init
+        cfg = case(mesh=dict(mesh, use_mmg_init=init), bc=bc,
+                   control={'has_moving_mesh': 'yes', 'fixed_dt': 1},
+                   sim={'has_output_during_remeshing': 'yes'})
+        r = run(tmp / name, name, cfg, exe3d)
+        if not ran(what, r):
+            continue
+        d = Dynearthsol(str(tmp / name / name))
+        frames = after_remesh(d)
+        folded, outside, wall, sphere = 0, 0, 0.0, 0.0
+        for fr in (0, *frames):
+            x = d.read_field(fr, 'coordinate')
+            conn = d.read_field(fr, 'connectivity')
+            p = x[conn]
+            folded += np.count_nonzero(np.linalg.det(p[:, 1:] - p[:, :1]) <= 0)
+            flags = d.read_field(fr, 'bcflag').astype(int)
+            _, out, _ = shell_misfit(x, conn, flags, ro, ro - thickness)
+            outside += out
+            wall = max(wall, (x @ planes.T).max())
+            sphere = max(sphere, *off_spheres(d, fr, ro, thickness))
+        expect(what + ': the mesh stays inside its walls and spheres through remeshing',
+               bool(frames) and folded == outside == 0 and wall < 1e-6 and sphere < 1e-6,
+               '%d remeshes, %d folded, %d centres outside the shell, excess wall %.3g m, '
+               'sphere error %.3g m' % (len(frames), folded, outside, wall, sphere))
 
 
 def check_sector_diffusion(tmp):
@@ -2492,6 +2550,7 @@ try:
         check_chunk13(tmp)
         check_chunk_walls(tmp)
         check_chunk_diffusion(tmp)
+        check_wide_chunk(tmp)
         check_shell(tmp)
 finally:
     if not a.keep:

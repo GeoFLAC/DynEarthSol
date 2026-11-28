@@ -262,9 +262,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Set <= 0 to disable the cap (Triangle default: unlimited).")
         // for 3D only
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
-         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), for 3D only")
+         "TetGen minimum dihedral angle of the initial mesh (degrees), for 3D only")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
-         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only")
+         "TetGen maximum circumradius to shortest edge ratio of the initial mesh, for 3D only")
 
         // for meshing_option = 2 only
         /* read the value as string, then parse as two numbers later */
@@ -439,12 +439,12 @@ static void declare_parameters(opt::Registry &cfg,
          "walls. MMG3D does not bound its top-surface edge swaps between pinned nodes by this "
          "distance.\n")
         ("mesh.mmg_init_coarsening_factor", opt::value<double>(&p.mesh.mmg_init_coarsening_factor)->default_value(10.0),
-         "Coarsening factor for the two-stage TetGen+MMG init mesh. TetGen creates a mesh "
-         "with element volumes scaled by factor^NDIMS; MMG then refines to target resolution. "
-         "Higher values = smaller coarse mesh = faster TetGen but more MMG work. Default: 10.")
+         "Coarsening factor for the initial mesh before MMG adaptation. Triangle and TetGen "
+         "scale element size by factor^NDIMS. A great-circle chunk increases its initial edge "
+         "length by the factor, subject to the shell's geometry. Default: 10.")
         ("mesh.use_mmg_init", opt::value<bool>(&p.mesh.use_mmg_init)->default_value(false),
-         "Use two-stage TetGen+MMG initialization? "
-         "Set to yes for metric-aware refinement; no (default) uses plain triangle/tetgen init "
+         "Adapt the initial mesh with MMG? "
+         "Set to yes for metric-aware refinement; no (default) uses the generated mesh "
          "(MMG still refines its restored walls under remeshing_option 13 and, on a moving mesh, "
          "its weak zone: see mmg_remesh_size_recovery_ratio). Under "
          "mattype_option 0, which reads the regional attributes as mattypes, a boundary between "

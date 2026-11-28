@@ -243,11 +243,23 @@ struct SectorLines {
 // remeshing_option 13 in a great-circle chunk: put the nodes of side wall t (flag BOUNDN0 << t)
 // onto its plane through the sphere's centre, of outward unit normal wall[t]; a node on two walls
 // onto their common radial line; and a wall node also on the bottom onto the bottom sphere of
-// radius bottom_radius, along its radius (which keeps it on the planes). Then mark each node past,
-// or within min_dist of, a wall it is not on, as flatten_x0 marks them.
+// radius bottom_radius, along its radius (which keeps it on the planes). Trim the material
+// cut by each restored wall, keeping the merge band within the distance the wall moved.
 void flatten_chunk_walls(const uint_vec &old_bcflag, double *qcoord, const double (*wall)[NDIMS],
-                         double bottom_radius, int_vec &points_to_delete, double min_dist)
+                         double bottom_radius, double outer_radius, int_vec &points_to_delete,
+                         double min_dist)
 {
+    const double rounding = 8 * std::numeric_limits<double>::epsilon() * outer_radius;
+    double trim[NSIDEWALL] = {};
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        const double *p = qcoord + i*NDIMS;
+        for (int t=0; t<NSIDEWALL; ++t)
+            if (old_bcflag[i] & (BOUNDN0 << t)) {
+                const double *m = wall[t];
+                trim[t] = std::max(trim[t], m[0]*p[0] + m[1]*p[1] + m[2]*p[2]);
+            }
+    }
+    for (double &x : trim) x = std::min(min_dist, x);
     for (std::size_t i=0; i<old_bcflag.size(); ++i) {
         double *p = qcoord + i*NDIMS;
         int on[NSIDEWALL], non = 0;
@@ -268,7 +280,8 @@ void flatten_chunk_walls(const uint_vec &old_bcflag, double *qcoord, const doubl
         if (non > 0 && (old_bcflag[i] & BOUNDZ0)) put_at_radius(bottom_radius, p);
         for (int t=0; t<NSIDEWALL; ++t) {
             const double *m = wall[t];
-            if (!(old_bcflag[i] & (BOUNDN0 << t)) && m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > -min_dist) {
+            if (!(old_bcflag[i] & (BOUNDN0 << t)) &&
+                m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > rounding - trim[t]) {
                 points_to_delete.push_back(i);
                 break;
             }
@@ -1300,18 +1313,6 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
     return (*var.init_elem_size_n)[n] * std::sqrt(vol_ratio);
 #endif
 }
-
-#ifdef THREED
-// The longest MMG target on a sphere of radius r of a 3D spherical shell: the chord that sags by
-// sphere_sag_limit, over mmg_edge_stretch(). None (infinity) where that sag reaches r, as no chord
-// sags past it.
-static double sphere_edge_cap(const Mesh &m, double r)
-{
-    const double sag = sphere_sag_limit(m);
-    if (sag >= r) return HUGE_VAL;
-    return 2 * std::sqrt(2 * r * sag - sag * sag) / mmg_edge_stretch();
-}
-#endif
 
 void compute_metric_field(const Param &param, const Variables &var, double_vec &metric, double_vec &etmp,
                           double_vec &refined_size,
@@ -3365,7 +3366,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
             chunk_lines.nwall = NSIDEWALL;
             for (int t=0; t<NSIDEWALL; ++t) sector_wall_normal(param.mesh, t, chunk_lines.wall[t]);
             flatten_chunk_walls(old_bcflag, qcoord, chunk_lines.wall, chunk_lines.bottom_radius,
-                                points_to_delete, min_dist);
+                                param.mesh.outer_radius, points_to_delete, min_dist);
             break;
         }
         flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
@@ -4961,7 +4962,17 @@ void restore_side_fields(const Param &param, Variables &var,
         for (int n = 0; n < var.nnode; ++n) {
             if (!node_done[n]) continue;
             ++n_strike;
-            const int m = nearest_patch_node(var, n, NDIMS, inside_old);
+            uint other_walls = (*var.bcflag)[n] & (BOUNDN0 | BOUNDN1 | BOUNDN2 | BOUNDN3);
+            for (int a=0; a<2; ++a)
+                if (band_wall[2*n+a] >= 0)
+                    other_walls &= ~(BOUNDN0 << band_wall[2*n+a]);
+            // At an edge, take the displacement from material on the adjoining wall
+            // when the patch reaches it. An interior donor can carry an unrelated strike shift.
+            int m = nearest_patch_node(var, n, NDIMS, [&](int p) {
+                return inside_old(p) && ((*var.bcflag)[p] & other_walls) == other_walls;
+            });
+            if (m < 0 && other_walls)
+                m = nearest_patch_node(var, n, NDIMS, inside_old);
             double q[NDIMS];
             for (int d = 0; d < NDIMS; ++d)
                 q[d] = (m < 0) ? (*var.coord0)[n][d]
