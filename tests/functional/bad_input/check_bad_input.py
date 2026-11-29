@@ -204,6 +204,51 @@ ACCEPTED = [
 ]
 
 
+# A .poly mesh 3000 km deep, below the 2891 km of the PREM table.
+DEEP_POLY = """\
+4 2 0 0
+0 0 0
+1 0 -3000e3
+2 1000e3 -3000e3
+3 1000e3 0
+4 1
+0 0 1 1
+1 1 2 16
+2 2 3 2
+3 3 0 32
+0
+1
+0 500e3 -1500e3 0 1
+"""
+
+# PREM is read only with gravity and more than one material (input resets
+# ref_pressure_option to 0 for one). The first case checks mesh.zlength at input, the
+# second a mesh imported from DEEP_POLY that is deeper than its mesh.zlength.
+def prem(zlength: str, mesh: str = ""):
+    edits = [replace("gravity = 0", "gravity = 10\nref_pressure_option = 1"),
+             replace("zlength = 1", f"zlength = {zlength}"),
+             replace("resolution = 0.25", "resolution = 1e6" + mesh),
+             replace("num_materials = 1", "num_materials = 2"),
+             replace("rho0 = [1]", "rho0 = [1, 1]"),
+             replace("alpha = [0]", "alpha = [0, 0]"),
+             replace("bulk_modulus = [2.0e8]", "bulk_modulus = [2.0e8, 2.0e8]"),
+             replace("shear_modulus = [2.0e8]", "shear_modulus = [2.0e8, 2.0e8]")]
+    def edit(text: str) -> str:
+        for e in edits:
+            text = e(text)
+        return text
+    return edit
+
+
+PREM_REJECTED = [
+    ("mesh.zlength deeper than the PREM table",
+     prem("3000e3"), "but mesh.zlength = 3000000 m"),
+    ("imported mesh deeper than the PREM table and than mesh.zlength",
+     prem("2800e3", "\nmeshing_option = 91\npoly_filename = deep.poly"),
+     "but the mesh reaches 3000000 m"),
+]
+
+
 def run(exe: Path, cfg_text: str, workdir: Path, filename: str = "case.cfg"):
     cfg = workdir / filename
     cfg.write_text(cfg_text)
@@ -235,6 +280,14 @@ def main() -> int:
             check(f"rejects: {name}", result.returncode == code and text in result.stdout,
                   f"want exit {code} and {text!r}, got exit {result.returncode}: {tail}")
 
+    for name, edit, text in PREM_REJECTED:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            (Path(tmp) / "deep.poly").write_text(DEEP_POLY)
+            result = run(exe, edit(base), Path(tmp))
+            tail = result.stdout.strip().splitlines()[-4:]
+            check(f"rejects: {name}", result.returncode == EXIT_CONFIG_VALUE and text in result.stdout,
+                  f"want exit {EXIT_CONFIG_VALUE} and {text!r}, got exit {result.returncode}: {tail}")
+
     with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
         missing = subprocess.run([str(exe), str(Path(tmp) / "nosuch.cfg")], cwd=tmp,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -261,7 +314,7 @@ def main() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(f"\nall {len(REJECTED) + 2 + len(ACCEPTED)} cases behave as required")
+    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED)} cases behave as required")
     return 0
 
 

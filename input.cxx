@@ -482,7 +482,7 @@ static void declare_parameters(opt::Registry &cfg,
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
          "1: computing reference pressure from the PREM model.\n"
          "2: computing reference pressure from the PREM model, modified for continent.\n"
-         "Options 1 and 2 need mesh.zlength <= 2891 km, the depth of the last row of the PREM table.\n"
+         "Options 1 and 2 need mesh.zlength, and the depth of the mesh, <= 2891 km, the depth of the last row of the PREM table.\n"
          "Any other value is rejected at startup.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
          "If use Nodal Mixed Discretization For Stress")
