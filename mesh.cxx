@@ -2673,8 +2673,6 @@ static void new_mesh_great_circle_chunk(const Param &param, Variables &var)
 // mesh.geometry_option 1, meshing_option 1 (3D): TetGen fills a chunk bounded by a longitude x
 // latitude x radius grid, nodes about mesh.resolution apart along its widest parallel: spheres
 // BOUNDZ1 and BOUNDZ0, longitude walls n0 and n1, latitude walls (cones) BOUNDY0 and BOUNDY1.
-// With mesh.chunk_option 1 the grid is in angles a, b along the axes x, y at its centre c
-// (points c + tan(a) x + tan(b) y), walls n0 to n3.
 static void new_mesh_spherical(const Param& param, Variables& var)
 {
     const Mesh &m = param.mesh;

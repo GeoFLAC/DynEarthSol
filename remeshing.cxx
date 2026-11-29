@@ -5595,6 +5595,19 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // before the plstrain_remesh snapshot below (see restore_side_fields)
     restore_side_fields(param, var, side_inflow, rs.node_outside);
 
+    if (param.control.has_thermal_diffusion) {
+        // The new surface nodes take the Dirichlet value after the field remap.
+        const int ntop = static_cast<int>(var.bnodes[iboundz1]->size());
+        const double surface_temperature = param.bc.surface_temperature;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(ntop, surface_temperature)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(ntop, surface_temperature)
+        for (int i=0; i<ntop; ++i)
+            (*var.temperature)[(*var.bnodes[iboundz1])[i]] = surface_temperature;
+    }
+
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
 

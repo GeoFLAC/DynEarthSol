@@ -664,6 +664,19 @@ bool held_wall_basis(const Variables &var, uint flag, const int *meets, const bo
     return true;
 }
 
+// The unit vectors of the Cartesian components held at a node.
+#pragma acc routine seq
+int coordinate_basis(int axes, double basis[NDIMS][NDIMS])
+{
+    int k = 0;
+    for (int d=0; d<NDIMS; ++d) {
+        if (!(axes & (1 << d))) continue;
+        for (int e=0; e<NDIMS; ++e) basis[k][e] = (e == d);
+        ++k;
+    }
+    return k;
+}
+
 // Sets v.n of n boundary ib (over the horizontal components, for 11) to target by the
 // smallest change that keeps the global components in axes and, before ib at the node, the
 // normals (horizontal normals, for 11) of the n boundaries; nothing where n lies in what they
@@ -676,12 +689,7 @@ void set_normal_outside(const Variables &var, int ib, uint flag, int axes, const
     if (horizontal[ib]) axes |= 1 << (NDIMS-1);
     // An orthonormal basis of what is kept, the axes first.
     double basis[NDIMS][NDIMS], left;
-    int k = 0;
-    for (int d=0; d<NDIMS; ++d) {
-        if (!(axes & (1 << d))) continue;
-        for (int e=0; e<NDIMS; ++e) basis[k][e] = (e == d);
-        ++k;
-    }
+    int k = coordinate_basis(axes, basis);
     for (int ic=iboundn0; ic<ib && k<NDIMS; ++ic) {
         if (!(flag & (1U << ic)) || meets[ic] == MEETS_FREE) continue;
         double r[NDIMS];
@@ -1358,44 +1366,59 @@ uint walls_moving_nodes(const Param &param, const Variables &var)
     return walls;
 }
 
-// Remove the force along the held normal of an n boundary holding only that, and along the radius
-// of a sphere holding its radial velocity (radial_normal): it is their reaction, and apply_damping,
-// per Cartesian component, would let it damp the motion along an oblique boundary. Boundaries
-// holding every component or a horizontal normal (11, 13) keep it, as all do under damping
-// options 0 and 2, which do not damp per component.
+// At a node with a held oblique or radial normal, remove the reaction in every held direction
+// together. Componentwise damping would otherwise turn it into a force along the free edge.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
     const int option = param.control.damping_option;
     if (option == 0 || option == 2) return;
-    uint holds = 0;
-    for (int ib=iboundn0; ib<=iboundn3; ++ib) {
-        const SideBC &s = param.bc.side[ib];
-        bool moves = false;
-        for (int d=1; d<NDIMS; ++d) moves = moves || s.type[d] != 'v';
-        if (s.type[0] == 'v' && moves && !s.horizontal_normal) holds |= 1U << ib;
-    }
-    for (int ib=iboundz0; ib<=iboundz1; ++ib) {
-        if (radial_normal(param, ib) && var.time <= param.bc.side[ib].release_time)
-            holds |= 1U << ib;
-    }
-    if (!holds) return;
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force) firstprivate(holds)
+    uint normals = 0, horizontal = 0, radial = 0;
+    uint axis_sides[NDIMS] = {};
+    for (int ib=0; ib<nbdrytypes; ++ib) {
+#ifndef THREED
+        if (ib == iboundy0 || ib == iboundy1) continue;
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(holds)
+        const SideBC &s = param.bc.side[ib];
+        if (var.time > s.release_time) continue;
+        const uint side = 1U << ib;
+        if (radial_normal(param, ib)) {
+            radial |= side;
+        } else if (ib < iboundn0) {
+            for (int d=0; d<NDIMS; ++d)
+                if (s.type[d] == 'v') axis_sides[frame_axis(ib, d)] |= side;
+        } else if (normal_only(s)) {
+            normals |= side;
+            if (s.horizontal_normal) horizontal |= side;
+        } else if (s.type[0] == 'v') {
+            for (int d=0; d<NDIMS; ++d) axis_sides[d] |= side;
+        }
+    }
+    const uint oblique = (normals & ~horizontal) | radial;
+    if (!oblique) return;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, force, axis_sides) \
+        firstprivate(normals, horizontal, radial, oblique)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(normals, horizontal, radial, oblique) copyin(axis_sides[0:NDIMS])
     for (int i=0; i<var.nnode; ++i) {
-        const uint flag = (*var.bcflag)[i] & holds;
-        if (!flag) continue;
-        const bool intersection = (flag & (flag - 1)) != 0;
+        const uint flag = (*var.bcflag)[i];
+        if (!(flag & oblique)) continue;
+        int axes = 0;
+        for (int d=0; d<NDIMS; ++d)
+            if (flag & axis_sides[d]) axes |= 1 << d;
+        const uint directions = flag & (normals | radial);
+        const bool intersection = axes || (directions & (directions - 1));
         double basis[NDIMS][NDIMS];
-        int k = 0;
+        int k = coordinate_basis(axes, basis);
         ArrayAccessor f = force[i];
         for (int ib=iboundn0; ib<=iboundn3 && k<NDIMS; ++ib) {
-            if (!(flag & (1U << ib))) continue;
+            const uint side = 1U << ib;
+            if (!(flag & normals & side)) continue;
             ConstArrayAccessor n = (*var.bnormals)[ib];
             if (intersection) {
                 double r[NDIMS];
-                normal_part(n, false, r);
+                normal_part(n, (horizontal & side) != 0, r);
                 add_to_basis(basis, k, r, SAME_WALL_SIN2);
             } else {
                 double fn = 0;
@@ -1403,7 +1426,7 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
                 for (int d=0; d<NDIMS; ++d) f[d] -= fn * n[d];
             }
         }
-        if ((flag & (BOUNDZ0 | BOUNDZ1)) && k<NDIMS) {
+        if ((flag & radial) && k<NDIMS) {
             ConstArrayAccessor x = (*var.coord)[i];
             if (intersection) {
                 double r[NDIMS];
@@ -1418,7 +1441,6 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
                 for (int d=0; d<NDIMS; ++d) f[d] -= fx * x[d] / r2;
             }
         }
-        // Use the common normal subspace at a corner so no projection restores a reaction.
         for (int j=0; j<k; ++j) set_normal_component(ConstArrayAccessor(basis[j], 1), f, 0.0);
     }
     #pragma acc wait

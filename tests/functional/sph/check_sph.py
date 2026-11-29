@@ -2518,11 +2518,12 @@ def check_sector_diffusion(tmp):
                           True, radius)
 
 def check_remesh_pressure(tmp):
-    """Compare the pressure transferred by a remesh with one attenuated relief mode."""
+    """Remesh relief with an attenuated pressure mode and a prescribed surface temperature."""
     h5py = h5py_or_skip('remesh reference pressure')
     if h5py is None:
         return
     radius, thickness, amplitude, rho_g = 1e6, 150e3, 2e3, 33000
+    ts, tb = 400, 1400
     for start, span in ((-20, 40), (55, 40), (0, 360), (47, 360)):
         what = 'remesh pressure, %d-degree span from %d' % (span, start)
         folder = tmp / ('pressure-%d-%d' % (span, start))
@@ -2545,7 +2546,8 @@ def check_remesh_pressure(tmp):
                          'mmg_remesh_pin_surface': 'no'},
                    sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
                         'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
-                   control={'gravity': 10, 'fixed_dt': 1e-3},
+                   control={'gravity': 10, 'fixed_dt': 1e-3, 'has_thermal_diffusion': 'yes'},
+                   bc={'surface_temperature': ts, 'mantle_temperature': tb},
                    mat={'rheology_type': 'elastic'})
         if not ran(what + ' seed', run(folder, 'seed', cfg)):
             continue
@@ -2558,6 +2560,8 @@ def check_remesh_pressure(tmp):
             x *= (1 + (r - (radius - thickness)) / thickness * relief(x) / r)[:, None]
             for name in ('coordinate', 'coord0'):
                 set_nodal(f, name, x)
+            t = ts + (tb - ts) * (radius - r) / thickness
+            f['temperature'][:] = t.reshape(f['temperature'].shape)
             stress = np.zeros_like(f['stress'][:])
             stress[:, :2] = -pressure(x[f['connectivity'][:]].mean(axis=1))[:, None]
             f['stress'][:] = stress
@@ -2571,6 +2575,13 @@ def check_remesh_pressure(tmp):
         expect(what + ' exercises a remesh', bool(frames))
         if not frames:
             continue
+        off = []
+        for frame in frames:
+            top = (d.read_field(frame, 'bcflag').astype(int).ravel() & 32) != 0
+            t = d.read_field(frame, 'temperature').ravel()
+            off.append(np.abs(t[top] - ts).max() if top.any() else np.inf)
+        expect(what + ' keeps the prescribed surface temperature', max(off) == 0,
+               'largest deviation %.3g K' % max(off))
         fr = frames[-1]
         x = d.read_field(fr, 'coordinate')
         centres = x[d.read_field(fr, 'connectivity')].mean(axis=1)

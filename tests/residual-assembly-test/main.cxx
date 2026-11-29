@@ -303,6 +303,45 @@ static void test_damping() {
     delete m;
 }
 
+#ifdef THREED
+static void test_corner_damping() {
+    std::printf("[damping at intersecting walls]\n");
+    Fixture* m = new Fixture();
+    m->var.nnode = 1;
+    m->var.time = 0;
+    m->var.bcflag = new uint_vec(1, BOUNDX1 | BOUNDN0);
+    m->var.bnormals = new array_t(nbdrytypes);
+    m->var.vel = &m->vel;
+    m->vel.resize(1);
+    m->force.resize(1);
+    m->param.bc.vbc_x1 = 1;
+    m->param.bc.vbc_n0 = 1;
+    convert_bc_codes(m->param);
+    m->param.control.damping_option = 1;
+    m->param.control.damping_factor = 0.5;
+
+    const double tangent[NDIMS] = {0, 0.8, -0.6};
+    const double n[NDIMS] = {1, 0.6, 0.8};
+    for (int d=0; d<NDIMS; ++d) {
+        (*m->var.bnormals)[iboundn0][d] = n[d] / std::sqrt(2.0);
+        m->vel[0][d] = tangent[d];
+    }
+    for (double along_edge : {0., 2.}) {
+        for (int d=0; d<NDIMS; ++d)
+            m->force[0][d] = (d == 0) + (*m->var.bnormals)[iboundn0][d] + along_edge * tangent[d];
+        remove_slant_wall_normal_force(m->param, m->var, m->force);
+        apply_damping(m->param, m->var, m->force);
+        #pragma acc wait
+        double projected = 0;
+        for (int d=0; d<NDIMS; ++d) projected += m->force[0][d] * tangent[d];
+        check("free-edge force after damping", projected, 0.5 * along_edge);
+    }
+    delete m->var.bnormals;
+    delete m->var.bcflag;
+    delete m;
+}
+#endif
+
 static void test_body_force() {
     std::printf("[body force]\n");
     Fixture* m = new Fixture();
@@ -1749,6 +1788,9 @@ int main(int argc, char** argv) {
     test_cancellation();
     test_traction();
     test_damping();
+#ifdef THREED
+    test_corner_damping();
+#endif
     test_body_force();
     std::printf("\n%d passed, %d failed\n", npass, nfail);
     return nfail == 0 ? 0 : 1;
