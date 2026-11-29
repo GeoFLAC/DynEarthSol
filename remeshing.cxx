@@ -4774,13 +4774,12 @@ struct OldMesh {
 
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
+    ScopedTimer timer(var.func_time.remesh_time);
 #ifdef USEMPI
     // The time of the whole op, the gather to rank zero and the repartitioning
     // included, replaces what the remesh on rank zero's mesh inside it adds.
-    const int64_t start = get_nanoseconds();
-    const int64_t before = var.func_time.remesh_time;
     if (var.mpi && var.mpi->dispatch(MpiOp::Remesh, var, bad_quality)) {
-        var.func_time.remesh_time = before + (get_nanoseconds() - start);
+        timer.exclusive();
         return;
     }
 #endif
@@ -4788,7 +4787,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #ifdef NPROF
     nvtxRangePush(__FUNCTION__);
 #endif
-    int64_t time_tmp = get_nanoseconds();
     // Where the sources sit in the material, to place them again on the new mesh.
     const SourcePositions sources = source_positions(var);
 
@@ -5189,7 +5187,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     build_serpentinization_grid(param, var);
 
     var.nremesh += 1;
-    var.func_time.remesh_time += get_nanoseconds() - time_tmp;
 #ifdef NPROF
     nvtxRangePop();
 #endif

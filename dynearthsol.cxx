@@ -839,25 +839,26 @@ void update_mesh(const Param& param, Variables& var)
 
     update_coordinate(var, *var.coord);
 
-    // Surface processes are timed whole: under MPI, with the boundary gather below
-    // and the op's own gather to rank zero and redistribution.
-    const int64_t surface_start = get_nanoseconds();
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
     double top_before[NSIDEWALL] = {};
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
-    if (track_tops) {
+    {
+        // Surface processes are timed whole: under MPI, with the boundary gather below
+        // and the op's own gather to rank zero and redistribution.
+        ScopedTimer timer(var.func_time.surface_time);
+        if (track_tops) {
 #ifdef USEMPI
-        if (var.mpi) var.mpi->boundary(var);
+            if (var.mpi) var.mpi->boundary(var);
 #endif
-        for (int t = 0; t < NSIDEWALL; ++t)
-            if (!var.side_profile[t].empty())
-                top_before[t] = side_wall_top_z(var, t);
+            for (int t = 0; t < NSIDEWALL; ++t)
+                if (!var.side_profile[t].empty())
+                    top_before[t] = side_wall_top_z(var, t);
+        }
+        surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
+                      *var.plstrain, *var.volume, \
+                      var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem);
     }
-    surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
-                  *var.plstrain, *var.volume, \
-                  var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem);
-    var.func_time.surface_time += get_nanoseconds() - surface_start;
     ++var.nsurface;
     if (track_tops) {
         for (int t = 0; t < NSIDEWALL; ++t) {
@@ -1347,12 +1348,11 @@ int main(int argc, const char* argv[])
         // holds the grid the run reads.
         if (var.steps % param.mesh.quality_check_step_interval == 0 && uses_serpentinization_grid(param)) {
             // The grid serves the phase changes; timed with them.
-            const int64_t grid_start = get_nanoseconds();
+            ScopedTimer timer(var.func_time.phase_change_time);
 #ifdef USEMPI
             if (var.mpi) var.mpi->collect(var);
 #endif
             build_serpentinization_grid(param, var);
-            var.func_time.phase_change_time += get_nanoseconds() - grid_start;
         }
 
         // elastic stress/strain are objective (frame-indifferent)
