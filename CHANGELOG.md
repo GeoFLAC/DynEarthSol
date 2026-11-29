@@ -340,10 +340,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   (`surface_process_option` 1 and 102), so a high surface diffusivity no
   longer makes the top blow up; at the default diffusivity the bound is far
   above the usual time step.
-- `ic.temperature_option = 90` stops with exit 20 on a file it cannot open and
-  with exit 12, naming the row, node or element, on input it cannot use, where
-  it used to crash, give NaN or pass silently. A clockwise input triangle (2D)
-  now gives a node on its corner that node's own temperature.
 - A restart no longer stops with "boundary 6 is curved" when an oblique (`n`)
   boundary has bent since the start, as code 1 can at its corners: checkpoints
   carry the boundary normals of the starting mesh, and the restart keeps them.
@@ -398,14 +394,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   they never read ([#138]).
 - Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
   a few bytes at every step that finds no basin ([#138]).
-- `ic.temperature_option = 90` assigns each node its own temperature row by exact coordinates,
-  or by a unique match within 1 mm if there is no exact match. It diagnoses missing and
-  ambiguous temperatures. It used to read past its list or shift the temperatures of every
-  later node. A connectivity file whose node numbers are not in `[0, number of nodes)`,
-  such as a 1-based one, is rejected the same way instead of overrunning the heap.
-  So is a row of the temperature or node file that is short of a value, which
-  used to give its node 0 K or the coordinate 0. Blank lines are skipped, including
-  lines of only spaces or tabs and the `\r` of a blank line in a CRLF file ([#138]).
+- `ic.temperature_option = 90` uses each node's exact temperature row when
+  present, or a unique match within 1 mm. It stops with exit 12 and names
+  the row, node or element when temperatures are missing or ambiguous, a row is
+  incomplete, or connectivity indexes outside the node list. It stops with exit
+  20 when it cannot open a file. It skips blank lines even in CRLF files ([#138]).
+  In 2D, a clockwise input triangle now gives each corner its own temperature.
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
