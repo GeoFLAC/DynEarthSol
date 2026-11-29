@@ -96,8 +96,14 @@ void prefetch_managed(void* pointer, std::size_t bytes) {
         cudaGetLastError();
         return;
     }
-    if (info.type == cudaMemoryTypeManaged)
-        mpi_cuda_check(cudaMemPrefetchAsync(pointer, bytes, selected_device, 0));
+    if (info.type != cudaMemoryTypeManaged) return;
+    // CUDA 13 names the destination by a cudaMemLocation and adds a flags argument.
+#if CUDART_VERSION >= 13000
+    const cudaMemLocation device = {cudaMemLocationTypeDevice, selected_device};
+    mpi_cuda_check(cudaMemPrefetchAsync(pointer, bytes, device, 0, 0));
+#else
+    mpi_cuda_check(cudaMemPrefetchAsync(pointer, bytes, selected_device, 0));
+#endif
 }
 #endif
 
@@ -509,7 +515,6 @@ const char* op_name(MpiOp op) {
         OP_NAME(SwapVolume);
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
-        OP_NAME(Hydrous);
         OP_NAME(Collect);
         OP_NAME(Geometry);
         OP_NAME(Boundary);
@@ -527,7 +532,7 @@ const char* op_name(MpiOp op) {
 // Management operations run on root's global mesh, not in compact kernels.
 bool management(MpiOp op) {
     return op == MpiOp::State || op == MpiOp::Remesh || op == MpiOp::Surface || op == MpiOp::PhaseChange ||
-           op == MpiOp::Hydrous || op == MpiOp::Report || op == MpiOp::Collect || op == MpiOp::Geometry ||
+           op == MpiOp::Report || op == MpiOp::Collect || op == MpiOp::Geometry ||
            op == MpiOp::Boundary || op == MpiOp::Sample;
 }
 
@@ -936,7 +941,6 @@ struct MpiSimulation::Impl {
     Fields surface_node_fields(Variables& var) {
         Fields fields;
         fields.add(var.coord);
-        fields.add(var.volume_n);
         return fields;
     }
 
@@ -953,11 +957,10 @@ struct MpiSimulation::Impl {
     // Correct each rank's surface elements for their volume change since the last coordinate update.
     void correct_surface() {
         Variables& var = local;
-        correct_surface_element(var, *var.volume, *var.volume_n, *var.stress, *var.strain, *var.strain_rate,
+        correct_surface_element(var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                 *var.plstrain);
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
             {var.stress->data(), NSTR}, {var.strain->data(), NSTR}, {var.strain_rate->data(), NSTR}});
-        exchange(MpiEntity::Node, {{var.volume_n->data(), 1}});
     }
 
     void boundary() {
@@ -1295,7 +1298,7 @@ struct MpiSimulation::Impl {
             else boundary();
             if (rank == 0)
                 surface_processes(param, *master, *master->coord, *master->stress, *master->strain,
-                                  *master->strain_rate, *master->plstrain, *master->volume, *master->volume_n,
+                                  *master->strain_rate, *master->plstrain, *master->volume,
                                   master->surfinfo, master->markersets, *master->elemmarkers,
                                   *master->markers_in_elem);
             if (whole) distribute(false);
@@ -1320,13 +1323,6 @@ struct MpiSimulation::Impl {
             phase_inputs();
             if (rank == 0) phase_changes(param, *master);
             scatter_elemmarkers();
-            break;
-        case MpiOp::Hydrous:
-            full();
-            if (rank == 0)
-                advect_hydrous_markers(param, *master, arg, *master->markersets[master->hydrous_marker_index],
-                                       *master->hydrous_elemmarkers);
-            distribute(false);
             break;
         case MpiOp::Collect:
             full();

@@ -229,52 +229,42 @@ def main():
     # Exercise optional kernels that the stock examples leave disabled.
     optional = [(name,ndims) for name in ("hydraulic","hydraulic-sources","pt-hydraulic","thermal-off")
                 for ndims in ((2,3) if args.serial3d else (2,))]
-    optional.append(("hydration",2))
     for name,ndims in optional:
-        if name=="hydration":
-            cfg=read_config(ROOT / "examples/subduction.cfg", inline_comment_prefixes=("#",";"))
-            cfg["sim"].update(modelname="result",max_steps="40",max_time_in_yr="1e20",
-                              output_step_interval="10",output_time_interval_in_yr="1e20",
-                              is_outputting_averaged_fields="no")
-            cfg["mesh"]["poly_filename"]=str(ROOT / "examples/poly-subduction.poly")
-            cfg["control"]["has_hydration_processes"]="yes"
-            cfg["mat"]["phase_change_option"]="1"
+        cfg=configure(ndims,False,1000,steps=8,output_interval=2)
+        if name=="thermal-off":
+            cfg["control"]["has_thermal_diffusion"]="no"
         else:
-            cfg=configure(ndims,False,1000,steps=8,output_interval=2)
-            if name=="thermal-off":
-                cfg["control"]["has_thermal_diffusion"]="no"
-            else:
-                cfg["control"]["has_hydraulic_diffusion"]="yes"
-                cfg["mat"]["porosity"]="[0.01]"
-                cfg["mat"]["hydraulic_perm"]="[1e-20]"
-            if name=="hydraulic-sources":
-                # A well screen and a point source inside the mesh, so that they
-                # cross rank boundaries, with timed flux on two faces: everything the
-                # distributed pressure step assembles.
-                x, z = float(cfg["mesh"]["xlength"]), float(cfg["mesh"]["zlength"])
-                y = float(cfg["mesh"].get("ylength", "0"))
-                cfg["mat"].update(hydraulic_perm="[1e-16]")
-                cfg["bc"].update(hbc_x0="3", hbc_val_x0="1e-12", num_hbc_period_x0="2",
-                                 hbc_period_x0_time_in_yr="[0,1e-5]", hbc_period_x0_ratio="[1,2]",
-                                 hbc_z1="3", hbc_val_z1="-1e-12", num_hbc_period_z1="2",
-                                 hbc_period_z1_time_in_yr="[0,1e-5]", hbc_period_z1_ratio="[1,0]")
-                rate = "[-1e-6]" if ndims==2 else "[-1e-3]"
-                cfg["fluid_source"] = dict(
-                    num_wells="1", well_x=f"[{0.37*x}]", well_y=f"[{0.41*y}]",
-                    well_screen_top=f"[{-0.3*z}]", well_screen_bottom=f"[{-0.7*z}]", well_rate=rate,
-                    num_points="1", point_x=f"[{0.63*x}]", point_y=f"[{0.55*y}]",
-                    point_z=f"[{-0.45*z}]", point_rate=rate)
-                if ndims==2:
-                    del cfg["fluid_source"]["point_y"]
-                    del cfg["fluid_source"]["well_y"]
-            if name=="pt-hydraulic":
-                # The physical-step solver must converge, including its
-                # initial equilibrium, so the case starts from the
-                # hydrostatic-equilibrium cfg.
-                cfg = read_config(ROOT / "tests/functional/pt_hydrostatic_equilibrium.cfg",
-                                  inline_comment_prefixes=("#", ";"))
-                cfg["sim"].update(modelname="result", max_steps="8", max_time_in_yr="1e20",
-                                  output_step_interval="2", output_time_interval_in_yr="1e20")
+            cfg["control"]["has_hydraulic_diffusion"]="yes"
+            cfg["mat"]["porosity"]="[0.01]"
+            cfg["mat"]["hydraulic_perm"]="[1e-20]"
+        if name=="hydraulic-sources":
+            # A well screen and a point source inside the mesh, so that they
+            # cross rank boundaries, with timed flux on two faces: everything the
+            # distributed pressure step assembles.
+            x, z = float(cfg["mesh"]["xlength"]), float(cfg["mesh"]["zlength"])
+            y = float(cfg["mesh"].get("ylength", "0"))
+            cfg["mat"].update(hydraulic_perm="[1e-16]")
+            cfg["bc"].update(hbc_x0="3", hbc_val_x0="1e-12", num_hbc_period_x0="2",
+                             hbc_period_x0_time_in_yr="[0,1e-5]", hbc_period_x0_ratio="[1,2]",
+                             hbc_z1="3", hbc_val_z1="-1e-12", num_hbc_period_z1="2",
+                             hbc_period_z1_time_in_yr="[0,1e-5]", hbc_period_z1_ratio="[1,0]")
+            rate = "[-1e-6]" if ndims==2 else "[-1e-3]"
+            cfg["fluid_source"] = dict(
+                num_wells="1", well_x=f"[{0.37*x}]", well_y=f"[{0.41*y}]",
+                well_screen_top=f"[{-0.3*z}]", well_screen_bottom=f"[{-0.7*z}]", well_rate=rate,
+                num_points="1", point_x=f"[{0.63*x}]", point_y=f"[{0.55*y}]",
+                point_z=f"[{-0.45*z}]", point_rate=rate)
+            if ndims==2:
+                del cfg["fluid_source"]["point_y"]
+                del cfg["fluid_source"]["well_y"]
+        if name=="pt-hydraulic":
+            # The physical-step solver must converge, including its
+            # initial equilibrium, so the case starts from the
+            # hydrostatic-equilibrium cfg.
+            cfg = read_config(ROOT / "tests/functional/pt_hydrostatic_equilibrium.cfg",
+                              inline_comment_prefixes=("#", ";"))
+            cfg["sim"].update(modelname="result", max_steps="8", max_time_in_yr="1e20",
+                              output_step_interval="2", output_time_interval_in_yr="1e20")
         label=f"optional-{name}-{ndims}d"
         reference,_=run(label+"-parent",cfg,executables["serial" if ndims==2 else "serial3d"])
         current,timing=run(label+"-mpi2",cfg,executables["mpi" if ndims==2 else "mpi3d"],2)
@@ -310,7 +300,7 @@ def main():
     (work / "box.poly").write_text("4 2 0 0\n0 0 0\n1 0 -100\n2 1200 -100\n3 1200 0\n"
                                    "4 1\n0 0 1 1\n1 1 2 16\n2 2 3 2\n3 3 0 32\n0\n"
                                    "1\n0 600 -50 0 0\n")
-    cfg["mesh"].update(meshing_option="90", poly_filename=str(work / "box.poly"))
+    cfg["mesh"].update(meshing_option="90", meshing_elem_shape="0", poly_filename=str(work / "box.poly"))
     cfg["control"]["has_moving_mesh"] = "no"
     cfg["fluid_source"] = dict(num_points="2", point_x="[-25, 1225]",
                                point_z="[-43, -57]", point_rate="[1e-6, -1e-6]")
