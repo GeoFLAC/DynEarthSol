@@ -28,9 +28,7 @@ std::vector<std::string> fault_names;   // their names, for the distance to each
 // A 2D model's cross section: DES x maps to the world's map point cs_origin + x * cs_dir (a
 // spherical world's in radians).
 double cs_origin[2] = {0, 0}, cs_dir[2] = {1, 0};
-// The world's coordinate system: spherical, and its radius (GWB's default, unless it gives one).
 bool world_spherical = false;
-double world_radius = 6371e3;
 
 // GWB reports a bad world file or query by throwing; turn that into a config error.
 [[noreturn]] void gwb_failed(const Param &param, const char *what)
@@ -57,14 +55,6 @@ void read_world_file(const Param &param)
     fault_names.clear();
     if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("features") || !doc["features"].IsArray())
         return;   // GWB read the file, so this cannot happen; without a features array there is no fault
-    world_spherical = false;
-    if (doc.HasMember("coordinate system") && doc["coordinate system"].IsObject()) {
-        const auto &cs = doc["coordinate system"];
-        world_spherical = cs.HasMember("model") && cs["model"].IsString() &&
-                          std::string(cs["model"].GetString()) == "spherical";
-        if (cs.HasMember("radius") && cs["radius"].IsNumber())
-            world_radius = cs["radius"].GetDouble();
-    }
     if (doc.HasMember("cross section")) {   // GWB checked it: two points of two numbers
         const auto &cs = doc["cross section"];
         const double dx = cs[1][0].GetDouble() - cs[0][0].GetDouble();
@@ -165,14 +155,18 @@ void gwb_build(const Param &param)
     }
     catch (const std::exception &e) { gwb_failed(param, e.what()); }
     catch (...) { gwb_failed(param, "unknown error while reading the world"); }
-    read_world_file(param);
+    const auto& cs = static_cast<const WorldBuilder::World *>(world)->parameters.coordinate_system;
+    world_spherical = cs->natural_coordinate_system() == WorldBuilder::CoordinateSystem::spherical;
     if (world_spherical && param.mesh.geometry_option == 0)
         gwb_failed(param, "a spherical world needs mesh.geometry_option 1.");
-    if (world_spherical && world_radius != param.mesh.outer_radius) {
-        std::cerr << "Error: the radius of the Geodynamic World Builder world '"
-                  << param.ic.gwb_filename << "', " << world_radius
-                  << " m, is not mesh.outer_radius, " << param.mesh.outer_radius << " m.\n";
-        die(EXIT_CONFIG_VALUE);
+    if (world_spherical) {
+        const double world_radius = cs->max_model_depth();
+        if (world_radius != param.mesh.outer_radius) {
+            std::cerr << "Error: the radius of the Geodynamic World Builder world '"
+                      << param.ic.gwb_filename << "', " << world_radius
+                      << " m, is not mesh.outer_radius, " << param.mesh.outer_radius << " m.\n";
+            die(EXIT_CONFIG_VALUE);
+        }
     }
 #ifdef THREED
     if (!world_spherical && param.mesh.geometry_option == 1)
@@ -188,6 +182,7 @@ void gwb_build(const Param &param)
     }
 #endif
     if (param.ic.weakzone_option != 936) return;
+    read_world_file(param);
     if (fault_tags.empty()) {
         std::cerr << "Error: ic.weakzone_option 936 needs a fault feature in the Geodynamic World "
                      "Builder world '" << param.ic.gwb_filename << "'; it has none.\n";
