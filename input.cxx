@@ -2575,6 +2575,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
         if (!(p.mesh.resolution > 0))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.resolution > 0.");
+        // the generators coarsen their spacing by it for MMG to refine; a restart reads its mesh
+        if (!p.sim.is_restarting && p.mesh.use_mmg_init &&
+            !(p.mesh.mmg_init_coarsening_factor > 0 &&
+              p.mesh.mmg_init_coarsening_factor <= std::numeric_limits<double>::max()))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 with mesh.use_mmg_init needs a finite "
+                "mesh.mmg_init_coarsening_factor > 0.");
         if (!(p.mesh.zlength > 0 && p.mesh.outer_radius > p.mesh.zlength))
             die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.outer_radius > "
                 "mesh.zlength > 0 (mesh.zlength is the shell thickness).");
