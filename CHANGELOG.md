@@ -239,9 +239,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   writes output; the example's `bc` comments now say north and south are
   fixed outlets, as GoSPL reads them ([#104]).
 - **Breaking.** `mmg_hmin_factor` and `mmg_hmax_factor` are retired: MMG takes
-  its size band from `smallest_size` and `largest_size`; [#95] gives the
-  conversion. With `use_mmg_init`, a `.poly` region without a size constraint
-  is no longer refined to `resolution` ([#95]).
+  its size band from `smallest_size` and `largest_size`;
+  `smallest_size = mmg_hmin_factor^NDIMS / mmg_remesh_defensive_tiny_ratio` and
+  `largest_size = mmg_hmax_factor^NDIMS` keep the old band. With
+  `use_mmg_init`, a `.poly` region without a size constraint is no longer
+  refined to `resolution` ([#95]).
 - **Breaking.** `meshing_option = 2` meshes are finer; multiplying
   `largest_size` by 3.46 (2D) or 5.93 (3D) keeps the old initial mesh ([#95]).
 - **Breaking.** Checkpoints written before this change do not restart ([#95]).
@@ -274,6 +276,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 - GPU runs with averaged output (the default) are faster: the averaging no
   longer moves fields off the device every step (3D 7.9 to 1.6 ms/step on an
   RTX A5000) ([#114]).
+- A case-blind search of a run log or a `.manifest` for NaN no longer matches
+  a clean run. The remesh lines no longer name the neighbour-search structure
+  ("nano-kdtree"); the `[runtime][device]` line and the manifest's
+  `runtime.device` section name it once, as `knn=kdtree` or `knn=lbvh`. The
+  manifest's submodule key `nanoflann` is now `knn-kdtree` ([#152]).
+- The g++ and clang builds stop on a variable-length array (`-Werror=vla`)
+  ([#152]).
+- **Breaking.** A config with `mat.min_viscosity` above `mat.max_viscosity`
+  is rejected (exit code 11). Such a run gave every element `max_viscosity`
+  without a message; set both keys to that value to keep it ([#152]).
 
 - **Breaking.** The Docker images no longer set `OMP_NUM_THREADS=8`; OpenMP
   uses every CPU the container has, and `omp N` sets it ([#119]).
@@ -314,9 +326,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Every run bound references to null lookup tables at startup, which UBSan reports
   as undefined behaviour; builds without `nprof` now bind them to an empty table
   they never read ([#138]).
-- Terrigenous deposition (`control.surface_process_option = 102`) no longer reads
-  past its arrays when a basin stays open to the right edge of the model, and no
-  longer leaks a few bytes at every step that finds no basin ([#138]).
+- Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
+  a few bytes at every step that finds no basin ([#138]).
 - `ic.temperature_option = 90` stops with a message naming the node when a node of
   `ic.Nodes_filename` has no temperature, or more than one, in `ic.Temp_filename`
   (within 1 mm). It used to read past its list or shift the temperatures of every
@@ -469,6 +480,21 @@ For a release, the full auto-generated list of merged pull requests is in its
   or dilation weakens: on one thread the 2D accretionary-wedge example runs
   about 6% longer than before with the default and about 13% longer with 1.
   Both give the same result when only cohesion weakens ([#136]).
+- Terrigenous sedimentation no longer reads one element past the surface
+  arrays when a basin found from the left stays below sea level to the right
+  edge of the model. Such a basin now gets "No accommodation space" ([#152]).
+- `2vtk.py -p` and `2vtk-legacy.py -p` give the principal axes of a 2D
+  stress. With a nonzero shear stress, `s1` and `s3` were the mirror image of
+  the axes about x ([#152]).
+- A frame with an empty marker set, such as a hydration run before the first
+  hydrous marker, is written without HDF5 errors, and its empty block is a
+  valid one. The marker blocks are numbered in file order, so the second has
+  the VTK index 2 ([#152]).
+- OpenACC builds by nvc++ 26.5: a pseudo-transient run no longer stops with
+  CUDA error 700, and the GPU MPI build compiles with CUDA 13 ([#152]).
+- A build with the system HDF5 of Fedora or RHEL no longer records `/usr/lib64`
+  as an rpath, so an MPI that ships its own libraries links against them
+  ([#152]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -654,3 +680,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
+[#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
