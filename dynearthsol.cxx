@@ -226,6 +226,15 @@ void init(const Param& param, Variables& var)
 }
 
 
+#ifndef THREED
+static void limit_radial_surface_step(const Param& param, Variables& var)
+{
+    const double limit = radial_surface_dt_limit(param, var);
+    if (limit < std::numeric_limits<double>::max())
+        var.dt = std::min(var.dt, limit * param.control.dt_fraction);
+}
+#endif
+
 void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
     std::cout << "Initializing mesh and field data from checkpoints...\n";
@@ -763,6 +772,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         // The saved interval may have been selected with a different velocity scale.
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
+#ifndef THREED
+    else {
+        // A saved interval must also fit the current radial surface stencil.
+        limit_radial_surface_step(param, var);
+    }
+#endif
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
                  *var.hmass, *var.ymass, *var.tmp_result);
 
@@ -1328,6 +1343,11 @@ int main(int argc, const char* argv[])
 
         if (slow_step)
             var.dt = compute_dt(param, var);
+#ifndef THREED
+        else if (!param.control.use_global_velocity_scaling)
+            // The surface has moved. Refresh its bound before saving the next interval.
+            limit_radial_surface_step(param, var);
+#endif
 
         #pragma acc wait
 

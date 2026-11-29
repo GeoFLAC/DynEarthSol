@@ -67,6 +67,7 @@ inline bool is_closed_domain(const Mesh &mesh)
 // Where x lies along a 2D top surface, which orders it: x[0] in a box; with geometry_option 1,
 // the arc length at mesh.outer_radius from the middle angle mid (radians from +z toward +x) of
 // the sector, positive toward angle_max. A full annulus is cut at angle_min.
+#pragma acc routine seq
 inline double middle_angle(const Param &param)
 {
     return 0.5 * (param.mesh.angle_min + param.mesh.angle_max) * DEG2RAD;
@@ -90,6 +91,15 @@ inline double along_surface(const Param &param, ConstArrayAccessor x)
     return along_surface(top_radius(param), middle_angle(param), c);
 #endif
 }
+
+#ifndef THREED
+// Signed angle from a to b about the origin, positive from +z toward +x.
+#pragma acc routine seq
+inline double radial_edge_angle(ConstArrayAccessor a, ConstArrayAccessor b)
+{
+    return std::atan2(a[1]*b[0] - a[0]*b[1], a[0]*b[0] + a[1]*b[1]);
+}
+#endif
 
 // The sag of a chord between two points angle apart (radians) on a sphere of radius r.
 inline double chord_sag(double r, double angle)

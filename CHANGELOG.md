@@ -332,6 +332,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Surface diffusion in a moving 2D sector uses its boundary edges through
+  angle wrapping and restart. Adaptive timesteps also honor the projected
+  surface diffusion limit, and the depth profile follows the current arc.
 - An n boundary that holds only its normal velocity no longer has its normal
   force damped with the rest: under `control.damping_option` 1, 3 and 4 the
   damping slowed the motion along a wall whose normal is not along an axis.

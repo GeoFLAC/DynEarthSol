@@ -197,6 +197,62 @@ def check_seam(tmp):
            '%d of %d markers differ, %d compacted' % (diff, len(mt[0]), compacted))
 
 
+def check_serpentinization_grid_cut(tmp):
+    """A rotated mesh and its saved wet-crust grid give the same marker conversions."""
+    what = 'serpentinization across the sector angle cut'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    radius, turn = 1e6, np.deg2rad(8)
+    cfg = case(sim={'has_initial_checkpoint': 'yes', 'checkpoint_frame_interval': 1,
+                    'output_step_interval': 10, 'is_outputting_averaged_fields': 'no'},
+               mesh={'outer_radius': radius, 'angle_min': -175, 'angle_max': 175,
+                     'resolution': 40e3, 'vt_size': 0.75, 'quality_check_step_interval': 11},
+               control={'gravity': 10},
+               bc={'vbc_n0': 'ff', 'vbc_val_n0': '[0, 0]', 'vbc_n1': 'ff', 'vbc_val_n1': '[0, 0]'},
+               ic={'mattype_option': 1, 'num_mattype_layers': 3, 'layer_mattypes': '[0, 1, 0]',
+                   'mattype_layer_depths': '[0.36, 0.76]'},
+               mat={'num_materials': 3, 'phase_change_option': 3, 'phase_change_pressure_option': 1,
+                    'mattype_mantle': 0, 'mattype_oceanic_crust': 1, 'mattype_sediment': 1,
+                    'mattype_serpentinite': 2, 'has_eclogitization': 'no', 'has_serpentinization': 'yes',
+                    'serpentinization_thickness': 60e3, 'serpentinization_wet_crust_margin': 4e3})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg)):
+        return
+    if hdf5_frame0(tmp / 'seed', what) is None:
+        return
+    copy_frame0(tmp / 'seed', tmp, 'turned')
+    c, s = np.cos(turn), np.sin(turn)
+    with h5py.File(tmp / 'turned.save.000000.vtkhdf', 'r+') as f:
+        for name in ('coordinate', 'coord0'):
+            set_nodal(f, name, f[name][:] @ [[c, -s], [s, c]])
+    with h5py.File(tmp / 'turned.chkpt.000000.vtkhdf', 'r+') as f:
+        grid = f['vtopo_dbl']
+        # Rotate the cached x origin and all wet-crust x extents together
+        # with the mesh. The layout is (x origin, z origin, cell size, extents).
+        grid[0] += radius * turn
+        grid[3:] += radius * turn
+
+    cfg['sim'].update(max_steps='10', is_restarting='yes', restarting_from_frame='0')
+    materials = {}
+    for name in ('seed', 'turned'):
+        cfg['sim']['restarting_from_modelname'] = name
+        if not ran(what + ' ' + name + ' restart', run(tmp, name + '-restart', cfg)):
+            return
+        d = Dynearthsol(str(tmp / (name + '-restart')))
+        if d.steps[-1] != 10:
+            expect(what + ' reaches the phase change step', False)
+            return
+        m = d.read_markers(d.frames[-1], 'markerset')
+        order = np.argsort(m['markerset.id'])
+        materials[name] = (m['markerset.id'][order], m['markerset.mattype'][order])
+    ids, original = materials['seed']
+    ids_turned, turned = materials['turned']
+    converted = np.count_nonzero(original == 2)
+    diff = np.count_nonzero(original != turned) if np.array_equal(ids, ids_turned) else -1
+    expect(what + ' preserves the converted markers', converted > 0 and diff == 0,
+           '%d converted, %d markers differ' % (converted, diff))
+
+
 def check_weak_zone(tmp):
     """A Gaussian weak zone centred on angle_min of a full annulus, and wider than it, gives each
     element the Gaussian of its nearest periodic image."""
@@ -2732,16 +2788,19 @@ def check_remesh_pressure(tmp):
         return
     radius, thickness, amplitude, rho_g = 1e6, 150e3, 2e3, 33000
     ts, tb = 400, 1400
-    for start, span in ((-20, 40), (55, 40), (0, 360), (47, 360)):
+    for start, span, turn in ((-20, 40, 0), (55, 40, 0), (0, 360, 0), (47, 360, 0),
+                              (-175, 350, 8)):
         what = 'remesh pressure, %d-degree span from %d' % (span, start)
         folder = tmp / ('pressure-%d-%d' % (span, start))
         full = span == 360
-        angle_min, width = np.deg2rad([start, span])
+        angle_min, width = np.deg2rad([start + turn, span])
         k = (2 if full else 1) * np.pi / (radius * width)
 
         def relief(x):
             angle = angle_of(x)
-            phase = angle if full else np.pi * (angle - angle_min) / width
+            mid = angle_min + 0.5 * width
+            offset = np.remainder(angle - mid + np.pi, 2*np.pi) - np.pi
+            phase = angle if full else np.pi * (offset + 0.5 * width) / width
             return amplitude * np.cos(phase)
 
         def pressure(centres):
@@ -2757,6 +2816,9 @@ def check_remesh_pressure(tmp):
                    control={'gravity': 10, 'fixed_dt': 1e-3, 'has_thermal_diffusion': 'yes'},
                    bc={'surface_temperature': ts, 'mantle_temperature': tb},
                    mat={'rheology_type': 'elastic'})
+        if turn:
+            # Free side walls let the mesh turn through the original chart's cut.
+            cfg['bc'].update(vbc_n0='ff', vbc_val_n0='[0, 0]', vbc_n1='ff', vbc_val_n1='[0, 0]')
         if not ran(what + ' seed', run(folder, 'seed', cfg)):
             continue
         save = hdf5_frame0(folder / 'seed', what)
@@ -2764,6 +2826,9 @@ def check_remesh_pressure(tmp):
             return
         with h5py.File(save, 'r+') as f:
             x = f['coordinate'][:]
+            if turn:
+                c, s = np.cos(np.deg2rad(turn)), np.sin(np.deg2rad(turn))
+                x = x @ [[c, -s], [s, c]]
             r = np.linalg.norm(x, axis=1)
             x *= (1 + (r - (radius - thickness)) / thickness * relief(x) / r)[:, None]
             for name in ('coordinate', 'coord0'):
@@ -2797,9 +2862,159 @@ def check_remesh_pressure(tmp):
         if full:
             angle = np.remainder(angle_of(centres) - angle_min + np.pi, 2 * np.pi) - np.pi
             error = error[np.abs(angle) < 0.1]
+        if turn:
+            # The load near the original cut tests the actual arc rather than
+            # averaging the error into the interior of a nearly full annulus.
+            error = error[np.cos(angle_of(centres)) < -np.cos(2 * cfg.getfloat('mesh', 'resolution') / radius)]
         rms = np.sqrt(np.mean(error**2)) if len(error) else np.inf
         expect(what + ' matches the attenuated mode to 0.3% of the relief load',
                rms < 0.003 * rho_g * amplitude, 'RMS %.3g Pa, %d centres' % (rms, len(error)))
+
+
+def radial_diffusion_stencil(x, edges):
+    """Independent edge fluxes, strip widths and row sums for a radial profile."""
+    r = np.linalg.norm(x, axis=1)
+    a, b = edges.T
+    angle = np.diff(np.unwrap(angle_of(x)[edges], axis=1), axis=1).ravel()
+    inverse = 1 / (0.5 * (r[a] + r[b]) * np.abs(angle))
+    flux = (r[b] - r[a]) * inverse
+    net, width, rates = np.zeros((3, len(r)))
+    for nodes, adj, rate in ((a, b, flux), (b, a, -flux)):
+        np.add.at(net, nodes, rate)
+        np.add.at(width, nodes, r[adj] * np.abs(np.sin(angle)))
+        np.add.at(rates, nodes, inverse)
+    return r, net, width, rates
+
+
+def check_sector_diffusion_restart(tmp):
+    """A rotating open sector diffuses over its mesh edges on either side of a restart."""
+    what = 'rotating sector diffusion'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    radius, dt, kappa = 1e6, 1e10, 0.025
+    cfg = case(mesh={'angle_min': -175, 'angle_max': 175, 'resolution': 50e3,
+                     'quality_check_step_interval': 50, 'min_quality': 0},
+               sim={'max_steps': 0, 'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': dt, 'has_moving_mesh': 'yes', 'surface_process_option': 1,
+                        'surface_diffusivity': kappa, 'has_thermal_diffusion': 'no'},
+               bc={'vbc_n0': 'ff', 'vbc_val_n0': '[0, 0]', 'vbc_n1': 'ff',
+                   'vbc_val_n1': '[0, 0]', 'vbc_z0': 0, 'vbc_z1': 0})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    with h5py.File(save, 'r+') as f:
+        top = (f['bcflag'][:].astype(int).ravel() & 32) != 0
+        x = f['coordinate'][:]
+        theta0 = angle_of(x[top])
+        h = 800 * np.exp(-((theta0 - np.deg2rad(170)) / 0.16)**2)
+        x[top] *= (1 + h / radius)[:, None]
+        set_nodal(f, 'coordinate', x)
+        set_nodal(f, 'velocity', np.tan(np.deg2rad(8)) / dt * x[:, [1, 0]] * [1, -1])
+    cfg['sim'].update(max_steps='2', is_restarting='yes', restarting_from_modelname='seed',
+                      restarting_from_frame='0')
+    if not ran(what + ' continuous', run(tmp, 'continuous', cfg)):
+        return
+    with h5py.File(tmp / 'continuous.save.000001.vtkhdf') as f:
+        jumped = np.abs(angle_of(f['coordinate'][:][top]) - theta0) > np.pi
+        expect(what + ' crosses the original angle cut', jumped.any())
+    cfg['sim'].update(restarting_from_modelname='continuous', restarting_from_frame='1')
+    if not ran(what + ' restarted', run(tmp, 'restart', cfg)):
+        return
+    cfg['control']['surface_process_option'] = '0'
+    if not ran(what + ' extracts the pre-diffusion coordinates', run(tmp, 'advection', cfg)):
+        return
+    with h5py.File(tmp / 'continuous.chkpt.000001.vtkhdf') as f:
+        edges = f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0]
+    with h5py.File(tmp / 'advection.save.000002.vtkhdf') as f:
+        x = f['coordinate'][:]
+        conn = f['connectivity'][:]
+        at = f['time_sec'][()]
+    r, net, width, _ = radial_diffusion_stencil(x, edges)
+    expected = r[top] + kappa * dt * net[top] / width[top]
+    positions = []
+    for name in ('continuous', 'restart'):
+        with h5py.File(tmp / ('%s.save.000002.vtkhdf' % name)) as f:
+            valid = np.array_equal(f['connectivity'][:], conn) and np.array_equal(f['time_sec'][()], at)
+            actual = f['coordinate'][:]
+        err = np.max(np.abs(np.linalg.norm(actual[top], axis=1) - expected))
+        expect(what + ' ' + name + ' agrees with the boundary edge fluxes',
+               valid and err < 5e-9, 'maximum radial error %.3g m' % err)
+        positions.append(actual)
+    expect(what + ' preserves the restarted trajectory', np.array_equal(positions[0], positions[1]))
+
+
+def check_steep_sector_diffusion(tmp):
+    """The projected surface stencil limits the adaptive step of a steep slope."""
+    what = 'steep sector diffusion'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    radius, thickness, kappa = 1e6, 70e3, 40
+    theta = np.array([-.2, -.15, -.1, -.05, 0, 250 / radius, .05, .1, .15, .2])
+    rays = np.c_[np.sin(theta), np.cos(theta)]
+    rtop = radius + 20e3 * (theta > 0)
+    points = np.vstack((rtop[:, None] * rays, (radius - thickness) * rays[[-1, 0]]))
+    flags = [32] * (len(rays) - 1) + [128, 16, 64]
+    tmp.mkdir(parents=True)
+    poly = tmp / 'slope.poly'
+    bounds = [((i, (i + 1) % len(points)), flag) for i, flag in enumerate(flags)]
+    write_poly(poly, points, bounds, (0, radius - thickness / 2))
+    cfg = case(mesh={'meshing_option': 90, 'poly_filename': poly, 'zlength': thickness,
+                     'angle_min': np.degrees(theta[0]), 'angle_max': np.degrees(theta[-1]),
+                     'resolution': 10e3, 'quality_check_step_interval': 50, 'min_quality': 0},
+               sim={'max_steps': 2, 'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 0, 'has_moving_mesh': 'yes', 'surface_process_option': 1,
+                        'surface_diffusivity': kappa, 'has_thermal_diffusion': 'no'})
+    if not ran(what + ' starts from a poly', run(tmp, 'slope', cfg)):
+        return
+    save = hdf5_frame0(tmp / 'slope', what)
+    if save is None:
+        return
+    checkpoint = tmp / 'slope.chkpt.000000.vtkhdf'
+    with h5py.File(checkpoint) as f:
+        edges = f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0]
+    with h5py.File(save) as f:
+        x = f['coordinate'][:]
+        top = (f['bcflag'][:].astype(int).ravel() & 32) != 0
+    r, net, width, rates = radial_diffusion_stencil(x, edges)
+    with h5py.File(tmp / 'slope.save.000001.vtkhdf') as f:
+        end = f['coordinate'][:]
+        dt = np.asarray(f['time_sec']).item()
+    expected = r[top] + (kappa * dt) * net[top] / width[top]
+    lam = np.max(dt * kappa * rates[top] / width[top])
+    last = np.linalg.norm(end[top], axis=1)
+    within = last.min() >= r[top].min() - 5e-9 and last.max() <= r[top].max() + 5e-9
+    expect(what + ' stays within the initial relief', within and 0 < lam <= 1 + 1e-12,
+           'largest weight %.9g; elevation %.3g..%.3g m' % (lam, last.min()-radius, last.max()-radius))
+    expect(what + ' agrees with the boundary edge fluxes', np.max(np.abs(last - expected)) < 5e-9)
+
+    _, _, width, rates = radial_diffusion_stencil(end, edges)
+    dt_next = np.min(width[top] / (kappa * rates[top]))
+    with h5py.File(tmp / 'slope.save.000002.vtkhdf') as f:
+        final_time = np.asarray(f['time_sec']).item()
+        final_coord = f['coordinate'][:]
+    expect(what + ' refreshes the bound between regular timestep updates',
+           dt_next < dt and np.isclose(final_time - dt, dt_next, rtol=1e-12, atol=0),
+           'next interval %.9g s, edge limit %.9g s' % (final_time - dt, dt_next))
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='slope', restarting_from_frame='1')
+    if ran(what + ' resumes from the changed slope', run(tmp, 'continued', cfg)):
+        with h5py.File(tmp / 'continued.save.000002.vtkhdf') as f:
+            expect(what + ' preserves the interval and mesh on continuation',
+                   np.asarray(f['time_sec']).item() == final_time and
+                   np.array_equal(f['coordinate'][:], final_coord))
+
+    with h5py.File(checkpoint, 'r+') as f:
+        f['dt'][...] = 5 * dt
+    cfg['sim'].update(max_steps='1', restarting_from_frame='0')
+    if ran(what + ' restarts with a saved oversized step', run(tmp, 'restart', cfg)):
+        with h5py.File(tmp / 'restart.save.000001.vtkhdf') as f:
+            expect(what + ' caps the saved step at the same physical time',
+                   np.asarray(f['time_sec']).item() == dt and np.array_equal(f['coordinate'][:], end))
 
 
 def check_remesh_traction(tmp):
@@ -2949,6 +3164,7 @@ tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-ch
 tmp.mkdir(parents=True, exist_ok=True)
 try:
     check_seam(tmp)
+    check_serpentinization_grid_cut(tmp / 'serp-grid-cut')
     check_weak_zone(tmp)
     check_restart(tmp)
     check_round_spans(tmp)
@@ -2969,6 +3185,8 @@ try:
     check_remesh_traction(tmp)
     check_surface_budget(tmp, 2)
     check_sector_diffusion(tmp)
+    check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
+    check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)

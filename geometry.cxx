@@ -820,24 +820,59 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     mid_angle = middle_angle(param);
     const bool wrap = is_full_annulus(param.mesh);
     periodic = wrap;
-    // Source the top nodes from var.bnodes[iboundz1] (valid in the init, restart
-    // AND remesh flows -- surfinfo.top_nodes' order is only refreshed at remesh).
-    // Sort a local copy along the surface: nodes move with the Lagrangian mesh between remeshes.
-    const int_vec& top = *var.bnodes[iboundz1];
+    const bool open_sector = radius > 0 && !wrap;
+    const SurfaceInfo& surf = var.surfinfo;
+    const int_vec& top = open_sector ? *surf.top_nodes : *var.bnodes[iboundz1];
     const int ntop = top.size();
     if (ntop < 2) return;
     x.resize(ntop);
     z.resize(ntop);
-    int_vec order(ntop);
-    for (int i = 0; i < ntop; ++i) {
-        order[i] = i;
-        x[i] = along_surface(param, (*var.coord)[top[i]]);
-    }
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return x[a] < x[b]; });
-    for (int i = 0; i < ntop; ++i) {
-        const int n = top[order[i]];
-        x[i] = along_surface(param, (*var.coord)[n]);
-        z[i] = elevation(param, (*var.coord)[n]);
+    if (open_sector) {
+        // Follow the top from end to end, reversing the oriented boundary facets
+        // for increasing angle. Put the chart's cut in the current gap.
+        const char *invalid = "A spherical sector's top profile needs a single arc of increasing angle.";
+        int_vec next(ntop, -1);
+        std::vector<bool> has_previous(ntop, false);
+        for (int i = 0; i < surf.etop; ++i) {
+            ConstSegmentAccessor edge = (*surf.elem_and_nodes)[i];
+            const int a = edge[1], b = edge[0];
+            if (next[a] >= 0 || has_previous[b]) die(EXIT_MESH_QUALITY, invalid);
+            next[a] = b;
+            has_previous[b] = true;
+        }
+        const int start = std::find(has_previous.begin(), has_previous.end(), false) - has_previous.begin();
+        const int end = std::find(next.begin(), next.end(), -1) - next.begin();
+        if (start == ntop || end == ntop) die(EXIT_MESH_QUALITY, invalid);
+        const array_t& coord = *var.coord;
+        ConstArrayAccessor a = coord[top[start]], b = coord[top[end]];
+        double span = radial_edge_angle(a, b);
+        if (span < 0) span += 2 * M_PI;
+        if (span == 0) die(EXIT_MESH_QUALITY, invalid);
+        mid_angle = std::atan2(a[0], a[1]) + 0.5 * span;
+        int n = start;
+        for (int i = 0; i < ntop; ++i) {
+            if (n < 0) die(EXIT_MESH_QUALITY, invalid);
+            ConstArrayAccessor q = coord[top[n]];
+            const double p[NDIMS] = {q[0], q[1]};
+            x[i] = along(p);
+            z[i] = elevation(radius, p);
+            if (i > 0 && x[i] <= x[i-1]) die(EXIT_MESH_QUALITY, invalid);
+            n = next[n];
+        }
+        if (n != -1) die(EXIT_MESH_QUALITY, invalid);
+    } else {
+        // Sort the box by x and the annulus by angle.
+        int_vec order(ntop);
+        for (int i = 0; i < ntop; ++i) {
+            order[i] = i;
+            x[i] = along_surface(param, (*var.coord)[top[i]]);
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return x[a] < x[b]; });
+        for (int i = 0; i < ntop; ++i) {
+            const int n = top[order[i]];
+            x[i] = along_surface(param, (*var.coord)[n]);
+            z[i] = elevation(param, (*var.coord)[n]);
+        }
     }
     // A full annulus has no ends: each end also gets the node one circumference beyond it, so
     // the profile runs on across angle_min.
@@ -2001,12 +2036,22 @@ double compute_dt(const Param& param, Variables& var,
 
     #pragma acc wait
 
+#ifndef THREED
+    double radial_dt = radial_surface_dt_limit(param, var);
+#endif
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min};
+        double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min
+#ifndef THREED
+                           , radial_dt
+#endif
+        };
         var.mpi->minimum(limits, std::size(limits));
         minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
         dt_hydro_diffusion=limits[4]; global_dt_min=limits[5];
+#ifndef THREED
+        radial_dt = limits[6];
+#endif
         global_max_vem=var.mpi->maximum(global_max_vem);
         nan_elem_count=var.mpi->sum(nan_elem_count);
     }
@@ -2042,6 +2087,9 @@ double compute_dt(const Param& param, Variables& var,
     const double surface_diffusivity = surface_diffusivity_max(param);
     if (surface_diffusivity > 0)
         dt_surface = 0.5 * minl * minl / surface_diffusivity;
+#ifndef THREED
+    dt_surface = std::min(dt_surface, radial_dt);
+#endif
 
     double dt_advection = 0;
     double dt_elastic = 0;

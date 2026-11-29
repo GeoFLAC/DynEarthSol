@@ -486,6 +486,9 @@ const char* op_name(MpiOp op) {
         OP_NAME(Surface);
         OP_NAME(SurfaceIdle);
         OP_NAME(SurfaceTopography);
+#ifndef THREED
+        OP_NAME(SurfaceTimeStep);
+#endif
         OP_NAME(SwapVolume);
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
@@ -973,7 +976,8 @@ struct MpiSimulation::Impl {
 #ifdef THREED
         return true;
 #else
-        if (param.control.surface_process_option != 1) return true;
+        // Each owned node has all its incident facets. Only the 2D box stencil needs x neighbors.
+        if (param.control.surface_process_option != 1 || param.mesh.geometry_option != 0) return true;
         const int_vec& top = *master->surfinfo.top_nodes;
         int_vec owner(master->nnode, 0);
         for (int r=0; r<size; ++r)
@@ -1010,7 +1014,7 @@ struct MpiSimulation::Impl {
 #ifdef THREED
         const int nsurf = surf.etop;
 #else
-        const int nsurf = std::max(surf.ntop - 1, 0);
+        const int nsurf = param.mesh.geometry_option == 0 ? std::max(surf.ntop - 1, 0) : 0;
 #endif
         surface_etmp.resize(nsurf);
         surface_terms.resize(nsurf, false);
@@ -1206,6 +1210,12 @@ struct MpiSimulation::Impl {
                 master->global_dt_min = var.global_dt_min;
             }
             break;
+#ifndef THREED
+        case MpiOp::SurfaceTimeStep:
+            scalar = radial_surface_dt_limit(param, var);
+            allreduce(&scalar, 1, MPI_DOUBLE, MPI_MIN, reduced);
+            break;
+#endif
         case MpiOp::Residual:
             scalar = calculate_residual_force(var, *var.force_residual);
             if (rank == 0) master->l2_residual = scalar;
@@ -1246,6 +1256,11 @@ struct MpiSimulation::Impl {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment
                 // (2D) holds only ghost top nodes and has nothing to diffuse over.
+#ifndef THREED
+                if (param.mesh.geometry_option != 0)
+                    compute_surface_dh(param, var, *var.coord);
+                else
+#endif
                 if (!surface_etmp.empty()) {
                     double_vec* etmp = var.etmp;
                     elem_cache* terms = var.tmp_result;
@@ -1354,6 +1369,9 @@ struct MpiSimulation::Impl {
         case MpiOp::Average:
         case MpiOp::Metrics:
         case MpiOp::TimeStep:
+#ifndef THREED
+        case MpiOp::SurfaceTimeStep:
+#endif
         case MpiOp::Residual:
         case MpiOp::Report:
             break;

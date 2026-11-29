@@ -4091,10 +4091,13 @@ static void create_support_surf(SurfaceInfo& surfinfo, int ntop, size_t etop)
 }
 
 
-// The top nodes in their order along the surface (along_surface).
+// The 2D box surface stencils require x order. The 2D spherical stencils use mesh facets.
 static int_vec ordered_top_nodes(const Param& param, const Variables& var)
 {
     const int_vec& top_tmp = *var.bnodes[iboundz1];
+#ifndef THREED
+    if (param.mesh.geometry_option != 0) return top_tmp;
+#endif
     const size_t ntop = top_tmp.size();
     int_vec top_ind(ntop,0);
     int_vec top_nodes(ntop,0);
@@ -5007,15 +5010,22 @@ void VirtualTopology::mark_xext_built()
 }
 
 
-bool VirtualTopology::dominant_xext_ok(int cell, const double* p, double margin) const
+bool VirtualTopology::dominant_xext_ok(int cell, const double* p, double margin, double period) const
 {
     // Called only with the margin on, when xext_built_ holds and so every
     // dominant cell has an extent (see serialize()). Written so a NaN extent
     // (a cell without one) rejects: device code cannot die.
     const double* e = &xext_[static_cast<std::size_t>(cell) * xext_stride];
-    for (int d=0; d<NDIMS-1; d++)
-        if (!(p[d] >= e[d] - margin && p[d] <= e[NDIMS-1 + d] + margin))
+    for (int d=0; d<NDIMS-1; d++) {
+        const double lo = e[d], hi = e[NDIMS-1 + d];
+        double x = p[d];
+        if (d == 0 && period > 0) {
+            const double mid = lo + 0.5 * (hi - lo);
+            x -= period * std::round((x - mid) / period);
+        }
+        if (!(x >= lo - margin && x <= hi + margin))
             return false;
+    }
     return true;
 }
 

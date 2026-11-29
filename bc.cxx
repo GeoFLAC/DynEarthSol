@@ -1768,10 +1768,94 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 namespace {
 
+#ifndef THREED
+    #pragma acc routine seq
+    double surface_transport(const SurfaceInfo& surf, double z, double conv)
+    {
+        if (z > surf.base_level && conv > 0) return surf.diff_ratio_terrig * conv;
+        if (z <= surf.base_level && conv < 0) return surf.diff_ratio_marine * conv;
+        return conv;
+    }
+
+    void radial_surface_terms(const Variables& var, bool flux)
+    {
+        const array_t& coord = *var.coord;
+        const auto& facets = *var.bfacets[iboundz1];
+
+        // Cache each edge's area factor and flux (or inverse arc for the timestep).
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, facets, coord) firstprivate(flux)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(flux)
+        for (int i = 0; i < var.surfinfo.etop; ++i) {
+            ConstConnAccessor edge = (*var.connectivity_surface)[i];
+            ConstArrayAccessor a = coord[edge[0]], b = coord[edge[1]];
+            const double ra = std::sqrt(a[0]*a[0] + a[1]*a[1]);
+            const double rb = std::sqrt(b[0]*b[0] + b[1]*b[1]);
+            const double arc = 0.5 * (ra + rb) * std::fabs(radial_edge_angle(a, b));
+            const int slot = 2 * facets[i].second;
+            ElemCacheAccessor row = (*var.tmp_result)[facets[i].first];
+            row[slot] = (a[0] - b[0])*b[1] - (a[1] - b[1])*b[0];
+            row[slot+1] = arc > 0 ? (flux ? ra - rb : 1.0) / arc : 0;
+        }
+    }
+
+    // Twice the radial derivative of the polygon area is the strip's projected width.
+    #pragma acc routine seq
+    double radial_surface_node(const Variables& var, int i, int n, bool flux,
+                               double &width, double &sum)
+    {
+        const Support& support = var.surfinfo.support_surf;
+        const int *patch = support.patch(i);
+        const auto &facets = *var.bfacets[iboundz1];
+        width = sum = 0.0;
+        for (int j = 0; j < support.size(i); ++j) {
+            const int k = patch[j], slot = 2 * facets[k].second;
+            ConstElemCacheAccessor row = (*var.tmp_result)[facets[k].first];
+            width += row[slot];
+            sum += flux && (*var.connectivity_surface)[k][0] != n ? -row[slot+1] : row[slot+1];
+        }
+        ConstArrayAccessor x = (*var.coord)[n];
+        const double r = std::sqrt(x[0]*x[0] + x[1]*x[1]);
+        width = std::fabs(width) / r;
+        return r;
+    }
+
+    void diffuse_radial_surface(const Param& param, const Variables& var)
+    {
+        const double radius = param.mesh.outer_radius;
+        const int owned = mpi_node_end(var);
+        radial_surface_terms(var, true);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, radius)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int i = 0; i < var.surfinfo.ntop; ++i) {
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double width, slope;
+            const double r = radial_surface_node(var, i, n, true, width, slope);
+            if (width > 0) {
+                const double conv = var.surfinfo.surf_diff * var.dt * slope / width;
+                (*var.surfinfo.dh)[i] -= surface_transport(var.surfinfo, r - radius, conv);
+            }
+        }
+    }
+#endif
+
     void simple_diffusion(const Param& param, const Variables& var)
     {
 #ifdef NPROF_DETAIL
         nvtxRangePush(__FUNCTION__);
+#endif
+#ifndef THREED
+        if (param.mesh.geometry_option != 0) {
+            diffuse_radial_surface(param, var);
+#ifdef NPROF_DETAIL
+            nvtxRangePop();
+#endif
+            return;
+        }
 #endif
         /* Diffusing surface topography to simulate the effect of erosion and
          * sedimentation.
@@ -1924,15 +2008,10 @@ namespace {
                 int n0 = top_nodes[i];
                 int n1 = top_nodes[i+1];
 
-                // the run and the rise (x and z in a box; in a sector, the arc at the segment's
-                // mean radius and the change in elevation)
-                const double z0 = elevation(param, coord[n0]), z1 = elevation(param, coord[n1]);
-                double dx = std::fabs(along_surface(param, coord[n1]) - along_surface(param, coord[n0]));
-                if (param.mesh.geometry_option != 0)
-                    dx *= 1 + 0.5 * (z0 + z1) / param.mesh.outer_radius;
+                const double dx = std::fabs(coord[n1][0] - coord[n0][0]);
                 (*var.etmp)[i] = dx;
 
-                const double dz = z1 - z0;
+                const double dz = coord[n1][1] - coord[n0][1];
                 (*var.tmp_result)[i][0] = -dz / dx;
                 (*var.tmp_result)[i][1] = dz / dx;
 #endif
@@ -1982,16 +2061,6 @@ namespace {
                     total_dx[n] = (*var.etmp)[i-1] + (*var.etmp)[i];
                     total_slope[n] = (*var.tmp_result)[i-1][1] + (*var.tmp_result)[i][0];
                 }
-                if (param.mesh.geometry_option != 0) {
-                    // Moving n by dh along the radius changes the area by dh times half its
-                    // neighbours' distance across the radius at n, so the changes add up to zero.
-                    const int a = top_nodes[i > 0 ? i-1 : i], b = top_nodes[i < ntop-1 ? i+1 : i];
-                    double x[NDIMS], up[NDIMS];
-                    for (int d=0; d<NDIMS; ++d) x[d] = coord[n][d];
-                    up_direction(param, x, up);
-                    total_dx[n] = std::fabs((coord[b][0] - coord[a][0]) * up[1] -
-                                            (coord[b][1] - coord[a][1]) * up[0]);
-                }
 #endif
             }
 
@@ -2006,14 +2075,7 @@ namespace {
     #ifdef THREED
                 dh[i] -= conv;
     #else
-                const double z = elevation(param, coord[n]);
-                if ( z >  var.surfinfo.base_level && conv > 0.) {
-                    dh[i] -= var.surfinfo.diff_ratio_terrig * conv;
-                } else if ( z <= var.surfinfo.base_level && conv < 0. ) {
-                    dh[i] -= var.surfinfo.diff_ratio_marine * conv;
-                } else {
-                    dh[i] -= conv;
-                }
+                dh[i] -= surface_transport(var.surfinfo, coord[n][1], conv);
     #endif
             }
         }
@@ -2615,6 +2677,40 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
     nvtxRangePop();
 #endif
 }
+
+#ifndef THREED
+double radial_surface_dt_limit(const Param& param, const Variables& var)
+{
+    double limit = std::numeric_limits<double>::max();
+    if (param.mesh.geometry_option == 0 || !param.control.has_moving_mesh ||
+        param.control.surface_process_option != 1 || param.control.fixed_dt != 0)
+        return limit;
+    const double diffusivity = surface_diffusivity_max(param);
+    if (!(diffusivity > 0)) return limit;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::SurfaceTimeStep, var))
+        return var.mpi->result();
+#endif
+    const int owned = mpi_node_end(var);
+    radial_surface_terms(var, false);
+
+    // Keep the explicit update's central weight nonnegative using the actual surface stencil.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned, diffusivity) reduction(min:limit)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async reduction(min:limit)
+    for (int i = 0; i < var.surfinfo.ntop; ++i) {
+        const int n = (*var.surfinfo.top_nodes)[i];
+        if (n >= owned) continue;
+        double width, inv_arc;
+        radial_surface_node(var, i, n, false, width, inv_arc);
+        if (width > 0 && inv_arc > 0)
+            limit = std::min(limit, width / (diffusivity * inv_arc));
+    }
+    #pragma acc wait
+    return limit;
+}
+#endif
 
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
 {

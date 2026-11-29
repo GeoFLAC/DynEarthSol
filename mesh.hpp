@@ -229,10 +229,11 @@ public:
 
     // True iff every horizontal component of p lies within the dominant
     // `cell`'s wet-crust extent widened by margin, [lo - margin, hi + margin].
+    // With a positive period, use the first coordinate's image nearest the extent.
     // Only for has_xext_data() grids, where every dominant cell has an extent
     // (serialize() asserts it, deserialize() reads one per dominant id).
     #pragma acc routine seq
-    bool dominant_xext_ok(int cell, const double* p, double margin) const;
+    bool dominant_xext_ok(int cell, const double* p, double margin, double period) const;
 
     // --- Per-marker build-time cell label ---
     //

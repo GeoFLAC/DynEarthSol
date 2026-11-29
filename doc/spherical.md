@@ -105,6 +105,14 @@ given by `ic.weakzone_option` 936, `mat.phase_change_option` 3 in 2D, and PT
 world laid over the arc, or a spherical one of radius `outer_radius` in a sector of at most
 180 degrees; in a 3D chunk a spherical one only; none in a full shell.
 
+In a 2D sector each top edge exchanges sediment with its two incident nodes
+using its arc length. The adaptive diffusion limit is refreshed from the
+projected top geometry after each mesh update. The reference-depth profile
+used by remeshing and phase changes follows the current top arc, which must
+have one radius per angle.
+The wet-crust grid uses a fixed angular origin and matches the corresponding
+arc across the cut when testing a margin from a saved grid.
+
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
 diffusion, other weak-zone, temperature, material and phase-change
 options, and the remeshing options not listed above. The Winkler foundation and the weak

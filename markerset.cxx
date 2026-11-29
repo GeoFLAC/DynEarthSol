@@ -421,8 +421,9 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
             // if (aspect_deg < 0) aspect_deg += 360.0;
         }
 #else
-        double slope = ( elevation(param, coord_surf[0]) - elevation(param, coord_surf[1]) ) /
-                       ( along_surface(param, coord_surf[0]) - along_surface(param, coord_surf[1]) );
+        const double run = param.mesh.geometry_option == 0 ? coord_surf[0][0] - coord_surf[1][0]
+            : param.mesh.outer_radius * radial_edge_angle(coord_surf[1], coord_surf[0]);
+        double slope = (elevation(param, coord_surf[0]) - elevation(param, coord_surf[1])) / run;
 #endif
         double water_depth = var.surfinfo.base_level - elevation(param, mcoord);
 
@@ -997,7 +998,7 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
             P = -trace((*var.stress)[(*_elem)[m]]) / NDIMS;
         for (int d=0; d<NDIMS-1; ++d) xzeff[d] = p[d];
 #ifndef THREED
-        xzeff[0] = topo.along(p);
+        xzeff[0] = along_surface(topo.radius, middle_angle(param), p);
 #endif
         xzeff[NDIMS-1] = Z;
 }

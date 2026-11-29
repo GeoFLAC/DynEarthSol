@@ -558,9 +558,8 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_array(*var.init_elem_size_n, "init_elem_size_n", var.init_elem_size_n->size());
     bin.write_array(*var.refined_elem_size_n, "refined_elem_size_n",
                     var.refined_elem_size_n->size());
-    // The last surface-process dh: a PT-loop remesh in the first step after a restart reads it (R3,
-    // compute_metric_field) before surface_processes refreshes it. Per node: a restart re-sorts
-    // surfinfo.top_nodes by x.
+    // The last surface-process dh: a PT-loop remesh after a restart uses it before the next
+    // update. Store by mesh node so the restart can rebuild surfinfo.top_nodes.
     {
         double_vec dh_n(var.nnode, 0.0);
         for (int i = 0; i < var.surfinfo.ntop; ++i)

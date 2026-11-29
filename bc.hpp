@@ -65,6 +65,11 @@ void correct_surface_element(const Variables& var, double_vec& volume, tensor_t&
 // apply_surface_dh(), which moves the top nodes and accumulates.
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord);
+#ifndef THREED
+// Explicit timestep limit from the radial surface diffusion stencil, before dt_fraction.
+// A compact MPI kernel reads its own nodes so compute_dt() can reduce the limits together.
+double radial_surface_dt_limit(const Param& param, const Variables& var);
+#endif
 void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
