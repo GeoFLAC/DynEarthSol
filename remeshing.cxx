@@ -127,29 +127,36 @@ bool is_corner(uint flag)
 }
 
 
-void flatten_bottom(const uint_vec &old_bcflag, double *qcoord,
+// bottom is an elevation (geometry.hpp): z in a box, where radius is 0, and |x| - radius in a
+// sector, whose bottom nodes go back onto the arc along their radii.
+void flatten_bottom(const uint_vec &old_bcflag, double *qcoord, double radius,
                     double bottom, int_vec &points_to_delete, const RefineFloors &floors)
 {
     // find old nodes that are on or close to the bottom boundary
 
     for (std::size_t i=0; i<old_bcflag.size(); ++i) {
         uint flag = old_bcflag[i];
+        double *p = qcoord + i*NDIMS;
+        const double z = elevation(radius, p);
         if (is_bottom(flag)) {
             // restore edge nodes to initial depth
-            qcoord[i*NDIMS + NDIMS-1] = bottom;
+            if (radius == 0)
+                p[NDIMS-1] = bottom;
+            else
+                for (int d=0; d<NDIMS; ++d) p[d] *= (radius + bottom) / (radius + z);
         }
-        else if (flag & BOUNDZ1 && qcoord[i*NDIMS + NDIMS-1] < bottom + floors.hmin) {
+        else if (flag & BOUNDZ1 && z < bottom + floors.hmin) {
             // A top node within hmin of (or below) the restored bottom: the domain has necked
             // through. Stop: MMG could keep tiny elements there and remesh at every quality check,
             // and within min_dist the collapse would weld the free surface onto the floor (NaN).
-            std::cerr << "Error: top-surface node " << i << " (z = "
-                      << qcoord[i*NDIMS + NDIMS-1] << ") is within " << floors.hmin
+            std::cerr << "Error: top-surface node " << i << " (elevation "
+                      << z << ") is within " << floors.hmin
                       << " m (smallest_size^(1/NDIMS) * resolution) of, or below, the bottom"
-                      << " boundary (z = " << bottom << ").\n       The model domain has necked "
-                      "through; the mesh can no longer represent the model. Stopping.\n";
+                      << " boundary (elevation " << bottom << ").\n       The model domain has "
+                      "necked through; the mesh can no longer represent the model. Stopping.\n";
             die(EXIT_MESH_QUALITY);   // terminal physical state reached in the mesh-repair path
         }
-        else if (qcoord[i*NDIMS + NDIMS-1] < bottom + floors.min_dist) {
+        else if (z < bottom + floors.min_dist) {
             // Delete every non-bottom node within min_dist of (or below) the bottom: an interior
             // one inverts its elements once the bottom snaps back up, a side-wall one below the
             // corner degenerates the corner elements. The MMG collapse removes it.
@@ -235,7 +242,8 @@ struct SectorLines {
 // +1, and counterclockwise for n1, -1). The angle from the wall into the sector is taken with its
 // cut in the middle of the gap, so a sector wider than 180 degrees keeps the part of itself past
 // the wall's whole line, behind the origin.
-bool near_radial_wall(const double n[NDIMS], int sense, double gap, const double *p, double min_dist)
+bool near_radial_wall(const double n[NDIMS], int sense, double gap, const double *p,
+                      double min_dist)
 {
     const double inward = -(n[0]*p[0] + n[1]*p[1]);   // distance from the wall's line, inward
     double angle = std::atan2(inward, sense * (n[1]*p[0] - n[0]*p[1]));
@@ -279,6 +287,19 @@ void flatten_n0_corner(const uint_vec &old_bcflag, double *qcoord, double gap,
         else if (near_radial_wall(m, 1, gap, p, min_dist))
             points_to_delete.push_back(i);
     }
+}
+
+// A 2D sector's walls as var.bnormals has them, the gap it leaves open and its bottom arc.
+SectorLines sector_lines_of(const Param &param, const Variables &var)
+{
+    SectorLines l;
+    for (int d=0; d<NDIMS; ++d) {
+        l.n0[d] = (*var.bnormals)[iboundn0][d];
+        l.n1[d] = (*var.bnormals)[iboundn1][d];
+    }
+    l.gap = 2 * M_PI - (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
+    l.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+    return l;
 }
 #endif
 
@@ -3207,11 +3228,11 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
         // DO NOT change the boundary
         break;
     case 1:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
         break;
     case 13:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
         flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
         flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
@@ -3339,9 +3360,9 @@ int majority_sign(const double *xz, const int *conn, int ne)
 // number of nodes lifted (0: nothing inverted), or -1 when a triangle has no interior node a lift
 // unfolds, or the passes run out. Called only on a fold, so a remesh that does not fold is
 // untouched. The full fix, the bc.has_winkler_bottom_restore option, comes in a later release;
-// this repair then goes.
+// this repair then goes. In a sector (radius > 0, as for elevation()) up is along the radius.
 int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, int ns,
-                   double &max_lift)
+                   double radius, double &max_lift)
 {
     const double FRAC = 0.05;      // target measure / longest edge^2: a sliver MMG can improve; untuned
     const int MAX_PASSES = 10;     // a lift inverts at most a few neighbours; untuned
@@ -3365,20 +3386,35 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
                 }
             // The least upward lift among the interior nodes that unfolds e.
             int best = -1;
-            double best_dz = std::numeric_limits<double>::max();
+            double best_dz = std::numeric_limits<double>::max(), best_up[2] = {0, 1};
             for (int i = 0; i < 3; ++i) {
                 const int n = conn[3*e+i];
                 if (on_boundary[n]) continue;
                 // d(measure)/dz of node n: x of the node after next minus x of the next one
-                // (tri_measure's cofactor), times s for the majority orientation.
+                // (tri_measure's cofactor), times s for the majority orientation; along the
+                // radius, with d(measure)/dx too.
                 const double *p = &xz[conn[3*e+(i+1)%3]*2], *q = &xz[conn[3*e+(i+2)%3]*2];
-                const double g = s * (q[0] - p[0]);
+                double g = s * (q[0] - p[0]), up[2] = {0, 1};
+                if (radius != 0) {
+                    const double r = std::hypot(xz[n*2], xz[n*2+1]);
+                    up[0] = xz[n*2] / r;
+                    up[1] = xz[n*2+1] / r;
+                    g = s * ((q[0] - p[0]) * up[1] + (p[1] - q[1]) * up[0]);
+                }
                 if (g <= 0.0) continue;   // lifting n would not unfold e
                 const double dz = (FRAC * edge2 - m) / g;
-                if (dz < best_dz) { best_dz = dz; best = n; }
+                if (dz < best_dz) {
+                    best_dz = dz;
+                    best = n;
+                    best_up[0] = up[0];
+                    best_up[1] = up[1];
+                }
             }
             if (best < 0) return -1;
-            xz[best*2+1] += best_dz;
+            if (radius == 0)
+                xz[best*2+1] += best_dz;
+            else
+                for (int d = 0; d < 2; ++d) xz[best*2+d] += best_dz * best_up[d];
             lifted[best] = 1;
             max_lift = std::max(max_lift, best_dz);
         }
@@ -3442,17 +3478,16 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         // DO NOT change the boundary
         break;
     case 1:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
+        if (param.mesh.geometry_option == 1) {
+            sector_lines = sector_lines_of(param, var);
+            sector = &sector_lines;
+        }
         break;
     case 12:
         if (param.mesh.geometry_option == 1) {
-            for (int d=0; d<NDIMS; ++d) {
-                sector_lines.n0[d] = (*var.bnormals)[iboundn0][d];
-                sector_lines.n1[d] = (*var.bnormals)[iboundn1][d];
-            }
-            sector_lines.gap = 2 * M_PI - (param.mesh.angle_max - param.mesh.angle_min) * DEG2RAD;
-            sector_lines.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+            sector_lines = sector_lines_of(param, var);
             flatten_n0_corner(old_bcflag, qcoord, sector_lines.gap, points_to_delete, min_dist,
                               sector_lines.n0);
             sector = &sector_lines;
@@ -3462,7 +3497,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         break;
     case 13:
         // restore the bottom AND both side walls to their initial planes
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
         flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
         flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
@@ -3658,7 +3693,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     };
     if (first_folded_element(mmg_out.nelem, out_measure) >= 0) {
         double max_lift;
-        const int nlifted = lift_to_unfold(mcoord, mconn1, mnode, melem, mseg1, mseg, max_lift);
+        const int nlifted = lift_to_unfold(mcoord, mconn1, mnode, melem, mseg1, mseg,
+                                           top_radius(param), max_lift);
         if (nlifted > 0) {
             std::cout << "      [fold] MMG returned a folded mesh; lifted " << nlifted
                       << " interior node(s) of the inverted input triangle(s), by up to "
@@ -3812,12 +3848,12 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
         double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
         int far = INT_MAX;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, bottom, dist) reduction(min:far)
+        #pragma omp parallel for default(none) shared(param, var, bottom, dist) reduction(min:far)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:far) async
         for (int i=0; i<var.nnode; ++i) {
             if (is_bottom((*var.bcflag)[i]) && i < far) {
-                double z = (*var.coord)[i][NDIMS-1];
+                double z = elevation(param, (*var.coord)[i]);
                 if (std::fabs(z - bottom) > dist) far = i;
             }
         }
@@ -3826,10 +3862,10 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
             {
                 const int i = far;
                 {
-                    double z = (*var.coord)[i][NDIMS-1];
+                    double z = elevation(param, (*var.coord)[i]);
                     index = i;
-                    std::cout << "    Node #" << i << " is too far from the bottom: z = " << z
-                              << " (plane z = " << bottom << ", limit +-" << dist << ")\n";
+                    std::cout << "    Node #" << i << " is too far from the bottom: elevation " << z
+                              << " (bottom " << bottom << ", limit +-" << dist << ")\n";
 #ifdef NPROF
                     nvtxRangePop();
 #endif
@@ -4871,7 +4907,7 @@ struct OldMesh {
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
 #ifdef THREED
-    // Only the 2D remesher keeps a sector's boundaries (remeshing_option 0 and 12, which
+    // Only the 2D remesher keeps a sector's boundaries (remeshing_option 0, 1 and 12, which
     // validate_parameters allows): the 3D one restores box walls.
     if (param.mesh.geometry_option != 0) {
         std::cerr << "Error: the mesh needs remeshing at step " << var.steps << " (reason "

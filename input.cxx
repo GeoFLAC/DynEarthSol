@@ -281,7 +281,8 @@ static void declare_parameters(opt::Registry &cfg,
          "How to deal with the boundaries during remeshing?\n"
          " 0: no modification on any boundary.\n"
          " 1: move all bottom nodes to initial depth and delete the side-wall nodes left just "
-         "above or below it; other boundaries are intact.\n"
+         "above or below it; other boundaries are intact. In a sector (mesh.geometry_option 1) "
+         "the bottom nodes go back onto the bottom arc along their radii.\n"
          "12: move all x0 (left) wall nodes to the x of the wall's top corner and delete the "
          "nodes left outside, other boundaries are intact. For a wall pushed over a fixed bottom "
          "with its push tapered toward it (vbc_x0 = 3 with bottom_shear_zone_thickness), whose "
@@ -2551,8 +2552,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #endif
             // The others flatten the bottom or restore box walls (remesh() keeps the sector in
             // 2D with MMG).
-            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 12,
-             "mesh.remeshing_option other than 0 or 12"},
+            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
+             p.mesh.remeshing_option != 12,
+             "mesh.remeshing_option other than 0, 1 or 12"},
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED
