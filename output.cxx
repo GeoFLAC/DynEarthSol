@@ -321,28 +321,20 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
 void Output::write(Variables& var)
 {
-    int64_t time_tmp = get_nanoseconds();
-
+    ScopedTimer timer(var.func_time.output_time);
     _write(var);
-
     var.noutput += 1;
-    int64_t now_ns = get_nanoseconds();
-    var.func_time.output_time += now_ns - time_tmp;
 }
 
 
 void Output::write_exact(Variables& var)
 {
-    int64_t time_tmp = get_nanoseconds();
-
+    ScopedTimer timer(var.func_time.output_time);
     _write(var, true);
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
-
     var.noutput += 1;
-    int64_t now_ns = get_nanoseconds();
-    var.func_time.output_time += now_ns - time_tmp;
 }
 
 void Output::write_exact_error(const Variables& var)
