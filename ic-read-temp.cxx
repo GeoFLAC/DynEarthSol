@@ -1,3 +1,4 @@
+#include <cmath>
 #include <iostream>
 #include <sstream>
 #include <fstream>
@@ -11,6 +12,14 @@
 #include "geometry.hpp"
 #include "utils.hpp"
 
+// A line with nothing to read: empty, only blanks (a blank line of a CRLF file keeps its '\r'),
+// or a comment starting with `comment`.
+static bool skip_line(const std::string &line, char comment)
+{
+    const std::size_t first = line.find_first_not_of(" \t\r");
+    return first == std::string::npos || line[first] == comment;
+}
+
 void read_external_temperature_from_comsol(const Param &param,
                                            const Variables &var,
                                            double_vec &temperature)
@@ -21,9 +30,11 @@ void read_external_temperature_from_comsol(const Param &param,
     {
         std::ifstream inputFile(param.ic.Temp_filename.c_str());
         std::string line;
+        int lineno = 0;
 
         while(std::getline(inputFile, line)) {
-            if (!line.length() || line[0] == '%')
+            ++lineno;
+            if (skip_line(line, '%'))
                 continue;
             std::istringstream iss(line);
 
@@ -32,6 +43,12 @@ void read_external_temperature_from_comsol(const Param &param,
                 iss>>x>>y>>z>>T;
             else
                 iss>>x>>y>>T;
+            // A row short of a value would keep its default, 0 K at a node that matches.
+            if (iss.fail()) {
+                std::cerr << "Error: line " << lineno << " of '" << param.ic.Temp_filename << "' is not "
+                          << NDIMS + 1 << " numbers (coordinates, then temperature): \"" << line << "\"\n";
+                die(EXIT_CONFIG_DATA);
+            }
 
             xs.push_back(x);
             ys.push_back(y);
@@ -47,9 +64,11 @@ void read_external_temperature_from_comsol(const Param &param,
         std::ifstream ninputFile(param.ic.Nodes_filename.c_str());
         std::string nline;
         int ni = 0;
+        int lineno = 0;
 
         while(std::getline(ninputFile, nline)) {
-            if (!nline.length() || nline[0] == '#')
+            ++lineno;
+            if (skip_line(nline, '#'))
                 continue;
             std::istringstream iss(nline);
 
@@ -58,6 +77,11 @@ void read_external_temperature_from_comsol(const Param &param,
                 iss>>x>>y>>z;
             else
                 iss>>x>>y;
+            if (iss.fail()) {
+                std::cerr << "Error: line " << lineno << " of '" << param.ic.Nodes_filename << "' is not "
+                          << NDIMS << " coordinates: \"" << nline << "\"\n";
+                die(EXIT_CONFIG_DATA);
+            }
 
             nis.push_back(ni);
             nxs.push_back(x);
@@ -65,9 +89,23 @@ void read_external_temperature_from_comsol(const Param &param,
             nzs.push_back(z);
 
             /* Assign temperature to the nodes according to the order in node-coord profile.*/
+            int nmatch = 0;
             for (size_t j=0; j<xs.size();++j) {
-                if (abs(nxs[ni]-xs[j])<0.001 && abs(nys[ni]-ys[j])<0.001 && abs(nzs[ni]-zs[j])<0.001)
+                if (std::abs(nxs[ni]-xs[j])<0.001 && std::abs(nys[ni]-ys[j])<0.001 && std::abs(nzs[ni]-zs[j])<0.001) {
                     nTs.push_back(Ts[j]);
+                    ++nmatch;
+                }
+            }
+            // Below, nTs[n] is the temperature of node n: one match per node keeps the two aligned.
+            if (nmatch != 1) {
+                std::cerr << "Error: node " << ni << " (" << nxs[ni] << ", " << nys[ni]
+#ifdef THREED
+                          << ", " << nzs[ni]
+#endif
+                          << ") of '" << param.ic.Nodes_filename << "' matches " << nmatch
+                          << " temperatures in '" << param.ic.Temp_filename
+                          << "' within 1 mm; it needs exactly 1.\n";
+                die(EXIT_CONFIG_DATA);
             }
             ++ni;
         }
@@ -95,15 +133,27 @@ void read_external_temperature_from_comsol(const Param &param,
         int e = 0;
 
         while(std::getline(einputFile, eline)) {
-            if (!eline.length() || eline[0] == '#')
+            if (skip_line(eline, '#'))
                 continue;
             std::istringstream iss(eline);
 
-            int n0, n1, n2, n3 = 0;
+            int n0 = 0, n1 = 0, n2 = 0, n3 = 0;
             if (NDIMS == 3)
                 iss>>n0>>n1>>n2>>n3;
             else
                 iss>>n0>>n1>>n2;
+            // The node numbers index the node list and the support arrays below, counting from 0.
+            const int nodes[4] = {n0, n1, n2, n3};
+            bool is_bad = iss.fail();
+            for (int l=0; l<NODES_PER_ELEM; ++l)
+                if (nodes[l] < 0 || nodes[l] >= nnodes) is_bad = true;
+            if (is_bad) {
+                std::cerr << "Error: element " << e << " of '" << param.ic.Connectivity_filename
+                          << "' is not " << NODES_PER_ELEM << " node numbers in [0, " << nnodes - 1
+                          << "], the nodes of '" << param.ic.Nodes_filename << "' counted from 0: \""
+                          << eline << "\"\n";
+                die(EXIT_CONFIG_DATA);
+            }
             n0s.push_back(n0);
             n1s.push_back(n1);
             n2s.push_back(n2);

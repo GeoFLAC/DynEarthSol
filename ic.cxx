@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <array>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -345,6 +348,24 @@ void set_homogeneous_initial_stress(const Param &param, const Variables &var,
 }
 
 
+// The PREM table of ref_pressure_option 1 and 2 ends at prem_max_depth. input.cxx checks
+// mesh.zlength against it, but an imported mesh can reach deeper than mesh.zlength, so
+// check the depth of the mesh itself.
+void check_prem_depth(const Param &param, const Variables &var)
+{
+    double zmin = 0;
+    for (int i = 0; i < var.nnode; ++i)
+        zmin = std::min(zmin, (*var.coord)[i][NDIMS-1]);
+    if (-zmin > prem_max_depth) {
+        std::ostringstream msg;
+        msg << std::setprecision(10) << "control.ref_pressure_option " << param.control.ref_pressure_option
+            << " takes the PREM table, which ends at " << prem_max_depth << " m depth, but the mesh reaches "
+            << -zmin << " m. Use a shallower mesh or control.ref_pressure_option 0.";
+        die(EXIT_CONFIG_VALUE, msg.str().c_str());
+    }
+}
+
+
 } // anonymous namespace
 
 
@@ -359,6 +380,10 @@ void initial_stress_state(const Param &param, const Variables &var,
                 param, var, stress, stressyy, old_mean_stress, strain);
         return;
     }
+
+    if (param.control.ref_pressure_option == 1 ||
+        param.control.ref_pressure_option == 2)
+        check_prem_depth(param, var);
 
     // lithostatic condition for stress and strain
     double rho = var.mat->rho(0);
