@@ -1372,7 +1372,7 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
 {
     const int option = param.control.damping_option;
     if (option == 0 || option == 2) return;
-    uint normals = 0, horizontal = 0, radial = 0;
+    uint normals = 0, horizontal = 0, radial = 0, oblique = 0;
     uint axis_sides[NDIMS] = {};
     for (int ib=0; ib<nbdrytypes; ++ib) {
 #ifndef THREED
@@ -1388,12 +1388,21 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
                 if (s.type[d] == 'v') axis_sides[frame_axis(ib, d)] |= side;
         } else if (normal_only(s)) {
             normals |= side;
-            if (s.horizontal_normal) horizontal |= side;
+            if (s.horizontal_normal) {
+                horizontal |= side;
+#ifdef THREED
+                // A horizontal normal can still couple both horizontal components.
+                ConstArrayAccessor n = (*var.bnormals)[ib];
+                if (n[0] != 0 && n[1] != 0) oblique |= side;
+#endif
+            } else {
+                oblique |= side;
+            }
         } else if (s.type[0] == 'v') {
             for (int d=0; d<NDIMS; ++d) axis_sides[d] |= side;
         }
     }
-    const uint oblique = (normals & ~horizontal) | radial;
+    oblique |= radial;
     if (!oblique) return;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, force, axis_sides) \
@@ -1416,9 +1425,10 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
             const uint side = 1U << ib;
             if (!(flag & normals & side)) continue;
             ConstArrayAccessor n = (*var.bnormals)[ib];
-            if (intersection) {
+            const bool horizontal_normal = (horizontal & side) != 0;
+            if (intersection || horizontal_normal) {
                 double r[NDIMS];
-                normal_part(n, (horizontal & side) != 0, r);
+                normal_part(n, horizontal_normal, r);
                 add_to_basis(basis, k, r, SAME_WALL_SIN2);
             } else {
                 double fn = 0;

@@ -1495,6 +1495,59 @@ def check_bottom_temperature(tmp):
                'off by up to %.3g K (frame 0 %.3g K)' % (max(off), off[0]))
 
 
+def check_remesh_heat_capacity(tmp):
+    """After restoring the bottom arc, the first diffusion step uses the prescribed temperature."""
+    tmp.mkdir(parents=True, exist_ok=True)
+    ro, h, ts, tb = 1e6, 150e3, 400, 1400
+    angles = np.radians(np.linspace(35, 70, 26))
+    # The lower arc starts 20 km below the radius that remeshing option 1 restores.
+    pts = [(r * math.sin(a), r * math.cos(a))
+           for r, arc in ((ro, angles), (ro-h-20e3, angles[::-1])) for a in arc]
+    seed = 925e3 * np.array([math.sin(angles.mean()), math.cos(angles.mean())])
+    flags = [32] * 25 + [128] + [16] * 25 + [64]
+    write_poly(tmp / 'deep-bottom.poly', pts,
+               [((i, (i+1) % len(pts)), flag) for i, flag in enumerate(flags)], seed)
+    dt = 1e7
+    cfg = case(sim={'max_steps': 2, 'has_output_during_remeshing': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               mesh={'meshing_option': 90, 'poly_filename': 'deep-bottom.poly', 'zlength': h,
+                     'remeshing_option': 1, 'min_quality': 0.99, 'mmg_remesh_pin_surface': 'no'},
+               control={'fixed_dt': dt, 'has_moving_mesh': 'yes', 'is_quasi_static': 'no',
+                        'has_thermal_diffusion': 'yes'},
+               bc={'vbc_z0': 0, 'surface_temperature': ts, 'mantle_temperature': tb,
+                   'has_bottom_temperature': 'yes'},
+               ic={'oceanic_plate_age_in_yr': 3e8},
+               mat={'alpha': '[3e-5]', 'rheology_type': 'elastic'})
+    if not ran('remesh heat capacity', run(tmp, 'heat', cfg)):
+        return
+    d = Dynearthsol(str(tmp / 'heat'))
+    frames = after_remesh(d)
+    if not frames or frames[0]+1 not in d.frames:
+        expect('remesh heat capacity: a step follows the remesh', False)
+        return
+    fr = frames[0]
+    x, conn, t, bc = (d.read_field(fr, name) for name in
+                      ('coordinate', 'connectivity', 'temperature', 'bcflag'))
+    u = d.read_field(fr+1, 'temperature')
+    same_mesh = (np.array_equal(conn, d.read_field(fr+1, 'connectivity')) and
+                 np.abs(x - d.read_field(fr+1, 'coordinate')).max() < 1e-8)
+    free = (bc.astype(int) & (16 | 32)) == 0
+    # Independent P1 gradient on each triangle and lumped heat capacity from the saved field.
+    edges = x[conn[:, 1:]] - x[conn[:, :1]]
+    area = np.abs(np.linalg.det(edges)) / 2
+    grad = np.linalg.inv(edges).transpose(0, 2, 1)
+    grad = np.concatenate((-grad.sum(axis=1, keepdims=True), grad), axis=1)
+    grad_t = np.einsum('eni,en->ei', grad, t[conn])
+    density = 3300 * (1 - 3e-5 * (t[conn].mean(axis=1) - 273))
+    flux, capacity = np.zeros(len(x)), np.zeros(len(x))
+    np.add.at(flux, conn, 3 * area[:, None] * np.einsum('eni,ei->en', grad, grad_t))
+    np.add.at(capacity, conn, (1000 * density * area / 3)[:, None])
+    expected = t[free] - dt * flux[free] / capacity[free]
+    error = np.abs(u[free] - expected).max() if same_mesh and free.any() else np.inf
+    expect('remesh heat capacity: the first diffusion step uses the prescribed bottom temperature',
+           error < 5e-12, 'maximum difference %.3g K' % error)
+
+
 def check_external_temperature(tmp):
     """ic.temperature_option 90 gives back a field linear in the coordinates on a full annulus (and
     a full shell), and stops on a missing or malformed input."""
@@ -1975,6 +2028,53 @@ def check_chunk_walls(tmp):
     diff = np.abs(vel[11] - vel[1]).max()
     expect('lon/lat chunk: code 11 on n0 holds what code 1 holds', diff < 1e-12 * 3e-4,
            'velocities differ by up to %.3g m/s' % diff)
+
+
+def check_meridian_damping(tmp):
+    """A pure meridian-wall reaction leaves tangential motion free with code 1 or 11."""
+    what = 'meridian damping'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    longitude = 35
+    angle = math.radians(longitude)
+    a, b = math.cos(angle), math.sin(angle)
+    tangent = np.array([a, b, 0.0])
+    cfg = case(mesh={'chunk_option': 0, 'lon_min': longitude, 'lon_max': 60,
+                     'lat_min': -8, 'lat_max': 12, 'resolution': 55e3, 'min_quality': 0},
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 1e-3, 'inertial_scaling': 1, 'is_quasi_static': 'no',
+                        'damping_factor': 0.5, 'has_thermal_diffusion': 'no'},
+               bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0, 'vbc_z0': 0},
+               mat={'rheology_type': 'elastic'})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, exe3d)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    with h5py.File(save, 'r+') as f:
+        set_nodal(f, 'velocity', np.tile(1e-6 * tangent, (len(f['velocity']), 1)))
+        # Stress sigma = 1 MPa * n n^T, with the outward normal n = (b, -a, 0).
+        stress = 1e6 * np.array([b*b, a*a, 0, -a*b, 0, 0])
+        f['stress'][:] = np.tile(stress, (len(f['stress']), 1))
+
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+    for code, damping in ((1, 0), (1, 1), (11, 1)):
+        name = f'wall{code}damp{damping}'
+        cfg['bc']['vbc_n0'] = str(code)
+        cfg['control']['damping_option'] = str(damping)
+        if not ran(what + ' ' + name, run(tmp, name, cfg, exe3d)):
+            return
+        d = Dynearthsol(str(tmp / name))
+        wall = d.read_field(1, 'bcflag').ravel() == 64
+        u = d.read_field(1, 'velocity')[wall] @ tangent
+        if damping == 0:
+            reference = u
+            continue
+        error = np.abs(u - reference).max() if u.size else np.inf
+        expect(f'meridian code {code}: damping a wall reaction leaves tangential velocity unchanged',
+               error < 1e-12, 'maximum difference %.3g m/s' % error)
 
 
 def bump_poly(path, chunk, radius, half=0.15, depth=50e3, n=24, sigma=40e3, height=2e3):
@@ -2754,6 +2854,7 @@ try:
     check_option13(tmp)
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)
+    check_remesh_heat_capacity(tmp / 'capacity')
     check_external_temperature(tmp)
     check_remesh_pressure(tmp)
     check_remesh_traction(tmp)
@@ -2766,6 +2867,7 @@ try:
         check_chunk(tmp)
         check_chunk13(tmp)
         check_chunk_walls(tmp)
+        check_meridian_damping(tmp / 'meridian')
         check_chunk_diffusion(tmp)
         check_wide_chunk(tmp)
         check_shell(tmp)

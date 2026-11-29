@@ -5595,17 +5595,20 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // before the plstrain_remesh snapshot below (see restore_side_fields)
     restore_side_fields(param, var, side_inflow, rs.node_outside);
 
-    if (param.control.has_thermal_diffusion) {
-        // The new surface nodes take the Dirichlet value after the field remap.
-        const int ntop = static_cast<int>(var.bnodes[iboundz1]->size());
-        const double surface_temperature = param.bc.surface_temperature;
+    // Apply prescribed temperatures before the new mesh's density and heat capacity are used.
+    for (int ib=iboundz0; ib<=iboundz1; ++ib) {
+        const bool bottom = ib == iboundz0;
+        if (!(bottom ? param.bc.has_bottom_temperature : param.control.has_thermal_diffusion))
+            continue;
+        const int count = static_cast<int>(var.bnodes[ib]->size());
+        const double temperature = bottom ? param.bc.mantle_temperature : param.bc.surface_temperature;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var) firstprivate(ntop, surface_temperature)
+        #pragma omp parallel for default(none) shared(var) firstprivate(ib, count, temperature)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-            firstprivate(ntop, surface_temperature)
-        for (int i=0; i<ntop; ++i)
-            (*var.temperature)[(*var.bnodes[iboundz1])[i]] = surface_temperature;
+            firstprivate(ib, count, temperature)
+        for (int i=0; i<count; ++i)
+            (*var.temperature)[(*var.bnodes[ib])[i]] = temperature;
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
@@ -5666,31 +5669,19 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         /* Reset coord0 of the bottom nodes: onto the bottom, along the radius in a sector */
         int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
         const double radius = top_radius(param);
+        const bool reset_temperature = !param.bc.has_bottom_temperature;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(radius)
+        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(radius, reset_temperature)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_temperature)
         for (int i=0; i<nbot; ++i) {
             int n = (*var.bnodes[iboundz0])[i];
             if (radius == 0)
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
             else
                 put_at_radius(radius - param.mesh.zlength, (*var.coord0)[n]);
-            // Reest temperature of the bottom nodes to mantle temperature
-            (*var.temperature)[n] = var.bottom_temperature;
+            if (reset_temperature) (*var.temperature)[n] = var.bottom_temperature;
         }
-    }
-
-    if (param.bc.has_bottom_temperature) {
-        // A held bottom: the interpolated field only approximates it on the new bottom nodes,
-        // and the reset above writes the initial field's maximum.
-        const int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var) firstprivate(nbot)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int i=0; i<nbot; ++i)
-            (*var.temperature)[(*var.bnodes[iboundz0])[i]] = param.bc.mantle_temperature;
     }
 
     // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
