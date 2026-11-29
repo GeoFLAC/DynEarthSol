@@ -281,7 +281,7 @@ namespace {
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, bary, is_changed, \
                 elems_vec, ratios_vec, empty_vec, sample_eta, \
-                nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el)
+                nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el, radius)
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
             for (int i=start; i<end; i++) {
@@ -349,14 +349,11 @@ namespace {
                 }
 
                 if (elem_size == 1) {
-                    // This happens when the part of the new element inside the old mesh lies
-                    // in one old element (any rest is new material outside the old mesh).
-                    // Mark the element as unchanged instead to keep the result
-                    // of nearest neighbor interpolation. The ancestor is recorded only for
-                    // RemeshScratch::split_parent: inject_field skips is_changed <= 0.
                     elems_vec[i][0] = elem_keys[0];
                     ratios_vec[i][0] = 1.0;
-                    is_changed[e] = -1;
+                    // A facet with a closer angular centroid need not cover the target.
+                    // Use the covering facet for spherical surface fields.
+                    if (radius == 0.0) is_changed[e] = -1;
                     continue;
                 }
 

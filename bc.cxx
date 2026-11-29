@@ -391,7 +391,7 @@ void create_boundary_edges(const Param &param, const Variables &var, double_vec&
 namespace {
 // Sets v.n to target along the unit normal n, leaving the other components of v.
 #pragma acc routine seq
-void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, double target)
+void set_normal_component(ConstArrayAccessor n, ArrayAccessor v, double target)
 {
     double vn = 0;
     for (int d=0; d<NDIMS; d++)
@@ -420,7 +420,7 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
             r[d] = n[d];
         }
         if (!add_to_basis(basis, kept, r, SAME_WALL_SIN2)) {
-            set_normal_velocity(n, v, prescribed_normal);
+            set_normal_component(n, v, prescribed_normal);
             return;
         }
         const double *a = basis[0], *b = basis[1];
@@ -776,21 +776,23 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     c.thickness = bc.bottom_shear_zone_thickness;
 }
 
-// Every value of c, in the order of the record; put stores or reads it.
+// The shorter checkpoint record stores taper flags with the axis-aligned sides only.
 template <typename Put>
-void each_value(SideConditions &c, Put put)
+void each_value(SideConditions &c, bool short_record, Put put)
 {
-    for (WallBC &w : c.walls) {
+    for (int i=0; i<nbdrytypes_hydro; ++i) {
+        WallBC &w = c.walls[i];
         for (int d=0; d<NDIMS; ++d) {
             put(w.mode[d]);
             put(w.value[d]);
         }
+        if (short_record) put(c.taper[i]);
     }
     put(c.any_z);
     for (int i=0; i<nbdrytypes; ++i) {
         put(c.meets[i]);
         put(c.held_axes[i]);
-        put(c.taper[i]);
+        if (!short_record) put(c.taper[i]);
         put(c.held[i]);
         put(c.horizontal[i]);
         put(c.full[i]);
@@ -958,7 +960,7 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                 }
                 if (!full[ib] && !horizontal[ib]) {  // the normal held, as code 1
                     if (single) {
-                        set_normal_velocity(n, v, value);
+                        set_normal_component(n, v, value);
                     }
                     else if (held_other) {  // the sides at this node together
                         set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, value);
@@ -969,7 +971,7 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                             if (flag & (1 << ic)) {
                                 earlier = true;
                                 if (meets[ic] == MEETS_FREE) {
-                                    set_normal_velocity(n, v, value);
+                                    set_normal_component(n, v, value);
                                 }
                                 else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
                                     project_boundary_intersection(var, ic, ib, n, v, normalized, value,
@@ -982,7 +984,7 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                         // A chunk edge node whose other walls all come later sets this wall's
                         // normal here: a later free wall leaves it, a later held one keeps it.
                         if (chunk_edges && !earlier)
-                            set_normal_velocity(n, v, value);
+                            set_normal_component(n, v, value);
                     }
                 }
                 else if (!horizontal[ib]) {  // every component held, as code 3
@@ -1078,7 +1080,7 @@ double_vec vbc_controls(const Param &param, const Variables &var)
     SideConditions c;
     side_conditions(param, var, false, c);
     double_vec record;
-    each_value(c, [&record](auto &x) { record.push_back(x); });
+    each_value(c, false, [&record](auto &x) { record.push_back(x); });
     return record;
 }
 
@@ -1092,20 +1094,25 @@ void apply_changed_vbcs(const Param &param, const Variables &var, const double_v
 {
     SideConditions now;
     side_conditions(param, var, false, now);
-    SideConditions then = now;
-    std::size_t n = 0;
-    bool same = true;
-    each_value(then, [&saved, &n, &same](auto &x) {
-        if (n < saved.size()) {
-            same &= (x == saved[n]);
-            x = static_cast<std::remove_reference_t<decltype(x)>>(saved[n]);
-        }
-        ++n;
-    });
-    if (n != saved.size()) {
+    std::size_t count = 0;
+    each_value(now, false, [&count](auto &) { ++count; });
+    const bool short_record = saved.size() == count - (nbdrytypes - nbdrytypes_hydro);
+    if (saved.size() != count && !short_record) {
         apply_conditions(param, var, now, vel, false);
         return;
     }
+
+    SideConditions then = now;
+    std::size_t n = 0;
+    bool same = true;
+    for (int i=nbdrytypes_hydro; short_record && i<nbdrytypes; ++i) {
+        same &= !then.taper[i];
+        then.taper[i] = false;
+    }
+    each_value(then, short_record, [&saved, &n, &same](auto &x) {
+        same &= (x == saved[n]);
+        x = static_cast<std::remove_reference_t<decltype(x)>>(saved[n++]);
+    });
     if (same) return;
     std::vector<bool> differ(var.nnode, false);
     for (int unit=0; unit<=NDIMS; ++unit) {  // vel plus each unit vector, then vel
@@ -1360,43 +1367,59 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
 {
     const int option = param.control.damping_option;
     if (option == 0 || option == 2) return;
-    bool holds[nbdrytypes] = {};
-    bool any = false;
+    uint holds = 0;
     for (int ib=iboundn0; ib<=iboundn3; ++ib) {
         const SideBC &s = param.bc.side[ib];
         bool moves = false;
         for (int d=1; d<NDIMS; ++d) moves = moves || s.type[d] != 'v';
-        holds[ib] = (s.type[0] == 'v' && moves && !s.horizontal_normal);
-        any = any || holds[ib];
+        if (s.type[0] == 'v' && moves && !s.horizontal_normal) holds |= 1U << ib;
     }
     for (int ib=iboundz0; ib<=iboundz1; ++ib) {
-        holds[ib] = radial_normal(param, ib) && var.time <= param.bc.side[ib].release_time;
-        any = any || holds[ib];
+        if (radial_normal(param, ib) && var.time <= param.bc.side[ib].release_time)
+            holds |= 1U << ib;
     }
-    if (!any) return;
+    if (!holds) return;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force, holds)
+    #pragma omp parallel for default(none) shared(var, force) firstprivate(holds)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async copyin(holds[0:nbdrytypes])
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(holds)
     for (int i=0; i<var.nnode; ++i) {
-        const uint flag = (*var.bcflag)[i];
-        for (int ib=iboundn0; ib<=iboundn3; ++ib) {
-            if (!holds[ib] || !(flag & (1U << ib))) continue;
+        const uint flag = (*var.bcflag)[i] & holds;
+        if (!flag) continue;
+        const bool intersection = (flag & (flag - 1)) != 0;
+        double basis[NDIMS][NDIMS];
+        int k = 0;
+        ArrayAccessor f = force[i];
+        for (int ib=iboundn0; ib<=iboundn3 && k<NDIMS; ++ib) {
+            if (!(flag & (1U << ib))) continue;
             ConstArrayAccessor n = (*var.bnormals)[ib];
-            double fn = 0;
-            for (int d=0; d<NDIMS; ++d) fn += force[i][d] * n[d];
-            for (int d=0; d<NDIMS; ++d) force[i][d] -= fn * n[d];
-        }
-        for (int ib=iboundz0; ib<=iboundz1; ++ib) {
-            if (!holds[ib] || !(flag & (1U << ib))) continue;
-            ConstArrayAccessor x = (*var.coord)[i];
-            double r2 = 0, fx = 0;
-            for (int d=0; d<NDIMS; ++d) {
-                r2 += x[d] * x[d];
-                fx += force[i][d] * x[d];
+            if (intersection) {
+                double r[NDIMS];
+                normal_part(n, false, r);
+                add_to_basis(basis, k, r, SAME_WALL_SIN2);
+            } else {
+                double fn = 0;
+                for (int d=0; d<NDIMS; ++d) fn += f[d] * n[d];
+                for (int d=0; d<NDIMS; ++d) f[d] -= fn * n[d];
             }
-            for (int d=0; d<NDIMS; ++d) force[i][d] -= fx * x[d] / r2;
         }
+        if ((flag & (BOUNDZ0 | BOUNDZ1)) && k<NDIMS) {
+            ConstArrayAccessor x = (*var.coord)[i];
+            if (intersection) {
+                double r[NDIMS];
+                for (int d=0; d<NDIMS; ++d) r[d] = x[d];
+                add_to_basis(basis, k, r);
+            } else {
+                double r2 = 0, fx = 0;
+                for (int d=0; d<NDIMS; ++d) {
+                    r2 += x[d] * x[d];
+                    fx += f[d] * x[d];
+                }
+                for (int d=0; d<NDIMS; ++d) f[d] -= fx * x[d] / r2;
+            }
+        }
+        // Use the common normal subspace at a corner so no projection restores a reaction.
+        for (int j=0; j<k; ++j) set_normal_component(ConstArrayAccessor(basis[j], 1), f, 0.0);
     }
     #pragma acc wait
 }
