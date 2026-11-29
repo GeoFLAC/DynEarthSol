@@ -46,6 +46,30 @@ inline bool is_full_annulus(const Mesh &mesh)
 #endif
 }
 
+#ifdef THREED
+// The frame of a 3D geometry_option 1 chunk at its centre: c, the unit vector to the centre, and
+// the unit vectors of its x and y axes there. A chunk_option 1 chunk is centred at
+// chunk_center_lon and chunk_center_lat with its y axis at chunk_azimuth (clockwise from north);
+// a lon/lat chunk at its middle longitude and latitude, with x east and y north.
+inline void chunk_frame(const Mesh &mesh, double c[3], double ax[3], double ay[3])
+{
+    const bool great = (mesh.chunk_option == 1);
+    const double lon = (great ? mesh.chunk_center_lon : 0.5 * (mesh.lon_min + mesh.lon_max)) * DEG2RAD;
+    const double lat = (great ? mesh.chunk_center_lat : 0.5 * (mesh.lat_min + mesh.lat_max)) * DEG2RAD;
+    const double az = (great ? mesh.chunk_azimuth : 0) * DEG2RAD;
+    const double east[3] = {-std::sin(lon), std::cos(lon), 0};
+    const double north[3] = {-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon),
+                             std::cos(lat)};
+    c[0] = std::cos(lat) * std::cos(lon);
+    c[1] = std::cos(lat) * std::sin(lon);
+    c[2] = std::sin(lat);
+    for (int d=0; d<3; ++d) {
+        ay[d] = std::cos(az) * north[d] + std::sin(az) * east[d];
+        ax[d] = std::cos(az) * east[d] - std::sin(az) * north[d];
+    }
+}
+#endif
+
 // Where x lies along a 2D top surface, which orders it: x[0] in a box; with geometry_option 1,
 // the arc length at mesh.outer_radius from the middle angle mid (radians from +z toward +x) of
 // the sector, positive toward angle_max. A full annulus is cut at angle_min.
@@ -126,6 +150,7 @@ struct SurfaceTopo {
     double_vec x, z;              // 2-D: the top nodes' along_surface() and elevation(), in order
                                   // (a full annulus repeats each end beyond the other)
     double radius = 0, mid_angle = 0;  // 2-D: for along_surface(); radius 0 in a box and 3-D
+                                       // (a 3-D chunk's is rchunk below)
     // h_eff table: 2-D on (x_i, d_j) [i*ndg + j]; 3-D on (x_i, y_j, d_l)
     // [(i*mgy + j)*ndg + l]. x, y uniform; depth sqrt-spaced d = dmax*(l/(ndg-1))^2
     // (fine near the surface, where the high-k modes die).
@@ -136,6 +161,19 @@ struct SurfaceTopo {
     int mgy = 0;
     double y0g = 0.0, Lyg = 0.0;
     double_vec gh;                // 3-D: rasterized surface elevation grid [i*mgy + j]
+    // The 3-D grid is on (u, v) and its heights are elevation(rchunk, p): in a box u = x and v = y;
+    // in a chunk (geometry_option 1) u and v are gnomonic coordinates on the tangent plane at
+    // the chunk's centre cen, along its axes xax and yax, scaled to distances at the outer radius.
+    double rchunk = 0;            // a chunk's outer radius; 0 in a box
+    double cen[3] = {0, 0, 0}, xax[3] = {0, 0, 0}, yax[3] = {0, 0, 0};
+    #pragma acc routine seq
+    void uv(const double* p, double &u, double &v) const
+    {
+        if (rchunk == 0) { u = p[0]; v = p[1]; return; }
+        const double d = p[0]*cen[0] + p[1]*cen[1] + p[2]*cen[2];
+        u = rchunk * (p[0]*xax[0] + p[1]*xax[1] + p[2]*xax[2]) / d;
+        v = rchunk * (p[0]*yax[0] + p[1]*yax[1] + p[2]*yax[2]) / d;
+    }
 #endif
     // elev_only: stop after the surface profile, without the attenuation table, so
     // zeff() is columnar, z - z_surf(x): the depth below the local surface that the

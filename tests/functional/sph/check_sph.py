@@ -18,7 +18,9 @@ Each check edits sector.cfg (a 35-70 degree sector of radius 1,000 km) into its 
   a run that option 12 turned n0 in brings n0 back to angle_min (needs a usemmg=1 build).
 - chunk (with --exe3d): a mesh.chunk_option 1 chunk has its four walls on planes through the
   centre and the volume of its great-circle rectangle, the same at azimuths 0 and 30
-  degrees, and a restart that turns it stops (exit 22).
+  degrees, and a restart that turns it stops (exit 22). Remeshed (option 0, MMG), a
+  lithostatic chunk keeps its pressure: right after each remesh the rms error is below
+  1e-3 rho g H (a remap whose surface grid ignores the chunk's frame is off by 0.09).
 """
 import argparse
 import math
@@ -309,6 +311,33 @@ def check_chunk(tmp):
     r = run_des(Path(a.exe3d), tmp / 'gc', 'gcturned', cfg, timeout=600, check=False)
     expect('chunk: a restart that turns the chunk exits 22', r.returncode == 22,
            'exit %d' % r.returncode)
+
+    # lithostatic from the start; every 5th step remeshes (min_quality 0.99)
+    cfg = case(sim={'max_steps': 15, 'output_step_interval': 5, 'has_output_during_remeshing': 'yes'},
+               mesh={'outer_radius': radius, 'zlength': thickness, 'xlength': xl, 'ylength': yl,
+                     'resolution': 100e3, 'chunk_option': 1, 'chunk_center_lon': 127.5,
+                     'chunk_center_lat': 36, 'chunk_azimuth': 30, 'remeshing_option': 0,
+                     'quality_check_step_interval': 5, 'min_quality': 0.99},
+               control={'gravity': 10, 'has_moving_mesh': 'yes'},
+               bc={'vbc_n2': 1, 'vbc_val_n2': 0, 'vbc_n3': 1, 'vbc_val_n3': 0})
+    cfg['sim']['modelname'] = 'gcremesh'
+    r = run_des(Path(a.exe3d), tmp / 'gc', 'gcremesh', cfg, timeout=600, check=False)
+    if not ran('chunk remeshed every 5 steps', r):
+        return
+    d = Dynearthsol(str(tmp / 'gc' / 'gcremesh'))
+    rho, g = 3300, 10
+
+    def rms(fr):
+        x = d.read_field(fr, 'coordinate')
+        s = d.read_field(fr, 'stress')
+        depth = radius - np.linalg.norm(x[d.read_field(fr, 'connectivity')].mean(axis=1), axis=1)
+        err = (-(s[:, 0] + s[:, 1] + s[:, 2]) / 3 - rho * g * depth) / (rho * g * thickness)
+        return np.sqrt((err**2).mean())
+    after = [rms(fr) for fr in after_remesh(d)]
+    worst = max(after) if after else np.inf
+    expect('chunk: a remesh keeps the lithostatic pressure (rms error below 1e-3 rho g H)',
+           len(after) > 0 and worst < 1e-3, '%d remeshes, rms error after them up to %.3g'
+           % (len(after), worst))
 
 
 tmp = Path(a.keep).resolve() if a.keep else Path(tempfile.mkdtemp(prefix='sph-check-'))

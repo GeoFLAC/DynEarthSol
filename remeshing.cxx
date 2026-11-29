@@ -5026,17 +5026,6 @@ struct OldMesh {
 
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
-#ifdef THREED
-    // Only the 2D remesher keeps a sector's boundaries (remeshing_option 0, 1 and 12, which
-    // validate_parameters allows): the 3D one restores box walls.
-    if (param.mesh.geometry_option != 0) {
-        std::cerr << "Error: the mesh needs remeshing at step " << var.steps << " (reason "
-                  << bad_quality << "), which mesh.geometry_option = 1 supports only in 2D. "
-                  << "Lower mesh.min_quality or shorten the run.\n";
-        die(EXIT_MESH_QUALITY);
-    }
-#endif
-
 #ifdef USEMPI
     // The time of the whole op, the gather to rank zero and the repartitioning
     // included, replaces what the remesh on rank zero's mesh inside it adds.

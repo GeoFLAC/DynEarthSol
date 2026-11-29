@@ -2139,20 +2139,7 @@ static void new_mesh_spherical(const Param& param, Variables& var)
     // great-circle chunk: its half-widths in angle and its frame (centre, x and y axes)
     const double ha = 0.5 * m.xlength / r_out, hb = 0.5 * m.ylength / r_out;
     double cen[3], ax[3], ay[3];
-    {
-        const double lon = m.chunk_center_lon * DEG2RAD, lat = m.chunk_center_lat * DEG2RAD;
-        const double az = m.chunk_azimuth * DEG2RAD;
-        const double east[3] = {-std::sin(lon), std::cos(lon), 0};
-        const double north[3] = {-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon),
-                                 std::cos(lat)};
-        cen[0] = std::cos(lat) * std::cos(lon);
-        cen[1] = std::cos(lat) * std::sin(lon);
-        cen[2] = std::sin(lat);
-        for (int d=0; d<3; ++d) {
-            ay[d] = std::cos(az) * north[d] + std::sin(az) * east[d];
-            ax[d] = std::cos(az) * east[d] - std::sin(az) * north[d];
-        }
-    }
+    chunk_frame(m, cen, ax, ay);
     const int nlon = std::max(1, static_cast<int>(std::ceil(great ? m.xlength / m.resolution :
                                                              r_out * cos_max * dlon / m.resolution)));
     const int nlat = std::max(1, static_cast<int>(std::ceil(great ? m.ylength / m.resolution :

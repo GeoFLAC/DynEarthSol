@@ -2604,9 +2604,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #endif
             // The others flatten the bottom or restore box walls (remesh() keeps the sector in
             // 2D with MMG).
+#ifdef THREED
+            // MMG3D follows a chunk's curved top and bottom; nothing restores them yet
+            {p.mesh.remeshing_option != 0, "mesh.remeshing_option other than 0 in 3D"},
+#else
             {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
              p.mesh.remeshing_option != 12 && p.mesh.remeshing_option != 13,
              "mesh.remeshing_option other than 0, 1, 12 or 13"},
+#endif
             {p.bc.has_water_loading, "bc.has_water_loading"},
             {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
 #ifdef THREED

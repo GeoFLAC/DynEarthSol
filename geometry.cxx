@@ -935,6 +935,8 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // lifecycle as 2-D: derived data, rebuilt from the current mesh on
     // every build.
     // ----------------------------------------------------------------
+    rchunk = top_radius(param);
+    if (rchunk > 0) chunk_frame(param.mesh, cen, xax, yax);
     const int_vec& top = *var.bnodes[iboundz1];
     if (top.size() < 3) return;
     const std::vector< std::pair<int,int> >& facets = *var.bfacets[iboundz1];
@@ -944,8 +946,9 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     double xmin = std::numeric_limits<double>::max(), xmax = -xmin;
     double ymin = xmin, ymax = -xmin;
     for (std::size_t i = 0; i < top.size(); ++i) {
-        const double xi = (*var.coord)[top[i]][0];
-        const double yi = (*var.coord)[top[i]][1];
+        double q[NDIMS], xi, yi;
+        for (int d = 0; d < NDIMS; ++d) q[d] = (*var.coord)[top[i]][d];
+        uv(q, xi, yi);
         xmin = std::min(xmin, xi); xmax = std::max(xmax, xi);
         ymin = std::min(ymin, yi); ymax = std::max(ymax, yi);
     }
@@ -980,9 +983,10 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         double px[NODES_PER_FACET], py[NODES_PER_FACET], pz[NODES_PER_FACET];
         for (int k = 0; k < NODES_PER_FACET; ++k) {
             const int n = (*var.connectivity)[e][NODE_OF_FACET[f][k]];
-            px[k] = (*var.coord)[n][0];
-            py[k] = (*var.coord)[n][1];
-            pz[k] = (*var.coord)[n][2];
+            double q[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) q[d] = (*var.coord)[n][d];
+            uv(q, px[k], py[k]);
+            pz[k] = elevation(rchunk, q);
         }
         const double det = (px[1]-px[0])*(py[2]-py[0]) - (px[2]-px[0])*(py[1]-py[0]);
         if (std::abs(det) < 1e-12 * dxg * dyg) continue;    // degenerate in xy projection
@@ -1153,13 +1157,15 @@ double SurfaceTopo::elev(const double* p) const
     if (dx <= 0.0) return z[i];   // coincident nodes (degenerate surface): no interpolation
     return z[i-1] + (z[i] - z[i-1]) * (xq - x[i-1]) / dx;
 #else
-    double tx = (p[0] - x0g) / Lg * (mg - 1);
+    double u, v;
+    uv(p, u, v);
+    double tx = (u - x0g) / Lg * (mg - 1);
     if (tx < 0.0) tx = 0.0;
     if (tx > mg - 1) tx = mg - 1;
     int i = (int)tx;
     if (i > mg - 2) i = mg - 2;
     const double fx = tx - i;
-    double ty = (p[1] - y0g) / Lyg * (mgy - 1);
+    double ty = (v - y0g) / Lyg * (mgy - 1);
     if (ty < 0.0) ty = 0.0;
     if (ty > mgy - 1) ty = mgy - 1;
     int j = (int)ty;
@@ -1205,7 +1211,13 @@ double SurfaceTopo::elev_avg(double xa, double xb) const
 double SurfaceTopo::heff_at(const double* p, double d) const
 {
     // 2-D: bilinear on (x, depth); 3-D: trilinear on (x, y, depth). Depth is sqrt-spaced.
+#ifdef THREED
+    double u, v;
+    uv(p, u, v);
+    double tx = (u - x0g) / Lg * (mg - 1);
+#else
     double tx = (along_surface(radius, mid_angle, p) - x0g) / Lg * (mg - 1);
+#endif
     if (tx < 0.0) tx = 0.0;
     if (tx > mg - 1) tx = mg - 1;
     int i = (int)tx;
@@ -1223,7 +1235,7 @@ double SurfaceTopo::heff_at(const double* p, double d) const
     return (1.0 - fx) * ((1.0 - fu) * r0[0] + fu * r0[1])
          + fx         * ((1.0 - fu) * r1[0] + fu * r1[1]);
 #else
-    double ty = (p[1] - y0g) / Lyg * (mgy - 1);
+    double ty = (v - y0g) / Lyg * (mgy - 1);
     if (ty < 0.0) ty = 0.0;
     if (ty > mgy - 1) ty = mgy - 1;
     int j = (int)ty;
@@ -1244,7 +1256,11 @@ double SurfaceTopo::heff_at(const double* p, double d) const
 
 double SurfaceTopo::zeff(const double* p) const
 {
+#ifdef THREED
+    const double zq = elevation(rchunk, p);
+#else
     const double zq = elevation(radius, p);
+#endif
     if (!on) return zq;                 // fixed-datum behavior, bit-exact
     const double h = elev(p);
     if (!atten) return zq - h;          // columnar (rigid-support end-member)
