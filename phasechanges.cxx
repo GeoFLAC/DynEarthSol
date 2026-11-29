@@ -155,7 +155,7 @@ namespace {
     }
 
     // serpentinite -> mantle (antigorite dehydration): outside the stability
-    // wedge, above 550 C (geoflac's threshold, which it gives no source for).
+    // wedge, at 550 C or hotter (geoflac's threshold; geoflac gives no source).
     #pragma acc routine seq
     bool serpentinite_to_mantle(double depth, double press, double T)
     {
@@ -175,9 +175,8 @@ namespace {
     }
 
     // unconsolidated sediment -> sedimentary rock (compaction/lithification).
-    // 80 C and 2 km: geoflac's thresholds, which it gives no source for. Both
-    // must hold, as in geoflac master until July 2026; geoflac now converts
-    // on either. Heuristic, untuned.
+    // The heuristic cutoffs come from geoflac. DES requires both 80 C and
+    // 2 km depth. geoflac converts when either cutoff is met.
     #pragma acc routine seq
     bool sediment_compaction(double depth, double press, double T)
     {
