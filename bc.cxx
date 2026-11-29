@@ -28,32 +28,10 @@ namespace {
 #pragma acc routine seq
 void normal_vector_of_facet(ConstArrayIndirectAccessor facet_coord, double *normal, double &zcenter)
 {
+    facet_area_normal(facet_coord, normal);
 #ifdef THREED
-    // vectors: n0-n1 and n0-n2
-    double v01[NDIMS], v02[NDIMS];
-    for (int i=0; i<NDIMS; ++i) {
-        v01[i] = facet_coord[1][i] - facet_coord[0][i];
-        v02[i] = facet_coord[2][i] - facet_coord[0][i];
-    }
-
-    // the outward normal vector is parallel to the cross product
-    // of v01 and v02, with magnitude = area of the triangle
-    normal[0] = (v01[1] * v02[2] - v01[2] * v02[1]) / 2;
-    normal[1] = (v01[2] * v02[0] - v01[0] * v02[2]) / 2;
-    normal[2] = (v01[0] * v02[1] - v01[1] * v02[0]) / 2;
-
     zcenter = (facet_coord[0][2] + facet_coord[1][2] + facet_coord[2][2]) / NODES_PER_FACET;
 #else
-    // the edge vector
-    double v01[NDIMS];
-    for (int i=0; i<NDIMS; ++i) {
-        v01[i] = facet_coord[1][i] - facet_coord[0][i];
-    }
-
-    // the normal vector to the edge, pointing outward
-    normal[0] = v01[1];
-    normal[1] = -v01[0];
-
     zcenter = (facet_coord[0][1] + facet_coord[1][1]) / NODES_PER_FACET;
 #endif
 }

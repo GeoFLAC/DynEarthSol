@@ -134,6 +134,25 @@ template <typename T>
 double dist2(T a, T b);
 #pragma acc routine seq
 double compute_volume(ConstArrayIndirectAccessor coord);
+
+// Outward normal of an oriented facet, scaled by its length (2D) or area (3D).
+#pragma acc routine seq
+inline void facet_area_normal(ConstArrayIndirectAccessor coord, double normal[NDIMS])
+{
+    double a[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) a[d] = coord[1][d] - coord[0][d];
+#ifdef THREED
+    double b[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) b[d] = coord[2][d] - coord[0][d];
+    normal[0] = (a[1] * b[2] - a[2] * b[1]) / 2;
+    normal[1] = (a[2] * b[0] - a[0] * b[2]) / 2;
+    normal[2] = (a[0] * b[1] - a[1] * b[0]) / 2;
+#else
+    normal[0] = a[1];
+    normal[1] = -a[0];
+#endif
+}
+
 #pragma acc routine seq
 double compute_area_facet(const Param &param, ConstArrayIndirectAccessor coord);
 void compute_volume(const array_t &coord, const conn_t &connectivity,
@@ -152,9 +171,9 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
 // Surface-relative reference pressure for SPR remeshing: ref_pressure is evaluated
 // at the effective depth below the CURRENT surface instead of the fixed datum z = 0,
 //     zeff(x,z) = z - h_eff(x,d),   h_eff = sum_m w_m a_m e^{-k_m d},
-// where {a_m} is the DCT-I cosine series of the surface elevation z_surf(x)
-// (k_m = pi*m/L) and d is the depth below the local surface. e^{-k d} is the
-// mean-stress kernel of a harmonic load on an elastic half-space: the k = 0 mode
+// where d is the depth below the local surface. Use a DCT-I on an open profile
+// (k_m = pi*m/L) and a periodic Fourier series in a full annulus (k_m = 2*pi*m/L).
+// e^{-k d} is the mean-stress kernel of a harmonic load on an elastic half-space: the k = 0 mode
 // (uniform shift) never attenuates, and d <= 0 keeps the full h(x) so the
 // free-surface pin at ref_pressure(0) = 0 stays exact. The 3-D build rasterizes the
 // top boundary onto a uniform (x,y) grid and uses a separable 2-D DCT-I with
@@ -221,9 +240,11 @@ struct SurfaceTopo {
     double zeff(ConstArrayAccessor p) const;
     double heff_at(ConstArrayAccessor p, double d) const;
 #ifndef THREED
-    // Mean z_surf over [xa, xb], exact for the piecewise-linear profile. build()
-    // resamples with this instead of elev() when the DCT grid is coarser than the
-    // surface nodes, so unresolved relief is averaged rather than aliased.
+private:
+    bool periodic = false;
+    #pragma acc routine seq
+    double elev_at(double xq) const;  // xq is along the surface
+    // Exact mean of the piecewise-linear profile over a sampling cell.
     double elev_avg(double xa, double xb) const;
 #endif
 };

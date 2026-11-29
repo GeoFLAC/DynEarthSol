@@ -5533,7 +5533,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             // interpolating fields defined on elements
             nearest_neighbor_interpolation(param, var, bary, old.coord, old.connectivity, rs);
 
-            Barycentric_transformation bary_surface(old.coord, old.connectivity_surface, old_surface_area, true);
+            Barycentric_transformation bary_surface(param.mesh, old.coord, old.connectivity_surface,
+                                                    old_surface_area);
 
             // interpolating fields defined on surface elements
             nearest_neighbor_interpolation(param, var, bary_surface, old.coord, old.connectivity_surface,

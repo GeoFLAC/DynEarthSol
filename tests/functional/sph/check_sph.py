@@ -2517,6 +2517,208 @@ def check_sector_diffusion(tmp):
             expect_stable('sector, restarted at 500 m^2/s', Dynearthsol(str(folder / 'ssectorhot')),
                           True, radius)
 
+def check_remesh_pressure(tmp):
+    """Compare the pressure transferred by a remesh with one attenuated relief mode."""
+    h5py = h5py_or_skip('remesh reference pressure')
+    if h5py is None:
+        return
+    radius, thickness, amplitude, rho_g = 1e6, 150e3, 2e3, 33000
+    for start, span in ((-20, 40), (55, 40), (0, 360), (47, 360)):
+        what = 'remesh pressure, %d-degree span from %d' % (span, start)
+        folder = tmp / ('pressure-%d-%d' % (span, start))
+        full = span == 360
+        angle_min, width = np.deg2rad([start, span])
+        k = (2 if full else 1) * np.pi / (radius * width)
+
+        def relief(x):
+            angle = angle_of(x)
+            phase = angle if full else np.pi * (angle - angle_min) / width
+            return amplitude * np.cos(phase)
+
+        def pressure(centres):
+            z = np.linalg.norm(centres, axis=1) - radius
+            h = relief(centres)
+            return rho_g * (h * np.exp(-k * np.maximum(h - z, 0)) - z)
+
+        cfg = case(mesh={'angle_min': start, 'angle_max': start + span,
+                         'resolution': 30e3 if full else 25e3, 'min_quality': 0.99,
+                         'mmg_remesh_pin_surface': 'no'},
+                   sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                        'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+                   control={'gravity': 10, 'fixed_dt': 1e-3},
+                   mat={'rheology_type': 'elastic'})
+        if not ran(what + ' seed', run(folder, 'seed', cfg)):
+            continue
+        save = hdf5_frame0(folder / 'seed', what)
+        if save is None:
+            return
+        with h5py.File(save, 'r+') as f:
+            x = f['coordinate'][:]
+            r = np.linalg.norm(x, axis=1)
+            x *= (1 + (r - (radius - thickness)) / thickness * relief(x) / r)[:, None]
+            for name in ('coordinate', 'coord0'):
+                set_nodal(f, name, x)
+            stress = np.zeros_like(f['stress'][:])
+            stress[:, :2] = -pressure(x[f['connectivity'][:]].mean(axis=1))[:, None]
+            f['stress'][:] = stress
+        cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
+                          restarting_from_frame='0')
+        cfg['control']['has_moving_mesh'] = 'yes'
+        if not ran(what, run(folder, 'restart', cfg)):
+            continue
+        d = Dynearthsol(str(folder / 'restart'))
+        frames = after_remesh(d)
+        expect(what + ' exercises a remesh', bool(frames))
+        if not frames:
+            continue
+        fr = frames[-1]
+        x = d.read_field(fr, 'coordinate')
+        centres = x[d.read_field(fr, 'connectivity')].mean(axis=1)
+        error = -d.read_field(fr, 'stress')[:, :2].mean(axis=1) - pressure(centres)
+        if full:
+            angle = np.remainder(angle_of(centres) - angle_min + np.pi, 2 * np.pi) - np.pi
+            error = error[np.abs(angle) < 0.1]
+        rms = np.sqrt(np.mean(error**2)) if len(error) else np.inf
+        expect(what + ' matches the attenuated mode to 0.3% of the relief load',
+               rms < 0.003 * rho_g * amplitude, 'RMS %.3g Pa, %d centres' % (rms, len(error)))
+
+
+def check_remesh_traction(tmp):
+    """A tilted free surface retains tangential stress and removes normal traction."""
+    what = 'SPR on a tilted sector surface'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    folder = tmp / 'surface-traction'
+    folder.mkdir(parents=True)
+    theta = np.deg2rad(80)
+    normal = np.array([np.sin(theta), np.cos(theta)])
+    tangent = np.array([normal[1], -normal[0]])
+    centre = np.array([1e6, 0])
+    width, thickness = 100e3, 80e3
+    top = centre + np.linspace(-width / 2, width / 2, 11)[:, None] * tangent
+    points = np.vstack((top, top[-1] - thickness * normal, top[0] - thickness * normal))
+    flags = [32] * 10 + [128, 16, 64]
+    poly = folder / 'tilted.poly'
+    write_poly(poly, points, [((i, (i + 1) % len(points)), flag) for i, flag in enumerate(flags)],
+               centre - 0.5 * thickness * normal)
+
+    # Use the SPR stress in rebuilt elements while the small dt keeps the imposed
+    # stress from relaxing appreciably before the remesh.
+    cfg = case(mesh={'meshing_option': 90, 'poly_filename': poly, 'angle_min': 75, 'angle_max': 105,
+                     'xlength': width, 'zlength': thickness, 'resolution': 12e3, 'min_quality': 0.99,
+                     'mmg_remesh_pin_surface': 'no', 'remesh_deborah_min': 1e21,
+                     'remesh_deborah_max': 1e22},
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 1e-6})
+    if not ran(what + ' seed', run(folder, 'seed', cfg)):
+        return
+    save = hdf5_frame0(folder / 'seed', what)
+    if save is None:
+        return
+    st, sn = 1e6, 0.5e6
+    stress = st * np.outer(tangent, tangent) + sn * np.outer(normal, normal)
+    with h5py.File(save, 'r+') as f:
+        f['stress'][:] = np.tile([stress[0, 0], stress[1, 1], stress[0, 1]], (len(f['stress']), 1))
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
+                      restarting_from_frame='0')
+    cfg['control']['has_moving_mesh'] = 'yes'
+    if not ran(what, run(folder, 'restart', cfg)):
+        return
+    d = Dynearthsol(str(folder / 'restart'))
+    frames = after_remesh(d)
+    expect(what + ' exercises a remesh', bool(frames))
+    if not frames:
+        return
+    fr = frames[-1]
+    conn = d.read_field(fr, 'connectivity')
+    is_top = (d.read_field(fr, 'bcflag').astype(int).ravel() & 32) != 0
+    surface = np.count_nonzero(is_top[conn], axis=1) >= 2
+    s = d.read_field(fr, 'stress')[surface]
+    tt = s[:, :2] @ tangent**2 + 2 * s[:, 2] * tangent.prod()
+    nn = s[:, :2] @ normal**2 + 2 * s[:, 2] * normal.prod()
+    err_t = np.abs(tt - st).max() if len(tt) else np.inf
+    # The node away from the facet retains its share in the element average.
+    rebuilt = np.abs(nn - sn) > 0.01 * sn
+    err_n = np.abs(nn[rebuilt] - sn / 3).max() if rebuilt.any() else np.inf
+    expect(what + ' keeps tangential stress and removes the surface nodes\' normal stress',
+           err_t < 1e-2 and err_n < 1e-2,
+           'errors %.3g Pa tangential, %.3g Pa normal on %d rebuilt surface elements'
+           % (err_t, err_n, rebuilt.sum()))
+
+
+def check_surface_budget(tmp, ndims):
+    """A remesh must keep deposited thickness on the same side of a curved top."""
+    what = '%dD spherical surface budget' % ndims
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    folder = tmp / ('budget-%dd' % ndims)
+    if ndims == 2:
+        mesh = dict(angle_min=30, angle_max=150, resolution=45e3)
+        sides = [[1, 2], [2, 0], [0, 1]]
+        distance = 250e3
+    else:
+        mesh = dict(CHUNK, outer_radius=1e6, zlength=200e3, xlength=900e3, ylength=900e3,
+                    chunk_center_lon=0, chunk_center_lat=0, chunk_azimuth=0, resolution=60e3)
+        sides = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]
+        distance = 100e3
+    local_nodes = np.array(sides)
+    program = exe if ndims == 2 else exe3d
+    cfg = case(mesh=dict(mesh, min_quality=0.99, mmg_remesh_pin_surface='no',
+                         quality_check_step_interval=2),
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               control={'surface_process_option': 1, 'surface_diffusivity': 0})
+    if not ran(what + ' seed', run(folder, 'seed', cfg, program)):
+        return
+    if hdf5_frame0(folder / 'seed', what) is None:
+        return
+
+    def budget(name, frame, seed=False):
+        with (h5py.File(folder / ('%s.save.%06d.vtkhdf' % (name, frame))) as save,
+              h5py.File(folder / ('%s.chkpt.%06d.vtkhdf' % (name, frame)),
+                        'r+' if seed else 'r') as checkpoint):
+            ids = checkpoint['dv surface acc facets'][:].ravel()
+            nodes = save['connectivity'][:][ids // (ndims + 1)]
+            p = save['coordinate'][:][nodes[np.arange(len(ids))[:, None],
+                                            local_nodes[ids % (ndims + 1)]]]
+            middle = p.mean(axis=1)
+            normal = middle / np.linalg.norm(middle, axis=1)[:, None]
+            u = p[:, 1] - p[:, 0]
+            if ndims == 2:
+                area = np.abs(u[:, 0] * normal[:, 1] - u[:, 1] * normal[:, 0])
+            else:
+                area = 0.5 * np.abs((np.cross(u, p[:, 2] - p[:, 0]) * normal).sum(axis=1))
+            expected = np.where(middle[:, -1] >= 0, 0.01, 0.10)
+            values = checkpoint['dv surface acc']
+            if seed:
+                values[:] = (expected * area).reshape(values.shape)
+            totals = values[:].ravel()
+            far = np.abs(middle[:, -1]) > distance
+            return totals.sum(), np.abs(totals[far] / area[far] - expected[far])
+
+    total, _ = budget('seed', 0, seed=True)
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
+                      restarting_from_frame='0', max_steps='3')
+    cfg['control']['has_moving_mesh'] = 'yes'
+    if not ran(what, run(folder, 'restart', cfg, program)):
+        return
+    d = Dynearthsol(str(folder / 'restart'))
+    frames = after_remesh(d)
+    expect(what + ' exercises a remesh', bool(frames))
+    if frames:
+        # The extra remesh frames are saves only. The next regular checkpoint
+        # contains the remapped budget.
+        after, err = budget('restart', d.frames[-1])
+        largest = err.max() if len(err) else np.inf
+        expect(what + ' preserves thickness away from the jump',
+               largest < 1e-10, 'max error %.3g m over %d facets' % (largest, len(err)))
+        expect(what + ' preserves total to within 3%', abs(after / total - 1) < 0.03,
+               'relative change %+.3g' % (after / total - 1))
+
+
 for program, option, want in ((exe, '--exe', 2), (exe3d, '--exe3d', 3)):
     if program:
         built = build_ndims(program)
@@ -2542,10 +2744,14 @@ try:
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)
     check_external_temperature(tmp)
+    check_remesh_pressure(tmp)
+    check_remesh_traction(tmp)
+    check_surface_budget(tmp, 2)
     check_sector_diffusion(tmp)
     check_coarse_arcs(tmp)
     check_held_spheres(tmp)
     if exe3d:
+        check_surface_budget(tmp, 3)
         check_chunk(tmp)
         check_chunk13(tmp)
         check_chunk_walls(tmp)
