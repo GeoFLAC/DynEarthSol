@@ -44,7 +44,7 @@ The manifest uses the cfg format, with these sections in this order:
 |---|---|
 | `[runtime.model]` | the model name, the start time, and on a restart the model and frame it read |
 | `[runtime.host]` | the OS, the user@host running it, the CPU and its cores, the memory |
-| `[runtime.device]` | `kernel` (`CPU` or `GPU`); on a GPU run, the device, its driver and memory |
+| `[runtime.device]` | `kernel` (`CPU` or `GPU`) and `knn` (`kdtree` or `lbvh`), the neighbour search of the remesh; on a GPU run, the device, its driver and memory |
 | `[runtime.threads]` | whether OpenMP is on, the team size, and the wait policy |
 | `[runtime.mpi]` | MPI builds only: ranks, nodes, ranks per node, threads per rank, the MPI thread level and the MPI library |
 | `[runtime.env]` | the thread and device variables that are set, DES's own macOS default included |
@@ -93,7 +93,7 @@ The other fields:
 | `compute_sec_per_step` | the compute time over `steps_this_run` |
 | `remeshings`, `remesh_sec_per_remesh` | this run's remesh count and average (the log's `Remeshing starts (#N` counts the model's) |
 | `outputs`, `output_sec_per_output` | the output count and average; the time includes checkpoints |
-| `phase_change_time`, `phase_changes`, `phase_change_sec_per_call` | the time phase changes took, with the hydrous markers and the serpentinization grid that serve them, their count and average; without a phase change, only the time |
+| `phase_change_time`, `phase_changes`, `phase_change_sec_per_call` | the time phase changes took, with the serpentinization grid that serves them, their count and average; without a phase change, only the time |
 | `surface_time`, `surface_process_calls`, `surface_sec_per_call` | the time surface processes took, their count and average |
 
 * As on screen, wall = init + compute + remesh + output + phase changes + surface processes.

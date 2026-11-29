@@ -312,10 +312,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     // Replacing create_markers()
     var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("markerset")));
-    if (param.control.has_hydration_processes) {
-        var.hydrous_marker_index = var.markersets.size();
-        var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("hydrous-markerset")));
-    }
 
     allocate_variables(param, var);
     var.init_elem_size_n->resize(var.nnode);
@@ -494,12 +490,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 bin_chkpt.read_array(written, "dv surface acc facets");
                 std::vector<std::pair<int,int>> slot(ids.size());   // (facet, index here)
                 for (std::size_t i = 0; i < ids.size(); ++i)
-                    slot[i] = std::make_pair(ids[i], int(i));
+                    slot[i] = std::pair(ids[i], int(i));
                 std::sort(slot.begin(), slot.end());
                 const double_vec saved(acc);
                 std::vector<bool> filled(ids.size(), false);
                 for (std::size_t i = 0; i < written.size(); ++i) {
-                    auto s = std::lower_bound(slot.begin(), slot.end(), std::make_pair(written[i], 0));
+                    auto s = std::lower_bound(slot.begin(), slot.end(), std::pair(written[i], 0));
                     if (s == slot.end() || s->first != written[i] || filled[s->second])
                         die(EXIT_IO_RESTART, "The checkpoint's \"dv surface acc facets\" are not each top facet once.");
                     filled[s->second] = true;
@@ -753,25 +749,26 @@ void update_mesh(const Param& param, Variables& var)
 
     update_coordinate(var, *var.coord);
 
-    // Surface processes are timed whole: under MPI, with the boundary gather below
-    // and the op's own gather to rank zero and redistribution.
-    const int64_t surface_start = get_nanoseconds();
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
     double top_before[NSIDEWALL] = {};
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
-    if (track_tops) {
+    {
+        // Surface processes are timed whole: under MPI, with the boundary gather below
+        // and the op's own gather to rank zero and redistribution.
+        ScopedTimer timer(var.func_time.surface_time);
+        if (track_tops) {
 #ifdef USEMPI
-        if (var.mpi) var.mpi->boundary(var);
+            if (var.mpi) var.mpi->boundary(var);
 #endif
-        for (int t = 0; t < NSIDEWALL; ++t)
-            if (!var.side_profile[t].empty())
-                top_before[t] = side_wall_top_z(var, t);
+            for (int t = 0; t < NSIDEWALL; ++t)
+                if (!var.side_profile[t].empty())
+                    top_before[t] = side_wall_top_z(var, t);
+        }
+        surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
+                      *var.plstrain, *var.volume, \
+                      var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem);
     }
-    surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
-                  *var.plstrain, *var.volume, *var.volume_n, \
-                  var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem);
-    var.func_time.surface_time += get_nanoseconds() - surface_start;
     ++var.nsurface;
     if (track_tops) {
         for (int t = 0; t < NSIDEWALL; ++t) {
@@ -1253,12 +1250,11 @@ int main(int argc, const char* argv[])
         // holds the grid the run reads.
         if (var.steps % param.mesh.quality_check_step_interval == 0 && uses_serpentinization_grid(param)) {
             // The grid serves the phase changes; timed with them.
-            const int64_t grid_start = get_nanoseconds();
+            ScopedTimer timer(var.func_time.phase_change_time);
 #ifdef USEMPI
             if (var.mpi) var.mpi->collect(var);
 #endif
             build_serpentinization_grid(param, var);
-            var.func_time.phase_change_time += get_nanoseconds() - grid_start;
         }
 
         // elastic stress/strain are objective (frame-indifferent)
@@ -1270,18 +1266,8 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
-        if (slow_step) {
-            if (param.control.has_hydration_processes) {
-                // Timed with the phase changes that release these markers; under MPI
-                // it includes the gather to rank zero and the redistribution.
-                const int64_t hydrous_start = get_nanoseconds();
-                advect_hydrous_markers(param, var, 10*var.dt,
-                                       *var.markersets[var.hydrous_marker_index],
-                                       *var.hydrous_elemmarkers);
-                var.func_time.phase_change_time += get_nanoseconds() - hydrous_start;
-            }
+        if (slow_step)
             var.dt = compute_dt(param, var);
-        }
 
         #pragma acc wait
 
@@ -1300,9 +1286,8 @@ int main(int argc, const char* argv[])
             if (regular_output_is_due(param, var, next_regular_frame, false)) {
                 var.output_next_regular_frame = next_regular_frame + 1;
                 if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-                    const int64_t checkpoint_start = get_nanoseconds();
+                    ScopedTimer timer(var.func_time.output_time);
                     var.output->write_checkpoint(param, var);
-                    var.func_time.output_time += get_nanoseconds() - checkpoint_start;
                 }
 
                 var.output->write(var);
@@ -1383,7 +1368,7 @@ int main(int argc, const char* argv[])
             << 100.*var.func_time.remesh_time/duration_ns << "%)/ " << var.nremesh
             << " = " << std::setprecision(2) << remesh_time_avg << " s/remesh\n";
     }
-    // Hydrous markers and the serpentinization grid count here even without a phase change.
+    // The serpentinization grid counts here even without a phase change.
     if (var.nphasechange > 0 || var.func_time.phase_change_time > 0) {
         std::cout << "  PhaseChg: ";
         print_time_ns(var.func_time.phase_change_time);

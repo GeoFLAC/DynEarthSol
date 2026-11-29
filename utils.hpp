@@ -294,6 +294,27 @@ static int64_t get_nanoseconds() {
     #endif
 }
 
+// Adds the time from its construction to the end of its scope to total, in nanoseconds; every
+// return counts. Each reading drains the OpenACC queue (get_nanoseconds), so keep it out of
+// inner loops.
+class ScopedTimer {
+public:
+    explicit ScopedTimer(int64_t& total) : total_(total), before_(total), start_(get_nanoseconds()) {}
+    ~ScopedTimer() { total_ = (exclusive_ ? before_ : total_) + (get_nanoseconds() - start_); }
+    ScopedTimer(const ScopedTimer&) = delete;
+    ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+    // The scope's time replaces, instead of adding to, what timers of the same total inside it
+    // added: an MPI op that runs the timed function on rank zero's mesh counts once.
+    void exclusive() { exclusive_ = true; }
+
+private:
+    int64_t& total_;
+    const int64_t before_;
+    const int64_t start_;
+    bool exclusive_ = false;
+};
+
 static void print_time_ns(const int64_t duration) {
     int hours = duration / (int64_t)3600000000000;
     int minutes = (duration % (int64_t)3600000000000) / (int64_t)60000000000;
@@ -380,7 +401,7 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
         if (func_name)
             std::cerr << " in " << func_name;
         std::cerr << " --";
-        for (std::size_t i=0; i<sizeof(counts)/sizeof(counts[0]); i++)
+        for (std::size_t i=0; i<std::size(counts); i++)
             if (counts[i] > 0)
                 std::cerr << ' ' << names[i] << '=' << counts[i];
         if (first_elem < var.nelem)
