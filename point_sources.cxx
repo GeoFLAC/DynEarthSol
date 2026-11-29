@@ -180,8 +180,15 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
     if (owners.element.size() != std::size_t(injection.num_points))
         die(EXIT_INTERNAL_ASSERT, "Point sources were not placed in the mesh.");
 
-    // Visit each current-mesh contribution once.
+    long double requested_total = 0, absolute_rate_total = 0;
+    std::size_t active_contributions = 0;
+    // Each rank integrates the requested rate, even when it does not hold the source element.
     for (int p = 0; p < injection.num_points; ++p) {
+        const double source_rate = injection_rate_for_step(injection, start, stop, p);
+        requested_total += source_rate;
+        absolute_rate_total += std::abs(source_rate);
+        if (source_rate != 0) active_contributions += NODES_PER_ELEM;
+
         // The owner is an element of the whole mesh; a compute rank holds it
         // as an owned or ghost element, or not at all.
         const int mapped_element = mpi_local_element(var, owners.element[p]);
@@ -190,7 +197,6 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
         double q[NDIMS];
         point_position(injection, p, q);
 
-        const double source_rate = injection_rate_for_step(injection, start, stop, p);
         if (!std::isfinite(source_rate)) {
             point_source_error(EXIT_RUNTIME_NAN, p, q, var,
                                "produced a non-finite rate");
@@ -215,14 +221,7 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
         }
     }
 
-    long double assembled_total = 0, requested_total = 0, absolute_rate_total = 0;
-    std::size_t active_contributions = 0;
-    for (int p = 0; p < injection.num_points; ++p) {
-        const double rate = injection_rate_for_step(injection,start,stop,p);
-        requested_total += rate;
-        absolute_rate_total += std::abs(rate);
-        if (rate != 0) active_contributions += NODES_PER_ELEM;
-    }
+    long double assembled_total = 0;
     // Owned nodes only: each node is counted once over the ranks.
     for (int n = 0; n < mpi_node_end(var); ++n) {
         if (!std::isfinite(source[n])) {
