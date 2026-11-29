@@ -174,7 +174,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mesh.refined_zone<axis>` if it does not span the axis.
   `benchmarks/core-complex_new_mesh.cfg` now sets `resolution = 2.5e3`, and the
   four `benchmarks/1d-consolidation-*` cfgs use `meshing_option = 1` with
-  `meshing_elem_shape = 1`, which is the uniform grid they asked for ([#138]).
+  `meshing_elem_shape = 1`, which is the uniform grid they asked for. The 3D water
+  loading one also sets `PT_option = 1`, as the 3D traction one does, since its finer
+  grid needs more than its 5000 PT iterations otherwise ([#138]).
 - **Breaking.** Remove the obsolete `control.PT_jump` option; delete it from
   existing inputs. Initial equilibrium now uses homogeneous velocity constraints.
 - PT stagnation warns once and continues to the iteration cap; failed or
@@ -321,7 +323,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   later node. A connectivity file whose node numbers are not in `[0, number of nodes)`,
   such as a 1-based one, is rejected the same way instead of overrunning the heap.
   So is a row of the temperature or node file that is short of a value, which
-  used to give its node 0 K or the coordinate 0 ([#138]).
+  used to give its node 0 K or the coordinate 0. Blank lines are skipped, including
+  lines of only spaces or tabs and the `\r` of a blank line in a CRLF file ([#138]).
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).

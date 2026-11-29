@@ -12,6 +12,14 @@
 #include "geometry.hpp"
 #include "utils.hpp"
 
+// A line with nothing to read: empty, only blanks (a blank line of a CRLF file keeps its '\r'),
+// or a comment starting with `comment`.
+static bool skip_line(const std::string &line, char comment)
+{
+    const std::size_t first = line.find_first_not_of(" \t\r");
+    return first == std::string::npos || line[first] == comment;
+}
+
 void read_external_temperature_from_comsol(const Param &param,
                                            const Variables &var,
                                            double_vec &temperature)
@@ -26,7 +34,7 @@ void read_external_temperature_from_comsol(const Param &param,
 
         while(std::getline(inputFile, line)) {
             ++lineno;
-            if (!line.length() || line[0] == '%')
+            if (skip_line(line, '%'))
                 continue;
             std::istringstream iss(line);
 
@@ -60,7 +68,7 @@ void read_external_temperature_from_comsol(const Param &param,
 
         while(std::getline(ninputFile, nline)) {
             ++lineno;
-            if (!nline.length() || nline[0] == '#')
+            if (skip_line(nline, '#'))
                 continue;
             std::istringstream iss(nline);
 
@@ -125,7 +133,7 @@ void read_external_temperature_from_comsol(const Param &param,
         int e = 0;
 
         while(std::getline(einputFile, eline)) {
-            if (!eline.length() || eline[0] == '#')
+            if (skip_line(eline, '#'))
                 continue;
             std::istringstream iss(eline);
 
