@@ -23,7 +23,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   and saves carry each node's `elevation`; see `doc/spherical.md`.
 - `bc.has_bottom_temperature` holds the bottom boundary (z0; the inner arc or
   sphere of a spherical domain) at `bc.mantle_temperature`, from the first
-  frame on and through remeshing. Off, the default, no heat flows through the
+  frame on, including restarts and remeshing. Off, the default, no heat flows through the
   bottom, and remeshing options 1 and 13 set a rebuilt bottom to
   the initial field's highest temperature.
 - `mesh.mmg_remesh_pin_surface = no` lets conservative MMG remeshing move the

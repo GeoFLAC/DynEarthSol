@@ -95,7 +95,7 @@ remeshes. Persistent radial oscillations call for a smaller `control.inertial_sc
 ## Supported and refused options
 
 Supported with `geometry_option = 1`: thermal diffusion with a held bottom temperature
-(`bc.has_bottom_temperature`), surface processes option 1 (not in a full shell), the
+(`bc.has_bottom_temperature`), surface processes option 1 on 2D sectors and 3D chunks, the
 elastic foundation and the Winkler foundation (along the radius), `ic.temperature_option`
 0, 1, 2, 90 (a field given on its own triangles or tetrahedra in global coordinates) and
 936, `ic.mattype_option` 0, 1 and 936, weak zones laid out along a 2D sector's arc or

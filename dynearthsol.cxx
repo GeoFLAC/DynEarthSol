@@ -507,6 +507,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     {
         bin_save.read_array(*var.vel, "velocity");
         bin_save.read_array(*var.temperature, "temperature");
+        // Use the restart's Dirichlet value for density, heat capacity and the first flux.
+        if (param.bc.has_bottom_temperature)
+            for (int n : *var.bnodes[iboundz0])
+                (*var.temperature)[n] = param.bc.mantle_temperature;
         bin_save.read_array(*var.strain, "strain");
         bin_save.read_array(*var.stress, "stress");
         bin_save.read_array(*var.plstrain, "plastic strain");

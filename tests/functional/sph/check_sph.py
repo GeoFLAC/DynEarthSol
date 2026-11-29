@@ -1495,6 +1495,66 @@ def check_bottom_temperature(tmp):
                'off by up to %.3g K (frame 0 %.3g K)' % (max(off), off[0]))
 
 
+def explicit_heat_step(x, conn, t, dt):
+    """P1 diffusion with the uniform material of the heat capacity fixtures."""
+    edges = x[conn[:, 1:]] - x[conn[:, :1]]
+    size = np.abs(np.linalg.det(edges)) / math.factorial(x.shape[1])
+    grad = np.linalg.inv(edges).transpose(0, 2, 1)
+    grad = np.concatenate((-grad.sum(axis=1, keepdims=True), grad), axis=1)
+    grad_t = np.einsum('eni,en->ei', grad, t[conn])
+    density = 3300 * (1 - 3e-5 * (t[conn].mean(axis=1) - 273))
+    flux, capacity = np.zeros(len(x)), np.zeros(len(x))
+    np.add.at(flux, conn, 3 * size[:, None] * np.einsum('eni,ei->en', grad, grad_t))
+    np.add.at(capacity, conn, (1000 * density * size / conn.shape[1])[:, None])
+    return t - dt * flux / capacity
+
+
+def check_restarted_bottom_temperature(tmp):
+    """Enabling a held bottom on restart takes effect before the first diffusion step."""
+    if not h5py_or_skip('restart bottom temperature'):
+        return
+    dt, tb = 2e11, 1400
+    chunk = dict(CHUNK, outer_radius=1e6, zlength=150e3, xlength=300e3, ylength=200e3,
+                 resolution=50e3)
+    for name, program, mesh in (('sector', exe, {}), ('chunk', exe3d, chunk)):
+        if program is None:
+            continue
+        folder = tmp / name
+        cfg = case(sim={'has_initial_checkpoint': 'yes', 'checkpoint_frame_interval': 1,
+                        'is_outputting_averaged_fields': 'no'},
+                   mesh=mesh, control={'fixed_dt': dt, 'has_thermal_diffusion': 'yes'},
+                   bc={'mantle_temperature': tb, 'has_bottom_temperature': 'no'},
+                   ic={'oceanic_plate_age_in_yr': 3e8}, mat={'alpha': '[3e-5]'})
+        if not ran('%s bottom temperature seed' % name, run(folder, 'seed', cfg, program)):
+            continue
+        if hdf5_frame0(folder / 'seed', '%s bottom temperature restart' % name) is None:
+            continue
+        seed = Dynearthsol(str(folder / 'seed'))
+        x, conn, t, bc = (seed.read_field(0, key) for key in
+                          ('coordinate', 'connectivity', 'temperature', 'bcflag'))
+        flags = bc.astype(int)
+        bottom, free = (flags & 16) != 0, (flags & (16 | 32)) == 0
+        changes = bottom.any() and free.any() and np.abs(t[bottom] - tb).max() > 100
+        t[bottom] = tb
+        cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
+                          restarting_from_frame='0', has_initial_checkpoint='no')
+        cfg['bc']['has_bottom_temperature'] = 'yes'
+        for mode in ('yes', 'no'):
+            cfg['control']['has_thermal_diffusion'] = mode
+            model = 'restart-' + mode
+            what = '%s bottom temperature restart (diffusion %s)' % (name, mode)
+            if not ran(what, run(folder, model, cfg, program)):
+                continue
+            result = Dynearthsol(str(folder / model))
+            expected = explicit_heat_step(x, conn, t, dt) if mode == 'yes' else t
+            expected[bottom] = tb
+            compare = bottom | free
+            difference = np.abs(result.read_field(1, 'temperature')[compare] - expected[compare])
+            err = difference.max() if changes else np.inf
+            expect(what + ' starts with the prescribed bottom', err < 5e-12,
+                   'maximum difference %.6g K' % err)
+
+
 def check_remesh_heat_capacity(tmp):
     """After restoring the bottom arc, the first diffusion step uses the prescribed temperature."""
     tmp.mkdir(parents=True, exist_ok=True)
@@ -1532,18 +1592,8 @@ def check_remesh_heat_capacity(tmp):
     same_mesh = (np.array_equal(conn, d.read_field(fr+1, 'connectivity')) and
                  np.abs(x - d.read_field(fr+1, 'coordinate')).max() < 1e-8)
     free = (bc.astype(int) & (16 | 32)) == 0
-    # Independent P1 gradient on each triangle and lumped heat capacity from the saved field.
-    edges = x[conn[:, 1:]] - x[conn[:, :1]]
-    area = np.abs(np.linalg.det(edges)) / 2
-    grad = np.linalg.inv(edges).transpose(0, 2, 1)
-    grad = np.concatenate((-grad.sum(axis=1, keepdims=True), grad), axis=1)
-    grad_t = np.einsum('eni,en->ei', grad, t[conn])
-    density = 3300 * (1 - 3e-5 * (t[conn].mean(axis=1) - 273))
-    flux, capacity = np.zeros(len(x)), np.zeros(len(x))
-    np.add.at(flux, conn, 3 * area[:, None] * np.einsum('eni,ei->en', grad, grad_t))
-    np.add.at(capacity, conn, (1000 * density * area / 3)[:, None])
-    expected = t[free] - dt * flux[free] / capacity[free]
-    error = np.abs(u[free] - expected).max() if same_mesh and free.any() else np.inf
+    expected = explicit_heat_step(x, conn, t, dt)
+    error = np.abs(u[free] - expected[free]).max() if same_mesh and free.any() else np.inf
     expect('remesh heat capacity: the first diffusion step uses the prescribed bottom temperature',
            error < 5e-12, 'maximum difference %.3g K' % error)
 
@@ -2854,6 +2904,7 @@ try:
     check_option13(tmp)
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)
+    check_restarted_bottom_temperature(tmp / 'bottom-restart')
     check_remesh_heat_capacity(tmp / 'capacity')
     check_external_temperature(tmp)
     check_remesh_pressure(tmp)
