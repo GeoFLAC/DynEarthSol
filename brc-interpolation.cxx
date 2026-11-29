@@ -144,7 +144,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
 #endif
 
     NANOKDTree nano_kdtree(NDIMS, cloud);
-    KNN kdtree(param, old_coord, nano_kdtree, false);
+    KNN kdtree(old_coord, nano_kdtree);
 
 #ifdef NPROF_DETAIL
     nvtxRangePop();
@@ -157,15 +157,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
     int nblocks = (var.nnode + nodes_per_block - 1) / nodes_per_block;
 
     {
-        char knn_be[64]; kdtree.backend_str(knn_be, sizeof(knn_be));
-        char mem_str[32] = "";
-        size_t qm = KNN::query_mem_bytes(nodes_per_block, max_el);
-        if (qm) snprintf(mem_str, sizeof(mem_str), ", %6.1f MB", qm / 1048576.0);
-
-        printf("    Node:             knn: %10s pts (%s) for %11s q w/ %2d k%s",
-                format_with_commas((unsigned long)kdtree.get_npoints()).c_str(), knn_be,
-                format_with_commas((unsigned long)var.nnode).c_str(), max_el, mem_str
-                ); fflush(stdout);
+        kdtree.print_search("    Node:             ", var.nnode, max_el, nodes_per_block);
 
         if (nblocks > 1) {
             printf("/blk (%d x %sq)", nblocks,

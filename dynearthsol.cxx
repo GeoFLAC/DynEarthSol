@@ -365,10 +365,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     // Replacing create_markers()
     var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("markerset")));
-    if (param.control.has_hydration_processes) {
-        var.hydrous_marker_index = var.markersets.size();
-        var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("hydrous-markerset")));
-    }
 
     allocate_variables(param, var);
     var.init_elem_size_n->resize(var.nnode);
@@ -551,12 +547,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 bin_chkpt.read_array(written, "dv surface acc facets");
                 std::vector<std::pair<int,int>> slot(ids.size());   // (facet, index here)
                 for (std::size_t i = 0; i < ids.size(); ++i)
-                    slot[i] = std::make_pair(ids[i], int(i));
+                    slot[i] = std::pair(ids[i], int(i));
                 std::sort(slot.begin(), slot.end());
                 const double_vec saved(acc);
                 std::vector<bool> filled(ids.size(), false);
                 for (std::size_t i = 0; i < written.size(); ++i) {
-                    auto s = std::lower_bound(slot.begin(), slot.end(), std::make_pair(written[i], 0));
+                    auto s = std::lower_bound(slot.begin(), slot.end(), std::pair(written[i], 0));
                     if (s == slot.end() || s->first != written[i] || filled[s->second])
                         die(EXIT_IO_RESTART, "The checkpoint's \"dv surface acc facets\" are not each top facet once.");
                     filled[s->second] = true;
@@ -829,7 +825,7 @@ void update_mesh(const Param& param, Variables& var)
                 top_before[t] = side_wall_top_z(param, var, t);
     }
     surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
-                  *var.plstrain, *var.volume, *var.volume_n, \
+                  *var.plstrain, *var.volume, \
                   var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem);
     var.func_time.surface_time += get_nanoseconds() - surface_start;
     ++var.nsurface;
@@ -1330,18 +1326,8 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
-        if (slow_step) {
-            if (param.control.has_hydration_processes) {
-                // Timed with the phase changes that release these markers; under MPI
-                // it includes the gather to rank zero and the redistribution.
-                const int64_t hydrous_start = get_nanoseconds();
-                advect_hydrous_markers(param, var, 10*var.dt,
-                                       *var.markersets[var.hydrous_marker_index],
-                                       *var.hydrous_elemmarkers);
-                var.func_time.phase_change_time += get_nanoseconds() - hydrous_start;
-            }
+        if (slow_step)
             var.dt = compute_dt(param, var);
-        }
 
         #pragma acc wait
 
@@ -1443,7 +1429,7 @@ int main(int argc, const char* argv[])
             << 100.*var.func_time.remesh_time/duration_ns << "%)/ " << var.nremesh
             << " = " << std::setprecision(2) << remesh_time_avg << " s/remesh\n";
     }
-    // Hydrous markers and the serpentinization grid count here even without a phase change.
+    // The serpentinization grid counts here even without a phase change.
     if (var.nphasechange > 0 || var.func_time.phase_change_time > 0) {
         std::cout << "  PhaseChg: ";
         print_time_ns(var.func_time.phase_change_time);

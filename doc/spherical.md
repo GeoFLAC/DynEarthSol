@@ -106,7 +106,7 @@ world laid over the arc, or a spherical one of radius `outer_radius` in a sector
 180 degrees; in a 3D chunk a spherical one only; none in a full shell.
 
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
-diffusion, hydration processes, other weak-zone, temperature, material and phase-change
+diffusion, other weak-zone, temperature, material and phase-change
 options, and the remeshing options not listed above. The Winkler foundation and the weak
 zone are off unless the cfg sets them.
 

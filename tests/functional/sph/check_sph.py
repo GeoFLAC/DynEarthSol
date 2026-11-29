@@ -1162,6 +1162,43 @@ def check_shell(tmp):
            left < 1e-9 * speed, 'largest velocity left %.3g m/s of %.3g' % (left, speed))
 
 
+def check_prem_depth(tmp):
+    """PREM looks up radial depth in a spherical domain."""
+    ro = 6371e3
+    south = dict(CHUNK, outer_radius=ro, zlength=150e3, xlength=400e3, ylength=300e3,
+                 resolution=50e3, chunk_center_lat=-65)
+    for program, name, mesh in ((exe, 'south-sector', {'angle_min': 145, 'angle_max': 180}),
+                                (exe3d, 'south-chunk', south)):
+        if program is None:
+            continue
+        cfg = case(mesh=dict(mesh, outer_radius=ro, resolution=50e3),
+                   control={'gravity': 9.81, 'ref_pressure_option': 1},
+                   ic={'mattype_option': 1},
+                   mat={'num_materials': 2, 'rho0': '[3200, 3300]'})
+        r = run(tmp / name, name, cfg, program)
+        expect('PREM: %s is 150 km deep' % name,
+               r.returncode == 0 and 'using simplest control.ref_pressure_option' not in r.stdout,
+               'exit %d' % r.returncode)
+
+    # The imported inner boundary reaches 3000 km, below the nominal 2800 km bottom.
+    folder = tmp / 'deep-sector'
+    folder.mkdir(parents=True, exist_ok=True)
+    angles = np.radians([35, 70])
+    pts = [(r * math.sin(a), r * math.cos(a))
+           for r, arc in ((ro, angles), (ro - 3000e3, angles[::-1])) for a in arc]
+    seed = (ro - 1500e3) * np.array([math.sin(angles.mean()), math.cos(angles.mean())])
+    bounds = [((0, 1), 32), ((1, 2), 128), ((2, 3), 16), ((3, 0), 64)]
+    write_poly(folder / 'deep.poly', pts, bounds, seed)
+    cfg = case(mesh={'outer_radius': ro, 'zlength': 2800e3, 'resolution': 500e3,
+                     'meshing_option': 91, 'poly_filename': 'deep.poly'},
+               control={'gravity': 9.81, 'ref_pressure_option': 1},
+               ic={'mattype_option': 1}, mat={'num_materials': 2, 'rho0': '[3200, 3300]'})
+    r = run(folder, 'deep', cfg)
+    expect('PREM: an imported inner boundary below the table is refused',
+           r.returncode == 11 and 'but the mesh reaches ' in r.stdout,
+           'exit %d' % r.returncode)
+
+
 def check_held_spheres(tmp):
     """Free-slip spheres held at their radii stay on them through forced remeshes, with the top
     and bottom nodes pinned (the default) and unpinned (mesh.mmg_remesh_pin_surface = no): a
@@ -1631,24 +1668,45 @@ def check_external_temperature(tmp):
     expect('external temperature: option 90 gives back a field linear in x and z on an annulus',
            err < 1e-6, 'largest difference %.3g K' % err)
 
-    # a missing temperature file, one without the last node, one whose first row lacks its
-    # temperature, and one more node in no triangle, 1 m from a node of the run (the nearest
-    # input node to it)
+    # A rounded row still gives the original field when it is the only match.
     rows = (folder / 'ext.T').read_text().splitlines(True)
+    u, v, temp = (float(s) for s in rows[0].split())
+    near = ['%.17g %.17g %.17g\n' % (u + shift, v, temp) for shift in (-0.0004, 0.0004)]
+    (folder / 'rounded.T').write_text(' \t% COMSOL export\n\n' + near[0] + ''.join(rows[1:]))
+    cfg['ic']['Temp_filename'] = 'rounded.T'
+    if ran('external temperature with one match within 1 mm', run(folder, 'rounded', cfg)):
+        rounded = Dynearthsol(str(folder / 'rounded')).read_field(0, 'temperature')
+        expect('external temperature: one rounded row gives the same field',
+               np.array_equal(rounded, d.read_field(0, 'temperature')))
     (folder / 'short.T').write_text(''.join(rows[:-1]))
     (folder / 'col.T').write_text(rows[0].rsplit(' ', 1)[0] + '\n' + ''.join(rows[1:]))
+    (folder / 'same.T').write_text(rows[0] + ''.join(rows))
+    (folder / 'ambiguous.T').write_text(''.join(near + rows[1:]))
     lone = xz[np.argmin(np.abs(np.linalg.norm(xz, axis=1) - (ro - h / 2)))] + 1
     (folder / 'lone.T').write_text(''.join(rows) + '%.6f %.6f 1000\n' % tuple(lone))
     (folder / 'lone.nodes').write_text((folder / 'ext.nodes').read_text() + '%.6f %.6f\n' % tuple(lone))
     for what, tfile, nfile, code in (('a missing temperature file', 'none.T', 'ext.nodes', 20),
                                      ('a node without a temperature', 'short.T', 'ext.nodes', 12),
                                      ('a row without its temperature', 'col.T', 'ext.nodes', 12),
+                                     ('two rows at the same coordinates', 'same.T', 'ext.nodes', 12),
+                                     ('two rounded rows without an exact match', 'ambiguous.T', 'ext.nodes', 12),
                                      ('a node in no triangle', 'lone.T', 'lone.nodes', 12)):
         cfg['ic']['Temp_filename'] = tfile
         cfg['ic']['Nodes_filename'] = nfile
         r = run(folder, 'bad', cfg)
         expect('external temperature: %s exits %d' % (what, code), r.returncode == code,
                'exit %d' % r.returncode)
+
+    (folder / 'near.nodes').write_text('0 699000\n0.0004 699000\n0 710000\n')
+    (folder / 'near.T').write_text('0 699000 1000\n0 710000 1200\n')
+    (folder / 'near.conn').write_text('0 1 2\n')
+    cfg['ic'].update(Temp_filename='near.T', Nodes_filename='near.nodes',
+                     Connectivity_filename='near.conn')
+    r = run(folder, 'near', cfg)
+    expect('external temperature: nearby nodes cannot reuse one temperature row',
+           r.returncode == 12 and 'already assigned to another node' in r.stdout,
+           'exit %d' % r.returncode)
+
     # one more triangle, on three nodes along a radius, has no area
     (folder / 'flat.conn').write_text((folder / 'ext.conn').read_text() +
                                       '%d %d %d\n' % (0, nphi, 2 * nphi))
@@ -2912,6 +2970,7 @@ try:
     check_surface_budget(tmp, 2)
     check_sector_diffusion(tmp)
     check_coarse_arcs(tmp)
+    check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
         check_surface_budget(tmp, 3)
