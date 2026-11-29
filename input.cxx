@@ -405,7 +405,7 @@ static void declare_parameters(opt::Registry &cfg,
          "slide along the top or bottom and crowd there, as under a free-slip sphere in mantle "
          "convection: pinned, the crowded elements cannot be rebuilt and every quality check "
          "remeshes again. With mesh.geometry_option 1, a boundary held at zero radial velocity "
-         "that lies on a sphere, and the bottom under remeshing_option 1, 11 or 13, go back on "
+         "that lies on a sphere, and the bottom under remeshing_option 1 or 13, go back on "
          "their spheres after a remesh either way; any other moved surface keeps MMG's, within "
          "mmg_hausd_factor * resolution of the old one.")
 
@@ -2709,7 +2709,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "mesh.remeshing_option " << restore << " stops the run as necked "
                           << "through at a remesh that finds a top node less than that above the "
                           << "bottom. A finer mesh.resolution, a smaller mesh.smallest_size, or "
-                          << "mesh.remeshing_option 0 or 10 avoids that.\n";
+                          << "mesh.remeshing_option 0 avoids that.\n";
         }
         if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
             p.mesh.meshing_option != 91)

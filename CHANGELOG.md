@@ -24,7 +24,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `bc.has_bottom_temperature` holds the bottom boundary (z0; the inner arc or
   sphere of a spherical domain) at `bc.mantle_temperature`, from the first
   frame on and through remeshing. Off, the default, no heat flows through the
-  bottom, and remeshing options 1, 2, 11 and 13 still set a rebuilt bottom to
+  bottom, and remeshing options 1 and 13 set a rebuilt bottom to
   the initial field's highest temperature.
 - `mesh.mmg_remesh_pin_surface = no` lets conservative MMG remeshing move the
   top and bottom nodes that lie on no other boundary and coarsen the elements
@@ -306,8 +306,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   with exit 12, naming the row, node or element, on input it cannot use, where
   it used to crash, give NaN or pass silently. A clockwise input triangle (2D)
   now gives a node on its corner that node's own temperature.
-- `Dynearthsol.read_markers` returns the markers' `genesis` from binary saves,
-  as it did from HDF5 ones.
 - A restart no longer stops with "boundary 6 is curved" when an oblique (`n`)
   boundary has bent since the start, as code 1 can at its corners: checkpoints
   carry the boundary normals of the starting mesh, and the restart keeps them.

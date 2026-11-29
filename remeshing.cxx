@@ -5452,11 +5452,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }        
 #endif
 
-        // the bottom options 1, 11 and 13 restored, and each held boundary that lay on a sphere,
+        // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
         // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it
         if (param.mesh.geometry_option == 1) {
             const uint restored = (param.mesh.remeshing_option == 1 ||
-                                   param.mesh.remeshing_option == 11 ||
                                    param.mesh.remeshing_option == 13) ? BOUNDZ0 : 0;
             if (restored) put_on_spheres(param, var, restored);
             const uint held = held_spheres(param) & ~restored;
