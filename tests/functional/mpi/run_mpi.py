@@ -274,6 +274,50 @@ def main():
         print(f"gvs: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
               flush=True)
 
+    # Prescribed slip: root selects the band on its whole mesh and the ranks get their rows. A
+    # step of slip builds the band at the first step and frees it at the next; a ramp through
+    # the run rebuilds it after every remesh and carries it into a restart from an MPI checkpoint.
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        for kind in ("step", "ramp"):
+            cfg = configure(ndims, kind == "ramp", 1000, steps=40, output_interval=10)
+            length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
+            center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
+            cfg["source"] = dict(slip_option="1", slip_start_time_in_yr="0",
+                                 slip_duration_in_yr="0" if kind == "step" else "1e20",
+                                 band_halfwidth="1.0", patch_center=str(center),
+                                 patch_strike="0", patch_dip="45", patch_rake="90",
+                                 patch_length=str(width / 2), patch_width=str(depth / 2),
+                                 patch_slip="1.0")
+            name = f"slip-{kind}-{ndims}d"
+            serial = executables["serial" if ndims == 2 else "serial3d"]
+            mpi = executables["mpi" if ndims == 2 else "mpi3d"]
+            reference, baseline = run(f"{name}-parent", cfg, serial)
+            builds = (reference / "run.log").read_text().count("Prescribed slip: eigenstrain band")
+            if not builds or (kind == "ramp" and not baseline["remeshes"]):
+                raise RuntimeError(f"{name}: the serial run built no band or did not remesh")
+            for ranks in (r for r in args.ranks if r > 1):
+                current, timing = run(f"{name}-mpi{ranks}", cfg, mpi, ranks)
+                if (current / "run.log").read_text().count("Prescribed slip: eigenstrain band") != builds:
+                    raise RuntimeError(f"{name}: ranks={ranks} built the band a different number of times")
+                if "PrescribedSlip" not in timing["kernels"]:
+                    raise RuntimeError(f"{name}: ranks={ranks} never ran the PrescribedSlip operation")
+                exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
+                for frame in range(5):
+                    compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+                results["checks"].append(dict(case=name, ranks=ranks, bit_exact=exact, timing=timing))
+                print(f"{name}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
+                      flush=True)
+            if kind == "ramp":
+                written = current
+                cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(written / "result"),
+                                  restarting_from_frame="2")
+                current, timing = run(f"{name}-restart", cfg, mpi, 2)
+                exact = compare(reference, current, 4, env)
+                results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=exact,
+                                              timing=timing, checkpoint_source=str(written)))
+                print(f"{name}: restart on two ranks from an MPI checkpoint inside the ramp: "
+                      f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+
     # Surface option 1 runs on the ranks between mesh checks, so the 3D checkpoints written
     # between them hold surface accumulators collected from the ranks.
     if args.serial3d:

@@ -10,6 +10,9 @@
 #include "matprops.hpp"
 #include "prescribed_slip.hpp"
 #include "utils.hpp"
+#ifdef USEMPI
+#include "mpi_simulation.hpp"
+#endif
 
 namespace {
 
@@ -368,17 +371,21 @@ double slip_ramp_fraction(const Param& param, double time)
 
 void prepare_prescribed_slip(const Param& param, Variables& var)
 {
-    if (slip_ramp_increment(param, var.time, var.dt) > 0) {
-        if (! var.slip_eigenstrain)
-            build_slip_eigenstrain(param, var);
-        return;
-    }
-
+    const bool applies = slip_ramp_increment(param, var.time, var.dt) > 0;
     const double t_end = (param.source.slip_start_time_in_yr +
                           param.source.slip_duration_in_yr) * YEAR2SEC;
-    if (var.slip_eigenstrain && var.time - var.dt >= t_end) {
-        #pragma acc wait
-        delete var.slip_eigenstrain;
-        var.slip_eigenstrain = nullptr;
+    const bool build = applies && !var.slip_eigenstrain;
+    const bool done = !applies && var.slip_eigenstrain && var.time - var.dt >= t_end;
+    if (!build && !done) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::PrescribedSlip, var)) return;
+#endif
+
+    if (build) {
+        build_slip_eigenstrain(param, var);
+        return;
     }
+    #pragma acc wait
+    delete var.slip_eigenstrain;
+    var.slip_eigenstrain = nullptr;
 }

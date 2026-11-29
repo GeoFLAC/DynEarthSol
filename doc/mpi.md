@@ -173,8 +173,8 @@ authoritative values. Residual norms use a global sum, whose rounding can vary
 with process count.
 
 Rank zero drives initialization/isostasy, scheduling, phase changes, marker
-creation/correction, MMG/interpolation, surface management and
-output. Workers wait during this work. Thus **not every operation is parallel**.
+creation/correction, prescribed-slip band selection, MMG/interpolation,
+surface management and output. Workers wait during this work.
 Rank zero runs this work with its OpenMP threads, so models with phase
 changes or frequent remeshing usually run faster with fewer ranks per node and
 several threads each than with one single-threaded rank per core.

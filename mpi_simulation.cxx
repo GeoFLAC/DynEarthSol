@@ -34,6 +34,7 @@
 #include "mesh.hpp"
 #include "output.hpp"
 #include "phasechanges.hpp"
+#include "prescribed_slip.hpp"
 #include "remeshing.hpp"
 #include "rheology.hpp"
 #include "runtime_info.hpp"
@@ -500,6 +501,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(SwapVolume);
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
+        OP_NAME(PrescribedSlip);
         OP_NAME(Collect);
         OP_NAME(Geometry);
         OP_NAME(Boundary);
@@ -517,8 +519,8 @@ const char* op_name(MpiOp op) {
 // Management operations run on root's global mesh, not in compact kernels.
 bool management(MpiOp op) {
     return op == MpiOp::State || op == MpiOp::Remesh || op == MpiOp::Surface || op == MpiOp::PhaseChange ||
-           op == MpiOp::Report || op == MpiOp::Collect || op == MpiOp::Geometry ||
-           op == MpiOp::Boundary || op == MpiOp::Sample;
+           op == MpiOp::PrescribedSlip || op == MpiOp::Report || op == MpiOp::Collect ||
+           op == MpiOp::Geometry || op == MpiOp::Boundary || op == MpiOp::Sample;
 }
 
 // Mesh checks and requested surface reports run the surface processes on root's whole
@@ -1307,6 +1309,12 @@ struct MpiSimulation::Impl {
             phase_inputs();
             if (rank == 0) phase_changes(param, *master);
             scatter_elemmarkers();
+            break;
+        case MpiOp::PrescribedSlip:
+            // Root selects the band on its whole mesh, or frees it; the ranks get their rows.
+            full();
+            if (rank == 0) prepare_prescribed_slip(param, *master);
+            distribute(false);
             break;
         case MpiOp::Collect:
             full();

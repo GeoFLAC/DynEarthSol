@@ -10,6 +10,6 @@
 #define MPI_ELEMENT_VECTORS(F) F(volume) F(volume_old) F(edvoldt) F(plstrain) \
  F(delta_plstrain) F(plstrain_remesh) F(stressyy) F(dpressure) F(viscosity) \
  F(old_mean_stress) F(radiogenic_source) F(dyn_fric_coeff) F(state_variable)
-#define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate)
+#define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate) F(slip_eigenstrain)
 #endif
 #endif
