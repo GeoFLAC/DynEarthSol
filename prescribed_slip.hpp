@@ -26,6 +26,9 @@ class HDF5Output;
 // In 2D y and length are ignored. Dies on a malformed line; rows without slip are skipped.
 std::vector<SlipPatch> read_subfault_table(const std::string& filename);
 
+// Area and area times slip must be representable in model units.
+bool representable_slip_potency(double length, double width, double slip);
+
 // Length and width (in m) of a rupture of moment magnitude mw and the given rake by
 // source.scaling_relation_option 1: Wells and Coppersmith (1994, table 2A), subsurface
 // rupture length and down-dip width, for strike-slip, reverse or normal faulting by rake.

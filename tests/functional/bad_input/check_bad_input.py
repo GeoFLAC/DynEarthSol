@@ -338,13 +338,16 @@ def main() -> int:
     # Keep a valid first row so silently skipping a malformed row cannot pass as an empty table.
     patch = "0.5 0 -0.5 0 45 90 0.01 0.4 0.4"
     malformed = (patch + " junk", "+", patch + " 1", patch.replace("0.01", "nan"))
-    for row in malformed:
+    bad_subfaults = [(row, "must list 9 finite numbers") for row in malformed]
+    bad_subfaults.append(("0.5 0 -0.5 0 45 90 1e200 0.4 1e200",
+                          "must give a finite, positive area and slip potency"))
+    for row, diagnostic in bad_subfaults:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
             folder = Path(tmp)
             (folder / "subfaults.txt").write_text(patch + " # valid comment\n" + row + "\n")
             cfg = append("[source]\nslip_option = 3\nsubfault_filename = subfaults.txt")(base)
             result = run(exe, cfg, folder)
-            message = "subfaults.txt:2 must list 9 finite numbers"
+            message = f"subfaults.txt:2 {diagnostic}"
             check(f"rejects: subfault row {row!r}", result.returncode == EXIT_CONFIG_DATA
                   and message in result.stdout, result.stdout.strip().splitlines()[-4:])
 
@@ -353,12 +356,15 @@ def main() -> int:
     nonfinite_source = (("slip_duration_in_yr", "nan"), ("slip_duration_in_yr", "inf"),
                         ("slip_start_time_in_yr", "1e308"), ("patch_width", "inf"),
                         ("band_halfwidth", "inf"), ("patch_strike", "nan"))
-    for key, value in nonfinite_source:
+    bad_source = [({key: value}, f"source.{key}") for key, value in nonfinite_source]
+    bad_source.append(({"patch_width": "1e200", "patch_slip": "1e200"}, "area and slip potency"))
+    for invalid, diagnostic in bad_source:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
-            settings = "\n".join(f"{name} = {setting}" for name, setting in {**source, key: value}.items())
+            settings = "\n".join(f"{name} = {setting}" for name, setting in {**source, **invalid}.items())
             result = run(exe, append("[source]\n" + settings)(base), Path(tmp))
-            check(f"rejects: source.{key} = {value}", result.returncode == EXIT_CONFIG_VALUE
-                  and f"source.{key}" in result.stdout, result.stdout.strip().splitlines()[-4:])
+            label = ", ".join(f"source.{key} = {value}" for key, value in invalid.items())
+            check(f"rejects: {label}", result.returncode == EXIT_CONFIG_VALUE
+                  and diagnostic in result.stdout, result.stdout.strip().splitlines()[-4:])
 
     for name, edit, text in PREM_REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
@@ -394,7 +400,7 @@ def main() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    count = len(REJECTED) + len(malformed) + len(nonfinite_source) + len(PREM_REJECTED) + len(ACCEPTED) + 2 + tested_3d
+    count = len(REJECTED) + len(bad_subfaults) + len(bad_source) + len(PREM_REJECTED) + len(ACCEPTED) + 2 + tested_3d
     print(f"\nall {count} cases behave as required")
     return 0
 

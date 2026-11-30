@@ -2365,6 +2365,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (!finite_positive(p.source.patch_width) || !finite_positive(p.source.patch_slip)) {
                 die(EXIT_CONFIG_VALUE, "source.patch_width and source.patch_slip must be finite and > 0.");
             }
+            if (!representable_slip_potency(p.source.patch_length, p.source.patch_width, p.source.patch_slip))
+                die(EXIT_CONFIG_VALUE, "source patch dimensions and slip must give a finite, positive area and slip potency.");
             if (!std::all_of(p.source.patch_center.begin(), p.source.patch_center.end(), finite))
                 die(EXIT_CONFIG_VALUE, "source.patch_center coordinates must be finite.");
         }

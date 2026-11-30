@@ -340,6 +340,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   when the checkpoint contains the original inputs.
 - Prescribed slip rejects nonfinite source parameters and subfault rows that do
   not contain exactly nine finite values.
+- Prescribed slip checks that patch area, potency, moment and eigenstrain are
+  representable before applying them to the stress update.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -17,6 +18,29 @@
 #endif
 
 namespace {
+
+bool finite_positive(double value)
+{
+    return value > 0 && std::isfinite(value);
+}
+
+
+double patch_area(double length, double width)
+{
+#ifdef THREED
+    return length * width;
+#else
+    (void) length;
+    return width;  // per unit length out of the plane
+#endif
+}
+
+
+[[noreturn]] void invalid_slip_patch(std::size_t patch, const char* reason)
+{
+    die_error(EXIT_CONFIG_VALUE, "prescribed slip patch ", patch, ' ', reason, ".");
+}
+
 
 // Moment (N m) of moment magnitude mw, Hanks and Kanamori (1979) as in earthquake_state.cxx
 double moment_of_magnitude(double mw)
@@ -145,13 +169,16 @@ void sym_outer(const double a[NDIMS], const double b[NDIMS], double t[NSTR])
 }
 
 
-// Frobenius norm of a symmetric tensor_t entry; the shear components count twice
-double frobenius(const double t[NSTR])
+// Integrate the symmetric eigenstrain norm with the rigidity-weighted band volume.
+double band_moment(const double t[NSTR], double mu_volume)
 {
-    double sum = 0;
-    for (int i=0; i<NDIMS; ++i) sum += t[i]*t[i];
-    for (int i=NDIMS; i<NSTR; ++i) sum += 2*t[i]*t[i];
-    return std::sqrt(sum);
+    double norm = 0;
+    for (int i=0; i<NSTR; ++i) {
+        const double weighted = t[i] * mu_volume;
+        norm = std::hypot(norm, weighted);
+        if (i >= NDIMS) norm = std::hypot(norm, weighted);
+    }
+    return std::sqrt(2.0) * norm;
 }
 
 
@@ -187,12 +214,16 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
 
     const std::ios::fmtflags flags = std::cout.flags();
     const std::streamsize precision = std::cout.precision();
-    std::cout << "  Prescribed slip: eigenstrain band of half-width " << std::lround(halfwidth)
+    std::cout << "  Prescribed slip: eigenstrain band of half-width " << halfwidth
               << " m on " << patches.size() << " patch(es), " << var.nelem << " elements\n";
 
     double total_moment = 0;
+    double overlap_bound = 0;
     for (std::size_t p=0; p<patches.size(); ++p) {
         const SlipPatch& sp = patches[p];
+        const double area = patch_area(sp.length, sp.width);
+        if (!finite_positive(area))
+            invalid_slip_patch(p, "requires a finite, positive area");
         double as3[3], ad3[3], n3[3], d3[3];
         slip_patch_frame(sp.strike, sp.dip, sp.rake, as3, ad3, n3, d3);
         double as[NDIMS], ad[NDIMS], n[NDIMS], d[NDIMS];
@@ -200,12 +231,6 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
         to_model(ad3, ad);
         to_model(n3, n);
         to_model(d3, d);
-
-#ifdef THREED
-        const double area = sp.length * sp.width;
-#else
-        const double area = sp.width;  // per unit length out of the plane
-#endif
 
         int count = 0;
         double band_volume = 0, mu_volume = 0;
@@ -230,9 +255,24 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
                       " contains no element centroid; ",
                       "widen source.band_halfwidth or check the patch position.");
         }
+        if (!finite_positive(band_volume) || !finite_positive(mu_volume))
+            invalid_slip_patch(p, "requires a finite, positive band volume and rigidity");
         const double mu = mu_volume / band_volume;
+        if (!finite_positive(mu))
+            invalid_slip_patch(p, "requires a finite, positive mean rigidity");
         // a moment sets the slip through the band's own rigidity
         const double slip = sp.moment > 0 ? sp.moment / (mu * sp.length * sp.width) : sp.slip;
+        if (!finite_positive(slip))
+            invalid_slip_patch(p, "requires finite, positive slip");
+        const double potency = area * slip;
+        if (!finite_positive(potency))
+            invalid_slip_patch(p, "requires a finite, positive slip potency");
+        const double moment = mu * potency;
+        if (!finite_positive(moment))
+            invalid_slip_patch(p, "requires a finite, positive moment");
+        total_moment += moment;
+        if (!std::isfinite(total_moment))
+            invalid_slip_patch(p, "makes the total moment nonfinite");
 
         double s[NDIMS];
         for (int i=0; i<NDIMS; ++i) s[i] = slip * d[i];
@@ -241,18 +281,22 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
 
         // potency A sym(s (x) n) spread over the band's actual volume
         const double scale = area / band_volume;
+        double scaled[NSTR];
+        double max_component = 0;
+        for (int i=0; i<NSTR; ++i) {
+            scaled[i] = scale * sn[i];
+            if (!std::isfinite(scaled[i]))
+                invalid_slip_patch(p, "gives nonfinite eigenstrain");
+            max_component = std::max(max_component, std::abs(scaled[i]));
+        }
+        if (max_component == 0)
+            invalid_slip_patch(p, "gives zero eigenstrain after normalization");
+        overlap_bound += max_component;
         for (int e=0; e<var.nelem; ++e) {
             if (!in_band[e]) continue;
             for (int i=0; i<NSTR; ++i)
-                eps[e][i] += scale * sn[i];
+                eps[e][i] += scaled[i];
         }
-        // sym(s (x) n) has Frobenius norm |s|/sqrt(2) when s lies in the plane, so this
-        // equals mu A |s| unless the frame is wrong
-        double scaled[NSTR];
-        for (int i=0; i<NSTR; ++i) scaled[i] = scale * sn[i];
-        const double moment_band = std::sqrt(2.0) * frobenius(scaled) * mu_volume;
-        const double moment = mu * area * slip;
-        total_moment += moment;
 
         if (report_each) {
             std::cout << std::scientific << std::setprecision(4)
@@ -262,13 +306,20 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
                 std::cout << ", length " << sp.length << " m, width " << sp.width
                           << " m, slip " << slip << " m";
             std::cout << ", M0 " << moment << (NDIMS == 3 ? " N m" : " N m/m")
-                      << " (band sum " << moment_band << ")";
+                      << " (band sum " << band_moment(scaled, mu_volume) << ")";
 #ifdef THREED
             std::cout << std::fixed << std::setprecision(2)
                       << ", Mw " << (2.0 / 3.0) * (std::log10(moment) - 9.1);
 #endif
             std::cout << '\n';
         }
+    }
+    // The component bound avoids scanning the mesh for ordinary patch sums.
+    if (!std::isfinite(overlap_bound)) {
+        for (int e=0; e<var.nelem; ++e)
+            for (int i=0; i<NSTR; ++i)
+                if (!std::isfinite(eps[e][i]))
+                    die(EXIT_CONFIG_VALUE, "Overlapping prescribed slip patches give nonfinite eigenstrain.");
     }
     std::cout << std::scientific << std::setprecision(4)
               << "    total M0 " << total_moment << (NDIMS == 3 ? " N m" : " N m/m");
@@ -282,6 +333,13 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
 }
 
 } // namespace
+
+
+bool representable_slip_potency(double length, double width, double slip)
+{
+    const double area = patch_area(length, width);
+    return finite_positive(area) && finite_positive(area * slip);
+}
 
 
 std::vector<SlipPatch> read_subfault_table(const std::string& filename)
@@ -327,6 +385,10 @@ std::vector<SlipPatch> read_subfault_table(const std::string& filename)
             ) {
             die_error(EXIT_CONFIG_DATA, filename, ":", lineno, ": dip must be in (0, 90], ",
                       "slip >= 0, and length and width > 0.");
+        }
+        if (p.slip > 0 && !representable_slip_potency(p.length, p.width, p.slip)) {
+            die_error(EXIT_CONFIG_DATA, filename, ":", lineno,
+                      " must give a finite, positive area and slip potency.");
         }
 #ifndef THREED
         double as[3], ad[3], n3[3], d[3];
