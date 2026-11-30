@@ -18,7 +18,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
-from Dynearthsol import Dynearthsol, scan_frames
+from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
 from des_case import initial_porosity, material_properties, mean_stress_modulus, read_config, reset_boundaries, run_des, write_json
@@ -62,6 +62,14 @@ def configuration(case):
         reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
         velocity = '.1' if case == 'domain-add' else '-.1'
         cfg['bc'].update(vbc_val_z0=velocity, vbc_val_z1=velocity)
+    if case == 'domain-prescribed':
+        cfg['control'].update(has_PT='false', inertial_scaling='1e5',
+                              has_poroelastic_pressure_feedback='false')
+        cfg['mat']['hydraulic_perm'] = '[0]'
+        jump = .00075/YEAR2SEC
+        cfg['bc'].update(hbc_z0='2', hbc_val_z0='40000', num_hbc_period_z0='3',
+                         hbc_period_z0_time_in_yr=json.dumps([0, jump, jump]),
+                         hbc_period_z0_ratio='[0.4, 0.4, 1]')
     return cfg
 
 
@@ -158,7 +166,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     records = []
     for case in ('drained', 'sealed', 'explicit', 'gvs',
-                 'uncoupled', 'domain-add', 'domain-remove', 'porosity', 'stiff-fluid'):
+                 'uncoupled', 'domain-add', 'domain-remove', 'domain-prescribed', 'porosity', 'stiff-fluid'):
         folder = output/case
         folder.mkdir()
         cfg = configuration(case)
@@ -179,7 +187,13 @@ def main():
         for i, (a, b) in enumerate(remeshes):
             before, after = (inventories(model, r['frame'], cfg) for r in (a, b))
             scale = max(abs(before['mobile']), 1e-20)
-            if case.startswith('domain'):
+            if case == 'domain-prescribed':
+                for row in (a, b):
+                    frame = row['frame']
+                    z = model.read_field(frame, 'coordinate')[:, -1]
+                    pressure = model.read_field(frame, 'pore pressure')
+                    np.testing.assert_array_equal(pressure[z == z.min()], 40000)
+            elif case.startswith('domain'):
                 swept = before['mobile']*(after['volume']/before['volume']-1)
                 assert abs(mobile_changes[i]-swept) < 1e-10*scale, (case, a['frame'], mobile_changes[i], swept)
             else:

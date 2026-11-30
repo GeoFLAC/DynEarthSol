@@ -18,12 +18,13 @@ from Dynearthsol import Dynearthsol
 from des_case import digest, read_config, reset_boundaries, restart_check, run_model, write_json
 
 
-def initial_loading(exe, output):
+def initial_loading(exe, output, gravity):
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim']['max_steps'] = '1'
-    cfg['control'].update(has_PT='false', gravity='10', fixed_dt='0.01')
+    cfg['control'].update(has_PT='false', gravity=str(gravity), fixed_dt='0.01')
     reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0')
-    cfg['bc']['stress_bc_z1'] = '0'
+    prescribed = 20000
+    cfg['bc'].update(stress_bc_z1='0', hbc_x0='1', hbc_z1='2', hbc_val_z1=str(prescribed))
     cfg['ic'].update(excess_pore_pressure='1e5', has_body_force_adjustment='false', weakzone_option='0')
     cfg['mat'].update(num_materials='2', mattype_ref='1', bulk_modulus='[1e7, 2e9]',
                       shear_modulus='[1e7, 1.5e9]', porosity='[0.3, 0.25]', biot_coeff='[1, 0.6]',
@@ -31,12 +32,19 @@ def initial_loading(exe, output):
                       bulk_modulus_s='[37e9, 5e9]')
     output.mkdir()
     model = run_model(exe, output, cfg, 'loading')
-    z = model.read_field(0, 'coordinate')[:, -1]
+    coord = model.read_field(0, 'coordinate')
+    z = coord[:, -1]
     pressure = model.read_field(0, 'pore pressure')
     storage = 0.25/2e9 + (0.6-0.25)/5e9
     modulus = 2e9 + 4*1.5e9/3
     excess = 0.6*1e5/(modulus*storage + 0.6**2)
-    expected = -1200*10*z + excess
+    hydrostatic = -1200*gravity*z
+    expected = hydrostatic + excess
+    top = z == 0
+    held = (coord[:, 0] == 0) & ~top
+    assert top.any() and held.any() and (~(top | held)).any()
+    expected[held] = hydrostatic[held]
+    expected[top] = prescribed
     np.testing.assert_allclose(pressure, expected, atol=1e-8, rtol=1e-12)
     return dict(reference_excess_pressure_Pa=excess,
                 max_absolute_pressure_error_Pa=float(np.max(np.abs(pressure-expected))))
@@ -66,7 +74,9 @@ def main():
         summary['cases'][name] = dict(ndims=int(model.ndims), hydrostatic_head_m=head,
             max_absolute_pressure_error_Pa=max(errors),
             stationary_and_exact_restart=True)
-    summary['initial_loading'] = initial_loading(exe, output/'initial-loading')
+    summary['initial_loading'] = initial_loading(exe, output/'initial-loading', gravity=10)
+    summary['initial_loading_zero_gravity'] = initial_loading(exe, output/'initial-loading-zero-gravity',
+                                                             gravity=0)
     write_json(output / 'summary.json', summary)
     print('PASS: hydrostatic head, reference-material excess pressure and exact hydrostatic restart')
 

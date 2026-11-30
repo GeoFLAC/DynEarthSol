@@ -1857,7 +1857,7 @@ static void test_darcy_gravity_limit() {
             strain[e][0]=.002;
             for(int d=0;d<NSTR;++d) m->stress[e][d]=0;
         }
-        remap.restore(m->param,m->var);
+        remap.restore(m->param,m->var,*rate);
         for(int n=0;n<nn;++n) {
             check("remap physical content independent of strain interpolation",
                   (storage*(m->pressure[n]-1e5)+.6*.001)/(.6*.001),0);
@@ -1874,10 +1874,43 @@ static void test_darcy_gravity_limit() {
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
         std::fill(flags->begin(),flags->end(),BOUNDZ1); m->var.hbc_types[iboundz1]=1;
-        fixed.restore(m->param,m->var);
+        fixed.restore(m->param,m->var,*rate);
         for(int n=0;n<nn;++n)
-            check("all-Dirichlet remap preserves imposed pressure",m->pressure[n],fixed_pressure);
-        std::fill(flags->begin(),flags->end(),0); m->var.hbc_types[iboundz1]=0;
+            check("all-Dirichlet remap preserves held pressure",m->pressure[n],fixed_pressure);
+
+        std::fill(flags->begin(),flags->end(),0);
+        (*flags)[0] = BOUNDZ1;
+        m->var.hbc_types[iboundz1] = 2;
+        m->param.bc.hbc_val[iboundz1] = 2e5;
+        m->pressure.assign(nn,1e5);
+        m->pressure_increment.assign(nn,0);
+        for (int e = 0; e < ne; ++e)
+            m->stress[e][0] = -1e6;
+        ContentRemap prescribed(m->param,m->var);
+        prescribed.transfer(m->param,m->var,m->coord,m->connectivity);
+        prescribed.restore(m->param,m->var,*rate);
+        check("remap sets the prescribed pressure exactly",m->pressure[0] == 2e5,1);
+        double content_change = 0;
+        for (int e = 0; e < ne; ++e) {
+            double mean_change = 0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                mean_change += (m->pressure[m->connectivity[e][j]] - 1e5)/NODES_PER_ELEM;
+            content_change += storage*m->volume[e]*mean_change;
+            check("prescribed-pressure remap preserves effective stress",
+                  (m->stress[e][0] + .6*mean_change)/1e6,-1);
+        }
+        check("prescribed-pressure remap conserves fluid content",content_change/(storage*1e5),0);
+
+        std::fill(flags->begin(),flags->end(),BOUNDZ1);
+        m->param.bc.hbc_val[iboundz1] = 1e-9;
+        m->pressure.assign(nn,1e8);
+        update_pore_pressure(m->param,m->var,m->pressure,m->pressure_increment,
+                             *rate,m->tmp_result,m->stress,*old_mean);
+        for (int n = 0; n < nn; ++n)
+            check("prescribed pressure survives a large drop",m->pressure[n] == 1e-9,1);
+
+        std::fill(flags->begin(),flags->end(),0);
+        m->var.hbc_types[iboundz1] = 0;
         m->var.strain=nullptr;
         m->param.control.has_poroelastic_pressure_feedback=feedback;
     }

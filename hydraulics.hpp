@@ -158,7 +158,7 @@ public:
     ContentRemap(const Param &param, const Variables &var);
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity);
-    void restore(const Param &param, Variables &var) const;
+    void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
     bool linear;
     elem_cache old_content;

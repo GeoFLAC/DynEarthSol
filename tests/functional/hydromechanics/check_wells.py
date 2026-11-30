@@ -30,7 +30,7 @@ BALANCE_RTOL = 1e-9
 
 
 from check_fluid_remap import configuration as remesh_configuration
-from des_case import material_options, mean_stress_modulus, read_config, restart_check, run_des, write_json
+from des_case import material_options, mean_stress_modulus, read_config, reset_boundaries, restart_check, run_des, write_json, write_poly
 from des_test_utils import checkpoint_arrays, lumped_volumes, simplex_volumes
 
 def config(dim, edge):
@@ -112,6 +112,33 @@ def trimmed_screen(exe, folder, dim):
     return dict(remeshed=True, exact_restart=True, well_rate=-rate)
 
 
+def translated_screen(exe, folder):
+    folder.mkdir()
+    top = -(2**24)
+    poly = folder/'box.poly'
+    write_poly(poly, [(0, top-1), (1, top-1), (1, top), (0, top)],
+               [(0, 1, 16), (1, 2, 2), (2, 3, 32), (3, 0, 1)], [(.5, top-.5, 0, .001)])
+    cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
+    cfg['sim'].update(max_steps='1', modelname='translated')
+    cfg['mesh'].update(meshing_option='90', poly_filename=poly.name, resolution='.03125',
+                       largest_size='.03125', smallest_size='.03125')
+    cfg['control'].update(has_PT='false', gravity='0', fixed_dt='.01', has_thermal_diffusion='false',
+                          has_poroelastic_pressure_feedback='false')
+    cfg['mat']['hydraulic_perm'] = '[0]'
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0', stress_bc='0')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
+    rate = 1e-8
+    cfg['fluid_source'] = dict(num_wells='1', well_x='[0.41]', well_screen_bottom=f'[{top-.875}]',
+                               well_screen_top=f'[{top-.125}]', well_rate=f'[{rate}]')
+    run_des(exe, folder, 'input', cfg)
+    model = Dynearthsol(str(folder/'translated'))
+    assert model.ndims == 2
+    supplied = -model.read_field(1, 'fluid balance')[2]
+    expected = rate * cfg.getfloat('control', 'fixed_dt')
+    np.testing.assert_allclose(supplied, expected, rtol=BALANCE_RTOL, atol=0)
+    return dict(relative_volume_error=float(abs(supplied-expected)/expected))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('executable', type=Path)
@@ -131,6 +158,8 @@ def main():
         summary[name] = dict(frames=frames, max_balance_error_over_pumped=worst)
         ok &= worst < BALANCE_RTOL
     summary['trimmed_screen'] = trimmed_screen(exe, output/'trimmed-screen', dim)
+    if dim == 2:
+        summary['translated_screen'] = translated_screen(exe, output/'translated-screen')
     print(json.dumps(summary, indent=2))
     write_json(output / 'summary.json', summary)
     return 0 if ok else 1

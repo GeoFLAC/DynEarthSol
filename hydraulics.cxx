@@ -350,13 +350,14 @@ void place_well_screens(const Param &param, Variables &var, const double_vec *en
         const std::size_t first = placed.length.size();
         double covered = 0;
         if (!ends) {
-            // The configured vertical screen, with z for t.
+            // Parameterize the screen from its bottom, using local distances.
             double a[NDIMS] = {bc.well_x[w]}, d[NDIMS] = {0};
 #ifdef THREED
             a[1] = bc.well_y[w];
 #endif
-            d[NDIMS-1] = 1;
-            covered = clip_segment(var, bounds, a, d, zb, zt, 1, w, placed);
+            a[NDIMS-1] = zb;
+            d[NDIMS-1] = zt - zb;
+            covered = clip_segment(var, bounds, a, d, 0, 1, d[NDIMS-1], w, placed);
         } else {
             // Each piece of the previous mesh, straight between its two ends,
             // keeps its length in the material.
@@ -458,13 +459,6 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
         }
         return;
     }
-    if (param.control.gravity == 0) {
-        for (int n = 0; n < var.nnode; ++n)
-            if (prescribed_pressure(var, pressure_boundary(n, var), boundary_value, ppressure[n]))
-                dppressure[n] = 0;
-        return;
-    }
-
     const Mat &mat = param.mat;
     const int ref = mat.mattype_ref;
     const double weight = mat.fluid_rho0[ref] * param.control.gravity;
@@ -483,7 +477,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
             dppressure[i] = 0;
             continue;
         }
-        ppressure[i] = -weight * (z - param.ic.hydrostatic_head);
+        ppressure[i] = weight == 0 ? 0 : -weight * (z - param.ic.hydrostatic_head);
         if (side < 0) ppressure[i] += pressure_excess;
         dppressure[i] = 0.0;
     }
@@ -640,13 +634,16 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         const double p0 = ppressure[n], mass = (*var.hmass)[n];
         bad_point_storage |= point_rate != 0 && !(mass > 0 && std::isfinite(mass));
         const int side = sides ? sides[n] : pressure_boundary(n, var);
-        double increment = 0;
-        if (side < 0 && mass > 0)
+        double increment = 0, pressure = p0;
+        if (side < 0 && mass > 0) {
             increment = tdot[n] * dt / mass;
-        else if (side >= 0 && var.hbc_types[side] == 2)
-            increment = p0 - boundary_value[side];
+            pressure -= increment;
+        } else if (side >= 0 && var.hbc_types[side] == 2) {
+            pressure = boundary_value[side];
+            increment = p0 - pressure;
+        }
         const double change = -mass * increment;
-        ppressure[n] = p0 - increment;
+        ppressure[n] = pressure;
         dppressure[n] += increment;
         stored += change;
         if (has_wells) wells -= well_rate * dt;
@@ -786,6 +783,28 @@ void remap_content(const Variables &var, int n, const RemapCoefficients &coef, b
     value[0] = coef.storage*(*var.ppressure)[n];
     if (feedback) value[0] += coef.strain;
     value[1] = -coef.lag*(*var.dppressure)[n];
+}
+
+// A mesh projection leaves the effective stress at the mechanical time level
+// unchanged. The free-node correction and any imposed pressures both contribute.
+void shift_remapped_stress(const Variables &var, double free_change,
+                           const double_vec *prescribed_change)
+{
+    for (int e = 0; e < var.nelem; ++e) {
+        int free = 0;
+        double fixed_change = 0;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const int n = (*var.connectivity)[e][j];
+            free += pressure_boundary(n,var) < 0;
+            if (prescribed_change) fixed_change += (*prescribed_change)[n];
+        }
+        const double alpha = var.mat->alpha_biot(e);
+        double shift = -alpha*free_change*free;
+        if (prescribed_change) shift -= alpha*fixed_change;
+        shift /= NODES_PER_ELEM;
+        for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += shift;
+        if (var.mat->is_plane_strain) (*var.stressyy)[e] += shift;
+    }
 }
 
 } // namespace
@@ -943,10 +962,26 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     }
 }
 
-void ContentRemap::restore(const Param &param, Variables &var) const
+void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change) const
 {
-    if (!linear) return;
+    if (!param.control.has_hydraulic_diffusion) return;
     #pragma acc wait
+    const double_vec *prescribed_change = nullptr;
+    if (std::find(std::begin(var.hbc_types), std::end(var.hbc_types), 2) != std::end(var.hbc_types)) {
+        double boundary_value[nbdrytypes_hydro] = {};
+        hydraulic_boundary_values(param.bc, var, var.time, var.time, boundary_value);
+        for (int n = 0; n < var.nnode; ++n) {
+            double &p = (*var.ppressure)[n];
+            const double old = p;
+            prescribed_pressure(var, pressure_boundary(n,var), boundary_value, p);
+            pressure_change[n] = p - old;
+            if (pressure_change[n] != 0) prescribed_change = &pressure_change;
+        }
+    }
+    if (!linear) {
+        if (prescribed_change) shift_remapped_stress(var, 0, prescribed_change);
+        return;
+    }
     double current[2] = {}, current_magnitude[2] = {}, imported[2] = {}, capacity[2] = {};
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     for (int e = 0; e < var.nelem; ++e) {
@@ -985,14 +1020,7 @@ void ContentRemap::restore(const Param &param, Variables &var) const
         (*var.dppressure)[n] += correction[1];
     }
     const double mechanical = correction[0]+(hydraulic_strain_form(param) ? 0 : correction[1]);
-    for (int e = 0; e < var.nelem; ++e) {
-        int free = 0;
-        for (int j = 0; j < NODES_PER_ELEM; ++j)
-            free += pressure_boundary((*var.connectivity)[e][j],var) < 0;
-        const double shift = -var.mat->alpha_biot(e)*mechanical*free/NODES_PER_ELEM;
-        for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += shift;
-        if (var.mat->is_plane_strain) (*var.stressyy)[e] += shift;
-    }
+    shift_remapped_stress(var, mechanical, prescribed_change);
     double remaining[2] = {};
     for (int e = 0; e < var.nelem; ++e) {
         const auto coef = remap_coefficients(param,var,e);

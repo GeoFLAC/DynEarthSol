@@ -5081,7 +5081,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // before mass assembly uses its velocity scale.
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-    fluid_remap.restore(param,var);
+    fluid_remap.restore(param,var,*var.ntmp);
 
 
     #pragma acc wait

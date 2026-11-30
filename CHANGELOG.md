@@ -377,6 +377,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Fixed-property saturated remeshing preserves global linear Biot excess
   content and its pending pressure buffer separately. Geometric domain
   transfer and prescribed-pressure reactions have their own report.
+- Prescribed hydraulic pressures are enforced at the end of each
+  substep and on the remeshed boundary at the same physical time.
+- Well screen integration uses distances measured from the screen bottom
+  to retain accuracy on translated meshes.
 
 - Solver help documents hydraulic pressure/flux boundary types, stress
   signs, fluid-viscosity units and the actual simplex mesh layouts and
@@ -408,7 +412,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   density even when a nonzero porosity is configured.
 - `ic.hydrostatic_head` sets the elevation of zero hydrostatic gauge pressure,
   with a default of 0 m. Initial excess pressure from a uniaxial load uses
-  the properties of `mat.mattype_ref`.
+  the properties of `mat.mattype_ref` and applies at zero gravity as well.
 
 - Poroelastic pressure storage and initial excess-pressure loading include
   grain compressibility from `bulk_modulus_s`, with Biot's
