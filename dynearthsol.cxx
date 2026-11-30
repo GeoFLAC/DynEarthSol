@@ -225,8 +225,20 @@ void init(const Param& param, Variables& var)
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
-    if(param.control.has_hydraulic_diffusion)
+    if (param.control.has_hydraulic_diffusion) {
         initial_hydrostatic_state(param, var, *var.ppressure, *var.dppressure);
+        if (param.mat.rheol_type == MatProps::rh_viscous) {
+            // The viscous law reconstructs total mean stress as K*eps_v - alpha*p.
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+            for (int e = 0; e < var.nelem; ++e) {
+                const auto pressure = element_pressure<false>(var, e, *var.ppressure,
+                                                              *var.dppressure, false, true);
+                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.mean;
+                const double normal_strain = effective / var.mat->bulkm(e) / NDIMS;
+                for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] = normal_strain;
+            }
+        }
+    }
 
     initial_weak_zone(param, var, *var.plstrain);
     *var.plstrain_remesh = *var.plstrain;   // a prescribed weak zone is not R2 growth

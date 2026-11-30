@@ -808,23 +808,10 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
                 double p;
                 if (i==iboundz0 && param.bc.has_winkler_foundation) {
-                    double rho_effective = var.mat->rho(e);  // Base density of the solid material
-
-                    // If hydraulic diffusion is active, modify the density to account for porosity and fluid content
-                    if (param.control.has_hydraulic_diffusion) {
-                        rho_effective = hydraulic_bulk_density(*var.mat, e);
-                        // Winkler foundation for the bottom boundary with adjusted effective density
-                        p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *  // Effective density with hydraulic diffusion
-                            param.control.gravity * (zcenter + param.mesh.zlength);  // Adjust for depth from base
-                    }
-                    else
-                    {
-                        // Winkler foundation for the bottom boundary with adjusted effective density
-                        p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *  // Effective density with hydraulic diffusion
-                            param.control.gravity * (zcenter + param.mesh.zlength);  // Adjust for depth from base
-                    }
+                    const double density = param.control.has_hydraulic_diffusion
+                        ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+                    p = var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
+                        param.control.gravity * (zcenter + param.mesh.zlength);
                 }
                 else if (i==iboundz1 && param.bc.has_water_loading) {
                     // hydrostatic water loading for the surface boundary
