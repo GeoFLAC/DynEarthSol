@@ -50,8 +50,9 @@ namespace {
         if (depth <= 0) return 0;
 
         // Deeper than prem_max_depth no row matches: the last segment is extrapolated. mesh.zlength
-        // is checked against the limit at input, so only nodes that move deeper, as in a diverged
-        // run, get there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
+        // is checked against the limit at input and the mesh itself before the initial stress
+        // (check_prem_depth in ic.cxx), so only nodes that move deeper, as in a diverged run, get
+        // there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
         int n;
         for (n=1; n<nlayers-1; n++) {
             if (depth <= ref_depth[n]) break;
@@ -100,8 +101,9 @@ namespace {
         if (depth <= 0) return 0;
 
         // Deeper than prem_max_depth no row matches: the last segment is extrapolated. mesh.zlength
-        // is checked against the limit at input, so only nodes that move deeper, as in a diverged
-        // run, get there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
+        // is checked against the limit at input and the mesh itself before the initial stress
+        // (check_prem_depth in ic.cxx), so only nodes that move deeper, as in a diverged run, get
+        // there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
         int n;
         for (n=1; n<nlayers-1; n++) {
             if (depth <= ref_depth[n]) break;
