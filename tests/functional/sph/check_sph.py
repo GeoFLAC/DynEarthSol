@@ -3459,6 +3459,70 @@ def check_remesh_traction(tmp):
            % (err_t, err_n, rebuilt.sum()))
 
 
+def check_planar_wall_remesh(tmp, ndims):
+    """Restoring the walls of a spherical mesh preserves its planar top."""
+    what = f'{ndims}D wall restoration under a planar top'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    program = exe if ndims == 2 else exe3d
+    radius, inner = 1e6, 850e3
+    mesh = {} if ndims == 2 else dict(CHUNK, outer_radius=radius, zlength=radius-inner,
+        xlength=350e3, ylength=300e3, resolution=50e3, chunk_center_lon=0,
+        chunk_center_lat=0, chunk_azimuth=0)
+    cfg = case(mesh=dict(mesh, min_quality=0.99, mmg_remesh_pin_surface='no'),
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               bc={'vbc_z0': 1, 'vbc_z1': 0})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    if ndims == 2:
+        angle = np.deg2rad(50)
+        normal = np.array([np.sin(angle), np.cos(angle)])
+        tangent = np.array([normal[1], -normal[0]])
+    else:
+        normal, tangent = np.array([1., 0.12, 0.09]), np.array([-0.12, 1., 0.])
+    with h5py.File(save, 'r+') as f:
+        x = f['coordinate'][:]
+        flags = f['bcflag'][:].astype(int)
+        walls = [64, 128] if ndims == 2 else [64, 128, 256, 512]
+        wall_normals = [np.linalg.svd(x[(flags & w) != 0], full_matrices=False)[2][-1]
+                        for w in walls]
+        r = np.linalg.norm(x, axis=1)
+        ray = x / r[:, None]
+        layer = (r - inner) / (radius - inner)
+        layer[(flags & 16) != 0] = 0
+        layer[(flags & 32) != 0] = 1
+        # Move n0 while keeping the opposite wall and the top plane.
+        ray += 0.002 * (ray @ wall_normals[1])[:, None] * tangent
+        ray /= np.linalg.norm(ray, axis=1)[:, None]
+        x = (inner + layer * (radius/(ray @ normal) - inner))[:, None] * ray
+        set_nodal(f, 'coordinate', x)
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
+                      restarting_from_frame='0')
+    cfg['control']['has_moving_mesh'] = 'yes'
+    cfg['mesh']['remeshing_option'] = '13'
+    if not ran(what, run(tmp, 'restored', cfg, program)):
+        return
+    d = Dynearthsol(str(tmp / 'restored'))
+    remeshed = after_remesh(d)
+    expect(what + ' remeshes', len(remeshed) == 1)
+    if len(remeshed) != 1:
+        return
+    fr = remeshed[0]
+    flags = d.read_field(fr, 'bcflag').astype(int)
+    coords = d.read_field(fr, 'coordinate')
+    surface_error = np.abs(coords[(flags & 32) != 0] @ normal - radius).max()
+    wall_error = max(np.abs(coords[(flags & w) != 0] @ m).max()
+                     for w, m in zip(walls, wall_normals))
+    expect(what + ' preserves the plane and restores the walls',
+           max(surface_error, wall_error) < 1e-6,
+           'top plane error %.6g m, wall error %.6g m' % (surface_error, wall_error))
+
+
 def check_planar_chunk(tmp):
     """Redistributing a tilted planar top keeps its plane over successive remeshes."""
     what = '3D tilted planar top'
@@ -3694,6 +3758,7 @@ try:
     check_remesh_pressure(tmp)
     check_remesh_traction(tmp)
     check_surface_budget(tmp, 2)
+    check_planar_wall_remesh(tmp / 'planar-wall-2d', 2)
     check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-2d', 2)
     check_sector_diffusion(tmp)
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
@@ -3716,6 +3781,7 @@ try:
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_planar_chunk(tmp)
+        check_planar_wall_remesh(tmp / 'planar-wall-3d', 3)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)

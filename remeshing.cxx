@@ -3573,7 +3573,7 @@ void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
 
 // MMG already represents a plane exactly. Angular interpolation of
 // its nodal radii would bend it.
-bool top_is_planar(const array_t &coord, const int_vec &top)
+bool fit_top_plane(const array_t &coord, const int_vec &top, double normal[NDIMS])
 {
     if (top.size() < NDIMS) return false;
     const int first = top.front();
@@ -3592,7 +3592,6 @@ bool top_is_planar(const array_t &coord, const int_vec &top)
     // Use widely separated vertices so a small facet cannot amplify roundoff
     // in the normal used across the whole top.
     int support[NDIMS] = {first, far};
-    double normal[NDIMS];
     double normal2 = span2;
 #ifdef THREED
     normal2 = 0.0;
@@ -3621,6 +3620,41 @@ bool top_is_planar(const array_t &coord, const int_vec &top)
         if (std::abs(distance) > tol) return false;
     }
     return true;
+}
+
+// Intersect the restored rays with the old plane before MMG adapts the
+// mesh. Moving along a ray keeps each node on its radial side walls.
+void restore_top_plane(double *coord, int nnode, const int *segments, const int *flags,
+                       int nseg, ConstArrayAccessor anchor, const double normal[NDIMS])
+{
+    double plane = 0.0;
+    for (int d = 0; d < NDIMS; ++d) plane += anchor[d] * normal[d];
+    if (plane == 0.0) return;
+    const double tol = relative_roundoff * std::abs(plane);
+
+    std::vector<char> visited(nnode, 0);
+    std::vector<std::pair<int, double>> changes;
+    for (int s = 0; s < nseg; ++s) {
+        if (!(static_cast<uint>(flags[s]) & BOUNDZ1)) continue;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = segments[s*NODES_PER_FACET+j];
+            if (visited[n]) continue;
+            visited[n] = 1;
+            const double *x = coord + std::size_t(n)*NDIMS;
+            double at = 0.0;
+            for (int d = 0; d < NDIMS; ++d) at += x[d] * normal[d];
+            if (std::abs(plane - at) <= tol) continue;
+            const double scale = plane / at;
+            if (!(scale > 0.0) || !std::isfinite(scale)) return;
+            changes.emplace_back(n, scale);
+        }
+    }
+    // A plane can only be extended when it meets every new ray in front
+    // of the origin. Apply the changes together after checking that.
+    for (const auto &change : changes) {
+        double *x = coord + std::size_t(change.first)*NDIMS;
+        for (int d = 0; d < NDIMS; ++d) x[d] *= change.second;
+    }
 }
 
 void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segment_t &old_seg,
@@ -3851,6 +3885,15 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
     }
 
 #endif
+    const int option = param.mesh.remeshing_option;
+    const bool prepared_angles = collapse_needed || option == 12 || option == 13;
+    const int_vec &old_top = *var.bnodes[iboundz1];
+    double normal[NDIMS];
+    const bool planar = transfer_relief && fit_top_plane(original_coord, old_top, normal);
+    if (planar && prepared_angles)
+        restore_top_plane(mcoord, mnode, mseg_nodes, msegflag, mseg,
+                          original_coord[old_top.front()], normal);
+
     // The freeze masks and the gated MMG run: FREEZE / REQUIRED POLICY.
     std::vector<char> flatten_broken =
         detect_flatten_broken(param, affected_old_node, original_coord, qcoord, qconn,
@@ -3971,9 +4014,7 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
 
 #endif
 
-    if (transfer_relief && !top_is_planar(original_coord, *var.bnodes[iboundz1])) {
-        const int option = param.mesh.remeshing_option;
-        const bool prepared_angles = collapse_needed || option == 12 || option == 13;
+    if (transfer_relief && !planar) {
         restore_top_relief(param.mesh, original_coord, original_segment, original_segflag,
                            moving_walls, mmg_in, c_new_to_old_node, mmg_out, prepared_angles);
     }

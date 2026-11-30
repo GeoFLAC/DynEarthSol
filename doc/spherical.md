@@ -80,9 +80,10 @@ moved, on an elastic or Winkler foundation, keeps the difference as volume. Whil
 has zero prescribed radial velocity, its sliding nodes retain their radii during mechanical
 advection. Surface diffusion can then change the top radii. When a held top still lies
 on a sphere within the radius tolerance, remeshing places the new nodes on that sphere.
-Remeshing retains planar tops in Cartesian coordinates. On a curved top it interpolates
-the previous elevations at the new node directions. If a ray crosses several old facets,
-it uses the closest interpolated radius.
+Remeshing retains planar tops in Cartesian coordinates. Where the old top plane intersects
+the restored side-wall rays, their intersection defines the new top edge. On a curved top
+remeshing interpolates the previous elevations at the new node directions. If a ray crosses
+several old facets, it uses the closest interpolated radius.
 Where wall restoration extends the angular domain, it uses the restored wall
 geometry with the previous nodal elevations. New directions beyond that surface
 use the elevation at its closest boundary point. This keeps chord sag out of the
