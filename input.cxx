@@ -2391,12 +2391,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "source.patch_dip must be in (0, 90].");
             }
 #ifndef THREED
-            // Plane strain holds in-plane motion only: the patch must strike out of the
-            // plane and slip along dip.
-            double along_strike[3], down_dip[3], normal[3], slip_dir[3];
-            slip_patch_frame(p.source.patch_strike, p.source.patch_dip, p.source.patch_rake,
-                             along_strike, down_dip, normal, slip_dir);
-            if (std::fabs(normal[1]) > 1e-9 || std::fabs(slip_dir[1]) > 1e-9) {
+            if (!slip_patch_is_in_plane(p.source.patch_strike, p.source.patch_dip,
+                                        p.source.patch_rake)) {
                 die(EXIT_CONFIG_VALUE, "In 2D, source.patch_strike must be 0 or 180 and "
                     "source.patch_rake 90 or -90 (in-plane dip slip).");
             }

@@ -40,6 +40,10 @@ void slip_patch_frame(double strike, double dip, double rake,
                       double along_strike[3], double down_dip[3],
                       double normal[3], double slip_dir[3]);
 
+#ifndef THREED
+bool slip_patch_is_in_plane(double strike, double dip, double rake);
+#endif
+
 // Cumulative fraction of the slip applied by time (in s): a linear ramp over
 // [source.slip_start_time_in_yr, + source.slip_duration_in_yr], a step if the
 // duration is 0.

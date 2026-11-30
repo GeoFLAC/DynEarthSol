@@ -391,9 +391,7 @@ std::vector<SlipPatch> read_subfault_table(const std::string& filename)
                       " must give a finite, positive area and slip potency.");
         }
 #ifndef THREED
-        double as[3], ad[3], n3[3], d[3];
-        slip_patch_frame(p.strike, p.dip, p.rake, as, ad, n3, d);
-        if (std::fabs(n3[1]) > 1e-9 || std::fabs(d[1]) > 1e-9) {
+        if (!slip_patch_is_in_plane(p.strike, p.dip, p.rake)) {
             die_error(EXIT_CONFIG_DATA, filename, ":", lineno, ": in 2D the strike must be 0 ",
                       "or 180 and the rake 90 or -90 (in-plane dip slip).");
         }
@@ -454,6 +452,17 @@ void slip_patch_frame(double strike, double dip, double rake,
     for (int i=0; i<3; ++i)
         slip_dir[i] = std::cos(lambda) * along_strike[i] - std::sin(lambda) * down_dip[i];
 }
+
+#ifndef THREED
+bool slip_patch_is_in_plane(double strike, double dip, double rake)
+{
+    // Both the patch normal and the slip direction must fit the east-up plane.
+    constexpr double tolerance = 1e-9;
+    double along_strike[3], down_dip[3], normal[3], slip_direction[3];
+    slip_patch_frame(strike, dip, rake, along_strike, down_dip, normal, slip_direction);
+    return std::fabs(normal[1]) <= tolerance && std::fabs(slip_direction[1]) <= tolerance;
+}
+#endif
 
 
 double slip_ramp_fraction(const Param& param, double time)
