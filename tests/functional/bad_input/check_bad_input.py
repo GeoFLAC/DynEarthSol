@@ -32,6 +32,7 @@ BASE_CFG = HERE.parent / "plane_strain_elastic" / "plane_strain_elastic.cfg"
 
 EXIT_CONFIG = 10
 EXIT_CONFIG_VALUE = 11
+EXIT_CONFIG_DATA = 12
 
 # Part of the message for a key or section name that is not letters, digits and _
 NAME_RULE = "letters, digits and _"
@@ -334,6 +335,31 @@ def main() -> int:
                           f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
                     tested_3d += 1
 
+    # Keep a valid first row so silently skipping a malformed row cannot pass as an empty table.
+    patch = "0.5 0 -0.5 0 45 90 0.01 0.4 0.4"
+    malformed = (patch + " junk", "+", patch + " 1", patch.replace("0.01", "nan"))
+    for row in malformed:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            folder = Path(tmp)
+            (folder / "subfaults.txt").write_text(patch + " # valid comment\n" + row + "\n")
+            cfg = append("[source]\nslip_option = 3\nsubfault_filename = subfaults.txt")(base)
+            result = run(exe, cfg, folder)
+            message = "subfaults.txt:2 must list 9 finite numbers"
+            check(f"rejects: subfault row {row!r}", result.returncode == EXIT_CONFIG_DATA
+                  and message in result.stdout, result.stdout.strip().splitlines()[-4:])
+
+    source = {"slip_option": "1", "patch_center": "[0.5, -0.5]", "patch_dip": "45",
+              "patch_rake": "90", "patch_width": "0.4", "patch_slip": "0.01"}
+    nonfinite_source = (("slip_duration_in_yr", "nan"), ("slip_duration_in_yr", "inf"),
+                        ("slip_start_time_in_yr", "1e308"), ("patch_width", "inf"),
+                        ("band_halfwidth", "inf"), ("patch_strike", "nan"))
+    for key, value in nonfinite_source:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            settings = "\n".join(f"{name} = {setting}" for name, setting in {**source, key: value}.items())
+            result = run(exe, append("[source]\n" + settings)(base), Path(tmp))
+            check(f"rejects: source.{key} = {value}", result.returncode == EXIT_CONFIG_VALUE
+                  and f"source.{key}" in result.stdout, result.stdout.strip().splitlines()[-4:])
+
     for name, edit, text in PREM_REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
             (Path(tmp) / "deep.poly").write_text(DEEP_POLY)
@@ -368,7 +394,8 @@ def main() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED) + tested_3d} cases behave as required")
+    count = len(REJECTED) + len(malformed) + len(nonfinite_source) + len(PREM_REJECTED) + len(ACCEPTED) + 2 + tested_3d
+    print(f"\nall {count} cases behave as required")
     return 0
 
 

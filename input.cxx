@@ -2333,6 +2333,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     // source
     //
     {
+        const auto finite_positive = [](double value) { return std::isfinite(value) && value > 0; };
+        const auto finite = [](double value) { return std::isfinite(value); };
         if (p.source.slip_option < 0 || p.source.slip_option > 3) {
             die(EXIT_CONFIG_VALUE, "source.slip_option must be 0, 1, 2 or 3.");
         }
@@ -2341,32 +2343,39 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "source.slip_option needs a rheology with elasticity; "
                     "a viscous material has no elastic strain for the slip to load.");
             }
-            if (p.source.slip_start_time_in_yr < 0 || p.source.slip_duration_in_yr < 0) {
+            const double end_time = (p.source.slip_start_time_in_yr + p.source.slip_duration_in_yr) * YEAR2SEC;
+            if (!std::isfinite(end_time) || p.source.slip_start_time_in_yr < 0 ||
+                p.source.slip_duration_in_yr < 0) {
                 die(EXIT_CONFIG_VALUE, "source.slip_start_time_in_yr and source.slip_duration_in_yr "
-                    "must be >= 0.");
+                    "must be finite, non-negative and have a finite end time in seconds.");
             }
-            if (!(p.source.band_halfwidth > 0)) {
-                die(EXIT_CONFIG_VALUE, "source.band_halfwidth must be > 0.");
+            if (!finite_positive(p.source.band_halfwidth) ||
+                !finite_positive(p.source.band_halfwidth * p.mesh.resolution)) {
+                die(EXIT_CONFIG_VALUE, "source.band_halfwidth must give a finite, positive width in metres.");
             }
         }
         if (p.source.slip_option == 1) {
             get_numbers(vm, "source.patch_center", p.source.patch_center, NDIMS,
                         "the number of dimensions");
 #ifdef THREED
-            if (!(p.source.patch_length > 0)) {
-                die(EXIT_CONFIG_VALUE, "source.patch_length must be > 0.");
+            if (!finite_positive(p.source.patch_length)) {
+                die(EXIT_CONFIG_VALUE, "source.patch_length must be finite and > 0.");
             }
 #endif
-            if (!(p.source.patch_width > 0) || !(p.source.patch_slip > 0)) {
-                die(EXIT_CONFIG_VALUE, "source.patch_width and source.patch_slip must be > 0.");
+            if (!finite_positive(p.source.patch_width) || !finite_positive(p.source.patch_slip)) {
+                die(EXIT_CONFIG_VALUE, "source.patch_width and source.patch_slip must be finite and > 0.");
             }
+            if (!std::all_of(p.source.patch_center.begin(), p.source.patch_center.end(), finite))
+                die(EXIT_CONFIG_VALUE, "source.patch_center coordinates must be finite.");
         }
         if (p.source.slip_option == 2) {
             get_numbers(vm, "source.hypocenter", p.source.hypocenter, NDIMS,
                         "the number of dimensions");
-            if (!(p.source.magnitude > 0)) {
-                die(EXIT_CONFIG_VALUE, "source.magnitude must be > 0.");
+            if (!finite_positive(p.source.magnitude)) {
+                die(EXIT_CONFIG_VALUE, "source.magnitude must be finite and > 0.");
             }
+            if (!std::all_of(p.source.hypocenter.begin(), p.source.hypocenter.end(), finite))
+                die(EXIT_CONFIG_VALUE, "source.hypocenter coordinates must be finite.");
             if (p.source.scaling_relation_option != 1) {
                 die(EXIT_CONFIG_VALUE, "source.scaling_relation_option must be 1.");
             }
@@ -2378,6 +2387,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.source.subfaults = read_subfault_table(p.source.subfault_filename);
         }
         if (p.source.slip_option == 1 || p.source.slip_option == 2) {
+            if (!std::isfinite(p.source.patch_strike) || !std::isfinite(p.source.patch_rake))
+                die(EXIT_CONFIG_VALUE, "source.patch_strike and source.patch_rake must be finite.");
             if (!(p.source.patch_dip > 0 && p.source.patch_dip <= 90)) {
                 die(EXIT_CONFIG_VALUE, "source.patch_dip must be in (0, 90].");
             }

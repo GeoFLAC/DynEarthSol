@@ -36,6 +36,8 @@ SlipPatch scaled_patch(const Source& src)
     scaling_relation_size(src.scaling_relation_option, src.magnitude, p.rake, p.length, p.width);
     p.slip = 0;
     p.moment = moment_of_magnitude(src.magnitude);
+    if (!std::isfinite(p.length) || !std::isfinite(p.width) || !std::isfinite(p.moment))
+        die(EXIT_CONFIG_VALUE, "source.magnitude gives a nonfinite patch size or moment.");
     for (int d=0; d<NDIMS; ++d)
         p.center[d] = src.hypocenter[d];
 
@@ -295,14 +297,12 @@ std::vector<SlipPatch> read_subfault_table(const std::string& filename)
         const std::size_t hash = line.find('#');
         if (hash != std::string::npos) line.erase(hash);
         std::istringstream s(line);
+        if ((s >> std::ws).eof()) continue;
         double v[9];
         int n = 0;
-        while (n < 9 && s >> v[n]) ++n;
-        if (n == 0 && s.eof()) continue;  // blank or comment
-
-        double extra;
-        if (n != 9 || (s >> extra)) {
-            die_error(EXIT_CONFIG_DATA, filename, ":", lineno, " must list 9 numbers ",
+        while (n < 9 && (s >> v[n]) && std::isfinite(v[n])) ++n;
+        if (n != 9 || !(s >> std::ws).eof()) {
+            die_error(EXIT_CONFIG_DATA, filename, ":", lineno, " must list 9 finite numbers ",
                       "'x y z strike dip rake slip length width'.");
         }
 
@@ -454,11 +454,10 @@ void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Inp
 
 void prepare_prescribed_slip(const Param& param, Variables& var)
 {
-    const bool applies = slip_ramp_increment(param, var.time, var.dt) > 0;
-    const double t_end = (param.source.slip_start_time_in_yr +
-                          param.source.slip_duration_in_yr) * YEAR2SEC;
+    const double before = slip_ramp_fraction(param, var.time - var.dt);
+    const bool applies = slip_ramp_fraction(param, var.time) > before;
     const bool build = applies && !var.slip_eigenstrain;
-    const bool done = !applies && var.slip_eigenstrain && var.time - var.dt >= t_end;
+    const bool done = !applies && var.slip_eigenstrain && before == 1.0;
     if (!build && !done) return;
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PrescribedSlip, var)) return;
