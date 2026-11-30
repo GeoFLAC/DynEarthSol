@@ -172,11 +172,13 @@ void assemble_well_source(const Param &param, const Variables &var);
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
+    // var contains the new mesh and its element volumes.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity);
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
     elem_cache old_content;
+    double_vec old_volumetric_strain;
     shapefn outside;
     double total[2] = {};
     double magnitude[2] = {};

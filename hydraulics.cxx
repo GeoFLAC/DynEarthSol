@@ -774,15 +774,16 @@ namespace {
 // remapped content. With mechanical feedback off, storage is the reduced flow
 // model's capacity.
 struct RemapCoefficients {
-    double storage, lag, strain;
+    double storage, lag, strain, volumetric_strain;
 };
 
 RemapCoefficients remap_coefficients(const Param &param, const Variables &var, int e)
 {
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
+    const double volumetric_strain = feedback ? trace((*var.strain)[e]) : 0;
     return {feedback ? hydraulic_inverse_biot_modulus(*var.mat,e) : hydraulic_storage(param,*var.mat,e),
             feedback && !hydraulic_strain_form(param) ? hydraulic_fixed_stress_lag(*var.mat,e) : 0,
-            feedback ? var.mat->alpha_biot(e)*trace((*var.strain)[e]) : 0};
+            feedback ? var.mat->alpha_biot(e)*volumetric_strain : 0, volumetric_strain};
 }
 
 // Mobile physical content and numerical fixed-stress buffer.
@@ -824,8 +825,10 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var)
     #pragma acc wait
     old_content.resize(var.nelem);
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
+    if (feedback) old_volumetric_strain.resize(var.nelem);
     for (int e = 0; e < var.nelem; ++e) {
         const auto coef = remap_coefficients(param,var,e);
+        if (feedback) old_volumetric_strain[e] = coef.volumetric_strain;
         const double volume = (*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             double value[2];
@@ -859,6 +862,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     }
     const bool transfer_porosity = !old_porosity.empty();
     if (!hydraulic && !transfer_porosity) return;
+    const bool transfer_strain = !old_volumetric_strain.empty();
     // Centroid of a simplex and the radius about it that encloses the simplex.
     auto enclose = [](const auto &coordinate, double center[NDIMS]) {
         double radius2 = 0;
@@ -928,15 +932,18 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         std::sort(candidates.begin(),candidates.end(),[](const Candidate &a, const Candidate &b) {
             return a.second < b.second || (a.second == b.second && a.first < b.first);
         });
-        double covered_volume = 0, pore_volume = 0;
+        const double strain = transfer_strain ? trace((*var.strain)[e]) : 0;
+        double covered_volume = 0, pore_volume = 0, strain_adjustment = 0;
         for (const auto &candidate : candidates) {
             const int old = candidate.first;
             const SimplexOverlap overlap = simplex_overlap(old_coordinate.view_const(old_connectivity[old]),coordinate);
             if (overlap.volume == 0) continue;
-            if (transfer_porosity) {
+            if (transfer_porosity || transfer_strain)
                 covered_volume += overlap.volume;
+            if (transfer_porosity)
                 pore_volume += overlap.volume * old_porosity[old];
-            }
+            if (transfer_strain)
+                strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
             if (!hydraulic) continue;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -952,6 +959,12 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             if (uncovered > 0)
                 pore_volume += uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
             (*var.porosity)[e] = pore_volume / (covered_volume + uncovered);
+        }
+        if (strain_adjustment != 0) {
+            // Average the donor dilatation over the new cell. The uncovered
+            // part keeps the strain supplied by mechanical interpolation.
+            const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
+            for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
         }
         if (!hydraulic) continue;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {

@@ -233,21 +233,28 @@ def viscous_remap(exe, folder, dim, method):
                 exact_restart_payloads=exact)
 
 
-def effective_stress_remap(exe, folder, dim, method):
-    # A stationary elastic mesh has affine pressure and uniform Biot stress.
-    dt, alpha, effective = .001, .6, -2e4
-    p0, gradient = 1e5, 2e5
-    pt = method == 'pt'
+def stationary_remesh_configuration(dim):
     cfg = configuration('explicit')
     cfg['mesh'].update(zlength='1', resolution='1', smallest_size='.25', largest_size='1',
                        min_quality='.99')
     cfg['sim'].update(max_steps='1', max_time_in_yr='1')
-    cfg['control'].update(gravity='0', fixed_dt=repr(dt), has_PT=str(pt).lower(),
-                          has_thermal_diffusion='false', damping_option='2', damping_factor='1',
-                          is_using_mixed_stress='false')
-    cfg['ic'].update(pore_pressure_option='1', has_body_force_adjustment='false', weakzone_option='0')
-    cfg['mat'].update(biot_coeff=f'[{alpha}]', hydraulic_perm='[0]', is_plane_strain=str(dim == 2).lower())
+    cfg['control'].update(gravity='0', has_thermal_diffusion='false', damping_option='2',
+                          damping_factor='1', is_using_mixed_stress='false')
+    cfg['ic'].update(has_body_force_adjustment='false', weakzone_option='0')
+    cfg['mat'].update(biot_coeff='[0.6]', hydraulic_perm='[0]', is_plane_strain=str(dim == 2).lower())
     reset_boundaries(cfg['bc'], hbc='0', stress_bc='0', vbc='3', vbc_val='0')
+    return cfg
+
+
+def effective_stress_remap(exe, folder, dim, method):
+    # A stationary elastic mesh has affine pressure and uniform Biot stress.
+    effective, p0, gradient = -2e4, 1e5, 2e5
+    pt = method == 'pt'
+    cfg = stationary_remesh_configuration(dim)
+    alpha = material_properties(cfg)['biot']
+    dt = cfg.getfloat('control', 'fixed_dt')
+    cfg['control']['has_PT'] = str(pt).lower()
+    cfg['ic']['pore_pressure_option'] = '1'
     cfg['bc'].update(hbc_x0='2', hbc_x1='2', hbc_val_x0=repr(p0), hbc_val_x1=repr(p0 + gradient))
     if pt:
         # Change pressure after mechanics so p and p + dp are distinguishable.
@@ -285,6 +292,31 @@ def effective_stress_remap(exe, folder, dim, method):
     assert counts[0] != counts[1]
     return dict(case=f'{method}-effective-stress', dimension=dim, cells_before_after=counts,
                 maximum_effective_stress_error_pa=max(errors))
+
+
+def hydrostatic_remap(exe, folder, dim):
+    cfg = stationary_remesh_configuration(dim)
+    gravity, head, fluid_density = 10., .5, 1200.
+    cfg['control']['gravity'] = repr(gravity)
+    cfg['ic'].update(pore_pressure_option='0', hydrostatic_head=repr(head))
+    cfg['mat']['fluid_rho0'] = f'[{fluid_density}]'
+    model = run_model(exe, folder, cfg, 'flow')
+    assert model.ndims == dim
+    _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
+    assert before['time'] == after['time'] == cfg.getfloat('control', 'fixed_dt')
+    counts, integrals, pressure_errors = [], [], []
+    for row in (before, after):
+        x, cells, pressure, strain = (model.read_field(row['frame'], key)
+                                      for key in ('coordinate', 'connectivity', 'pore pressure', 'strain'))
+        counts.append(len(cells))
+        integrals.append(float(simplex_volumes(x, cells) @ strain[:, :dim].sum(axis=1)))
+        expected = (fluid_density * gravity) * (head - x[:, -1])
+        np.testing.assert_allclose(pressure, expected, rtol=1e-9, atol=1e-6)
+        pressure_errors.append(float(np.max(np.abs(pressure - expected))))
+    assert counts[0] != counts[1]
+    np.testing.assert_allclose(integrals[1], integrals[0], rtol=0, atol=1e-14)
+    return dict(case='hydrostatic', dimension=dim, cells_before_after=counts,
+                volumetric_strain_integrals=integrals, maximum_pressure_error_pa=max(pressure_errors))
 
 
 def main():
@@ -353,6 +385,8 @@ def main():
     if dim == 2:
         records.append(depth_boundary_restart(exe, output/'depth-boundary-restart'))
         print('PASS depth-dependent boundary remesh restart', flush=True)
+    records.append(hydrostatic_remap(exe, output/'hydrostatic', dim))
+    print('PASS hydrostatic remap', flush=True)
     for method in ('explicit', 'pt'):
         case = f'{method}-viscous'
         records.append(viscous_remap(exe, output/case, dim, method))
