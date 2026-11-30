@@ -77,8 +77,8 @@ GPUs.
 
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
 moved, on an elastic or Winkler foundation, keeps the difference as volume. A top or bottom
-whose radial velocity is held at zero for the whole run (the top only without surface
-processes) keeps each node's radius as the nodes slide, and one on a sphere stays on it through
+whose radial velocity is held at zero for the whole run (the top only without active surface
+diffusion) keeps each node's radius as the nodes slide, and one on a sphere stays on it through
 remeshes. A wall holding more than its normal velocity (code 3 pushing in, for one) takes the
 nodes it shares with such a sphere where its velocity leads, off the sphere; an n wall moving
 along its normal takes them to another radius.
@@ -117,7 +117,8 @@ arc across the cut when testing a margin from a saved grid.
 In a 3D chunk, the diffusion stencil uses the top triangles projected onto
 their local tangent planes. When the timestep is adaptive, the ratio of
 stiffness to lumped mass on the advected top bounds the explicit substeps.
-The substeps cover the full mechanical interval.
+The substeps cover the full mechanical interval. In both geometries, option 1
+with zero diffusivity follows the inactive surface path.
 
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
 diffusion, other weak-zone, temperature, material and phase-change

@@ -3018,6 +3018,38 @@ def check_steep_sector_diffusion(tmp):
                    np.asarray(f['time_sec']).item() == dt and np.array_equal(f['coordinate'][:], end))
 
 
+def check_zero_surface_diffusivity(tmp, ndims):
+    what = f'{ndims}D held surface with zero diffusivity'
+    if h5py_or_skip(what) is None:
+        return
+    program = exe if ndims == 2 else exe3d
+    radius = 1e6
+    mesh = {} if ndims == 2 else dict(CHUNK, xlength=350e3, ylength=300e3, resolution=50e3)
+    thickness = 150e3 if ndims == 2 else 90e3
+    cfg = case(mesh=dict(mesh, outer_radius=radius, zlength=thickness, min_quality=0.99,
+                         quality_check_step_interval=20),
+               sim={'max_steps': 20, 'output_step_interval': 20,
+                    'has_output_during_remeshing': 'yes'},
+               control={'has_moving_mesh': 'yes', 'fixed_dt': 0, 'inertial_scaling': 100,
+                        'surface_diffusivity': 0},
+               bc={'vbc_val_n0': 1e-9, 'vbc_z0': 1, 'vbc_z1': 1, 'vbc_val_z1': 0})
+    for option in (0, 1):
+        cfg['control']['surface_process_option'] = str(option)
+        if not ran(f'{what}, option {option}', run(tmp, f'option{option}', cfg, program)):
+            return
+    off, zero = (Dynearthsol(str(tmp / f'option{s}')) for s in (0, 1))
+    error = max(off_spheres(zero, fr, radius, thickness)[0] for fr in zero.frames)
+    top = (zero.read_field(1, 'bcflag').astype(int) & 32) != 0
+    slide = np.linalg.norm(zero.read_field(1, 'displacement')[top], axis=1).max()
+    expect(what + ' keeps its radius as it slides and remeshes',
+           slide > 1 and bool(after_remesh(zero)) and error < 1e-6,
+           f'{slide:.6g} m displacement, {error:.6g} m radial error')
+    expect(what + ' matches disabled diffusion',
+           off.steps == zero.steps and off.frames == zero.frames and
+           all(np.array_equal(off.read_field(fr, field), zero.read_field(fr, field))
+               for fr in off.frames for field in ('time_sec', 'dt_sec', 'coordinate', 'connectivity')))
+
+
 def check_unused_surface_diffusivity(tmp, ndims):
     what = f'{ndims}D restart with unused surface diffusivity controls'
     h5py = h5py_or_skip(what)
@@ -3509,11 +3541,13 @@ try:
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
     check_advected_sector_diffusion(tmp / 'sector-diffusion-advected')
+    check_zero_surface_diffusivity(tmp / 'zero-diffusivity-2d', 2)
     check_unused_surface_diffusivity(tmp / 'unused-diffusivity-2d', 2)
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
+        check_zero_surface_diffusivity(tmp / 'zero-diffusivity-3d', 3)
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)

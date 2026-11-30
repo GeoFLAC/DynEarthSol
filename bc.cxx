@@ -1833,23 +1833,12 @@ namespace {
 #ifdef THREED
     void surface_diffusion_facets(const Param& param, const Variables& var, bool store_bound)
     {
-        const auto& top = *var.bfacets[iboundz1];
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, top, NODE_OF_FACET) firstprivate(store_bound)
+        #pragma omp parallel for default(none) shared(param, var) firstprivate(store_bound)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(store_bound)
         for (int i=0; i<var.surfinfo.etop; ++i) {
-            // this facet belongs to element e
-            int e = top[i].first;
-            // this facet is the f-th facet of e
-            int f = top[i].second;
-
-            ConstConnAccessor conn = (*var.connectivity)[e];
-            int idx[NODES_PER_FACET];
-            for (int j=0; j<NODES_PER_FACET; ++j)
-                idx[j] = conn[NODE_OF_FACET[f][j]];
-
-            ConstArrayIndirectAccessor coord_f = var.coord->view_const(idx);
+            const auto coord_f = var.coord->view_const((*var.connectivity_surface)[i]);
 
             // p: the facet in a box; with geometry_option 1, in the plane normal to up at its
             // centroid, with elevation() for height (0 all over an undisturbed sphere)

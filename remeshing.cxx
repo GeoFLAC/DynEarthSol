@@ -1259,7 +1259,7 @@ double packed_elem_quality(const double *coord, const int *elem)
 }
 
 
-// Shared by check_mesh_tangle() and the bottom-fold repair in optimize_mesh_2d().
+// Shared by check_mesh_tangle() and the 2D bottom-fold repair.
 namespace {
 
 // The tolerance of the fold test: an element's signed measure counts only beyond
@@ -1267,7 +1267,7 @@ namespace {
 // 1e-9 (not tuned) ignores noise and leaves anything flatter to the tiny/quality triggers.
 double tangle_rel() { return 1e-9; }
 
-// The fold test of check_mesh_tangle(), shared with the bottom-fold repair in optimize_mesh_2d()
+// The fold test of check_mesh_tangle(), shared with the 2D bottom-fold repair
 // so both read one predicate: the first element wound against the majority orientation, counting
 // only elements beyond their tolerance, or -1. measure(e, m, tol) gives element e's signed
 // measure and tangle_rel() * its longest edge^NDIMS.
@@ -2056,6 +2056,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
 
 // R1-R5 on the OLD mesh; mark_quiet_required adds R6/R7 and derives MMG's required arrays.
 FreezeMask compute_active_mask(const Param &param, const Variables &var,
+                               const SideInflowState &sis,
                                const array_t &coord, const conn_t &connectivity,
                                int nnode, int nelem)
 {
@@ -2075,10 +2076,8 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     m.counts.n_r1_free = count_grade(ELEM_FREE);
 
     // Restored-wall masks (option 13); SideInflowState says which rule reads each.
-    SideInflowState sis;
     uint  clamp_side_bits = 0, fixed_side_bits = 0, strip_side_bits = 0;
     if (param.mesh.remeshing_option == 13) {
-        sis = side_inflow_state(param, var.time / YEAR2SEC, nnode, coord, *var.bcflag);
         for (int t = 0; t < NSIDEWALL; ++t) {
             clamp_side_bits |= side_wall_flag(param.mesh, t);
             if (!sis.in[t]) fixed_side_bits |= side_wall_flag(param.mesh, t);
@@ -2283,7 +2282,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
 // The collapse path (remap non-NULL) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
-void mark_quiet_required(const Param &param, const Variables &var,
+void mark_quiet_required(const Param &param, const Variables &var, const SideInflowState &side_inflow,
                          const array_t &old_coord, const conn_t &old_connectivity,
                          int mnode, int melem,
                          const int *mconn,   // mnode/melem mesh, 0-based row-major (conn_t is SoA)
@@ -2296,7 +2295,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
     const int old_nelem = old_connectivity.size();
 
     // (1) R1-R5 on the OLD mesh (var's fields match old ids exactly).
-    FreezeMask m = compute_active_mask(param, var, old_coord, old_connectivity,
+    FreezeMask m = compute_active_mask(param, var, side_inflow, old_coord, old_connectivity,
                                        old_nnode, old_nelem);
 
     int n_req_node = 0, n_req_elem = 0;
@@ -3299,168 +3298,7 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
 }
 
 
-#ifdef THREED
-void optimize_mesh(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
-{
-    const RefineFloors floors = refine_floors(param.mesh);
-    const double min_dist = floors.min_dist;
-
-    // create a copy of original_coord and original_segment
-    double_vec qcoord_vec;
-    int_vec qconn_vec, qsegment_vec, qconn_to_mmg_vec, qsegment_to_mmg_vec, qsegflag_vec;
-
-    original_coord.pack_to(qcoord_vec);
-    original_connectivity.pack_to(qconn_vec);
-    original_segment.pack_to(qsegment_vec);
-    original_connectivity.pack_to(qconn_to_mmg_vec);
-    original_segment.pack_to(qsegment_to_mmg_vec);
-    original_segflag.pack_to(qsegflag_vec);
-
-    double *qcoord = qcoord_vec.data();
-    int *qconn = qconn_vec.data();
-    int *qsegment = qsegment_vec.data();
-    int *qconn_to_mmg = qconn_to_mmg_vec.data();
-    int *qsegment_to_mmg = qsegment_to_mmg_vec.data();
-    int *qsegflag = qsegflag_vec.data();
-
-    int old_nnode = original_coord.size();
-    int old_nelem = original_connectivity.size();
-    int old_nseg = original_segment.size();
-
-    // copy
-    double_vec old_volume(*var.volume);
-    uint_vec old_bcflag(*var.bcflag);
-    int_vec old_bnodes[nbdrytypes];
-    for (int i=0; i<nbdrytypes; ++i) {
-        old_bnodes[i] = *(var.bnodes[i]);
-    }
-
-    int_vec points_to_delete;
-    double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
-    // a chunk (mesh.geometry_option 1): the collapse tests its bottom sphere
-    SectorLines chunk_lines{};
-    chunk_lines.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
-    const SectorLines *sector = (param.mesh.geometry_option == 1) ? &chunk_lines : nullptr;
-
-    /* choosing which way to remesh the boundary */
-    switch (param.mesh.remeshing_option) {
-    case 0:
-        // DO NOT change the boundary
-        break;
-    case 1:
-        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
-                       points_to_delete, floors);
-        break;
-    case 13:
-        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
-                       points_to_delete, floors);
-        if (sector_side_walls(param.mesh)) {   // a great-circle chunk: walls n0 to n3
-            chunk_lines.nwall = NSIDEWALL;
-            for (int t=0; t<NSIDEWALL; ++t) sector_wall_normal(param.mesh, t, chunk_lines.wall[t]);
-            flatten_chunk_walls(old_bcflag, qcoord, chunk_lines.wall, chunk_lines.bottom_radius,
-                                param.mesh.outer_radius, points_to_delete, min_dist);
-            break;
-        }
-        flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
-        flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
-        break;
-    default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
-    }
-
-    // --- Prepare the mesh + metric handed to MMG ---------------------------------
-    // Compute the nodal metric (target element size) on the current mesh.
-    compute_metric_field(param, var, *var.ntmp, *var.etmp, *var.refined_elem_size_n,
-                         original_coord, original_connectivity);
-
-    // By default MMG adapts the current mesh in place.
-    int   mnode = old_nnode, melem = old_nelem, mseg = old_nseg;
-    double *mcoord   = qcoord;
-    int    *mconn1   = qconn_to_mmg;      // 0-indexed; mmg_adapt 1-indexes internally
-    int    *mseg1    = qsegment_to_mmg;   // 0-indexed; mmg_adapt 1-indexes internally
-    int    *msegflag = qsegflag;
-    double *mmetric  = (*var.ntmp).data();
-
-    // Material outside a restored boundary (below the bottom; with option 13 past a side wall too)
-    // would leave inverted elements MMG cannot adapt: collapse_outside_nodes removes it first.
-    double_vec c_coord, c_metric;
-    int_vec c_conn, c_seg, c_segflag;
-    int_vec c_new_to_old_node, c_new_to_old_elem;   // collapse renumbering maps (new id -> old id)
-    // flatten_* marked nodes past or within min_dist of a restored plane
-    bool outside_material = !points_to_delete.empty();
-    bool collapse_needed = outside_material;
-    const bool verbose = param.mesh.meshing_verbosity >= 0;
-    if (outside_material) {
-        if (verbose)
-            std::cout << "      [collapse] material past, or within " << min_dist
-                      << " m of, a restored boundary; collapsing it onto the boundary plane "
-                         "before MMG (collapse path).\n";
-        int cn = 0, ce = 0, cs = 0;
-        collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
-                               qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
-                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, sector,
-                               c_coord, c_conn, c_seg, c_segflag, c_metric,
-                               c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
-        mnode = cn; melem = ce; mseg = cs;
-        mcoord = c_coord.data();
-        mconn1 = c_conn.data();
-        mseg1 = c_seg.data();
-        msegflag = c_segflag.data();
-        mmetric = c_metric.data();
-    }
-
-    // The freeze masks and the gated MMG run: FREEZE / REQUIRED POLICY.
-    std::vector<char> flatten_broken =
-        detect_flatten_broken(param, affected_old_node, original_coord, qcoord, qconn,
-                              old_nnode, old_nelem, points_to_delete);
-    std::vector<char> req_node, req_elem, split_node;
-    CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
-    mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
-                        flatten_broken, collapse_needed ? &remap : nullptr,
-                        req_node, req_elem, split_node);
-    const char *rn = req_node.data();
-    const char *re = req_elem.data();
-
-    // Optional anisotropic wall metric (nullptr => scalar path). Built from the post-collapse
-    // metric/coords handed to MMG; the gate never rescales the metric, so once is valid for all retries.
-    double_vec wall_aniso;
-    const double *mmetric_aniso = nullptr;
-    if (param.mesh.remeshing_option == 13 && param.mesh.mmg_aniso_wall_ratio > 0.0) {
-        SideInflowState sis = side_inflow_state(param, var.time / YEAR2SEC, old_nnode,
-                                                original_coord, old_bcflag);
-        build_wall_anisotropic_metric(param, sis, mnode, mcoord, mmetric, min_dist, wall_aniso);
-        mmetric_aniso = wall_aniso.data();
-    }
-
-    MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, nullptr, 0, split_node.data() };
-    MMGOutput mmg_out;
-    mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
-
-    var.nnode = mmg_out.nnode;
-    var.nelem = mmg_out.nelem;
-    var.nseg  = mmg_out.nseg;
-
-    array_t   new_coord(var.nnode);
-    conn_t    new_connectivity(var.nelem);
-    segment_t new_segment(var.nseg);
-    segflag_t new_segflag(var.nseg);
-    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
-    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
-    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
-    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
-    *var.coord = std::move(new_coord);
-    *var.connectivity = std::move(new_connectivity);
-    *var.segment = std::move(new_segment);
-    *var.segflag = std::move(new_segflag);
-}
-
-#else
+#ifndef THREED
 
 namespace {
 
@@ -3558,49 +3396,45 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
 }
 
 } // anonymous namespace
+#endif
 
-void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
+void optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
+                   const array_t &original_coord, const conn_t &original_connectivity,
+                   const segment_t &original_segment, const segflag_t &original_segflag,
+                   std::vector<char> &affected_old_node)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
 
-    // create a copy of original_coord and original_segment
     double_vec qcoord_vec;
-    int_vec qconn_vec, qsegment_vec, qconn_to_mmg_vec, qsegment_to_mmg_vec, qsegflag_vec;
+    int_vec qconn_vec, qsegment_vec, qsegflag_vec;
 
     original_coord.pack_to(qcoord_vec);
     original_connectivity.pack_to(qconn_vec);
     original_segment.pack_to(qsegment_vec);
-    original_connectivity.pack_to(qconn_to_mmg_vec);
-    original_segment.pack_to(qsegment_to_mmg_vec);
     original_segflag.pack_to(qsegflag_vec);
 
     double *qcoord = qcoord_vec.data();
-    int *qconn = qconn_vec.data();
-    int *qsegment = qsegment_vec.data();
-    int *qconn_to_mmg = qconn_to_mmg_vec.data();
-    int *qsegment_to_mmg = qsegment_to_mmg_vec.data();
-    int *qsegflag = qsegflag_vec.data();
+    const int *qconn = qconn_vec.data();
+    const int *qsegment = qsegment_vec.data();
+    const int *qsegflag = qsegflag_vec.data();
 
     int old_nnode = original_coord.size();
     int old_nelem = original_connectivity.size();
     int old_nseg = original_segment.size();
 
-    // copy
-    double_vec old_volume(*var.volume);
-    uint_vec old_bcflag(*var.bcflag);
-    int_vec old_bnodes[nbdrytypes];
-    for (int i=0; i<nbdrytypes; ++i) {
-        old_bnodes[i] = *(var.bnodes[i]);
-    }
+    const uint_vec &old_bcflag = *var.bcflag;
 
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
-    SectorLines sector_lines;          // mesh.geometry_option 1
+    SectorLines sector_lines{};
     const SectorLines *sector = nullptr;
+#ifdef THREED
+    if (param.mesh.geometry_option == 1) {
+        sector_lines.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+        sector = &sector_lines;
+    }
+#endif
 
     /* choosing which way to remesh the boundary */
     switch (param.mesh.remeshing_option) {
@@ -3610,11 +3444,14 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     case 1:
         flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
+#ifndef THREED
         if (param.mesh.geometry_option == 1) {
             sector_lines = sector_lines_of(param, var);
             sector = &sector_lines;
         }
+#endif
         break;
+#ifndef THREED
     case 12:
         if (param.mesh.geometry_option == 1) {
             sector_lines = sector_lines_of(param, var);
@@ -3625,12 +3462,18 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         else
             x0plane = flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
         break;
+#endif
     case 13:
-        // restore the bottom AND both side walls to their initial planes
         flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
-        if (param.mesh.geometry_option == 1) {
-            // n0 and n1 back onto their radial lines at angle_min and angle_max
+        if (sector_side_walls(param.mesh)) {
+#ifdef THREED
+            sector_lines.nwall = NSIDEWALL;
+            for (int t=0; t<NSIDEWALL; ++t)
+                sector_wall_normal(param.mesh, t, sector_lines.wall[t]);
+            flatten_chunk_walls(old_bcflag, qcoord, sector_lines.wall, sector_lines.bottom_radius,
+                                param.mesh.outer_radius, points_to_delete, min_dist);
+#else
             sector_lines = sector_lines_of(param, var);
             flatten_radial_wall(old_bcflag, qcoord, BOUNDN0, sector_lines.wall[0], 1,
                                 sector_lines.gap, points_to_delete, min_dist,
@@ -3639,10 +3482,15 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                                 sector_lines.gap, points_to_delete, min_dist,
                                 sector_lines.bottom_radius);
             sector = &sector_lines;
+#endif
         }
         else {
             flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
             flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
+#ifdef THREED
+            flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
+            flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
+#endif
         }
         break;
     default:
@@ -3658,9 +3506,9 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     // By default MMG adapts the current mesh in place.
     int   mnode = old_nnode, melem = old_nelem, mseg = old_nseg;
     double *mcoord   = qcoord;
-    int    *mconn1   = qconn_to_mmg;      // 0-indexed; mmg_adapt 1-indexes internally
-    int    *mseg1    = qsegment_to_mmg;   // 0-indexed; mmg_adapt 1-indexes internally
-    int    *msegflag = qsegflag;
+    const int *mconn = qconn;
+    const int *mseg_nodes = qsegment;
+    const int *msegflag = qsegflag;
     double *mmetric  = (*var.ntmp).data();
 
     // Material outside a restored boundary (below the bottom; with option 13 past a side wall too)
@@ -3685,11 +3533,12 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                                c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
         mnode = cn; melem = ce; mseg = cs;
         mcoord = c_coord.data();
-        mconn1 = c_conn.data();
-        mseg1 = c_seg.data();
+        mconn = c_conn.data();
+        mseg_nodes = c_seg.data();
         msegflag = c_segflag.data();
         mmetric = c_metric.data();
     }
+#ifndef THREED
     // Then, on either path, collapse_short_boundary_segments_2d; on the collapse path it runs on
     // that output, so the two renumberings compose (new -> old id).
     {
@@ -3700,7 +3549,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
             c_bcflag.assign(mnode, 0);
             for (int s = 0; s < mseg; ++s)
                 for (int k = 0; k < NODES_PER_FACET; ++k)
-                    c_bcflag[mseg1[s*NODES_PER_FACET + k]] |= static_cast<uint>(msegflag[s]);
+                    c_bcflag[mseg_nodes[s*NODES_PER_FACET + k]] |= static_cast<uint>(msegflag[s]);
         }
         double_vec s_coord, s_metric;
         int_vec s_conn, s_seg, s_segflag, s_new_to_old_node, s_new_to_old_elem, removed;
@@ -3708,7 +3557,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         // Collapse at hmin, not at the metric floor: the more aggressive collapse perturbed the
         // hausd-constrained surface and produced more bad outputs.
         int n_surf = collapse_short_boundary_segments_2d(mnode, melem, mseg, mcoord,
-                         outside_material ? c_bcflag : old_bcflag, mconn1, mseg1, msegflag,
+                         outside_material ? c_bcflag : old_bcflag, mconn, mseg_nodes, msegflag,
                          outside_material ? c_metric : *var.ntmp, floors.hmin,
                          s_coord, s_conn, s_seg, s_segflag, s_metric,
                          s_new_to_old_node, s_new_to_old_elem, removed, sn, se, ss, verbose);
@@ -3726,8 +3575,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
             c_new_to_old_node.swap(s_new_to_old_node); c_new_to_old_elem.swap(s_new_to_old_elem);
             mnode = sn; melem = se; mseg = ss;
             mcoord = c_coord.data();
-            mconn1 = c_conn.data();
-            mseg1 = c_seg.data();
+            mconn = c_conn.data();
+            mseg_nodes = c_seg.data();
             msegflag = c_segflag.data();
             mmetric = c_metric.data();
             for (int n : removed) points_to_delete.push_back(n);   // for RemeshScratch::affected_old_node and R7
@@ -3735,13 +3584,15 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         }
     }
 
+#endif
     // The freeze masks and the gated MMG run: FREEZE / REQUIRED POLICY.
     std::vector<char> flatten_broken =
         detect_flatten_broken(param, affected_old_node, original_coord, qcoord, qconn,
                               old_nnode, old_nelem, points_to_delete);
     std::vector<char> req_node, req_elem, split_node;
     CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
-    mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
+    mark_quiet_required(param, var, side_inflow, original_coord, original_connectivity,
+                        mnode, melem, mconn,
                         flatten_broken, collapse_needed ? &remap : nullptr,
                         req_node, req_elem, split_node);
     const char *rn = req_node.data();
@@ -3752,25 +3603,25 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     double_vec wall_aniso;
     const double *mmetric_aniso = nullptr;
     if (param.mesh.remeshing_option == 13 && param.mesh.mmg_aniso_wall_ratio > 0.0) {
-        SideInflowState sis = side_inflow_state(param, var.time / YEAR2SEC, old_nnode,
-                                                original_coord, old_bcflag);
-        build_wall_anisotropic_metric(param, sis, mnode, mcoord, mmetric, min_dist, wall_aniso);
+        build_wall_anisotropic_metric(param, side_inflow, mnode, mcoord, mmetric, min_dist,
+                                      wall_aniso);
         mmetric_aniso = wall_aniso.data();
     }
 
+    const int *ie_ptr = nullptr;
+    int n_ie = 0;
+#ifndef THREED
     // Front tracking (option 13): required interface edges at a receiving wall that did not also
     // drift outward (an outward band frees its interface nodes, rule_side_strip, which a required
     // edge would pin). The collapse path drops an edge whose endpoint was collapsed away.
     std::vector<int> iface_edges;
-    const int *ie_ptr = nullptr; int n_ie = 0;
     std::vector<double> aug_coord, aug_metric;   // augmented mmg-input mesh (interface pre-subdivision)
     std::vector<int>    aug_conn;                // kept alive through the quality-gate retries below
     if (param.mesh.remeshing_option == 13) {
-        SideInflowState sis_ie = side_inflow_state(param, var.time / YEAR2SEC, old_nnode,
-                                                   original_coord, old_bcflag);
         uint inflow_bits = 0;
         for (int t = 0; t < NSIDEWALL; ++t)
-            if (sis_ie.in[t] && !sis_ie.out[t]) inflow_bits |= side_wall_flag(param.mesh, t);
+            if (side_inflow.in[t] && !side_inflow.out[t])
+                inflow_bits |= side_wall_flag(param.mesh, t);
         iface_edges = build_interface_req_edges(var, original_connectivity, old_nnode, old_nelem, inflow_bits);
         if (collapse_needed && !iface_edges.empty()) {
             std::vector<int> old_to_new(old_nnode, -1);
@@ -3788,7 +3639,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         if (!iface_edges.empty()) {
             const int mnode0 = mnode;
             aug_coord.assign(mcoord, mcoord + (std::size_t)mnode*NDIMS);
-            aug_conn.assign(mconn1, mconn1 + (std::size_t)melem*NODES_PER_ELEM);
+            aug_conn.assign(mconn, mconn + (std::size_t)melem*NODES_PER_ELEM);
             aug_metric.assign(mmetric, mmetric + mnode);
             int nn = mnode, ne = melem;
             presubdivide_interface_edges(aug_coord, aug_conn, aug_metric, req_node, req_elem,
@@ -3804,7 +3655,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                 }
                 split_node.resize(nn, 0);   // a new midpoint is no SPLIT element's node
                 mnode = nn; melem = ne;
-                mcoord = aug_coord.data(); mconn1 = aug_conn.data(); mmetric = aug_metric.data();
+                mcoord = aug_coord.data(); mconn = aug_conn.data(); mmetric = aug_metric.data();
                 rn = req_node.data(); re = req_elem.data();
             }
         }
@@ -3816,12 +3667,13 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         }
     }
 
-    MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data() };
+#endif
+    MMGInput mmg_in{mnode, melem, mseg, mcoord, mconn, mseg_nodes, msegflag, mmetric,
+                    rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data()};
     MMGOutput mmg_out;
     mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
-    // TEMPORARY repair of the bottom-snap fold (lift_to_unfold()): only when MMG returned a
-    // mesh that check_mesh_tangle() stops on (the same fold test), so a remesh that does not
-    // fold is untouched.
+#ifndef THREED
+    // Use the same fold test as check_mesh_tangle before retrying with lifted inputs.
     auto out_measure = [&](int e, double &m, double &tol) {
         const double *x = mmg_out.coord.data();
         const int *cn = &mmg_out.conn[3*e];
@@ -3836,7 +3688,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     };
     if (first_folded_element(mmg_out.nelem, out_measure) >= 0) {
         double max_lift;
-        const int nlifted = lift_to_unfold(mcoord, mconn1, mnode, melem, mseg1, mseg,
+        const int nlifted = lift_to_unfold(mcoord, mconn, mnode, melem, mseg_nodes, mseg,
                                            top_radius(param), max_lift);
         if (nlifted > 0) {
             std::cout << "      [fold] MMG returned a folded mesh; lifted " << nlifted
@@ -3850,6 +3702,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                                        : "no interior node lift unfolds the input, or the "
                                          "passes ran out") << ".\n";
     }
+
+#endif
 
     var.nnode = mmg_out.nnode;
     var.nelem = mmg_out.nelem;
@@ -3867,11 +3721,12 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     *var.connectivity = std::move(new_connectivity);
     *var.segment = std::move(new_segment);
     *var.segflag = std::move(new_segflag);
-    // A sector's n0 wall now lies on the radius through its top corner, its normal with it.
+#ifndef THREED
+    // The sector wall normal follows the radius through its restored top corner.
     if (sector)
         for (int d=0; d<NDIMS; ++d) (*var.bnormals)[iboundn0][d] = sector_lines.wall[0][d];
+#endif
 }
-#endif  // end of if THREED
 
 } // anonymous namespace
 
@@ -5270,24 +5125,22 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
-    // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
-    // wall neither receives (side_inflow_state) nor has an inflow vbc; LATE-DETECT a wall with no
-    // profile once it receives, whatever its vbc (a time-varying vbc, or a vbc or remeshing_option
-    // changed at restart).
+    // The wall rules and field restoration use the same pre-remesh geometry.
+    SideInflowState side_inflow;
     if (param.mesh.remeshing_option == 13) {
         const double t_now = var.time / YEAR2SEC;
-        SideInflowState pre = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
+        side_inflow = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
         uint late = 0;
         for (int t = 0; t < NSIDEWALL; ++t) {
             // Use prescribed inflow even if the accepted velocity is stationary.
             const bool inflow_bc = side_wall_vbc_is_inflow(param, t, t_now);
             SideProfile &prof = var.side_profile[t];
-            if (!pre.in[t] && !inflow_bc && !prof.empty()) {
+            if (!side_inflow.in[t] && !inflow_bc && !prof.empty()) {
                 prof.clear_column();
                 std::cout << "  Erased the side profile at " << side_wall_name(param.mesh, t)
                           << " (no longer receiving material).\n";
             }
-            if (pre.in[t] && prof.empty()) late |= side_wall_flag(param.mesh, t);
+            if (side_inflow.in[t] && prof.empty()) late |= side_wall_flag(param.mesh, t);
         }
         if (late)
             detect_side_profile(param, var, late);
@@ -5362,10 +5215,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             spr_elem_to_node(param, var, rs.stress_n.get(), rs.stressyy_n.get());
     }
 
-    // The old mesh's SideInflowState (option 13), read after the meshing by
-    // relocate_wall_division_nodes, correct_inflow_band_marker_mattype and restore_side_fields.
-    SideInflowState side_inflow;
-
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
     // recreated (remap_markers, reallocate_variables). reallocate_variables rebuilds it once they
@@ -5385,42 +5234,24 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        // while var.bcflag still describes the old mesh
-        if (param.mesh.remeshing_option == 13)
-            side_inflow = side_inflow_state(param, var.time / YEAR2SEC, old_nnode, old.coord,
-                                            *var.bcflag);
-
-#ifdef THREED
         if (param.mesh.meshing_elem_shape == 0) {
             remesh_engine = "MMG";
-            optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                    old.segment, old.segflag, rs.affected_old_node);
+            optimize_mesh(param, var, side_inflow, old.coord, old.connectivity,
+                          old.segment, old.segflag, rs.affected_old_node);
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
-                    old.segment, old.segflag);
+                                       old.segment, old.segflag);
+#ifndef THREED
+        } else if (param.mesh.meshing_elem_shape == 2) {
+            remesh_engine = "uniform equilateral";
+            new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
+                                           old.segment, old.segflag);
+#endif
         } else {
             std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
             die(EXIT_CONFIG_VALUE);
         }
-#else  // if 2d
-        if (param.mesh.meshing_elem_shape == 0) {
-            remesh_engine = "MMG";
-            optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
-                old.segment, old.segflag, rs.affected_old_node);
-        } else if (param.mesh.meshing_elem_shape == 1) {
-            remesh_engine = "uniform regular";
-            new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
-                old.segment, old.segflag);
-        } else if (param.mesh.meshing_elem_shape == 2) {
-            remesh_engine = "uniform equilateral";
-            new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
-                old.segment, old.segflag);
-        } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
-        }        
-#endif
 
         // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
         // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it

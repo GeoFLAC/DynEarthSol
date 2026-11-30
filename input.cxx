@@ -2839,6 +2839,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 std::cerr << "Error: " << b.what << " is not available with mesh.geometry_option = 1.\n";
                 die(EXIT_CONFIG_VALUE);
             }
+
+        // No height change from zero diffusivity, so a free-slip top keeps its radius.
+        if (p.control.surface_process_option == 1 && p.control.surface_diffusivity == 0)
+            p.control.surface_process_option = 0;
     }
 
 #ifdef USEMPI

@@ -177,7 +177,14 @@ if npmajor < 1 or (npmajor == 1 and npminor < 8):
 MELT_3D = '-melt takes the depth below a 2D surface; a 3D spherical run has none.'
 
 
-def calculate_derived_data(des, frame):
+def read_elevation(des, frame):
+    try:
+        return des.read_field(frame, 'elevation')
+    except KeyError:
+        return None
+
+
+def calculate_derived_data(des, frame, *, elevation=...):
     point_data = {}
     cell_data = {}
     
@@ -191,10 +198,8 @@ def calculate_derived_data(des, frame):
     disp[:,0:des.ndims] = coord - coord0
     point_data['total displacement'] = (disp, 3)
     
-    try:
-        elevation = des.read_field(frame, 'elevation')  # written with mesh.geometry_option 1
-    except KeyError:
-        elevation = None
+    if elevation is ...:
+        elevation = read_elevation(des, frame)
 
     if elevation is None:
         # horizon: the initial (coord0) height
@@ -409,7 +414,8 @@ def process_single_frame(args):
             pt_residual_missing = True
         
         # Calculate derived data
-        point_data, cell_data = calculate_derived_data(des, frame)
+        elevation = read_elevation(des, frame)
+        point_data, cell_data = calculate_derived_data(des, frame, elevation=elevation)
         
         # Write Point Data
         for name, (data, comps) in point_data.items():
@@ -447,10 +453,8 @@ def process_single_frame(args):
         '''
 
         convert_field(des, frame, 'temperature', fvtu)
-        try:
-            convert_field(des, frame, 'elevation', fvtu)
-        except KeyError:
-            pass  # a box: its height is the z coordinate
+        if elevation is not None:
+            vtk_dataarray(fvtu, elevation, 'elevation')
         convert_field(des, frame, 'bcflag', fvtu)
         #convert_field(des, frame, 'mass', fvtu)
         #convert_field(des, frame, 'tmass', fvtu)
@@ -813,10 +817,9 @@ def main(modelname, start, end, delta):
         for d, i in selected:
             if d.ndims != 3:
                 continue
-            try:
-                d.read_field(d.frames[i], 'elevation')
-            except KeyError:
-                continue
+            with h5py.File(d.get_fn(d.frames[i]), 'r') as save:
+                if 'elevation' not in save:
+                    continue
             print('Error: ' + MELT_3D, file=sys.stderr)
             sys.exit(1)
     # a parent's files go under its own name, to be linked or listed as ours, unless -copy

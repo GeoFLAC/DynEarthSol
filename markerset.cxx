@@ -928,21 +928,14 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
 
 
 void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const {
-        // Get depth and temperature at the marker
-        T = 0;
-        double p[NDIMS] = {0};
-        ConstShapefnAccessor eta = (*_eta)[m];
-        ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
-        for (int i=0; i<NODES_PER_ELEM; ++i) {
-            for (int d=0; d<NDIMS; ++d)
-                p[d] += (*var.coord)[conn[i]][d] * eta[i];
-            T += (*var.temperature)[conn[i]] * eta[i];
-        }
-        Z = elevation(param, p);
-
-        // Get pressure, which is constant in the element
-        // P = - trace((*var.stress)[e]) / NDIMS;
-        P = ref_pressure(param, Z);    
+    Z = T = 0;
+    ConstShapefnAccessor eta = (*_eta)[m];
+    ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
+    for (int i=0; i<NODES_PER_ELEM; ++i) {
+        Z += (*var.coord)[conn[i]][NDIMS-1] * eta[i];
+        T += (*var.temperature)[conn[i]] * eta[i];
+    }
+    P = ref_pressure(param, Z);
 }
 
 
