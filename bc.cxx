@@ -948,23 +948,16 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     if (var.mpi && var.mpi->dispatch(MpiOp::VelocityBC, var, 0.0)) return;
 #endif
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     SideConditions c;
     side_conditions(param, var, homogeneous, c);
     apply_conditions(var, c, vel, normalized);
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                       double displacement_dt)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     if (param.control.gravity == 0) return;
     //
@@ -1135,9 +1128,6 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
             force[n][NDIMS-1] -= param.bc.elastic_foundation_constant * ((*var.coord)[n][NDIMS-1] - (*var.coord0)[n][NDIMS-1]);
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 namespace {
@@ -1181,9 +1171,7 @@ void side_axes(const Variables &var, int i, double axes[NDIMS][NDIMS])
 
 void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t& force)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     #pragma acc wait
 
@@ -1243,18 +1231,13 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
     }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 namespace {
 
     void simple_diffusion(const Variables& var)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         /* Diffusing surface topography to simulate the effect of erosion and
          * sedimentation.
          */
@@ -1450,9 +1433,6 @@ namespace {
     #endif
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -1661,9 +1641,7 @@ namespace {
 
     void get_surface_info(const Variables& var, \
         double_vec& top_base, double_vec& top_depth) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         const array_t& coord = *var.coord;
         const SurfaceInfo& surfinfo = var.surfinfo;
@@ -1683,9 +1661,6 @@ namespace {
             top_depth[i] = surfinfo.base_level - coord[top_nodes[i]][1];
             top_base[i] *= 0.5;
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     void out_basin_info(const double_vec& top_depth) {
@@ -1744,9 +1719,7 @@ namespace {
 
     void terrigenous_diffusion(const Param& param,const Variables& var, const double_vec& basin_x, const double_vec& basin_dx, const double_vec& basin_depth, \
             const int nbasin,const int option, double_vec& dh_terrig, double dt_cycle) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         const double S0 = param.control.terrig_sediment_area;
         const double C0 = param.control.terrig_sediment_diffusivity;
         const double C1 = param.control.terrig_depth_coefficient;
@@ -1783,9 +1756,6 @@ namespace {
             else if (dh_terrig[i] > basin_depth[i+1])
                 dh_terrig[i] = basin_depth[i+1]+1e-2;
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
         return;
     }
 
@@ -1837,9 +1807,7 @@ namespace {
     }
 
     void hemipelagic_deposition(const Param& param,const Variables& var) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         #pragma acc wait
 
         const array_t& coord = *var.coord;
@@ -1872,16 +1840,11 @@ namespace {
             std::cout << "\tMax hemi/pelagic sedimentation rate (km/Myr): " << std::fixed << std::setprecision(3) << \
                 max_dhi*YEAR2SEC*1e3/var.dt << std::endl;
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
     void terrigenous_deposition(const Param& param,const Variables& var) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         #pragma acc wait // here is not ACC parallelized yet
 
         const array_t& coord = *var.coord;
@@ -1913,9 +1876,6 @@ namespace {
         if (max_depth*min_depth >= 0.) {
             if (is_report)
                 std::cout << "\tNo basin exist.\n";
-#ifdef NPROF_DETAIL
-            nvtxRangePop();
-#endif
             return;
         }
 
@@ -1986,18 +1946,13 @@ namespace {
         for (int i=0; i<ntop; i++)
             dh[i] += dh_tmp[i];
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 }
 
 
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     double half_life = 1.e2 * YEAR2SEC;
     double lambha = 0.69314718056 / half_life; // ln2
     // Top elements only, but a host loop here would drag plstrain off the device on every call.
@@ -2009,17 +1964,12 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
         const int e = (*var.top_elems)[ti];
         plstrain[e] -= plstrain[e] * lambha * var.dt;
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void correct_surface_element(const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, volume, stress, strain, strain_rate, plstrain)
@@ -2044,9 +1994,6 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
         }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
@@ -2179,9 +2126,7 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     if (var.mpi && var.mpi->dispatch(MpiOp::Surface, var, 0.0)) return;
 #endif
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     update_surface_topography(param, var, coord, surfinfo);
 
@@ -2227,9 +2172,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     }
 #endif
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 
 
 }

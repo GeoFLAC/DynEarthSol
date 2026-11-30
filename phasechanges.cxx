@@ -696,9 +696,7 @@ void build_serpentinization_grid(const Param& param, Variables& var)
 
 static void change_phases(const Param& param, Variables& var)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
     MarkerSet& ms = *(var.markersets[0]);
 
@@ -706,9 +704,6 @@ static void change_phases(const Param& param, Variables& var)
         // Its own two marker loops (device kernels in an ACC build), and
         // geometric serpentinization needs the VirtualTopology grid.
         subduction_phase_changes(param, var, ms);
-#ifdef NPROF
-        nvtxRangePop();
-#endif
         return;
     }
 
@@ -759,9 +754,6 @@ static void change_phases(const Param& param, Variables& var)
         die(EXIT_INTERNAL_UNREACHABLE);
     }
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
