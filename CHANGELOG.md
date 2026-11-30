@@ -380,7 +380,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Imported meshes may prescribe unequal pressures on disjoint tagged
   boundaries. Conflicting pressures at actual shared nodes are rejected
   during initialization, restart and remeshing, including when their tags
-  are named as opposite faces of the same nominal axis.
+  are named as opposite faces of the same nominal axis. Linear initial
+  pressure uses the mesh x bounds, including on translated imported meshes.
 
 - Explicit and GVS Maxwell and viscoelastic-plastic stress updates include
   the Biot-weighted pressure increment. Viscous stress uses the current
@@ -395,6 +396,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   mass and foundation loads honor `mat.fluid_rho0` instead of assuming
   1000 kg/m^3 water. With transport disabled, body force uses the dry solid
   density even when a nonzero porosity is configured.
+- `ic.hydrostatic_head` sets the elevation of zero hydrostatic gauge pressure,
+  with a default of 0 m. Initial excess pressure from a uniaxial load uses
+  the properties of `mat.mattype_ref`.
 
 - Poroelastic pressure storage and initial excess-pressure loading include
   grain compressibility from `bulk_modulus_s`, with Biot's

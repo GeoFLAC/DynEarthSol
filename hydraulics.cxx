@@ -436,10 +436,23 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
     double boundary_value[nbdrytypes_hydro] = {};
     hydraulic_boundary_values(param.bc, var, var.time, var.time, boundary_value);
     if (param.ic.pore_pressure_option != 0) {
+        double x0 = 0, length = 0;
+        if (param.ic.pore_pressure_option == 1) {
+            x0 = (*var.coord)[0][0];
+            double x1 = x0;
+            for (int n = 1; n < var.nnode; ++n) {
+                const double x = (*var.coord)[n][0];
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+            }
+            length = x1 - x0;
+            if (!(length > 0 && std::isfinite(length)))
+                die(EXIT_CONFIG_VALUE, "Linear initial pressure needs a finite nonzero mesh extent in x.");
+        }
         const double a = boundary_value[0], b = boundary_value[1];
         for (int n = 0; n < var.nnode; ++n) {
-            double p = param.ic.pore_pressure_option == 1 ?
-                a + (b-a)*(*var.coord)[n][0]/param.mesh.xlength : param.ic.pore_pressure_value;
+            double p = param.ic.pore_pressure_option == 1
+                ? a + (b-a)*((*var.coord)[n][0] - x0)/length : param.ic.pore_pressure_value;
             prescribed_pressure(var, pressure_boundary(n, var), boundary_value, p);
             ppressure[n] = p; dppressure[n] = 0;
         }
@@ -452,14 +465,14 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
         return;
     }
 
-    // Hydrostatic condition for pressure calculation
-    const double rho_fluid = param.mat.fluid_rho0[param.mat.mattype_ref];
-    double gravity = param.control.gravity;
-    double loading = param.ic.excess_pore_pressure;
-    const double bulk = var.mat->bulkm(0);
-    const double shear = var.mat->shearm(0);
-    const double alpha = var.mat->alpha_biot(0);
-    const double loading_efficiency = alpha / ((bulk + 4.0 * shear / 3.0) * hydraulic_inverse_biot_modulus(*var.mat, 0) + alpha * alpha);
+    const Mat &mat = param.mat;
+    const int ref = mat.mattype_ref;
+    const double weight = mat.fluid_rho0[ref] * param.control.gravity;
+    const double alpha = mat.biot_coeff[ref];
+    const double storage = pore_weighted(mat.porosity[ref], alpha,
+                                        1.0 / mat.fluid_bulk_modulus[ref], 1.0 / mat.bulk_modulus_s[ref]);
+    const double modulus = mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0;
+    const double pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.excess_pore_pressure;
 
     for (int i = 0; i < var.nnode; ++i) {
         ConstArrayAccessor coord = (*var.coord)[i];
@@ -470,11 +483,8 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
             dppressure[i] = 0;
             continue;
         }
-        // Pressure is compression-positive; z increases upward.
-        ppressure[i] = -rho_fluid * gravity * z;
-
-        // Add excess pore pressure for non-boundary nodes
-        if (side < 0) ppressure[i] += loading_efficiency * loading;
+        ppressure[i] = -weight * (z - param.ic.hydrostatic_head);
+        if (side < 0) ppressure[i] += pressure_excess;
         dppressure[i] = 0.0;
     }
 }

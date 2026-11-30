@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
-from des_case import read_config, restart_check, run_des, write_json
+from des_case import read_config, restart_check, run_des, write_json, write_poly
 
 def mesh_tags(exe, output):
     """Imported tag names do not determine which pressure faces intersect."""
@@ -97,14 +97,22 @@ def mesh_tags(exe, output):
     print(json.dumps(result, indent=2))
 
 
-def initial_schedule(exe, output):
+def initial_schedule(exe, output, ndims):
     """Apply independent face ratios before initializing the end pressures."""
     output.mkdir(parents=True, exist_ok=False)
     result = {}
-    for option in (0, 1, 2):
-        folder = output/f'option-{option}'; folder.mkdir()
+    cases = [(f'option-{option}', option) for option in (0, 1, 2)]
+    if ndims == 2:
+        cases.append(('translated-mesh', 1))
+    for name, option in cases:
+        folder = output/name; folder.mkdir()
         cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
         cfg['sim'].update(modelname='initial', max_steps='1', output_step_interval='1')
+        if name == 'translated-mesh':
+            poly = folder/'mesh.poly'
+            write_poly(poly, [(4, -1), (6, -1), (6, 0), (4, 0)],
+                       [(0, 1, 16), (1, 2, 2), (2, 3, 32), (3, 0, 1)], [(5, -.5, 0, .05)])
+            cfg['mesh'].update(meshing_option='90', poly_filename=str(poly), xlength='3')
         cfg['control'].update(has_PT='false', gravity='0', fixed_dt='0.01',
                               has_thermal_diffusion='false',
                               has_poroelastic_pressure_feedback='false')
@@ -118,18 +126,20 @@ def initial_schedule(exe, output):
                          weakzone_option='0', has_body_force_adjustment='false')
         run_des(exe, folder, 'input', cfg, timeout=60)
         model = Dynearthsol(str(folder/'initial'))
-        length = float(cfg['mesh']['xlength'])
         for frame in (0, 1):
             x = model.read_field(frame, 'coordinate')[:, 0]
             p = model.read_field(frame, 'pore pressure')
-            np.testing.assert_array_equal(p[np.isclose(x, length)], 500)
-            np.testing.assert_array_equal(p[np.isclose(x, 0)], 25)
+            x0, x1 = (4, 6) if name == 'translated-mesh' else (0, float(cfg['mesh']['xlength']))
+            left, right = np.isclose(x, x0), np.isclose(x, x1)
+            inside = ~(left | right)
+            assert left.any() and right.any() and inside.any()
+            np.testing.assert_array_equal(p[right], 500)
+            np.testing.assert_array_equal(p[left], 25)
             if option == 1:
-                np.testing.assert_allclose(p, 25+475*x/length, rtol=1e-12, atol=1e-9)
+                np.testing.assert_allclose(p, 25+475*(x-x0)/(x1-x0), rtol=1e-12, atol=1e-9)
             if option == 2 and frame == 0:
-                inside = ~np.isclose(x, 0) & ~np.isclose(x, length)
                 np.testing.assert_array_equal(p[inside], 100)
-        result[f'option-{option}'] = dict(frames=[0, 1], x0_pressure_Pa=25, x1_pressure_Pa=500)
+        result[name] = dict(frames=[0, 1], x0_pressure_Pa=25, x1_pressure_Pa=500)
     return result
 
 
@@ -192,7 +202,7 @@ def main():
                 np.testing.assert_allclose(p, 1000*ratio, atol=1e-10, rtol=1e-12)
             previous = times[frame]
         result[mode] = dict(max_relative_step_balance_error=worst, exact_restart=True)
-    result['initial-schedule'] = initial_schedule(exe, output/'initial-schedule')
+    result['initial-schedule'] = initial_schedule(exe, output/'initial-schedule', model.ndims)
     write_json(output/'summary.json', result)
     print(json.dumps(result, indent=2))
     if model.ndims == 2:

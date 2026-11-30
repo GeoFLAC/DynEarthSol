@@ -455,6 +455,7 @@ struct IC {
     double excess_pore_pressure;
     int pore_pressure_option;
     double pore_pressure_value;
+    double hydrostatic_head;
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;

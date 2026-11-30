@@ -617,7 +617,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Assuming the width of the channel is 50 km, 5e7 ton/yr ~= 2.e-5 m^2/s")
 
         ("control.has_poroelastic_pressure_feedback", opt::value<bool>(&p.control.has_poroelastic_pressure_feedback)->default_value(true),
-         "Include mechanical changes in the hydraulic source. Set false for pressure-only transport with fixed-stress storage.")
+         "Include mechanical changes in the hydraulic source. With false, use the constant mean total stress capacity "
+         "1/M + alpha^2/K, with K + G/3 for the in-plane mean in 2D.")
         ("control.has_thermal_diffusion", opt::value<bool>(&p.control.has_thermal_diffusion)->default_value(true),
          "Does the model have thermal diffusion? If not, temperature is advected, but not diffused.\n")
         ("control.has_hydraulic_diffusion", opt::value<bool>(&p.control.has_hydraulic_diffusion)->default_value(false),
@@ -1061,11 +1062,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Time for spinning up isostasy adjustment.\n")
         
         ("ic.excess_pore_pressure", opt::value<double>(&p.ic.excess_pore_pressure)->default_value(0.0),
-         "Initial excess_pore_pressure except for boundary.\n")
+         "Initial uniaxial load in Pa, converted to excess pore pressure at free-pressure nodes using mat.mattype_ref.")
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
-         "Initial pressure: 0 hydrostatic/excess, 1 linear x profile between prescribed pressure faces, 2 uniform.")
+         "Initial pressure: 0 hydrostatic/excess, 1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
          "Uniform initial pressure in Pa for pore_pressure_option=2.")
+        ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
+         "Hydrostatic zero-pressure elevation in m for pore_pressure_option=0. Pressure is rho_f*g*(hydrostatic_head - z).")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
          "Conducting PT loop to get initial stress field from inital guess")
         ("ic.initial_stress_option", opt::value<int>(&p.ic.initial_stress_option)->default_value(0),
@@ -1233,7 +1236,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         // these parameters need to parsed later
         ("mat.rho0", opt::list()->default_value("[3210]"),
-         "Density of the materials at 0 Pa and 273 K '[d0, d1, d2, ...]' (in kg/m^3)")
+         "Material density at 0 Pa and 273 K '[d0, d1, d2, ...]' (kg/m^3). "
+         "With hydraulics enabled this is the solid grain density used in the saturated mixture.")
         ("mat.alpha", opt::list()->default_value("[3e-5]"),
          "Volumetic thermal expansion of the materials '[d0, d1, d2, ...]' (in 1/Kelvin)")
 
@@ -1279,7 +1283,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.porosity", opt::list()->default_value("[0.0]"),
          "Porosity of the materials '[d0, d1, d2, ...]' (no unit)")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
-         "Intrinsic permeability of the materials '[d0, d1, d2, ...]' (m^2)")
+         "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
         ("mat.fluid_rho0", opt::list()->default_value("[1000]"),
          "Reference fluid density for Darcy gravity and saturated mixture weight '[d0, d1, d2, ...]' (kg/m^3)")
         ("mat.derive_biot_coeff_from_bulk_moduli", opt::value<bool>(&p.mat.derive_biot_coeff_from_bulk_moduli)->default_value(false),
@@ -2317,7 +2321,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         {
             if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 2 ||
-                !std::isfinite(p.ic.pore_pressure_value))
+                !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
                 die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
             if (p.ic.pore_pressure_option == 1 &&
                 !(p.bc.hbc_x0 == 2 && p.bc.hbc_x1 == 2 && p.mesh.xlength > 0))
