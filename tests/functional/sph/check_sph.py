@@ -26,7 +26,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parents[2]))
 from des_test_utils import build_ndims, read_config, run_des  # noqa: E402
-from Dynearthsol import Dynearthsol  # noqa: E402
+from Dynearthsol import Dynearthsol, scan_frames  # noqa: E402
+from pt_initial_checkpoint import fields  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
 ap.add_argument('--exe', required=True)
@@ -3412,6 +3413,63 @@ def check_surface_budget(tmp, ndims):
                'relative change %+.3g' % (after / total - 1))
 
 
+def check_diffusion_remesh_restart(tmp, ndims):
+    """The next step after remeshing uses the surface speed in the checkpoint."""
+    what = '%dD diffusing surface restart before remeshing' % ndims
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    program = exe if ndims == 2 else exe3d
+    mesh = {} if ndims == 2 else dict(CHUNK, outer_radius=1e6, zlength=90e3, xlength=350e3,
+                                      ylength=300e3, resolution=45e3, chunk_center_lon=0,
+                                      chunk_center_lat=0, chunk_azimuth=0)
+    cfg = case(mesh=dict(mesh, min_quality=0.99, quality_check_step_interval=2,
+                         mmg_remesh_pin_surface='no'),
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 1, 'has_thermal_diffusion': 'no'})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
+        return
+    with h5py.File(tmp / 'seed.chkpt.000000.vtkhdf') as f:
+        top = np.unique(f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0])
+    with h5py.File(tmp / 'seed.save.000000.vtkhdf', 'r+') as f:
+        x = f['coordinate'][:]
+        radius = np.linalg.norm(x[top], axis=1)
+        if ndims == 2:
+            angle = angle_of(x[top]) - np.radians(52.5)
+        else:
+            angle = np.linalg.norm(x[top, 1:], axis=1) / radius
+        relief = 2000 * np.exp(-0.5 * (angle / 0.05) ** 2)
+        x[top] *= (1 + relief / radius)[:, None]
+        set_nodal(f, 'coordinate', x)
+
+    # With a small imposed boundary speed, the diffusion-induced speed sets the
+    # quasi-static timestep on the new mesh.
+    cfg['control'].update(fixed_dt='0', has_moving_mesh='yes', surface_process_option='1',
+                          surface_diffusivity='5', dt_fraction='0.5', inertial_scaling='1e4')
+    cfg['sim'].update(max_steps='3', is_restarting='yes', restarting_from_modelname='seed',
+                      restarting_from_frame='0')
+    if not ran(what + ' continuous', run(tmp, 'full', cfg, program)):
+        return
+    rows = scan_frames(str(tmp / 'full'))
+    middle = next(r['frame'] for r in rows if r['steps'] == 2)
+    remeshed = any(r['frame'] > middle and r['steps'] == 2 for r in rows)
+    expect(what + ' exercises a remesh', remeshed)
+    if not remeshed:
+        return
+    cfg['sim'].update(restarting_from_modelname='full', restarting_from_frame=str(middle))
+    if not ran(what, run(tmp, 'resumed', cfg, program)):
+        return
+
+    frame = next(r['frame'] for r in rows if r['steps'] == 3)
+    for kind in ('save', 'chkpt'):
+        before, after = (fields(tmp / f'{name}.{kind}.{frame:06d}') for name in ('full', 'resumed'))
+        different = sorted(k for k in before.keys() | after.keys()
+                           if k.split('/')[-1] != 'walltime_sec' and before.get(k) != after.get(k))
+        expect(what + ' matches the next ' + kind + ' bit for bit', not different,
+               'first differing dataset ' + different[0] if different else '')
+
+
 for program, option, want in ((exe, '--exe', 2), (exe3d, '--exe3d', 3)):
     if program:
         built = build_ndims(program)
@@ -3443,6 +3501,7 @@ try:
     check_remesh_pressure(tmp)
     check_remesh_traction(tmp)
     check_surface_budget(tmp, 2)
+    check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-2d', 2)
     check_sector_diffusion(tmp)
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
@@ -3454,6 +3513,7 @@ try:
     if exe3d:
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
+        check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)
         check_chunk_walls(tmp)

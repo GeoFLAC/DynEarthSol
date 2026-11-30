@@ -338,6 +338,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   surface needs a shorter interval. The depth profile follows the current arc.
 - Adaptive surface diffusion in a 3D chunk takes shorter substeps when the
   top triangles deform and reduce the stable interval.
+- Restarts keep the last surface speed for adaptive timestep selection after
+  remeshing.
 - Active surface diffusion requires finite, nonnegative diffusivity and
   applicable scaling ratios. Restarts ignore unused diffusion settings
   when restoring the saved timestep.
