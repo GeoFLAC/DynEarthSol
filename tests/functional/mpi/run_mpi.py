@@ -110,6 +110,44 @@ def compare(reference, current, frame, env):
     return "Status: BIT-EXACT" in log
 
 
+def check_slip_source(directory, ndims, frames, source, rigidity, expected_moment):
+    """Check integrated moment and applied elastic strain on a fixed, homogeneous mesh."""
+    import h5py
+    import numpy as np
+
+    with h5py.File(directory / "result.chkpt.000001.vtkhdf", "r") as checkpoint:
+        band = checkpoint["prescribed slip eigenstrain"][()]
+        volume = checkpoint["volume_old"][()]
+    tensor_norm = np.sqrt(np.sum(band[:, :ndims]**2, axis=1)
+                          + 2 * np.sum(band[:, ndims:]**2, axis=1))
+    moment = np.sqrt(2) * rigidity * (volume @ tensor_norm)
+    np.testing.assert_allclose(moment, expected_moment, rtol=1e-12, atol=0)
+
+    with h5py.File(directory / "result.save.000000.vtkhdf", "r") as initial:
+        initial_elastic = initial["strain"][()] - initial["stress"][()] / (2 * rigidity)
+    start = float(source["slip_start_time_in_yr"])
+    duration = float(source["slip_duration_in_yr"])
+    for frame in frames:
+        with h5py.File(directory / f"result.save.{frame:06d}.vtkhdf", "r") as output:
+            time = output["time_yr"][0]
+            applied = output["strain"][()] - output["stress"][()] / (2 * rigidity) - initial_elastic
+        # Remove the isotropic stress term, which is unrelated to shear eigenstrain.
+        applied[:, :ndims] -= applied[:, :ndims].mean(axis=1, keepdims=True)
+        fraction = np.clip((time - start) / duration, 0, 1) if duration else float(time > start)
+        np.testing.assert_allclose(applied, fraction * band, rtol=1e-10,
+                                   atol=1e-12 * np.max(np.abs(band)))
+    return moment
+
+
+def check_slip_band_frames(directory, expected):
+    import h5py
+
+    for frame, present in enumerate(expected):
+        with h5py.File(directory / f"result.chkpt.{frame:06d}.vtkhdf", "r") as checkpoint:
+            if ("prescribed slip eigenstrain" in checkpoint) != present:
+                raise RuntimeError(f"Unexpected slip band state in {directory.name}, frame {frame}")
+
+
 def metrics(log, elapsed):
     data = {"wall_with_launcher_s": elapsed}
     # The simulation timer excludes MPI initialization and launcher startup.
@@ -275,34 +313,77 @@ def main():
               flush=True)
 
     # Prescribed slip: root selects the band on its whole mesh and the ranks get their rows. A
-    # step of slip builds the band at the first step and frees it at the next; a ramp through
-    # the run rebuilds it after every remesh and carries it into a restart from an MPI checkpoint.
+    # step of slip builds the band at the first step and frees it at the next. The finite ramp
+    # crosses remeshes and an MPI checkpoint, then frees the band before the last output.
     for ndims in ((2, 3) if args.serial3d else (2,)):
-        for kind in ("step", "ramp"):
-            cfg = configure(ndims, kind == "ramp", 1000, steps=40, output_interval=10)
+        for kind, steps, interval in (("step", 40, 10), ("ramp", 40, 10),
+                                      ("magnitude", 1, 1), ("subfaults", 5, 1)):
+            cfg = configure(ndims, kind == "ramp", 1000, steps=steps, output_interval=interval)
             length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
             center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
             cfg["source"] = dict(slip_option="1", slip_start_time_in_yr="0",
-                                 slip_duration_in_yr="0" if kind == "step" else "1e20",
+                                 slip_duration_in_yr="0",
                                  band_halfwidth="1.0", patch_center=str(center),
                                  patch_strike="0", patch_dip="45", patch_rake="90",
                                  patch_length=str(width / 2), patch_width=str(depth / 2),
                                  patch_slip="1.0")
             name = f"slip-{kind}-{ndims}d"
+            expected_moment = None
+            rigidity = 30e9
+            if kind != "step":
+                cfg["control"]["fixed_dt"] = "6e6"
+            if kind == "ramp":
+                cfg["source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
+            if kind in ("magnitude", "subfaults"):
+                # In the limit dt << h / c, particle motion and objective rotation are
+                # negligible while the prescribed ramp still applies its full increment.
+                cfg["control"].update(gravity="0", surface_process_option="0",
+                                      is_quasi_static="no", inertial_scaling="1", fixed_dt="1e-6")
+                cfg["bc"].update(vbc_val_x0="0", vbc_val_x1="0")
+                cfg["ic"]["weakzone_option"] = "0"
+                cfg["mat"].update(rheology_type="elastic", shear_modulus=f"[{rigidity}]")
+            if kind == "magnitude":
+                magnitude = 4.5
+                cfg["source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
+                for key in ("patch_center", "patch_length", "patch_width", "patch_slip"):
+                    del cfg["source"][key]
+                expected_moment = 10**(1.5 * magnitude + 9.1)
+                if ndims == 2:
+                    # Plane strain reports moment per unit strike length. Use the Wells and
+                    # Coppersmith reverse-fault rupture length in metres (table 2A).
+                    expected_moment /= 1e3 * 10**(-2.42 + 0.58 * magnitude)
+            if kind == "subfaults":
+                table = work / f"{name}.txt"
+                patch_length, patch_width = width / 2, depth / 2
+                table.write_text(f"{center[0]} {width / 2} {-depth / 2} 0 45 90 1 {patch_length} {patch_width}\n"
+                                 f"{center[0] + 500} {width / 2} {-depth / 2} 0 45 90 0.5 {patch_length} {patch_width}\n")
+                year_seconds = 365.2422 * 86400
+                cfg["source"] = dict(slip_option="3", subfault_filename=str(table),
+                                     slip_start_time_in_yr=str(0.5e-6 / year_seconds),
+                                     slip_duration_in_yr=str(3e-6 / year_seconds))
+                expected_moment = rigidity * patch_width * 1.5 * (patch_length if ndims == 3 else 1)
+            frames = range(1, steps // interval + 1)
             serial = executables["serial" if ndims == 2 else "serial3d"]
             mpi = executables["mpi" if ndims == 2 else "mpi3d"]
             reference, baseline = run(f"{name}-parent", cfg, serial)
             builds = (reference / "run.log").read_text().count("Prescribed slip: eigenstrain band")
             if not builds or (kind == "ramp" and not baseline["remeshes"]):
                 raise RuntimeError(f"{name}: the serial run built no band or did not remesh")
+            if kind == "ramp":
+                check_slip_band_frames(reference, (False, True, True, False, False))
+            if expected_moment is not None:
+                moment = check_slip_source(reference, ndims, frames, cfg["source"], rigidity, expected_moment)
+                print(f"{name}: moment {moment:.8e}, integrated elastic response verified", flush=True)
+            if kind == "subfaults":
+                check_slip_band_frames(reference, (False, True, True, True, True, False))
             for ranks in (r for r in args.ranks if r > 1):
                 current, timing = run(f"{name}-mpi{ranks}", cfg, mpi, ranks)
                 if (current / "run.log").read_text().count("Prescribed slip: eigenstrain band") != builds:
                     raise RuntimeError(f"{name}: ranks={ranks} built the band a different number of times")
                 if "PrescribedSlip" not in timing["kernels"]:
                     raise RuntimeError(f"{name}: ranks={ranks} never ran the PrescribedSlip operation")
-                exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
-                for frame in range(5):
+                exact = all(compare(reference, current, frame, env) for frame in frames)
+                for frame in range(len(frames) + 1):
                     compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
                 results["checks"].append(dict(case=name, ranks=ranks, bit_exact=exact, timing=timing))
                 print(f"{name}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
