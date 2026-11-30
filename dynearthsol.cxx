@@ -208,7 +208,7 @@ void init(const Param& param, Variables& var)
     // Must precede apply_vbcs: it is the only writer of edge_vec/edge_slot, which
     // apply_vbcs reads for any node on two boundaries at once.
     create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
-    apply_vbcs(param, var, *var.vel);
+    apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
     // Use the final initial material classification to seed the pore fraction.

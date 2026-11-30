@@ -195,10 +195,9 @@ private:
     // Pure function of visc_exponent / visc_coefficient, never mutated.
     double_vec visc_pow_edot, visc_coef_term, visc_nR;
 
-    // The hot means, rebuilt by refresh_elem_cache(): pure functions of elemmarkers.
-    // Not exhaustive -- rho/visc CANNOT be cached (T, stress, edot). Stride 8 keeps one
-    // element's slots in a 64 B line.
-    static constexpr int MP_STRIDE = 8;
+    // refresh_elem_cache() updates these material means from marker counts.
+    // Density and viscosity also depend on evolving fields.
+    static constexpr int MP_STRIDE = 8;  // One 64-byte stride per element.
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
                            MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;

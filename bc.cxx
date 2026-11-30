@@ -847,14 +847,10 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                     }
                 }
                 else {
-                    // sidewalls: lithostatic support pressure (Archimedes) from the exterior column.
-                    // Floor at zero: for a wall facet ABOVE the datum (zcenter > 0, wall-edge
-                    // topography) ref_pressure_option 0/4 extrapolate linearly NEGATIVE, which would
-                    // flip the traction into an unphysical OUTWARD suction that actively pulls the
-                    // topographic strip out of the domain. The true exterior there is air/vacuum
-                    // (zero traction), so clamp. Options 1/2/3 already return 0 above the datum, so
-                    // this only changes options 0/4; below the datum (the usual case) p > 0 and the
-                    // clamp is inert -> normal runs are bit-identical.
+                    // Floor exterior lithostatic pressure at zero so extrapolation
+                    // above the datum cannot pull the wall outward: the exterior there is
+                    // air, with zero traction. Only ref_pressure_option 0 goes negative
+                    // above the datum; the PREM options return 0 there.
                     p = ref_pressure(param, zcenter);
                     if (p < 0.0) p = 0.0;
                 }
@@ -1021,12 +1017,12 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
                 continue;
         }
 #else
-        // 2D case: Apply stress based on boundary type (x0, x1, z0, z1)
+        // Traction components in 2D are ordered (x, z).
         switch (var.stress_bc_types[i]) {
             case 1: // Traction in the x-direction
                 traction[0] = var.stress_bc_values[i];
                 break;
-            case 3: // Traction in the z-direction (mapped to y in 2D)
+            case 3: // Traction in the z-direction
                 traction[1] = var.stress_bc_values[i];
                 break;
             case 4: // Normal stress on a facet of any orientation, e.g. a curved surface
