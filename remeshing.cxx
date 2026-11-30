@@ -3475,6 +3475,9 @@ void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
         for (int d = 0; d < NDIMS; ++d) u[d] = x[d] / r;
         tree.radiusSearch(u, cap_distance2 + relative_roundoff, matches);
         bool found = false;
+        double step = 0.0;
+        // A deformed top can cross one ray more than once. Use the radius
+        // nearest to the new node to stay on its branch of the surface.
         for (const auto &neighbor : matches) {
             const int face = static_cast<int>(neighbor.first);
             double w[NDIMS];
@@ -3485,11 +3488,13 @@ void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
                 total += w[j];
                 delta += w[j] * (radius[facets[face][j]] - r);
             }
-            move_radially(x, u, r, delta / total);
+            const double candidate = delta / total;
+            if (!found || std::abs(candidate) < std::abs(step)) step = candidate;
             found = true;
-            break;
+            if (std::abs(step) <= relative_roundoff * r) break;
         }
-        if (!found) *unresolved++ = n;
+        if (found) move_radially(x, u, r, step);
+        else *unresolved++ = n;
     }
     remaining.erase(unresolved, remaining.end());
     if (!extend || remaining.empty()) return;
@@ -3556,19 +3561,51 @@ void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
                 const double delta = q[d] - u[d];
                 distance += delta*delta;
             }
-            if (distance < best) {
+            const double step = height - r;
+            if (distance < best || (distance == best && std::abs(step) < std::abs(dr))) {
                 best = distance;
-                dr = height - r;
+                dr = step;
             }
         }
         move_radially(x, u, r, dr);
     }
 }
 
+// MMG already represents a plane exactly. Angular interpolation of
+// its nodal radii would bend it.
+bool top_is_planar(const array_t &coord, const segment_t &segments, const segflag_t &flags)
+{
+    double normal[NDIMS], anchor[NDIMS], tol = 0.0;
+    bool defined = false;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        if (!(static_cast<uint>(flags[s][0]) & BOUNDZ1)) continue;
+        const auto face = coord.view_const(segments[s]);
+        if (!defined) {
+            facet_area_normal(face, normal);
+            const double magnitude = std::sqrt(std::inner_product(normal, normal+NDIMS, normal, 0.0));
+            if (magnitude == 0.0) continue;
+            for (int d = 0; d < NDIMS; ++d) {
+                normal[d] /= magnitude;
+                anchor[d] = face[0][d];
+            }
+            tol = relative_roundoff *
+                  std::sqrt(std::inner_product(anchor, anchor+NDIMS, anchor, 0.0));
+            defined = true;
+        }
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            double distance = 0.0;
+            for (int d = 0; d < NDIMS; ++d) distance += (face[j][d] - anchor[d]) * normal[d];
+            if (std::abs(distance) > tol) return false;
+        }
+    }
+    return defined;
+}
+
 void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segment_t &old_seg,
                         const segflag_t &old_flags, uint moving, const MMGInput &in,
                         const int_vec &new_to_old, MMGOutput &out, bool prepared_angles)
 {
+    if (top_is_planar(old_coord, old_seg, old_flags)) return;
     uint_vec flags(out.nnode, 0U);
     for (int s = 0; s < out.nseg; ++s) {
         const uint flag = static_cast<uint>(out.segflag[s]) & (BOUNDZ1 | moving);
@@ -5456,9 +5493,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         const uint restored = (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13)
                             ? BOUNDZ0 : 0;
         const uint held = held_spheres(param, var.time) & ~restored;
-        const bool diffusing_top = param.mesh.geometry_option == 1 &&
-                                   param.control.surface_process_option == 1;
-        const uint moving = (held || diffusing_top) ? walls_moving_nodes(param, var) : 0;
+        const bool spherical = param.mesh.geometry_option == 1;
+        const uint moving = spherical ? walls_moving_nodes(param, var) : 0;
         double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
         // The diffusing top can change shape. Allow accumulated coordinate
         // roundoff up to the usual sphere tolerance.
@@ -5467,7 +5503,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             : sphere_rel_tol;
         const double r_top =
             (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1], top_tol) : 0;
-        const bool transfer_relief = diffusing_top && r_top == 0;
+        const bool transfer_relief = spherical && r_top == 0;
 
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
@@ -5493,7 +5529,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
         // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it
-        if (param.mesh.geometry_option == 1) {
+        if (spherical) {
             if (restored) put_on_spheres(param, var, restored);
             const double r_bottom =
                 (held & BOUNDZ0) ? old_sphere_radius(old, BOUNDZ0, moving, wall_r[0]) : 0;

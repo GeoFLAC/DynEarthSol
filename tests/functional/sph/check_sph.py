@@ -3070,9 +3070,11 @@ def check_held_surface_diffusion(tmp, ndims):
                f'{error:.6g} m radial error')
 
 
-def check_diffusing_relief_remesh(tmp, ndims, lonlat=False, top_bc=1):
+def check_surface_relief_remesh(tmp, ndims, lonlat=False, top_bc=1, diffuse=True):
     what = 'diffusing relief on a longitude-latitude chunk' if lonlat else (
         f'{ndims}D diffusing relief with a restored side wall')
+    if not diffuse:
+        what = what.replace('diffusing relief', 'relief without diffusion')
     if top_bc == 0:
         what += ' with a free top'
     h5py = h5py_or_skip(what)
@@ -3106,11 +3108,13 @@ def check_diffusing_relief_remesh(tmp, ndims, lonlat=False, top_bc=1):
         p = x[mask]
         relief = (2e-3 * p[:, 0] * p[:, -1] / radius**2 if lonlat else
                   2e-4 * (p[:, 0] - p[:, 0].min()) / np.ptp(p[:, 0]))
+        if not diffuse:
+            relief *= 500
         x[mask] = (1 + relief / np.linalg.norm(p, axis=1))[:, None] * p
         set_nodal(f, 'coordinate', x)
     cfg['sim'].update(max_steps=str(steps), output_step_interval=str(steps), is_restarting='yes',
                       restarting_from_modelname='seed', restarting_from_frame='0')
-    cfg['control'].update(has_moving_mesh='yes', surface_process_option='1',
+    cfg['control'].update(has_moving_mesh='yes', surface_process_option=str(int(diffuse)),
                           surface_diffusivity='1e-4', inertial_scaling='100')
     if not ran(what, run(tmp, 'moved', cfg, program)):
         return
@@ -3623,16 +3627,19 @@ try:
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
     check_advected_sector_diffusion(tmp / 'sector-diffusion-advected')
     check_held_surface_diffusion(tmp / 'held-surface-2d', 2)
-    check_diffusing_relief_remesh(tmp / 'held-relief-2d', 2)
+    check_surface_relief_remesh(tmp / 'held-relief-2d', 2)
+    check_surface_relief_remesh(tmp / 'dry-relief-2d', 2, diffuse=False)
     check_unused_surface_diffusivity(tmp / 'unused-diffusivity-2d', 2)
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
         check_held_surface_diffusion(tmp / 'held-surface-3d', 3)
-        check_diffusing_relief_remesh(tmp / 'held-relief-3d', 3)
-        check_diffusing_relief_remesh(tmp / 'held-relief-lonlat', 3, lonlat=True)
-        check_diffusing_relief_remesh(tmp / 'free-relief-lonlat', 3, lonlat=True, top_bc=0)
+        check_surface_relief_remesh(tmp / 'held-relief-3d', 3)
+        check_surface_relief_remesh(tmp / 'held-relief-lonlat', 3, lonlat=True)
+        check_surface_relief_remesh(tmp / 'free-relief-lonlat', 3, lonlat=True, top_bc=0)
+        check_surface_relief_remesh(tmp / 'dry-free-relief-lonlat', 3, lonlat=True,
+                                    top_bc=0, diffuse=False)
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)

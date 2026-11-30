@@ -78,10 +78,11 @@ GPUs.
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
 moved, on an elastic or Winkler foundation, keeps the difference as volume. While a top or bottom
 has zero prescribed radial velocity, its sliding nodes retain their radii during mechanical
-advection. Surface diffusion can then change the top radii. When the diffusing top still lies
-on a sphere within accumulated coordinate roundoff, remeshing places the new nodes on that
-sphere. For the deformed surface of a diffusing top,
-remeshing interpolates the previous nodal elevations at the new node directions.
+advection. Surface diffusion can then change the top radii. When a held top still lies
+on a sphere within the radius tolerance, remeshing places the new nodes on that sphere.
+Remeshing retains planar tops in Cartesian coordinates. On a curved top it interpolates
+the previous elevations at the new node directions. If a ray crosses several old facets,
+it uses the closest interpolated radius.
 Where wall restoration extends the angular domain, it uses the restored wall
 geometry with the previous nodal elevations. New directions beyond that surface
 use the elevation at its closest boundary point. This keeps chord sag out of the
