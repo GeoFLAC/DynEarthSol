@@ -8,6 +8,14 @@ The [poromechanics theory](https://geoflac.github.io/DynEarthSol/docs/theory/por
 describes the formulation and diagnostic fields.
 Generated study results are ignored by Git. Run and check them on a compute host.
 
+For saturated poromechanics, enter the drained frame bulk modulus `K_d` in
+`mat.bulk_modulus`. Biot coupling gives the undrained bulk modulus
+`K_u = K_d + alpha^2 M`, which enters the explicit pressure-wave timestep bound.
+For a homogeneous isotropic single-mineral frame,
+`mat.derive_biot_coeff_from_bulk_moduli` gives `alpha = 1 - K_d/K_s`.
+With that relation, `K_u` can be checked against the measured undrained
+modulus using [Gassmann's equation](https://doi.org/10.5194/se-16-1227-2025).
+
 Build both CPU executables from the repository root, then run:
 
 ```sh
