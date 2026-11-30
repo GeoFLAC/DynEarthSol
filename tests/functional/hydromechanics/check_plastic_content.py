@@ -347,19 +347,21 @@ def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, repla
     return dict(case=folder.name, dimension=dim, sediment_mesh_check=mesh_check, errors=errors)
 
 
-def sediment_porosity(exe, folder, method, dim, replay=False):
-    """Track saturated pore volume and Biot storage through sediment marker addition."""
+def sediment_porosity(exe, folder, method, dim, replay=False, hydraulic=True):
+    """Track pore volume through sediment marker addition and storage when flow is on."""
     cfg = moving_surface_configuration(method, 0)
     dt, deposited_phi = .001, .55
     cfg['sim']['max_steps'] = '3'
     cfg['mesh'].update(resolution='.5', largest_size='.5', smallest_size='.5')
     cfg['control'].update(fixed_dt=repr(dt), gravity='10', surface_diffusivity='8',
                           is_quasi_static=str(method == 'pt').lower(),
+                          has_hydraulic_diffusion=str(hydraulic).lower(),
                           has_poroelastic_pressure_feedback='false')
     cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='.5')
     cfg['mat'].update(num_materials='2', mattype_sediment='1', porosity=f'[{PHI}, {deposited_phi}]')
     cfg['markers'] = {'markers_per_element': '1024'}
-    cfg['bc'].update(hbc_z1='3', hbc_val_z1='-.001')
+    if hydraulic:
+        cfg['bc'].update(hbc_z1='3', hbc_val_z1='-.001')
     if not replay:
         run_model(exe, folder, cfg, 'seed')
 
@@ -376,11 +378,12 @@ def sediment_porosity(exe, folder, method, dim, replay=False):
 
     x = model.read_field(0, 'coordinate')
     conn = model.read_field(0, 'connectivity')
-    p = model.read_field(0, 'pore pressure')
     phi = model.read_field(0, 'porosity')
     np.testing.assert_array_equal(phi, PHI)
-    assert np.ptp(p) > 1000
-    lag = ALPHA**2/mean_stress_modulus(dim, BULK, SHEAR)
+    if hydraulic:
+        p = model.read_field(0, 'pore pressure')
+        assert np.ptp(p) > 1000
+        lag = ALPHA**2/mean_stress_modulus(dim, BULK, SHEAR)
     expected_phi = phi.copy()
     sediment_counts = []
     worst_phi = worst_storage = 0.
@@ -405,14 +408,17 @@ def sediment_porosity(exe, folder, method, dim, replay=False):
             observed = model.read_field(frame, 'porosity')
             worst_phi = max(worst_phi, float(np.max(abs(observed-expected_phi))))
 
-            new_p = model.read_field(frame, 'pore pressure')
-            expected_storage = (simplex_volumes(x, conn)*(storage+lag)) @ (new_p-p)[conn].mean(axis=1)
-            balance = model.read_field(frame, 'fluid balance')
-            assert balance[3] > 1e-7
-            worst_storage = max(worst_storage, abs(balance[0]-expected_storage))
-            x, p = new_x, new_p
-        phi0 = PHI + (deposited_phi-PHI)*added/count
-        storage = phi0/FLUID + (ALPHA-phi0)/GRAIN
+            if hydraulic:
+                new_p = model.read_field(frame, 'pore pressure')
+                expected_storage = (simplex_volumes(x, conn)*(storage+lag)) @ (new_p-p)[conn].mean(axis=1)
+                balance = model.read_field(frame, 'fluid balance')
+                assert balance[3] > 1e-7
+                worst_storage = max(worst_storage, abs(balance[0]-expected_storage))
+                p = new_p
+            x = new_x
+        if hydraulic:
+            phi0 = PHI + (deposited_phi-PHI)*added/count
+            storage = phi0/FLUID + (ALPHA-phi0)/GRAIN
     assert sediment_counts[0] == sediment_counts[1] == 0 and sediment_counts[2] > 0, sediment_counts
     assert worst_storage < 1e-13, ('Sediment Biot storage', worst_storage)
     assert worst_phi < 1e-13, ('Sediment pore volume', worst_phi)
@@ -488,7 +494,8 @@ def main():
             if 'mixed_stress' in previous:
                 current = pt_mixed_stress_content(exe, folder, dim, previous['mixed_stress'], replay=True)
             elif 'sediment_markers' in previous:
-                current = sediment_porosity(exe, folder, name.split('-', 1)[0], dim, replay=True)
+                current = sediment_porosity(exe, folder, name.split('-', 1)[0], dim, replay=True,
+                                            hydraulic='-dry-' not in name)
             elif 'sediment_mesh_check' in previous:
                 method = name.split('-', 1)[0]
                 current = sediment_stress(exe, folder, method, previous['sediment_mesh_check'],
@@ -578,6 +585,9 @@ def main():
         folder = output/f'{method}-sediment-porosity'
         report['cases'].append(sediment_porosity(exe, folder, method, args.ndims))
         print(json.dumps(report['cases'][-1]), flush=True)
+    folder = output/'explicit-dry-sediment-porosity'
+    report['cases'].append(sediment_porosity(exe, folder, 'explicit', args.ndims, hydraulic=False))
+    print(json.dumps(report['cases'][-1]), flush=True)
     assert digest(exe) == report['executable_sha256']
     report['artifacts_sha256'] = file_hashes((p for p in output.rglob('*') if p.name != 'summary.json'), output)
     report['passed'] = True

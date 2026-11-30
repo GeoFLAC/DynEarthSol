@@ -1805,12 +1805,15 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const bool plane_strain = hydraulic && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
     const bool lagged = !hydraulic_strain_form(param);
-    const double sediment_phi = hydraulic ? param.ic.porosity[param.mat.mattype_sediment] : 0;
+    const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
+    const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
 #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain) firstprivate(hydraulic, plane_strain, viscous, lagged, sediment_phi)
+        shared(var, volume, stress, strain, strain_rate, plstrain) \
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(hydraulic, plane_strain, viscous, lagged, sediment_phi)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
@@ -1818,6 +1821,16 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         double new_volumes = compute_volume(coord1);
         double rdv =  new_volumes / volume[e];
         volume[e] = new_volumes;
+        // Only volume added by the surface process contributes new pores.
+        double added = 0;
+        if (mix_porosity) {
+            const double growth = hydraulic ? rdv : new_volumes / (*var.etmp)[e];
+            if (growth > 1) {
+                added = (growth - 1) / growth;
+                double& phi = (*var.porosity)[e];
+                if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+            }
+        }
         if (rdv <= 1.0) continue;
 
         // Dilute the element history when sedimentation adds volume.
@@ -1828,11 +1841,6 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             strain[e][j] /= rdv;
             strain_rate[e][j] /= rdv;
         }
-        if (!hydraulic) continue;
-        const double added = (rdv - 1) / rdv;
-        // Mix the retained and deposited pore volumes before markers are sampled.
-        double& phi = (*var.porosity)[e];
-        if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
         if (viscous) {
             // Viscous skeleton stress dilutes with strain and strain rate.
             // The pore load uses the retained pressure at the mechanical time.
@@ -1947,7 +1955,8 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
     surfinfo.max_surf_vel = maxdh / var.dt;
 }
 
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, double_vec* volume_before)
 {
     compute_surface_dh(param, var, coord);
     if (param.control.surface_process_option == 0) {
@@ -1955,6 +1964,7 @@ void update_surface_topography(const Param& param, const Variables& var, array_t
         surfinfo.max_surf_vel = 0;
         return;
     }
+    if (volume_before) save_surface_element_volumes(var, *volume_before);
     apply_surface_dh(var, coord, surfinfo);
 }
 
@@ -1971,10 +1981,10 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     const bool topography_active = param.control.surface_process_option != 0;
     const bool hydraulic = param.control.has_hydraulic_diffusion;
-    // Biot storage already accounts for material dilatation. Only added
-    // sediment dilutes the accepted strain and stress history.
-    if (hydraulic && topography_active) save_surface_element_volumes(var, volume);
-    update_surface_topography(param, var, coord, surfinfo);
+    // Measure pore-volume mixing from the geometry just before deposition.
+    // Biot storage already accounts for material dilatation.
+    double_vec* volume_before = hydraulic ? &volume : (var.porosity ? var.etmp : nullptr);
+    update_surface_topography(param, var, coord, surfinfo, volume_before);
 
     if (!hydraulic || topography_active)
         correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);

@@ -961,7 +961,8 @@ struct MpiSimulation::Impl {
         Variables& var = local;
         correct_surface_element(param, var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                 *var.plstrain);
-        double* porosity = param.control.has_hydraulic_diffusion ? var.porosity->data() : nullptr;
+        double* porosity = var.porosity && param.control.surface_process_option != 0
+            ? var.porosity->data() : nullptr;
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
             {var.stress->data(), NSTR}, {var.strain->data(), NSTR}, {var.strain_rate->data(), NSTR},
             {porosity, porosity ? 1 : 0}});
@@ -1260,6 +1261,8 @@ struct MpiSimulation::Impl {
         case MpiOp::SurfaceTopography:
             if (param.control.has_hydraulic_diffusion)
                 save_surface_element_volumes(var, *var.volume);
+            else if (var.porosity)
+                save_surface_element_volumes(var, *var.etmp);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();

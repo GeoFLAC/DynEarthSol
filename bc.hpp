@@ -41,7 +41,8 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 // mesh-check marker update reads; part of surface_processes(). It is
 // compute_surface_dh(), this step's change of each top node (surfinfo.dh), then
 // apply_surface_dh(), which moves the top nodes and accumulates.
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, double_vec* volume_before = nullptr);
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord);
 void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
