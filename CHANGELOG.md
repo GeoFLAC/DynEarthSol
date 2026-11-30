@@ -133,8 +133,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   `source.slip_option = 3` reads a table of patches, which
   `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
   `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
-  half-space solution: within 2% at a 1 km mesh. CPU MPI builds run every
-  slip option; GPU MPI builds refuse them.
+  half-space solution: within 2% at a 1 km mesh. CPU and GPU MPI builds
+  support all prescribed-slip options.
 
 ### Changed
 

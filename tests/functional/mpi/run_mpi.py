@@ -23,6 +23,18 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 # Output fields the current executables write that a reference from an earlier commit may lack.
 ADDED_FIELDS = {"dv surface acc facets"}
+SLIP_CASES = {
+    "step": (40, 10),
+    "ramp": (40, 10),
+    "magnitude": (1, 1),
+    "subfaults": (5, 1),
+}
+SLIP_BAND_FRAMES = {
+    "step": (False,) * 5,
+    "ramp": (False, True, True, False, False),
+    "subfaults": (False, True, True, True, True, False),
+}
+SLIP_RIGIDITY = 30e9
 
 
 def command_text(command):
@@ -43,6 +55,53 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     if ndims != 2:
         cfg["mesh"].update(xlength="10000", ylength="4000", zlength="4000")
     return cfg
+
+
+def configure_slip(ndims, kind, work):
+    steps, interval = SLIP_CASES[kind]
+    cfg = configure(ndims, kind == "ramp", 1000, steps=steps, output_interval=interval)
+    length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
+    center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
+    cfg["source"] = dict(slip_option="1", slip_start_time_in_yr="0",
+                         slip_duration_in_yr="0",
+                         band_halfwidth="1.0", patch_center=str(center),
+                         patch_strike="0", patch_dip="45", patch_rake="90",
+                         patch_length=str(width / 2), patch_width=str(depth / 2),
+                         patch_slip="1.0")
+    expected_moment = None
+    if kind != "step":
+        cfg["control"]["fixed_dt"] = "6e6"
+    if kind == "ramp":
+        cfg["source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
+    if kind in ("magnitude", "subfaults"):
+        # In the limit dt << h / c, particle motion and objective rotation are
+        # negligible while the prescribed ramp still applies its full increment.
+        cfg["control"].update(gravity="0", surface_process_option="0",
+                              is_quasi_static="no", inertial_scaling="1", fixed_dt="1e-6")
+        cfg["bc"].update(vbc_val_x0="0", vbc_val_x1="0")
+        cfg["ic"]["weakzone_option"] = "0"
+        cfg["mat"].update(rheology_type="elastic", shear_modulus=f"[{SLIP_RIGIDITY}]")
+    if kind == "magnitude":
+        magnitude = 4.5
+        cfg["source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
+        for key in ("patch_center", "patch_length", "patch_width", "patch_slip"):
+            del cfg["source"][key]
+        expected_moment = 10**(1.5 * magnitude + 9.1)
+        if ndims == 2:
+            # Plane strain reports moment per unit strike length. Use the Wells and
+            # Coppersmith reverse-fault rupture length in metres (table 2A).
+            expected_moment /= 1e3 * 10**(-2.42 + 0.58 * magnitude)
+    if kind == "subfaults":
+        table = work / f"slip-{kind}-{ndims}d.txt"
+        patch_length, patch_width = width / 2, depth / 2
+        table.write_text(f"{center[0]} {width / 2} {-depth / 2} 0 45 90 1 {patch_length} {patch_width}\n"
+                         f"{center[0] + 500} {width / 2} {-depth / 2} 0 45 90 0.5 {patch_length} {patch_width}\n")
+        year_seconds = 365.2422 * 86400
+        cfg["source"] = dict(slip_option="3", subfault_filename=str(table),
+                             slip_start_time_in_yr=str(0.5e-6 / year_seconds),
+                             slip_duration_in_yr=str(3e-6 / year_seconds))
+        expected_moment = SLIP_RIGIDITY * patch_width * 1.5 * (patch_length if ndims == 3 else 1)
+    return cfg, expected_moment
 
 
 def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180):
@@ -316,52 +375,9 @@ def main():
     # step of slip builds the band at the first step and frees it at the next. The finite ramp
     # crosses remeshes and an MPI checkpoint, then frees the band before the last output.
     for ndims in ((2, 3) if args.serial3d else (2,)):
-        for kind, steps, interval in (("step", 40, 10), ("ramp", 40, 10),
-                                      ("magnitude", 1, 1), ("subfaults", 5, 1)):
-            cfg = configure(ndims, kind == "ramp", 1000, steps=steps, output_interval=interval)
-            length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
-            center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
-            cfg["source"] = dict(slip_option="1", slip_start_time_in_yr="0",
-                                 slip_duration_in_yr="0",
-                                 band_halfwidth="1.0", patch_center=str(center),
-                                 patch_strike="0", patch_dip="45", patch_rake="90",
-                                 patch_length=str(width / 2), patch_width=str(depth / 2),
-                                 patch_slip="1.0")
+        for kind, (steps, interval) in SLIP_CASES.items():
+            cfg, expected_moment = configure_slip(ndims, kind, work)
             name = f"slip-{kind}-{ndims}d"
-            expected_moment = None
-            rigidity = 30e9
-            if kind != "step":
-                cfg["control"]["fixed_dt"] = "6e6"
-            if kind == "ramp":
-                cfg["source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
-            if kind in ("magnitude", "subfaults"):
-                # In the limit dt << h / c, particle motion and objective rotation are
-                # negligible while the prescribed ramp still applies its full increment.
-                cfg["control"].update(gravity="0", surface_process_option="0",
-                                      is_quasi_static="no", inertial_scaling="1", fixed_dt="1e-6")
-                cfg["bc"].update(vbc_val_x0="0", vbc_val_x1="0")
-                cfg["ic"]["weakzone_option"] = "0"
-                cfg["mat"].update(rheology_type="elastic", shear_modulus=f"[{rigidity}]")
-            if kind == "magnitude":
-                magnitude = 4.5
-                cfg["source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
-                for key in ("patch_center", "patch_length", "patch_width", "patch_slip"):
-                    del cfg["source"][key]
-                expected_moment = 10**(1.5 * magnitude + 9.1)
-                if ndims == 2:
-                    # Plane strain reports moment per unit strike length. Use the Wells and
-                    # Coppersmith reverse-fault rupture length in metres (table 2A).
-                    expected_moment /= 1e3 * 10**(-2.42 + 0.58 * magnitude)
-            if kind == "subfaults":
-                table = work / f"{name}.txt"
-                patch_length, patch_width = width / 2, depth / 2
-                table.write_text(f"{center[0]} {width / 2} {-depth / 2} 0 45 90 1 {patch_length} {patch_width}\n"
-                                 f"{center[0] + 500} {width / 2} {-depth / 2} 0 45 90 0.5 {patch_length} {patch_width}\n")
-                year_seconds = 365.2422 * 86400
-                cfg["source"] = dict(slip_option="3", subfault_filename=str(table),
-                                     slip_start_time_in_yr=str(0.5e-6 / year_seconds),
-                                     slip_duration_in_yr=str(3e-6 / year_seconds))
-                expected_moment = rigidity * patch_width * 1.5 * (patch_length if ndims == 3 else 1)
             frames = range(1, steps // interval + 1)
             serial = executables["serial" if ndims == 2 else "serial3d"]
             mpi = executables["mpi" if ndims == 2 else "mpi3d"]
@@ -369,13 +385,11 @@ def main():
             builds = (reference / "run.log").read_text().count("Prescribed slip: eigenstrain band")
             if not builds or (kind == "ramp" and not baseline["remeshes"]):
                 raise RuntimeError(f"{name}: the serial run built no band or did not remesh")
-            if kind == "ramp":
-                check_slip_band_frames(reference, (False, True, True, False, False))
+            if kind in SLIP_BAND_FRAMES:
+                check_slip_band_frames(reference, SLIP_BAND_FRAMES[kind])
             if expected_moment is not None:
-                moment = check_slip_source(reference, ndims, frames, cfg["source"], rigidity, expected_moment)
+                moment = check_slip_source(reference, ndims, frames, cfg["source"], SLIP_RIGIDITY, expected_moment)
                 print(f"{name}: moment {moment:.8e}, integrated elastic response verified", flush=True)
-            if kind == "subfaults":
-                check_slip_band_frames(reference, (False, True, True, True, True, False))
             for ranks in (r for r in args.ranks if r > 1):
                 current, timing = run(f"{name}-mpi{ranks}", cfg, mpi, ranks)
                 if (current / "run.log").read_text().count("Prescribed slip: eigenstrain band") != builds:
@@ -399,6 +413,7 @@ def main():
                 print(f"{name}: restart on two ranks from an MPI checkpoint inside the ramp: "
                       f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
             if kind == "subfaults":
+                table = Path(cfg["source"]["subfault_filename"])
                 cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(reference / "result"),
                                   restarting_from_frame="2")
                 equivalent = work / f"{name}-equivalent.txt"

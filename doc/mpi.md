@@ -54,6 +54,10 @@ reductions also go through pinned host buffers; scalars go from stack variables.
 No MPI data buffer is managed memory: a CUDA-aware transport (UCX) corrupted
 managed buffers on two GPUs.
 
+For prescribed fault slip, rank zero builds the eigenstrain band on the whole
+mesh. Compact GPU ranks apply the ramp increment in the constitutive update
+using the same element field as CPU ranks.
+
 Compact timestep fields use managed allocation and are prefetched after
 distribution. Initialization, MMG, double-precision nearest-neighbor remapping,
 global marker/surface management and output run on the root CPU. Conditional
@@ -69,10 +73,11 @@ containing an older SDK can make a newer compiler link the old OpenACC runtime.
 
 The validation drivers retain full-field and checkpoint comparisons at `1e-8`,
 integer/topology equality and GPU identities, and require each rank's GPU to run
-the force update in its OpenACC launch log. Short 2D/3D
-fixed, MMG, hydraulic and averaged-output cases exercise GPU MPI. Non-averaged MMG
-checkpoints also exercise each run's own restart. The parent resets averaging
-windows at restart, so averaged-output trajectory restart is outside this matrix.
+the force update in its OpenACC launch log. Short 2D/3D fixed, MMG, hydraulic,
+averaged-output and prescribed-slip cases exercise GPU MPI. Non-averaged MMG
+checkpoints, including active slip ramps, exercise each run's own restart. The
+parent resets averaging windows at restart, so averaged-output trajectory restart
+is outside this matrix.
 See the test README for commands and retained reports. Longer CPU/GPU comparisons
 must be assessed separately: host compilers can generate different Triangle
 meshes, and adaptive trajectories can diverge. Once meshes differ, compare

@@ -15,9 +15,11 @@ import re
 import shlex
 import tempfile
 
-from run_mpi import configure, execute, metrics
+from run_mpi import (SLIP_BAND_FRAMES, SLIP_CASES, SLIP_RIGIDITY, check_slip_band_frames, check_slip_source,
+                     configure, configure_slip, execute, metrics)
 
 ROOT = Path(__file__).resolve().parents[3]
+MECHANICAL_CASES = ('fixed', 'remesh', 'hydraulic', 'averaged')
 
 
 def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='result'):
@@ -84,17 +86,19 @@ def main():
     p.add_argument('--gpu3d',type=Path)
     p.add_argument('--launcher',default='mpiexec --bind-to none')
     p.add_argument('--ranks',type=int,nargs='+',default=[1],help='GPU ranks; every rank sees the same GPUs, at least one per rank')
-    p.add_argument('--cases',nargs='+',choices=['fixed','remesh','hydraulic','averaged'],default=['fixed','remesh','hydraulic','averaged'])
+    p.add_argument('--cases', nargs='+', choices=[*MECHANICAL_CASES, *('slip-' + case for case in SLIP_CASES)],
+                   default=MECHANICAL_CASES)
     p.add_argument('--steps',type=int,default=76)
     p.add_argument('--output-interval',type=int,default=19)
     p.add_argument('--rtol',type=float,default=1e-8)
-    p.add_argument('--restart',action='store_true',help='Resume remeshed GPU checkpoints and compare equivalent CPU restarts')
+    p.add_argument('--restart',action='store_true',help='Resume remeshed GPU checkpoints, including active slip ramps')
     p.add_argument('--workdir',type=Path,required=True)
     a=p.parse_args()
     if bool(a.cpu3d)!=bool(a.gpu3d):p.error('Provide both 3D executables')
     if min(a.ranks)<1 or len(set(a.ranks))!=len(a.ranks) or 1 not in a.ranks:p.error('Use distinct positive ranks including one GPU')
     if a.steps<1 or a.output_interval<1 or a.steps%a.output_interval:p.error('Steps must be a positive multiple of output interval')
-    if a.restart and a.steps//a.output_interval<4:p.error('Restart checks require at least four output intervals')
+    if a.restart and 'remesh' in a.cases and a.steps//a.output_interval<4:
+        p.error('Remesh restart checks require at least four output intervals')
     if not 0<a.rtol<=1e-8:p.error('rtol must be positive and no larger than 1e-8')
     a.workdir.mkdir(parents=True,exist_ok=True)
     work=Path(tempfile.mkdtemp(prefix='gpu-mpi-',dir=str(a.workdir))).resolve()
@@ -122,8 +126,13 @@ def main():
         for dim in ((2,3) if a.cpu3d else (2,)):
             suffix='' if dim==2 else '3d'
             for case in a.cases:
-                moving=case in ('remesh','averaged')
-                cfg=configure(dim,moving,1000,steps=a.steps,output_interval=a.output_interval)
+                slip = case[5:] if case.startswith('slip-') else None
+                moving = case in ('remesh', 'averaged', 'slip-ramp')
+                expected_moment = None
+                if slip:
+                    cfg, expected_moment = configure_slip(dim, slip, work)
+                else:
+                    cfg = configure(dim, moving, 1000, steps=a.steps, output_interval=a.output_interval)
                 if case=='hydraulic':
                     cfg['control']['has_hydraulic_diffusion']='yes'
                     cfg['mat'].update(porosity='[0.01]',hydraulic_perm='[1e-20]')
@@ -134,11 +143,12 @@ def main():
                 reference,_,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
                 if moving and not baseline['remeshes']:raise RuntimeError('Remesh case did not remesh: '+label)
                 restart_reference=None
-                restart_frame=a.steps//a.output_interval//2
-                continuation=range(restart_frame+1,a.steps//a.output_interval+1)
+                frames = cfg.getint('sim', 'max_steps') // cfg.getint('sim', 'output_step_interval')
+                restart_frame = frames // 2
+                continuation = range(restart_frame + 1, frames + 1)
                 # Averaged output restarts reset the parent's averaging window;
                 # use non-averaged MMG checkpoints for trajectory restart checks.
-                if a.restart and case=='remesh':
+                if a.restart and case in ('remesh', 'slip-ramp'):
                     cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(reference/'result'),
                                       restarting_from_frame=str(restart_frame))
                     restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])
@@ -149,8 +159,16 @@ def main():
                 for ranks in sorted(a.ranks):
                     current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
                     devices=device_records(log,ranks);checks=[]
+                    if slip:
+                        if 'PrescribedSlip' not in timing['kernels']:
+                            raise RuntimeError('No prescribed-slip operation: ' + label)
+                        if slip in SLIP_BAND_FRAMES:
+                            check_slip_band_frames(current, SLIP_BAND_FRAMES[slip])
+                        if expected_moment is not None:
+                            check_slip_source(current, dim, range(1, frames + 1), cfg['source'],
+                                              SLIP_RIGIDITY, expected_moment)
                     for kind in ('save','chkpt'):
-                        for frame in range(a.steps//a.output_interval+1):
+                        for frame in range(frames + 1):
                             checks.append(compare_fields(reference,current,frame,kind,a.rtol))
                             if single:compare_fields(single,current,frame,kind,a.rtol)
                     if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)

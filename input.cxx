@@ -1407,11 +1407,7 @@ static void check_mpi_support(const Param& p)
         {"control.damping_option", p.control.damping_option, 0, 4},
         {"control.PT_option", p.control.PT_option, 0, 1},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
-#ifdef ACC
-        {"source.slip_option", p.source.slip_option, 0, 0},
-#else
         {"source.slip_option", p.source.slip_option, 0, 3},
-#endif
     };
     for (const Checked& option : options) {
         if (option.value < option.first || option.value > option.last) {

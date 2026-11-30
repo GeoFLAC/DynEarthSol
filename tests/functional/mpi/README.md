@@ -63,10 +63,12 @@ python3 tests/functional/mpi/run_gpu_mpi.py \
 The GPU driver checks fixed, repeated-MMG, hydraulic and averaged-output cases in
 both dimensions. It compares complete finite floating datasets within `1e-8`,
 integer/topology datasets exactly, every saved frame/checkpoint, and multi-GPU
-outputs against the one-GPU control. Restart checks resume non-averaged MMG runs
-from their own checkpoints and compare equivalent CPU continuations. Averaged
-parent restarts reset their averaging window and are not included as trajectory
-restart controls. The reports retain physical UUIDs, and every GPU run logs its
+outputs against the one-GPU control. Add `--cases slip-step slip-ramp
+slip-magnitude slip-subfaults` to check the prescribed-slip fixtures shared
+with the CPU driver. Restart checks resume non-averaged MMG runs, including
+active slip ramps, from their own checkpoints and compare equivalent CPU
+continuations. Averaged parent restarts reset their averaging window. The reports
+retain physical UUIDs, and every GPU run logs its
 OpenACC kernel launches: each rank's GPU must run the force update, or the check
 fails. That log names no host, so the driver requires all GPU ranks on one host.
 
