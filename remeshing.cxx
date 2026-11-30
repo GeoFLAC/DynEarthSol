@@ -5658,8 +5658,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
         // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
         // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
-        // In a 2D sector every component comes from the displacement, and coord0 then goes back onto
-        // the bottom arc along its radius, as the reset above puts it.
+        // With radial walls all components come from the displacement, then coord0 goes back onto
+        // the bottom along its radius.
         if (param.mesh.remeshing_option==13) {
             int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
             auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
@@ -5668,6 +5668,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             const bool sector = sector_side_walls(param.mesh);
             const int nd = sector ? NDIMS : NDIMS-1;
             const double bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+            if (sector) {
+                // The radial projection above writes the same components as this host loop.
+                #pragma acc wait
+            }
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, nbot13, above_floor) \
                 firstprivate(walls, sector, nd, bottom_radius)

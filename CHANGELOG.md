@@ -340,6 +340,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   top triangles deform and reduce the stable interval.
 - Restarts keep the last surface speed for adaptive timestep selection after
   remeshing.
+- Spherical GPU remeshing with option 13 finishes projecting the bottom
+  reference coordinates before the host updates them from the adjoining mesh.
 - Active surface diffusion requires finite, nonnegative diffusivity and
   applicable scaling ratios. Restarts ignore unused diffusion settings
   when restoring the saved timestep.
