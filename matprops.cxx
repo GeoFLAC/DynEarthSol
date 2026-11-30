@@ -271,6 +271,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     }
 
     // Hydraulic parameters
+    porosity0 = p.ic.porosity;
     hydraulic_perm = p.mat.hydraulic_perm;
     fluid_rho0 = p.mat.fluid_rho0;
     fluid_alpha = p.mat.fluid_alpha;
@@ -347,6 +348,7 @@ bool MatProps::refresh_elem_cache()
         double* c = &cache_props[std::size_t(e) * MP_STRIDE];
         c[MPC_BULKM]      = harmonic_mean(bulk_modulus, elemmarkers[e]);
         c[MPC_SHEARM]     = harmonic_mean(shear_modulus, elemmarkers[e]);
+        c[MPC_PHI0]      = arithmetic_mean(porosity0, elemmarkers[e]);
         c[MPC_ALPHA_BIOT] = arithmetic_mean(biot_coeff, elemmarkers[e]);
         c[MPC_FAILURE_PRESSURE] = arithmetic_mean(failure_pressure_coefficients, elemmarkers[e]);
         c[MPC_CP]         = arithmetic_mean(heat_capacity, elemmarkers[e]);
@@ -366,7 +368,7 @@ MatProps::~MatProps()
     #pragma acc exit data delete(friction_angle0,friction_angle1,dilation_angle0,dilation_angle1)
 
     // Deleting hydraulic properties
-    #pragma acc exit data delete(hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,bulk_modulus_s,failure_pressure_coefficients)
+    #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,bulk_modulus_s,failure_pressure_coefficients)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
     // #pragma acc exit data delete(static_friction_coefficient)
@@ -870,6 +872,11 @@ double MatProps::k(int e) const
 double MatProps::phi(int e) const
 {
     return porosity ? (*porosity)[e] : 0;
+}
+
+double MatProps::phi0(int e) const
+{
+    return cache_props[std::size_t(e) * MP_STRIDE + MPC_PHI0];
 }
 
 double MatProps::perm(int e) const

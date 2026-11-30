@@ -1927,7 +1927,8 @@ void compute_mass(const Param &param, const Variables &var,
                 const double storage = hydraulic_storage(param, *var.mat, e);
                 const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
                 tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
-                tr[hydraulic_check_slot] = !std::isfinite(diffusivity) || diffusivity < 0;
+                tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
+                                          !std::isfinite(diffusivity) || diffusivity < 0;
             }
             double ym = 9 * (*var.mat).bulkm(e) * (*var.mat).shearm(e) / (3 * (*var.mat).bulkm(e) + (*var.mat).shearm(e)) / NODES_PER_ELEM; // Young's modulus
 

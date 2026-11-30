@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol, scan_frames
 
 
-from des_case import material_properties, mean_stress_modulus, read_config, reset_boundaries, run_des, write_json
+from des_case import initial_porosity, material_properties, mean_stress_modulus, read_config, reset_boundaries, run_des, write_json
 from des_test_utils import checkpoint_file, fields, physical_differences, runtime_key, simplex_heights, simplex_volumes
 
 def configuration(case):
@@ -29,13 +29,23 @@ def configuration(case):
     cfg['sim'].update(modelname='flow', max_steps='3', has_marker_output='true',
                       has_output_during_remeshing='true')
     cfg['control']['PT_absolute_tolerance'] = '1e-8'
-    if case in ('sealed', 'porosity'):
+    if case in ('sealed', 'porosity', 'stiff-fluid'):
         cfg['bc']['hbc_z1'] = '0'
-    if case == 'porosity':
+    if case in ('porosity', 'stiff-fluid'):
         cfg['mat'].update(num_materials='2')
         cfg['mat'].pop('porosity')
         cfg['ic'].update(porosity='[0.15, 0.45]', mattype_option='1',
                          layer_mattypes='[0, 1]', mattype_layer_depths='[0.5]')
+    if case == 'stiff-fluid':
+        cfg['control'].update(has_PT='false', has_thermal_diffusion='false',
+                              fixed_dt='.001', gravity='0', inertial_scaling='1e5')
+        cfg['ic'].update(porosity='[0.125, 0.375]', weakzone_option='0',
+                         pore_pressure_option='2', pore_pressure_value='0',
+                         has_body_force_adjustment='false')
+        reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
+        cfg['mat'].update(biot_coeff='[0.125, 0.375]', bulk_modulus='[7e9, 5e9]',
+                          shear_modulus='[3e9, 2e9]', bulk_modulus_s='[8e9]',
+                          fluid_bulk_modulus='[1e12]', hydraulic_perm='[1e-22]')
     if case in ('explicit', 'gvs'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
@@ -59,13 +69,28 @@ def inventories(model, frame, cfg):
     dim = int(model.ndims)
     x, cells = (model.read_field(frame, key) for key in ('coordinate', 'connectivity'))
     volume = simplex_volumes(x, cells)
-    value = lambda key: json.loads(cfg['mat'][key])[0]
+    nmat = cfg.getint('mat', 'num_materials', fallback=1)
+    fractions = None
+    if nmat > 1:
+        elem, kind = (model.read_field(frame, key).astype(int)
+                      for key in ('markerset.elem', 'markerset.mattype'))
+        counts = np.bincount(elem*nmat + kind, minlength=len(cells)*nmat).reshape(-1, nmat)
+        fractions = counts/counts.sum(axis=1, keepdims=True)
+
+    def average(values):
+        return values[0] if len(values) == 1 else fractions @ values
+
+    def compressibility(key):
+        return average(1/np.asarray(json.loads(cfg['mat'][key]), dtype=float))
+
     phi = model.read_field(frame, 'porosity')
-    alpha = value('biot_coeff')
-    storage = phi/value('fluid_bulk_modulus')+(alpha-phi)/value('bulk_modulus_s')
+    phi0 = average(initial_porosity(cfg))
+    alpha = average(json.loads(cfg['mat']['biot_coeff']))
+    storage = phi0*compressibility('fluid_bulk_modulus')+(alpha-phi0)*compressibility('bulk_modulus_s')
     feedback = cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     if not feedback:
-        storage += alpha**2/mean_stress_modulus(dim, value('bulk_modulus'), value('shear_modulus'))
+        storage += alpha**2/mean_stress_modulus(dim, 1/compressibility('bulk_modulus'),
+                                               1/compressibility('shear_modulus'))
     pressure = model.read_field(frame, 'pore pressure')[cells].mean(axis=1)
     strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
     mobile = float(volume@(storage*pressure+(alpha*strain if feedback else 0)))
@@ -133,7 +158,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     records = []
     for case in ('drained', 'sealed', 'explicit', 'gvs',
-                 'uncoupled', 'domain-add', 'domain-remove', 'porosity'):
+                 'uncoupled', 'domain-add', 'domain-remove', 'porosity', 'stiff-fluid'):
         folder = output/case
         folder.mkdir()
         cfg = configuration(case)
@@ -148,7 +173,7 @@ def main():
                           (map(float, m) for m in re.findall(
                               r'Biot content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+);', log))]
         assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
-        if case == 'porosity':
+        if case in ('porosity', 'stiff-fluid'):
             assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
         defects, pore_defects = [], []
         for i, (a, b) in enumerate(remeshes):
@@ -159,7 +184,7 @@ def main():
                 assert abs(mobile_changes[i]-swept) < 1e-10*scale, (case, a['frame'], mobile_changes[i], swept)
             else:
                 assert abs(after['volume']/before['volume']-1) < 1e-6, (case, a['frame'], before['volume'], after['volume'])
-            if case == 'porosity':
+            if case in ('porosity', 'stiff-fluid'):
                 pore_defects.append(abs(after['pore_volume']/before['pore_volume']-1))
                 assert pore_defects[-1] < 1e-6, (a['frame'], b['frame'], pore_defects[-1])
             defect = after['mobile']-before['mobile']-mobile_changes[i]

@@ -23,10 +23,11 @@ inline double hydraulic_mean_stress_compliance(const MatProps &mat, int e)
 }
 
 // Biot fluid content is zeta = alpha*eps_v + p/M, with tension-positive strain.
+// Linear storage uses the reference porosity of the same material mixture as alpha.
 #pragma acc routine seq
 inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e)
 {
-    return pore_weighted(mat.phi(e), mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
+    return pore_weighted(mat.phi0(e), mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
 }
 
 // Darcy drive grad p + rho_f*g*e_z.

@@ -2413,6 +2413,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "Specify only ic.porosity or mat.porosity.");
         get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity",
                     p.ic.porosity, p.mat.nmat, nmat_key, true);
+        if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
+                         [](double phi) { return phi >= 0 && phi <= 1; }))
+            die(EXIT_CONFIG_VALUE, "Initial porosity must be between 0 and 1.");
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_rho0", p.mat.fluid_rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);
@@ -2434,7 +2437,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 const double phi = p.ic.porosity[m];
                 const double alpha = p.mat.biot_coeff[m];
                 const double failure_coeff = p.mat.failure_pressure_coeff[m];
-                if (!(phi >= 0 && phi <= alpha && alpha <= 1) ||
+                if (!(phi <= alpha && alpha <= 1) ||
                     !positive(p.mat.bulk_modulus[m]) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
                     !positive(p.mat.bulk_modulus_s[m]) ||

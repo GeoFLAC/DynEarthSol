@@ -42,6 +42,8 @@ public:
     #pragma acc routine seq
     double phi(int e) const;
     #pragma acc routine seq
+    double phi0(int e) const;
+    #pragma acc routine seq
     double perm(int e) const;
     #pragma acc routine seq
     double alpha_fluid(int e) const;
@@ -196,7 +198,7 @@ private:
     // element's slots in a 64 B line.
     static constexpr int MP_STRIDE = 8;
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
-                           MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE };
+                           MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
 
     // Flat copy of elemmarkers, kept ONLY to detect that it moved. A version counter
@@ -216,7 +218,7 @@ private:
     const double_vec &sin_table;
 
     const double_vec *porosity;
-    double_vec hydraulic_perm, fluid_rho0;
+    double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, bulk_modulus_s, failure_pressure_coefficients;
 
