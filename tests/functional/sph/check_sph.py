@@ -3017,6 +3017,39 @@ def check_steep_sector_diffusion(tmp):
                    np.asarray(f['time_sec']).item() == dt and np.array_equal(f['coordinate'][:], end))
 
 
+def check_unused_surface_diffusivity(tmp, ndims):
+    what = f'{ndims}D restart with unused surface diffusivity controls'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    program = exe if ndims == 2 else exe3d
+    cfg = case(mesh={} if ndims == 2 else CHUNK,
+               sim={'max_steps': 1, 'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 0, 'has_moving_mesh': 'yes', 'has_thermal_diffusion': 'no',
+                        'surface_process_option': 0 if ndims == 2 else 1,
+                        'surface_diffusivity': 'nan' if ndims == 2 else 40,
+                        'surf_diff_ratio_terrig': 'inf', 'surf_diff_ratio_marine': 'nan'})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
+        return
+    checkpoint = tmp / 'seed.chkpt.000000.vtkhdf'
+    with h5py.File(checkpoint, 'r+') as f:
+        controls = f['dt controls']
+        values = controls[:].ravel()
+        unused = 3 if ndims == 2 else 2
+        expect(what + ' stores zero for unused coefficients',
+               np.all(values[-unused:] == 0) and (ndims == 2 or values[-3] == 40))
+        # Older version 2 checkpoints stored the raw values.
+        values[-unused:] = (np.nan, np.inf, np.nan)[-unused:]
+        controls[:] = values.reshape(controls.shape)
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+    if ran(what + ' reads the older checkpoint', run(tmp, 'restart', cfg, program)):
+        with (h5py.File(tmp / 'seed.save.000001.vtkhdf') as seed,
+              h5py.File(tmp / 'restart.save.000001.vtkhdf') as restart):
+            expect(what + ' preserves time and coordinates',
+                   all(np.array_equal(seed[key][()], restart[key][()]) for key in ('time_sec', 'coordinate')))
+
+
 def check_advected_sector_diffusion(tmp):
     """Mesh motion narrows one edge after the mechanical step has been selected."""
     what = 'surface diffusion on an advected sector'
@@ -3300,10 +3333,12 @@ try:
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
     check_advected_sector_diffusion(tmp / 'sector-diffusion-advected')
+    check_unused_surface_diffusivity(tmp / 'unused-diffusivity-2d', 2)
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
+        check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_chunk(tmp)
         check_chunk13(tmp)

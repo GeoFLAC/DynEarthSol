@@ -1840,19 +1840,29 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 #endif
 }
 
+void clear_unused_surface_dt_controls(double_vec& controls)
+{
+    const double option = controls[DT_CONTROLS_V1];
+    const bool diffuses = option == 1 || option == 102;
+    const int used = diffuses ? (NDIMS == 2 ? 3 : 1) : 0;
+    std::fill_n(controls.begin() + DT_CONTROLS_V1 + 1 + used, 3 - used, 0.0);
+}
+
 double_vec dt_controls(const Param& param)
 {
     // Checkpoint order; changing it requires a new dt-controls version. Version 2 appends the
     // surface diffusion controls to version 1's DT_CONTROLS_V1 entries.
     const Control& c = param.control;
-    return {static_cast<double>(c.has_PT), c.fixed_dt, c.dt_fraction,
-            static_cast<double>(c.is_quasi_static), c.inertial_scaling,
-            c.characteristic_speed, static_cast<double>(c.use_global_velocity_scaling),
-            static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
-            static_cast<double>(c.has_thermal_diffusion),
-            static_cast<double>(c.has_hydraulic_diffusion),
-            static_cast<double>(c.surface_process_option), c.surface_diffusivity,
-            c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine};
+    double_vec controls{static_cast<double>(c.has_PT), c.fixed_dt, c.dt_fraction,
+                        static_cast<double>(c.is_quasi_static), c.inertial_scaling,
+                        c.characteristic_speed, static_cast<double>(c.use_global_velocity_scaling),
+                        static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
+                        static_cast<double>(c.has_thermal_diffusion),
+                        static_cast<double>(c.has_hydraulic_diffusion),
+                        static_cast<double>(c.surface_process_option), c.surface_diffusivity,
+                        c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine};
+    clear_unused_surface_dt_controls(controls);
+    return controls;
 }
 
 // The largest diffusivity surface_process_option 1 and 102 apply to the top, whose explicit

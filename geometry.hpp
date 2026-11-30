@@ -291,6 +291,8 @@ void restore_stress_from_ref(const Param& param, const Variables& var,
                              tensor_t* stress, double_vec* stressyy);
 
 const int DT_CONTROLS_V1 = 11;   // entries of a version 1 checkpoint's dt controls
+// Clear coefficients the stored diffusion option and dimension do not use in version 2.
+void clear_unused_surface_dt_controls(double_vec& controls);
 double_vec dt_controls(const Param& param);
 double surface_diffusivity_max(const Param& param);
 

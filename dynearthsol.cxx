@@ -742,6 +742,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         const double_vec current = dt_controls(param);
         double_vec saved(version == 1 ? DT_CONTROLS_V1 : current.size());
         bin_chkpt.read_array(saved, "dt controls");
+        if (version == 2) clear_unused_surface_dt_controls(saved);
         if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
             die(EXIT_IO_RESTART, "Invalid timestep controls in checkpoint.");
         // Version 1 does not record the surface diffusion its dt allowed for: recompute dt
