@@ -300,6 +300,11 @@ double side_wall_normal_vbc(const BC &bc, int t, double time_in_yr)
                                 : (lo ? bc.vbc_period_x0_ratio : bc.vbc_period_x1_ratio);
     return v * period_value<true>(time, ratio, time_in_yr);
 }
+
+int active_top_vbc(const BC &bc, const Variables &var)
+{
+    return var.time > var.vbc_val_z1_loading_period ? 0 : bc.vbc_z1;
+}
 } // anonymous namespace
 
 // True if side_wall_normal_vbc points into the domain (lower wall: > 0; upper wall: < 0).
@@ -314,6 +319,28 @@ bool side_wall_vbc_is_outflow(const BC &bc, int t, double time_in_yr)
 {
     const double v = side_wall_normal_vbc(bc, t, time_in_yr);
     return (t % 2 == 0) ? (v < 0.) : (v > 0.);
+}
+
+double_vec velocity_boundary_controls(const Param &param, const Variables &var)
+{
+    const BC &bc = param.bc;
+    // Checkpoint order. Evaluate periods at the checkpoint's physical time.
+    double_vec controls = {static_cast<double>(active_top_vbc(bc, var)),
+                           bc.vbc_val_x0_l, bc.vbc_val_x1_l};
+    controls.insert(controls.end(), var.vbc_types, var.vbc_types + nbdrytypes);
+    controls.insert(controls.end(), var.vbc_values, var.vbc_values + nbdrytypes);
+    for (int t = 0; t < NSIDEWALL; ++t)
+        controls.push_back(side_wall_normal_vbc(bc, t, var.time / YEAR2SEC));
+#ifdef THREED
+    controls.push_back(bc.vbc_val_y0_l);
+    controls.push_back(bc.vbc_val_y1_l);
+#else
+    controls.push_back(bc.bottom_shear_zone_thickness);
+    for (const double_vec *profile : {&var.vbc_vertical_div_x0, &var.vbc_vertical_div_x1,
+                                     &var.vbc_vertical_ratio_x0, &var.vbc_vertical_ratio_x1})
+        controls.insert(controls.end(), profile->begin(), profile->end());
+#endif
+    return controls;
 }
 
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool homogeneous, bool normalized)
@@ -400,7 +427,7 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     int bc_y0 = bc.vbc_y0;
     int bc_y1 = bc.vbc_y1;
     int bc_z0 = bc.vbc_z0;
-    int bc_z1 = bc.vbc_z1;
+    int bc_z1 = active_top_vbc(bc, var);
 
     double bc_vx0 = bc.vbc_val_x0;
     double bc_vx1 = bc.vbc_val_x1;
@@ -429,8 +456,6 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
         vbc_applied_x0 = 0.0;
         vbc_applied_x1 = 0.0;
     }
-
-    if (var.time > var.vbc_val_z1_loading_period) {bc_z1 = 0;}
 
     double bc_vx0min = bc.vbc_val_division_x0_min;
     double bc_vx0max = bc.vbc_val_division_x0_max;

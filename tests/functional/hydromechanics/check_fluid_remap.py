@@ -132,6 +132,28 @@ def continuation(exe, folder, cfg, rows):
     return count
 
 
+def depth_boundary_restart(exe, folder):
+    cfg = configuration('gvs')
+    cfg['mesh'].update(zlength='1', resolution='.25', smallest_size='.125', largest_size='.25')
+    cfg['control'].update(inertial_scaling='10', gravity='0', has_thermal_diffusion='false')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
+                     pore_pressure_option='2', pore_pressure_value='0')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['bc'].update(vbc_val_x0='.04', vbc_val_z0='.1',
+                     vbc_val_division_x0_min='.25', vbc_val_division_x0_max='.75',
+                     vbc_val_x0_ratio0='.5', vbc_val_x0_ratio1='.75',
+                     vbc_val_x0_ratio2='1.25', vbc_val_x0_ratio3='1.5')
+    cfg['mat'].update(biot_coeff='[.6]', hydraulic_perm='[0]')
+    run_des(exe, folder, 'input', cfg)
+    model = Dynearthsol(str(folder/'flow'))
+    assert model.ndims == 2
+    rows = scan_frames(model.modelname)
+    remeshes = (folder/'input.log').read_text().count('Remeshing finished.')
+    assert remeshes > 0
+    return dict(case='gvs-depth-boundary', remeshes=remeshes,
+                exact_restart_payloads=continuation(exe, folder, cfg, rows))
+
+
 def diffusion_timestep(exe, folder):
     cfg = configuration('domain-remove')
     cfg['sim']['max_steps'] = '2'
@@ -273,6 +295,9 @@ def main():
         if pore_defects:
             records[-1]['maximum_relative_pore_volume_defect'] = max(pore_defects)
         print('PASS fluid remap', case, flush=True)
+    if dim == 2:
+        records.append(depth_boundary_restart(exe, output/'depth-boundary-restart'))
+        print('PASS depth-dependent boundary remesh restart', flush=True)
     for method in ('explicit', 'pt'):
         case = f'{method}-viscous'
         records.append(viscous_remap(exe, output/case, dim, method))

@@ -5,6 +5,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "bc.hpp"
 #include "binaryio.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
@@ -477,6 +478,10 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     const double_vec controls = dt_controls(param);
     bin.write_scalar(1, "dt controls version");
     bin.write_aux_array(controls, "dt controls", controls.size());
+    if (!param.control.has_PT) {
+        const double_vec velocity_controls = velocity_boundary_controls(param, var);
+        bin.write_aux_array(velocity_controls, "velocity boundary controls", velocity_controls.size());
+    }
     const MonitorCheckpoint monitor = monitor_checkpoint(param, var);
     write_material_points(bin, "monitor", monitor.elements, monitor.weights, &monitor.positions);
     // Sources fixed in the material: where a restart continues them.

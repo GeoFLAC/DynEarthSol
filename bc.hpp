@@ -5,6 +5,7 @@ bool is_on_boundary(const Variables &var, int node);
 double find_max_vbc(const BC &bc);
 void create_boundary_normals(const Variables &var, array_t &bnormals,
                              double_vec& edge_vec, int* edge_slot);
+double_vec velocity_boundary_controls(const Param &param, const Variables &var);
 // Homogeneous/normalized modes are used to construct the corrected PT subspace.
 // With the defaults the configured boundary velocities are applied.
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel,

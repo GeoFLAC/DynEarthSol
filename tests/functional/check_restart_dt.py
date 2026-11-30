@@ -50,12 +50,17 @@ def run(executable, folder, cfg, name, steps, source=None):
     return Dynearthsol(str(folder/name))
 
 
+def characteristic_speed(cfg):
+    speed = cfg.getfloat('control', 'characteristic_speed')
+    return speed or abs(cfg.getfloat('bc', 'vbc_val_x1'))
+
+
 def expected_dt(cfg, height):
     c = cfg['control']
     fixed = c.getfloat('fixed_dt')
     if fixed:
         return fixed
-    speed = (c.getfloat('characteristic_speed')*c.getfloat('inertial_scaling')
+    speed = (characteristic_speed(cfg)*c.getfloat('inertial_scaling')
              if c.getboolean('is_quasi_static') else math.sqrt(BULK/DENSITY))
     return .5*height/speed*c.getfloat('dt_fraction')
 
@@ -72,7 +77,7 @@ def check_interval(folder, cfg, model):
     np.testing.assert_allclose([actual,saved],expected,rtol=2e-13,atol=2e-15)
     if not cfg['control'].getboolean('has_PT'):
         c = cfg['control']
-        rho = BULK/(c.getfloat('characteristic_speed')*c.getfloat('inertial_scaling'))**2 \
+        rho = BULK/(characteristic_speed(cfg)*c.getfloat('inertial_scaling'))**2 \
               if c.getboolean('is_quasi_static') else DENSITY
         free = roller_free(x)
         before = model.read_field(model.frames[0],'velocity')
@@ -84,6 +89,19 @@ def check_interval(folder, cfg, model):
         assert error <= 64*np.finfo(float).eps*scale+2e-12*float(np.max(np.abs(expected_increment)))
         result['velocity_mass_identity_absolute_error'] = error
     return result
+
+
+def changed_boundary(executable, folder):
+    cfg = config()
+    cfg['control'].update(has_PT='false', characteristic_speed='0', fixed_dt='0')
+    cfg['bc']['vbc_val_x1'] = '1e-5'
+    run(executable, folder, cfg, 'fresh', 1)
+    cfg['bc']['vbc_val_x1'] = '2e-5'
+    model = run(executable, folder, cfg, 'resumed', 3, folder/'fresh')
+    first = model.frames[0]
+    x = model.read_field(first, 'coordinate')[:, 0]
+    np.testing.assert_array_equal(model.read_field(first, 'velocity')[x == x.max(), 0], 2e-5)
+    return check_interval(folder, cfg, model)
 
 
 def main():
@@ -134,6 +152,8 @@ def main():
         except AssertionError:
             report['failure'] = name;save();raise
         report['cases'].append(dict(name=name,**result));save()
+    report['cases'].append(dict(name='boundary-velocity',
+                                **changed_boundary(executable, output/'boundary-velocity')))
     assert digest(executable) == report['executable_sha256']
     report['passed'] = True;save()
     print(json.dumps(report,indent=2))

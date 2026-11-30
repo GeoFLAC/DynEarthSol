@@ -741,10 +741,21 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
 
-    // PT checkpoints carry the accepted velocity. apply_vbcs() can change it
-    // (notably on oblique boundaries); the next PT solve imposes its own
-    // constraints at the next physical time.
-    if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+    bool velocity_boundary_changed = false;
+    if (!param.control.has_PT) {
+        const bool has_controls = bin_chkpt.has_array("velocity boundary controls");
+        if (has_controls) {
+            const double_vec current = velocity_boundary_controls(param, var);
+            double_vec saved(current.size());
+            bin_chkpt.read_array(saved, "velocity boundary controls");
+            if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
+                die(EXIT_IO_RESTART, "Invalid velocity boundary controls in checkpoint.");
+            velocity_boundary_changed = saved != current;
+        }
+        // The saved velocity belongs to the accepted step. A projection on
+        // the moved mesh can change it even at the same physical time.
+        if (!has_controls || velocity_boundary_changed) apply_vbcs(param, var, *var.vel);
+    }
 
     if (param.ic.is_restarting_weakzone) {
         std::cout << "  Creating new weakzone...\n";
@@ -813,7 +824,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     // Unchanged controls retain the saved next interval and velocity scale.
     // Changed controls must use the same timestep/mass pair as a fresh stage.
-    if (dt_controls_changed || hydraulic_order_changed || wave_limit_changed ||
+    if (dt_controls_changed || velocity_boundary_changed || hydraulic_order_changed || wave_limit_changed ||
         (param.control.use_global_velocity_scaling && !param.control.has_PT))
         var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);

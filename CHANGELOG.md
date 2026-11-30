@@ -413,6 +413,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Global velocity scaling updates the mechanical mass from the accepted
   velocity when using a fixed timestep. Initialization and restart assemble
   the mass with the selected timestep and velocity scale once.
+- Explicit restart reuses the accepted velocity when its boundary controls
+  match the checkpoint. Changes to those controls are applied before the
+  next timestep and mass are selected.
 - The first timestep on a remeshed grid uses its current hydraulic
   diffusivities. Conservative overlap groups remap donors by size. In 3D,
   the clipped faces and their cap use the same tolerance-offset plane.
