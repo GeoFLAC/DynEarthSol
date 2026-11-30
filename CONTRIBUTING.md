@@ -113,9 +113,11 @@ and why, not how) and Wilson et al., *Best Practices for Scientific Computing*
   safely stays in the code; Ousterhout puts it as "comments belong in the code,
   not the commit log". A guard says which case it handles -- "a degenerate
   facet puts the marker outside every element" -- not the run that found it.
+* **Keep the source.** An equation or a chosen value says where it comes from,
+  in one clause: a paper, a derivation, a measurement, or "untuned" when it is
+  a guess. Shorten the comment, but do not drop the source.
 * **No test campaigns.** No tables of measured cases, no verification lists, no
-  timings. A number in the code gets its source in one clause: a paper, a
-  derivation, a benchmark case.
+  timings.
 * **One fact, one place.** Write a rule once, at the code that implements it;
   other places give the name of that function. An overview block lists names,
   not their rules.
