@@ -1629,6 +1629,7 @@ double compute_dt(const Param& param, Variables& var,
     double dt_hydro_wave = std::numeric_limits<double>::max();
     double hydro_wave_length = std::numeric_limits<double>::max();
     double hydro_wave_floor = std::numeric_limits<double>::max();
+    const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double minl = std::numeric_limits<double>::max();
     const bool uses_rsf_state_step_limit =
         include_rsf_state_limit &&
@@ -1651,11 +1652,11 @@ double compute_dt(const Param& param, Variables& var,
 #ifndef ACC
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
-        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -1749,9 +1750,11 @@ double compute_dt(const Param& param, Variables& var,
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
 
         if (hydraulic_strain_form(param)) {
-            const double alpha = var.mat->alpha_biot(e);
-            const double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e) +
-                alpha*alpha / inverse_biot;
+            double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
+            if (!drained_wave_limit) {
+                const double alpha = var.mat->alpha_biot(e);
+                modulus += alpha*alpha / inverse_biot;
+            }
             if (!param.control.is_quasi_static) {
                 const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));

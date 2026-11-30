@@ -407,8 +407,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   strain. Viscous stress uses the current pressure and initializes volumetric
   strain from effective mean stress. In 2D poromechanical plane strain, the
   viscous updates and nodal mixed stress correction include the
-  out-of-plane component. Explicit poromechanical timesteps use the undrained
-  wave speed with the applicable mechanical mass.
+  out-of-plane component. The explicit wave limit uses the applicable
+  mechanical mass. With physical inertia and pressure feedback disabled, it
+  uses the drained stiffness for rheologies with an elastic component.
 - The first timestep on a remeshed grid uses its current hydraulic
   diffusivities. Conservative overlap groups remap donors by size. In 3D,
   the clipped faces and their cap use the same tolerance-offset plane.

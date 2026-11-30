@@ -70,6 +70,14 @@ inline bool hydraulic_strain_form(const Param &param)
             param.control.has_poroelastic_pressure_feedback);
 }
 
+inline bool hydraulic_uses_drained_wave_limit(const Param &param)
+{
+    // Pure viscosity also has an explicit momentum diffusion limit.
+    return param.control.fixed_dt == 0 && hydraulic_strain_form(param) &&
+           !param.control.has_poroelastic_pressure_feedback &&
+           (param.mat.rheol_type & MatProps::rh_elastic);
+}
+
 // Elastic PT drives pressure from the change in mean total stress.
 #pragma acc routine seq
 inline bool hydraulic_mean_stress_source(const Param &param)

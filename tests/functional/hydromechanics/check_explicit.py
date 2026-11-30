@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check explicit and GVS fluid content and restart.
+"""Check explicit and GVS fluid content, wave limits and restart.
 
 Usage: check_explicit.py EXECUTABLE OUTPUT_DIRECTORY
 
@@ -20,8 +20,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests/functional'))
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
-from des_case import digest, read_config, reset_boundaries, write_json
-from des_test_utils import checkpoint_arrays, fields, lumped_volumes, mesh_measures, run_des, simplex_volumes
+from des_case import (digest, material_properties, mean_stress_modulus,
+                      read_config, reset_boundaries, run_model, write_json)
+from des_test_utils import (checkpoint_arrays, compare_continuation, fields,
+                            lumped_volumes, mesh_measures, run_des, simplex_volumes)
 
 
 def stress_coupling(executable, output, dim, method, rheology):
@@ -90,6 +92,72 @@ def saturated_block(dim):
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
     cfg['mat'].update(is_plane_strain=str(dim == 2).lower(), biot_coeff='[0.6]', hydraulic_perm='[0]')
     return cfg
+
+
+def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0., rheology='elastic'):
+    cfg = saturated_block(dim)
+    cfg['sim']['max_steps'] = '3'
+    cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
+    cfg['control'].update(is_quasi_static='false', fixed_dt='0', dt_fraction='.5',
+                          has_poroelastic_pressure_feedback=str(feedback).lower())
+    speed, rho_s, rho_f = .01, 2650., 1000.
+    cfg['bc'].update(vbc_z1='3', vbc_val_z1=repr(-speed))
+    cfg['mat'].update(rheology_type=rheology, bulk_modulus='[1e7]', shear_modulus='[6e6]', alpha='[0]',
+                      rho0=f'[{rho_s}]', fluid_rho0=f'[{rho_f}]', hydraulic_perm=f'[{permeability}]')
+    if rheology == 'viscous':
+        cfg['mat'].update(min_viscosity='5e5', max_viscosity='5e5')
+    if source is not None:
+        cfg['sim'].update(is_restarting='true', restarting_from_modelname=str(source), restarting_from_frame='1')
+    name = 'fresh' if source is None else 'resumed'
+    model = run_model(exe, folder, cfg, name)
+    rows = scan_frames(model.modelname)
+    first_step = 0 if source is None else 1
+    assert model.ndims == dim and [r['steps'] for r in rows] == list(range(first_step, 4))
+    _, h, _ = mesh_measures(model)
+    mat = material_properties(cfg)
+    phi, alpha = mat['porosity'], mat['biot']
+    rho = (1-phi)*rho_s + phi*rho_f
+    inverse_biot = phi/mat['fluid_bulk'] + (alpha-phi)/mat['grain_bulk']
+    modulus = mat['bulk'] + 4*mat['shear']/3
+    if feedback or rheology == 'viscous':
+        modulus += alpha**2/inverse_biot
+    expected = .5*h/(5*math.sqrt(modulus/rho))
+    if permeability:
+        storage = inverse_biot
+        if not feedback:
+            storage += alpha**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
+        diffusion = .25*h*h*storage*mat['viscosity']/permeability
+        assert diffusion < expected
+        expected = diffusion
+
+    before, after = rows[0]['frame'], rows[1]['frame']
+    dt = rows[1]['time']-rows[0]['time']
+    saved = checkpoint_arrays(folder/f'{name}.chkpt.{after:06d}', ['dt'])['dt'][0]
+    np.testing.assert_allclose([dt, saved], expected, rtol=2e-13, atol=0, err_msg='Hydraulic wave timestep')
+    strain = model.read_field(after, 'strain') - model.read_field(before, 'strain')
+    np.testing.assert_allclose(strain[:, :dim].sum(axis=1), -speed*dt, rtol=2e-13, atol=0)
+    p = model.read_field(before, 'pore pressure')
+    if feedback:
+        p += alpha*speed*dt/inverse_biot
+    np.testing.assert_allclose(model.read_field(after, 'pore pressure'), p, rtol=2e-13, atol=0)
+    return model, dict(dimension=dim, expected_dt_s=expected, accepted_dt_s=dt)
+
+
+def wave_limits(exe, output, dim):
+    sources, report = {}, {}
+    for mode, feedback in (('drained', False), ('undrained', True)):
+        folder = output/mode
+        _, record = physical_wave_limit(exe, folder, dim, feedback)
+        sources[mode] = folder/'fresh'
+        resumed, _ = physical_wave_limit(exe, folder, dim, feedback, source=sources[mode])
+        record['exact_restart_payloads'] = compare_continuation(folder, 'fresh', resumed)
+        report[mode] = record
+    for original, feedback in (('drained', True), ('undrained', False)):
+        name = f'{original}-switch'
+        _, report[name] = physical_wave_limit(exe, output/name, dim, feedback, source=sources[original])
+    _, report['diffusion'] = physical_wave_limit(exe, output/'diffusion', dim, False, permeability=1e-6)
+    _, report['viscous-cap'] = physical_wave_limit(exe, output/'viscous-cap', dim, False, rheology='viscous')
+    return report
 
 
 def maxwell_compression(executable, output, dim, rheology, moving):
@@ -227,6 +295,8 @@ def main():
     error = mixed_pressure_stress(executable, output/'mixed-pressure', dim)
     summary['mixed-pressure'] = dict(dimension=dim, max_stress_error_pa=error)
     print('mixed-pressure', 'PASS', flush=True)
+    summary['physical-wave'] = wave_limits(executable, output/'physical-wave', dim)
+    print('physical-wave', 'PASS', flush=True)
     assert digest(executable) == executable_hash
     write_json(output / 'summary.json', dict(executable_sha256=executable_hash, cases=summary))
 

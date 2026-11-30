@@ -468,6 +468,8 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.dt, "dt");
     if (hydraulic_strain_form(param))
         bin.write_scalar(1, "physical hydraulic step");
+    if (hydraulic_uses_drained_wave_limit(param))
+        bin.write_scalar(1, "drained hydraulic timestep");
     bin.write_scalar(var.max_global_vel_mag, "max_global_vel_mag");
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 

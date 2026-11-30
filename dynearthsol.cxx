@@ -818,9 +818,18 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
 
+    // Older adaptive checkpoints used the undrained wave limit.
+    const bool saved_drained_limit = bin_chkpt.has_array("drained hydraulic timestep");
+    if (saved_drained_limit) {
+        int marker = 0;
+        bin_chkpt.read_scalar(marker, "drained hydraulic timestep");
+        if (marker != 1) die(EXIT_IO_RESTART, "Invalid hydraulic wave limit in checkpoint.");
+    }
+    const bool wave_limit_changed = saved_drained_limit != hydraulic_uses_drained_wave_limit(param);
+
     // Unchanged controls retain the saved next interval and velocity scale.
     // Changed controls must use the same timestep/mass pair as a fresh stage.
-    if (dt_controls_changed || hydraulic_order_changed ||
+    if (dt_controls_changed || hydraulic_order_changed || wave_limit_changed ||
         (param.control.use_global_velocity_scaling && !param.control.has_PT)) {
         var.dt = compute_dt(param, var);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
