@@ -3672,6 +3672,14 @@ bool positive_measure(const double *coord, const int *elem)
 }
 
 #ifdef THREED
+void put_held_top_at_radius(const uint_vec &flags, double *coord, uint moving_walls, double radius)
+{
+    if (radius <= 0) return;
+    for (std::size_t n=0; n<flags.size(); ++n)
+        if ((flags[n] & BOUNDZ1) && !(flags[n] & moving_walls))
+            put_at_radius(radius, coord + n * NDIMS);
+}
+
 // On a radial wall, material squeezed onto the plane can disappear without
 // merging distinct vertices. Reuse only a closed, positively oriented mesh.
 bool project_outside_chunk(const Mesh &mesh, const SectorLines &sector, double *coord,
@@ -3679,7 +3687,7 @@ bool project_outside_chunk(const Mesh &mesh, const SectorLines &sector, double *
                            const int *conn, const int *segment, const int *segflag,
                            const double_vec &metric, const array_t &old_coord,
                            ConstArrayAccessor anchor, const double *normal, bool transfer_relief,
-                           uint moving_walls, int_vec &affected,
+                           uint moving_walls, double held_top, int_vec &affected,
                            double_vec &ncoord, int_vec &nconn, int_vec &nsegment,
                            int_vec &nsegflag, double_vec &nmetric,
                            int_vec &new_to_old_node, int_vec &new_to_old_elem,
@@ -3701,11 +3709,13 @@ bool project_outside_chunk(const Mesh &mesh, const SectorLines &sector, double *
     for (int n = 0; n < nnode; ++n) {
         double *p = coord + (std::size_t)n * NDIMS;
         flag[n] |= outside_walls(p);
-        if (flag[n] == bcflag[n]) continue;
-        if (project_chunk_wall_node(p, flag[n], sector.wall, sector.bottom_radius) > 2)
-            return false;
-        affected.push_back(n);
+        if (flag[n] != bcflag[n]) {
+            if (project_chunk_wall_node(p, flag[n], sector.wall, sector.bottom_radius) > 2)
+                return false;
+            affected.push_back(n);
+        }
     }
+    put_held_top_at_radius(flag, coord, moving_walls, held_top);
     if (normal && !restore_top_plane(coord, nnode, segment, segflag, nseg, anchor, normal))
         return false;
     if (transfer_relief && !normal) {
@@ -3851,12 +3861,15 @@ void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segmen
         }, out.coord.data(), remaining, true);
 }
 
-bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
+enum class ChunkWallCut { none, uncut, collapse, project, keep_caps };
+
+ChunkWallCut optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
                    const array_t &original_coord, const conn_t &original_connectivity,
                    const segment_t &original_segment, const segflag_t &original_segflag,
                    std::vector<char> &affected_old_node, bool transfer_relief, uint moving_walls,
-                   bool project_wall_cut)
+                   ChunkWallCut wall_cut, [[maybe_unused]] double held_top)
 {
+    const bool project_wall_cut = wall_cut == ChunkWallCut::project || wall_cut == ChunkWallCut::keep_caps;
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
 
@@ -3979,7 +3992,7 @@ bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
     const bool planar = transfer_relief && fit_top_plane(original_coord, old_top, normal);
     const bool verbose = param.mesh.meshing_verbosity >= 0;
     if (outside_material) {
-        if (verbose)
+        if (verbose && !project_wall_cut)
             std::cout << "      [collapse] material past, or within " << min_dist
                       << " m of, a restored boundary; collapsing it onto the boundary plane "
                          "before MMG (collapse path).\n";
@@ -3999,8 +4012,9 @@ bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
                 cut_walls = project_outside_chunk(param.mesh, *sector, qcoord,
                             old_nnode, old_nelem, old_nseg, old_bcflag, qconn, qsegment, qsegflag,
                             *var.ntmp, original_coord, anchor, planar ? normal : nullptr,
-                            transfer_relief, moving_walls, points_to_delete, c_coord, c_conn, c_seg,
-                            c_segflag, c_metric, c_new_to_old_node, c_new_to_old_elem, cn, ce, cs);
+                            transfer_relief, moving_walls, wall_cut == ChunkWallCut::keep_caps ? held_top : 0,
+                            points_to_delete, c_coord, c_conn, c_seg, c_segflag, c_metric,
+                            c_new_to_old_node, c_new_to_old_elem, cn, ce, cs);
                 if (!cut_walls) {
                     if (project_wall_cut)
                         die(EXIT_MESH_QUALITY, "The restored chunk walls did not form a closed, oriented mesh.");
@@ -4019,7 +4033,10 @@ bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
         msegflag = c_segflag.data();
         mmetric = c_metric.data();
     }
-#ifndef THREED
+#ifdef THREED
+    else if (wall_cut == ChunkWallCut::keep_caps)
+        put_held_top_at_radius(old_bcflag, qcoord, moving_walls, held_top);
+#else
     // Then, on either path, collapse_short_boundary_segments_2d; on the collapse path it runs on
     // that output, so the two renumberings compose (new -> old id).
     {
@@ -4157,6 +4174,8 @@ bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
 #endif
     MMGInput mmg_in{mnode, melem, mseg, mcoord, mconn, mseg_nodes, msegflag, mmetric,
                     rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data()};
+    if (wall_cut == ChunkWallCut::keep_caps)
+        mmg_in.required_boundary = BOUNDZ0 | BOUNDZ1;
     MMGOutput mmg_out;
     mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
 #ifndef THREED
@@ -4214,13 +4233,17 @@ bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
     *var.segment = std::move(new_segment);
     *var.segflag = std::move(new_segflag);
 #ifdef THREED
-    return outside_material && sector && sector->nwall > 0 && !cut_walls;
+    if (sector && sector->nwall > 0) {
+        if (wall_cut == ChunkWallCut::keep_caps) return wall_cut;
+        if (!outside_material) return ChunkWallCut::uncut;
+        return cut_walls ? ChunkWallCut::project : ChunkWallCut::collapse;
+    }
 #else
     // The sector wall normal follows the radius through its restored top corner.
     if (sector)
         for (int d=0; d<NDIMS; ++d) (*var.bnormals)[iboundn0][d] = sector_lines.wall[0][d];
-    return false;
 #endif
+    return ChunkWallCut::none;
 }
 
 } // anonymous namespace
@@ -5751,14 +5774,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        const auto adapt = [&](bool project_wall_cut) {
+        const auto adapt = [&](ChunkWallCut wall_cut) {
             return optimize_mesh(param, var, side_inflow, old.coord, old.connectivity, old.segment,
-                                 old.segflag, rs.affected_old_node, transfer_relief, moving, project_wall_cut);
+                                 old.segflag, rs.affected_old_node, transfer_relief, moving, wall_cut, r_top);
         };
-        [[maybe_unused]] bool retry_wall_cut = false;
+        [[maybe_unused]] ChunkWallCut wall_cut = ChunkWallCut::none;
         if (param.mesh.meshing_elem_shape == 0) {
             remesh_engine = "MMG";
-            retry_wall_cut = adapt(false);
+            wall_cut = adapt(ChunkWallCut::none);
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -5788,21 +5811,30 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             };
             restore_spheres();
 #ifdef THREED
-            if (retry_wall_cut) {
-                mesh_checked = first_folded_element(*var.coord, *var.connectivity, var.nelem) < 0;
-                if (!mesh_checked) {
-                    if (param.mesh.meshing_verbosity >= 0)
-                        std::cout << "      [collapse] retrying with projected walls after sphere restoration folded the mesh.\n";
-                    {
-                        OldMesh rejected(var);
-                    }
-                    var.nnode = old_nnode;
-                    var.nelem = old_nelem;
-                    var.nseg = old_nseg;
-                    rs.affected_old_node.assign(old_nnode, 0);
-                    adapt(true);
-                    restore_spheres();
+            while (wall_cut == ChunkWallCut::collapse ||
+                   (r_top > 0 && (wall_cut == ChunkWallCut::project ||
+                                  wall_cut == ChunkWallCut::uncut))) {
+                if (first_folded_element(*var.coord, *var.connectivity, var.nelem) < 0) {
+                    mesh_checked = true;
+                    break;
                 }
+                const auto retry = wall_cut == ChunkWallCut::collapse ? ChunkWallCut::project
+                                                                     : ChunkWallCut::keep_caps;
+                // Preserve exact spherical faces during MMG when it has moved them
+                // into a configuration that cannot be snapped back without folding.
+                if (param.mesh.meshing_verbosity >= 0)
+                    std::cout << "      [collapse] retrying with "
+                              << (retry == ChunkWallCut::project ? "projected walls" : "fixed spherical facets")
+                              << " after sphere restoration folded the mesh.\n";
+                {
+                    OldMesh rejected(var);
+                }
+                var.nnode = old_nnode;
+                var.nelem = old_nelem;
+                var.nseg = old_nseg;
+                rs.affected_old_node.assign(old_nnode, 0);
+                wall_cut = adapt(retry);
+                restore_spheres();
             }
             // MMG's sizes can run past what validate_parameters checks: check the spheres before
             // the fields are interpolated onto the mesh

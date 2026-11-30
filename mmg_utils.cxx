@@ -214,6 +214,10 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     MMG_OK(MMG3D_Set_vertices(mmgMesh, const_cast<double*>(in.coord), NULL));
     MMG_OK(MMG3D_Set_tetrahedra(mmgMesh, conn1.data(), NULL));
     MMG_OK(MMG3D_Set_triangles(mmgMesh, seg1.data(), segref.data()));
+    if (in.required_boundary)
+        for (int s=0; s<nseg_in; ++s)
+            if (static_cast<uint>(segref[s]) & in.required_boundary)
+                MMG_OK(MMG3D_Set_requiredTriangle(mmgMesh, s+1));
     for (std::size_t e=0; e<ridges.size(); ++e) {
         const auto &[nodes, faces] = ridges[e];
         MMG_OK(MMG3D_Set_edge(mmgMesh, nodes[0], nodes[1], 0, e+1));

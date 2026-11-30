@@ -50,6 +50,7 @@ struct MMGInput {
     // Optional, nnode, 2D only: corners, never moved or removed; a boundary or reference curve
     // runs straight into one.
     const char *corner_node;
+    unsigned int required_boundary = 0; // 3D: flags of boundary facets that MMG must preserve
 };
 
 // Adapted mesh returned by mmg_adapt (0-indexed, flat buffers ready for load_from_buffer).
