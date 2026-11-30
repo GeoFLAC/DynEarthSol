@@ -30,16 +30,19 @@ inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e)
     return pore_weighted(mat.phi0(e), mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
 }
 
-// Darcy drive grad p + rho_f*g*e_z.
+// The P1 shape gradients sum to zero, so only potential differences drive flow.
 #pragma acc routine seq
 inline void hydraulic_drive(const Variables &var, const double_vec &pressure, int e,
                             const double grad[NDIMS][NODES_PER_ELEM], double weight, double drive[NDIMS])
 {
+    const ConstConnAccessor conn = (*var.connectivity)[e];
+    const double p0 = pressure[conn[0]];
+    const double z0 = (*var.coord)[conn[0]][NDIMS-1];
     for (int d = 0; d < NDIMS; ++d) drive[d] = 0;
-    for (int j = 0; j < NODES_PER_ELEM; ++j) {
-        const int n = (*var.connectivity)[e][j];
-        const double potential = pressure[n] + weight*(*var.coord)[n][NDIMS-1];
-        for (int d = 0; d < NDIMS; ++d) drive[d] += grad[d][j] * potential;
+    for (int j = 1; j < NODES_PER_ELEM; ++j) {
+        const int n = conn[j];
+        const double difference = (pressure[n] - p0) + weight*((*var.coord)[n][NDIMS-1] - z0);
+        for (int d = 0; d < NDIMS; ++d) drive[d] += grad[d][j] * difference;
     }
 }
 

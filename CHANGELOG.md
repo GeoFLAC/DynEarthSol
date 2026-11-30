@@ -419,6 +419,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   mass and foundation loads honor `mat.fluid_rho0` instead of assuming
   1000 kg/m^3 water. With transport disabled, body force uses the dry solid
   density even when a nonzero porosity is configured.
+- The Darcy drive uses element-local differences in pore pressure and elevation
+  to preserve weak flow and exact zero flow under a uniform pressure offset.
 - `ic.hydrostatic_head` sets the elevation of zero hydrostatic gauge pressure,
   with a default of 0 m. Initial excess pressure from a uniaxial load uses
   the properties of `mat.mattype_ref` and applies at zero gravity as well.

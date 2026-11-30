@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check scheduled flux/pressure, discrete balance and exact restart in DES.
+"""Check scheduled flux/pressure, pressure-datum invariance and restart in DES.
 
 Usage: check_boundaries.py EXECUTABLE OUTPUT_DIRECTORY
 """
@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
-from des_case import read_config, restart_check, run_des, write_json, write_poly
+from des_case import material_properties, read_config, reset_boundaries, restart_check, run_des, write_json, write_poly
+from des_test_utils import checkpoint_array
 
 def mesh_tags(exe, output):
     """Imported tag names do not determine which pressure faces intersect."""
@@ -143,9 +144,57 @@ def initial_schedule(exe, output, ndims):
     return result
 
 
+def pressure_datum(exe, output, dim):
+    """A uniform pressure gives zero drive or a constant gravity-driven flux."""
+    cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
+    dt, density = 1e-4, 1000.
+    cfg['sim'].update(modelname='flow', max_steps='1')
+    cfg['mesh'].update(xlength='1.125', ylength='1.3125', zlength='.875',
+                       resolution='.25', smallest_size='.25', largest_size='.25')
+    cfg['control'].update(has_PT='false', has_thermal_diffusion='false',
+                          has_poroelastic_pressure_feedback='false', fixed_dt=repr(dt))
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', pore_pressure_option='2')
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['bc']['hbc_z0'] = '2'
+    cfg['mat'].update(biot_coeff='[0.6]', fluid_rho0=f'[{density}]', hydraulic_perm='[1e-11]')
+    mat = material_properties(cfg)
+    mobility = mat['permeability']/mat['viscosity']
+    area = cfg.getfloat('mesh', 'xlength')
+    if dim == 3:
+        area *= cfg.getfloat('mesh', 'ylength')
+
+    result = {}
+    for gravity in (0., 1e-9):
+        cfg['control']['gravity'] = repr(gravity)
+        expected = -mobility*density*gravity*area*dt
+        for offset in (0., 1e9):
+            label = f'g{gravity:g}-p{offset:g}'
+            folder = output/label
+            cfg['ic']['pore_pressure_value'] = cfg['bc']['hbc_val_z0'] = repr(offset)
+            run_des(exe, folder, 'input', cfg)
+            model = Dynearthsol(str(folder/'flow'))
+            assert model.ndims == dim and model.frames == [0, 1]
+            assert scan_frames(model.modelname)[-1]['time'] == dt
+            np.testing.assert_array_equal(model.read_field(0, 'pore pressure'), offset)
+            dp = checkpoint_array(folder/'flow.chkpt.000001', 'pending pore pressure increment')
+            if gravity == 0:
+                np.testing.assert_array_equal(dp, 0., err_msg='Constant Darcy potential')
+            if offset == 0:
+                reference = dp
+            else:
+                np.testing.assert_array_equal(dp, reference, err_msg='Darcy pressure datum')
+            balance = model.read_field(1, 'fluid balance')
+            np.testing.assert_allclose(balance[[0, 3]], expected, rtol=1e-12, atol=0)
+            assert abs(balance[4]) <= 1e-12*abs(expected)
+            result[label] = dict(expected_boundary_volume=expected, boundary_volume=float(balance[3]),
+                                 max_pressure_increment=float(np.max(np.abs(dp))))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path); parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3))
     parser.add_argument('--mesh-tags-only', action='store_true', help='2D imported pressure-tag conflicts')
     args = parser.parse_args()
     exe, output = args.executable.resolve(), args.output.resolve()
@@ -171,6 +220,8 @@ def main():
         case = output / mode
         restart_check(exe, cfg, case, 4, 1)
         model = Dynearthsol(str(case/'fresh'))
+        if args.ndims is not None:
+            assert model.ndims == args.ndims
         worst = 0.0
         times = {r['frame']: r['time'] for r in scan_frames(str(case/'fresh'))}
         previous = 0.0
@@ -203,6 +254,7 @@ def main():
             previous = times[frame]
         result[mode] = dict(max_relative_step_balance_error=worst, exact_restart=True)
     result['initial-schedule'] = initial_schedule(exe, output/'initial-schedule', model.ndims)
+    result['pressure-datum'] = pressure_datum(exe, output/'pressure-datum', model.ndims)
     write_json(output/'summary.json', result)
     print(json.dumps(result, indent=2))
     if model.ndims == 2:
