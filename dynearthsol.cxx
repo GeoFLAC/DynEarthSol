@@ -1280,7 +1280,9 @@ int main(int argc, const char* argv[])
 
             // Nodal Mixed Discretization For Stress
             if (param.control.is_using_mixed_stress)
-                NMD_stress(var, *var.stress, *var.ntmp, *var.etmp);
+                NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                           param.control.has_hydraulic_diffusion && param.mat.is_plane_strain
+                               ? var.stressyy : nullptr);
 
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
             update_velocity(var, *var.vel);

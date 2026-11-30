@@ -2072,6 +2072,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     // consuming a pressure increment belonging to the next physical step.
     const bool has_hydraulic_diffusion =
         param.control.has_hydraulic_diffusion && !initial_equilibrium;
+    const bool strain_volume = trial_reference_geometry || has_hydraulic_diffusion;
+    const bool maxwell_material =
+        (param.mat.rheol_type & MatProps::rh_maxwell) == MatProps::rh_maxwell;
     // Only option 0 projects the centroid velocity; option 1 derives its rate
     // from the strain-rate invariant.
     const bool needs_slip_rate = (param.mat.rheol_type == MatProps::rh_ep_rsf)
@@ -2090,7 +2093,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     #pragma omp parallel for default(none) shared(param, var, ppressure, dppressure, \
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
-        firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, initial_equilibrium, \
+        firstprivate(has_hydraulic_diffusion, needs_slip_rate, strain_volume, maxwell_material, initial_equilibrium, \
                      needs_projected_velocity, start_angles) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
@@ -2133,12 +2136,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // stress, strain and strain_rate of this element
         TensorAccessor s = stress[e];
         double& syy = stressyy[e];
-        const bool plane_viscous = var.mat->is_plane_strain &&
-                                   (trial_reference_geometry || has_hydraulic_diffusion);
+        const bool use_stressyy = var.mat->is_plane_strain && strain_volume;
         TensorAccessor es = strain[e];
         TensorAccessor edot = strain_rate[e];
-        double old_s = trace(s);
-        if (trial_reference_geometry && var.mat->is_plane_strain) old_s += syy;
+        const double old_s = use_stressyy ? trace(s) + syy : trace(s);
 
         // anti-mesh locking correction on strain rate
         {
@@ -2148,6 +2149,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 edot[i] += ((*var.edvoldt)[e] - div) / NDIMS;  // XXX: should NDIMS -> 3 in plane strain?
             }
         }
+
+        // Biot storage and Maxwell's bulk stress use the same step's dilatation.
+        double maxwell_dv = 0;
+        if (maxwell_material)
+            maxwell_dv = strain_volume ? trace(edot)*var.dt
+                : (*var.volume)[e] / (*var.volume_old)[e] - 1;
 
         double continuum_rate = 0.0;
         if (needs_slip_rate &&
@@ -2207,7 +2214,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
-                        plane_viscous ? &syy : nullptr, pore_pressure_shift);
+                        use_stressyy ? &syy : nullptr, pore_pressure_shift);
             }
             break;
         case MatProps::rh_maxwell:
@@ -2215,10 +2222,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
-                double dv = trial_reference_geometry ? trace(edot)*var.dt
-                    : (*var.volume)[e] / (*var.volume_old)[e] - 1;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, s,
-                        plane_viscous ? &syy : nullptr, dpp);
+                maxwell(bulkm, shearm, viscosity[e], var.dt, maxwell_dv, de, s,
+                        use_stressyy ? &syy : nullptr, dpp);
             }
             break;
         case MatProps::rh_ep:
@@ -2250,16 +2255,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
-                double dv = trial_reference_geometry ? trace(edot)*var.dt
-                    : (*var.volume)[e] / (*var.volume_old)[e] - 1;
                 // stress due to maxwell rheology
                 double sv[NSTR];
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, sv,
-                        plane_viscous ? &svyy : nullptr, dpp);
-                double svII = plane_viscous ? second_invariant2(sv, svyy) : second_invariant2(sv);
+                maxwell(bulkm, shearm, viscosity[e], var.dt, maxwell_dv, de, sv,
+                        use_stressyy ? &svyy : nullptr, dpp);
+                double svII = use_stressyy ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
@@ -2278,13 +2281,13 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
                                    has_hydraulic_diffusion, dpp, law);
                 }
-                double spII = plane_viscous ? second_invariant2(sp, spyy) : second_invariant2(sp);
+                double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // use the smaller as the final stress
                 if (svII < spII) {
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
-                    if (plane_viscous) syy = svyy;
+                    if (use_stressyy) syy = svyy;
                 }
                 else {
                     #pragma acc loop seq
@@ -2342,16 +2345,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
-                double dv = trial_reference_geometry ? trace(edot)*var.dt
-                    : (*var.volume)[e] / (*var.volume_old)[e] - 1;
                 // stress due to maxwell rheology
                 double sv[NSTR];
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, sv,
-                        plane_viscous ? &svyy : nullptr, dpp);
-                double svII = plane_viscous ? second_invariant2(sv, svyy) : second_invariant2(sv);
+                maxwell(bulkm, shearm, viscosity[e], var.dt, maxwell_dv, de, sv,
+                        use_stressyy ? &svyy : nullptr, dpp);
+                double svII = use_stressyy ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
                 // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
@@ -2384,13 +2385,13 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
                                    has_hydraulic_diffusion, dpp, law);
                 }
-                double spII = plane_viscous ? second_invariant2(sp, spyy) : second_invariant2(sp);
+                double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // use the smaller as the final stress
                 if (svII < spII) {
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
-                    if (plane_viscous) syy = svyy;
+                    if (use_stressyy) syy = svyy;
                 }
                 else {
                     #pragma acc loop seq
@@ -2410,8 +2411,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         }
         if (param.control.is_using_mixed_stress) {
-            const double new_trace = trial_reference_geometry && var.mat->is_plane_strain
-                ? trace(s)+syy : trace(s);
+            const double new_trace = use_stressyy ? trace(s) + syy : trace(s);
             dpressure[e] = new_trace-old_s;
         }
         // Updated without a branch or a select: NVHPC loses conditional updates of

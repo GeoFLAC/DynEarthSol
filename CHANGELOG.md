@@ -403,10 +403,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   pressure uses the mesh x bounds, including on translated imported meshes.
 
 - Explicit and GVS Maxwell and viscoelastic-plastic stress updates include
-  the Biot-weighted pressure increment. Viscous stress uses the current
-  pressure. In 2D poromechanical plane strain, explicit viscous branches also
-  evolve the out-of-plane stress. Explicit poromechanical timesteps use the
-  undrained wave speed with the applicable mechanical mass.
+  the Biot-weighted pressure increment and use the current step's volumetric
+  strain. Viscous stress uses the current pressure. In 2D poromechanical plane
+  strain, the viscous updates and nodal mixed stress correction include the
+  out-of-plane component. Explicit poromechanical timesteps use the undrained
+  wave speed with the applicable mechanical mass.
 - The first timestep on a remeshed grid uses its current hydraulic
   diffusivities. Conservative overlap groups remap donors by size. In 3D,
   the clipped faces and their cap use the same tolerance-offset plane.

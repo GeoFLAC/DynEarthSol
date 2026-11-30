@@ -4,7 +4,8 @@
 Usage: check_explicit.py EXECUTABLE OUTPUT_DIRECTORY
 
 On a sealed fixed mesh with zero hydraulic mobility, the pressure storage
-change must equal minus the projected volumetric strain.
+change must equal minus the projected volumetric strain. Uniform compression
+checks Maxwell stress, and a nonuniform pressure ramp checks stress projection.
 """
 
 import json
@@ -67,6 +68,76 @@ def stress_coupling(executable, output, dim, method, rheology):
             yy = checkpoint_arrays(output/f'ramp.chkpt.{frame:06d}', ['stressyy'])['stressyy']
             np.testing.assert_allclose(yy, -biot*p, rtol=0, atol=1e-10)
     return max(errors)
+
+
+def single_step(executable, output, cfg, dim):
+    run_des(executable, output, 'case', cfg, timeout=60)
+    model = Dynearthsol(str(output/'case'))
+    assert model.ndims == dim and [row['steps'] for row in scan_frames(model.modelname)] == [0, 1]
+    normal = model.read_field(1, 'stress')[:, :dim]
+    if dim == 2:
+        yy = checkpoint_arrays(output/'case.chkpt.000001', ['stressyy'])['stressyy']
+        normal = np.column_stack((normal, yy))
+    return model, normal
+
+
+def saturated_block(dim):
+    cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
+    cfg['sim'].update(modelname='case', max_steps='1')
+    cfg['control'].update(has_PT='false', gravity='0', has_thermal_diffusion='false', fixed_dt='.01')
+    cfg['ic'].update(has_body_force_adjustment='false', weakzone_option='0',
+                     pore_pressure_option='2', pore_pressure_value='0')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['mat'].update(is_plane_strain=str(dim == 2).lower(), biot_coeff='[0.6]', hydraulic_perm='[0]')
+    return cfg
+
+
+def maxwell_compression(executable, output, dim, rheology, moving):
+    cfg = saturated_block(dim)
+    bulk, shear, viscosity, biot, dt = 2e7, 1e7, 1e5, .6, .01
+    cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
+    cfg['control'].update(has_moving_mesh=str(moving).lower(), is_using_mixed_stress='false')
+    cfg['bc'].update(vbc_z1='3', vbc_val_z1='-.01')
+    cfg['mat'].update(rheology_type=rheology, bulk_modulus=f'[{bulk}]', shear_modulus=f'[{shear}]',
+                      min_viscosity=repr(viscosity), max_viscosity=repr(viscosity),
+                      cohesion0='[1e7]', cohesion1='[1e7]')
+    model, normal = single_step(executable, output, cfg, dim)
+
+    # Uniaxial kinematics in a 1 m specimen, with zero fluid exchange.
+    delta = -.01*dt
+    storage = .3/2.17e9 + (.6 - .3)/37e9
+    expected_pressure = -biot*delta/storage
+    strain = model.read_field(1, 'strain')[:, :dim].sum(axis=1)
+    np.testing.assert_allclose(strain, delta, rtol=5e-13, atol=0)
+    np.testing.assert_allclose(model.read_field(1, 'pore pressure'), expected_pressure, rtol=5e-13, atol=0)
+    deviatoric = np.full(3, -delta/3)
+    deviatoric[dim-1] += delta
+    effective = bulk*delta + 2*shear*deviatoric/(1 + dt*shear/(2*viscosity))
+    expected = effective - biot*expected_pressure
+    np.testing.assert_allclose(normal, np.broadcast_to(expected, normal.shape), rtol=0, atol=1e-7)
+    return float(np.max(np.abs(normal - expected)))
+
+
+def mixed_pressure_stress(executable, output, dim):
+    cfg = saturated_block(dim)
+    cfg['control'].update(is_using_mixed_stress='true')
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0')
+    cfg['bc'].update(hbc_z1='2', hbc_val_z1='1e4', num_hbc_period_z1='2',
+                     hbc_period_z1_time_in_yr=json.dumps([0, .01/YEAR2SEC]),
+                     hbc_period_z1_ratio='[0,1]')
+    model, normal = single_step(executable, output, cfg, dim)
+    np.testing.assert_array_equal(model.read_field(1, 'strain'), 0.)
+    x, _, nodal_volume = mesh_measures(model)
+    conn = model.read_field(0, 'connectivity')
+    pressure = np.where(x[:, -1] == 0, 1e4, 0)
+    np.testing.assert_allclose(model.read_field(1, 'pore pressure'), pressure, rtol=5e-13, atol=0)
+    raw = -.6*pressure[conn].mean(axis=1)
+    nodal = lumped_volumes(x, conn, raw*simplex_volumes(x, conn))/nodal_volume
+    projected = nodal[conn].mean(axis=1)
+    assert np.max(np.abs(projected - raw)) > 100
+    np.testing.assert_allclose(normal, np.broadcast_to(projected[:, None], normal.shape), rtol=0, atol=1e-8)
+    return float(np.max(np.abs(normal - projected[:, None])))
+
 
 def main():
     executable, output = (Path(p).resolve() for p in sys.argv[1:])
@@ -147,6 +218,15 @@ def main():
             error = stress_coupling(executable, output/name, dim, method, rheology)
             summary[name] = dict(dimension=dim, max_stress_error_pa=error)
             print(name, 'PASS', flush=True)
+    for rheology in ('maxwell', 'elasto-visco-plastic', 'elasto-visco-plastic-rsf'):
+        for moving in (False, True):
+            name = f'compression-{rheology}-' + ('moving' if moving else 'fixed')
+            error = maxwell_compression(executable, output/name, dim, rheology, moving)
+            summary[name] = dict(dimension=dim, max_stress_error_pa=error)
+            print(name, 'PASS', flush=True)
+    error = mixed_pressure_stress(executable, output/'mixed-pressure', dim)
+    summary['mixed-pressure'] = dict(dimension=dim, max_stress_error_pa=error)
+    print('mixed-pressure', 'PASS', flush=True)
     assert digest(executable) == executable_hash
     write_json(output / 'summary.json', dict(executable_sha256=executable_hash, cases=summary))
 
