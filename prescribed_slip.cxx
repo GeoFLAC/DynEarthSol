@@ -522,7 +522,7 @@ void prepare_prescribed_slip(const Param& param, Variables& var)
     const bool done = !applies && var.slip_eigenstrain && before == 1.0;
     if (!build && !done) return;
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::PrescribedSlip, var)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::PrescribedSlip, var, build)) return;
 #endif
 
     if (build) {

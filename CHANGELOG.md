@@ -336,6 +336,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
+- MPI sends only the eigenstrain field when building a prescribed-slip band.
+  Each rank releases its copy when the source ends.
 - A restart during an active prescribed-slip ramp rejects changed source values
   when the checkpoint contains the original inputs.
 - Prescribed slip rejects nonfinite source parameters and subfault rows that do

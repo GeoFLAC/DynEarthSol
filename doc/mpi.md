@@ -54,9 +54,10 @@ reductions also go through pinned host buffers; scalars go from stack variables.
 No MPI data buffer is managed memory: a CUDA-aware transport (UCX) corrupted
 managed buffers on two GPUs.
 
-For prescribed fault slip, rank zero builds the eigenstrain band on the whole
-mesh. Compact GPU ranks apply the ramp increment in the constitutive update
-using the same element field as CPU ranks.
+For prescribed fault slip, rank zero gathers the current geometry, builds the
+eigenstrain band on the whole mesh, and sends the band rows to each rank that
+holds them. Compact CPU and GPU ranks apply the ramp increment in the
+constitutive update. Each rank releases its band rows when the source ends.
 
 Compact timestep fields use managed allocation and are prefetched after
 distribution. Initialization, MMG, double-precision nearest-neighbor remapping,
@@ -266,8 +267,8 @@ volumes, `boundary()` for the surface strip, `surface_coordinates()` for its
 coordinates, `phase_inputs()` for what the phase-change rules read), runs the
 function on `*master` under `if (rank == 0)`, and then sends the result back
 with `distribute(false)`, `distribute(true)` when the mesh changed (this also
-repartitions), `scatter_surface()`, or `scatter_elemmarkers()` when only
-material counts changed. OpenACC offload is off during these operations.
+repartitions), `scatter_rows()` for selected fields, or `scatter_elemmarkers()`
+when only material counts changed. OpenACC offload is off during these operations.
 
 **5. The version rule.** After every operation, `execute()` advances `version`
 unless the operation is on the list at its end (`Collect`, `Geometry`,
