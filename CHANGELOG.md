@@ -336,6 +336,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   angle wrapping and restart. Adaptive timesteps also honor the projected
   surface diffusion limit. Diffusion subdivides the step if the advected
   surface needs a shorter interval. The depth profile follows the current arc.
+- Active surface diffusion requires finite, nonnegative diffusivity and
+  applicable scaling ratios.
 - An n boundary that holds only its normal velocity no longer has its normal
   force damped with the rest: under `control.damping_option` 1, 3 and 4 the
   damping slowed the motion along a wall whose normal is not along an axis.
