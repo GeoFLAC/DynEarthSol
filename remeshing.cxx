@@ -3851,10 +3851,11 @@ void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segmen
         }, out.coord.data(), remaining, true);
 }
 
-void optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
+bool optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
                    const array_t &original_coord, const conn_t &original_connectivity,
                    const segment_t &original_segment, const segflag_t &original_segflag,
-                   std::vector<char> &affected_old_node, bool transfer_relief, uint moving_walls)
+                   std::vector<char> &affected_old_node, bool transfer_relief, uint moving_walls,
+                   bool project_wall_cut)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
@@ -3983,7 +3984,8 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
                       << " m of, a restored boundary; collapsing it onto the boundary plane "
                          "before MMG (collapse path).\n";
         int cn = 0, ce = 0, cs = 0;
-        const int fold = collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
+        const int fold = project_wall_cut ? 0
+            : collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
                                qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
                                param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, sector,
                                c_coord, c_conn, c_seg, c_segflag, c_metric,
@@ -3999,7 +4001,11 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
                             *var.ntmp, original_coord, anchor, planar ? normal : nullptr,
                             transfer_relief, moving_walls, points_to_delete, c_coord, c_conn, c_seg,
                             c_segflag, c_metric, c_new_to_old_node, c_new_to_old_elem, cn, ce, cs);
-                if (!cut_walls) die_collapse_fold(fold_coord);
+                if (!cut_walls) {
+                    if (project_wall_cut)
+                        die(EXIT_MESH_QUALITY, "The restored chunk walls did not form a closed, oriented mesh.");
+                    die_collapse_fold(fold_coord);
+                }
                 if (verbose)
                     std::cout << "      [collapse] projected exterior nodes onto the restored chunk walls.\n";
             } else
@@ -4207,10 +4213,13 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
     *var.connectivity = std::move(new_connectivity);
     *var.segment = std::move(new_segment);
     *var.segflag = std::move(new_segflag);
-#ifndef THREED
+#ifdef THREED
+    return outside_material && sector && sector->nwall > 0 && !cut_walls;
+#else
     // The sector wall normal follows the radius through its restored top corner.
     if (sector)
         for (int d=0; d<NDIMS; ++d) (*var.bnormals)[iboundn0][d] = sector_lines.wall[0][d];
+    return false;
 #endif
 }
 
@@ -5742,10 +5751,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
+        const auto adapt = [&](bool project_wall_cut) {
+            return optimize_mesh(param, var, side_inflow, old.coord, old.connectivity, old.segment,
+                                 old.segflag, rs.affected_old_node, transfer_relief, moving, project_wall_cut);
+        };
+        [[maybe_unused]] bool retry_wall_cut = false;
         if (param.mesh.meshing_elem_shape == 0) {
             remesh_engine = "MMG";
-            optimize_mesh(param, var, side_inflow, old.coord, old.connectivity,
-                          old.segment, old.segflag, rs.affected_old_node, transfer_relief, moving);
+            retry_wall_cut = adapt(false);
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -5763,14 +5776,34 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
         // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it
+        bool mesh_checked = false;
         if (spherical) {
-            if (restored) put_on_spheres(param, var, restored);
             const double r_bottom =
                 (held & BOUNDZ0) ? old_sphere_radius(old, BOUNDZ0, moving, wall_r[0]) : 0;
             const uint snap = (r_top > 0 ? BOUNDZ1 : 0) | (r_bottom > 0 ? BOUNDZ0 : 0);
-            if (snap)
-                put_on_spheres(param, var, snap, r_top, r_bottom, moving, var.bnormals, wall_r);
+            const auto restore_spheres = [&] {
+                if (restored) put_on_spheres(param, var, restored);
+                if (snap)
+                    put_on_spheres(param, var, snap, r_top, r_bottom, moving, var.bnormals, wall_r);
+            };
+            restore_spheres();
 #ifdef THREED
+            if (retry_wall_cut) {
+                mesh_checked = first_folded_element(*var.coord, *var.connectivity, var.nelem) < 0;
+                if (!mesh_checked) {
+                    if (param.mesh.meshing_verbosity >= 0)
+                        std::cout << "      [collapse] retrying with projected walls after sphere restoration folded the mesh.\n";
+                    {
+                        OldMesh rejected(var);
+                    }
+                    var.nnode = old_nnode;
+                    var.nelem = old_nelem;
+                    var.nseg = old_nseg;
+                    rs.affected_old_node.assign(old_nnode, 0);
+                    adapt(true);
+                    restore_spheres();
+                }
+            }
             // MMG's sizes can run past what validate_parameters checks: check the spheres before
             // the fields are interpolated onto the mesh
             require_shell_on_spheres(param, var, r_top,
@@ -5791,8 +5824,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                   << ", elements " << old_nelem << " -> " << var.nelem
                   << ", top surface facets " << old_ntop_facets << " -> " << new_ntop_facets << "\n";
         // Fail fast on a tangled mesh before interpolating onto it.
-        check_mesh_tangle("post-remesh", *var.coord, *var.connectivity, var.nelem,
-                          *var.segment, *var.segflag, var.nseg);
+        if (!mesh_checked)
+            check_mesh_tangle("post-remesh", *var.coord, *var.connectivity, var.nelem,
+                              *var.segment, *var.segflag, var.nseg);
         // Drain all async GPU work before freeing/reallocating temporary arrays.
         // This gives CUDA a sync point to reclaim migrated managed-memory pages.
         #pragma acc wait

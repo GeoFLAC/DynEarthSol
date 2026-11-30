@@ -3459,23 +3459,25 @@ def check_remesh_traction(tmp):
            % (err_t, err_n, rebuilt.sum()))
 
 
-def check_wall_remesh(tmp, ndims, shear=0.002, bump=False):
+def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False):
     """Check the wall intersections and surface relief of a restored mesh."""
-    surface = 'a top with relief' if bump else 'a planar top'
+    surface = 'a held sphere' if held else 'a top with relief' if bump else 'a planar top'
     what = f'{ndims}D wall restoration under {surface}, shear {shear:g}'
     h5py = h5py_or_skip(what)
     if h5py is None:
         return
     program = exe if ndims == 2 else exe3d
-    radius, inner = 1e6, 850e3
+    radius, inner = 1e6, 975e3 if held else 850e3
     mesh = {} if ndims == 2 else dict(CHUNK, outer_radius=radius, zlength=radius-inner,
         xlength=350e3, ylength=300e3, resolution=50e3, chunk_center_lon=0,
         chunk_center_lat=0, chunk_azimuth=0)
-    cfg = case(mesh=dict(mesh, min_quality=0.05 if bump else 0.99,
+    if held:
+        mesh.update(xlength=260e3, ylength=180e3, resolution=20e3)
+    cfg = case(mesh=dict(mesh, min_quality=0.05 if bump or held else 0.99,
                          mmg_remesh_pin_surface='no'),
                sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
                     'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
-               bc={'vbc_z0': 1, 'vbc_z1': 0})
+               bc={'vbc_z0': 1, 'vbc_z1': int(held)})
     if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
         return
     save = hdf5_frame0(tmp / 'seed', what)
@@ -3504,12 +3506,19 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False):
         layer[(flags & 32) != 0] = 1
         # Move n0 while keeping the opposite wall and the top plane.
         inward = wall_normals[1] * np.sign(ray.mean(axis=0) @ wall_normals[1])
+        if held:
+            half = mesh['xlength'] / radius / 2
+            inward = np.array([np.sin(half), -np.cos(half), 0.])
+            tangent = np.array([0., 1., 0.])
         ray += shear * (ray @ inward)[:, None] * tangent
         ray /= np.linalg.norm(ray, axis=1)[:, None]
-        top_r = radius / (ray @ normal)
-        if bump:
-            top_r += relief(ray)
-        x = (inner + layer * (top_r - inner))[:, None] * ray
+        if held:
+            x = r[:, None] * ray
+        else:
+            top_r = radius / (ray @ normal)
+            if bump:
+                top_r += relief(ray)
+            x = (inner + layer * (top_r - inner))[:, None] * ray
         set_nodal(f, 'coordinate', x)
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
                       restarting_from_frame='0')
@@ -3528,7 +3537,13 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False):
     top = coords[(flags & 32) != 0]
     wall_error = max(np.abs(coords[(flags & w) != 0] @ m).max()
                      for w, m in zip(walls, wall_normals))
-    if bump:
+    if held:
+        bottom = coords[(flags & 16) != 0]
+        error = max(np.abs(np.linalg.norm(top, axis=1) - radius).max(),
+                    np.abs(np.linalg.norm(bottom, axis=1) - inner).max())
+        expect(what + ' keeps both radii and restores the walls',
+               max(error, wall_error) < 1e-6, 'radius error %.6g m, wall error %.6g m' % (error, wall_error))
+    elif bump:
         r = np.linalg.norm(top, axis=1)
         ray = top / r[:, None]
         height = r - radius / (ray @ normal)
@@ -3815,6 +3830,7 @@ try:
         check_wall_remesh(tmp / 'planar-wall-3d', 3)
         check_wall_remesh(tmp / 'planar-wall-cut-3d', 3, shear=-0.08)
         check_wall_remesh(tmp / 'relief-wall-cut-3d', 3, shear=-0.08, bump=True)
+        check_wall_remesh(tmp / 'held-wall-cut-3d', 3, shear=-0.24, held=True)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)
