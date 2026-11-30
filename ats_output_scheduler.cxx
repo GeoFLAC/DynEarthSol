@@ -69,9 +69,8 @@ void handle_ats_output(const Param& param,
         output_allowed(param, var)) {
 
         if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-            const int64_t checkpoint_start = get_nanoseconds();
+            ScopedTimer timer(var.func_time.output_time);
             output.write_checkpoint(param, var);
-            var.func_time.output_time += get_nanoseconds() - checkpoint_start;
         }
 
         output.write(var);
@@ -87,9 +86,8 @@ void handle_ats_output(const Param& param,
 
         if (!regular_frame_satisfied_by_earthquake_output) {
             if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-                const int64_t checkpoint_start = get_nanoseconds();
+                ScopedTimer timer(var.func_time.output_time);
                 output.write_checkpoint(param, var);
-                var.func_time.output_time += get_nanoseconds() - checkpoint_start;
             }
 
             output.write(var);

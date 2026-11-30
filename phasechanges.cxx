@@ -787,15 +787,13 @@ void phase_changes(const Param& param, Variables& var)
     // Timed whole, for every option, so the run summary shows its cost. Under MPI
     // that includes the op's gather to root and its redistribution: the time of the
     // whole op replaces what the call on root's mesh inside it has added.
-    const int64_t start = get_nanoseconds();
+    ScopedTimer timer(var.func_time.phase_change_time);
 #ifdef USEMPI
-    const int64_t before = var.func_time.phase_change_time;
     if (var.mpi && var.mpi->dispatch(MpiOp::PhaseChange, var, 0.0)) {
-        var.func_time.phase_change_time = before + (get_nanoseconds() - start);
+        timer.exclusive();
         return;
     }
 #endif
     change_phases(param, var);
-    var.func_time.phase_change_time += get_nanoseconds() - start;
     ++var.nphasechange;
 }
