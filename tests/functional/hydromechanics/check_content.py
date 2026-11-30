@@ -18,7 +18,7 @@ from Dynearthsol import Dynearthsol, scan_frames
 import fluid_content as water
 
 
-from des_case import digest, initial_porosity, mean_stress_modulus, read_config, write_json
+from des_case import biot_materials, digest, initial_porosity, mean_stress_modulus, read_config, write_json
 from des_test_utils import checkpoint_file, simplex_volumes
 
 def analyze(config, until=None):
@@ -28,13 +28,18 @@ def analyze(config, until=None):
     assert cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     assert not cfg.getboolean('control', 'has_moving_mesh', fallback=True)
 
-    def prop(name):
-        values = initial_porosity(cfg) if name == 'porosity' else json.loads(cfg['mat'][name])
+    def uniform(values, name):
         assert len(set(values)) == 1, ('nonuniform coefficient', name)
         return values[0]
 
-    phi, alpha = prop('porosity'), prop('biot_coeff')
-    storage = phi/prop('fluid_bulk_modulus')+(alpha-phi)/prop('bulk_modulus_s')
+    def prop(name):
+        return uniform(json.loads(cfg['mat'][name]), name)
+
+    biot, grain_compressibility = biot_materials(cfg)
+    phi = uniform(initial_porosity(cfg), 'porosity')
+    alpha = uniform(biot, 'biot_coeff')
+    beta_s = uniform(grain_compressibility, 'grain compressibility')
+    storage = phi/prop('fluid_bulk_modulus')+(alpha-phi)*beta_s
     model = Dynearthsol(str(config.parent/cfg['sim']['modelname']))
     rows = scan_frames(model.modelname)
     if until is not None:

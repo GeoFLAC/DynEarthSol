@@ -183,7 +183,6 @@ void init(const Param& param, Variables& var)
     gwb_build(param);   // ic options 936 query the world from meshing on
     create_new_mesh(param, var);
     create_boundary_flags(var);
-    validate_hydraulic_boundaries(param, var);
     create_boundary_nodes(var);
     create_boundary_facets(var);
     create_support(var);
@@ -213,6 +212,7 @@ void init(const Param& param, Variables& var)
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    validate_hydraulic_boundaries(param, var);
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     if (param.control.has_hydraulic_diffusion) {
@@ -221,6 +221,7 @@ void init(const Param& param, Variables& var)
             // The viscous law reconstructs total mean stress as K*eps_v - alpha*p.
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int e = 0; e < var.nelem; ++e) {
+                if (!hydraulic_element(*var.mat, e)) continue;
                 const auto pressure = element_pressure<false>(var, e, *var.ppressure,
                                                               *var.dppressure, false, true);
                 const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.mean;
@@ -298,6 +299,9 @@ static void restore_sources(const Param &param, Variables &var, Input &bin)
                 die(EXIT_IO_RESTART, "Invalid point-source element in the checkpoint.");
         for (double w : owners.weight)
             if (!std::isfinite(w)) die(EXIT_IO_RESTART, "Invalid point-source weight in the checkpoint.");
+        for (int e : owners.element)
+            if (!hydraulic_element(*var.mat, e))
+                die(EXIT_IO_RESTART, "A checkpoint fluid point source lies outside porous elements.");
     }
 
     const BC &bc = param.bc;
@@ -323,6 +327,8 @@ static void restore_sources(const Param &param, Variables &var, Input &bin)
             if (pieces.element[k] < 0 || pieces.element[k] >= var.nelem ||
                 !std::isfinite(pieces.length[k]))
                 die(EXIT_IO_RESTART, "Invalid well piece in the checkpoint.");
+            if (!hydraulic_element(*var.mat, pieces.element[k]))
+                die(EXIT_IO_RESTART, "A checkpoint well screen lies outside porous elements.");
             if (pieces.well[k] < 0 || pieces.well[k] >= bc.num_wells) same = false;
             else length[pieces.well[k]] += pieces.length[k];
         }
@@ -415,7 +421,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 
     create_boundary_flags(var);
-    validate_hydraulic_boundaries(param, var);
     create_boundary_nodes(var);
     create_boundary_facets(var);
     create_support(var);
@@ -737,6 +742,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         #pragma acc wait
     }
 #endif
+    validate_hydraulic_boundaries(param, var);
     restore_sources(param, var, bin_chkpt);
 
     create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
@@ -828,6 +834,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         (param.control.use_global_velocity_scaling && !param.control.has_PT))
         var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    clear_inactive_pressure_nodes(var);
 
     if (param.monitor.enabled) {
         const int fields = bin_chkpt.has_array("monitor point count") +

@@ -2071,7 +2071,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     // consuming a pressure increment belonging to the next physical step.
     const bool has_hydraulic_diffusion =
         param.control.has_hydraulic_diffusion && !initial_equilibrium;
-    const bool strain_volume = trial_reference_geometry || has_hydraulic_diffusion;
+
     const bool maxwell_material =
         (param.mat.rheol_type & MatProps::rh_maxwell) == MatProps::rh_maxwell;
     // Only option 0 projects the centroid velocity; option 1 derives its rate
@@ -2092,11 +2092,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     #pragma omp parallel for default(none) shared(param, var, ppressure, dppressure, \
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
-        firstprivate(has_hydraulic_diffusion, needs_slip_rate, strain_volume, maxwell_material, initial_equilibrium, \
+        firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, maxwell_material, initial_equilibrium, \
                      needs_projected_velocity, start_angles) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
@@ -2104,10 +2104,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         double dpp = 0.0;
         double pore_pressure_shift = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
-        const bool increment = has_hydraulic_diffusion && !viscous_material;
-        const bool strength = param.control.has_hydraulic_diffusion &&
-                              (var.mat->rheol_type & MatProps::rh_plastic);
-        const bool mean = strength || (has_hydraulic_diffusion && viscous_material);
+        const bool porous = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
+        const bool coupled = has_hydraulic_diffusion && porous;
+        const bool increment = coupled && !viscous_material;
+        const bool strength = porous && (var.mat->rheol_type & MatProps::rh_plastic);
+        const bool mean = strength || (coupled && viscous_material);
+        const bool strain_volume = trial_reference_geometry || coupled;
         if (increment || mean) {
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
@@ -2192,7 +2194,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             {
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
-                if (has_hydraulic_diffusion)
+                if (coupled)
                 {
                     if (var.mat->is_plane_strain)
                         elastic_effective(bulkm, shearm, de, s, dpp, syy);
@@ -2238,11 +2240,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 if (var.mat->is_plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                                     has_hydraulic_diffusion, dpp, law);
+                                     coupled, dpp, law);
                 }
                 else {
                     elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                                   has_hydraulic_diffusion, dpp, law);
+                                   coupled, dpp, law);
                 }
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
@@ -2275,11 +2277,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 if (var.mat->is_plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
-                                     has_hydraulic_diffusion, dpp, law);
+                                     coupled, dpp, law);
                 }
                 else {
                     elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
-                                   has_hydraulic_diffusion, dpp, law);
+                                   coupled, dpp, law);
                 }
                 double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
@@ -2327,11 +2329,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 if (var.mat->is_plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                                     has_hydraulic_diffusion, dpp, law);
+                                     coupled, dpp, law);
                 }
                 else {
                     elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                                   has_hydraulic_diffusion, dpp, law);
+                                   coupled, dpp, law);
                 }
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
@@ -2379,11 +2381,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 if (var.mat->is_plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
-                                     has_hydraulic_diffusion, dpp, law);
+                                     coupled, dpp, law);
                 }
                 else {
                     elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
-                                   has_hydraulic_diffusion, dpp, law);
+                                   coupled, dpp, law);
                 }
                 double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
 

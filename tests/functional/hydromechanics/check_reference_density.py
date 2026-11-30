@@ -27,8 +27,9 @@ def initial_loading(exe, output, gravity):
     prescribed = 20000
     cfg['bc'].update(stress_bc_z1='0', hbc_x0='1', hbc_z1='2', hbc_val_z1=str(prescribed))
     cfg['ic'].update(excess_pore_pressure='1e5', has_body_force_adjustment='false', weakzone_option='0')
+    del cfg['mat']['biot_coeff']
     cfg['mat'].update(num_materials='2', mattype_ref='1', bulk_modulus='[1e7, 2e9]',
-                      shear_modulus='[1e7, 1.5e9]', porosity='[0.3, 0.25]', biot_coeff='[1, 0.6]',
+                      shear_modulus='[1e7, 1.5e9]', porosity='[0.3, 0.25]',
                       fluid_rho0='[1000, 1200]', fluid_bulk_modulus='[2.17e9, 2e9]',
                       bulk_modulus_s='[37e9, 5e9]')
     output.mkdir()

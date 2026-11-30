@@ -29,8 +29,9 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from mandel_reference import Mandel
 
 A, HEIGHT, P = 1.0, 1.0, 1e5
-MAT = dict(bulk=1e7, shear=1e7, biot=1.0, porosity=.3, fluid_bulk=2.17e9, grain_bulk=37e9,
+MAT = dict(bulk=1e7, shear=1e7, porosity=.3, fluid_bulk=2.17e9, grain_bulk=37e9,
            permeability=1.03e-12, viscosity=1.002e-3)
+MAT['biot'] = (MAT['grain_bulk']-MAT['bulk'])/MAT['grain_bulk']
 REF = Mandel(MAT['bulk'], MAT['shear'], MAT['biot'], MAT['porosity'], MAT['fluid_bulk'],
              MAT['grain_bulk'], MAT['permeability'], MAT['viscosity'], A, P*A)
 TC = A**2/REF.c                      # consolidation time a^2/c

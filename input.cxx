@@ -1288,8 +1288,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
         ("mat.fluid_rho0", opt::list()->default_value("[1000]"),
          "Reference fluid density for Darcy gravity and saturated mixture weight '[d0, d1, d2, ...]' (kg/m^3)")
-        ("mat.derive_biot_coeff_from_bulk_moduli", opt::value<bool>(&p.mat.derive_biot_coeff_from_bulk_moduli)->default_value(false),
-         "Use biot_coeff=1-bulk_modulus/bulk_modulus_s with finite positive ordered moduli.")
+        ("mat.derive_biot_coeff_from_bulk_moduli", opt::value<bool>()->default_value(false),
+         "Compatibility key. Hydraulic inputs always use biot_coeff=1-bulk_modulus/bulk_modulus_s.")
         ("mat.fluid_alpha", opt::list()->default_value("[2.07e-4]"),
          "Thermal expansivity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in K^-1)")
         ("mat.fluid_bulk_modulus", opt::list()->default_value("[2.17e9]"),
@@ -1297,11 +1297,11 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.fluid_visc", opt::list()->default_value("[1.002e-3]"),
          "Dynamic viscosity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in Pa s).")
         ("mat.biot_coeff", opt::list()->default_value("[1.0]"),
-         "Biot-Willis coefficient (HM coupling coeff) '[d0, d1, d2, ...]' (no unit)")
+         "Biot-Willis coefficient '[d0, d1, ...]'. Optional alternative to specifying bulk_modulus_s.")
         ("mat.failure_pressure_coeff", opt::list()->default_value("[1.0]"),
          "Pore-pressure coefficient for the yield law '[d0, d1, ...]' (no unit). One gives Terzaghi effective stress.")
-        ("mat.bulk_modulus_s", opt::list()->default_value("[37e9]"),
-         "Bulk modulus of the solid grains or minerals '[d0, d1, d2, ...]' (Pa)")
+        ("mat.bulk_modulus_s", opt::list(),
+         "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
         // for rate-and-state friction
         ("mat.direct_a", opt::list()->default_value("[0.020]"),
          "rate-and-state friction parameter a '[d0, d1, d2, ...]' (-)")
@@ -2428,35 +2428,57 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.bulk_modulus_s", p.mat.bulk_modulus_s, p.mat.nmat, nmat_key, true);
-        if (p.mat.derive_biot_coeff_from_bulk_moduli)
-            for (int m = 0; m < p.mat.nmat; ++m) {
-                const double kd = p.mat.bulk_modulus[m], ks = p.mat.bulk_modulus_s[m];
-                if (!(kd > 0 && std::isfinite(kd) && ks > 0 && std::isfinite(ks) && kd <= ks))
-                    die(EXIT_CONFIG_VALUE, "Derived Biot coefficient requires 0 < bulk_modulus <= bulk_modulus_s, both finite.");
-                p.mat.biot_coeff[m] = 1-kd/ks;
-            }
+        const bool has_grain_bulk = vm.count("mat.bulk_modulus_s") != 0;
+        const bool has_biot = !vm.defaulted("mat.biot_coeff");
+        double_vec grain_bulk;
+        if (has_grain_bulk)
+            get_numbers(vm, "mat.bulk_modulus_s", grain_bulk, p.mat.nmat, nmat_key, true);
         if (p.control.has_hydraulic_diffusion) {
             const auto positive = [](double x) { return x > 0 && std::isfinite(x); };
+            p.mat.grain_compressibility.resize(p.mat.nmat);
             for (int m = 0; m < p.mat.nmat; ++m) {
                 const double phi = p.ic.porosity[m];
-                const double alpha = p.mat.biot_coeff[m];
+                const double kd = p.mat.bulk_modulus[m];
                 const double failure_coeff = p.mat.failure_pressure_coeff[m];
-                if (!(phi <= alpha && alpha <= 1) ||
-                    !positive(p.mat.bulk_modulus[m]) ||
+                if (!positive(kd) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
-                    !positive(p.mat.bulk_modulus_s[m]) ||
                     !positive(p.mat.fluid_bulk_modulus[m]) ||
                     !positive(p.mat.fluid_visc[m]) ||
                     !positive(p.mat.fluid_rho0[m]) ||
                     !(p.mat.hydraulic_perm[m] >= 0 && std::isfinite(p.mat.hydraulic_perm[m])) ||
-                    !(failure_coeff >= 0 && std::isfinite(failure_coeff)) || alpha == 0) {
+                    !(failure_coeff >= 0 && std::isfinite(failure_coeff))) {
                     std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
                     die(EXIT_CONFIG_VALUE,
-                        "Hydraulics requires 0 <= porosity <= biot_coeff <= 1, nonzero "
-                        "biot_coeff, nonnegative finite failure_pressure_coeff, "
+                        "Hydraulics requires nonnegative finite failure_pressure_coeff, "
                         "positive finite bulk moduli, fluid_visc and fluid_rho0, "
                         "and nonnegative finite shear_modulus and hydraulic_perm.");
+                }
+                double &alpha = p.mat.biot_coeff[m];
+                if (phi == 0) {
+                    alpha = 0;
+                    p.mat.failure_pressure_coeff[m] = 0;
+                    p.mat.hydraulic_perm[m] = 0;
+                    continue;
+                }
+                double &beta_s = p.mat.grain_compressibility[m];
+                if (has_grain_bulk) {
+                    const double ks = grain_bulk[m];
+                    if (!positive(ks) || ks < kd)
+                        die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < bulk_modulus <= bulk_modulus_s, both finite.");
+                    const double derived_alpha = (ks - kd) / ks;
+                    const double roundoff = 8 * std::numeric_limits<double>::epsilon();
+                    if (has_biot && !(std::fabs(alpha - derived_alpha) <= roundoff)) {
+                        std::cerr << "Inconsistent Biot coefficient for material " << m << ".\n";
+                        die(EXIT_CONFIG_VALUE, "mat.biot_coeff and mat.bulk_modulus_s must satisfy alpha = 1 - Kd/Ks.");
+                    }
+                    alpha = derived_alpha;
+                    beta_s = 1 / ks;
+                } else {
+                    beta_s = (1 - alpha) / kd;
+                }
+                if (!(phi <= alpha && alpha <= 1 && std::isfinite(beta_s))) {
+                    std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < porosity <= biot_coeff <= 1 and finite grain compressibility.");
                 }
             }
         }

@@ -338,11 +338,13 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
                           &rs.affected_old_node, [&](int i, int donor_node, int donor_element) {
         rs.node_outside[i] = 1;
         if (gravity == 0) return;
+        const int_vec &markers = (*var.elemmarkers)[donor_element];
+        if (initial_porosity(param.ic, markers) == 0) return;
         const double dz = old_coord[donor_node][NDIMS-1] - (*var.coord)[i][NDIMS-1];
         if (dz == 0) return;
         // Extend constant Darcy potential with the donor element's fluid weight.
-        const double density = MatProps::rho_fluid_reference(param.mat.fluid_rho0,
-                                                            (*var.elemmarkers)[donor_element]);
+        const double density = MatProps::rho_fluid_reference(param.mat.fluid_rho0, markers,
+                                                            &param.ic.porosity);
         (*new_ppressure)[i] = (density * gravity) * dz;
     });
 

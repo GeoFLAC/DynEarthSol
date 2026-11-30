@@ -23,8 +23,8 @@ from Dynearthsol import Dynearthsol, scan_frames
 import fluid_content as water
 
 SPEED, DURATION, DT = .001, 1., .01
-BULK, SHEAR, ALPHA, PHI, FLUID, GRAIN = 2e7, 1e7, 1., .25, 1e6, 1e20
-STORAGE = PHI/FLUID+(ALPHA-PHI)/GRAIN
+BULK, SHEAR, ALPHA, PHI, FLUID = 2e7, 1e7, 1., .25, 1e6
+STORAGE = PHI/FLUID
 
 
 from des_case import digest, file_hashes, hydraulic_substeps, mean_stress_modulus, reset_boundaries, run_model, write_json
@@ -33,13 +33,14 @@ from des_test_utils import (checkpoint_arrays, compare_continuation, edit_checkp
 
 def configuration(method, psi, elastic=False, flowing=False):
     cfg = water.configuration(.5, DT, DURATION, method, 1e5, inflow=0.)
+    del cfg['mat']['bulk_modulus_s']
     cfg['sim'].update(max_steps='100', max_time_in_yr='1e9')
     cfg['control']['fixed_dt'] = repr(DT)
     reset_boundaries(cfg['bc'], vbc='1', hbc='0')
     cfg['bc'].update(vbc_val_z1=repr(-SPEED), stress_bc_z1='0')
     cfg['mat'].update(rheology_type='elastic' if elastic else 'elasto-plastic', is_plane_strain='true',
                       biot_coeff=f'[{ALPHA}]', porosity=f'[{PHI}]', bulk_modulus=f'[{BULK}]',
-                      shear_modulus=f'[{SHEAR}]', fluid_bulk_modulus=f'[{FLUID}]', bulk_modulus_s=f'[{GRAIN}]',
+                      shear_modulus=f'[{SHEAR}]', fluid_bulk_modulus=f'[{FLUID}]',
                       hydraulic_perm='[1e-8]' if flowing else '[0]', cohesion0='[100]', cohesion1='[100]',
                       friction_angle0='[20]', friction_angle1='[20]', dilation_angle0=f'[{psi}]',
                       dilation_angle1=f'[{psi}]', max_tension='1e9')
@@ -418,7 +419,7 @@ def sediment_porosity(exe, folder, method, dim, replay=False, hydraulic=True):
             x = new_x
         if hydraulic:
             phi0 = PHI + (deposited_phi-PHI)*added/count
-            storage = phi0/FLUID + (ALPHA-phi0)/GRAIN
+            storage = phi0/FLUID
     assert sediment_counts[0] == sediment_counts[1] == 0 and sediment_counts[2] > 0, sediment_counts
     assert worst_storage < 1e-13, ('Sediment Biot storage', worst_storage)
     assert worst_phi < 1e-13, ('Sediment pore volume', worst_phi)

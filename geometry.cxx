@@ -1259,7 +1259,7 @@ static const double_vec* remesh_pore_excess(const Param &param, const Variables 
 {
     if (!param.control.has_hydraulic_diffusion) return nullptr;
 
-    const double weight = param.mat.fluid_rho0[param.mat.mattype_ref] * param.control.gravity;
+    const double weight = param.mat.fluid_rho0[hydraulic_reference_material(param)] * param.control.gravity;
     const double head = param.ic.hydrostatic_head;
     // A pressure step after mechanics leaves dp = p_used - p_current.
     const bool lagged = !hydraulic_strain_form(param);
@@ -1715,7 +1715,7 @@ double compute_dt(const Param& param, Variables& var)
             dt_diffusion = std::min(dt_diffusion,
                                     0.5 * minh * minh / var.mat->therm_diff_max);
         
-        const bool hydraulic = param.control.has_hydraulic_diffusion;
+        const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e) : 0;
         const double diffusivity = hydraulic
             ? hydraulic_mobility(*var.mat, e) / hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
@@ -1724,7 +1724,7 @@ double compute_dt(const Param& param, Variables& var)
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
 
-        if (hydraulic_strain_form(param)) {
+        if (hydraulic && hydraulic_strain_form(param)) {
             double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
             if (!drained_wave_limit) {
                 const double alpha = var.mat->alpha_biot(e);
@@ -1906,11 +1906,16 @@ void compute_mass(const Param &param, const Variables &var,
             const double tm = param.control.has_thermal_diffusion
                 ? var.mat->rho(e) * var.mat->cp(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
             if (hydraulic) {
-                const double storage = hydraulic_storage(param, *var.mat, e);
-                const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
-                tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
-                tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
-                                          !std::isfinite(diffusivity) || diffusivity < 0;
+                if (hydraulic_element(*var.mat, e)) {
+                    const double storage = hydraulic_storage(param, *var.mat, e);
+                    const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
+                    tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
+                    tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
+                                              !std::isfinite(diffusivity) || diffusivity < 0;
+                } else {
+                    tr[hydraulic_mass_slot] = 0;
+                    tr[hydraulic_check_slot] = 0;
+                }
             }
             double ym = 9 * (*var.mat).bulkm(e) * (*var.mat).shearm(e) / (3 * (*var.mat).bulkm(e) + (*var.mat).shearm(e)) / NODES_PER_ELEM; // Young's modulus
 

@@ -1830,14 +1830,15 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         if (rdv <= 1.0) continue;
 
         // Dilute the element history when sedimentation adds volume.
-        if (plane_strain) (*var.stressyy)[e] /= rdv;
+        const bool porous = hydraulic && hydraulic_element(*var.mat, e);
+        if (plane_strain && porous) (*var.stressyy)[e] /= rdv;
         plstrain[e] /= rdv;
         for (int j=0;j<NSTR;j++) {
             stress[e][j] /= rdv;
             strain[e][j] /= rdv;
             strain_rate[e][j] /= rdv;
         }
-        if (viscous) {
+        if (viscous && porous) {
             // Viscous skeleton stress dilutes with strain and strain rate.
             // The pore load uses the retained pressure at the mechanical time.
             const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,

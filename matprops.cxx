@@ -127,7 +127,7 @@ namespace {
 
 
     #pragma acc routine seq
-    double arithmetic_mean(const double_vec &s, const int_vec &n)
+    double arithmetic_mean(const double_vec &s, const int_vec &n, const double_vec *porosity = nullptr)
     {
         if (s.size() == 1) return s[0];
 
@@ -136,16 +136,16 @@ namespace {
         #pragma acc loop seq
         for (std::size_t i=0; i<s.size(); i++) {
             // Absent materials add 0*s[i] == 0 and 0 to m, so skipping is exact.
-            if (n[i] == 0) continue;
+            if (n[i] == 0 || (porosity && (*porosity)[i] == 0)) continue;
             result += n[i] * s[i];
             m += n[i];
         }
-        return result / m;
+        return porosity && m == 0 ? s[0] : result / m;
     }
 
 
     #pragma acc routine seq
-    double harmonic_mean(const double_vec &s, const int_vec &n)
+    double harmonic_mean(const double_vec &s, const int_vec &n, const double_vec *porosity = nullptr)
     {
         if (s.size() == 1) return s[0];
 
@@ -155,11 +155,11 @@ namespace {
         for (std::size_t i=0; i<s.size(); i++) {
             // Absent materials add 0/s[i] == 0 and 0 to m, so skipping is exact --
             // and it avoids the 0/0 = NaN an absent material with s[i] == 0 gave.
-            if (n[i] == 0) continue;
+            if (n[i] == 0 || (porosity && (*porosity)[i] == 0)) continue;
             result += n[i] / s[i];
             m += n[i];
         }
-        return m / result;
+        return porosity && m == 0 ? s[0] : m / result;
     }
 }
 
@@ -272,6 +272,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
 
     // Hydraulic parameters
     porosity0 = p.ic.porosity;
+    has_nonporous_material = p.control.has_hydraulic_diffusion &&
+        std::find(porosity0.begin(), porosity0.end(), 0.0) != porosity0.end();
     hydraulic_perm = p.mat.hydraulic_perm;
     fluid_rho0 = p.mat.fluid_rho0;
     fluid_alpha = p.mat.fluid_alpha;
@@ -279,7 +281,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     fluid_visc = p.mat.fluid_visc;
     biot_coeff = p.mat.biot_coeff;
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
-    bulk_modulus_s = p.mat.bulk_modulus_s;
+    grain_compressibility = p.mat.grain_compressibility;
     // Rate-and-state friction parameters
     direct_a = p.mat.direct_a;
     evolution_b = p.mat.evolution_b;
@@ -353,7 +355,8 @@ bool MatProps::refresh_elem_cache()
         c[MPC_CP]         = arithmetic_mean(heat_capacity, elemmarkers[e]);
         c[MPC_K]          = arithmetic_mean(therm_cond, elemmarkers[e]);
         // Stored as the compressibility, so beta_fluid() is a plain load like the others.
-        c[MPC_BETA_FLUID] = 1.0 / harmonic_mean(fluid_bulk_modulus, elemmarkers[e]);
+        c[MPC_BETA_FLUID] = 1.0 / harmonic_mean(fluid_bulk_modulus, elemmarkers[e],
+            has_nonporous_material ? &porosity0 : nullptr);
     }
     return true;
 }
@@ -367,7 +370,7 @@ MatProps::~MatProps()
     #pragma acc exit data delete(friction_angle0,friction_angle1,dilation_angle0,dilation_angle1)
 
     // Deleting hydraulic properties
-    #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,bulk_modulus_s,failure_pressure_coefficients)
+    #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
     // #pragma acc exit data delete(static_friction_coefficient)
@@ -896,17 +899,18 @@ double MatProps::beta_fluid(int e) const
 
 double MatProps::rho_fluid_reference(int e) const
 {
-    return rho_fluid_reference(fluid_rho0, elemmarkers[e]);
+    return rho_fluid_reference(fluid_rho0, elemmarkers[e], has_nonporous_material ? &porosity0 : nullptr);
 }
 
-double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &marker_counts)
+double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
+                                    const double_vec *porosity)
 {
-    return arithmetic_mean(density, marker_counts);
+    return arithmetic_mean(density, marker_counts, porosity);
 }
 
 double MatProps::mu_fluid(int e) const
 {
-    return arithmetic_mean(fluid_visc, elemmarkers[e]);
+    return arithmetic_mean(fluid_visc, elemmarkers[e], has_nonporous_material ? &porosity0 : nullptr);
 }
 
 double MatProps::alpha_biot(int e) const
@@ -921,8 +925,7 @@ double MatProps::failure_pressure_coeff(int e) const
 
 double MatProps::beta_mineral(int e) const
 {
-    // Return the inverse of harmonic mean (compressibility)
-    return 1.0 / harmonic_mean(bulk_modulus_s, elemmarkers[e]);
+    return arithmetic_mean(grain_compressibility, elemmarkers[e], has_nonporous_material ? &porosity0 : nullptr);
 }
 
 // Rate-and-state friction parameters

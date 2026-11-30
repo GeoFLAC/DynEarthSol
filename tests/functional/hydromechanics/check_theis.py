@@ -30,8 +30,8 @@ from theis_reference import scheduled_drawdown
 
 L, B, Q = 60.0, 5.0, 1e-4               # box side, thickness (m), total rate (m3/s)
 PUMP, END, DT = 80.0, 160.0, 2.0        # shut-in time, end time, physical step (s)
-MAT = dict(bulk=1e12, shear=1e12, biot=1.0, porosity=.25, fluid_bulk=2.2e9, grain_bulk=1e20, viscosity=1e-3)
-STORAGE = (MAT['porosity']/MAT['fluid_bulk'] + (MAT['biot']-MAT['porosity'])/MAT['grain_bulk']
+MAT = dict(bulk=1e12, shear=1e12, biot=1.0, porosity=.25, fluid_bulk=2.2e9, viscosity=1e-3)
+STORAGE = (MAT['porosity']/MAT['fluid_bulk']
            + MAT['biot']**2/MAT['bulk'])
 DIFFUSIVITY = 1.0                       # m2/s
 PERM = DIFFUSIVITY*STORAGE*MAT['viscosity']
@@ -66,6 +66,7 @@ def config(h):
                                well_period_time_in_yr='['+', '.join(repr(x/YEAR2SEC) for x in t)+']',
                                well_period_ratio='[1, 1, 0]')
     cfg['ic'].update(has_body_force_adjustment='false')
+    del cfg['mat']['bulk_modulus_s']
     cfg['mat'].update(material_options(dict(MAT, permeability=PERM)))
     return cfg
 

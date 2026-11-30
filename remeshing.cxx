@@ -4922,7 +4922,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }
 
         create_boundary_flags(var);
-        validate_hydraulic_boundaries(param, var);
         for (int i=0; i<nbdrytypes; ++i)
             var.bfacets[i]->clear();
         create_boundary_facets(var);
@@ -5008,6 +5007,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     delete var.plstrain_remesh;
     var.plstrain_remesh = new double_vec(*var.plstrain);
 
+    validate_hydraulic_boundaries(param, var);
     place_sources(param, var, &sources);
 
     double_vec surface_area(var.surfinfo.etop);

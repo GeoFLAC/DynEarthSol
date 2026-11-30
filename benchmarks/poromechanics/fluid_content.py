@@ -22,8 +22,9 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from terzaghi_reference import TerzaghiReference
 
 PROPS = dict(height=1., load=1., bulk=2e7, shear=1e7, porosity=.25,
-             fluid_bulk=1e8, grain_bulk=1e9, biot=.8,
+             fluid_bulk=1e8, grain_bulk=1e9,
              permeability=1e-11, viscosity=1e-3)
+PROPS['biot'] = (PROPS['grain_bulk']-PROPS['bulk'])/PROPS['grain_bulk']
 REF = TerzaghiReference(**PROPS)
 INFLOW = 1e-6
 MOBILITY = PROPS['permeability']/PROPS['viscosity']

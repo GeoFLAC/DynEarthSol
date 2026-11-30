@@ -529,8 +529,7 @@ struct Mat {
     double_vec fluid_visc;  // pore fluid dynamic viscosity
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
-    bool derive_biot_coeff_from_bulk_moduli;
-    double_vec bulk_modulus_s;  // bulk modulus of solid grain (mineral)
+    double_vec grain_compressibility = {0.0};  // Inverse solid grain bulk modulus, in 1/Pa.
 
     // rate-and-state friction parameters
     double_vec direct_a;

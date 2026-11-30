@@ -31,6 +31,8 @@ def run(output, binaries, biot, timeout, fixed_dt):
             cfg['mat']['biot_coeff'] = f'[{biot}]'
             if biot < 1:
                 cfg['mat']['bulk_modulus_s'] = f'[{bulk / (1 - biot):.17g}]'
+            else:
+                del cfg['mat']['bulk_modulus_s']
             if fixed_dt is not None:
                 cfg['control']['fixed_dt'] = f'{fixed_dt:.17g}'
             write_config(case / 'input.cfg', cfg)

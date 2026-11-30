@@ -53,7 +53,8 @@ public:
     #pragma acc routine seq
     double rho_fluid_reference(int e) const;
     #pragma acc routine seq
-    static double rho_fluid_reference(const double_vec &density, const int_vec &marker_counts);
+    static double rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
+                                      const double_vec *porosity);
     #pragma acc routine seq
     double mu_fluid(int e) const;
     #pragma acc routine seq
@@ -62,6 +63,7 @@ public:
     double failure_pressure_coeff(int e) const;
     #pragma acc routine seq
     double beta_mineral(int e) const;
+    bool has_nonporous_material = false;
     // rate-and-state friction parameters
     #pragma acc routine seq
     double d_a(int e) const;
@@ -221,7 +223,7 @@ private:
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
-    double_vec biot_coeff, bulk_modulus_s, failure_pressure_coefficients;
+    double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

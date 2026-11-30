@@ -22,6 +22,21 @@ inline double hydraulic_mean_stress_compliance(const MatProps &mat, int e)
     return bulk_comp;
 }
 
+#pragma acc routine seq
+inline bool hydraulic_element(const MatProps &mat, int e)
+{
+    return mat.phi0(e) > 0;
+}
+
+inline int hydraulic_reference_material(const Param &param)
+{
+    const int ref = param.mat.mattype_ref;
+    if (param.ic.porosity[ref] > 0) return ref;
+    for (int m = 0; m < param.mat.nmat; ++m)
+        if (param.ic.porosity[m] > 0) return m;
+    return ref;
+}
+
 // Biot fluid content is zeta = alpha*eps_v + p/M, with tension-positive strain.
 // Linear storage uses the reference porosity of the same material mixture as alpha.
 #pragma acc routine seq
@@ -110,7 +125,7 @@ inline double hydraulic_mobility(const MatProps &mat, int e)
 #pragma acc routine seq
 inline double hydraulic_diffusivity(const Param &param, const MatProps &mat, int e)
 {
-    return hydraulic_mobility(mat, e) / hydraulic_storage(param, mat, e);
+    return hydraulic_element(mat, e) ? hydraulic_mobility(mat, e) / hydraulic_storage(param, mat, e) : 0;
 }
 
 // Bulk density of the saturated solid and fluid mixture.
@@ -154,6 +169,7 @@ inline ElementPressure element_pressure(const Variables &var, int e,
 
 // Pressure fields remain allocated for advection/output when transport is off.
 void allocate_hydraulic_state(Variables &var);
+void clear_inactive_pressure_nodes(const Variables &var);
 void validate_hydraulic_boundaries(const Param &param, const Variables &var);
 // After nodal remapping, reset derived assembly data without replacing the
 // transferred pressure or pending increment.

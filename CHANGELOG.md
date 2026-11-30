@@ -200,9 +200,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   feedback selects fixed-stress storage at either inertia setting.
   Checkpoints with an incompatible pressure order stop with exit 22.
 
-- Hydraulic material inputs now require physical finite moduli, viscosity,
-  density and permeability, with `0 <= porosity <= biot_coeff <= 1` and
-  nonzero `biot_coeff` when transport is enabled.
+- Saturated hydraulic inputs require `0 < porosity <= biot_coeff <= 1`
+  and consistent grain modulus and Biot coefficient. Supply either
+  `mat.bulk_modulus_s` or `mat.biot_coeff` to derive the other, or omit both
+  for incompressible grains. Inconsistent pairs are rejected.
+- Elements with zero reference porosity share the mechanical mesh with
+  saturated elements and contribute zero hydraulic storage, flux and
+  pressure coupling. Hydraulic sources must lie in porous elements.
 - `ic.porosity` initializes the element pore fraction in [0, 1], with or
   without hydraulic diffusion. The field follows the mesh, is transferred
   by overlap volume on remeshing, and is saved for restart. Linear Biot
@@ -368,11 +372,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   the default convergence threshold has the same rounding floor as
   `PT_use_running_scale`, and that floor now ignores boundary tractions
   ([#140](https://github.com/GeoFLAC/DynEarthSol/issues/140)).
-- The principal stresses of a tensor whose first row is tiny, or whose
-  entries are all tiny, are finite and correct. The 3x3 eigen solver
-  (`dsytrd3`) builds its first Householder reflection from that row scaled
-  into [0.5, 1); it returned infinite principal stresses, which stop a
-  Mohr-Coulomb return with exit 54, or wrong eigenvalues as success.
+- The 3×3 eigensolver retains very small shear stresses in its reduction.
+  Mohr–Coulomb models can advance when these stresses previously produced
+  nonfinite principal stresses and exit 54.
 
 - Fixed-property saturated remeshing preserves global linear Biot excess
   content and its pending pressure buffer separately. Geometric domain

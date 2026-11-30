@@ -419,7 +419,7 @@ static void test_body_force() {
     p.bulk_modulus = {1e9}; p.shear_modulus = {1e9};
     p.visc_exponent = {1.0}; p.visc_coefficient = {1.0};
     p.biot_coeff = {1.0}; p.heat_capacity = {1.0};
-    p.therm_cond = {1.0}; p.fluid_bulk_modulus = {2e9}; p.bulk_modulus_s = {37e9};
+    p.therm_cond = {1.0}; p.fluid_bulk_modulus = {2e9}; p.grain_compressibility = {1.0/37e9};
     p.fluid_rho0 = {1200};
     p.hydraulic_perm = {1e-12}; p.fluid_visc = {1e-3};
     m->param.control.gravity = 9.8;
@@ -651,7 +651,7 @@ struct MaterialFixture {
         p.visc_exponent={1}; p.visc_coefficient={1};
         p.visc_activation_energy={0}; p.visc_activation_volume={0};
         p.visc_min=p.visc_max=1e9;
-        p.biot_coeff={alpha}; p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9}; p.bulk_modulus_s={37e9};
+        p.biot_coeff={alpha}; p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9}; p.grain_compressibility={1.0/37e9};
         p.pls0={1}; p.pls1={2}; p.cohesion0=p.cohesion1={1e8};
         p.friction_angle0=p.friction_angle1={0};
         p.dilation_angle0=p.dilation_angle1={0}; p.tension_max=1e8;
@@ -1772,7 +1772,7 @@ static void test_darcy_gravity_limit() {
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.bulk_modulus_s={37e9};
+    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
     p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
     reset_material(*m);
     double_vec reference(nn,0.0);
@@ -1804,7 +1804,7 @@ static void test_darcy_gravity_limit() {
     m->param.control.gravity=0;
     m->param.control.has_hydraulic_diffusion=true;
     for (double alpha : {0.2,0.6,1.0}) for (double grain_bulk : {2.5e9,1e30}) {
-        p.biot_coeff[0]=alpha; p.bulk_modulus_s[0]=grain_bulk;
+        p.biot_coeff[0]=alpha; p.grain_compressibility[0]=1.0/grain_bulk;
         reset_material(*m);
         const double inv_M=0.2/2e9+(alpha-0.2)/grain_bulk;
         const double eps_v=-1e-5;
@@ -1929,7 +1929,7 @@ static void test_strain_pressure(bool scaled = false) {
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9};
-    p.bulk_modulus_s={37e9}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
+    p.grain_compressibility={1.0/37e9}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
     p.hydraulic_perm={0}; p.fluid_visc={1e-3};
     m->param.control.has_hydraulic_diffusion=true;
     m->param.control.is_quasi_static=scaled;
@@ -2041,6 +2041,12 @@ static void test_well_screens() {
     Fixture m;
     build_mesh(m);
     m.param.control.has_hydraulic_diffusion = true;
+    m.param.mat.nmat = 1;
+    m.param.mat.visc_exponent = {1};
+    m.param.mat.visc_coefficient = {1};
+    m.param.ic.porosity = {0.2};
+    bind_fields(m, 0);
+    reset_material(m);
     BC &bc = m.param.bc;
     bc.num_wells = 1;
     bc.well_z_bottom = {0};
@@ -2105,6 +2111,7 @@ static void test_well_screens() {
         well_screen_positions(m.var, ends);
         place_well_screens(m.param, m.var, &ends);
     }
+    delete m.var.mat;
 }
 
 int main(int argc, char** argv) {

@@ -30,7 +30,7 @@ from borehole_reference import Borehole
 
 A, R, RING = 1., 20., 5.
 PW, DURATION, RAMP = 1e6, 36.0, 1e-3
-MAT = dict(bulk=2e8, shear=1e8, biot=1.0, porosity=.2, fluid_bulk=2e8, grain_bulk=1e20,
+MAT = dict(bulk=2e8, shear=1e8, biot=1.0, porosity=.2, fluid_bulk=2e8,
            permeability=1e-12, viscosity=1e-3)
 REF = Borehole(radius=A, outer=R, bulk=MAT['bulk'], shear=MAT['shear'], biot=MAT['biot'],
                storage_modulus=1/(MAT['porosity']/MAT['fluid_bulk']),

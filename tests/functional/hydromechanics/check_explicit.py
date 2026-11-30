@@ -173,7 +173,7 @@ def maxwell_compression(executable, output, dim, rheology, moving):
 
     # Uniaxial kinematics in a 1 m specimen, with zero fluid exchange.
     delta = -.01*dt
-    storage = .3/2.17e9 + (.6 - .3)/37e9
+    storage = .3/2.17e9 + (biot - .3)*(1-biot)/bulk
     expected_pressure = -biot*delta/storage
     strain = model.read_field(1, 'strain')[:, :dim].sum(axis=1)
     np.testing.assert_allclose(strain, delta, rtol=5e-13, atol=0)
@@ -242,7 +242,7 @@ def main():
         p0 = model.read_field(0, 'pore pressure')
         np.testing.assert_array_equal(p0, initial)
         eps0 = model.read_field(0, 'strain')[:, :dim].sum(axis=1)
-        storage = .3/2.17e9 + .7/37e9
+        storage = .3/2.17e9
         modulus = 2e7 + 4e7/3 + 1/storage
         expected_dt = .5*height*math.sqrt(2e7/modulus)/5
         np.testing.assert_allclose(rows[1]['time'], expected_dt, atol=0, rtol=2e-14)

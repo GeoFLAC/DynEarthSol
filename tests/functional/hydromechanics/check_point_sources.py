@@ -24,7 +24,7 @@ sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'tests/functional'))
 from Dynearthsol import Dynearthsol,scan_frames,YEAR2SEC
 
 
-from des_case import digest, expect_exit, mean_stress_modulus, read_config, reset_boundaries, restart_check, run_des, write_json
+from des_case import digest, expect_exit, material_properties, mean_stress_modulus, read_config, reset_boundaries, restart_check, run_des, write_json
 from des_test_utils import (checkpoint_arrays, checkpoint_file, edit_checkpoint, fields,
                             lumped_volumes, physical_differences, runtime_key)
 
@@ -59,9 +59,10 @@ def check_balance(folder,cfg):
     model=Dynearthsol(str(folder/'fresh'));dim=model.ndims
     x=model.read_field(0,'coordinate');conn=model.read_field(0,'connectivity')
     nodal=lumped_volumes(x,conn)
-    mat=lambda k:json.loads(cfg['mat'][k])[0]
-    bulk=mean_stress_modulus(dim,mat('bulk_modulus'),mat('shear_modulus'))
-    sb=mat('porosity')/mat('fluid_bulk_modulus')+(mat('biot_coeff')-mat('porosity'))/mat('bulk_modulus_s')+mat('biot_coeff')**2/bulk
+    mat = material_properties(cfg)
+    bulk = mean_stress_modulus(dim, mat['bulk'], mat['shear'])
+    phi, biot = mat['porosity'], mat['biot']
+    sb = phi/mat['fluid_bulk'] + (biot-phi)/mat['grain_bulk'] + biot**2/bulk
     p0=model.read_field(0,'pore pressure')
     report=[]
     for row in scan_frames(str(folder/'fresh')):

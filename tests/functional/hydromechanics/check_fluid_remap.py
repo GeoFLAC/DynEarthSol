@@ -23,7 +23,7 @@ sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
-from des_case import (initial_porosity, material_properties, mean_stress_modulus, read_config,
+from des_case import (biot_materials, initial_porosity, material_properties, mean_stress_modulus, read_config,
                       reset_boundaries, run_des, run_model, write_json)
 from des_test_utils import (checkpoint_array, checkpoint_arrays, checkpoint_file, edit_checkpoint,
                             fields, lumped_volumes, physical_differences, runtime_key,
@@ -98,8 +98,8 @@ def inventories(model, frame, cfg, *, cell_volumes=None):
 
     phi = model.read_field(frame, 'porosity')
     phi0 = average(initial_porosity(cfg))
-    alpha = average(json.loads(cfg['mat']['biot_coeff']))
-    storage = phi0*compressibility('fluid_bulk_modulus')+(alpha-phi0)*compressibility('bulk_modulus_s')
+    alpha, beta_s = map(average, biot_materials(cfg))
+    storage = phi0*compressibility('fluid_bulk_modulus')+(alpha-phi0)*beta_s
     feedback = cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     if not feedback:
         storage += alpha**2/mean_stress_modulus(dim, 1/compressibility('bulk_modulus'),

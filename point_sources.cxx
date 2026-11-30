@@ -132,6 +132,7 @@ void place_point_sources(const Injection &injection, const Variables &var,
                 point_source_error(EXIT_RUNTIME_NAN, p, q, var, "has a non-finite coordinate");
         }
         for (int e = 0; e < var.nelem; ++e) {
+            if (var.mat && !hydraulic_element(*var.mat, e)) continue;
             double weights[NODES_PER_ELEM];
             if (!compute_point_shape_weights(var, e, q, weights)) continue;
             // Shared faces can have several candidates. Element order is
@@ -142,7 +143,7 @@ void place_point_sources(const Injection &injection, const Variables &var,
         }
         if (owners.element[p] < 0)
             point_source_error(EXIT_RUNTIME_LOOKUP, p, q, var,
-                               "could not be mapped into the current mesh");
+                               "could not be mapped into a porous element of the current mesh");
     }
 }
 

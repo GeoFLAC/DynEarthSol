@@ -11,10 +11,20 @@ Generated study results are ignored by Git. Run and check them on a compute host
 For saturated poromechanics, enter the drained frame bulk modulus `K_d` in
 `mat.bulk_modulus`. Biot coupling gives the undrained bulk modulus
 `K_u = K_d + alpha^2 M`, which enters the explicit pressure-wave timestep bound.
-For a homogeneous isotropic single-mineral frame,
-`mat.derive_biot_coeff_from_bulk_moduli` gives `alpha = 1 - K_d/K_s`.
-With that relation, `K_u` can be checked against the measured undrained
-modulus using [Gassmann's equation](https://doi.org/10.5194/se-16-1227-2025).
+Set reference porosities in `ic.porosity`. A zero value denotes a nonporous
+solid. Porous elements assemble the nodal pressure equation, and facets of
+nonporous elements carry zero hydraulic flux. In mixed marker elements, the
+fluid properties are averaged over the porous constituents, and intrinsic
+permeability uses the harmonic mean including the impermeable constituents.
+If the hydrostatic reference material is nonporous, initialization uses the
+first porous material in the input list.
+For porous materials, supply either the grain
+bulk modulus in `mat.bulk_modulus_s` or the Biot coefficient in
+`mat.biot_coeff`. DES uses `alpha = 1 - K_d/K_s` to derive the other
+coefficient or check a pair. Omitting both assumes incompressible grains
+and gives `alpha = 1` and `1/M = phi/K_f`. For a homogeneous isotropic
+single-mineral frame, compare `K_u` with the measured undrained modulus
+using [Gassmann's equation](https://doi.org/10.5194/se-16-1227-2025).
 
 Build both CPU executables from the repository root, then run:
 
@@ -93,14 +103,22 @@ same input before/after and is compared at its own exact saved times.
 JSON metrics, logs, hashes and CSV histories are kept together.
 `--analyze-only` preserves original provenance.
 Use `--biot 1 --fixed-dt-seconds 0.5` in a new output directory to isolate
-the small finite-grain correction from changes in automatic timestep size.
-The alpha=1 run retains the original `K_s=37e9 Pa`.
+the effect of the incompressible-grain limit from changes in automatic
+timestep size. The alpha=1 run omits the grain modulus.
 
 Executable input validation can be checked independently in both dimensions:
 
 ```sh
 python3 tests/functional/hydromechanics/check_hydraulic_input.py ./dynearthsol2d
 python3 tests/functional/hydromechanics/check_hydraulic_input.py ./dynearthsol3d
+```
+
+The mixed-mesh regression checks fluid balance, impermeable exterior faces,
+and exact restart after remeshing. Use a new directory for each run.
+
+```sh
+python3 tests/functional/hydromechanics/check_mixed_hydraulics.py ./dynearthsol2d benchmarks/poromechanics/results/mixed-2d --ndims 2
+python3 tests/functional/hydromechanics/check_mixed_hydraulics.py ./dynearthsol3d benchmarks/poromechanics/results/mixed-3d --ndims 3
 ```
 
 Non-water reference densities have a separate full executable check, including

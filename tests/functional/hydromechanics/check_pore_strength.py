@@ -52,7 +52,7 @@ def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
                       pore_pressure_option='2', pore_pressure_value=repr(pressure), has_body_force_adjustment='false')
     cfg['mat'].update(rheology_type=rheology, bulk_modulus='[1e9]', shear_modulus='[1e9]',
                       alpha='[0]', hydraulic_perm='[0]', biot_coeff=f'[{biot}]', is_plane_strain=str(ndims == 2).lower(),
-                      fluid_bulk_modulus='[2.2e9]', bulk_modulus_s='[1e20]', fluid_visc='[1e-3]',
+                      fluid_bulk_modulus='[2.2e9]', fluid_visc='[1e-3]',
                       cohesion0='[1e5]', cohesion1='[1e5]', friction_angle0='[30]', friction_angle1='[30]',
                       dilation_angle0='[0]', dilation_angle1='[0]', max_tension='1e9',
                       direct_a='[0]', evolution_b='[0]', state_var_model='1')

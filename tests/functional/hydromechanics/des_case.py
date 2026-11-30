@@ -49,12 +49,29 @@ def initial_porosity(cfg):
     return json.loads(cfg.get('ic', 'porosity', fallback=cfg.get('mat', 'porosity', fallback='[0]')))
 
 
+def biot_materials(cfg):
+    """Biot coefficient and grain compressibility lists for the analytical comparisons."""
+    mat = cfg['mat']
+    bulk = np.array(json.loads(mat['bulk_modulus']), dtype=float)
+    if 'bulk_modulus_s' in mat:
+        grain = np.array(json.loads(mat['bulk_modulus_s']), dtype=float)
+        biot = (grain-bulk)/grain
+        if 'biot_coeff' in mat:
+            biot = np.array(json.loads(mat['biot_coeff']), dtype=float)
+        return biot, 1/grain
+    biot = np.array(json.loads(mat.get('biot_coeff', '[1]')), dtype=float)
+    return biot, (1-biot)/bulk
+
+
 def material_properties(cfg):
     """The first material's poroelastic properties from the input."""
-    values = {name: float(json.loads(cfg['mat'][key])[0])
-              for name, key in MATERIAL_KEYS.items() if name != 'porosity'}
+    mat = cfg['mat']
+    values = {name: float(json.loads(mat[key])[0]) for name, key in MATERIAL_KEYS.items()
+              if name not in ('porosity', 'biot', 'grain_bulk')}
     values['porosity'] = float(initial_porosity(cfg)[0])
-    return values
+    biot, beta_s = biot_materials(cfg)
+    ks = 1/float(beta_s[0]) if beta_s[0] else math.inf
+    return dict(values, biot=float(biot[0]), grain_bulk=ks)
 
 
 def mean_stress_modulus(dim, bulk, shear):

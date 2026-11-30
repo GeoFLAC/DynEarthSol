@@ -28,7 +28,7 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from pressure_yield_reference import PressureYield
 
 H, Q, DURATION = 2.0, 2e4, 2000.0                    # height (m), surcharge (Pa), ramp (s)
-MAT = dict(bulk=1e8, shear=6e7, biot=1.0, porosity=.3, fluid_bulk=2.2e9, grain_bulk=1e20, permeability=1e-11,
+MAT = dict(bulk=1e8, shear=6e7, biot=1.0, porosity=.3, fluid_bulk=2.2e9, permeability=1e-11,
            viscosity=1e-3, rho_solid=2650.0, rho_fluid=1000.0, cohesion=1e4, friction=20.0)
 RHO_BULK = MAT['rho_solid']*(1 - MAT['porosity']) + MAT['rho_fluid']*MAT['porosity']
 REF = PressureYield(bulk=MAT['bulk'], shear=MAT['shear'], biot=MAT['biot'], cohesion=MAT['cohesion'],
@@ -66,7 +66,7 @@ def config(ndims, h, steps, mode='pt', scaling=1e5, pt_option=None):
     m = MAT
     cfg['mat'].update(rheology_type='elasto-plastic', rho0=f"[{m['rho_solid']!r}]", bulk_modulus=f"[{m['bulk']!r}]",
                       shear_modulus=f"[{m['shear']!r}]", biot_coeff=f"[{m['biot']!r}]", porosity=f"[{m['porosity']!r}]",
-                      fluid_bulk_modulus=f"[{m['fluid_bulk']!r}]", bulk_modulus_s=f"[{m['grain_bulk']!r}]",
+                      fluid_bulk_modulus=f"[{m['fluid_bulk']!r}]",
                       hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=f"[{m['viscosity']!r}]",
                       fluid_rho0=f"[{m['rho_fluid']!r}]", fluid_alpha='[0]',
                       cohesion0=f"[{m['cohesion']!r}]", cohesion1=f"[{m['cohesion']!r}]",
