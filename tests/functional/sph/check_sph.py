@@ -3049,6 +3049,23 @@ def check_zero_surface_diffusivity(tmp, ndims):
            all(np.array_equal(off.read_field(fr, field), zero.read_field(fr, field))
                for fr in off.frames for field in ('time_sec', 'dt_sec', 'coordinate', 'connectivity')))
 
+    # Tangential motion on a flat sphere changes neither its radius nor the
+    # diffusion term. A time-limited radial condition also holds until release.
+    cfg['sim']['has_output_during_remeshing'] = 'no'
+    for name, diffusivity, bc in (('diffusing', 1e-4, {}),
+                                  ('timed', 0, {'vbc_val_z1_loading_period': '1.5e12'})):
+        cfg['control']['surface_diffusivity'] = str(diffusivity)
+        cfg['bc'].update(bc)
+        label = f'{ndims}D {name} free-slip top'
+        if not ran(label, run(tmp, name, cfg, program)):
+            continue
+        d = Dynearthsol(str(tmp / name))
+        error = off_spheres(d, d.frames[-1], radius, thickness)[0]
+        release = float(bc.get('vbc_val_z1_loading_period', 'inf'))
+        expect(label + ' keeps a flat radius before remeshing',
+               d.steps[-1] == 20 and d.time[-1] < release and error < 1e-6,
+               f'{error:.6g} m radial error')
+
 
 def check_unused_surface_diffusivity(tmp, ndims):
     what = f'{ndims}D restart with unused surface diffusivity controls'

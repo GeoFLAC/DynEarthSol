@@ -75,9 +75,8 @@ bool supported(const BC &bc, int i, bool free_normal)
 } // anonymous namespace
 
 
-// The spheres of mesh.geometry_option 1 (BOUNDZ0, BOUNDZ1) whose radial velocity is held at zero
-// for the whole run, the top only without surface processes: whatever shape they have, they keep.
-uint held_spheres(const Param &param)
+// Boundaries with a prescribed zero radial velocity at this step.
+uint held_spheres(const Param &param, double time)
 {
     if (param.mesh.geometry_option != 1) return 0;
     uint spheres = 0;
@@ -86,8 +85,7 @@ uint held_spheres(const Param &param)
     for (int k=0; k<2; ++k) {
         const SideBC &s = param.bc.side[side[k]];
         if (s.type[0] == 'v' && s.value[0] == 0 && !s.normal_follows_period &&
-            s.release_time == std::numeric_limits<double>::max() &&
-            (side[k] == iboundz0 || param.control.surface_process_option == 0))
+            time <= s.release_time)
             spheres |= flag[k];
     }
     return spheres;
@@ -1277,7 +1275,7 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
 // coordinates just stepped by vel and dt.
 void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
 {
-    const uint spheres = held_spheres(param);
+    const uint spheres = held_spheres(param, var.time);
     if (!spheres) return;
     SideConditions c;
     side_conditions(param, var, false, c);

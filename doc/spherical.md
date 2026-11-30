@@ -76,10 +76,11 @@ GPUs.
 | 3D | 0, 1 (restores the bottom sphere); 13 in a great-circle chunk (also restores its four walls) |
 
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
-moved, on an elastic or Winkler foundation, keeps the difference as volume. A top or bottom
-whose radial velocity is held at zero for the whole run (the top only without active surface
-diffusion) keeps each node's radius as the nodes slide, and one on a sphere stays on it through
-remeshes. A wall holding more than its normal velocity (code 3 pushing in, for one) takes the
+moved, on an elastic or Winkler foundation, keeps the difference as volume. While a top or bottom
+has zero prescribed radial velocity, its sliding nodes retain their radii during mechanical
+advection. Surface diffusion can then change the top radii. Remeshing preserves a held sphere
+and passes a diffusing top to MMG with its current shape.
+A wall holding more than its normal velocity (code 3 pushing in, for one) takes the
 nodes it shares with such a sphere where its velocity leads, off the sphere; an n wall moving
 along its normal takes them to another radius.
 

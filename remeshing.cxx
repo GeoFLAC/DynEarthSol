@@ -5259,7 +5259,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             const uint restored = (param.mesh.remeshing_option == 1 ||
                                    param.mesh.remeshing_option == 13) ? BOUNDZ0 : 0;
             if (restored) put_on_spheres(param, var, restored);
-            const uint held = held_spheres(param) & ~restored;
+            uint held = held_spheres(param, var.time) & ~restored;
+            if (param.control.surface_process_option != 0)
+                held &= ~BOUNDZ1;   // diffusion can change the top between remeshes
             const uint moving = held ? walls_moving_nodes(param, var) : 0;
             double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
             const double r_top =

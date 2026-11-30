@@ -338,8 +338,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   surface needs a shorter interval. The depth profile follows the current arc.
 - Adaptive surface diffusion in a 3D chunk takes shorter substeps when the
   top triangles deform and reduce the stable interval.
-- A spherical free-slip top retains its radius when surface diffusivity is
-  zero, including when resuming a run with diffusion disabled.
+- A spherical free-slip boundary retains its radius during mechanical
+  advection while its radial velocity is held at zero. Surface diffusion
+  changes the free-slip top after advection. Zero diffusivity uses the
+  inactive surface path, including on restart.
 - Restarts keep the last surface speed for adaptive timestep selection after
   remeshing.
 - Spherical GPU remeshing with option 13 finishes projecting the bottom

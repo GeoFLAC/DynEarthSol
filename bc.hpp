@@ -13,7 +13,7 @@ inline double bottom_taper(double v, double dz, double thickness)
     return (thickness > 0. && dz < thickness) ? v * dz / thickness : v;
 }
 #endif
-uint held_spheres(const Param &param);
+uint held_spheres(const Param &param, double time);
 void keep_held_radii(const Param &param, const Variables &var, array_t &coord);
 #pragma acc routine seq
 bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
