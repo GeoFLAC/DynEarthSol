@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Check exact explicit/GVS continuation across a pending remesh stage."""
+"""Check surface displacement and exact explicit/GVS continuation across remesh."""
 import argparse
 import json
 from pathlib import Path
 import sys
+
+import h5py
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
@@ -23,13 +26,56 @@ def configuration():
     return cfg
 
 
+def check_surface_displacement(before, after):
+    with h5py.File(before, 'r') as old, h5py.File(after, 'r') as new:
+        np.testing.assert_array_equal(old['steps'][()], new['steps'][()])
+        np.testing.assert_array_equal(old['time_sec'][()], new['time_sec'][()])
+        ndims = old['coord0'].shape[1]
+        original = old['displacement'][()][:, :ndims - 1]
+        top = (new['bcflag'][()].ravel() & 32) != 0  # BOUNDZ1 in constants.hpp
+        assert top.any(), after
+        updated = new['displacement'][()][top, :ndims - 1]
+        lower, upper = original.min(axis=0), original.max(axis=0)
+        # P1 interpolation and nearest-point extension preserve the old nodal bounds.
+        # Allow for cancellation in x - coord0 and the remapper's face tolerance.
+        tolerance = (128 * np.finfo(float).eps * np.abs(old['coord0'][()]).max()
+                     + 1e-9 * np.max(upper - lower))
+        assert np.all((lower - tolerance <= updated) & (updated <= upper + tolerance)), (
+            after, lower, upper, updated.min(axis=0), updated.max(axis=0))
+
+
+def check_remesh_frames(model):
+    rows = scan_frames(str(model))
+    pairs = [(a, b) for a, b in zip(rows, rows[1:]) if (a['steps'], a['time']) == (b['steps'], b['time'])]
+    assert pairs, 'No before/after remesh frames'
+    for before, after in pairs:
+        check_surface_displacement(Path(f"{model}.save.{before['frame']:06d}.vtkhdf"),
+                                   Path(f"{model}.save.{after['frame']:06d}.vtkhdf"))
+    return rows
+
+
+def check_curved_surface(exe, out, ndims):
+    # Extension and surface diffusion curve the top of the core-complex model, and
+    # remeshing at every quality check resamples it on both sides of the old surface.
+    cfg = read_config(ROOT/'examples/core-complex-mmg.cfg')
+    cfg['sim'].update(modelname='surface', max_steps='196', max_time_in_yr='1e20',
+                      output_step_interval='49', output_time_interval_in_yr='1e20',
+                      has_output_during_remeshing='yes', has_marker_output='yes')
+    cfg['mesh'].update(resolution='1000', quality_check_step_interval='10', min_quality='.95',
+                       max_boundary_distortion='1e-6', mmg_verbose='-1')
+    cfg['control']['has_moving_mesh'] = 'yes'
+    if ndims == 3:
+        cfg['mesh'].update(xlength='10000', ylength='4000', zlength='4000')
+    run = run_des(exe, out, 'input', cfg)
+    assert 'Remeshing starts' in run.stdout, out
+    check_remesh_frames(out/'surface')
+
+
 def check_continuation(exe, out, cfg):
     out.mkdir(parents=True, exist_ok=False)
     cfg['sim']['max_steps'] = '3'
     fresh = out/'fresh'; run_des(exe, fresh, 'input', cfg, timeout=90)
-    seed = Dynearthsol(str(fresh/'reset')); rows = scan_frames(seed.modelname)
-    assert any(a['steps'] == b['steps'] and a['time'] == b['time']
-               for a, b in zip(rows, rows[1:])), 'No before/after remesh frames'
+    rows = check_remesh_frames(fresh/'reset')
     def exists(path):
         return checkpoint_file(path) is not None
     checkpoint = next(r['frame'] for r in rows if r['steps']==1 and
@@ -60,6 +106,7 @@ def check_continuation(exe, out, cfg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path); parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3), help='Expected solver dimension')
     args = parser.parse_args(); exe = args.exe.resolve(); out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     matched = 0
@@ -67,9 +114,13 @@ def main():
         cfg = configuration()
         cfg['control']['use_global_velocity_scaling'] = str(method == 'gvs')
         matched += check_continuation(exe, out/f'restart-{method}', cfg)
+    with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
+        ndims = initial['coord0'].shape[1]
+    assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
+    check_curved_surface(exe, out/'curved-surface', ndims)
     (out/'summary.json').write_text(json.dumps(dict(passed=True,
-        exact_restart_payloads=matched),indent=2)+'\n')
-    print('PASS explicit/GVS remesh continuation;',matched,'exact payloads')
+        exact_restart_payloads=matched, surface_displacement_bounds=True),indent=2)+'\n')
+    print('PASS remeshed surface displacement and explicit/GVS continuation;',matched,'exact payloads')
 
 
 if __name__=='__main__': main()

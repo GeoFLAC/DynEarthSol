@@ -4953,7 +4953,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                            rs, true);
 
             // interpolating fields defined on nodes
-            barycentric_node_interpolation(var, bary, old.coord, old.connectivity, rs);
+            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, rs);
         }
 
         create_support(var);

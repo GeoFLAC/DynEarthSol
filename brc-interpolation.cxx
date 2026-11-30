@@ -337,7 +337,7 @@ void prepare_interpolation(const Variables &var,
 
 } // anonymous namespace
 
-void barycentric_node_interpolation(Variables &var,
+void barycentric_node_interpolation(const Param &param, Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
@@ -403,6 +403,21 @@ void barycentric_node_interpolation(Variables &var,
     var.refined_elem_size_n = new_refined_elem_size_n;
 
     #pragma acc wait
+
+    if (param.mesh.remeshing_option != 13) {  // Option 13 restores the top and wall profiles separately.
+        // Outside the old mesh, extend horizontal displacement from the fallback point.
+        // Keep the vertical reference so the new surface geometry sets the elevation change.
+        for (int i = 0; i < n; ++i) {
+            if (!rs.node_outside[i] || !((*var.bcflag)[i] & BOUNDZ1)) continue;
+            ConstConnAccessor conn = old_connectivity[el[i]];
+            for (int d = 0; d < NDIMS - 1; ++d) {
+                double old_x = 0;
+                for (int j = 0; j < NODES_PER_ELEM; ++j)
+                    old_x += brc[i][j] * old_coord[conn[j]][d];
+                (*new_coord0)[i][d] += (*var.coord)[i][d] - old_x;
+            }
+        }
+    }
 
     delete var.vel;
     var.vel = new_vel;
