@@ -521,6 +521,10 @@ void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Inp
     if (has_band && param.source.slip_option) {
         var.slip_eigenstrain = new tensor_t(var.nelem);
         input.read_array(*var.slip_eigenstrain, band_field);
+        const double* values = var.slip_eigenstrain->data();
+        const int count = var.slip_eigenstrain->num_elements();
+        if (count > 0 && !std::all_of(values, values + count, [](double value) { return std::isfinite(value); }))
+            die(EXIT_IO_RESTART, "Checkpoint contains nonfinite prescribed slip eigenstrain.");
     }
 }
 

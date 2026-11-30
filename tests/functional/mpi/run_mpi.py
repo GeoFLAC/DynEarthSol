@@ -222,6 +222,8 @@ def check_slip_band_frames(directory, expected):
 
 
 def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="explicit"):
+    from shutil import copyfile
+
     import h5py
     import numpy as np
 
@@ -256,6 +258,19 @@ def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="e
     resumed, _ = run(name + "-resumed", cfg, executable, ranks)
     compare_physical_hdf5(reference, resumed, 3)
     compare_physical_hdf5(reference, resumed, 3, kind="chkpt", group="/")
+    if method == "explicit":
+        invalid = work / (name + "-invalid-band")
+        invalid.mkdir()
+        for kind in ("save", "chkpt"):
+            filename = f"result.{kind}.000002.vtkhdf"
+            copyfile(reference / filename, invalid / filename)
+        with h5py.File(invalid / "result.chkpt.000002.vtkhdf", "r+") as checkpoint:
+            checkpoint["prescribed slip eigenstrain"][0, 0] = np.inf
+        cfg["sim"].update(max_steps="2", restarting_from_modelname=str(invalid / "result"))
+        rejected, _ = run(name + "-invalid-restart", cfg, executable, ranks, expected_failure=True)
+        log = (rejected / "run.log").read_text()
+        assert "[DES exit 22]" in log and "nonfinite prescribed slip eigenstrain" in log
+        assert not list(rejected.glob("*.vtkhdf"))
     return reference
 
 
