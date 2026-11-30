@@ -341,6 +341,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Prescribed slip compares elapsed time with the ramp duration to preserve
   partial increments when the absolute end time rounds down.
 - Reject nonfinite eigenstrain when resuming an active prescribed-slip ramp.
+- Normalize representable prescribed-slip eigenstrain components when the area
+  to band volume ratio exceeds the floating-point range.
 - MPI sends only the eigenstrain field when building a prescribed-slip band.
   Each rank releases its copy when the source ends.
 - A restart during an active prescribed-slip ramp rejects changed source values

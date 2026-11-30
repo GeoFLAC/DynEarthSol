@@ -29,6 +29,7 @@ SLIP_CASES = {
     "magnitude": (1, 1),
     "subfaults": (5, 1),
     "pulse-boundary": (3, 1),
+    "wide-scale": (1, 1),
 }
 SLIP_BAND_FRAMES = {
     "step": (False,) * 5,
@@ -63,6 +64,9 @@ def configure_slip(ndims, kind, work):
     year_seconds = 365.2422 * 86400
     steps, interval = SLIP_CASES[kind]
     cfg = configure(ndims, kind == "ramp", 1000, steps=steps, output_interval=interval)
+    if kind == "wide-scale":
+        cfg["mesh"].update(meshing_option="1", xlength="0.25", ylength="0.25", zlength="0.25",
+                           resolution="0.25")
     length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
     center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
     cfg["source"] = dict(slip_option="1", slip_start_time_in_yr="0",
@@ -76,7 +80,7 @@ def configure_slip(ndims, kind, work):
         cfg["control"]["fixed_dt"] = "6e6"
     if kind == "ramp":
         cfg["source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
-    if kind in ("magnitude", "subfaults", "pulse-boundary"):
+    if kind in ("magnitude", "subfaults", "pulse-boundary", "wide-scale"):
         # In the limit dt << h / c, particle motion and objective rotation are
         # negligible while the prescribed ramp still applies its full increment.
         cfg["control"].update(gravity="0", surface_process_option="0",
@@ -99,6 +103,11 @@ def configure_slip(ndims, kind, work):
         # Reconstructing the start of step 3 gives a time one ULP below step 2's end.
         cfg['control']['fixed_dt'] = repr(dt)
         cfg['source']['slip_start_time_in_yr'] = repr((dt + dt + dt - dt) / year_seconds)
+    if kind == "wide-scale":
+        cfg["control"]["fixed_dt"] = "1e-12"
+        length, width = ("1e154", "1e154") if ndims == 3 else ("1", "1e308")
+        cfg["source"].update(patch_length=length, patch_width=width, patch_slip="1e-310")
+        expected_moment = SLIP_RIGIDITY * 0.01
     if kind == "subfaults":
         table = work / f"slip-{kind}-{ndims}d.txt"
         patch_length, patch_width = width / 2, depth / 2

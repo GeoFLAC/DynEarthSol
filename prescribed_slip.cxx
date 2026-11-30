@@ -274,17 +274,31 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
         if (!std::isfinite(total_moment))
             invalid_slip_patch(p, "makes the total moment nonfinite");
 
-        double s[NDIMS];
-        for (int i=0; i<NDIMS; ++i) s[i] = slip * d[i];
-        double sn[NSTR];
-        sym_outer(s, n, sn);
-
-        // potency A sym(s (x) n) spread over the band's actual volume
+        // Potency per unit band volume multiplies the unit shear tensor.
         const double scale = area / band_volume;
         double scaled[NSTR];
+        if (std::isnormal(scale) && std::isnormal(slip)) {
+            double s[NDIMS];
+            for (int i=0; i<NDIMS; ++i) s[i] = slip * d[i];
+            sym_outer(s, n, scaled);
+            for (int i=0; i<NSTR; ++i) scaled[i] *= scale;
+        } else {
+            // Combine exponents before rounding each component. Both the
+            // area ratio and the potency density can exceed the scalar range.
+            int potency_exp, volume_exp;
+            const double potency_fraction = std::frexp(potency, &potency_exp);
+            const double volume_fraction = std::frexp(band_volume, &volume_exp);
+            const double density_fraction = potency_fraction / volume_fraction;
+            sym_outer(d, n, scaled);
+            for (int i=0; i<NSTR; ++i) {
+                int component_exp;
+                const double component = std::frexp(scaled[i], &component_exp);
+                scaled[i] = std::scalbn(component * density_fraction,
+                                        component_exp + potency_exp - volume_exp);
+            }
+        }
         double max_component = 0;
         for (int i=0; i<NSTR; ++i) {
-            scaled[i] = scale * sn[i];
             if (!std::isfinite(scaled[i]))
                 invalid_slip_patch(p, "gives nonfinite eigenstrain");
             max_component = std::max(max_component, std::abs(scaled[i]));
