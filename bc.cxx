@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -48,21 +47,14 @@ bool is_on_boundary(const uint_vec &bcflag, int node)
 
 
 namespace {
-// Code 0 on a side: no velocity component held (tractions aside).
-bool all_free(const SideBC &s)
+int held_component_count(const SideBC &s)
 {
-    for (int d=0; d<NDIMS; ++d)
-        if (s.type[d] == 'v') return false;
-    return true;
+    return std::count(s.type, s.type + NDIMS, 'v');
 }
 
-// Codes 1 and 11: the normal velocity held, the other components not.
 bool normal_only(const SideBC &s)
 {
-    if (s.type[0] != 'v') return false;
-    for (int d=1; d<NDIMS; ++d)
-        if (s.type[d] == 'v') return false;
-    return true;
+    return s.type[0] == 'v' && held_component_count(s) == 1;
 }
 
 // A sphere of mesh.geometry_option 1 (z0, z1) that holds its normal velocity only: it holds it
@@ -132,7 +124,7 @@ void convert_bc_codes(Param &p)
         const double v = bc.*side_vbc_value[i];
 
         const std::string &text = bc.vbc_text[i];
-        if (!text.empty() && std::isalpha(static_cast<unsigned char>(text[0]))) {
+        if (!text.empty()) {
             // Given by components: the values are already in the side's frame. A normal not
             // held carries the support; only a held normal value follows the period table, and
             // in 2D the depth profile and the bottom shear zone of x0 (of n0 in a sector).
@@ -390,15 +382,21 @@ void create_boundary_edges(const Param &param, const Variables &var, double_vec&
 
 
 namespace {
-// Sets v.n to target along the unit normal n, leaving the other components of v.
+// Correct the component along a unit normal, or along its horizontal part for code 11.
 #pragma acc routine seq
-void set_normal_component(ConstArrayAccessor n, ArrayAccessor v, double target)
+void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, double target, int components = NDIMS,
+                         double horizontal_scale = 1.0, double horizontal_length2 = 1.0)
 {
     double vn = 0;
-    for (int d=0; d<NDIMS; d++)
-        vn += v[d] * n[d];
-    for (int d=0; d<NDIMS; d++)
-        v[d] += (target - vn) * n[d];
+    for (int d=0; d<components; ++d) vn += v[d] * n[d];
+    if (components == NDIMS) {
+        for (int d=0; d<NDIMS; ++d)
+            v[d] += (target - vn) * n[d];
+    }
+    else {
+        for (int d=0; d<NDIMS-1; ++d)
+            v[d] += (target * horizontal_scale - vn) * n[d] / horizontal_length2;
+    }
 }
 
 // The velocity at a node of boundaries ic and ib that keeps both their normal values. Chunk walls
@@ -421,7 +419,7 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
             r[d] = n[d];
         }
         if (!add_to_basis(basis, kept, r, SAME_WALL_SIN2)) {
-            set_normal_component(n, v, prescribed_normal);
+            set_normal_velocity(n, v, prescribed_normal);
             return;
         }
         const double *a = basis[0], *b = basis[1];
@@ -456,10 +454,12 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
             bb += current[d]*current[d];
         }
         if (!(aa > 0 && bb > 0)) return; // invalid normals rejected before kernel
+        const double earlier_length = std::sqrt(aa);
+        const double current_length = std::sqrt(bb);
         double ab = 0, vn = 0;
         for (int d=0; d<NDIMS; ++d) {
-            earlier[d] /= std::sqrt(aa);
-            current[d] /= std::sqrt(bb);
+            earlier[d] /= earlier_length;
+            current[d] /= current_length;
             ab += earlier[d]*current[d];
             vn += v[d]*current[d];
         }
@@ -623,7 +623,6 @@ bool slide_to_radius(double x[NDIMS], double r2, const double basis[NDIMS][NDIMS
 }
 
 #ifndef THREED
-// The lowest elevation of the nodes, 0 if none lies below 0: where a taper starts (bottom_taper).
 double lowest_elevation(const Param &param, const Variables &var)
 {
     double zmin = 0;
@@ -633,8 +632,7 @@ double lowest_elevation(const Param &param, const Variables &var)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:zmin) async
     for (int k=0; k<var.nnode; ++k) {
         const double z = elevation(param, (*var.coord)[k]);
-        if ( z < zmin )
-            zmin = z;
+        if (z < zmin) zmin = z;
     }
     #pragma acc wait
 #ifdef USEMPI
@@ -760,17 +758,17 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
 
     for (int i=0; i<nbdrytypes; ++i) {
         const SideBC &s = bc.side[i];
+        const int held_count = held_component_count(s);
         const bool released = var.time > s.release_time;
         // A radial normal is at right angles to every wall, which passes through the centre.
         const bool radial = radial_normal(param, i);
         c.taper[i] = s.taper;
         c.held[i] = (s.type[0] == 'v') && !(radial && released);
         c.horizontal[i] = s.horizontal_normal;
-        c.full[i] = true;
-        for (int d=0; d<NDIMS; ++d)
-            if (s.type[d] != 'v') c.full[i] = false;
+        c.full[i] = (held_count == NDIMS);
         c.n_value[i] = homogeneous ? 0.0 : s.value[0];
-        c.meets[i] = (released || all_free(s) || radial) ? MEETS_FREE : !normal_only(s) ? MEETS_HELD
+        const bool holds_normal_only = c.held[i] && held_count == 1;
+        c.meets[i] = (released || held_count == 0 || radial) ? MEETS_FREE : !holds_normal_only ? MEETS_HELD
                  : s.horizontal_normal ? MEETS_HORIZONTAL_NORMAL : MEETS_NORMAL;
         // The global axes a side wall or z side holds, and every axis for an n boundary that
         // holds every component; one holding its normal keeps that instead.
@@ -828,26 +826,28 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
         if (held[ib]) held_n_sides |= 1U << ib;
 
 #ifndef THREED
-    // find max and min coordinate for BOUNDX0
-    // Side-wall extents as device reductions (a host scan would migrate coord/bcflag every step).
-    // max/min are exact, so the result is order-independent; a wall with no node gets extent 0.
+    // The wall extents scale the depth profiles, and zmin locates the base of the taper.
+    // Reduce on the device to keep the coordinates and boundary flags resident.
     const double big = std::numeric_limits<double>::max();
     double BOUNDX0_max = -big, BOUNDX0_min = big;
     double BOUNDX1_max = -big, BOUNDX1_min = big;
+    double zmin = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) \
-        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min)
+    #pragma omp parallel for default(none) shared(param, var) \
+        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
     for (int i=0; i<var.nnode; ++i) {
-        if (! is_on_boundary(*var.bcflag, i)) continue;
-        uint flag = (*var.bcflag)[i];
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double z = x[1];
+        const uint flag = (*var.bcflag)[i];
+        const double h = elevation(param, x);
+        if (h < zmin) zmin = h;
         if (flag & BOUNDX0) {
-            const double z = (*var.coord)[i][1];
             if (z > BOUNDX0_max) BOUNDX0_max = z;
             if (z < BOUNDX0_min) BOUNDX0_min = z;
         } else if (flag & BOUNDX1) {
-            const double z = (*var.coord)[i][1];
             if (z > BOUNDX1_max) BOUNDX1_max = z;
             if (z < BOUNDX1_min) BOUNDX1_min = z;
         }
@@ -855,10 +855,11 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
     #pragma acc wait
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double extents[] = {-BOUNDX0_max, BOUNDX0_min, -BOUNDX1_max, BOUNDX1_min};
-        var.mpi->minimum(extents, 4);
+        double extents[] = {-BOUNDX0_max, BOUNDX0_min, -BOUNDX1_max, BOUNDX1_min, zmin};
+        var.mpi->minimum(extents, 5);
         BOUNDX0_max=-extents[0]; BOUNDX0_min=extents[1];
         BOUNDX1_max=-extents[2]; BOUNDX1_min=extents[3];
+        zmin = extents[4];
     }
 #endif
     if (BOUNDX0_max < BOUNDX0_min) { BOUNDX0_max = 0.; BOUNDX0_min = 0.; }
@@ -877,8 +878,6 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
     }
     double thickness = c.thickness;   // not const: named in shared(), gcc 8 rejects a const there
     const bool *taper = c.taper;
-
-    double zmin = lowest_elevation(param, var);
 #endif
     bool chunk_edges = param.mesh.geometry_option == 1;   // walls meet at edges through the centre
     // the spheres that hold their normal alone, from held and full, which the record keeps
@@ -908,7 +907,7 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
                held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
                radial[0:nbdrytypes])
 #else
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(zmin) \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
                held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
                taper[0:nbdrytypes], radial[0:nbdrytypes])
@@ -945,100 +944,68 @@ void apply_conditions(const Param &param, const Variables &var, const SideCondit
         //
         // N
         //
-        for (int ib=iboundn0; ib<=iboundn3; ib++) {
-            ConstArrayAccessor n = (*var.bnormals)[ib]; // unit normal vector
-
-            if ((flag & (1 << ib)) && held[ib]) {
-                // A later n side with a free velocity adds no constraint at the node.
-                const uint earlier_sides = (1U << ib) - 1;
-                const bool single = (flag & (earlier_sides | held_n_sides)) == (1U << ib);
-                double value = n_value[ib];  // of the normal velocity
+        for (int ib=iboundn0; ib<=iboundn3; ++ib) {
+            if (!(flag & (1U << ib)) || !held[ib]) continue;
+            ConstArrayAccessor n = (*var.bnormals)[ib];
+            const bool horizontal_normal = horizontal[ib];
+            double speed = n_value[ib];
 #ifndef THREED
-                if (taper[ib]) {
-                    const double dz = elevation(param, (*var.coord)[i]) - zmin;
-                    value = bottom_taper(value, dz, thickness);
-                }
+            if (taper[ib])
+                speed = bottom_taper(speed, elevation(param, (*var.coord)[i]) - zmin, thickness);
 #endif
-                double fac = 0;
-                int axes = 0;  // the global axes held by the sides at this node
-                bool held_other = false;  // one of them holds more than its normal
-                for (int ic=iboundx0; ic<ib; ic++) {
-                    if (!(flag & (1 << ic)) || meets[ic] == MEETS_FREE) continue;
-                    axes |= held_axes[ic];
-                    held_other |= meets[ic] == MEETS_HELD;
-                }
-                if (!full[ib] && !horizontal[ib]) {  // the normal held, as code 1
-                    if (single) {
-                        set_normal_component(n, v, value);
-                    }
-                    else if (held_other) {  // the sides at this node together
-                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, value);
-                    }
-                    else {  // intersection with another boundary
-                        bool earlier = false;
-                        for (int ic=iboundx0; ic<ib; ic++) {
-                            if (flag & (1 << ic)) {
-                                earlier = true;
-                                if (meets[ic] == MEETS_FREE) {
-                                    set_normal_component(n, v, value);
-                                }
-                                else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
-                                    project_boundary_intersection(var, ic, ib, n, v, normalized, value,
-                                                                  horizontal[ic], horizontal[ib],
-                                                                  chunk_edges && ic >= iboundn0,
-                                                                  ic >= iboundn0 ? n_value[ic] : 0.);
-                                }
-                            }
-                        }
-                        // A chunk edge node whose other walls all come later sets this wall's
-                        // normal here: a later free wall leaves it, a later held one keeps it.
-                        if (chunk_edges && !earlier)
-                            set_normal_component(n, v, value);
-                    }
-                }
-                else if (!horizontal[ib]) {  // every component held, as code 3
-                    for (int d=0; d<NDIMS; d++)
-                        v[d] = value * n[d];  // v must be normal to n
-                }
-                else if (!full[ib]) {  // the horizontal normal held, as code 11
-                    fac = 1 / std::sqrt(1 - n[NDIMS-1]*n[NDIMS-1]);  // factor for horizontal normal unit vector
-                    if (single) {
-                        double vn = 0;
-                        for (int d=0; d<NDIMS-1; d++)
-                            vn += v[d] * n[d];  // normal velocity
-
-                        for (int d=0; d<NDIMS-1; d++)
-                            v[d] += (value * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
-                    }
-                    else if (held_other) {  // the sides at this node together
-                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, value / fac);
-                    }
-                    else {  // intersection with another boundary
-                        for (int ic=iboundx0; ic<ib; ic++) {
-                            if (flag & (1 << ic)) {
-                                if (meets[ic] == MEETS_FREE) {
-                                    double vn = 0;
-                                    for (int d=0; d<NDIMS-1; d++)
-                                        vn += v[d] * n[d];  // normal velocity
-
-                                    for (int d=0; d<NDIMS-1; d++)
-                                        v[d] += (value * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
-                                }
-                                else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
-                                    project_boundary_intersection(var, ic, ib, n, v, normalized, value,
-                                                                  horizontal[ic], horizontal[ib]);
-                                }
-                            }
-                        }
-                    }
-                }
-                else {  // the horizontal velocity along the horizontal normal, as code 13
-                    fac = 1 / std::sqrt(1 - n[NDIMS-1]*n[NDIMS-1]);  // factor for horizontal normal unit vector
+            const double length2 = horizontal_normal ? 1 - n[NDIMS-1]*n[NDIMS-1] : 1.0;
+            const double fac = horizontal_normal ? 1 / std::sqrt(length2) : 1.0;
+            if (full[ib]) {
+                if (horizontal_normal) {
                     for (int d=0; d<NDIMS-1; d++)
-                        v[d] = value * fac * n[d];
+                        v[d] = speed * fac * n[d];
                     v[NDIMS-1] = 0;
                 }
+                else {
+                    for (int d=0; d<NDIMS; ++d)
+                        v[d] = speed * n[d];
+                }
+                continue;
             }
+
+            const int components = horizontal_normal ? NDIMS-1 : NDIMS;
+            const double scale = horizontal_normal && normalized ? 1/fac : fac;
+            const double divisor = normalized ? length2 : 1.0;
+            // A later n side with a free velocity adds no constraint at the node.
+            const uint earlier_sides = (1U << ib) - 1;
+            if ((flag & (earlier_sides | held_n_sides)) == (1U << ib)) {
+                set_normal_velocity(n, v, speed, components, scale, divisor);
+                continue;
+            }
+
+            int axes = 0;
+            bool held_other = false;
+            for (int ic=iboundx0; ic<ib; ++ic) {
+                if (!(flag & (1U << ic)) || meets[ic] == MEETS_FREE) continue;
+                axes |= held_axes[ic];
+                held_other |= meets[ic] == MEETS_HELD;
+            }
+            if (held_other) {
+                set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v,
+                                   horizontal_normal ? speed / fac : speed);
+                continue;
+            }
+
+            bool earlier = false;
+            for (int ic=iboundx0; ic<ib; ++ic) {
+                if (!(flag & (1U << ic))) continue;
+                earlier = true;
+                if (meets[ic] == MEETS_FREE)
+                    set_normal_velocity(n, v, speed, components, scale, divisor);
+                else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL))
+                    project_boundary_intersection(var, ic, ib, n, v, normalized, speed,
+                                                  horizontal[ic], horizontal_normal,
+                                                  chunk_edges && !horizontal_normal && ic >= iboundn0,
+                                                  ic >= iboundn0 ? n_value[ic] : 0.);
+            }
+            // At a chunk edge the first wall sets its normal for the later wall to keep.
+            if (chunk_edges && !horizontal_normal && !earlier)
+                set_normal_velocity(n, v, speed);
         }
 
         //
@@ -1296,16 +1263,11 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     if (var.mpi && var.mpi->dispatch(MpiOp::VelocityBC, var, 0.0)) return;
 #endif
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     SideConditions c;
     side_conditions(param, var, homogeneous, c);
     apply_conditions(param, var, c, vel, normalized);
     if (!homogeneous && !normalized) remove_net_rotation(param, var, vel);
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
@@ -1452,7 +1414,7 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
                 for (int d=0; d<NDIMS; ++d) f[d] -= fx * x[d] / r2;
             }
         }
-        for (int j=0; j<k; ++j) set_normal_component(ConstArrayAccessor(basis[j], 1), f, 0.0);
+        for (int j=0; j<k; ++j) set_normal_velocity(ConstArrayAccessor(basis[j], 1), f, 0.0);
     }
     #pragma acc wait
 }
@@ -1460,9 +1422,7 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
 void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                       double displacement_dt)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     if (param.control.gravity == 0) return;
     //
@@ -1653,9 +1613,6 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 force[n][d] -= param.bc.elastic_foundation_constant * u * up[d];
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 namespace {
@@ -1699,9 +1656,7 @@ void side_axes(const Variables &var, int i, double axes[NDIMS][NDIMS])
 
 void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t& force)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     #pragma acc wait
 
@@ -1761,9 +1716,6 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
     }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 namespace {
@@ -2043,9 +1995,7 @@ namespace {
 
     void simple_diffusion(const Param& param, const Variables& var)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifdef THREED
         surface_diffusion_facets(param, var, false);
         diffuse_surface_facets(var, var.dt, mpi_node_end(var));
@@ -2122,9 +2072,6 @@ namespace {
                 dh[i] -= surface_transport(var.surfinfo, coord[n][1], conv);
             }
         }
-#endif
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
 #endif
     }
 
@@ -2334,9 +2281,7 @@ namespace {
 
     void get_surface_info(const Variables& var, \
         double_vec& top_base, double_vec& top_depth) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         const array_t& coord = *var.coord;
         const SurfaceInfo& surfinfo = var.surfinfo;
@@ -2356,9 +2301,6 @@ namespace {
             top_depth[i] = surfinfo.base_level - coord[top_nodes[i]][1];
             top_base[i] *= 0.5;
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     void out_basin_info(const double_vec& top_depth) {
@@ -2417,9 +2359,7 @@ namespace {
 
     void terrigenous_diffusion(const Param& param,const Variables& var, const double_vec& basin_x, const double_vec& basin_dx, const double_vec& basin_depth, \
             const int nbasin,const int option, double_vec& dh_terrig, double dt_cycle) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         const double S0 = param.control.terrig_sediment_area;
         const double C0 = param.control.terrig_sediment_diffusivity;
         const double C1 = param.control.terrig_depth_coefficient;
@@ -2456,9 +2396,6 @@ namespace {
             else if (dh_terrig[i] > basin_depth[i+1])
                 dh_terrig[i] = basin_depth[i+1]+1e-2;
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
         return;
     }
 
@@ -2510,9 +2447,7 @@ namespace {
     }
 
     void hemipelagic_deposition(const Param& param,const Variables& var) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         #pragma acc wait
 
         const array_t& coord = *var.coord;
@@ -2545,16 +2480,11 @@ namespace {
             std::cout << "\tMax hemi/pelagic sedimentation rate (km/Myr): " << std::fixed << std::setprecision(3) << \
                 max_dhi*YEAR2SEC*1e3/var.dt << std::endl;
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
     void terrigenous_deposition(const Param& param,const Variables& var) {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         #pragma acc wait // here is not ACC parallelized yet
 
         const array_t& coord = *var.coord;
@@ -2586,9 +2516,6 @@ namespace {
         if (max_depth*min_depth >= 0.) {
             if (is_report)
                 std::cout << "\tNo basin exist.\n";
-#ifdef NPROF_DETAIL
-            nvtxRangePop();
-#endif
             return;
         }
 
@@ -2659,18 +2586,13 @@ namespace {
         for (int i=0; i<ntop; i++)
             dh[i] += dh_tmp[i];
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 }
 
 
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     double half_life = 1.e2 * YEAR2SEC;
     double lambha = 0.69314718056 / half_life; // ln2
     // Top elements only, but a host loop here would drag plstrain off the device on every call.
@@ -2682,17 +2604,12 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
         const int e = (*var.top_elems)[ti];
         plstrain[e] -= plstrain[e] * lambha * var.dt;
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void correct_surface_element(const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, volume, stress, strain, strain_rate, plstrain)
@@ -2717,9 +2634,6 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
         }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 #ifndef THREED
@@ -2961,9 +2875,7 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     if (var.mpi && var.mpi->dispatch(MpiOp::Surface, var, 0.0)) return;
 #endif
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     update_surface_topography(param, var, coord, surfinfo);
 
@@ -3009,9 +2921,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     }
 #endif
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 
 
 }
@@ -3032,7 +2941,7 @@ void build_velocity_constraints(const Param& param, const Variables& var,
     // to all ranks, which then stop together with one report.
     int bad_normal = 0, bad_horizontal = 0;
     for (int ib=iboundn0; ib<=iboundn3; ++ib) {
-        if (all_free(param.bc.side[ib])) continue;
+        if (held_component_count(param.bc.side[ib]) == 0) continue;
         for (int n=0; n<nn; ++n) {
             if (!((*var.bcflag)[n] & (1U << ib))) continue;
             double norm2 = 0;

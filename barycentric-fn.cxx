@@ -7,9 +7,7 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
                                                        const double_vec &volume)
     : coeff_(connectivity.size()), nelem_(connectivity.size()), elem_dim_(NDIMS)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(coord, connectivity, volume)
@@ -33,9 +31,6 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
         compute_coeff2d(a, b, c, volume[e], coeff_[e]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
@@ -44,9 +39,7 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
                                                        const double_vec &volume)
     : coeff_(elem.size()), nelem_(elem.size()), elem_dim_(NDIMS)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(elem, coord, connectivity, volume)
@@ -71,9 +64,6 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
         compute_coeff2d(a, b, c, volume[e], coeff_[i]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -85,9 +75,7 @@ Barycentric_transformation::Barycentric_transformation(const Mesh &mesh,
       elem_dim_(mesh.geometry_option == 1 ? NDIMS : NDIMS - 1),
       radial_(mesh.geometry_option == 1)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(coord, conn_surface, area)
@@ -131,9 +119,6 @@ Barycentric_transformation::Barycentric_transformation(const Mesh &mesh,
 #endif
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 Barycentric_transformation::Barycentric_transformation(ConstArrayIndirectAccessor coord,

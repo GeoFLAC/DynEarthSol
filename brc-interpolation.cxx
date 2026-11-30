@@ -37,9 +37,7 @@ constexpr double ON_FACE = 1e-10, ON_CURVED_FACE = 1e-8;
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
                        const double_vec &source, double_vec &target, int ntarget)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)          \
@@ -55,18 +53,13 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
         }
         target[i] = result;
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
                        const array_t &source, array_t &target, int ntarget)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)          \
@@ -84,18 +77,13 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
             target[i][d] = result;
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
                        const tensor_t &source, tensor_t &target, int ntarget)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) \
@@ -112,9 +100,6 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
             target[i][d] = result;
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -127,9 +112,7 @@ void prepare_interpolation(const Param& param, const Variables &var,
                            const std::vector<char> *affected_old_node,
                            std::vector<char> *outside_nodes)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // for each new coord point, find the enclosing old element
 
 #ifdef NPROF_DETAIL
@@ -365,9 +348,6 @@ void prepare_interpolation(const Param& param, const Variables &var,
     // std::cout << '\n';
     // print(std::cout, bar);
     // std::cout << '\n';
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 } // anonymous namespace
@@ -378,9 +358,7 @@ void barycentric_node_interpolation(const Param& param, Variables &var,
                                     const conn_t &old_connectivity,
                                     RemeshScratch &rs)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     const int n = var.nnode;
 
     int_vec el(n);
@@ -450,9 +428,6 @@ void barycentric_node_interpolation(const Param& param, Variables &var,
     rs.stress_n = std::move(new_stress_n);
     rs.stressyy_n = std::move(new_stressyy_n);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 

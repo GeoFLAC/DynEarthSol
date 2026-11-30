@@ -3963,26 +3963,19 @@ void create_boundary_flags2(uint_vec &bcflag, int nseg,
 
 void create_boundary_flags(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // allocate and init to 0
     if (var.bcflag) delete var.bcflag;
     var.bcflag = new uint_vec(var.nnode);
 
     create_boundary_flags2(*var.bcflag, var.segment->size(),
                            *var.segment, *var.segflag);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void create_boundary_nodes(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     /* var.bnodes[i] contains a list of nodes on the i-th boundary.
      * (See constants.hpp for the order of boundaries.)
      */
@@ -4001,16 +3994,11 @@ void create_boundary_nodes(Variables& var)
     //     print(std::cout, var.bnodes[j]);
     //     std::cout << '\n';
     // }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void create_top_elems(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     const int top_bdry = iboundz1;
     const int_vec& top_tmp = *var.bnodes[top_bdry];
     const std::size_t ntop = top_tmp.size();
@@ -4056,9 +4044,6 @@ void create_top_elems(Variables& var)
     else
         var.top_elems = new int_vec(telems.begin(), telems.end());
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Inverse of elem_and_nodes, which the caller must have filled. Same two passes
@@ -4234,9 +4219,7 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
 
 void create_boundary_facets(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     /* var.bfacets[i] contains a list of facets (or segments in 2D)
      * on the i-th boundary. (See constants.hpp for the order of boundaries.)
      */
@@ -4327,9 +4310,6 @@ void create_boundary_facets(Variables& var)
     //     }
     //     std::cout << '\n';
     // }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -4345,9 +4325,7 @@ int_vec top_facet_ids(const Variables& var)
 
 void create_support(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // assign, not resize: pass 1 accumulates, so idx must start zeroed.
     var.support.idx_data.assign(var.nnode + 1, 0);
 
@@ -4382,18 +4360,13 @@ void create_support(Variables& var)
     }
     var.support.rebind();
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Currently unused: all three call sites are commented out, so var.neighbor /
 // var.contact / var.ctmp are written and read by nobody.
 void create_neighbor(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     var.neighbor = new conn_t(var.nelem, -1);
     var.contact = new int_pair_vec(var.nelem*4);
@@ -4483,22 +4456,14 @@ void create_neighbor(Variables& var)
     var.ncontact = ncontact;
     var.ctmp = new double_vec(ncontact);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void create_elemmarkers(const Param& param, Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     var.elemmarkers = new int_vec2D( var.nelem, int_vec(param.mat.nmat, 0) );
     var.markers_in_elem = new int_vec2D(var.nelem, int_vec(0));
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -4709,9 +4674,7 @@ template<typename T_in, typename T_out>
 void average_nodal_to_elem(T_in nodal, const conn_t &connectivity,
                                    int nelem, T_out elem, bool is_surface)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     int nnodes_per_elem = is_surface ? NODES_PER_FACET : NODES_PER_ELEM;
 
@@ -4727,9 +4690,6 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity,
             avg += nodal[conn[k]];
         elem[e] = avg / nnodes_per_elem;
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 template

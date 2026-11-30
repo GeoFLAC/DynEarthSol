@@ -140,9 +140,7 @@ void init_var(const Param& param, Variables& var)
 
 void init(const Param& param, Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::cout << "Initializing mesh and field data...\n";
 
     gwb_build(param);   // ic options 936 query the world from meshing on
@@ -220,9 +218,6 @@ void init(const Param& param, Variables& var)
 
     report_mesh_info(var, "initial");
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -827,9 +822,7 @@ void end(Variables& var) {
 
 void update_mesh(const Param& param, Variables& var)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
     update_coordinate(param, var, *var.coord);
 
@@ -862,22 +855,19 @@ void update_mesh(const Param& param, Variables& var)
         }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush("swap vectors");
-#endif
-#ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::SwapVolume, var)) {}
-    else
-#endif
     {
-        double_vec *tmp = var.volume;
-        var.volume = var.volume_old;
-        var.volume_old = tmp;
-    }
-//    var.volume->swap(*var.volume_old);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
+        PROFILE_RANGE_DETAIL("swap vectors");
+#ifdef USEMPI
+        if (var.mpi && var.mpi->dispatch(MpiOp::SwapVolume, var)) {}
+        else
 #endif
+        {
+            double_vec *tmp = var.volume;
+            var.volume = var.volume_old;
+            var.volume_old = tmp;
+        }
+    //    var.volume->swap(*var.volume_old);
+    }
 
     compute_volume(var, *var.volume);
 
@@ -897,17 +887,12 @@ void update_mesh(const Param& param, Variables& var)
 
     #pragma acc wait
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
 void isostasy_adjustment(const Param &param, Variables &var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::cout << "Adjusting isostasy for " << param.ic.isostasy_adjustment_time_in_yr << " yrs...\n";
 
     var.dt = compute_dt(param, var);
@@ -948,9 +933,6 @@ void isostasy_adjustment(const Param &param, Variables &var)
 
     }
     std::cout << "Adjusted isostasy for " << iso_steps << " steps.\n";
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -1244,8 +1226,8 @@ int main(int argc, const char* argv[])
               << " steps.\n";
 
     do {
+        PROFILE_RANGE_DETAIL("dynearthsol");
 #ifdef NPROF_DETAIL
-        nvtxRangePush("dynearthsol");
         nvtxRangePush("kernel");
 #endif
         var.steps ++;
@@ -1411,9 +1393,6 @@ int main(int argc, const char* argv[])
                 var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
 
     } while (var.steps < param.sim.max_steps &&
              (var.time <= param.sim.max_time_in_yr * YEAR2SEC || !output_allowed(param, var)));

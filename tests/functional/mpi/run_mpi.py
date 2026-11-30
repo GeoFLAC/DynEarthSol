@@ -460,6 +460,8 @@ def main():
         if ndims == 3:
             cfg["bc"].update(vbc_y0="v" + free, vbc_val_y0=f"[0{zeros}]",
                              vbc_y1="v" + free, vbc_val_y1=f"[0{zeros}]")
+        else:
+            cfg["bc"]["bottom_shear_zone_thickness"] = "4000"  # 2D x0 normal taper
         label = f"bc-table-{ndims}d"
         reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
         for ranks in (r for r in args.ranks if r > 1):

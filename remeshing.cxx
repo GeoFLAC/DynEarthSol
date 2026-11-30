@@ -816,9 +816,7 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
               const array_t &old_coord, const conn_t &old_conn,
               const segment_t &old_segment, const segflag_t &old_segflag)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     *var.coord = array_t(var.nnode);
     *var.connectivity = conn_t(var.nelem);
@@ -1206,9 +1204,6 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
 #endif
 
         // create_uniform_interpolated_mesh(param, var, old_coord, var.coord);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -3940,9 +3935,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
 #ifdef USEMPI
     if (var.mpi) var.mpi->geometry(var);
 #endif
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     /* Check the quality of the mesh, return 0 if the mesh quality (by several
      * measures) is good. Non-zero returned values indicate --
      * 1: an element has bad quality (too acute / narrow / flat).
@@ -3981,9 +3974,6 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
             for (int k = 0; k < NODES_PER_ELEM; ++k)
                 std::cout << ' ' << (*var.bcflag)[conn[k]];
             std::cout << ".\n";
-#ifdef NPROF
-            nvtxRangePop();
-#endif
             return 3;
         }
     }
@@ -4013,9 +4003,6 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
                     index = i;
                     std::cout << "    Node #" << i << " is too far from the bottom: elevation " << z
                               << " (bottom " << bottom << ", limit +-" << dist << ")\n";
-#ifdef NPROF
-                    nvtxRangePop();
-#endif
                     return 2;
                 }
             }
@@ -4041,12 +4028,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
                 }
             }
         }
-        if (index >= 0) {
-#ifdef NPROF
-            nvtxRangePop();
-#endif
-            return 2;
-        }
+        if (index >= 0) return 2;
     }
     else if (param.mesh.remeshing_option == 13) {
         index = -1;
@@ -4112,9 +4094,6 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
             if (index >= 0) break;
         }
         if (index >= 0) {
-#ifdef NPROF
-            nvtxRangePop();
-#endif
             return 2;
         }
     }
@@ -4144,14 +4123,8 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
         for (int k = 0; k < NODES_PER_ELEM; ++k)
             std::cout << ' ' << (*var.bcflag)[conn[k]];
         std::cout << ".\n";
-#ifdef NPROF
-        nvtxRangePop();
-#endif
         return 1;
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
     return 0;
 }
 
@@ -5292,9 +5265,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
 #endif
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
+
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
@@ -5658,64 +5630,61 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush("reset bounrdary condition");
-#endif
+    {
+        PROFILE_RANGE_DETAIL("reset boundary condition");
 
-    if (param.mesh.remeshing_option==1 ||
-        param.mesh.remeshing_option==13) {
-        /* Reset coord0 of the bottom nodes: onto the bottom, along the radius in a sector */
-        int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
-        const double radius = top_radius(param);
-        const bool reset_temperature = !param.bc.has_bottom_temperature;
+        if (param.mesh.remeshing_option==1 ||
+            param.mesh.remeshing_option==13) {
+            /* Reset coord0 of the bottom nodes: onto the bottom, along the radius in a sector */
+            int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+            const double radius = top_radius(param);
+            const bool reset_temperature = !param.bc.has_bottom_temperature;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(radius, reset_temperature)
+            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(radius, reset_temperature)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_temperature)
-        for (int i=0; i<nbot; ++i) {
-            int n = (*var.bnodes[iboundz0])[i];
-            if (radius == 0)
-                (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-            else
-                put_at_radius(radius - param.mesh.zlength, (*var.coord0)[n]);
-            if (reset_temperature) (*var.temperature)[n] = var.bottom_temperature;
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_temperature)
+            for (int i=0; i<nbot; ++i) {
+                int n = (*var.bnodes[iboundz0])[i];
+                if (radius == 0)
+                    (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+                else
+                    put_at_radius(radius - param.mesh.zlength, (*var.coord0)[n]);
+                if (reset_temperature) (*var.temperature)[n] = var.bottom_temperature;
+            }
+        }
+
+        // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
+        // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
+        // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
+        // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
+        // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
+        // In a 2D sector every component comes from the displacement, and coord0 then goes back onto
+        // the bottom arc along its radius, as the reset above puts it.
+        if (param.mesh.remeshing_option==13) {
+            int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
+            auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
+            uint walls = 0;
+            for (int t = 0; t < NSIDEWALL; ++t) walls |= side_wall_flag(param.mesh, t);
+            const bool sector = sector_side_walls(param.mesh);
+            const int nd = sector ? NDIMS : NDIMS-1;
+            const double bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var, nbot13, above_floor) \
+                firstprivate(walls, sector, nd, bottom_radius)
+#endif
+            for (int i=0; i<nbot13; ++i) {
+                const int n = (*var.bnodes[iboundz0])[i];
+                const uint f = (*var.bcflag)[n];
+                if (f & walls) continue;             // on a side wall: see above
+                const int m = nearest_patch_node(var, n, nd, above_floor);
+                if (m < 0) continue;
+                for (int d=0; d<nd; ++d)
+                    (*var.coord0)[n][d] =
+                        (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
+                if (sector) put_at_radius(bottom_radius, (*var.coord0)[n]);
+            }
         }
     }
-
-    // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
-    // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
-    // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
-    // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
-    // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
-    // In a 2D sector every component comes from the displacement, and coord0 then goes back onto
-    // the bottom arc along its radius, as the reset above puts it.
-    if (param.mesh.remeshing_option==13) {
-        int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
-        auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
-        uint walls = 0;
-        for (int t = 0; t < NSIDEWALL; ++t) walls |= side_wall_flag(param.mesh, t);
-        const bool sector = sector_side_walls(param.mesh);
-        const int nd = sector ? NDIMS : NDIMS-1;
-        const double bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var, nbot13, above_floor) \
-            firstprivate(walls, sector, nd, bottom_radius)
-#endif
-        for (int i=0; i<nbot13; ++i) {
-            const int n = (*var.bnodes[iboundz0])[i];
-            const uint f = (*var.bcflag)[n];
-            if (f & walls) continue;             // on a side wall: see above
-            const int m = nearest_patch_node(var, n, nd, above_floor);
-            if (m < 0) continue;
-            for (int d=0; d<nd; ++d)
-                (*var.coord0)[n][d] =
-                    (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-            if (sector) put_at_radius(bottom_radius, (*var.coord0)[n]);
-        }
-    }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are
         // outputing right after remeshing
@@ -5744,7 +5713,4 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     build_serpentinization_grid(param, var);
 
     var.nremesh += 1;
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }

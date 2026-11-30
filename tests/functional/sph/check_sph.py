@@ -3430,9 +3430,12 @@ def check_diffusion_remesh_restart(tmp, ndims):
                control={'fixed_dt': 1, 'has_thermal_diffusion': 'no'})
     if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
         return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
     with h5py.File(tmp / 'seed.chkpt.000000.vtkhdf') as f:
         top = np.unique(f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0])
-    with h5py.File(tmp / 'seed.save.000000.vtkhdf', 'r+') as f:
+    with h5py.File(save, 'r+') as f:
         x = f['coordinate'][:]
         radius = np.linalg.norm(x[top], axis=1)
         if ndims == 2:

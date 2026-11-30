@@ -80,9 +80,7 @@ int KNN::max_batch_size([[maybe_unused]] int k_neig) const
 neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
         bool is_sync_to_host, const float* d_guess_radii_sq)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     const size_t required_size = (size_t)nquery * k_neig;
 
@@ -97,9 +95,6 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
         // CPU-built queries (brc-interpolation). Keep existing H2D-copy path.
         std::vector<float3> h_queries_v(nquery);
         queries.pack_to_xyz_float(h_queries_v, nquery);
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
         return static_cast<neighbor*>(
             knn_bvh_search(
                 static_cast<KNNBVHState*>(m_bvh_state),
@@ -127,9 +122,6 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
     // but explicit wait makes the OpenACC->CUDA handoff unambiguous.
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
     return static_cast<neighbor*>(
         knn_bvh_search_prepared(
             static_cast<KNNBVHState*>(m_bvh_state),
@@ -182,9 +174,6 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
         }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
     return h_results;
 
 #endif
