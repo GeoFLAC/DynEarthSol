@@ -460,9 +460,11 @@ double slip_ramp_fraction(const Param& param, double time)
 {
     const double t0 = param.source.slip_start_time_in_yr * YEAR2SEC;
     const double duration = param.source.slip_duration_in_yr * YEAR2SEC;
-    if (time <= t0) return 0;
-    if (time >= t0 + duration) return 1;
-    return (time - t0) / duration;
+    const double elapsed = time - t0;
+    if (elapsed <= 0) return 0;
+    // The absolute end time can round down by a significant part of a short ramp.
+    if (elapsed >= duration) return 1;
+    return elapsed / duration;
 }
 
 

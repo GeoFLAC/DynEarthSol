@@ -338,6 +338,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   of 8.7e-5 ([#169]).
 - Prescribed slip computes each increment from the actual step endpoints so
   a pulse at a floating-point step boundary is applied once.
+- Prescribed slip compares elapsed time with the ramp duration to preserve
+  partial increments when the absolute end time rounds down.
 - MPI sends only the eigenstrain field when building a prescribed-slip band.
   Each rank releases its copy when the source ends.
 - A restart during an active prescribed-slip ramp rejects changed source values

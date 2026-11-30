@@ -221,6 +221,44 @@ def check_slip_band_frames(directory, expected):
                 raise RuntimeError(f"Unexpected slip band state in {directory.name}, frame {frame}")
 
 
+def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="explicit"):
+    import h5py
+    import numpy as np
+
+    year = 365.2422 * 86400
+    time = 1e14
+    dt = float(np.spacing(time))
+    name = f"slip-ramp-clock-{ndims}d-{method}-" + ("serial" if ranks is None else f"mpi{ranks}")
+    cfg, _ = configure_slip(ndims, "pulse-boundary", work)
+    cfg["control"].update(has_PT="yes" if method == "pt" else "no", PT_option="1",
+                          has_thermal_diffusion="no", has_hydraulic_diffusion="no", fixed_dt=repr(time))
+    cfg["sim"].update(max_steps="1", has_initial_checkpoint="yes")
+    cfg["source"].update(slip_start_time_in_yr=repr(time / year), slip_duration_in_yr=repr(1.25 * dt / year))
+    seed, _ = run(name + "-seed", cfg, executable, ranks)
+    with h5py.File(seed / "result.save.000001.vtkhdf") as saved:
+        assert saved["time_sec"][0] == time
+        initial = saved["strain"][()] - saved["stress"][()] / (2 * SLIP_RIGIDITY)
+    cfg["control"]["fixed_dt"] = repr(dt)
+    cfg["sim"].update(max_steps="3", is_restarting="yes", restarting_from_frame="1",
+                      restarting_from_modelname=str(seed / "result"))
+    reference, _ = run(name, cfg, executable, ranks)
+    with h5py.File(reference / "result.chkpt.000002.vtkhdf") as checkpoint:
+        assert int(checkpoint["prescribed slip source size"][0]) > 0
+        band = checkpoint["prescribed slip eigenstrain"][()]
+    for step, fraction in ((2, 0.8), (3, 1)):
+        with h5py.File(reference / f"result.save.{step:06d}.vtkhdf") as saved:
+            assert saved["time_sec"][0] == time + (step - 1) * dt
+            applied = saved["strain"][()] - saved["stress"][()] / (2 * SLIP_RIGIDITY) - initial
+        applied[:, :ndims] -= applied[:, :ndims].mean(axis=1, keepdims=True)
+        np.testing.assert_allclose(np.vdot(applied, band) / np.vdot(band, band), fraction,
+                                   rtol=2e-6, atol=1e-12)
+    cfg["sim"].update(restarting_from_frame="2", restarting_from_modelname=str(reference / "result"))
+    resumed, _ = run(name + "-resumed", cfg, executable, ranks)
+    compare_physical_hdf5(reference, resumed, 3)
+    compare_physical_hdf5(reference, resumed, 3, kind="chkpt", group="/")
+    return reference
+
+
 def metrics(log, elapsed):
     data = {"wall_with_launcher_s": elapsed}
     # The simulation timer excludes MPI initialization and launcher startup.
@@ -455,6 +493,26 @@ def main():
                         raise RuntimeError(f"{name}: {difference} restart did not report a source mismatch")
                 print(f"{name}: equivalent source restarts exactly; changed and disabled sources are rejected",
                       flush=True)
+
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        serial = executables["serial" if ndims == 2 else "serial3d"]
+        mpi = executables["mpi" if ndims == 2 else "mpi3d"]
+        for method in ("explicit", "pt"):
+            name = f"slip-ramp-clock-{ndims}d-{method}"
+            reference = check_slip_ramp_clock(ndims, work, run, serial, method=method)
+            current = check_slip_ramp_clock(ndims, work, run, mpi, 2, method=method)
+            if method == "pt":
+                from run_pt_mpi import compare_outputs
+
+                comparison = compare_outputs(reference, current, rtol=1e-8, atol=1e-12)
+            else:
+                for frame in (2, 3):
+                    compare_physical_hdf5(reference, current, frame)
+                    compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+                comparison = dict(bit_exact=True)
+            results["checks"].append(dict(case=name, ranks=2, **comparison))
+            verdict = "bit-exact" if comparison["bit_exact"] else "within PT tolerance"
+            print(f"{name}: partial and final slip, restart bit-exact, MPI fields {verdict}", flush=True)
 
     # Surface option 1 runs on the ranks between mesh checks, so the 3D checkpoints written
     # between them hold surface accumulators collected from the ranks.
