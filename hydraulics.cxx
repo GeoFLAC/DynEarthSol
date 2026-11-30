@@ -718,12 +718,12 @@ void update_pore_pressure(const Param &param, const Variables &var,
     if (steps > 1) {
         const int nelem = mpi_element_end(var), nnode = mpi_node_end(var);
         coefficients.reset(new PressureElement[nelem]);
-        PressureElement *const prepared = coefficients.get();
+        PressureElement *prepared = coefficients.get();
         const bool mean_stress = hydraulic_mean_stress_source(param);
         const bool fixed_stress_strain = fixed_stress_strain_source(param);
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param,var,stress,old_stress,work,prepared) \
-            firstprivate(nelem,mean_stress,fixed_stress_strain)
+        #pragma omp parallel for default(none) shared(param,var,stress,old_stress,work) \
+            firstprivate(prepared,nelem,mean_stress,fixed_stress_strain)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) \
             firstprivate(nelem,mean_stress,fixed_stress_strain) async
@@ -731,9 +731,9 @@ void update_pore_pressure(const Param &param, const Variables &var,
             pressure_element(param, var, e, stress, old_stress, work[e],
                              mean_stress, fixed_stress_strain, prepared[e]);
         boundary_side.resize(nnode);
-        int *const side = boundary_side.data();
+        int *side = boundary_side.data();
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var,side) firstprivate(nnode)
+        #pragma omp parallel for default(none) shared(var) firstprivate(side,nnode)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(side) firstprivate(nnode) async
         for (int n = 0; n < nnode; ++n) side[n] = pressure_boundary(n, var);
