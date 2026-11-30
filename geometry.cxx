@@ -1739,15 +1739,19 @@ double compute_dt(const Param& param, Variables& var,
             dt_diffusion = std::min(dt_diffusion,
                                     0.5 * minh * minh / var.mat->therm_diff_max);
         
-        const double diffusivity = param.control.has_hydraulic_diffusion
-            ? hydraulic_diffusivity(param, *var.mat, e) : 0;
+        const bool hydraulic = param.control.has_hydraulic_diffusion;
+        const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e) : 0;
+        const double diffusivity = hydraulic
+            ? hydraulic_mobility(*var.mat, e) / hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
         hydro_diffusivity = std::max(hydro_diffusivity, diffusivity);
         minl = std::min(minl, minh);
+        const double dry_density = var.mat->rho(e);
+        const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
 
         if (hydraulic_strain_form(param)) {
             const double alpha = var.mat->alpha_biot(e);
             const double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e) +
-                alpha*alpha / hydraulic_inverse_biot_modulus(*var.mat, e);
+                alpha*alpha / inverse_biot;
             if (!param.control.is_quasi_static) {
                 const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));
@@ -1757,8 +1761,7 @@ double compute_dt(const Param& param, Variables& var,
                 hydro_wave_length = std::min(hydro_wave_length,
                     minh*std::sqrt(var.mat->bulkm(e)/modulus)/5);
                 if (param.control.use_global_velocity_scaling) {
-                    const double density_floor = var.mat->rho(e)*var.mat->bulkm(e) /
-                        mass_scaling_modulus(param, *var.mat, e);
+                    const double density_floor = dry_density*var.mat->bulkm(e) / inertial_modulus;
                     hydro_wave_floor = std::min(hydro_wave_floor,
                         minh*std::sqrt(density_floor/modulus)/5);
                 }
@@ -1768,9 +1771,7 @@ double compute_dt(const Param& param, Variables& var,
         // Find global min delta t to meet CFL condition
         global_dt_min = std::min(
             global_dt_min,
-            minh / std::sqrt(
-                mass_scaling_modulus(param, *var.mat, e) /
-                var.mat->rho(e)) / 5.0);
+            minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
     #pragma acc wait
@@ -1873,39 +1874,37 @@ double compute_dt(const Param& param, Variables& var,
 
 void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
-                  double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass, elem_cache &tmp_result)
+                  double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
+                  elem_cache &tmp_result, bool rebuild_hydraulics)
 
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Mass, var, max_vbc_val)) return;
+    const MpiOp op = rebuild_hydraulics ? MpiOp::Mass : MpiOp::MassFixedHydraulics;
+    if (var.mpi && var.mpi->dispatch(op, var, max_vbc_val)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // volume_n is (node-averaged volume * NODES_PER_ELEM)
-    // volume_n.assign(volume_n.size(), 0);
-    // mass.assign(mass.size(), 0);
-    // tmass.assign(tmass.size(), 0);
-
     const double pseudo_speed = max_vbc_val * param.control.inertial_scaling; // for non-ATP using max velocity on boundary
     const double pseudo_speed_ATP = var.max_global_vel_mag * param.control.inertial_scaling; // for ATP using global max velocity
 
-    var.mat->hydro_step_limit = 0;
-    constexpr int hydraulic_check_slot = 5; // Only the first five slots are exchanged.
+    const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
+    if (hydraulic) var.mat->hydro_step_limit = 0;
+    constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             ElemCacheAccessor tr = tmp_result[e];
             double rho;
@@ -1922,27 +1921,27 @@ void compute_mass(const Param &param, const Variables &var,
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
-            double tm = (*var.mat).rho(e) * (*var.mat).cp(e) * (*var.volume)[e] / NODES_PER_ELEM;
-            const double storage = hydraulic_storage(param, *var.mat, e);
-            if (param.control.has_hydraulic_diffusion) {
+            const double tm = param.control.has_thermal_diffusion
+                ? var.mat->rho(e) * var.mat->cp(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
+            if (hydraulic) {
+                const double storage = hydraulic_storage(param, *var.mat, e);
                 const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
+                tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
                 tr[hydraulic_check_slot] = !std::isfinite(diffusivity) || diffusivity < 0;
             }
-            double hm = storage * (*var.volume)[e] / NODES_PER_ELEM;
             double ym = 9 * (*var.mat).bulkm(e) * (*var.mat).shearm(e) / (3 * (*var.mat).bulkm(e) + (*var.mat).shearm(e)) / NODES_PER_ELEM; // Young's modulus
 
             tr[0] = (*var.volume)[e];
             tr[1] = m;
-            tr[2] = param.control.has_thermal_diffusion ? tm : 0.0;
-            tr[3] = hm; // check
-            tr[4] = ym; 
+            tr[2] = tm;
+            tr[3] = ym;
         }
 
 #if !defined(ACC) && defined(USEMPI)
         #pragma omp master
 #endif
         {
-            mpi_begin_gather(var,tmp_result,hydraulic_check_slot);
+            mpi_begin_gather(var,tmp_result,hydraulic ? hydraulic_check_slot : hydraulic_mass_slot);
         }
 #if !defined(ACC) && defined(USEMPI)
         #pragma omp barrier
@@ -1962,13 +1961,13 @@ void compute_mass(const Param &param, const Variables &var,
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows,hydraulic)
             for(int row=0;row<rows.count;++row) {
                 const int n=rows.ids?rows.ids[row]:row;
                 volume_n[n]=0;
                 mass[n]=0;
                 tmass[n]=0;
-                hmass[n]=0;
+                if (hydraulic) hmass[n]=0;
                 ymass[n]=0;
         
                 const int npatch = var.support.size(n);
@@ -1979,14 +1978,14 @@ void compute_mass(const Param &param, const Variables &var,
                     mass[n] += tr[1];
                     if (param.control.has_thermal_diffusion)
                         tmass[n] += tr[2];
-                    hmass[n] += tr[3];
-                    ymass[n] += tr[4];
+                    if (hydraulic) hmass[n] += tr[hydraulic_mass_slot];
+                    ymass[n] += tr[3];
                 }
             }
         }
     }
 
-    if (param.control.has_hydraulic_diffusion) {
+    if (hydraulic) {
         int invalid_hydraulics = 0;
 #ifndef ACC
         #pragma omp parallel for default(none) shared(tmp_result) firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
@@ -2235,23 +2234,23 @@ static Real dot(const Point &a, const Point &b)
     return value;
 }
 
-static bool solve(Real a[NDIMS][NDIMS+1], Point &result)
+template<int columns>
+static bool eliminate(Real (&a)[NDIMS][columns])
 {
     for (int d = 0; d < NDIMS; ++d) {
         int pivot = d;
         for (int k = d+1; k < NDIMS; ++k)
             if (std::fabs(a[k][d]) > std::fabs(a[pivot][d])) pivot = k;
         if (std::fabs(a[pivot][d]) < 16*std::numeric_limits<Real>::epsilon()) return false;
-        for (int k = d; k <= NDIMS; ++k) std::swap(a[pivot][k], a[d][k]);
+        for (int k = d; k < columns; ++k) std::swap(a[pivot][k], a[d][k]);
         const Real scale = a[d][d];
-        for (int k = d; k <= NDIMS; ++k) a[d][k] /= scale;
+        for (int k = d; k < columns; ++k) a[d][k] /= scale;
         for (int j = 0; j < NDIMS; ++j)
             if (j != d) {
                 const Real ratio = a[j][d];
-                for (int k = d; k <= NDIMS; ++k) a[j][k] -= ratio*a[d][k];
+                for (int k = d; k < columns; ++k) a[j][k] -= ratio*a[d][k];
             }
     }
-    for (int d = 0; d < NDIMS; ++d) result[d] = a[d][NDIMS];
     return true;
 }
 
@@ -2259,17 +2258,18 @@ struct Shape {
     Real coefficient[N][N] = {};
     bool build(const Simplex &x)
     {
-        for (int j = 1; j < N; ++j) {
-            Real a[NDIMS][NDIMS+1];
-            for (int k = 0; k < NDIMS; ++k) {
-                for (int d = 0; d < NDIMS; ++d) a[k][d] = x[k+1][d]-x[0][d];
-                a[k][NDIMS] = k+1 == j;
-            }
-            Point gradient;
-            if (!solve(a, gradient)) return false;
+        Real a[NDIMS][2*NDIMS];
+        for (int k = 0; k < NDIMS; ++k)
             for (int d = 0; d < NDIMS; ++d) {
-                coefficient[j][d+1] = gradient[d];
-                coefficient[j][0] -= gradient[d]*x[0][d];
+                a[k][d] = x[k+1][d]-x[0][d];
+                a[k][NDIMS+d] = k == d;
+            }
+        if (!eliminate(a)) return false;
+        for (int j = 1; j < N; ++j) {
+            for (int d = 0; d < NDIMS; ++d) {
+                const Real gradient = a[d][NDIMS+j-1];
+                coefficient[j][d+1] = gradient;
+                coefficient[j][0] -= gradient*x[0][d];
             }
         }
         coefficient[0][0] = 1;
@@ -2400,13 +2400,16 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
             for (int d = 0; d < NDIMS; ++d) u[d] /= length;
             for (int d = 0; d < NDIMS; ++d)
                 v[d] = normal[(d+1)%NDIMS]*u[(d+2)%NDIMS]-normal[(d+2)%NDIMS]*u[(d+1)%NDIMS];
-            auto angle = [&](const Point &point) {
+            std::pair<Real, Point> ordered[MAX_VERTEX];
+            for (int k = 0; k < cap.count; ++k) {
+                const Point &point = cap.vertex[k];
                 Point delta;
                 for (int d = 0; d < NDIMS; ++d) delta[d] = point[d]-center[d];
-                return std::atan2(dot(v,delta),dot(u,delta));
-            };
-            std::sort(cap.vertex,cap.vertex+cap.count,
-                      [&](const Point &a,const Point &b) { return angle(a)<angle(b); });
+                ordered[k] = {std::atan2(dot(v,delta),dot(u,delta)), point};
+            }
+            std::sort(ordered,ordered+cap.count,
+                      [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (int k = 0; k < cap.count; ++k) cap.vertex[k] = ordered[k].second;
             if (next.count == 2*N)
                 die(EXIT_INTERNAL_ASSERT,"Simplex clip exceeds its face bound.");
             next.face[next.count++] = cap;
@@ -2500,7 +2503,8 @@ static SimplexOverlap intersect(const Simplex &source, const Simplex &target)
             for (int d = 0; d < NDIMS; ++d) a[k][d]=normal[planes[k]][d];
             a[k][NDIMS]=-constant[planes[k]];
         }
-        if (!solve(a,x)) return;
+        if (!eliminate(a)) return;
+        for (int d = 0; d < NDIMS; ++d) x[d] = a[d][NDIMS];
         for (int p = 0; p < 2*N; ++p) if (constant[p]+dot(normal[p],x) < -eps) return;
         for (int k = 0; k < count; ++k) {
             Real distance2=0;
@@ -2522,11 +2526,12 @@ static SimplexOverlap intersect(const Simplex &source, const Simplex &target)
     Real scale_volume=1;
     for (int d = 0; d < NDIMS; ++d) scale_volume*=scale;
     int order[MAX_VERTEX];
-    for (int k = 0; k < count; ++k) order[k]=k;
-    std::sort(order,order+count,[&](int a,int b) {
-        return std::atan2(vertices[a][1]-center[1],vertices[a][0]-center[0]) <
-               std::atan2(vertices[b][1]-center[1],vertices[b][0]-center[0]);
-    });
+    Real angle[MAX_VERTEX];
+    for (int k = 0; k < count; ++k) {
+        order[k] = k;
+        angle[k] = std::atan2(vertices[k][1]-center[1],vertices[k][0]-center[0]);
+    }
+    std::sort(order,order+count,[&](int a,int b) { return angle[a] < angle[b]; });
     for (int k = 0; k < count; ++k) {
         const Simplex piece={center,vertices[order[k]],vertices[order[(k+1)%count]]};
         integrate(piece,old_shape,current_shape,scale_volume,result);

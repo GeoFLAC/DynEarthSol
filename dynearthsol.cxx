@@ -877,12 +877,13 @@ void update_mesh(const Param& param, Variables& var)
 
     compute_volume(var, *var.volume);
 
-    // surface_processes() above can move elemmarkers via correct_surface_marker().
-    // An attached MPI backend refreshes caches during state redistribution.
+    // Surface marker maintenance can change the element composition.
+    if (var.steps != 0 && var.steps % param.mesh.quality_check_step_interval == 0) {
 #ifdef USEMPI
-    if (!var.mpi || !var.mpi->distributed())
+        if (!var.mpi || !var.mpi->distributed())
 #endif
-        var.mat->refresh_elem_cache();
+            var.mat->refresh_elem_cache();
+    }
 
     if (param.control.use_global_velocity_scaling) {
         var.dt = compute_dt(param, var);
@@ -1243,15 +1244,10 @@ int main(int argc, const char* argv[])
 #endif
         var.steps ++;
         var.time += var.dt;
-        // Pick up what the previous step's phase changes and remeshing moved.
-#ifdef USEMPI
-        if (!var.mpi || !var.mpi->distributed())
-#endif
-            var.mat->refresh_elem_cache();
         if (param.control.has_thermal_diffusion)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
 
-        if (param.control.has_hydraulic_diffusion)
+        if (param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
 
         if (param.control.has_PT) {
@@ -1303,17 +1299,18 @@ int main(int argc, const char* argv[])
         // Objective rotation still belongs to the current physical step, even
         // if the update below selects var.dt for the next step.
         const double rotation_dt = var.dt;
+        const bool update_inertia = param.control.use_global_velocity_scaling ||
+            (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
         if (param.control.has_moving_mesh)
             update_mesh(param, var);
-        else if (param.control.rsf_dtheta_max > 0.0 ||
-                 param.control.use_global_velocity_scaling) {
+        else if (update_inertia) {
             // A fixed mesh still needs the accepted velocity's GVS mass and
             // timestep together; changing only dt leaves stale inertia.
             var.dt = compute_dt(param, var);
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
                          *var.mass, *var.tmass, *var.hmass, *var.ymass,
-                         *var.tmp_result);
+                         *var.tmp_result, phase_change_step);
         }
         else if (phase_change_step) {
             // A fixed mesh has no update_mesh() to rebuild them.
@@ -1346,7 +1343,7 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
-        if (slow_step)
+        if (slow_step && !update_inertia)
             var.dt = compute_dt(param, var);
 
         #pragma acc wait

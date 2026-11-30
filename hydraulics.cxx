@@ -72,7 +72,8 @@ double period_mean(const double_vec &t, const double_vec &r, double t0, double t
     };
     double sum = part(std::min(a, t[0]), t[0], r[0], 0.0) +
                  part(t[n-1], std::max(b, t[n-1]), r[n-1], 0.0);
-    for (int i = 0; i + 1 < n; ++i)
+    int i = std::max(0, int(std::upper_bound(t.begin(), t.end(), a) - t.begin()) - 1);
+    for (; i + 1 < n && t[i] < b; ++i)
         if (t[i+1] > t[i])
             sum += part(t[i], t[i+1], r[i], (r[i+1] - r[i]) / (t[i+1] - t[i]));
     return sum / (b - a);
@@ -112,13 +113,6 @@ bool same_prescribed_pressure(const BC &bc, int i, int j)
 }
 
 // Fixed-stress lag L = alpha^2*compliance, in 1/Pa.
-#pragma acc routine seq
-inline double hydraulic_fixed_stress_lag(const MatProps &mat, int e)
-{
-    const double alpha = mat.alpha_biot(e);
-    return alpha*alpha*hydraulic_mean_stress_compliance(mat,e);
-}
-
 // Mean p - p_old of the previous physical step, after the nodal residual slots.
 const int pressure_d_slot = NODES_PER_ELEM;
 
@@ -451,10 +445,12 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
         }
         return;
     }
-    for (int n = 0; n < var.nnode; ++n)
-        if (prescribed_pressure(var, pressure_boundary(n, var), boundary_value, ppressure[n]))
-            dppressure[n] = 0;
-    if (param.control.gravity == 0) return;
+    if (param.control.gravity == 0) {
+        for (int n = 0; n < var.nnode; ++n)
+            if (prescribed_pressure(var, pressure_boundary(n, var), boundary_value, ppressure[n]))
+                dppressure[n] = 0;
+        return;
+    }
 
     // Hydrostatic condition for pressure calculation
     const double rho_fluid = param.mat.fluid_rho0[param.mat.mattype_ref];
@@ -470,7 +466,10 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
         double z = coord[NDIMS - 1];
 
         const int side = pressure_boundary(i, var);
-        if (side >= 0 && var.hbc_types[side] == 2) continue;
+        if (prescribed_pressure(var, side, boundary_value, ppressure[i])) {
+            dppressure[i] = 0;
+            continue;
+        }
         // Pressure is compression-positive; z increases upward.
         ppressure[i] = -rho_fluid * gravity * z;
 
@@ -501,55 +500,77 @@ void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& 
 }
 
 
-static void pressure_step(const Param &param, const Variables &var,
-                          double_vec &ppressure, double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result, tensor_t& stress, double_vec& old_mean_stress, double dt, double time)
+struct PressureElement {
+    double grad[NDIMS][NODES_PER_ELEM];
+    double mobility_volume, weight, source;
+};
+
+// Coefficients held fixed while pressure advances over one mechanical step.
+#pragma acc routine seq
+static void pressure_element(const Param &param, const Variables &var, int e,
+                             const tensor_t &stress, const double_vec &old_mean_stress,
+                             ConstElemCacheAccessor tr, bool mean_stress, bool fixed_stress_strain,
+                             PressureElement &coef)
+{
+    const double volume = (*var.volume)[e];
+    const double alpha = var.mat->alpha_biot(e);
+    coef.mobility_volume = hydraulic_mobility(*var.mat, e) * volume;
+    coef.weight = var.mat->rho_fluid_reference(e) * param.control.gravity;
+    coef.source = 0;
+    if (mean_stress) {
+        const double change = trace(stress[e])/NDIMS - old_mean_stress[e];
+        const double compliance = hydraulic_mean_stress_compliance(*var.mat, e);
+        coef.source = alpha * change * compliance * volume / NODES_PER_ELEM / var.dt;
+    } else if (param.control.has_poroelastic_pressure_feedback) {
+        // Match the volume rate used by the anti-locking constitutive update.
+        coef.source = alpha * (*var.edvoldt)[e] * volume / NODES_PER_ELEM;
+    }
+    if (fixed_stress_strain)
+        coef.source -= hydraulic_fixed_stress_lag(*var.mat, e) * tr[pressure_d_slot] * volume /
+                       (NODES_PER_ELEM * var.dt);
+    get_shape_gradients(var, e, coef.grad);
+}
+
+struct FluxFacet {
+    int side, element, facet;
+    double area;
+};
+
+static void pressure_step(const Param &param, const Variables &var, double_vec &ppressure,
+                          double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result,
+                          const tensor_t &stress, const double_vec &old_mean_stress, double dt, double time,
+                          const PressureElement *prepared, const int *sides,
+                          const std::vector<FluxFacet> &facets)
 {
     PROFILE_RANGE(__FUNCTION__);
 
     double source = 0;
     const bool fixed_stress_strain = fixed_stress_strain_source(param);
-    const bool strain_source = hydraulic_strain_form(param) || fixed_stress_strain;
+    const bool mean_stress = hydraulic_mean_stress_source(param);
     const int mpi_ee = mpi_element_end(var), mpi_ne = mpi_node_end(var);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, ppressure, tmp_result, stress, old_mean_stress, param) \
-        firstprivate(dt, fixed_stress_strain, strain_source, mpi_ee) reduction(+:source)
+        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared) reduction(+:source)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt, fixed_stress_strain, strain_source, mpi_ee) reduction(+:source) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) \
+        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee) reduction(+:source) async
     for (int e = 0; e < mpi_ee; e++) {
         ElemCacheAccessor tr = tmp_result[e];
-        const double alpha_b = var.mat->alpha_biot(e);
-
-        // Darcy mobility k/mu in pressure form, well-defined when gravity is zero;
-        // it is algebraically equivalent to the head form
-        //   (k * gamma_w / mu) * grad(p / gamma_w + z).
-        const double kv_pressure = hydraulic_mobility(*var.mat, e) * (*var.volume)[e];
-
-        // volume term (poroelastic effect)
-        double pe = 0;
-        if (param.control.has_poroelastic_pressure_feedback && strain_source)
-            // Match the volumetric rate used by the anti-locking constitutive update.
-            pe = alpha_b * (*var.edvoldt)[e] * (*var.volume)[e] / NODES_PER_ELEM;
-        else if (param.control.has_poroelastic_pressure_feedback) {
-            const double mean_stress_change = trace(stress[e])/NDIMS - old_mean_stress[e];
-            const double bulk_comp = hydraulic_mean_stress_compliance(*var.mat, e);
-            pe = alpha_b * mean_stress_change * bulk_comp * (*var.volume)[e] / NODES_PER_ELEM / var.dt;
-        }
-        if (fixed_stress_strain) {
-            // Carry the previous pressure increment in the fixed-stress buffer.
-            pe -= hydraulic_fixed_stress_lag(*var.mat, e) * tr[pressure_d_slot] * (*var.volume)[e] /
-                  (NODES_PER_ELEM * var.dt);
-        }
+        PressureElement local;
+        if (!prepared)
+            pressure_element(param, var, e, stress, old_mean_stress,
+                             tmp_result[e], mean_stress, fixed_stress_strain, local);
+        const PressureElement &coef = prepared ? prepared[e] : local;
+        const double pe = coef.source;
         source += pe * NODES_PER_ELEM * dt;
-        double grad[NDIMS][NODES_PER_ELEM];
-        get_shape_gradients(var, e, grad);
         // One potential gradient and flux per element, shared by its nodes.
         double drive[NDIMS], flux[NDIMS];
-        hydraulic_drive(param, var, ppressure, e, grad, drive);
-        for (int d = 0; d < NDIMS; ++d) flux[d] = kv_pressure * drive[d];
+        hydraulic_drive(var, ppressure, e, coef.grad, coef.weight, drive);
+        for (int d = 0; d < NDIMS; ++d) flux[d] = coef.mobility_volume * drive[d];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             tr[i] = pe;
-            for (int d = 0; d < NDIMS; ++d) tr[i] += grad[d][i] * flux[d];
+            for (int d = 0; d < NDIMS; ++d) tr[i] += coef.grad[d][i] * flux[d];
         }
     }
 
@@ -561,29 +582,37 @@ static void pressure_step(const Param &param, const Variables &var,
     // Use the same signed supply rate for both source types over the substep.
     const bool has_wells = param.bc.num_wells > 0;
     const bool has_points = param.injection.enabled;
+    PointSourceBalance point_balance;
     if (has_points)
-        assemble_point_sources(param.injection,var.fluid_points,var,time-dt,time,*var.fluid_point_source);
+        assemble_point_sources(param.injection,var.fluid_points,var,time-dt,time,
+                               *var.fluid_point_source,&point_balance);
     const double well_ratio = well_period_mean(param.bc, time - dt, time);
     double boundary_value[nbdrytypes_hydro] = {};
     hydraulic_boundary_values(param.bc, var, time - dt, time, boundary_value);
     #pragma acc wait
     double prescribed_flux = 0;
-    flux_facets(var,[&](int side, int e, int f, double area) {
+    auto add_flux = [&](int side, int e, int f, double area) {
         const double q = boundary_value[side] * area;
         if (e < mpi_ee) prescribed_flux += q * dt;
         for (int k = 0; k < NODES_PER_FACET; ++k)
             tmp_result[e][NODE_OF_FACET[f][k]] += q / NODES_PER_FACET;
-    });
+    };
+    if (prepared) {
+        for (const FluxFacet &face : facets)
+            add_flux(face.side, face.element, face.facet, face.area);
+    } else {
+        flux_facets(var, add_flux);
+    }
     double stored = 0, wells = 0, boundary = -prescribed_flux;
     int bad_point_storage = 0;
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, tdot, ppressure, dppressure, tmp_result) \
-        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, mpi_ne) \
+        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, mpi_ne, sides) \
         reduction(+:stored, wells, boundary) reduction(|:bad_point_storage)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value[0:nbdrytypes_hydro]) \
-        reduction(+:stored, wells, boundary) reduction(|:bad_point_storage) firstprivate(has_points, mpi_ne)
+        reduction(+:stored, wells, boundary) reduction(|:bad_point_storage) firstprivate(has_points, mpi_ne) deviceptr(sides)
     for (int n = 0; n < mpi_ne; n++) {
         tdot[n] = 0.0;
         {
@@ -600,7 +629,7 @@ static void pressure_step(const Param &param, const Variables &var,
 
         const double p0 = ppressure[n], mass = (*var.hmass)[n];
         bad_point_storage |= point_rate != 0 && !(mass > 0 && std::isfinite(mass));
-        const int side = pressure_boundary(n, var);
+        const int side = sides ? sides[n] : pressure_boundary(n, var);
         double increment = 0;
         if (side < 0 && mass > 0)
             increment = tdot[n] * dt / mass;
@@ -621,11 +650,13 @@ static void pressure_step(const Param &param, const Variables &var,
         die(EXIT_RUNTIME_LOOKUP, "A fluid point source reaches a node with invalid hydraulic storage.");
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double sums[] = {stored, source, wells, boundary};
-        var.mpi->sum(sums, 4);
+        double sums[] = {stored, source, wells, boundary, static_cast<double>(point_balance.assembled)};
+        var.mpi->sum(sums, has_points ? 5 : 4);
         stored = sums[0]; source = sums[1]; wells = sums[2]; boundary = sums[3];
+        point_balance.assembled = sums[4];
     }
 #endif
+    if (has_points) point_balance.check();
     if (var.fluid_balance) {
         const double value[] = {stored, source, wells, boundary, stored + source + wells - boundary};
         for (int i = 0; i < 5; ++i) (*var.fluid_balance)[i] += value[i];
@@ -681,12 +712,42 @@ void update_pore_pressure(const Param &param, const Variables &var,
     const int steps = explicit_substeps(var.dt, limit,
         "Hydraulic timestep needs too many explicit substeps; reduce fixed_dt.");
     const double dt = var.dt / steps;
+    std::unique_ptr<PressureElement[]> coefficients;
+    int_vec boundary_side;
+    std::vector<FluxFacet> flux;
+    if (steps > 1) {
+        const int nelem = mpi_element_end(var), nnode = mpi_node_end(var);
+        coefficients.reset(new PressureElement[nelem]);
+        PressureElement *const prepared = coefficients.get();
+        const bool mean_stress = hydraulic_mean_stress_source(param);
+        const bool fixed_stress_strain = fixed_stress_strain_source(param);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param,var,stress,old_stress,work,prepared) \
+            firstprivate(nelem,mean_stress,fixed_stress_strain)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) \
+            firstprivate(nelem,mean_stress,fixed_stress_strain) async
+        for (int e = 0; e < nelem; ++e)
+            pressure_element(param, var, e, stress, old_stress, work[e],
+                             mean_stress, fixed_stress_strain, prepared[e]);
+        boundary_side.resize(nnode);
+        int *const side = boundary_side.data();
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var,side) firstprivate(nnode)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(side) firstprivate(nnode) async
+        for (int n = 0; n < nnode; ++n) side[n] = pressure_boundary(n, var);
+        flux_facets(var, [&](int side_id, int e, int f, double area) {
+            flux.push_back({side_id,e,f,area});
+        });
+    }
     if (var.fluid_balance) std::fill(var.fluid_balance->begin(), var.fluid_balance->end(), 0.0);
     for (int i = 0; i < steps; ++i) {
         // Each substep reads its neighbours' ghost pressures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, p, MpiEntity::Node);
         pressure_step(param, var, p, dp, rate, work, stress, old_stress,
-                      dt, i+1 == steps ? var.time : var.time - var.dt + (i+1)*dt);
+                      dt, i+1 == steps ? var.time : var.time - var.dt + (i+1)*dt,
+                      coefficients.get(), steps > 1 ? boundary_side.data() : nullptr, flux);
     }
 }
 
@@ -696,24 +757,25 @@ namespace {
 // Pressure storage and fixed-stress buffer coefficient of element e in the
 // remapped content. With mechanical feedback off, storage is the reduced flow
 // model's capacity.
-void remap_coefficients(const Param &param, const Variables &var, int e, double &storage, double &lag)
+struct RemapCoefficients {
+    double storage, lag, strain;
+};
+
+RemapCoefficients remap_coefficients(const Param &param, const Variables &var, int e)
 {
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
-    storage = feedback ? hydraulic_inverse_biot_modulus(*var.mat,e) : hydraulic_storage(param,*var.mat,e);
-    lag = feedback && !hydraulic_strain_form(param) ? hydraulic_fixed_stress_lag(*var.mat,e) : 0;
+    return {feedback ? hydraulic_inverse_biot_modulus(*var.mat,e) : hydraulic_storage(param,*var.mat,e),
+            feedback && !hydraulic_strain_form(param) ? hydraulic_fixed_stress_lag(*var.mat,e) : 0,
+            feedback ? var.mat->alpha_biot(e)*trace((*var.strain)[e]) : 0};
 }
 
 // Mobile physical content and numerical fixed-stress buffer.
-void remap_content(const Param &param, const Variables &var, int e, int j, double value[2])
+void remap_content(const Variables &var, int n, const RemapCoefficients &coef, bool feedback,
+                   double value[2])
 {
-    const double alpha = var.mat->alpha_biot(e);
-    const bool feedback = param.control.has_poroelastic_pressure_feedback;
-    double storage, lag;
-    remap_coefficients(param,var,e,storage,lag);
-    const int n = (*var.connectivity)[e][j];
-    value[0] = storage*(*var.ppressure)[n];
-    if (feedback) value[0] += alpha*trace((*var.strain)[e]);
-    value[1] = -lag*(*var.dppressure)[n];
+    value[0] = coef.storage*(*var.ppressure)[n];
+    if (feedback) value[0] += coef.strain;
+    value[1] = -coef.lag*(*var.dppressure)[n];
 }
 
 } // namespace
@@ -726,16 +788,20 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
     if (!linear) return;
     #pragma acc wait
     old_content.resize(var.nelem);
-    for (int e = 0; e < var.nelem; ++e)
+    const bool feedback = param.control.has_poroelastic_pressure_feedback;
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto coef = remap_coefficients(param,var,e);
+        const double volume = (*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             double value[2];
-            remap_content(param,var,e,j,value);
+            remap_content(var,(*var.connectivity)[e][j],coef,feedback,value);
             for (int k = 0; k < 2; ++k) {
                 old_content[e][k*NODES_PER_ELEM+j] = value[k];
-                total[k] += (*var.volume)[e]*value[k]/NODES_PER_ELEM;
-                magnitude[k] += (*var.volume)[e]*std::fabs(value[k])/NODES_PER_ELEM;
+                total[k] += volume*value[k]/NODES_PER_ELEM;
+                magnitude[k] += volume*std::fabs(value[k])/NODES_PER_ELEM;
             }
         }
+    }
 }
 
 void ContentRemap::transfer(const Variables &var, const array_t &old_coordinate,
@@ -842,20 +908,22 @@ void ContentRemap::restore(const Param &param, Variables &var) const
     if (!linear) return;
     #pragma acc wait
     double current[2] = {}, current_magnitude[2] = {}, imported[2] = {}, capacity[2] = {};
+    const bool feedback = param.control.has_poroelastic_pressure_feedback;
     for (int e = 0; e < var.nelem; ++e) {
         const double volume = (*var.volume)[e];
-        double storage, lag;
-        remap_coefficients(param,var,e,storage,lag);
+        const auto coef = remap_coefficients(param,var,e);
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            double value[2]; remap_content(param,var,e,j,value);
+            const int n = (*var.connectivity)[e][j];
+            double value[2];
+            remap_content(var,n,coef,feedback,value);
             for (int k = 0; k < 2; ++k) {
                 current[k] += volume*value[k]/NODES_PER_ELEM;
                 current_magnitude[k] += volume*std::fabs(value[k])/NODES_PER_ELEM;
                 imported[k] += outside[e][j]*value[k];
             }
-            if (pressure_boundary((*var.connectivity)[e][j],var) < 0) {
-                capacity[0] += volume*storage/NODES_PER_ELEM;
-                capacity[1] += volume*lag/NODES_PER_ELEM;
+            if (pressure_boundary(n,var) < 0) {
+                capacity[0] += volume*coef.storage/NODES_PER_ELEM;
+                capacity[1] += volume*coef.lag/NODES_PER_ELEM;
             }
         }
     }
@@ -876,21 +944,25 @@ void ContentRemap::restore(const Param &param, Variables &var) const
         (*var.ppressure)[n] += correction[0];
         (*var.dppressure)[n] += correction[1];
     }
+    const double mechanical = correction[0]+(hydraulic_strain_form(param) ? 0 : correction[1]);
     for (int e = 0; e < var.nelem; ++e) {
         int free = 0;
         for (int j = 0; j < NODES_PER_ELEM; ++j)
             free += pressure_boundary((*var.connectivity)[e][j],var) < 0;
-        const double mechanical = correction[0]+(hydraulic_strain_form(param) ? 0 : correction[1]);
         const double shift = -var.mat->alpha_biot(e)*mechanical*free/NODES_PER_ELEM;
         for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += shift;
         if (var.mat->is_plane_strain) (*var.stressyy)[e] += shift;
     }
     double remaining[2] = {};
-    for (int e = 0; e < var.nelem; ++e)
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto coef = remap_coefficients(param,var,e);
+        const double volume = (*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            double value[2]; remap_content(param,var,e,j,value);
-            for (int k = 0; k < 2; ++k) remaining[k] += (*var.volume)[e]*value[k]/NODES_PER_ELEM;
+            double value[2];
+            remap_content(var,(*var.connectivity)[e][j],coef,feedback,value);
+            for (int k = 0; k < 2; ++k) remaining[k] += volume*value[k]/NODES_PER_ELEM;
         }
+    }
     for (int k = 0; k < 2; ++k)
         if (std::fabs(remaining[k]-mapped[k]-imported[k]-reaction[k]) >
             1e-10*std::max(magnitude[k]+current_magnitude[k],1e-30))

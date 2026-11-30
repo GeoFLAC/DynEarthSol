@@ -31,25 +31,29 @@ inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e)
 
 // Darcy drive grad p + rho_f*g*e_z.
 #pragma acc routine seq
-inline void hydraulic_drive(const Param &param, const Variables &var, const double_vec &pressure,
-                            int e, const double grad[NDIMS][NODES_PER_ELEM], double drive[NDIMS])
+inline void hydraulic_drive(const Variables &var, const double_vec &pressure, int e,
+                            const double grad[NDIMS][NODES_PER_ELEM], double weight, double drive[NDIMS])
 {
-    const double weight = var.mat->rho_fluid_reference(e) * param.control.gravity;
-    for (int d = 0; d < NDIMS; ++d) {
-        drive[d] = 0;
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            const int n = (*var.connectivity)[e][j];
-            drive[d] += grad[d][j] * (pressure[n] + weight*(*var.coord)[n][NDIMS-1]);
-        }
+    for (int d = 0; d < NDIMS; ++d) drive[d] = 0;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = (*var.connectivity)[e][j];
+        const double potential = pressure[n] + weight*(*var.coord)[n][NDIMS-1];
+        for (int d = 0; d < NDIMS; ++d) drive[d] += grad[d][j] * potential;
     }
 }
 
-// Fixed-stress pressure storage, in 1/Pa. Geometry supplies volume/shape weight.
+// Additional fixed-stress storage, in 1/Pa.
+#pragma acc routine seq
+inline double hydraulic_fixed_stress_lag(const MatProps &mat, int e)
+{
+    const double alpha = mat.alpha_biot(e);
+    return alpha * alpha * hydraulic_mean_stress_compliance(mat, e);
+}
+
 #pragma acc routine seq
 inline double hydraulic_storage(const MatProps &mat, int e)
 {
-    const double alpha = mat.alpha_biot(e);
-    return hydraulic_inverse_biot_modulus(mat, e) + alpha * alpha * hydraulic_mean_stress_compliance(mat, e);
+    return hydraulic_inverse_biot_modulus(mat, e) + hydraulic_fixed_stress_lag(mat, e);
 }
 
 // Advance pressure before stress in physical-inertia or coupled explicit steps.
@@ -62,13 +66,27 @@ inline bool hydraulic_strain_form(const Param &param)
             param.control.has_poroelastic_pressure_feedback);
 }
 
+// Elastic PT drives pressure from the change in mean total stress.
 #pragma acc routine seq
-inline double hydraulic_storage(const Param &param, const MatProps &mat, int e)
+inline bool hydraulic_mean_stress_source(const Param &param)
+{
+    return param.control.has_poroelastic_pressure_feedback && !hydraulic_strain_form(param) &&
+           param.mat.rheol_type == MatProps::rh_elastic;
+}
+
+#pragma acc routine seq
+inline double hydraulic_storage(const Param &param, const MatProps &mat, int e, double inverse_biot)
 {
     // Without mechanical feedback, use the reduced fixed-stress capacity
     // at either inertia setting.
     return hydraulic_strain_form(param) && param.control.has_poroelastic_pressure_feedback
-        ? hydraulic_inverse_biot_modulus(mat, e) : hydraulic_storage(mat, e);
+        ? inverse_biot : inverse_biot + hydraulic_fixed_stress_lag(mat, e);
+}
+
+#pragma acc routine seq
+inline double hydraulic_storage(const Param &param, const MatProps &mat, int e)
+{
+    return hydraulic_storage(param, mat, e, hydraulic_inverse_biot_modulus(mat, e));
 }
 
 #pragma acc routine seq

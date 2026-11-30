@@ -163,14 +163,25 @@ void place_sources(const Param &param, Variables &var, const SourcePositions *at
     assemble_well_source(param, var);
 }
 
+void PointSourceBalance::check() const
+{
+    if (!source_totals_match(assembled, requested, magnitude, contributions))
+        die_together(EXIT_INTERNAL_ASSERT,
+            "Point-source nodal total does not equal the requested active rate.");
+}
+
 void assemble_point_sources(const Injection &injection, const PointSourceOwners &owners,
-                            const Variables &var, double start, double stop, double_vec &source)
+                            const Variables &var, double start, double stop, double_vec &source,
+                            PointSourceBalance *balance)
 {
     // The previous substep can still be reading this derived source array.
     // Finish device work before any host rewrite or current-mesh lookup.
     #pragma acc wait
     std::fill(source.begin(),source.end(),0.0);
-    if (!injection.enabled) return;
+    if (!injection.enabled) {
+        if (balance) *balance = {};
+        return;
+    }
     if (source.size() != static_cast<std::size_t>(var.nnode))
         die(EXIT_INTERNAL_ASSERT,"Point-source vector size does not match the current mesh node count.");
     if (!std::isfinite(stop - start) || !(stop > start)) {
@@ -180,14 +191,13 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
     if (owners.element.size() != std::size_t(injection.num_points))
         die(EXIT_INTERNAL_ASSERT, "Point sources were not placed in the mesh.");
 
-    long double requested_total = 0, absolute_rate_total = 0;
-    std::size_t active_contributions = 0;
+    PointSourceBalance totals;
     // Each rank integrates the requested rate, even when it does not hold the source element.
     for (int p = 0; p < injection.num_points; ++p) {
         const double source_rate = injection_rate_for_step(injection, start, stop, p);
-        requested_total += source_rate;
-        absolute_rate_total += std::abs(source_rate);
-        if (source_rate != 0) active_contributions += NODES_PER_ELEM;
+        totals.requested += source_rate;
+        totals.magnitude += std::abs(source_rate);
+        if (source_rate != 0) totals.contributions += NODES_PER_ELEM;
 
         // The owner is an element of the whole mesh; a compute rank holds it
         // as an owned or ghost element, or not at all.
@@ -221,22 +231,16 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
         }
     }
 
-    long double assembled_total = 0;
     // Owned nodes only: each node is counted once over the ranks.
-    for (int n = 0; n < mpi_node_end(var); ++n) {
-        if (!std::isfinite(source[n])) {
-            die(EXIT_RUNTIME_NAN,
-                "Point-source assembly produced a non-finite nodal value.");
-        }
-        assembled_total += static_cast<long double>(source[n]);
+    for (int n = 0; n < mpi_node_end(var); ++n)
+        totals.assembled += static_cast<long double>(source[n]);
+    if (balance) {
+        *balance = totals;
+        return;
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel())
-        assembled_total = var.mpi->sum(static_cast<double>(assembled_total));
+        totals.assembled = var.mpi->sum(static_cast<double>(totals.assembled));
 #endif
-    if (!source_totals_match(assembled_total, requested_total,
-                             absolute_rate_total, active_contributions)) {
-        die_together(EXIT_INTERNAL_ASSERT,
-            "Point-source nodal total does not equal the requested active rate.");
-    }
+    totals.check();
 }

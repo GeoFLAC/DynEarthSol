@@ -503,6 +503,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Edvoldt);
         OP_NAME(Nmd);
         OP_NAME(Mass);
+        OP_NAME(MassFixedHydraulics);
         OP_NAME(TimeStep);
         OP_NAME(OldMeanStress);
         OP_NAME(VelocityBC);
@@ -1215,11 +1216,14 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Element, {{var.volume->data(), 1}});
             break;
         case MpiOp::Mass:
+        case MpiOp::MassFixedHydraulics: {
+            const bool hydraulic = op == MpiOp::Mass && param.control.has_hydraulic_diffusion;
             compute_mass(param, var, arg, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass,
-                         *var.tmp_result);
+                         *var.tmp_result, hydraulic);
             exchange(MpiEntity::Node, {{var.volume_n->data(), 1}, {var.mass->data(), 1}, {var.tmass->data(), 1},
-                                       {var.hmass->data(), 1}, {var.ymass->data(), 1}});
+                                       {var.ymass->data(), 1}, {var.hmass->data(), hydraulic ? 1 : 0}});
             break;
+        }
         case MpiOp::OldMeanStress:
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
             break;

@@ -1945,6 +1945,18 @@ static void test_strain_pressure(bool scaled = false) {
         check("physical fluid content",balance[0]/expected_total,1);
         check("physical fluid balance",balance[4]/expected_total,0);
     }
+    if (scaled) {
+        const double storage_at_node = hmass[0];
+        const double limit = m->var.mat->hydro_step_limit;
+        compute_mass(m->param,m->var,.02,volume_n,mass,tmass,hmass,ymass,m->tmp_result,false);
+        #pragma acc wait
+        check("inertia update keeps hydraulic storage",hmass[0]/storage_at_node,1);
+        check("inertia update keeps hydraulic step limit",m->var.mat->hydro_step_limit/limit,1);
+        for (int e=0;e<ne;++e) m->volume[e] *= 2;
+        compute_mass(m->param,m->var,.02,volume_n,mass,tmass,hmass,ymass,m->tmp_result);
+        check("mesh volume changes hydraulic storage",hmass[0]/storage_at_node,2);
+        check("new hydraulic storage invalidates step limit",m->var.mat->hydro_step_limit,0);
+    }
     delete m->var.mat; delete m;
 }
 

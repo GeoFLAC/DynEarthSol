@@ -18,9 +18,17 @@ void place_sources(const Param &param, Variables &var, const SourcePositions *at
 void place_point_sources(const Injection &injection, const Variables &var,
                          PointSourceOwners &owners, const double_vec *positions = nullptr);
 
+struct PointSourceBalance {
+    long double assembled = 0, requested = 0, magnitude = 0;
+    std::size_t contributions = 0;
+    void check() const;
+};
+
 // Mean source rate over an accepted (possibly subcycled) interval. Positive
 // rates supply fluid volume; shape weights conserve the requested sum.
+// With balance set, the caller reduces and checks the assembled total.
 void assemble_point_sources(const Injection &injection, const PointSourceOwners &owners,
-                            const Variables &var, double start, double stop, double_vec &source);
+                            const Variables &var, double start, double stop, double_vec &source,
+                            PointSourceBalance *balance = nullptr);
 
 #endif
