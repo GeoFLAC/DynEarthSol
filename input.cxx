@@ -1477,7 +1477,8 @@ static double points_to_metres(const std::string &unit, int n,
 
 
 static void parse_period(const opt::Registry &vm, int count, const std::string &count_name,
-                         const std::string &name, double_vec &times, double_vec &ratios)
+                         const std::string &name, double_vec &times, double_vec &ratios,
+                         double time_scale = 1)
 {
     if (count < 1) {
         const std::string msg = count_name + " must be positive.";
@@ -1490,6 +1491,8 @@ static void parse_period(const opt::Registry &vm, int count, const std::string &
         const std::string msg = time_name + " must be non-decreasing.";
         die(EXIT_CONFIG_VALUE, msg.c_str());
     }
+    if (time_scale != 1)
+        for (double &t : times) t *= time_scale;
 }
 
 
@@ -2337,10 +2340,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "Hydraulic boundary types must be 0, 1, 2 or 3.");
             const std::string side = side_name[i];
             parse_period(vm, p.bc.num_hbc_period[i], "bc.num_hbc_period_" + side,
-                         "bc.hbc_period_" + side, p.bc.hbc_period_time_in_yr[i], p.bc.hbc_period_ratio[i]);
+                         "bc.hbc_period_" + side, p.bc.hbc_period_time[i],
+                         p.bc.hbc_period_ratio[i], YEAR2SEC);
             if (!std::isfinite(p.bc.hbc_val[i]))
                 die(EXIT_CONFIG_VALUE, "Hydraulic face values must be finite.");
-            require_finite({&p.bc.hbc_period_time_in_yr[i], &p.bc.hbc_period_ratio[i]},
+            require_finite({&p.bc.hbc_period_time[i], &p.bc.hbc_period_ratio[i]},
                            "Hydraulic period data must be finite.");
         }
         if (p.bc.num_wells > 0) {
@@ -2364,10 +2368,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
             }
             parse_period(vm, p.bc.num_well_period, "fluid_source.num_well_period",
-                         "fluid_source.well_period", p.bc.well_period_time_in_yr, p.bc.well_period_ratio);
+                         "fluid_source.well_period", p.bc.well_period_time,
+                         p.bc.well_period_ratio, YEAR2SEC);
             require_finite({&p.bc.well_x, &p.bc.well_y, &p.bc.well_z_top,
                             &p.bc.well_z_bottom, &p.bc.well_rate,
-                            &p.bc.well_period_time_in_yr, &p.bc.well_period_ratio},
+                            &p.bc.well_period_time, &p.bc.well_period_ratio},
                            "Well coordinates, rates and period table entries must be finite.");
         }
 

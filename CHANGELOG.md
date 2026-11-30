@@ -379,6 +379,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   transfer and prescribed-pressure reactions have their own report.
 - Prescribed hydraulic pressures are enforced at the end of each
   substep and on the remeshed boundary at the same physical time.
+- Point-source windows and hydraulic period tables use substep offsets
+  in seconds, preserving their integrals when the substep is shorter
+  than the resolution of the elapsed-time clock.
+- OpenACC restart waits for the rebuilt mesh volumes before placing
+  new fluid sources.
 - Well screen integration uses distances measured from the screen bottom
   to retain accuracy on translated meshes.
 

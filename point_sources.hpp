@@ -25,10 +25,11 @@ struct PointSourceBalance {
 };
 
 // Mean source rate over an accepted (possibly subcycled) interval. Positive
-// rates supply fluid volume; shape weights conserve the requested sum.
+// rates supply fluid volume; start and stop are seconds relative to origin.
 // With balance set, the caller reduces and checks the assembled total.
 void assemble_point_sources(const Injection &injection, const PointSourceOwners &owners,
-                            const Variables &var, double start, double stop, double_vec &source,
+                            const Variables &var, double origin, double start, double stop,
+                            double_vec &source,
                             PointSourceBalance *balance = nullptr);
 
 #endif

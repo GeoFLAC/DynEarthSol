@@ -9,6 +9,7 @@ monitor points do, and continue exactly on restart.
 """
 
 import argparse
+import copy
 import csv
 import json
 from pathlib import Path
@@ -24,7 +25,8 @@ from Dynearthsol import Dynearthsol,scan_frames,YEAR2SEC
 
 
 from des_case import digest, expect_exit, mean_stress_modulus, read_config, reset_boundaries, restart_check, run_des, write_json
-from des_test_utils import checkpoint_arrays, fields, lumped_volumes, physical_differences, runtime_key
+from des_test_utils import (checkpoint_arrays, checkpoint_file, edit_checkpoint, fields,
+                            lumped_volumes, physical_differences, runtime_key)
 
 
 RATES=[8e-8,-3e-8]
@@ -79,9 +81,9 @@ def run(exe,folder,cfg,expect=0):
     expect_exit(exe,folder,'fresh',cfg,expect,timeout=180)
 
 
-def restart(exe,folder,cfg):
+def restart(exe,folder,cfg,frame=1):
     cfg['sim'].update(modelname='resumed',is_restarting='true',
-        restarting_from_modelname=str(folder/'fresh'),restarting_from_frame='1')
+        restarting_from_modelname=str(folder/'fresh'),restarting_from_frame=str(frame))
     run_des(exe,folder,'restart',cfg,timeout=180)
     count=0;clock_rounding=[]
     for suffix in ('save','chkpt'):
@@ -105,6 +107,87 @@ def restart(exe,folder,cfg):
                 count+=1
     assert count>0
     return dict(exact_physical_payloads=count,legacy_output_clock_rounding=clock_rounding)
+
+
+def shifted_schedules(exe, out, dim):
+    """Shift only the saved clock and source dates; the substep can be smaller than one clock ulp."""
+    base = config()
+    base['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1e20')
+    base['mat']['hydraulic_perm'] = '[1e-10]'
+    base['fluid_source']['num_points'] = '0'
+    if dim == 2:
+        del base['fluid_source']['point_y']
+    run_des(exe, out, 'seed', base)
+
+    reference, report = {}, {}
+    for label, origin in (('early', 1.), ('late', float(2**48))):
+        epoch = out/label
+        epoch.mkdir()
+        for suffix in ('save','chkpt'):
+            existing = checkpoint_file(out/f'seed.{suffix}.000001')
+            new = epoch/f'epoch.{suffix}.000001.vtkhdf'
+            shutil.copyfile(existing, new)
+            values = {'time_sec': origin, 'time_yr': origin/YEAR2SEC} if suffix == 'save' else {
+                key: (lambda value: value+(origin-1))
+                for key in ('time', 'reference_frame_time', 'last_remesh_time', 'output start time')}
+            edit_checkpoint(new.with_suffix(''), replace=values)
+
+        def years(offsets):
+            dates = [(origin+offset)/YEAR2SEC for offset in offsets]
+            assert [date*YEAR2SEC-origin for date in dates] == offsets
+            return json.dumps(dates)
+
+        for mode in ('point','well-and-flux','prescribed-pressure'):
+            cfg = copy.deepcopy(base)
+            cfg['sim'].update(modelname='fresh', max_steps='3', is_restarting='yes',
+                              restarting_from_modelname=str(epoch/'epoch'),
+                              restarting_from_frame='1')
+            source = cfg['fluid_source']
+            bc = cfg['bc']
+            if mode == 'point':
+                source.update(num_points='2', point_start_time_in_yr=years([.25,.375]),
+                              point_end_time_in_yr=years([.75,1.875]))
+            elif mode == 'well-and-flux':
+                source.update(num_wells='1', well_x='[.5]', well_y='[.5]',
+                              well_screen_bottom='[-.8]', well_screen_top='[-.2]',
+                              well_rate='[1e-9]', num_well_period='3',
+                              well_period_time_in_yr=years([.375,.375,.875]),
+                              well_period_ratio='[0,2,0]')
+                bc.update(hbc_z1='3', hbc_val_z1='-8e-9', num_hbc_period_z1='2',
+                          hbc_period_z1_time_in_yr=years([.4375,.4375]),
+                          hbc_period_z1_ratio='[0,1]')
+            else:
+                bc.update(hbc_z1='2', hbc_val_z1='1000', num_hbc_period_z1='4',
+                          hbc_period_z1_time_in_yr=years([.375,.375,.875,.875]),
+                          hbc_period_z1_ratio='[0,1,1,0]')
+
+            folder = epoch/mode
+            run_des(exe, folder, 'input', cfg)
+            model = Dynearthsol(str(folder/'fresh'))
+            assert model.ndims == dim
+            rows = scan_frames(model.modelname)
+            assert [r['time'] for r in rows] == [origin,origin+1,origin+2]
+            pressure = np.array([model.read_field(r['frame'], 'pore pressure') for r in rows[1:]])
+            balance = np.array([model.read_field(r['frame'], 'fluid balance') for r in rows[1:]])
+            if mode == 'point':
+                injected = [RATES[0]*.5+RATES[1]*.625, RATES[1]*.875]
+                np.testing.assert_allclose(-balance[:,2], injected, rtol=3e-12, atol=1e-18)
+            elif mode == 'well-and-flux':
+                np.testing.assert_allclose(-balance[:,2], [5e-10,0], rtol=3e-12, atol=1e-18)
+                np.testing.assert_allclose(balance[:,3], [4.5e-9,8e-9], rtol=3e-12, atol=1e-18)
+            else:
+                assert np.max(pressure) > 0
+            if label == 'early':
+                reference[mode] = pressure, balance
+                continue
+            p0, b0 = reference[mode]
+            np.testing.assert_allclose(pressure, p0, rtol=3e-12, atol=1e-12)
+            np.testing.assert_allclose(balance, b0, rtol=3e-12, atol=1e-18)
+            report[mode] = dict(maximum_pressure_difference=float(np.max(abs(pressure-p0))),
+                                maximum_balance_difference=float(np.max(abs(balance-b0))))
+            if mode == 'point':
+                report[mode]['restart'] = restart(exe,folder,cfg,frame=2)
+    return report
 
 
 def material(exe,out,dim):
@@ -234,6 +317,7 @@ def main():
         previous=time
     result['checks']['injection-fixed-node']=dict(reactions=reactions,restart=restart(exe,folder,cfg))
     result['checks']['remesh']=material(exe,out,dim)
+    result['checks']['shifted-schedules']=shifted_schedules(exe,out/'shifted-schedules',dim)
     assert digest(exe)==result['executable_sha256']
     write_json(out/'summary.json',result)
     print(f'PASS: {len(result["checks"])} point-source cases in {dim}D')

@@ -58,31 +58,36 @@ inline bool prescribed_pressure(const Variables &var, int side, const double *bo
     return true;
 }
 
-// Exact mean of the piecewise-linear multiplier over [t0, t1] in seconds.
-double period_mean(const double_vec &t, const double_vec &r, double t0, double t1)
+// Exact mean of the piecewise-linear multiplier over offsets [a, b] in seconds.
+double period_mean(const double_vec &t, const double_vec &r, double origin, double a, double b)
 {
     if (t.empty()) return 1.0;
-    const double a = t0 / YEAR2SEC, b = t1 / YEAR2SEC;
     const int n = static_cast<int>(t.size());
-    if (a == b) return period_value(t, r, a);
+    if (n == 1) return r.front();
+    if (a == b) return period_value(t, r, a, false, origin);
     // Integral of y0 + slope*(s - s0) over the part of [s0, s1] inside [a, b].
     auto part = [a, b](double s0, double s1, double y0, double slope) {
         const double lo = std::max(a, s0), hi = std::min(b, s1);
-        return hi > lo ? (hi - lo) * (y0 + slope * (0.5 * (lo + hi) - s0)) : 0.0;
+        return hi > lo ? (hi - lo) * (y0 + slope * ((lo - s0) + 0.5 * (hi - lo))) : 0.0;
     };
-    double sum = part(std::min(a, t[0]), t[0], r[0], 0.0) +
-                 part(t[n-1], std::max(b, t[n-1]), r[n-1], 0.0);
-    int i = std::max(0, int(std::upper_bound(t.begin(), t.end(), a) - t.begin()) - 1);
-    for (; i + 1 < n && t[i] < b; ++i)
-        if (t[i+1] > t[i])
-            sum += part(t[i], t[i+1], r[i], (r[i+1] - r[i]) / (t[i+1] - t[i]));
+    const double first = t.front() - origin, last = t.back() - origin;
+    double sum = part(std::min(a, first), first, r.front(), 0.0) +
+                 part(last, std::max(b, last), r.back(), 0.0);
+    const auto next = std::upper_bound(t.begin(), t.end(), a,
+                                      [origin](double x, double knot) { return x < knot - origin; });
+    for (int i = std::max(0, int(next - t.begin()) - 1); i + 1 < n; ++i) {
+        const double left = t[i] - origin, right = t[i+1] - origin;
+        if (left >= b) break;
+        if (right > left)
+            sum += part(left, right, r[i], (r[i+1] - r[i]) / (t[i+1] - t[i]));
+    }
     return sum / (b - a);
 }
 
-double well_period_mean(const BC &bc, double start, double stop)
+double well_period_mean(const BC &bc, double origin, double start, double stop)
 {
     return bc.num_wells > 0 ?
-        period_mean(bc.well_period_time_in_yr, bc.well_period_ratio, start, stop) : 0.0;
+        period_mean(bc.well_period_time, bc.well_period_ratio, origin, start, stop) : 0.0;
 }
 
 // Evaluate each face once: pressure at the endpoint and flux over the interval.
@@ -92,14 +97,14 @@ void hydraulic_boundary_values(const BC &bc, const Variables &var, double start,
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
         const int type = var.hbc_types[side];
         if (type < 2) continue;
-        values[side] = bc.hbc_val[side] * period_mean(bc.hbc_period_time_in_yr[side],
-            bc.hbc_period_ratio[side], type == 2 ? stop : start, stop);
+        values[side] = bc.hbc_val[side] * period_mean(bc.hbc_period_time[side],
+            bc.hbc_period_ratio[side], var.time, type == 2 ? stop : start, stop);
     }
 }
 
 bool same_prescribed_pressure(const BC &bc, int i, int j)
 {
-    const auto &ti = bc.hbc_period_time_in_yr[i], &tj = bc.hbc_period_time_in_yr[j];
+    const auto &ti = bc.hbc_period_time[i], &tj = bc.hbc_period_time[j];
     const auto &ri = bc.hbc_period_ratio[i], &rj = bc.hbc_period_ratio[j];
     const double pi = bc.hbc_val[i], pj = bc.hbc_val[j];
     if (ti.empty() && tj.empty()) return pi == pj;
@@ -435,7 +440,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
                                double_vec &ppressure, double_vec &dppressure)
 {
     double boundary_value[nbdrytypes_hydro] = {};
-    hydraulic_boundary_values(param.bc, var, var.time, var.time, boundary_value);
+    hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
     if (param.ic.pore_pressure_option != 0) {
         double x0 = 0, length = 0;
         if (param.ic.pore_pressure_option == 1) {
@@ -542,7 +547,8 @@ struct FluxFacet {
 
 static void pressure_step(const Param &param, const Variables &var, double_vec &ppressure,
                           double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result,
-                          const tensor_t &stress, const double_vec &old_mean_stress, double dt, double time,
+                          const tensor_t &stress, const double_vec &old_mean_stress,
+                          double dt, double start, double stop,
                           const PressureElement *prepared, const int *sides,
                           const std::vector<FluxFacet> &facets)
 {
@@ -588,11 +594,11 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
     const bool has_points = param.injection.enabled;
     PointSourceBalance point_balance;
     if (has_points)
-        assemble_point_sources(param.injection,var.fluid_points,var,time-dt,time,
+        assemble_point_sources(param.injection,var.fluid_points,var,var.time,start,stop,
                                *var.fluid_point_source,&point_balance);
-    const double well_ratio = well_period_mean(param.bc, time - dt, time);
+    const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
     double boundary_value[nbdrytypes_hydro] = {};
-    hydraulic_boundary_values(param.bc, var, time - dt, time, boundary_value);
+    hydraulic_boundary_values(param.bc, var, start, stop, boundary_value);
     #pragma acc wait
     double prescribed_flux = 0;
     auto add_flux = [&](int side, int e, int f, double area) {
@@ -749,12 +755,15 @@ void update_pore_pressure(const Param &param, const Variables &var,
         });
     }
     if (var.fluid_balance) std::fill(var.fluid_balance->begin(), var.fluid_balance->end(), 0.0);
+    // Offsets from the accepted end time retain the substep width at late times.
+    double start = -var.dt;
     for (int i = 0; i < steps; ++i) {
         // Each substep reads its neighbours' ghost pressures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, p, MpiEntity::Node);
-        pressure_step(param, var, p, dp, rate, work, stress, old_stress,
-                      dt, i+1 == steps ? var.time : var.time - var.dt + (i+1)*dt,
+        const double stop = -(steps - i - 1)*dt;
+        pressure_step(param, var, p, dp, rate, work, stress, old_stress, dt, start, stop,
                       coefficients.get(), steps > 1 ? boundary_side.data() : nullptr, flux);
+        start = stop;
     }
 }
 
@@ -969,7 +978,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     const double_vec *prescribed_change = nullptr;
     if (std::find(std::begin(var.hbc_types), std::end(var.hbc_types), 2) != std::end(var.hbc_types)) {
         double boundary_value[nbdrytypes_hydro] = {};
-        hydraulic_boundary_values(param.bc, var, var.time, var.time, boundary_value);
+        hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
         for (int n = 0; n < var.nnode; ++n) {
             double &p = (*var.ppressure)[n];
             const double old = p;

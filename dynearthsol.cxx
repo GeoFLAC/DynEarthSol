@@ -733,6 +733,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         if (hydraulic_order_changed && !initial)
             die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
     }
+#ifdef ACC
+    // Placing new sources on the host needs the reconstructed element volumes.
+    if (param.injection.enabled || param.bc.num_wells > 0) {
+        #pragma acc wait
+    }
+#endif
     restore_sources(param, var, bin_chkpt);
     // require max_global_vel_mag, var.volume, and var.temperature to be loaded before
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);

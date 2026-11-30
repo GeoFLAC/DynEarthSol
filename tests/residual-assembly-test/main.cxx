@@ -2007,31 +2007,31 @@ static void test_point_sources() {
     double_vec rate(m->var.nnode,0),integrated(m->var.nnode,0);
     PointSourceOwners owners;
     place_point_sources(source,m->var,owners);
-    assemble_point_sources(source,owners,m->var,0,1,rate);
+    assemble_point_sources(source,owners,m->var,0,0,1,rate);
     for(int n=0;n<m->var.nnode;++n) {
         const double expected=n==0 ? 2*c+2.8 : n<=NDIMS ? 3*c : -c;
         check("point barycentric rates and shared-node ownership",rate[n],expected);
     }
     const double breaks[]={0,.13,.47,.81,1.4};
     for(int i=0;i<4;++i) {
-        assemble_point_sources(source,owners,m->var,breaks[i],breaks[i+1],rate);
+        assemble_point_sources(source,owners,m->var,0,breaks[i],breaks[i+1],rate);
         for(int n=0;n<m->var.nnode;++n) integrated[n]+=rate[n]*(breaks[i+1]-breaks[i]);
     }
     double total=0;for(double v:integrated) total+=v;
     check("subintervals conserve signed scheduled amount",total,4.4);
     source.rate_model=injection_rate_total_amount;
-    assemble_point_sources(source,owners,m->var,0,1.4,rate);
+    assemble_point_sources(source,owners,m->var,0,0,1.4,rate);
     for(int n=0;n<m->var.nnode;++n)
         check("rate/total-amount equivalence",rate[n]*1.4,integrated[n]);
     // The points are fixed in the material: they move with the mesh, away from
     // their configured coordinates.
     for(int n=0;n<m->var.nnode;++n) for(int d=0;d<NDIMS;++d) m->coord[n][d]+=10;
-    assemble_point_sources(source,owners,m->var,0,1.4,rate);
+    assemble_point_sources(source,owners,m->var,0,0,1.4,rate);
     for(int n=0;n<m->var.nnode;++n)
         check("point sources move with the mesh",rate[n]*1.4,integrated[n]);
     source.enabled=false;
     place_point_sources(source,m->var,owners);
-    assemble_point_sources(source,owners,m->var,0,1.4,rate);
+    assemble_point_sources(source,owners,m->var,0,0,1.4,rate);
     for(double v:rate) check("disabled point source clears derived rates",v,0);
     delete m;
 }

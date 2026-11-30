@@ -365,7 +365,7 @@ struct BC {
 
     double hbc_val[nbdrytypes_hydro] = {};
     int num_hbc_period[nbdrytypes_hydro];
-    double_vec hbc_period_time_in_yr[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro];
+    double_vec hbc_period_time[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro]; // seconds
 
     // Vertical rate-controlled wells sharing one period table.
     int num_wells;
@@ -375,7 +375,7 @@ struct BC {
     double_vec well_z_top;
     double_vec well_z_bottom;
     double_vec well_rate;
-    double_vec well_period_time_in_yr;
+    double_vec well_period_time; // seconds
     double_vec well_period_ratio;
 
     double stress_val_x0;

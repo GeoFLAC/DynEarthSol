@@ -295,22 +295,28 @@ static double interp1(const double_vec& x, const double_vec& y, double x_new)
 }
 
 // A repeated time uses its last ratio. The left limit uses its first ratio.
-// The arithmetic order matters when pressure histories are compared exactly.
+// Time is measured from origin in the same units as the knots.
 template <bool divide_first = false>
 static double period_value(const double_vec& times, const double_vec& ratios,
-                           double time, bool left_limit = false)
+                           double time, bool left_limit = false, double origin = 0)
 {
     if (times.empty()) return 1.0;
-    const auto next = left_limit ? std::lower_bound(times.begin(), times.end(), time)
-                                 : std::upper_bound(times.begin(), times.end(), time);
+    const auto next = left_limit
+        ? std::lower_bound(times.begin(), times.end(), time,
+                           [origin](double knot, double t) { return knot - origin < t; })
+        : std::upper_bound(times.begin(), times.end(), time,
+                           [origin](double t, double knot) { return t < knot - origin; });
     if (next == times.begin()) return ratios.front();
     if (next == times.end()) return ratios.back();
     const int i = static_cast<int>(next - times.begin());
-    if (left_limit && *next == time) return ratios[i];
-    if (times[i-1] == time) return ratios[i-1];
+    if (left_limit && *next - origin == time) return ratios[i];
+    const double elapsed = time - (times[i-1] - origin);
+    if (elapsed == 0) return ratios[i-1];
+    const double interval = times[i] - times[i-1];
+    const double change = ratios[i] - ratios[i-1];
     if constexpr (divide_first)
-        return interp1(times, ratios, time, i-1);
-    return ratios[i-1] + (ratios[i]-ratios[i-1])*(time-times[i-1])/(times[i]-times[i-1]);
+        return (change / interval) * elapsed + ratios[i-1];
+    return ratios[i-1] + change * elapsed / interval;
 }
 
 static int64_t get_nanoseconds() {

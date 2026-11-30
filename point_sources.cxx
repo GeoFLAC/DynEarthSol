@@ -48,13 +48,13 @@ bool compute_point_shape_weights(const Variables &var, int e,
     return true;
 }
 
-double injection_rate_for_step(const Injection& injection,
+double injection_rate_for_step(const Injection& injection, double origin,
                                double step_start, double step_end, int point_id)
 {
     const double source_start = injection.start_time[point_id];
     const double source_end = injection.end_time[point_id];
     const double overlap =
-        std::min(step_end, source_end) - std::max(step_start, source_start);
+        std::min(step_end, source_end - origin) - std::max(step_start, source_start - origin);
     if (!(overlap > 0.0)) return 0.0;
 
     double base_rate = injection.rate[point_id];
@@ -62,7 +62,7 @@ double injection_rate_for_step(const Injection& injection,
         base_rate = injection.total_amount[point_id] /
                     (source_end - source_start);
     }
-    return base_rate * overlap / (step_end - step_start);
+    return base_rate * (overlap / (step_end - step_start));
 }
 
 bool source_totals_match(long double actual, long double expected,
@@ -171,7 +171,8 @@ void PointSourceBalance::check() const
 }
 
 void assemble_point_sources(const Injection &injection, const PointSourceOwners &owners,
-                            const Variables &var, double start, double stop, double_vec &source,
+                            const Variables &var, double origin, double start, double stop,
+                            double_vec &source,
                             PointSourceBalance *balance)
 {
     // The previous substep can still be reading this derived source array.
@@ -184,7 +185,7 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
     }
     if (source.size() != static_cast<std::size_t>(var.nnode))
         die(EXIT_INTERNAL_ASSERT,"Point-source vector size does not match the current mesh node count.");
-    if (!std::isfinite(stop - start) || !(stop > start)) {
+    if (!std::isfinite(origin) || !std::isfinite(stop - start) || !(stop > start)) {
         die(EXIT_RUNTIME_NAN,
             "Point-source integration interval must be finite and positive.");
     }
@@ -194,7 +195,7 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
     PointSourceBalance totals;
     // Each rank integrates the requested rate, even when it does not hold the source element.
     for (int p = 0; p < injection.num_points; ++p) {
-        const double source_rate = injection_rate_for_step(injection, start, stop, p);
+        const double source_rate = injection_rate_for_step(injection, origin, start, stop, p);
         totals.requested += source_rate;
         totals.magnitude += std::abs(source_rate);
         if (source_rate != 0) totals.contributions += NODES_PER_ELEM;
