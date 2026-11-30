@@ -162,9 +162,7 @@ void MarkerSet::random_eta_seed( T eta, int seed )
 
 void MarkerSet::append_markers(AMD_vec &md)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     int nmarker = md.size();
     // Ensure sufficient array size
     while ( _nmarkers + nmarker > _reserved_space ) {
@@ -185,17 +183,12 @@ void MarkerSet::append_markers(AMD_vec &md)
 
     _nmarkers += nmarker;
     _last_id += nmarker;
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void MarkerSet::append_marker_at_i(AppendMarkerData &md, int idx, int last_id)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     int m = idx;
     (*_eta)[m].copy_from(md.eta);
@@ -208,9 +201,6 @@ void MarkerSet::append_marker_at_i(AppendMarkerData &md, int idx, int last_id)
     (*_slope)[m] = md.slope;
     (*_genesis)[m] = md.genesis;
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 template <typename T>
@@ -259,9 +249,7 @@ void MarkerSet::append_marker<ConstShapefnAccessor>(ConstShapefnAccessor eta, in
 void MarkerSet::set_surface_marker(const Param& param,const Variables& var, const double smallest_size, \
             const int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     double marker_dh_applied_ratio = 0.8;
     // double_vec &src_locs = *var.surfinfo.src_locs;
@@ -460,9 +448,6 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
     // if (nnew > 0)
     //     printf("Set surface markers: %d (mat: %d)\n", nnew, mattype);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 
 }
 
@@ -742,9 +727,7 @@ void MarkerSet::remove_markers(const Param& param, const Variables &var, int_vec
 {
     if (markers.empty()) return;
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::sort(markers.begin(),markers.end());
 
     int n = markers.size();
@@ -806,23 +789,15 @@ void MarkerSet::remove_markers(const Param& param, const Variables &var, int_vec
 
     _nmarkers -= n;
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void MarkerSet::remove_marker(int i)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Replace marker i by the last marker.
     --_nmarkers;
     remove_marker_data(i, _nmarkers);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -921,9 +896,7 @@ void MarkerSet::write_save_file(const Variables &var, HDF5Output &bin) const;
 template <class T>
 void MarkerSet::write_save_file(const Variables &var, T &bin) const
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush("write markersets");
-#endif
+    PROFILE_RANGE_DETAIL("write markersets");
 
     bin.write_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
     bin.write_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
@@ -937,9 +910,6 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
     // temporary show results
     bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -985,9 +955,7 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
 
 
 void MarkerSet::calculate_marker_coord(const Variables &var, array_t &points) const {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, points)
@@ -1006,9 +974,6 @@ void MarkerSet::calculate_marker_coord(const Variables &var, array_t &points) co
 
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 namespace {
@@ -1018,17 +983,12 @@ namespace {
                                  KNN& kdtree, const Barycentric_transformation &bary,
                                  const array_t& old_coord, const conn_t &old_connectivity)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         const int k_neig = std::min((std::size_t) 20, old_connectivity.size());  // how many nearest neighbors to search?
 
         int nmarkers = ms.get_nmarkers();
         // An empty set has nothing to find, and its block size below would be zero.
         if (nmarkers == 0) {
-#ifdef NPROF_DETAIL
-            nvtxRangePop();
-#endif
             return;
         }
 
@@ -1150,18 +1110,13 @@ namespace {
 
         ms.remove_markers(param, var, removed_markers, markers_in_elem);
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
     void replenish_markers_with_mattype_0(const Param& param, const Variables &var,
                                           int_pair_vec &unplenished_elems, int genesis)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         for (const auto& pair : unplenished_elems) {
             int e = pair.first;
             int num_marker_in_elem = pair.second;
@@ -1179,18 +1134,13 @@ namespace {
                 ++num_marker_in_elem;
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
     void replenish_markers_with_mattype_from_cpdf(const Param& param, const Variables &var,
                                                   int_pair_vec &unplenished_elems, int genesis)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         for (const auto& pair : unplenished_elems) {
             int e = pair.first;
             int num_marker_in_elem = pair.second;
@@ -1255,9 +1205,6 @@ namespace {
                 ++num_marker_in_elem;
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     double interpolate_nd(const double *p1, double v1, const double *p2, double v2, ConstArrayAccessor pq)
@@ -1322,9 +1269,7 @@ namespace {
     {
         if (unplenished_elems.empty()) return;
 
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         int k_neig = 1, nnew = 0;
         int ne = unplenished_elems.size();
@@ -1477,9 +1422,6 @@ namespace {
         for (int i=0; i<nnew; ++i)
             (*var.markers_in_elem)[marker_data_all[i].elem].push_back(nmarkers-nnew+i);
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     // Fill an element known to be one mattype with that mattype (no nearest-neighbour guess): its
@@ -1647,9 +1589,7 @@ namespace {
 
 void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     int ncount = 0, is_error = 0;
 #ifndef ACC
     #pragma omp parallel for reduction(+:ncount,is_error) default(none) shared(var,std::cerr)
@@ -1689,18 +1629,13 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
         die(EXIT_INTERNAL_ASSERT);
     }
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
 // surface processes correcttion of marker
 void MarkerSet::correct_surface_marker(const Param &param, const Variables& var, const double_vec& dhacc, int_vec2D &elemmarkers, int_vec2D &markers_in_elem)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // correct surface marker.
     Barycentric_transformation bary(*var.top_elems, *var.coord, *var.connectivity, *var.volume);
 
@@ -1903,18 +1838,13 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
         // }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
                    const conn_t &old_connectivity, const SplitParents &split)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Re-create elemmarkers
     delete var.elemmarkers;
     delete var.markers_in_elem;
@@ -2059,9 +1989,6 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         die(EXIT_CONFIG_VALUE);
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Correct STRAY marker mattypes in the inflow band (remeshing_option 13), right after
