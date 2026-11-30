@@ -84,6 +84,9 @@ Remeshing retains planar tops in Cartesian coordinates. Where the old top plane 
 the restored side-wall rays, their intersection defines the new top edge. On a curved top
 remeshing interpolates the previous elevations at the new node directions. If a ray crosses
 several old facets, it uses the closest interpolated radius.
+For a great-circle chunk whose wall restoration trims a layer of tetrahedra,
+MMG adapts a surface whose moved vertices have recovered their old elevations.
+If further radial correction would fold tetrahedra, the adapted surface is retained.
 Where wall restoration extends the angular domain, it uses the restored wall
 geometry with the previous nodal elevations. New directions beyond that surface
 use the elevation at its closest boundary point. This keeps chord sag out of the

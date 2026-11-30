@@ -3459,9 +3459,10 @@ def check_remesh_traction(tmp):
            % (err_t, err_n, rebuilt.sum()))
 
 
-def check_planar_wall_remesh(tmp, ndims):
-    """Restoring the walls of a spherical mesh preserves its planar top."""
-    what = f'{ndims}D wall restoration under a planar top'
+def check_wall_remesh(tmp, ndims, shear=0.002, bump=False):
+    """Check the wall intersections and surface relief of a restored mesh."""
+    surface = 'a top with relief' if bump else 'a planar top'
+    what = f'{ndims}D wall restoration under {surface}, shear {shear:g}'
     h5py = h5py_or_skip(what)
     if h5py is None:
         return
@@ -3470,7 +3471,8 @@ def check_planar_wall_remesh(tmp, ndims):
     mesh = {} if ndims == 2 else dict(CHUNK, outer_radius=radius, zlength=radius-inner,
         xlength=350e3, ylength=300e3, resolution=50e3, chunk_center_lon=0,
         chunk_center_lat=0, chunk_azimuth=0)
-    cfg = case(mesh=dict(mesh, min_quality=0.99, mmg_remesh_pin_surface='no'),
+    cfg = case(mesh=dict(mesh, min_quality=0.05 if bump else 0.99,
+                         mmg_remesh_pin_surface='no'),
                sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
                     'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
                bc={'vbc_z0': 1, 'vbc_z1': 0})
@@ -3485,6 +3487,10 @@ def check_planar_wall_remesh(tmp, ndims):
         tangent = np.array([normal[1], -normal[0]])
     else:
         normal, tangent = np.array([1., 0.12, 0.09]), np.array([-0.12, 1., 0.])
+    def relief(ray):
+        y, z = ray[:, 1] / ray[:, 0], ray[:, 2] / ray[:, 0]
+        return 1200 * np.maximum(0, 1 - ((y - 0.04) / 0.08)**2 - (z / 0.10)**2)**2
+
     with h5py.File(save, 'r+') as f:
         x = f['coordinate'][:]
         flags = f['bcflag'][:].astype(int)
@@ -3497,9 +3503,13 @@ def check_planar_wall_remesh(tmp, ndims):
         layer[(flags & 16) != 0] = 0
         layer[(flags & 32) != 0] = 1
         # Move n0 while keeping the opposite wall and the top plane.
-        ray += 0.002 * (ray @ wall_normals[1])[:, None] * tangent
+        inward = wall_normals[1] * np.sign(ray.mean(axis=0) @ wall_normals[1])
+        ray += shear * (ray @ inward)[:, None] * tangent
         ray /= np.linalg.norm(ray, axis=1)[:, None]
-        x = (inner + layer * (radius/(ray @ normal) - inner))[:, None] * ray
+        top_r = radius / (ray @ normal)
+        if bump:
+            top_r += relief(ray)
+        x = (inner + layer * (top_r - inner))[:, None] * ray
         set_nodal(f, 'coordinate', x)
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
                       restarting_from_frame='0')
@@ -3515,12 +3525,33 @@ def check_planar_wall_remesh(tmp, ndims):
     fr = remeshed[0]
     flags = d.read_field(fr, 'bcflag').astype(int)
     coords = d.read_field(fr, 'coordinate')
-    surface_error = np.abs(coords[(flags & 32) != 0] @ normal - radius).max()
+    top = coords[(flags & 32) != 0]
     wall_error = max(np.abs(coords[(flags & w) != 0] @ m).max()
                      for w, m in zip(walls, wall_normals))
-    expect(what + ' preserves the plane and restores the walls',
-           max(surface_error, wall_error) < 1e-6,
-           'top plane error %.6g m, wall error %.6g m' % (surface_error, wall_error))
+    if bump:
+        r = np.linalg.norm(top, axis=1)
+        ray = top / r[:, None]
+        height = r - radius / (ray @ normal)
+        error = np.abs(height - relief(ray)).max()
+        # The smooth bump is sampled on the original mesh, then remeshed
+        # with a 500 m surface tolerance. Allow for both approximations.
+        expect(what + ' retains the bump and restores the walls',
+               error < 1e3 and height.max() > 600 and wall_error < 1e-6,
+               'height error %.6g m, peak %.6g m, wall error %.6g m'
+               % (error, height.max(), wall_error))
+    else:
+        surface_error = np.abs(top @ normal - radius).max()
+        expect(what + ' preserves the plane and restores the walls',
+               max(surface_error, wall_error) < 1e-6,
+               'top plane error %.6g m, wall error %.6g m' % (surface_error, wall_error))
+    if ndims == 3:
+        tetra = coords[d.read_field(fr, 'connectivity')]
+        volume6 = np.linalg.det(tetra[:, 1:] - tetra[:, :1])
+        outward = coords @ np.array(wall_normals).T
+        outward *= -np.sign(outward.mean(axis=0))
+        expect(what + ' keeps all tetrahedra oriented inside the walls',
+               np.all(volume6 > 0) and outward.max() < 1e-6,
+               'wall excess %.6g m' % outward.max())
 
 
 def check_planar_chunk(tmp):
@@ -3758,7 +3789,7 @@ try:
     check_remesh_pressure(tmp)
     check_remesh_traction(tmp)
     check_surface_budget(tmp, 2)
-    check_planar_wall_remesh(tmp / 'planar-wall-2d', 2)
+    check_wall_remesh(tmp / 'planar-wall-2d', 2)
     check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-2d', 2)
     check_sector_diffusion(tmp)
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
@@ -3781,7 +3812,9 @@ try:
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_planar_chunk(tmp)
-        check_planar_wall_remesh(tmp / 'planar-wall-3d', 3)
+        check_wall_remesh(tmp / 'planar-wall-3d', 3)
+        check_wall_remesh(tmp / 'planar-wall-cut-3d', 3, shear=-0.08)
+        check_wall_remesh(tmp / 'relief-wall-cut-3d', 3, shear=-0.08, bump=True)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)
