@@ -3017,6 +3017,118 @@ def check_steep_sector_diffusion(tmp):
                    np.asarray(f['time_sec']).item() == dt and np.array_equal(f['coordinate'][:], end))
 
 
+def check_advected_sector_diffusion(tmp):
+    """Mesh motion narrows one edge after the mechanical step has been selected."""
+    what = 'surface diffusion on an advected sector'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    kappa = 40.0
+    cfg = case(mesh={'quality_check_step_interval': 50, 'min_quality': 0},
+               sim={'max_steps': 0, 'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 0, 'has_moving_mesh': 'yes', 'surface_process_option': 1,
+                        'surface_diffusivity': kappa, 'has_thermal_diffusion': 'no'})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    checkpoint = tmp / 'seed.chkpt.000000.vtkhdf'
+    with h5py.File(checkpoint) as f:
+        dt = np.asarray(f['dt']).item()
+        edges = f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0]
+    with h5py.File(save, 'r+') as f:
+        x, conn = f['coordinate'][:], f['connectivity'][:]
+        flags = f['bcflag'][:].ravel().astype(int)
+        top = (flags & 32) != 0
+        theta = angle_of(x)
+        interior = edges[(flags[edges] == 32).all(axis=1)]
+        edge = interior[np.argmin(np.abs(np.diff(theta[interior], axis=1)).ravel())]
+        lo, hi = sorted(edge, key=lambda n: theta[n])
+        x[hi] *= 1 + 1000 / np.linalg.norm(x[hi])
+        _, _, width, inv = radial_diffusion_stencil(x, edges)
+        dt = 0.99 * min(dt, np.min(width[top] / (kappa * inv[top])))
+        # Bring the two nodes toward each other along their tangents.
+        turn = 0.475 * (theta[hi] - theta[lo])
+        vel = np.zeros_like(x)
+        for n, mult in ((lo, 1), (hi, -1)):
+            vel[n] = mult * np.tan(turn) / dt * x[n, [1, 0]] * [1, -1]
+        set_nodal(f, 'coordinate', x)
+        set_nodal(f, 'velocity', vel)
+    with h5py.File(checkpoint, 'r+') as f:
+        f['dt'][...] = dt
+
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0',
+                      max_steps='1')
+    if not ran(what, run(tmp, 'diffusion', cfg)):
+        return
+    advection = deepcopy(cfg)
+    advection['sim']['max_steps'] = '1'
+    advection['control'].update(fixed_dt=str(dt), surface_process_option='0')
+    if not ran(what + ' advection alone', run(tmp, 'advection', advection)):
+        return
+    with h5py.File(tmp / 'advection.save.000001.vtkhdf') as f:
+        adv = f['coordinate'][:]
+        at = np.asarray(f['time_sec']).item()
+    with h5py.File(tmp / 'diffusion.save.000001.vtkhdf') as f:
+        actual = f['coordinate'][:]
+        same = np.array_equal(f['connectivity'][:], conn) and np.asarray(f['time_sec']).item() == at == dt
+    expect(what + ' compares at the same time and connectivity', same)
+
+    ref, net = adv.copy(), np.zeros(len(adv))
+    facet_acc = 0.0
+    remaining = dt
+    r, _, width, inv = radial_diffusion_stencil(ref, edges)
+    initial = r[top]
+    weight = np.max(dt * kappa * inv[top] / width[top])
+    while remaining > 0:
+        r, slope, width, inv = radial_diffusion_stencil(ref, edges)
+        step = min(remaining, np.min(width[top] / (kappa * inv[top])))
+        if not 0 < step <= remaining or remaining - step == remaining:
+            expect(what + ' advances in the reference calculation', False)
+            return
+        delta = np.zeros(len(ref))
+        delta[top] = step * kappa * slope[top] / width[top]
+        ref[top] *= (1 + delta[top] / r[top])[:, None]
+        net += delta
+        p = ref[edges]
+        mid = p.mean(axis=1)
+        edge = p[:, 1] - p[:, 0]
+        projected = np.abs(edge[:, 0] * mid[:, 1] - edge[:, 1] * mid[:, 0]) / np.linalg.norm(mid, axis=1)
+        facet_acc += np.sum(delta[edges].mean(axis=1) * projected)
+        remaining -= step
+
+    final = np.linalg.norm(actual[top], axis=1)
+    err = np.max(np.abs(final - np.linalg.norm(ref[top], axis=1)))
+    expect(what + ' integrates the full interval with stable edge updates', weight > 1 and err < 2e-8,
+           'unsplit weight %.6g, largest radius error %.3g m' % (weight, err))
+    expect(what + ' stays within the advected relief',
+           final.min() >= initial.min() - 5e-9 and final.max() <= initial.max() + 5e-9)
+
+    def signed_areas(points):
+        ab, ac = (points[conn[:, 1:]] - points[conn[:, :1]]).transpose(1, 0, 2)
+        return ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
+
+    expect(what + ' keeps the volume mesh orientation',
+           all(np.all(signed_areas(y) * signed_areas(x) > 0) for y in (adv, actual)))
+    with h5py.File(tmp / 'diffusion.chkpt.000001.vtkhdf') as f:
+        dh_err = max(np.max(np.abs(f[k][:].ravel() - net)) for k in ('surface dh', 'dhacc'))
+        amount = f['dv surface acc'][:].sum()
+    expect(what + ' checkpoints the net displacement and face accumulation',
+           dh_err < 2e-8 and np.isclose(amount, facet_acc, atol=1e-4, rtol=2e-11),
+           'largest node error %.3g m, total face error %.3g m²' % (dh_err, abs(amount - facet_acc)))
+
+    # On a mesh-check step MPI runs surface processes on the management mesh.
+    cfg['mesh']['quality_check_step_interval'] = '1'
+    if ran(what + ' at a mesh check', run(tmp, 'meshcheck', cfg)):
+        with h5py.File(tmp / 'meshcheck.save.000001.vtkhdf') as f:
+            same = np.array_equal(f['connectivity'][:], conn) and np.asarray(f['time_sec']).item() == at
+            error = np.max(np.abs(f['coordinate'][:] - actual)) if same else np.inf
+            expect(what + ' agrees across the two surface update paths to round-off',
+                   error < 2e-9, 'largest coordinate difference %.3g m' % error)
+
+
 def check_remesh_traction(tmp):
     """A tilted free surface retains tangential stress and removes normal traction."""
     what = 'SPR on a tilted sector surface'
@@ -3187,6 +3299,7 @@ try:
     check_sector_diffusion(tmp)
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
+    check_advected_sector_diffusion(tmp / 'sector-diffusion-advected')
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)

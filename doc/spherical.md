@@ -107,9 +107,10 @@ world laid over the arc, or a spherical one of radius `outer_radius` in a sector
 
 In a 2D sector each top edge exchanges sediment with its two incident nodes
 using its arc length. The adaptive diffusion limit is refreshed from the
-projected top geometry after each mesh update. The reference-depth profile
-used by remeshing and phase changes follows the current top arc, which must
-have one radius per angle.
+projected top geometry after each mesh update. If mesh motion narrows an edge
+enough to exceed this limit, diffusion takes shorter substeps over the same
+mechanical interval. The reference-depth profile used by remeshing and phase
+changes follows the current top arc, which must have one radius per angle.
 The wet-crust grid uses a fixed angular origin and matches the corresponding
 arc across the cut when testing a margin from a saved grid.
 

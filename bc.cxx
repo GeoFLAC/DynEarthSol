@@ -1782,7 +1782,7 @@ namespace {
         const array_t& coord = *var.coord;
         const auto& facets = *var.bfacets[iboundz1];
 
-        // Cache each edge's area factor and flux (or inverse arc for the timestep).
+        // One row segment per face, even when two top edges belong to one element.
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, facets, coord) firstprivate(flux)
 #endif
@@ -1793,27 +1793,31 @@ namespace {
             const double ra = std::sqrt(a[0]*a[0] + a[1]*a[1]);
             const double rb = std::sqrt(b[0]*b[0] + b[1]*b[1]);
             const double arc = 0.5 * (ra + rb) * std::fabs(radial_edge_angle(a, b));
-            const int slot = 2 * facets[i].second;
+            const int slot = 3 * facets[i].second;
             ElemCacheAccessor row = (*var.tmp_result)[facets[i].first];
             row[slot] = (a[0] - b[0])*b[1] - (a[1] - b[1])*b[0];
-            row[slot+1] = arc > 0 ? (flux ? ra - rb : 1.0) / arc : 0;
+            row[slot+1] = arc > 0 ? 1.0 / arc : 0;
+            if (flux)
+                row[slot+2] = arc > 0 ? (ra - rb) / arc : 0;
         }
     }
 
     // Twice the radial derivative of the polygon area is the strip's projected width.
     #pragma acc routine seq
     double radial_surface_node(const Variables& var, int i, int n, bool flux,
-                               double &width, double &sum)
+                               double &width, double &inv_arc, double &slope)
     {
         const Support& support = var.surfinfo.support_surf;
         const int *patch = support.patch(i);
         const auto &facets = *var.bfacets[iboundz1];
-        width = sum = 0.0;
+        width = inv_arc = slope = 0.0;
         for (int j = 0; j < support.size(i); ++j) {
-            const int k = patch[j], slot = 2 * facets[k].second;
+            const int k = patch[j], slot = 3 * facets[k].second;
             ConstElemCacheAccessor row = (*var.tmp_result)[facets[k].first];
             width += row[slot];
-            sum += flux && (*var.connectivity_surface)[k][0] != n ? -row[slot+1] : row[slot+1];
+            inv_arc += row[slot+1];
+            if (flux)
+                slope += (*var.connectivity_surface)[k][0] == n ? row[slot+2] : -row[slot+2];
         }
         ConstArrayAccessor x = (*var.coord)[n];
         const double r = std::sqrt(x[0]*x[0] + x[1]*x[1]);
@@ -1821,22 +1825,53 @@ namespace {
         return r;
     }
 
-    void diffuse_radial_surface(const Param& param, const Variables& var)
+    double radial_surface_bound(const Variables& var, double diffusivity, int owned, bool prepare_flux = false)
     {
-        const double radius = param.mesh.outer_radius;
-        const int owned = mpi_node_end(var);
-        radial_surface_terms(var, true);
+        double limit = std::numeric_limits<double>::max();
+        // Each row is a convex combination when its central weight is nonnegative.
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var) firstprivate(owned, radius)
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, diffusivity, prepare_flux) reduction(min:limit)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(owned, diffusivity, prepare_flux) reduction(min:limit)
         for (int i = 0; i < var.surfinfo.ntop; ++i) {
             const int n = (*var.surfinfo.top_nodes)[i];
             if (n >= owned) continue;
-            double width, slope;
-            const double r = radial_surface_node(var, i, n, true, width, slope);
+            double width, inv_arc, slope;
+            const double r = radial_surface_node(var, i, n, prepare_flux, width, inv_arc, slope);
+            if (prepare_flux) {
+                (*var.surfinfo.total_dx)[n] = width;
+                (*var.surfinfo.total_slope)[n] = slope;
+                (*var.ntmp)[n] = r;
+            }
+            if (width > 0 && inv_arc > 0)
+                limit = std::min(limit, width / (diffusivity * inv_arc));
+        }
+        #pragma acc wait
+        return limit;
+    }
+
+    void diffuse_radial_surface(const Variables& var, double radius, double dt, int owned, bool prepared)
+    {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, radius, dt, prepared)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(owned, radius, dt, prepared)
+        for (int i = 0; i < var.surfinfo.ntop; ++i) {
+            (*var.surfinfo.dh)[i] = 0.0;
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double r, width, slope;
+            if (prepared) {
+                width = (*var.surfinfo.total_dx)[n];
+                slope = (*var.surfinfo.total_slope)[n];
+                r = (*var.ntmp)[n];
+            } else {
+                double inv_arc;
+                r = radial_surface_node(var, i, n, true, width, inv_arc, slope);
+            }
             if (width > 0) {
-                const double conv = var.surfinfo.surf_diff * var.dt * slope / width;
+                const double conv = var.surfinfo.surf_diff * dt * slope / width;
                 (*var.surfinfo.dh)[i] -= surface_transport(var.surfinfo, r - radius, conv);
             }
         }
@@ -1847,15 +1882,6 @@ namespace {
     {
 #ifdef NPROF_DETAIL
         nvtxRangePush(__FUNCTION__);
-#endif
-#ifndef THREED
-        if (param.mesh.geometry_option != 0) {
-            diffuse_radial_surface(param, var);
-#ifdef NPROF_DETAIL
-            nvtxRangePop();
-#endif
-            return;
-        }
 #endif
         /* Diffusing surface topography to simulate the effect of erosion and
          * sedimentation.
@@ -2691,24 +2717,8 @@ double radial_surface_dt_limit(const Param& param, const Variables& var)
     if (var.mpi && var.mpi->dispatch(MpiOp::SurfaceTimeStep, var))
         return var.mpi->result();
 #endif
-    const int owned = mpi_node_end(var);
     radial_surface_terms(var, false);
-
-    // Keep the explicit update's central weight nonnegative using the actual surface stencil.
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(owned, diffusivity) reduction(min:limit)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async reduction(min:limit)
-    for (int i = 0; i < var.surfinfo.ntop; ++i) {
-        const int n = (*var.surfinfo.top_nodes)[i];
-        if (n >= owned) continue;
-        double width, inv_arc;
-        radial_surface_node(var, i, n, false, width, inv_arc);
-        if (width > 0 && inv_arc > 0)
-            limit = std::min(limit, width / (diffusivity * inv_arc));
-    }
-    #pragma acc wait
-    return limit;
+    return radial_surface_bound(var, diffusivity, mpi_node_end(var));
 }
 #endif
 
@@ -2758,31 +2768,52 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
     }
 }
 
-void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+#ifdef USEMPI
+void share_surface_dh(const Variables& var)
+{
+    // A ghost's incident surface facets may be incomplete. Use its owner's increment.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.surfinfo.ntop; ++i)
+        (*var.ntmp)[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
+    #pragma acc wait
+    mpi_sync(var, *var.ntmp, MpiEntity::Node);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.surfinfo.ntop; ++i)
+        (*var.surfinfo.dh)[i] = (*var.ntmp)[(*var.surfinfo.top_nodes)[i]];
+}
+#endif
+
+namespace {
+
+void apply_surface_increment(const Param& param, const Variables& var, array_t& coord, double* total)
 {
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param, var, coord)
+    #pragma omp parallel default(none) shared(param, var, coord) firstprivate(total)
 #endif
     {
-        // go through all surface nodes and abject all surface node by dh
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(total)
         for (int i=0; i<var.surfinfo.ntop; i++) {
-            // get global index of node
-            // update coordinate via dh
-            // update dhacc for marker correction
-            int nt = (*var.surfinfo.top_nodes)[i];
+            const int nt = (*var.surfinfo.top_nodes)[i];
+            const double dh = (*var.surfinfo.dh)[i];
             if (param.mesh.geometry_option == 0)
-                coord[nt][NDIMS-1] += (*var.surfinfo.dh)[i];
+                coord[nt][NDIMS-1] += dh;
             else {  // dh is along the radius
                 double x[NDIMS], up[NDIMS];
                 for (int d=0; d<NDIMS; ++d) x[d] = coord[nt][d];
                 up_direction(param, x, up);
-                for (int d=0; d<NDIMS; ++d) coord[nt][d] += (*var.surfinfo.dh)[i] * up[d];
+                for (int d=0; d<NDIMS; ++d) coord[nt][d] += dh * up[d];
             }
-            (*var.surfinfo.dhacc)[nt] += (*var.surfinfo.dh)[i];
+            (*var.surfinfo.dhacc)[nt] += dh;
+            if (total) total[i] += dh;
         }
 
         // update edvacc_surf of connected elements
@@ -2802,21 +2833,10 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
             (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
         }
     }
+}
 
-//     if (var.steps%1000 == 0) {
-//         double sum = 0.;
-// #ifndef ACC
-//         #pragma omp parallel default(none) shared(var) reduction(+:sum)
-// #endif
-//         #pragma acc parallel loop gang vector async reduction(+:sum)
-//         for (int i=0; i<var.surfinfo.etop; i++) {
-//             sum += (*var.surfinfo.edvacc_surf)[i];
-//         }
-//         #pragma acc wait
-//         printf("Sum of accu. surface deposition volume: %.2e\n", sum);
-//     }
-
-    // find max surface velocity
+void update_surface_speed(const Variables& var, SurfaceInfo& surfinfo)
+{
     double maxdh = 0.;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) reduction(max:maxdh)
@@ -2834,8 +2854,74 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
     surfinfo.max_surf_vel = maxdh / var.dt;
 }
 
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+#ifndef THREED
+void advance_radial_surface(const Param& param, const Variables& var, array_t& coord,
+                            SurfaceInfo& surfinfo, bool distributed)
 {
+    const double diffusivity = param.control.fixed_dt == 0 ? surface_diffusivity_max(param) : 0;
+    const int owned = distributed ? mpi_node_end(var) : var.nnode;
+    bool subcycled = false;
+    double_vec total;
+    double remaining = var.dt;
+    do {
+        radial_surface_terms(var, true);
+        double dt = remaining;
+        if (diffusivity > 0) {
+            // The surface has moved. Choose a common stable interval on this geometry.
+            double limit = radial_surface_bound(var, diffusivity, owned, true);
+#ifdef USEMPI
+            if (distributed) var.mpi->minimum(&limit, 1);
+#endif
+            dt = std::min(remaining, limit);
+            if (!(dt > 0) || remaining - dt == remaining) {
+                const char* msg = "Radial surface diffusion cannot advance on the current top edges.";
+                if (distributed) die_together(EXIT_MESH_QUALITY, msg);
+                die(EXIT_MESH_QUALITY, msg);
+            }
+        }
+        if (dt < remaining && !subcycled) {
+            total.resize(surfinfo.ntop, 0.0);
+            subcycled = true;
+        }
+        diffuse_radial_surface(var, param.mesh.outer_radius, dt, owned, diffusivity > 0);
+#ifdef USEMPI
+        if (distributed) share_surface_dh(var);
+#endif
+        apply_surface_increment(param, var, coord, subcycled ? total.data() : nullptr);
+        remaining -= dt;
+    } while (remaining > 0);
+
+    if (subcycled) {
+        // dh and the speed are the change over the full mechanical step.
+        const double* net = total.data();
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(net)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(net)
+        for (int i=0; i<var.surfinfo.ntop; ++i)
+            (*var.surfinfo.dh)[i] = net[i];
+    }
+    update_surface_speed(var, surfinfo);
+}
+#endif
+
+} // namespace
+
+void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+{
+    apply_surface_increment(param, var, coord, nullptr);
+    update_surface_speed(var, surfinfo);
+}
+
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                                SurfaceInfo& surfinfo, bool distributed)
+{
+#ifndef THREED
+    if (param.mesh.geometry_option != 0 && param.control.surface_process_option == 1) {
+        advance_radial_surface(param, var, coord, surfinfo, distributed);
+        return;
+    }
+#endif
     compute_surface_dh(param, var, coord);
     apply_surface_dh(param, var, coord, surfinfo);
 }

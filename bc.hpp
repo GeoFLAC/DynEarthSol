@@ -59,12 +59,14 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
 void correct_surface_element(const Variables& var, double_vec& volume, tensor_t& stress, \
                               tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
-// Moves the top nodes by this step's surface process and accumulates what the
-// mesh-check marker update reads; part of surface_processes(). It is
-// compute_surface_dh(), this step's change of each top node (surfinfo.dh), then
-// apply_surface_dh(), which moves the top nodes and accumulates.
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
+// Moves the top nodes and accumulates changes for the mesh-check marker update.
+// Adaptive radial diffusion can take several substeps on the advected mesh.
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                                SurfaceInfo& surfinfo, bool distributed = false);
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord);
+#ifdef USEMPI
+void share_surface_dh(const Variables& var);
+#endif
 #ifndef THREED
 // Explicit timestep limit from the radial surface diffusion stencil, before dt_fraction.
 // A compact MPI kernel reads its own nodes so compute_dt() can reduce the limits together.

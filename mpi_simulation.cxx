@@ -1020,25 +1020,6 @@ struct MpiSimulation::Impl {
         surface_terms.resize(nsurf, false);
     }
 
-    // A rank sees only part of a ghost top node's facets: ghosts take this step's dh from their owners.
-    void share_surface_dh() {
-        Variables& var = local;
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int i=0; i<var.surfinfo.ntop; ++i)
-            (*var.ntmp)[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
-        #pragma acc wait
-        exchange(MpiEntity::Node, {{var.ntmp->data(), 1}});
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int i=0; i<var.surfinfo.ntop; ++i)
-            (*var.surfinfo.dh)[i] = (*var.ntmp)[(*var.surfinfo.top_nodes)[i]];
-    }
-
     // Onto root, the surface accumulators SurfaceTopography leaves on the ranks: dhacc and this
     // step's dh of the owned top nodes, and edvacc_surf of the top facets of owned elements.
     void collect_surface() {
@@ -1258,21 +1239,23 @@ struct MpiSimulation::Impl {
                 // (2D) holds only ghost top nodes and has nothing to diffuse over.
 #ifndef THREED
                 if (param.mesh.geometry_option != 0)
-                    compute_surface_dh(param, var, *var.coord);
+                    update_surface_topography(param, var, *var.coord, var.surfinfo, true);
                 else
 #endif
-                if (!surface_etmp.empty()) {
-                    double_vec* etmp = var.etmp;
-                    elem_cache* terms = var.tmp_result;
-                    var.etmp = &surface_etmp;
-                    var.tmp_result = &surface_terms;
-                    compute_surface_dh(param, var, *var.coord);
-                    #pragma acc wait
-                    var.etmp = etmp;
-                    var.tmp_result = terms;
+                {
+                    if (!surface_etmp.empty()) {
+                        double_vec* etmp = var.etmp;
+                        elem_cache* terms = var.tmp_result;
+                        var.etmp = &surface_etmp;
+                        var.tmp_result = &surface_terms;
+                        compute_surface_dh(param, var, *var.coord);
+                        #pragma acc wait
+                        var.etmp = etmp;
+                        var.tmp_result = terms;
+                    }
+                    share_surface_dh(var);
+                    apply_surface_dh(param, var, *var.coord, var.surfinfo);
                 }
-                share_surface_dh();
-                apply_surface_dh(param, var, *var.coord, var.surfinfo);
                 allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;
