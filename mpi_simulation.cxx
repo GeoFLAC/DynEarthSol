@@ -1228,7 +1228,7 @@ struct MpiSimulation::Impl {
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
             break;
         case MpiOp::TimeStep:
-            scalar = compute_dt(param, var, arg != 0);
+            scalar = compute_dt(param, var);
             if (rank == 0) {
                 master->max_global_vel_mag = var.max_global_vel_mag;
                 master->global_dt_min = var.global_dt_min;

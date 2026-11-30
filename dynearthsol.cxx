@@ -61,8 +61,7 @@ void init_var(const Param& param, Variables& var)
     var.output_start_step = 0;
     var.output_next_regular_frame = 1;
     var.output_schedule_restored = false;
-    // fixed_dt returns before compute_dt fills these diagnostics. Initialize
-    // them explicitly for heap-backed GPU state as well as static CPU state.
+    // A fixed step can bypass the adaptive timestep diagnostics.
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
 
@@ -209,16 +208,7 @@ void init(const Param& param, Variables& var)
     // Must precede apply_vbcs: it is the only writer of edge_vec/edge_slot, which
     // apply_vbcs reads for any node on two boundaries at once.
     create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
-    apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
-    // The RSF state variable is initialized below; skip its bound for this
-    // bootstrap call. main() recomputes dt after state initialization.
-    var.dt = compute_dt(param, var, false);
-    // compute_mass runs at the END of init(): it reads rho(e), a function of var.temperature
-    // and elemmarkers, which the initial_* calls below are the first to write.
-
-
-
-
+    apply_vbcs(param, var, *var.vel);
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
     // Use the final initial material classification to seed the pore fraction.
@@ -253,13 +243,9 @@ void init(const Param& param, Variables& var)
     for (int e=0; e<var.nelem; ++e)
         (*var.viscosity)[e] = var.mat->visc(e);
 
-    // Must run after the initial_* block and refresh_elem_cache(): rho(e) reads var.temperature
-    // and elemmarkers, which those calls are the first to write -- before them tmass was built at
-    // T = 0 K, too large by rho0*(1 + 273*alpha)/rho(e) (5.4 % on hot silicate). On a static mesh
-    // the time loop gates update_mesh and remesh on has_moving_mesh, so only its rate-and-state
-    // branch and its rebuild after phase changes rebuild the masses; isostasy_adjustment() calls
-    // update_mesh() ungated before the loop.
     place_sources(param, var);
+    // Mass assembly uses the initialized density and the velocity scale from compute_dt.
+    var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
     // After compute_mass: it fills var.volume_n, which this divides by.
@@ -752,8 +738,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 #endif
     restore_sources(param, var, bin_chkpt);
-    // require max_global_vel_mag, var.volume, and var.temperature to be loaded before
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
     create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
 
@@ -818,7 +802,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
 
-    // Older adaptive checkpoints used the undrained wave limit.
+    // Absence of the marker selects the undrained rule for restart comparison.
     const bool saved_drained_limit = bin_chkpt.has_array("drained hydraulic timestep");
     if (saved_drained_limit) {
         int marker = 0;
@@ -830,10 +814,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // Unchanged controls retain the saved next interval and velocity scale.
     // Changed controls must use the same timestep/mass pair as a fresh stage.
     if (dt_controls_changed || hydraulic_order_changed || wave_limit_changed ||
-        (param.control.use_global_velocity_scaling && !param.control.has_PT)) {
+        (param.control.use_global_velocity_scaling && !param.control.has_PT))
         var.dt = compute_dt(param, var);
-        compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-    }
+    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
     if (param.monitor.enabled) {
         const int fields = bin_chkpt.has_array("monitor point count") +
@@ -936,8 +919,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::cout << "Adjusting isostasy for " << param.ic.isostasy_adjustment_time_in_yr << " yrs...\n";
 
-    var.dt = compute_dt(param, var);
-    int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
+    const int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
 
     for (int n=0; n<iso_steps; n++) {
         update_strain_rate(var, *var.strain_rate);
@@ -974,6 +956,8 @@ void isostasy_adjustment(const Param &param, Variables &var)
         update_mesh(param, var);
 
     }
+    if (iso_steps > 0 && !param.control.use_global_velocity_scaling)
+        var.dt = compute_dt(param, var);
     std::cout << "Adjusted isostasy for " << iso_steps << " steps.\n";
 }
 
@@ -1104,12 +1088,8 @@ int main(int argc, const char* argv[])
         init(param, var);
         var.info_display_next_step = param.sim.info_display_step_interval;
 
-        if (param.ic.isostasy_adjustment_time_in_yr > 0) {
-            // output.write_exact(var);
+        if (param.ic.isostasy_adjustment_time_in_yr > 0)
             isostasy_adjustment(param, var);
-        }
-
-        var.dt = compute_dt(param, var);
 
         // Option 13: record the inflow walls' columns (detect_side_profile) after mesh and markers
         // exist and before the initial checkpoint. A restart reads the checkpointed ones instead.

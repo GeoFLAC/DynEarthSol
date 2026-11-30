@@ -1592,17 +1592,17 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_hydraulic_diffusion)};
 }
 
-double compute_dt(const Param& param, Variables& var,
-                  bool include_rsf_state_limit)
-
+double compute_dt(const Param& param, Variables& var)
 {
+    const bool fixed_step = param.control.fixed_dt != 0;
+    if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
+
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, include_rsf_state_limit ? 1.0 : 0.0)) {
+    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, 0.0)) {
         const double dt = var.mpi->result();
         // The op reports a NaN velocity or dt <= 0 below and returns a non-positive
-        // dt, as the serial checks fail; a fixed dt returns before them. The error
-        // frame gathers every field to rank zero, and die() stops the workers.
-        if (param.control.fixed_dt == 0 && dt <= 0) {
+        // dt. The error frame gathers every field to rank zero, and die() stops the workers.
+        if (dt <= 0) {
             var.output->write_exact_error(var);
             die(EXIT_RUNTIME_NAN);
         }
@@ -1618,8 +1618,6 @@ double compute_dt(const Param& param, Variables& var,
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
-    // constant dt
-    if (param.control.fixed_dt != 0) return param.control.fixed_dt;
 
     // dynamic dt
     double dt_maxwell = std::numeric_limits<double>::max();
@@ -1632,7 +1630,6 @@ double compute_dt(const Param& param, Variables& var,
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double minl = std::numeric_limits<double>::max();
     const bool uses_rsf_state_step_limit =
-        include_rsf_state_limit &&
         (param.mat.rheol_type & MatProps::rh_rsf) &&
         param.mat.state_var_model == 1 &&
         param.control.rsf_slip_rate_projection_option ==
@@ -1652,11 +1649,11 @@ double compute_dt(const Param& param, Variables& var,
 #ifndef ACC
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
-        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -1694,6 +1691,8 @@ double compute_dt(const Param& param, Variables& var,
         // limits -- count NaN here so a blow-up fails fast instead of spewing frames.
         nan_elem_count += (max_vem != max_vem);
 
+        // Fixed-time GVS still builds its mass from the accepted velocity scale.
+        if (fixed_step) continue;
 
         ConstArrayAccessor a = (*var.coord)[n0];
         ConstArrayAccessor b = (*var.coord)[n1];
@@ -1781,14 +1780,16 @@ double compute_dt(const Param& param, Variables& var,
 
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
-                           dt_hydro_wave, hydro_wave_length, hydro_wave_floor};
-        var.mpi->minimum(limits, std::size(limits));
-        minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
-        global_dt_min=limits[4]; dt_hydro_wave=limits[5];
-        hydro_wave_length=limits[6]; hydro_wave_floor=limits[7];
+        if (!fixed_step) {
+            double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
+                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor};
+            var.mpi->minimum(limits, std::size(limits));
+            minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
+            global_dt_min=limits[4]; dt_hydro_wave=limits[5];
+            hydro_wave_length=limits[6]; hydro_wave_floor=limits[7];
+        }
         double maxima[] = {global_max_vem, hydro_diffusivity};
-        var.mpi->maximum(maxima, 2);
+        var.mpi->maximum(maxima, fixed_step ? 1 : 2);
         global_max_vem=maxima[0]; hydro_diffusivity=maxima[1];
         nan_elem_count=var.mpi->sum(nan_elem_count);
     }
@@ -1810,6 +1811,11 @@ double compute_dt(const Param& param, Variables& var,
         die(EXIT_RUNTIME_NAN);
     }
 
+    global_max_vem = std::max(global_max_vem, var.max_vbc_val);
+    var.max_global_vel_mag = global_max_vem;
+    if (fixed_step) return param.control.fixed_dt;
+    var.global_dt_min = global_dt_min;
+
     double max_vbc_val;
     if (param.control.characteristic_speed == 0) {
         max_vbc_val = var.max_vbc_val;
@@ -1821,9 +1827,6 @@ double compute_dt(const Param& param, Variables& var,
 
     double dt_advection = 0;
     double dt_elastic = 0;
-    global_max_vem = std::max(global_max_vem, var.max_vbc_val);
-    var.max_global_vel_mag = global_max_vem;
-    var.global_dt_min = global_dt_min;
 
     if (hydraulic_strain_form(param) && param.control.is_quasi_static) {
         const double scale = param.control.inertial_scaling *

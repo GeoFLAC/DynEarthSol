@@ -118,8 +118,7 @@ void restore_stress_from_ref(const Param& param, const Variables& var,
 
 double_vec dt_controls(const Param& param);
 
-double compute_dt(const Param& param, Variables& var,
-                  bool include_rsf_state_limit = true);
+double compute_dt(const Param& param, Variables& var);
 
 
 void compute_mass(const Param &param, const Variables &var,

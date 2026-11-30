@@ -410,6 +410,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   out-of-plane component. The explicit wave limit uses the applicable
   mechanical mass. With physical inertia and pressure feedback disabled, it
   uses the drained stiffness for rheologies with an elastic component.
+- Global velocity scaling updates the mechanical mass from the accepted
+  velocity when using a fixed timestep. Initialization and restart assemble
+  the mass with the selected timestep and velocity scale once.
 - The first timestep on a remeshed grid uses its current hydraulic
   diffusivities. Conservative overlap groups remap donors by size. In 3D,
   the clipped faces and their cap use the same tolerance-offset plane.
