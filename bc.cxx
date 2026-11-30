@@ -1878,32 +1878,187 @@ namespace {
     }
 #endif
 
+#ifdef THREED
+    void surface_diffusion_facets(const Param& param, const Variables& var, bool store_bound)
+    {
+        const auto& top = *var.bfacets[iboundz1];
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param, var, top, NODE_OF_FACET) firstprivate(store_bound)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(store_bound)
+        for (int i=0; i<var.surfinfo.etop; ++i) {
+            // this facet belongs to element e
+            int e = top[i].first;
+            // this facet is the f-th facet of e
+            int f = top[i].second;
+
+            ConstConnAccessor conn = (*var.connectivity)[e];
+            int idx[NODES_PER_FACET];
+            for (int j=0; j<NODES_PER_FACET; ++j)
+                idx[j] = conn[NODE_OF_FACET[f][j]];
+
+            ConstArrayIndirectAccessor coord_f = var.coord->view_const(idx);
+
+            // p: the facet in a box; with geometry_option 1, in the plane normal to up at its
+            // centroid, with elevation() for height (0 all over an undisturbed sphere)
+            double p[NODES_PER_FACET][NDIMS];
+            if (param.mesh.geometry_option == 0) {
+                for (int j=0; j<NODES_PER_FACET; ++j)
+                    for (int d=0; d<NDIMS; ++d) p[j][d] = coord_f[j][d];
+            }
+            else {
+                double c[NDIMS] = {}, up[NDIMS], e1[NDIMS], e2[NDIMS];
+                for (int j=0; j<NODES_PER_FACET; ++j)
+                    for (int d=0; d<NDIMS; ++d) c[d] += coord_f[j][d] / NODES_PER_FACET;
+                up_direction(param, c, up);
+                int a = 0;   // the axis least along up, made normal to it: e1; e2 = up x e1
+                for (int d=1; d<NDIMS; ++d)
+                    if (std::fabs(up[d]) < std::fabs(up[a])) a = d;
+                const double s = 1 / std::sqrt(1 - up[a]*up[a]);
+                for (int d=0; d<NDIMS; ++d) e1[d] = ((d == a) - up[a]*up[d]) * s;
+                e2[0] = up[1]*e1[2] - up[2]*e1[1];
+                e2[1] = up[2]*e1[0] - up[0]*e1[2];
+                e2[2] = up[0]*e1[1] - up[1]*e1[0];
+                for (int j=0; j<NODES_PER_FACET; ++j) {
+                    double x[NDIMS];
+                    p[j][0] = p[j][1] = 0;
+                    for (int d=0; d<NDIMS; ++d) {
+                        x[d] = coord_f[j][d];
+                        p[j][0] += (x[d] - c[d]) * e1[d];
+                        p[j][1] += (x[d] - c[d]) * e2[d];
+                    }
+                    p[j][2] = elevation(param, x);
+                }
+            }
+
+            const double x01 = p[1][0] - p[0][0], y01 = p[1][1] - p[0][1];
+            const double x02 = p[2][0] - p[0][0], y02 = p[2][1] - p[0][1];
+            const double projected_area = 0.5 * (x01*y02 - y01*x02);
+            (*var.etmp)[i] = projected_area;
+            if (store_bound && !(projected_area > 0)) continue;
+
+            double shp2dx[NODES_PER_FACET], shp2dy[NODES_PER_FACET];
+            double iv = 1 / (2 * projected_area);
+            shp2dx[0] = iv * (p[1][1] - p[2][1]);
+            shp2dx[1] = iv * (p[2][1] - p[0][1]);
+            shp2dx[2] = iv * (p[0][1] - p[1][1]);
+            shp2dy[0] = iv * (p[2][0] - p[1][0]);
+            shp2dy[1] = iv * (p[0][0] - p[2][0]);
+            shp2dy[2] = iv * (p[1][0] - p[0][0]);
+
+            double D[NODES_PER_FACET][NODES_PER_FACET];
+            for (int j=0; j<NODES_PER_FACET; j++) {
+                for (int k=0; k<NODES_PER_FACET; k++) {
+                    D[j][k] = (shp2dx[j] * shp2dx[k] +
+                            shp2dy[j] * shp2dy[k]);
+                }
+            }
+
+            ElemCacheAccessor row = (*var.tmp_result)[i];
+            for (int j=0; j<NODES_PER_FACET; j++) {
+                double slope = 0;
+                for (int k=0; k<NODES_PER_FACET; k++)
+                    slope += D[j][k] * p[k][2];
+                row[j] = slope * projected_area;
+                if (store_bound)
+                    row[NODES_PER_FACET+j] = D[j][j] * projected_area;
+            }
+        }
+    }
+
+    #pragma acc routine seq
+    void surface_facet_node(const Variables& var, int i, int n, bool with_diagonal,
+                            double& area, double& slope, double& diagonal)
+    {
+        const Support& support = var.surfinfo.support_surf;
+        const int* patch = support.patch(i);
+        area = slope = diagonal = 0.0;
+        for (int j=0; j<support.size(i); ++j) {
+            const int k = patch[j];
+            const double face_area = (*var.etmp)[k];
+            if (with_diagonal && !(face_area > 0)) {
+                area = 0.0;
+                return;
+            }
+            area += face_area;
+            auto nodes = (*var.connectivity_surface)[k];
+            ConstElemCacheAccessor row = (*var.tmp_result)[k];
+            for (int m=0; m<NODES_PER_FACET; ++m) {
+                if (nodes[m] == n) {
+                    slope += row[m];
+                    if (with_diagonal) diagonal += row[NODES_PER_FACET+m];
+                    break;
+                }
+            }
+        }
+    }
+
+    double facet_surface_bound(const Variables& var, double diffusivity, int owned)
+    {
+        double upper = 0.0;
+        const double unlimited = std::numeric_limits<double>::max();
+        // For lumped mass M, lambda_max(M^-1 K) <= nodes per face * max_i K_ii / M_ii.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, unlimited) reduction(max:upper)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(owned, unlimited) reduction(max:upper)
+        for (int i=0; i<var.surfinfo.ntop; ++i) {
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double area, slope, diagonal;
+            surface_facet_node(var, i, n, true, area, slope, diagonal);
+            (*var.surfinfo.total_dx)[n] = area;
+            (*var.surfinfo.total_slope)[n] = slope;
+            upper = std::max(upper, area > 0 ? diagonal / area : unlimited);
+        }
+        #pragma acc wait
+        if (upper == unlimited) return 0.0;
+        return upper > 0 ? 2.0 / (diffusivity * upper * NODES_PER_FACET) : unlimited;
+    }
+
+    void diffuse_surface_facets(const Variables& var, double dt, int owned, bool prepared = false)
+    {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(dt, owned, prepared)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(dt, owned, prepared)
+        for (int i=0; i<var.surfinfo.ntop; ++i) {
+            double& dh = (*var.surfinfo.dh)[i];
+            dh = 0.0;
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double area, slope;
+            if (prepared) {
+                area = (*var.surfinfo.total_dx)[n];
+                slope = (*var.surfinfo.total_slope)[n];
+            } else {
+                double unused;
+                surface_facet_node(var, i, n, false, area, slope, unused);
+            }
+            dh -= var.surfinfo.surf_diff * dt * slope / area;
+        }
+    }
+#endif
+
     void simple_diffusion(const Param& param, const Variables& var)
     {
 #ifdef NPROF_DETAIL
         nvtxRangePush(__FUNCTION__);
 #endif
-        /* Diffusing surface topography to simulate the effect of erosion and
-         * sedimentation.
-         */
-
+#ifdef THREED
+        surface_diffusion_facets(param, var, false);
+        diffuse_surface_facets(var, var.dt, mpi_node_end(var));
+#else
 #ifndef ACC
-        #pragma omp parallel default(none) shared(param,var,NODE_OF_FACET)
+        #pragma omp parallel default(none) shared(var)
 #endif
         {
             const array_t& coord = *var.coord;
             const int_vec& top_nodes = *var.surfinfo.top_nodes;
 
-            const auto& top = *(var.bfacets[iboundz1]);
-
             const int ntop = var.surfinfo.ntop;
-            // 3D diffuses over the top facets, 2D over the segments between consecutive top
-            // nodes: as many as the top facets on a whole mesh, not on an MPI rank's part.
-#ifdef THREED
-            const int nsurf = var.surfinfo.etop;
-#else
             const int nsurf = ntop - 1;
-#endif
 
             double_vec& total_dx = *var.surfinfo.total_dx;
             double_vec& total_slope = *var.surfinfo.total_slope;
@@ -1924,110 +2079,6 @@ namespace {
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<nsurf; ++i) {
-#ifdef THREED
-                // this facet belongs to element e
-                int e = top[i].first;
-                // this facet is the f-th facet of e
-                int f = top[i].second;
-
-                ConstConnAccessor conn = (*var.connectivity)[e];
-                int idx[NODES_PER_FACET];
-                for (int j=0; j<NODES_PER_FACET; ++j)
-                    idx[j] = conn[NODE_OF_FACET[f][j]];
-
-                ConstArrayIndirectAccessor coord_f = var.coord->view_const(idx);
-
-                // p: the facet in a box; with geometry_option 1, in the plane normal to up at its
-                // centroid, with elevation() for height (0 all over an undisturbed sphere)
-                double p[NODES_PER_FACET][NDIMS];
-                if (param.mesh.geometry_option == 0) {
-                    for (int j=0; j<NODES_PER_FACET; ++j)
-                        for (int d=0; d<NDIMS; ++d) p[j][d] = coord_f[j][d];
-                }
-                else {
-                    double c[NDIMS] = {}, up[NDIMS], e1[NDIMS], e2[NDIMS];
-                    for (int j=0; j<NODES_PER_FACET; ++j)
-                        for (int d=0; d<NDIMS; ++d) c[d] += coord_f[j][d] / NODES_PER_FACET;
-                    up_direction(param, c, up);
-                    int a = 0;   // the axis least along up, made normal to it: e1; e2 = up x e1
-                    for (int d=1; d<NDIMS; ++d)
-                        if (std::fabs(up[d]) < std::fabs(up[a])) a = d;
-                    const double s = 1 / std::sqrt(1 - up[a]*up[a]);
-                    for (int d=0; d<NDIMS; ++d) e1[d] = ((d == a) - up[a]*up[d]) * s;
-                    e2[0] = up[1]*e1[2] - up[2]*e1[1];
-                    e2[1] = up[2]*e1[0] - up[0]*e1[2];
-                    e2[2] = up[0]*e1[1] - up[1]*e1[0];
-                    for (int j=0; j<NODES_PER_FACET; ++j) {
-                        double x[NDIMS];
-                        p[j][0] = p[j][1] = 0;
-                        for (int d=0; d<NDIMS; ++d) {
-                            x[d] = coord_f[j][d];
-                            p[j][0] += (x[d] - c[d]) * e1[d];
-                            p[j][1] += (x[d] - c[d]) * e2[d];
-                        }
-                        p[j][2] = elevation(param, x);
-                    }
-                }
-
-                double projected_area;
-                {
-                    // normal vector of this facet
-                    double normal[NDIMS];
-
-                    // two vectors n0-n1 and n0-n2
-                    // n is the cross product of these two vectors
-                    // the length of n is 2 * triangle area
-                    double x01, y01, z01, x02, y02, z02;
-                    x01 = p[1][0] - p[0][0];
-                    y01 = p[1][1] - p[0][1];
-                    z01 = p[1][2] - p[0][2];
-                    x02 = p[2][0] - p[0][0];
-                    y02 = p[2][1] - p[0][1];
-                    z02 = p[2][2] - p[0][2];
-
-                    normal[0] = y01*z02 - z01*y02;
-                    normal[1] = z01*x02 - x01*z02;
-                    normal[2] = x01*y02 - y01*x02;
-
-                    /* the area of this facet is:
-                    *   0.5 * std::sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2])
-                    *
-                    * theta is the angle between this facet and horizontal
-                    *   tan_theta = std::sqrt(normal[0]*normal[0] + normal[1]*normal[1]) / normal[2]
-                    *   cos_theta = normal[2] / (2 * area)
-                    *
-                    * the area projected on the horizontal plane is:
-                    *   projected_area = area * cos_theta = 0.5 * normal[2]
-                    */
-                    projected_area = 0.5 * normal[2];
-                }
-
-                (*var.etmp)[i] = projected_area;
-
-                double shp2dx[NODES_PER_FACET], shp2dy[NODES_PER_FACET];
-                double iv = 1 / (2 * projected_area);
-                shp2dx[0] = iv * (p[1][1] - p[2][1]);
-                shp2dx[1] = iv * (p[2][1] - p[0][1]);
-                shp2dx[2] = iv * (p[0][1] - p[1][1]);
-                shp2dy[0] = iv * (p[2][0] - p[1][0]);
-                shp2dy[1] = iv * (p[0][0] - p[2][0]);
-                shp2dy[2] = iv * (p[1][0] - p[0][0]);
-
-                double D[NODES_PER_FACET][NODES_PER_FACET];
-                for (int j=0; j<NODES_PER_FACET; j++) {
-                    for (int k=0; k<NODES_PER_FACET; k++) {
-                        D[j][k] = (shp2dx[j] * shp2dx[k] +
-                                shp2dy[j] * shp2dy[k]);
-                    }
-                }
-
-                for (int j=0; j<NODES_PER_FACET; j++) {
-                    double slope = 0;
-                    for (int k=0; k<NODES_PER_FACET; k++)
-                        slope += D[j][k] * p[k][2];
-                    (*var.tmp_result)[i][j] = slope * projected_area;
-                }
-#else
                 /* The 1D diffusion operation is implemented ad hoc, not using FEM
                 * formulation (e.g. computing shape function derivation on the edges).
                 */
@@ -2040,7 +2091,6 @@ namespace {
                 const double dz = coord[n1][1] - coord[n0][1];
                 (*var.tmp_result)[i][0] = -dz / dx;
                 (*var.tmp_result)[i][1] = dz / dx;
-#endif
             }
 
 #ifndef ACC
@@ -2049,34 +2099,6 @@ namespace {
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<ntop; ++i) {
                 int n = top_nodes[i];
-#ifdef THREED
-                const int nsurf_sup = var.surfinfo.support_surf.size(i);
-                const int* surf_sup = var.surfinfo.support_surf.patch(i);
-
-                for (int j=0; j<nsurf_sup; ++j) {
-                    int k = surf_sup[j];
-                    total_dx[n] += (*var.etmp)[k];
-
-                    // this facet belongs to element e
-                    int e = top[k].first;
-                    // this facet is the f-th facet of e
-                    int f = top[k].second;
-
-                    ConstConnAccessor conn = (*var.connectivity)[e];
-                    int n0 = conn[NODE_OF_FACET[f][0]];
-                    int n1 = conn[NODE_OF_FACET[f][1]];
-                    int n2 = conn[NODE_OF_FACET[f][2]];
-
-                    const int nn[NODES_PER_FACET] = {n0, n1, n2};
-
-                    for (int m=0; m<NODES_PER_FACET; ++m) {
-                        if (nn[m] == n) {
-                            total_slope[n] += (*var.tmp_result)[k][m];
-                            break;
-                        }
-                    }
-                }
-#else
                 if (i == 0) {
                     total_dx[n] = (*var.etmp)[i];
                     total_slope[n] = (*var.tmp_result)[i][0];
@@ -2087,7 +2109,6 @@ namespace {
                     total_dx[n] = (*var.etmp)[i-1] + (*var.etmp)[i];
                     total_slope[n] = (*var.tmp_result)[i-1][1] + (*var.tmp_result)[i][0];
                 }
-#endif
             }
 
 #ifndef ACC
@@ -2098,13 +2119,10 @@ namespace {
                 // we don't treat edge nodes specially, i.e. reflecting bc is used for erosion.
                 int n = top_nodes[i];
                 double conv =  var.surfinfo.surf_diff * var.dt * total_slope[n] / total_dx[n];
-    #ifdef THREED
-                dh[i] -= conv;
-    #else
                 dh[i] -= surface_transport(var.surfinfo, coord[n][1], conv);
-    #endif
             }
         }
+#endif
 #ifdef NPROF_DETAIL
         nvtxRangePop();
 #endif
@@ -2854,9 +2872,8 @@ void update_surface_speed(const Variables& var, SurfaceInfo& surfinfo)
     surfinfo.max_surf_vel = maxdh / var.dt;
 }
 
-#ifndef THREED
-void advance_radial_surface(const Param& param, const Variables& var, array_t& coord,
-                            SurfaceInfo& surfinfo, bool distributed)
+void advance_spherical_surface(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, bool distributed)
 {
     const double diffusivity = param.control.fixed_dt == 0 ? surface_diffusivity_max(param) : 0;
     const int owned = distributed ? mpi_node_end(var) : var.nnode;
@@ -2864,17 +2881,25 @@ void advance_radial_surface(const Param& param, const Variables& var, array_t& c
     double_vec total;
     double remaining = var.dt;
     do {
+#ifdef THREED
+        surface_diffusion_facets(param, var, diffusivity > 0);
+#else
         radial_surface_terms(var, true);
+#endif
         double dt = remaining;
         if (diffusivity > 0) {
             // The surface has moved. Choose a common stable interval on this geometry.
+#ifdef THREED
+            double limit = facet_surface_bound(var, diffusivity, owned);
+#else
             double limit = radial_surface_bound(var, diffusivity, owned, true);
+#endif
 #ifdef USEMPI
             if (distributed) var.mpi->minimum(&limit, 1);
 #endif
             dt = std::min(remaining, limit);
             if (!(dt > 0) || remaining - dt == remaining) {
-                const char* msg = "Radial surface diffusion cannot advance on the current top edges.";
+                const char* msg = "Spherical surface diffusion cannot advance on the current mesh.";
                 if (distributed) die_together(EXIT_MESH_QUALITY, msg);
                 die(EXIT_MESH_QUALITY, msg);
             }
@@ -2883,7 +2908,11 @@ void advance_radial_surface(const Param& param, const Variables& var, array_t& c
             total.resize(surfinfo.ntop, 0.0);
             subcycled = true;
         }
+#ifdef THREED
+        diffuse_surface_facets(var, dt, owned, diffusivity > 0);
+#else
         diffuse_radial_surface(var, param.mesh.outer_radius, dt, owned, diffusivity > 0);
+#endif
 #ifdef USEMPI
         if (distributed) share_surface_dh(var);
 #endif
@@ -2903,7 +2932,6 @@ void advance_radial_surface(const Param& param, const Variables& var, array_t& c
     }
     update_surface_speed(var, surfinfo);
 }
-#endif
 
 } // namespace
 
@@ -2916,12 +2944,10 @@ void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, 
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
                                 SurfaceInfo& surfinfo, bool distributed)
 {
-#ifndef THREED
     if (param.mesh.geometry_option != 0 && param.control.surface_process_option == 1) {
-        advance_radial_surface(param, var, coord, surfinfo, distributed);
+        advance_spherical_surface(param, var, coord, surfinfo, distributed);
         return;
     }
-#endif
     compute_surface_dh(param, var, coord);
     apply_surface_dh(param, var, coord, surfinfo);
 }

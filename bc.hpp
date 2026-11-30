@@ -60,7 +60,7 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
 void correct_surface_element(const Variables& var, double_vec& volume, tensor_t& stress, \
                               tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
 // Moves the top nodes and accumulates changes for the mesh-check marker update.
-// Adaptive radial diffusion can take several substeps on the advected mesh.
+// Adaptive spherical diffusion can take several substeps on the advected mesh.
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
                                 SurfaceInfo& surfinfo, bool distributed = false);
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord);

@@ -1237,25 +1237,22 @@ struct MpiSimulation::Impl {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment
                 // (2D) holds only ghost top nodes and has nothing to diffuse over.
-#ifndef THREED
+                double_vec* etmp = var.etmp;
+                elem_cache* terms = var.tmp_result;
+                if (!surface_etmp.empty()) {
+                    var.etmp = &surface_etmp;
+                    var.tmp_result = &surface_terms;
+                }
                 if (param.mesh.geometry_option != 0)
                     update_surface_topography(param, var, *var.coord, var.surfinfo, true);
-                else
-#endif
-                {
-                    if (!surface_etmp.empty()) {
-                        double_vec* etmp = var.etmp;
-                        elem_cache* terms = var.tmp_result;
-                        var.etmp = &surface_etmp;
-                        var.tmp_result = &surface_terms;
+                else {
+                    if (!surface_etmp.empty())
                         compute_surface_dh(param, var, *var.coord);
-                        #pragma acc wait
-                        var.etmp = etmp;
-                        var.tmp_result = terms;
-                    }
                     share_surface_dh(var);
                     apply_surface_dh(param, var, *var.coord, var.surfinfo);
                 }
+                var.etmp = etmp;
+                var.tmp_result = terms;
                 allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;

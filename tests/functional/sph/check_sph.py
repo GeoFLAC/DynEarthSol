@@ -3162,6 +3162,120 @@ def check_advected_sector_diffusion(tmp):
                    error < 2e-9, 'largest coordinate difference %.3g m' % error)
 
 
+def check_advected_chunk_diffusion(tmp):
+    """A 3D diffusion step uses the stiffness of the top after advection."""
+    what = 'surface diffusion on an advected chunk'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    radius, kappa = 1e6, 40
+    cfg = case(mesh=dict(CHUNK, outer_radius=radius, zlength=90e3, xlength=350e3, ylength=300e3,
+                         resolution=45e3, chunk_center_lon=0, chunk_center_lat=0, chunk_azimuth=0,
+                         quality_check_step_interval=50),
+               sim={'max_steps': 0, 'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': 0, 'has_moving_mesh': 'yes', 'surface_process_option': 1,
+                        'surface_diffusivity': kappa, 'has_thermal_diffusion': 'no'})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, exe3d)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    checkpoint = tmp / 'seed.chkpt.000000.vtkhdf'
+    with h5py.File(checkpoint) as f:
+        dt = np.asarray(f['dt']).item()
+        facets = f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0]
+    top, indices = np.unique(facets, return_inverse=True)
+    indices = indices.reshape(facets.shape)
+
+    def matrix(points):
+        p = points[facets]
+        up = p.mean(axis=1)
+        up /= np.linalg.norm(up, axis=1)[:, None]
+        twice = np.abs(np.sum(up * np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1))
+        grad = np.cross(up[:, None], p[:, [2, 0, 1]] - p[:, [1, 2, 0]]) / twice[:, None, None]
+        stiffness = np.zeros((len(top), len(top)))
+        mass = np.zeros(len(top))
+        np.add.at(stiffness, (indices[:, :, None], indices[:, None, :]),
+                  twice[:, None, None] / 2 * (grad @ grad.transpose(0, 2, 1)))
+        np.add.at(mass, indices.ravel(), np.repeat(twice / 2, 3))
+        return stiffness, mass
+
+    with h5py.File(save, 'r+') as f:
+        x, conn = f['coordinate'][:], f['connectivity'][:]
+        flags = f['bcflag'][:].ravel().astype(int)
+        edges = np.unique(np.sort(facets[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
+        edges = edges[(flags[edges] == 32).all(axis=1)]
+        length = np.linalg.norm(x[edges[:, 0]] - x[edges[:, 1]], axis=1)
+
+        def signed_volumes(points):
+            return np.linalg.det(points[conn[:, 1:]] - points[conn[:, :1]])
+
+        volume0 = signed_volumes(x)
+        strongest = 0
+        # Squeeze an interior edge while keeping all tetrahedra oriented after advection.
+        for pair in edges[np.argsort(length)[:8]]:
+            pos = x.copy()
+            pos[pair[1]] *= 1 + 1000 / np.linalg.norm(pos[pair[1]])
+            r = np.linalg.norm(pos[pair], axis=1)
+            unit = pos[pair] / r[:, None]
+            dot = np.clip(unit[0] @ unit[1], -1, 1)
+            theta = np.arccos(dot)
+            tangent = (unit[::-1] - dot * unit) / np.sin(theta)
+            move = np.zeros_like(x)
+            for fraction in (0.90, 0.95, 0.97, 0.99):
+                move[pair] = (r * np.tan(fraction * theta / 2))[:, None] * tangent
+                adv = pos + move
+                if np.min(signed_volumes(adv) / volume0) <= 0.02:
+                    continue
+                K, M = matrix(adv)
+                strength = np.max(K.diagonal() / M)
+                if strength > strongest:
+                    strongest = strength
+                    source, displacement = pos, move.copy()
+        expect(what + ' finds a compressed valid mesh', strongest > 0)
+        if strongest == 0:
+            return
+        K, M = matrix(source)
+        dt = min(dt, 2 / (3 * kappa * np.max(K.diagonal() / M)))
+        set_nodal(f, 'coordinate', source)
+        set_nodal(f, 'velocity', displacement / dt)
+    with h5py.File(checkpoint, 'r+') as f:
+        f['dt'][...] = dt
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0',
+                      max_steps='1')
+    if not ran(what, run(tmp, 'diffusion', cfg, exe3d)):
+        return
+    cfg['control'].update(fixed_dt=str(dt), surface_process_option='0')
+    if not ran(what + ' advection alone', run(tmp, 'advection', cfg, exe3d)):
+        return
+    with (h5py.File(tmp / 'advection.save.000001.vtkhdf') as adv,
+          h5py.File(tmp / 'diffusion.save.000001.vtkhdf') as got):
+        y, actual = adv['coordinate'][:], got['coordinate'][:]
+        expect(what + ' compares at the same time and connectivity',
+               np.asarray(adv['time_sec']).item() == np.asarray(got['time_sec']).item() == dt
+               and np.array_equal(got['connectivity'][:], conn))
+    K, M = matrix(y)
+    scaled_step = kappa * dt * np.linalg.eigvalsh(K / np.sqrt(M[:, None] * M[None, :]))[-1]
+    expect(what + ' exercises an unstable unsplit interval', scaled_step > 2,
+           'kappa dt lambda %.6g' % scaled_step)
+    remaining = dt
+    while remaining > 0:
+        K, M = matrix(y)
+        step = min(remaining, 2 / (3 * kappa * np.max(K.diagonal() / M)))
+        if not 0 < step <= remaining or remaining - step == remaining:
+            expect(what + ' advances in the reference calculation', False)
+            return
+        r = np.linalg.norm(y[top], axis=1)
+        dh = -kappa * step * (K @ (r - radius)) / M
+        y[top] *= (1 + dh / r)[:, None]
+        remaining -= step
+    error = np.max(np.abs(np.linalg.norm(y[top], axis=1) - np.linalg.norm(actual[top], axis=1)))
+    expect(what + ' agrees with independently integrated facet diffusion', error < 2e-8,
+           'largest radius error %.3g m' % error)
+    expect(what + ' keeps the tetrahedra oriented', np.all(signed_volumes(actual) / volume0 > 0))
+
+
 def check_remesh_traction(tmp):
     """A tilted free surface retains tangential stress and removes normal traction."""
     what = 'SPR on a tilted sector surface'
@@ -3345,6 +3459,7 @@ try:
         check_chunk_walls(tmp)
         check_meridian_damping(tmp / 'meridian')
         check_chunk_diffusion(tmp)
+        check_advected_chunk_diffusion(tmp / 'chunk-diffusion-advected')
         check_wide_chunk(tmp)
         check_shell(tmp)
 finally:

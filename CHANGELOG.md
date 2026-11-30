@@ -336,6 +336,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   angle wrapping and restart. Adaptive timesteps also honor the projected
   surface diffusion limit. Diffusion subdivides the step if the advected
   surface needs a shorter interval. The depth profile follows the current arc.
+- Adaptive surface diffusion in a 3D chunk takes shorter substeps when the
+  top triangles deform and reduce the stable interval.
 - Active surface diffusion requires finite, nonnegative diffusivity and
   applicable scaling ratios. Restarts ignore unused diffusion settings
   when restoring the saved timestep.
