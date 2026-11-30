@@ -200,7 +200,7 @@ def main():
     results = {"comparison": "All VTKHDF datasets exact and finite; walltime_sec excluded",
                "executables": {k: str(v) for k, v in executables.items()}, "checks": []}
 
-    def run(name, cfg, exe, ranks=None, threads=1):
+    def run(name, cfg, exe, ranks=None, threads=1, *, expected_failure=False):
         directory = work / name
         directory.mkdir()
         with (directory / "model.cfg").open("w") as f:
@@ -209,7 +209,7 @@ def main():
         if ranks is not None:
             command = launcher + ["-n", str(ranks)] + command
         run_env = dict(env, OMP_NUM_THREADS=str(threads))
-        log, elapsed = execute(command, directory, run_env)
+        log, elapsed = execute(command, directory, run_env, expected_failure=expected_failure)
         return directory, metrics(log, elapsed)
 
     # Keep example geometry, materials and physics. Only cap run duration and
@@ -398,6 +398,33 @@ def main():
                                               timing=timing, checkpoint_source=str(written)))
                 print(f"{name}: restart on two ranks from an MPI checkpoint inside the ramp: "
                       f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+            if kind == "subfaults":
+                cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(reference / "result"),
+                                  restarting_from_frame="2")
+                equivalent = work / f"{name}-equivalent.txt"
+                equivalent.write_text("# Same source in a new file\n" + table.read_text())
+                cfg["source"]["subfault_filename"] = str(equivalent)
+                resumed, timing = run(f"{name}-restart", cfg, mpi, 2)
+                for frame in range(3, steps + 1):
+                    compare_physical_hdf5(reference, resumed, frame)
+                    compare_physical_hdf5(reference, resumed, frame, kind="chkpt", group="/")
+                results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=True, timing=timing))
+
+                changed = work / f"{name}-changed.txt"
+                rows = [line.split() for line in table.read_text().splitlines()]
+                rows[0][6] = "2"
+                changed.write_text("".join(" ".join(row) + "\n" for row in rows))
+                cfg["source"]["subfault_filename"] = str(changed)
+                for difference in ("amplitude", "disabled"):
+                    if difference == "disabled":
+                        cfg["source"]["slip_option"] = "0"
+                    rejected, _ = run(f"{name}-restart-{difference}", cfg, mpi, 2, expected_failure=True)
+                    log = (rejected / "run.log").read_text()
+                    if ("[DES exit 22]" not in log or
+                            "Cannot change the prescribed slip source during an active ramp" not in log):
+                        raise RuntimeError(f"{name}: {difference} restart did not report a source mismatch")
+                print(f"{name}: equivalent source restarts exactly; changed and disabled sources are rejected",
+                      flush=True)
 
     # Surface option 1 runs on the ranks between mesh checks, so the 3D checkpoints written
     # between them hold surface accumulators collected from the ranks.

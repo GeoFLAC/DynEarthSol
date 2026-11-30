@@ -2,11 +2,13 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <vector>
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "binaryio.hpp"
 #include "matprops.hpp"
 #include "prescribed_slip.hpp"
 #include "utils.hpp"
@@ -53,10 +55,8 @@ SlipPatch scaled_patch(const Source& src)
 }
 
 
-std::vector<SlipPatch> slip_patches(const Param& param)
+std::vector<SlipPatch> single_slip_patch(const Source& src)
 {
-    std::vector<SlipPatch> patches;
-    const Source& src = param.source;
     if (src.slip_option == 1) {
         SlipPatch p;
         for (int d=0; d<NDIMS; ++d)
@@ -68,16 +68,49 @@ std::vector<SlipPatch> slip_patches(const Param& param)
         p.width = src.patch_width;
         p.slip = src.patch_slip;
         p.moment = 0;
-        patches.push_back(p);
+        return {p};
     }
-    else if (src.slip_option == 2) {
-        patches.push_back(scaled_patch(src));
-    }
-    else if (src.slip_option == 3) {
-        patches = read_subfault_table(src.subfault_filename);
-    }
-    return patches;
+    return {scaled_patch(src)};
 }
+
+constexpr const char* source_size_field = "prescribed slip source size";
+constexpr const char* source_field = "prescribed slip source";
+constexpr const char* band_field = "prescribed slip eigenstrain";
+
+// Compare source values in cfg units before using a checkpointed band.
+// Parsed subfault values are independent of table paths and formatting.
+double_vec checkpoint_source(const Param& param)
+{
+    const Source& src = param.source;
+    if (!src.slip_option) return {};
+    double_vec values{static_cast<double>(src.slip_option), src.slip_start_time_in_yr,
+                      src.slip_duration_in_yr, src.band_halfwidth, param.mesh.resolution};
+    if (src.slip_option == 3) {
+        constexpr int values_per_patch = NDIMS == 3 ? NDIMS + 6 : NDIMS + 5;
+        values.reserve(values.size() + src.subfaults.size() * values_per_patch);
+        for (const SlipPatch& patch : src.subfaults) {
+            values.insert(values.end(), patch.center, patch.center + NDIMS);
+            values.insert(values.end(), {patch.strike, patch.dip, patch.rake, patch.slip, patch.width});
+#ifdef THREED
+            values.push_back(patch.length);
+#endif
+        }
+    } else {
+        values.insert(values.end(), {src.patch_strike, src.patch_dip, src.patch_rake});
+        if (src.slip_option == 1) {
+            values.insert(values.end(), src.patch_center.begin(), src.patch_center.end());
+            values.insert(values.end(), {src.patch_slip, src.patch_width});
+#ifdef THREED
+            values.push_back(src.patch_length);
+#endif
+        } else {
+            values.insert(values.end(), src.hypocenter.begin(), src.hypocenter.end());
+            values.insert(values.end(), {src.magnitude, static_cast<double>(src.scaling_relation_option)});
+        }
+    }
+    return values;
+}
+
 
 
 // (east, north, up) -> model components; 2D keeps east and up
@@ -130,7 +163,9 @@ double dot(const double a[NDIMS], const double b[NDIMS])
 
 void build_slip_eigenstrain(const Param& param, Variables& var)
 {
-    const std::vector<SlipPatch> patches = slip_patches(param);
+    const Source& src = param.source;
+    const auto single = src.slip_option == 3 ? std::vector<SlipPatch>{} : single_slip_patch(src);
+    const auto& patches = src.slip_option == 3 ? src.subfaults : single;
     const double halfwidth = param.source.band_halfwidth * param.mesh.resolution;
     const bool report_each = patches.size() <= 10;
 
@@ -366,6 +401,54 @@ double slip_ramp_fraction(const Param& param, double time)
     if (time <= t0) return 0;
     if (time >= t0 + duration) return 1;
     return (time - t0) / duration;
+}
+
+
+void write_prescribed_slip_checkpoint(const Param& param, const Variables& var, HDF5Output& output)
+{
+    if (!param.source.slip_option) return;
+    const double fraction = slip_ramp_fraction(param, var.time);
+    const bool active = 0 < fraction && fraction < 1;
+    if (!active && !var.slip_eigenstrain) return;
+
+    // An active ramp may have no band just after remeshing. A band from the final
+    // increment can persist until the next step, but must never seed another source.
+    const double_vec source = active ? checkpoint_source(param) : double_vec{};
+    if (source.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        die(EXIT_RUNTIME_RESOURCE, "Prescribed slip source is too large to checkpoint.");
+    output.write_scalar(static_cast<int>(source.size()), source_size_field);
+    if (active) output.write_aux_array(source, source_field, source.size());
+    if (var.slip_eigenstrain)
+        output.write_array(*var.slip_eigenstrain, band_field, var.slip_eigenstrain->size());
+}
+
+
+void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Input& input)
+{
+    const bool has_band = input.has_array(band_field);
+    if (input.has_array(source_size_field)) {
+        int size;
+        input.read_scalar(size, source_size_field);
+        if (size == 0) return;
+
+        constexpr const char* mismatch = "Cannot change the prescribed slip source during an active ramp; "
+                                         "restore the checkpoint's source inputs.";
+        const double_vec expected = checkpoint_source(param);
+        if (size < 0 || static_cast<std::size_t>(size) != expected.size())
+            die(EXIT_IO_RESTART, mismatch);
+        double_vec stored(expected.size());
+        input.read_array(stored, source_field);
+        if (stored != expected) die(EXIT_IO_RESTART, mismatch);
+    } else if (has_band && param.source.slip_option) {
+        const double fraction = slip_ramp_fraction(param, var.time);
+        if (fraction == 0 || fraction == 1) return;
+        std::cerr << "Warning: checkpoint has a prescribed slip band without its source inputs; "
+                     "continue with the original source settings.\n";
+    }
+    if (has_band && param.source.slip_option) {
+        var.slip_eigenstrain = new tensor_t(var.nelem);
+        input.read_array(*var.slip_eigenstrain, band_field);
+    }
 }
 
 

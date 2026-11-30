@@ -18,15 +18,8 @@
 // hanging wall's motion relative to the footwall, and the normal points into the hanging
 // wall.
 
-// One rectangular patch (a segment in 2D, per unit length out of the plane).
-struct SlipPatch {
-    double center[NDIMS];   // in m
-    double strike, dip, rake;
-    double length;          // along strike, in m; in 2D it only sizes a moment's slip
-    double width;           // down dip, in m
-    double slip;            // in m
-    double moment;          // if > 0 (in N m), slip = moment / (band's mean shear modulus x length x width)
-};
+class HDF5Input;
+class HDF5Output;
 
 // The patches of source.subfault_filename: one per line, 'x y z strike dip rake slip length
 // width' in the model's frame (m, degrees; x, y, z the patch center); '#' starts a comment.
@@ -48,6 +41,9 @@ void slip_patch_frame(double strike, double dip, double rake,
 // [source.slip_start_time_in_yr, + source.slip_duration_in_yr], a step if the
 // duration is 0.
 double slip_ramp_fraction(const Param& param, double time);
+
+void write_prescribed_slip_checkpoint(const Param& param, const Variables& var, HDF5Output& output);
+void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Input& input);
 
 // Fraction applied by the step that ends at time and lasts dt. Consecutive steps
 // telescope, so they sum to 1 over the ramp, to rounding, whatever dt does.

@@ -13,6 +13,7 @@
 #include "matprops.hpp"
 #include "monitor.hpp"
 #include "output.hpp"
+#include "prescribed_slip.hpp"
 #include "mpi_simulation.hpp"
 #include "utils.hpp"
 #include "mesh.hpp"
@@ -457,10 +458,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     }
     if (param.control.has_hydraulic_diffusion)
         bin.write_array(*var.dppressure, "pending pore pressure increment", var.dppressure->size());
-    // Within the slip ramp only: a restart rebuilding the band from its own, already slipped
-    // mesh would differ from the band the continuous run keeps (about 1e-5 of the slip).
-    if (var.slip_eigenstrain)
-        bin.write_array(*var.slip_eigenstrain, "prescribed slip eigenstrain", var.slip_eigenstrain->size());
+    write_prescribed_slip_checkpoint(param, var, bin);
     if (param.control.has_PT) {
         if (param.control.PT_use_running_scale) {
             bin.write_scalar(var.PT_initial_residual_max, "PT initial residual maximum");

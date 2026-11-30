@@ -2375,7 +2375,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (p.source.subfault_filename.empty()) {
                 die(EXIT_CONFIG_VALUE, "source.subfault_filename must be given.");
             }
-            read_subfault_table(p.source.subfault_filename);  // dies on a bad table
+            p.source.subfaults = read_subfault_table(p.source.subfault_filename);
         }
         if (p.source.slip_option == 1 || p.source.slip_option == 2) {
             if (!(p.source.patch_dip > 0 && p.source.patch_dip <= 90)) {

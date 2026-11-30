@@ -593,6 +593,16 @@ struct Monitor {
     bool output_state_variable;
 };
 
+// One rectangular patch (a segment in 2D, per unit strike length).
+struct SlipPatch {
+    double center[NDIMS];   // in m
+    double strike, dip, rake;
+    double length;          // along strike, in m; in 2D it only sizes a moment's slip
+    double width;           // down dip, in m
+    double slip;            // in m
+    double moment;          // if > 0 (in N m), slip = moment / (band's mean shear modulus x length x width)
+};
+
 // Prescribed fault slip, applied as an eigenstrain in a band of elements around each
 // patch (prescribed_slip.hpp). Coordinates: x east, y north, z up; angles in degrees.
 struct Source {
@@ -617,6 +627,7 @@ struct Source {
 
     // slip_option 3: a table of patches, e.g. from a finite-fault inversion
     std::string subfault_filename;
+    std::vector<SlipPatch> subfaults;
 };
 
 struct PointCloud {
