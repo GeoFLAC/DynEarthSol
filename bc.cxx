@@ -1711,6 +1711,36 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
     }
 }
 
+// Holds each top element's volume before the surface move for correct_surface_element.
+// volume_old is free for this: update_mesh swaps it into volume, which compute_volume fills.
+void hold_top_volumes(const Variables& var)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.ntop_elems; i++) {
+        const int e = (*var.top_elems)[i];
+        (*var.volume_old)[e] = compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    }
+}
+
+// update_mesh swaps volume into volume_old next. The volume carried by correct_surface_element
+// makes the rheology's dv = volume/volume_old - 1 the mechanical change alone; the volume
+// after the move would make dv zero and freeze the mean stress of the top elements.
+void restore_top_volumes(const Variables& var, double_vec& volume)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, volume)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.ntop_elems; i++) {
+        const int e = (*var.top_elems)[i];
+        volume[e] = (*var.volume_old)[e];
+    }
+    #pragma acc wait   // update_mesh swaps the pointers that these kernels read
+}
+
 void correct_surface_element(const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
 {
@@ -1725,7 +1755,10 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
         double new_volumes = compute_volume(coord1);
-        double rdv =  new_volumes / volume[e];
+        // The growth by the surface move alone (volume_old holds the volume before it);
+        // volume_old then carries the previous volume, scaled by that growth.
+        double rdv =  new_volumes / (*var.volume_old)[e];
+        (*var.volume_old)[e] = volume[e] * rdv;
         volume[e] = new_volumes;
         if (rdv < 1.0) continue;
 
@@ -1860,6 +1893,7 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
+    hold_top_volumes(var);
     update_surface_topography(param, var, coord, surfinfo);
 
     correct_surface_element(var, volume, stress, strain, strain_rate, plstrain);
@@ -1903,6 +1937,9 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     }
 #endif
+
+    // Last: the marker updates above read the volume after the move.
+    restore_top_volumes(var, volume);
 
 
 

@@ -26,6 +26,11 @@ bool side_wall_vbc_is_inflow(const BC &bc, int t, double time_in_yr);
 bool side_wall_vbc_is_outflow(const BC &bc, int t, double time_in_yr);
 void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t& force);
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
+// hold_top_volumes goes before the surface move and restore_top_volumes after
+// correct_surface_element, which reads the held volumes: surface_processes and the MPI
+// surface steps.
+void hold_top_volumes(const Variables& var);
+void restore_top_volumes(const Variables& var, double_vec& volume);
 void correct_surface_element(const Variables& var, double_vec& volume, tensor_t& stress, \
                               tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
 // Moves the top nodes by this step's surface process and accumulates what the
