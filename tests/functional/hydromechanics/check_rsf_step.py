@@ -53,7 +53,7 @@ from des_case import provenance, run_des, write_json
 def configs(refine):
     dt = 1.0/refine
     n1, n2 = int(T1*refine), int(T2*refine)
-    base = ps.config(2, 'elasto-plastic-rate-state-friction', C, P, BIOT)
+    base = ps.config(2, 'elasto-plastic-rate-state-friction', C, P, BIOT, failure_coeff=1.)
     base['sim'].update(max_steps=str(n1), output_step_interval='1', checkpoint_frame_interval='1',
                        has_initial_checkpoint='true', max_time_in_yr='1')
     base['control'].update(fixed_dt=repr(dt), rsf_slip_rate_projection_option='1')
