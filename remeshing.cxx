@@ -2241,6 +2241,14 @@ int collect_bad_output(const Param &param, const MMGOutput &out,
     return nbad;
 }
 
+void warn_bad_output_without_frozen(int nbad)
+{
+    std::cout << "      [quality] WARNING: MMG output has " << nbad
+              << " below-min_quality/tiny element(s) and nothing frozen in reach; keeping this "
+                 "mesh (a tiny element where the free surface meets a wall can need a larger "
+                 "mmg_hausd_factor).\n";
+}
+
 // Post-output gate: around each MMG output element that collect_bad_output flags (MMG repaired
 // the trigger element, frozen neighbours blocked the fix, the badness moved next door), unfreeze
 // the still-required input entities with GRADED freedom:
@@ -2253,6 +2261,14 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
                              int attempt,
                              std::vector<char> &req_node, std::vector<char> &req_elem)
 {
+    const auto required = [](char flag) { return flag != 0; };
+    if (std::none_of(req_node.begin(), req_node.end(), required)
+        && std::none_of(req_elem.begin(), req_elem.end(), required)) {
+        const int nbad = collect_bad_output(param, out, nullptr, nullptr);
+        if (nbad) warn_bad_output_without_frozen(nbad);
+        return 0;
+    }
+
     std::vector<double> bad_c;    // bad output element centroids (NDIMS each)
     std::vector<double> bad_r;    // matching locality radii (longest edge)
     std::vector<double> bad_q, bad_v;   // their quality and volume / tiny_vol, for the retry line
@@ -2344,11 +2360,7 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
             if (!req_node[el[k]]) { req_elem[e] = 0; ++nfreed_hinge; break; }
     }
     const int nfreed = nfreed_core + nfreed_hinge;
-    if (!nfreed)
-        std::cout << "      [quality] WARNING: MMG output has " << nbad
-                  << " below-min_quality/tiny element(s) and nothing frozen in reach; keeping this "
-                     "mesh (a tiny element where the free surface meets a wall can need a larger "
-                     "mmg_hausd_factor).\n";
+    if (!nfreed) warn_bad_output_without_frozen(nbad);
     else {
         // each bad element: low quality and/or tiny volume, and where, so a spot that
         // fails at every remesh is recognisable

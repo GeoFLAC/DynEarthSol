@@ -305,6 +305,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   displacement, so changes in surface sampling do not appear as ground motion.
 - Remeshed surface nodes inherit their reference elevation from the old surface.
   An initially level surface keeps its exact datum through repeated remeshing.
+- MMG skips the overlap search after remeshing when it has no frozen mesh
+  entities to release. The mesh quality check still runs.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
