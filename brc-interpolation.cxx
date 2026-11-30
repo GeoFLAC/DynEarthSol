@@ -335,12 +335,84 @@ void prepare_interpolation(const Variables &var,
     // std::cout << '\n';
 }
 
+// The vertical reference on the free surface is a trace of the old surface field.
+// Bulk weights may sample below that surface, even when the containing element exists.
+void transfer_surface_height(const Variables &var, const array_t &old_coord,
+                             const conn_t &old_connectivity, const int_vec &old_top,
+                             const brc_t &brc, const int_vec &el, const std::vector<char> &outside,
+                             array_t &target)
+{
+    if (old_top.empty()) return;
+    const int z = NDIMS - 1;
+    const array_t &reference = *var.coord0;
+    const double elevation = reference[old_top.front()][z];
+    if (std::all_of(old_top.begin(), old_top.end(), [&](int n) { return reference[n][z] == elevation; })) {
+        for (int n = 0; n < var.nnode; ++n)
+            if ((*var.bcflag)[n] & BOUNDZ1) target[n][z] = elevation;
+        return;
+    }
+
+    std::vector<char> was_top(old_coord.size(), 0);
+    for (int n : old_top) was_top[n] = 1;
+    int_vec fallback;
+    for (int n = 0; n < var.nnode; ++n) {
+        if (!((*var.bcflag)[n] & BOUNDZ1)) continue;
+        ConstConnAccessor conn = old_connectivity[el[n]];
+        if (outside[n]) {
+            // The largest weight identifies the nearest node used for the bulk fallback.
+            int nearest = 0;
+            for (int j = 1; j < NODES_PER_ELEM; ++j)
+                if (brc[n][j] > brc[n][nearest]) nearest = j;
+            if (was_top[conn[nearest]]) target[n][z] = reference[conn[nearest]][z];
+            else fallback.push_back(n);
+            continue;
+        }
+
+        // Restrict the bulk stencil to the surface vertices and normalise it on that simplex.
+        double weight = 0.0, height = 0.0;
+        bool surface_only = true;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double w = brc[n][j];
+            if (w == 0.0) continue;
+            if (!was_top[conn[j]] || w < 0.0) {
+                surface_only = false;
+                continue;
+            }
+            weight += w;
+            height += w * reference[conn[j]][z];
+        }
+        if (surface_only && weight > 0.0) continue;
+        if (weight > 0.0) target[n][z] = height / weight;
+        else fallback.push_back(n);
+    }
+    if (fallback.empty()) return;
+
+    // An interior stencil has no trace. Extend the nearest old surface datum in current coordinates.
+    array_t points(old_top.size());
+    for (std::size_t i = 0; i < old_top.size(); ++i)
+        for (int d = 0; d < NDIMS; ++d) points[i][d] = old_coord[old_top[i]][d];
+    const PointCloud cloud(points);
+    const NANOKDTree tree(NDIMS, cloud);
+    for (int n : fallback) {
+        double q[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) q[d] = (*var.coord)[n][d];
+        std::size_t nearest;
+        double distance;
+        KNNResultSet result(1);
+        result.init(&nearest, &distance);
+        if (!tree.findNeighbors(result, q))
+            die(EXIT_RUNTIME_LOOKUP, "No old surface node for the reference elevation.");
+        target[n][z] = reference[old_top[nearest]][z];
+    }
+}
+
 } // anonymous namespace
 
 void barycentric_node_interpolation(const Param &param, Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
+                                    const int_vec &old_top,
                                     RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -404,9 +476,10 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
 
     #pragma acc wait
 
-    if (param.mesh.remeshing_option != 13) {  // Option 13 restores the top and wall profiles separately.
+    transfer_surface_height(var, old_coord, old_connectivity, old_top, brc, el, rs.node_outside,
+                            *new_coord0);
+    if (param.mesh.remeshing_option != 13) {  // Option 13 restores horizontal displacement separately.
         // Outside the old mesh, extend horizontal displacement from the fallback point.
-        // Keep the vertical reference so the new surface geometry sets the elevation change.
         for (int i = 0; i < n; ++i) {
             if (!rs.node_outside[i] || !((*var.bcflag)[i] & BOUNDZ1)) continue;
             ConstConnAccessor conn = old_connectivity[el[i]];

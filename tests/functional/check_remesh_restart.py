@@ -30,7 +30,8 @@ def check_surface_displacement(before, after):
     with h5py.File(before, 'r') as old, h5py.File(after, 'r') as new:
         np.testing.assert_array_equal(old['steps'][()], new['steps'][()])
         np.testing.assert_array_equal(old['time_sec'][()], new['time_sec'][()])
-        ndims = old['coord0'].shape[1]
+        old_reference = old['coord0'][()]
+        ndims = old_reference.shape[1]
         original = old['displacement'][()][:, :ndims - 1]
         top = (new['bcflag'][()].ravel() & 32) != 0  # BOUNDZ1 in constants.hpp
         assert top.any(), after
@@ -38,10 +39,17 @@ def check_surface_displacement(before, after):
         lower, upper = original.min(axis=0), original.max(axis=0)
         # P1 interpolation and nearest-point extension preserve the old nodal bounds.
         # Allow for cancellation in x - coord0 and the remapper's face tolerance.
-        tolerance = (128 * np.finfo(float).eps * np.abs(old['coord0'][()]).max()
+        tolerance = (128 * np.finfo(float).eps * np.abs(old_reference).max()
                      + 1e-9 * np.max(upper - lower))
         assert np.all((lower - tolerance <= updated) & (updated <= upper + tolerance)), (
             after, lower, upper, updated.min(axis=0), updated.max(axis=0))
+        old_top = (old['bcflag'][()].ravel() & 32) != 0
+        old_height = old_reference[old_top, -1]
+        new_height = new['coord0'][()][top, -1]
+        assert np.all((old_height.min() - tolerance <= new_height)
+                      & (new_height <= old_height.max() + tolerance)), (
+            after, 'surface reference elevation', old_height.min(), old_height.max(),
+            new_height.min(), new_height.max())
 
 
 def check_remesh_frames(model):
@@ -68,7 +76,12 @@ def check_curved_surface(exe, out, ndims):
         cfg['mesh'].update(xlength='10000', ylength='4000', zlength='4000')
     run = run_des(exe, out, 'input', cfg)
     assert 'Remeshing starts' in run.stdout, out
-    check_remesh_frames(out/'surface')
+    # The initially flat surface keeps its reference elevation of 0 through every remesh. MMG
+    # rescales coordinates, so the initial surface itself can sit a round-off away from 0.
+    for row in check_remesh_frames(out/'surface'):
+        with h5py.File(out/f"surface.save.{row['frame']:06d}.vtkhdf", 'r') as frame:
+            top = (frame['bcflag'][()].ravel() & 32) != 0
+            np.testing.assert_allclose(frame['coord0'][()][top, -1], 0.0, rtol=0, atol=1e-6)
 
 
 def check_continuation(exe, out, cfg):

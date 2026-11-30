@@ -9,6 +9,7 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
+                                    const int_vec &old_top,
                                     RemeshScratch &rs);
 
 void barycentric_node_interpolation_forT(const Variables &var,

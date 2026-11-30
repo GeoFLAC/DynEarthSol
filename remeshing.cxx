@@ -4380,7 +4380,7 @@ int nearest_patch_node(const Variables &var, int n, int nd, Use use)
 // at their position, the wall-normal coord0 from SideProfile::wall_shift and, in 3D, the
 // along-strike coord0 from a neighbour. The band's elements get zero strain and the profile
 // radiogenic source; stress and RSF keep their remap. Then, inflow or not, the coord0 that the
-// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated.
+// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated horizontally.
 // MUST run before the plstrain_remesh snapshot, so the zeroed plstrain seeds the freeze baseline.
 void restore_side_fields(const Param &param, Variables &var,
                          const SideInflowState &sis, const std::vector<char> &node_outside)
@@ -4501,10 +4501,9 @@ void restore_side_fields(const Param &param, Variables &var,
     // just outside the old one, so the fallback copied coord0 from the nearest old node, up to an
     // element away. Re-seat the horizontal components from the displacement of the nearest
     // connected node whose coord0 is no such copy: a top node for a top node, a node above the
-    // floor for a bottom one (remesh() does the same for the pure-bottom nodes). A top node takes
-    // the source's vertical reference itself: along the top it varies only with the initial
-    // topography, the vertical displacement also with surface processes. remesh() resets a bottom
-    // node's vertical reference. The error left is |grad u| x one spacing. Only coord0 needs this:
+    // floor for a bottom one (remesh() does the same for the pure-bottom nodes). The top's vertical
+    // reference comes from the surface trace; remesh() resets the bottom's vertical reference.
+    // The error left is |grad u| x one spacing. Only coord0 needs this:
     // a smooth field is off only by its change over that distance, and update_temperature
     // re-imposes the top temperature. The other outside nodes (mid-wall, interior) keep the copy,
     // with a warning.
@@ -4534,11 +4533,8 @@ void restore_side_fields(const Param &param, Variables &var,
         if (m < 0) continue;   // keeps the copy; the log below counts it
         for (int d = 0; d < NDIMS-1; ++d)
             (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        if (top) {
-            (*var.coord0)[n][NDIMS-1] = (*var.coord0)[m][NDIMS-1];
-            ++count_top;
-        } else
-            ++count_bot;
+        if (top) ++count_top;
+        else ++count_bot;
     }
 
     if (param.mesh.meshing_verbosity >= 0) {
@@ -4710,6 +4706,7 @@ struct OldMesh {
     array_t coord;
     conn_t connectivity;
     conn_t connectivity_surface;
+    int_vec top;
     segment_t segment;
     segflag_t segflag;
 
@@ -4717,6 +4714,7 @@ struct OldMesh {
         coord(std::move(*var.coord)),
         connectivity(std::move(*var.connectivity)),
         connectivity_surface(std::move(*var.connectivity_surface)),
+        top(*var.bnodes[iboundz1]),
         segment(std::move(*var.segment)),
         segflag(std::move(*var.segflag))
     {}
@@ -4953,7 +4951,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                            rs, true);
 
             // interpolating fields defined on nodes
-            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, rs);
+            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.top, rs);
         }
 
         create_support(var);
