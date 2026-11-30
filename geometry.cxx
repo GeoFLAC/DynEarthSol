@@ -204,9 +204,7 @@ double compute_volume(ConstArrayIndirectAccessor coord)
 void compute_volume(const array_t &coord, const conn_t &connectivity,
                     double_vec &volume)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)      \
@@ -230,9 +228,6 @@ void compute_volume(const array_t &coord, const conn_t &connectivity,
         volume[e] = triangle_area(a, b, c);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS])
@@ -253,9 +248,7 @@ void compute_volume(const Variables &var,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, volume) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
@@ -278,9 +271,6 @@ void compute_volume(const Variables &var,
         volume[e] = triangle_area(a, b, c);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
@@ -291,9 +281,7 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     /* dvoldt is the volumetric strain rate, weighted by the element volume,
      * lumped onto the nodes.
      */
@@ -331,9 +319,6 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
     // std::cout << "dvoldt:\n";
     // print(std::cout, dvoldt);
     // std::cout << "\n";
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
@@ -346,9 +331,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     /* edvoldt is the averaged (i.e. smoothed) dvoldt on the element.
      * It is used in update_stress() to prevent mesh locking.
      */
@@ -367,9 +350,6 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
         }
         edvoldt[e] = dj / NODES_PER_ELEM;
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
     // std::cout << "edvoldt:\n";
     // print(std::cout, edvoldt);
     // std::cout << "\n";
@@ -384,9 +364,7 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     // dp_nd is the pressure change, weighted by the element volume,
     // lumped onto the nodes.
 
@@ -438,9 +416,6 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
         if (stressyy) (*stressyy)[e] += ddp;
     }
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 // ============================================================
@@ -591,9 +566,7 @@ static void spr_fused_fields(const Variables &var,
     // on their devices until the collect/remesh/repartition transition.
     #pragma acc wait
 #endif
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, in_ptrs, in_strides, out_ptrs, \
@@ -760,9 +733,6 @@ static void spr_fused_fields(const Variables &var,
             out_ptrs[f][i * out_strides[f]] = temp_val;
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only)
@@ -1285,9 +1255,7 @@ double SurfaceTopo::heff_at(ConstArrayAccessor p, double d) const
 
 void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshScratch &rs)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Deborah-number blend weight toward the NN-remapped stress: w = 1 keeps NN
     // (high De, elastic stress memory), w = 0 takes the SPR average (low De,
     // smoothing). Evaluated on the OLD mesh, and BEFORE center_stress_to_ref:
@@ -1323,18 +1291,13 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
             (*spr_blend_weight)[e] = t * t * (3.0 - 2.0 * t);
         }
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceTopo &topo, RemeshScratch &rs)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // ----------------------------------------------------------------
     // Reference the stress to the lithostat on the OLD mesh: add ref_pressure to
     // each element's diagonal components, and record what was added.
@@ -1386,18 +1349,13 @@ void center_stress_to_ref(const Param &param, const Variables &var,
 
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void spr_elem_to_node(const Param &param, const Variables &var,
                       tensor_t *stress_n, double_vec *stressyy_n)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
     // the OLD mesh, which center_stress_to_ref has already referenced to the
     // lithostat. Same old-mesh preconditions as that function.
@@ -1438,18 +1396,13 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void spr_node_to_elem(const Param &param, const Variables &var,
                       const SurfaceTopo &topo, RemeshScratch &rs,
                       tensor_t *stress, double_vec *stressyy)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step B: nodal SPR stresses -> new element stresses, then reconcile with the
     // NN remap. topo is the NEW-mesh surface, built by the caller and shared with
     // restore_stress_from_ref (rasterising it twice would cost ~14 ms in 3-D).
@@ -1578,9 +1531,6 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     // Drain the async loop above: it reads stress_nn and stressyy_nn, which return frees.
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -1588,9 +1538,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                              const SurfaceTopo &topo, const RemeshScratch &rs,
                              tensor_t *stress, double_vec *stressyy)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Undo center_stress_to_ref on the NEW mesh, whatever produced the centered
     // stress that arrives here: the Deborah blend of NN and SPR, or -- when the SPR
     // chain is off -- the NN remap alone. Runs last either way.
@@ -1630,9 +1578,6 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 double_vec dt_controls(const Param& param)
@@ -1672,9 +1617,7 @@ double compute_dt(const Param& param, Variables& var,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     // constant dt
     if (param.control.fixed_dt != 0) return param.control.fixed_dt;
 
@@ -1925,9 +1868,6 @@ double compute_dt(const Param& param, Variables& var,
         die(EXIT_RUNTIME_NAN);
     }
     
-#ifdef NPROF
-    nvtxRangePop();
-#endif
     return dt;
 }
 
@@ -1942,9 +1882,7 @@ void compute_mass(const Param &param, const Variables &var,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // volume_n is (node-averaged volume * NODES_PER_ELEM)
     // volume_n.assign(volume_n.size(), 0);
     // mass.assign(mass.size(), 0);
@@ -2060,9 +1998,6 @@ void compute_mass(const Param &param, const Variables &var,
         if (mpi_any(var, invalid_hydraulics))
             die_together(EXIT_RUNTIME_NAN, "Invalid current hydraulic properties.");
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 

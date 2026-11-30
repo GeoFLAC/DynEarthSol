@@ -6,9 +6,7 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
                                                        const double_vec &volume)
     : coeff_(connectivity.size()), nelem_(connectivity.size()), elem_dim_(NDIMS)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(coord, connectivity, volume)
@@ -32,9 +30,6 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
         compute_coeff2d(a, b, c, volume[e], coeff_[e]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
@@ -43,9 +38,7 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
                                                        const double_vec &volume)
     : coeff_(elem.size()), nelem_(elem.size()), elem_dim_(NDIMS)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(elem, coord, connectivity, volume)
@@ -70,9 +63,6 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
         compute_coeff2d(a, b, c, volume[e], coeff_[i]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -82,9 +72,7 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
                                                        const bool is_surface)
     : coeff_(conn_surface.size()), nelem_(conn_surface.size()) ,elem_dim_(NDIMS-1)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(coord, conn_surface, area)
@@ -106,9 +94,6 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
         compute_coeff1d(a, b, area[e], coeff_[e]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 Barycentric_transformation::Barycentric_transformation(ConstArrayIndirectAccessor coord,

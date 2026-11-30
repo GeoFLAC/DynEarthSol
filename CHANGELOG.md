@@ -341,6 +341,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
+  and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
+  nested inside it in Nsight Systems. Ranges now close with the enclosing scope
+  (`PROFILE_RANGE` in `profile_range.hpp`) ([#153]).
 - Explicit/GVS output cadence and pending remesh stages survive restart.
   Changed timestep controls refresh timestep and mass together; fixed-mesh
   GVS also refreshes both from the accepted velocity. Large output intervals
@@ -786,3 +790,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
+[#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153

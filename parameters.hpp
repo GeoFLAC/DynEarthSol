@@ -8,10 +8,7 @@
 #include <unordered_map>
 
 #include <nanoflann.hpp>
-#ifdef NPROF
-#include <nvtx3/nvToolsExt.h> 
-// #include <nvToolsExt.h> 
-#endif
+#include "profile_range.hpp"
 
 #include "constants.hpp"
 #include "array2d.hpp"

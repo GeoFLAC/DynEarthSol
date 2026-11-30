@@ -487,9 +487,7 @@ void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& 
     if (var.mpi && var.mpi->dispatch(MpiOp::OldMeanStress, var, 0.0)) return;
 #endif
     const int mpi_ee = mpi_element_end(var);
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)                           \
@@ -500,18 +498,13 @@ void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& 
         ConstTensorAccessor s = stress[e];
         old_mean_stress[e] =trace(s)/NDIMS;
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
 static void pressure_step(const Param &param, const Variables &var,
                           double_vec &ppressure, double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result, tensor_t& stress, double_vec& old_mean_stress, double dt, double time)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
     double source = 0;
     const bool fixed_stress_strain = fixed_stress_strain_source(param);
@@ -637,9 +630,6 @@ static void pressure_step(const Param &param, const Variables &var,
         const double value[] = {stored, source, wells, boundary, stored + source + wells - boundary};
         for (int i = 0; i < 5; ++i) (*var.fluid_balance)[i] += value[i];
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 

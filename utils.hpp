@@ -360,9 +360,7 @@ static void print_time_ns(const int64_t duration) {
 
 
 static void check_nan(const Variables& var, const char* func_name = nullptr) {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     // Count NaNs per field and report one summary line -- a blow-up can hold
     // 1e5+ NaN values, so printing each one floods the screen.
     int n_volume = 0, n_dpressure = 0, n_viscosity = 0, n_stress = 0;
@@ -445,9 +443,6 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
         std::cerr << std::endl;
         die(EXIT_RUNTIME_NAN);
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 static std::string format_with_commas(unsigned long value) {

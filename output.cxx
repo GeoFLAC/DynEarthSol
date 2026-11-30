@@ -154,9 +154,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
 #ifdef USEMPI
     if (var.mpi) var.mpi->collect(var, is_averaged && !disable_averaging);
 #endif
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     run_time_ns = get_nanoseconds() - start_time;
 
     double dt = var.dt;
@@ -326,9 +324,6 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     frame ++;
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
@@ -454,9 +449,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
 #ifdef USEMPI
     if (var.mpi) var.mpi->collect(var);
 #endif
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     char filename[256];
     std::snprintf(filename, 255, "%s.chkpt.%06d.vtkhdf", modelname.c_str(), frame);
     HDF5Output bin(filename, hdf5_compression_level, true,
@@ -629,7 +622,4 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         bin.write_block_metadata(var, (*ms)->get_name(), *ms);
         (*ms)->write_chkpt_file(bin);
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }

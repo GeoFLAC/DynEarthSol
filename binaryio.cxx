@@ -114,17 +114,12 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
 
 HDF5Output::~HDF5Output()
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     if (file_id >= 0) {
         H5Fflush(file_id, H5F_SCOPE_GLOBAL);
         H5Fclose(file_id);
         file_id = -1;
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 // Create a group with link creation order tracking (required by VTKHDF Assembly trees)

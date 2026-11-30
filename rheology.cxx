@@ -2065,9 +2065,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
     // Loop-invariant, so the per-element gathers they gate are decided once.
     // Instantaneous initialization equilibrates the existing stress without
@@ -2435,7 +2433,4 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 #endif
     if (rejected_returns != 0)
         report_rejected_returns(var, rejected_returns, first_rejection, rejection_reasons);
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
