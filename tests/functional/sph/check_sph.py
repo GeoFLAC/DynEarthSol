@@ -3601,6 +3601,59 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_she
                'wall excess %.6g m' % outward.max())
 
 
+def check_lonlat_bottom_restore(tmp):
+    """A bottom collapse preserves the latitude walls it intersects."""
+    what = 'lon/lat chunk with a depressed bottom and a free top'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    ro, depth = 1e6, 100e3
+    lo0, lo1, la0, la1 = 120, 135, 30, 42
+    cfg = case(mesh={'chunk_option': 0, 'outer_radius': ro, 'zlength': depth,
+                     'lon_min': lo0, 'lon_max': lo1, 'lat_min': la0, 'lat_max': la1,
+                     'resolution': 40e3, 'smallest_size': .05, 'min_quality': .99,
+                     'quality_check_step_interval': 1, 'mmg_remesh_pin_surface': 'no'},
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               control={'has_thermal_diffusion': 'no'},
+               bc={'vbc_y0': 3, 'vbc_val_y0': 0, 'vbc_y1': 3, 'vbc_val_y1': 0,
+                   'vbc_z0': 1, 'vbc_z1': 0})
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, exe3d)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    with h5py.File(save, 'r+') as f:
+        x = f['coordinate'][:]
+        r = np.linalg.norm(x, axis=1)
+        ray = x / r[:, None]
+        lon = np.degrees(np.arctan2(x[:, 1], x[:, 0]))
+        lat = np.degrees(np.arcsin(ray[:, 2]))
+        u, v = (lon-lo0)/(lo1-lo0), (lat-la0)/(la1-la0)
+        bump = np.exp(-((u-.32)/.28)**2 - ((v-.46)/.42)**2)
+        layer = (r - (ro - depth)) / depth
+        p = ray * (r + .02*depth*bump*layer - .88*depth*bump*(1-layer))[:, None]
+        set_nodal(f, 'coordinate', p)
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+    cfg['mesh']['remeshing_option'] = '1'
+    cfg['control'].update(has_moving_mesh='yes', surface_process_option='1', surface_diffusivity='1e-4')
+    if not ran(what, run(tmp, 'restored', cfg, exe3d)):
+        return
+    d = Dynearthsol(str(tmp / 'restored'))
+    frames = after_remesh(d)
+    expect(what + ' remeshes', len(frames) == 1)
+    if not frames:
+        return
+    x = d.read_field(frames[-1], 'coordinate')
+    tags = d.read_field(frames[-1], 'bcflag').astype(int)
+    r = np.linalg.norm(x, axis=1)
+    lat = np.degrees(np.arcsin(x[:, 2] / r))
+    error = max(abs(lat[(tags & 4) != 0]-la0).max(), abs(lat[(tags & 8) != 0]-la1).max())
+    bottom = abs(r[(tags & 16) != 0]-(ro-depth)).max()
+    expect(what + ' keeps both latitude walls and restores the bottom', error < .1 and bottom < 1e-6,
+           'latitude error %.6g degrees, bottom error %.6g m' % (error, bottom))
+
+
 def check_planar_chunk(tmp):
     """Redistributing a tilted planar top keeps its plane over successive remeshes."""
     what = '3D tilted planar top'
@@ -3866,6 +3919,7 @@ try:
         check_wall_remesh(tmp / 'held-corner-cut-3d', 3, shear=-0.36, held=True, cross_shear=-0.36)
         check_wall_remesh(tmp / 'released-corner-cut-3d', 3, shear=-0.36, held=True,
                           cross_shear=-0.36, release_time=1500)
+        check_lonlat_bottom_restore(tmp / 'latlon-bottom-restore')
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)

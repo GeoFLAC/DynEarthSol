@@ -2745,7 +2745,7 @@ static bool rebuild_collapsed_segments(int nseg, const int *segment, const int *
 // returns the old ids of each dropped folded element's surviving nodes; the outputs are incomplete.
 static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &crossed,
                                   int nnode, int nelem, int nseg,
-                                  const double *coord, const uint_vec &bcflag,
+                                  const double *coord, const uint_vec &bcflag, uint preserved_walls,
                                   const int *conn, const int *segment, const int *segflag,
                                   const double_vec &metric,
                                   double_vec &ncoord, int_vec &nconn,
@@ -2764,6 +2764,10 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
         return n;
     };
 
+    // Merging onto a node off an unrestored wall would pull a labelled facet off that wall.
+    auto preserves_walls = [&](int s, int m) {
+        return (bcflag[s] & preserved_walls & ~bcflag[m]) == 0;
+    };
     auto dist2 = [&](int s, int m) {
         double d2 = 0.0;
         for (int d = 0; d < NDIMS; ++d) { double dd = coord[s*NDIMS+d] - coord[m*NDIMS+d]; d2 += dd*dd; }
@@ -2825,7 +2829,7 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
                 for (int b = 0; b < NODES_PER_ELEM; ++b) {
                     int m = resolve(el[b]);
                     if (m == s || crossed[m]) continue;          // never onto an outside node
-                    if (is_boundary(bcflag[m]) && (bcflag[m] & crossed[s])) {  // on a crossed plane
+                    if ((bcflag[m] & crossed[s]) && preserves_walls(s, m)) {  // on a crossed plane
                         double d2 = dist2(s, m);
                         nearest[s] = std::min(nearest[s], d2);
                         if (d2 < best[s] && keeps_orientation(s, m)) { best[s] = d2; tgt[s] = m; }
@@ -2856,7 +2860,7 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
             if (!alive(s) || !crossed[s]) continue;
             double best = std::numeric_limits<double>::max(), nearest = best; int tg = -1;
             for (int m = 0; m < nnode; ++m) {
-                if (!alive(m) || crossed[m] || !is_boundary(bcflag[m]) || !(bcflag[m] & crossed[s]))
+                if (!alive(m) || crossed[m] || !(bcflag[m] & crossed[s]) || !preserves_walls(s, m))
                     continue;
                 double d2 = dist2(s, m);
                 nearest = std::min(nearest, d2);
@@ -2908,7 +2912,8 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
                 for (int m = 0; m < nnode; ++m) {
                     if (m == s || !alive(m) || live_deg[m] == 0) continue;   // target must be well-connected
                     // keep boundary continuity: a boundary node merges only onto a node sharing a plane.
-                    if (is_boundary(sflag) && !(is_boundary(bcflag[m]) && (bcflag[m] & sflag))) continue;
+                    if (is_boundary(sflag) && !(bcflag[m] & sflag)) continue;
+                    if (!preserves_walls(s, m)) continue;
                     double d2 = dist2(s, m);
                     if (d2 < best) { best = d2; tg = m; }
                 }
@@ -3043,9 +3048,15 @@ int collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
         if (!crossed[s])
             die(EXIT_INTERNAL_ASSERT, "collapse_outside_nodes: marked node crossed no plane");
     }
+    uint preserved_walls = 0;
+#ifdef THREED
+    if (sector && sector->nwall == 0)
+        preserved_walls = BOUND_ANY & ~(BOUNDZ0 | BOUNDZ1);
+#endif
     for (;;) {
         int_vec fold;
-        collapse_outside_pass(pts, crossed, nnode, nelem, nseg, coord, bcflag, conn, segment, segflag,
+        collapse_outside_pass(pts, crossed, nnode, nelem, nseg, coord, bcflag, preserved_walls,
+                              conn, segment, segflag,
                               metric, ncoord, nconn, nsegment, nsegflag, nmetric,
                               new_to_old_node, new_to_old_elem, nn, ne, ns, fold, verbose);
         if (fold.empty()) return -1;
