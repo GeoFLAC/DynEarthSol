@@ -20,6 +20,14 @@
 // dsyevc3 eigenvalue error scale of about 6.6e-4 * max|lambda|. The worst
 // measured error/band was 4e-2 over 2.6e7 tensors.
 const double YIELD_PREFILTER_MARGIN = 1e-2;
+
+// The band of the 3D yield screen, for a smallest and a largest principal stress of the
+// absolute sizes low and high.
+#pragma acc routine seq
+static double yield_prefilter_band(double low, double high, double anphi, double amc)
+{
+    return YIELD_PREFILTER_MARGIN * (low + anphi * high + std::fabs(amc));
+}
 #endif
 
 // Order p ascending, applying the same permutation to the columns of v when given.
@@ -578,6 +586,47 @@ static double return_tolerance(const double p[3], double amc, int nd = 3)
     double scale = std::fabs(amc);
     for (int k = 0; k < nd; ++k) scale = std::max(scale, std::fabs(p[k]));
     return 1e-12*scale;
+}
+
+// Whether the stress s lies on or inside the Mohr-Coulomb surface with its tension cut-off,
+// for a stress that did not come from a plastic return. syy is the out-of-plane stress
+// where the candidate carries one, else null: maxwell() advances the out-of-plane stress of a
+// plane-strain element only on the trial geometry of the PT solver or in a porous element
+// with hydraulic diffusion, so elsewhere the test is on the in-plane pair.
+#pragma acc routine seq
+template <typename T>
+static bool stress_admissible(T s, const double* syy, double amc, double anphi, double ten_max)
+{
+    double p[3] = {0, 0, 0};   // principal stresses; p[0], p[1] end as the smallest and the largest
+#ifdef THREED
+    // No principal stress is farther from the mean than 2*sqrt(J2/3). Where the surface is
+    // clear of both bounds by the band, it is clear of the principal stresses too: a
+    // candidate well inside the surface needs no eigenvalues.
+    const double mean = trace(s) / 3;
+    const double reach = 2 * std::sqrt(second_invariant2(s) / 3);
+    const double size = std::fabs(mean) + reach;
+    const double wide = yield_prefilter_band(size, size, anphi, amc);
+    if (mean - reach - (mean + reach) * anphi + amc > wide && mean + reach - ten_max < -wide)
+        return true;
+    principal_values3(s, p);
+    const double band = yield_prefilter_band(std::fabs(p[0]), std::fabs(p[2]), anphi, amc);
+    const double fs = p[0] - p[2] * anphi + amc, ft = p[2] - ten_max;
+    if (fs > band && ft < -band) return true;
+    if (fs < -band || ft > band) return false;
+    // Inside the band of the pre-filter: decide as elasto_plastic does, by the full solve.
+    double v[3][3];
+    principal_stresses3(s, p, v);
+    p[1] = p[2];
+#else
+    double cos2t, sin2t;
+    principal_stresses2(s, p, cos2t, sin2t);
+    if (syy) {
+        p[0] = std::min(p[0], *syy);
+        p[1] = std::max(p[1], *syy);
+    }
+#endif
+    const double tolerance = return_tolerance(p, amc, 2);
+    return p[0] - p[1] * anphi + amc >= -tolerance && p[1] - ten_max <= tolerance;
 }
 
 // Rejected candidates never replace the caller's stress or plastic increment.
@@ -1658,8 +1707,7 @@ static void elasto_plastic(double bulkm, double shearm,
     {
         double pf[3];
         principal_values3(s, pf);
-        const double band = YIELD_PREFILTER_MARGIN
-            * (std::fabs(pf[0]) + anphi * std::fabs(pf[2]) + std::fabs(amc));
+        const double band = yield_prefilter_band(std::fabs(pf[0]), std::fabs(pf[2]), anphi, amc);
         if (pf[0] - pf[2] * anphi + amc > band && pf[2] - ten_max < -band)
             return;   // no failure, and not close enough to it to need checking
     }
@@ -2310,8 +2358,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 }
                 double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
-                // use the smaller as the final stress
-                if (svII < spII) {
+                // Keep the candidate with the smaller second invariant, but the Maxwell stress
+                // only inside the yield surface: a smaller radius does not put it under the cut-off.
+                if (svII < spII &&
+                    stress_admissible(sv, use_stressyy ? &svyy : nullptr, law.strength.amc,
+                                      law.strength.anphi, law.strength.ten_max)) {
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
                     if (use_stressyy) syy = svyy;
@@ -2319,7 +2370,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 else {
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sp[i];
-                    // Only a stored plastic stress must be admissible.
+                    // A rejected return matters only where the plastic stress is stored.
                     if (failure_mode < 0) rejection = -failure_mode;
                     plstrain[e] += depls;
                     delta_plstrain[e] = depls;
@@ -2414,8 +2465,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 }
                 double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
-                // use the smaller as the final stress
-                if (svII < spII) {
+                // As in rh_evp: the Maxwell stress is kept only inside the yield surface.
+                if (svII < spII &&
+                    stress_admissible(sv, use_stressyy ? &svyy : nullptr, law.strength.amc,
+                                      law.strength.anphi, law.strength.ten_max)) {
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
                     if (use_stressyy) syy = svyy;
@@ -2423,7 +2476,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 else {
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sp[i];
-                    // Only a stored plastic stress must be admissible.
+                    // A rejected return matters only where the plastic stress is stored.
                     if (failure_mode < 0) rejection = -failure_mode;
                     plstrain[e] += depls;
                     delta_plstrain[e] = depls;
