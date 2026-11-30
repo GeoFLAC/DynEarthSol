@@ -1,5 +1,4 @@
 #include <algorithm>  // For std::is_sorted
-#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1432,9 +1431,8 @@ static void print_bc_table(const Param &p)
 }
 
 
-// vbc_* is an integer code, or one letter per component of the side's frame; vbc_val_*
-// is then one number, or one per letter. A code and its value go to the integer fields, the
-// letters' values to vbc_component_values; the other set is 0.
+// Keep a parsed integer code and its scalar in the legacy fields. A nonempty vbc_text
+// after parsing contains the component letters, with values in vbc_component_values.
 static void read_side_bcs(const opt::Registry &vm, Param &p)
 {
     BC &bc = p.bc;
@@ -1442,8 +1440,8 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
         const std::string key = std::string("bc.vbc_") + side_name[i];
         const std::string value_key = std::string("bc.vbc_val_") + side_name[i];
         // The raw text, without the quotes a code may carry.
-        bc.vbc_text[i] = opt::detail::unquoted(bc.vbc_text[i]);
-        const std::string &text = bc.vbc_text[i];
+        std::string &text = bc.vbc_text[i];
+        text = opt::detail::unquoted(text);
         const std::string list = vm.str(value_key);
         std::vector<double> numbers;
         char *end = nullptr;
@@ -1461,6 +1459,7 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
             bc.*side_vbc_code[i] = static_cast<int>(code);
             bc.*side_vbc_value[i] = numbers[0];
             for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = 0;
+            text.clear();
             continue;
         }
         // Letters leave the code and its scalar unused; give them a value, as
@@ -1850,42 +1849,30 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     //
     {
         read_side_bcs(vm, p);
-        auto letters = [&p](int i) {
-            const std::string &text = p.bc.vbc_text[i];
-            return !text.empty() && std::isalpha(static_cast<unsigned char>(text[0])) != 0;
+        BC &bc = p.bc;
+        // The support frees the side's velocity components. Applied tractions add to the load.
+        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support) {
+            if (!enabled) return;
+            if (p.control.gravity == 0) {
+                enabled = false;
+                std::cerr << "Warning: no gravity, " << support << " is turned off.\n";
+                return;
+            }
+            std::string &text = bc.vbc_text[i];
+            if (text.empty()) {
+                int &code = bc.*side_vbc_code[i];
+                if (code == 0) return;
+                code = 0;
+            }
+            else {
+                if (text.find('v') == std::string::npos) return;
+                std::replace(text.begin(), text.end(), 'v', 'f');
+            }
+            std::cerr << "Warning: " << support << " is turned on, setting bc.vbc_"
+                      << side_name[i] << " to " << (text.empty() ? "0" : text) << ".\n";
         };
-        if ( p.bc.has_winkler_foundation && p.control.gravity == 0 ) {
-            p.bc.has_winkler_foundation = 0;
-            std::cerr << "Warning: no gravity, Winkler foundation is turned off.\n";
-        }
-        // The Winkler foundation and water loading free the velocity of z0 and z1, as they set
-        // code 0; a traction t stays and adds to the load.
-        auto free_velocity = [&p](int i) {
-            std::string &text = p.bc.vbc_text[i];
-            const bool held = text.find('v') != std::string::npos;
-            std::replace(text.begin(), text.end(), 'v', 'f');
-            return held;
-        };
-        if ( p.bc.has_winkler_foundation && letters(iboundz0) && free_velocity(iboundz0) ) {
-            std::cerr << "Warning: Winkler foundation is turned on, setting bc.vbc_z0 to "
-                      << p.bc.vbc_text[iboundz0] << ".\n";
-        }
-        if ( p.bc.has_winkler_foundation && !letters(iboundz0) && p.bc.vbc_z0 != 0 ) {
-            p.bc.vbc_z0 = 0;
-            std::cerr << "Warning: Winkler foundation is turned on, setting bc.vbc_z0 to 0.\n";
-        }
-        if ( p.bc.has_water_loading && p.control.gravity == 0 ) {
-            p.bc.has_water_loading = 0;
-            std::cerr << "Warning: no gravity, water loading is turned off.\n";
-        }
-        if ( p.bc.has_water_loading && letters(iboundz1) && free_velocity(iboundz1) ) {
-            std::cerr << "Warning: water loading is turned on, setting bc.vbc_z1 to "
-                      << p.bc.vbc_text[iboundz1] << ".\n";
-        }
-        if ( p.bc.has_water_loading && !letters(iboundz1) && p.bc.vbc_z1 != 0 ) {
-            p.bc.vbc_z1 = 0;
-            std::cerr << "Warning: water loading is turned on, setting bc.vbc_z1 to 0.\n";
-        }
+        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation");
+        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading");
 
         // A side-wall or z code that sets no component is refused: it left the side free
         // without the support code 0 gives.
@@ -1893,8 +1880,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #ifndef THREED
             if (i == iboundy0 || i == iboundy1) continue;  // 2D has no y walls
 #endif
-            if (letters(i)) continue;
-            const int code = p.bc.*side_vbc_code[i];
+            if (!bc.vbc_text[i].empty()) continue;
+            const int code = bc.*side_vbc_code[i];
             bool sets_something = code >= 0 && code <= 7;
 #ifndef THREED
             sets_something = sets_something && code != 5 && code != 7;
@@ -1910,39 +1897,22 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                       << "or one letter per component; 11 and 13 are for the n boundaries.\n";
             die(EXIT_CONFIG_VALUE);
         }
-        if ( (!letters(iboundz0) && p.bc.vbc_z0 < 0) || (!letters(iboundz1) && p.bc.vbc_z1 < 0) ) {
+        if (bc.vbc_z0 < 0 || bc.vbc_z1 < 0) {
             die(EXIT_CONFIG_VALUE, "bc.vbc_z0 and bc.vbc_z1 cannot be negative.");
         }
-#ifdef THREED
-        if ( !letters(iboundz0) && p.bc.vbc_z0 > 3) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 is not 0, 1, 2, or 3.");
+        const int max_z_code = NDIMS == 2 ? 4 : 3;
+        for (int i=iboundz0; i<=iboundz1; ++i) {
+            if (bc.*side_vbc_code[i] <= max_z_code) continue;
+            const std::string msg = std::string("bc.vbc_") + side_name[i] + " is not "
+                                  + (NDIMS == 2 ? "0, 1, 2, 3, or 4." : "0, 1, 2, or 3.");
+            die(EXIT_CONFIG_VALUE, msg.c_str());
         }
-        if ( !letters(iboundz1) && p.bc.vbc_z1 > 3) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z1 is not 0, 1, 2, or 3.");
-        }
-#else
-        if ( !letters(iboundz0) && p.bc.vbc_z0 > 4) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 is not 0, 1, 2, 3, or 4.");
-        }
-        if ( !letters(iboundz1) && p.bc.vbc_z1 > 4) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z1 is not 0, 1, 2, 3, or 4.");
-        }
-#endif
-        if ( !letters(iboundn0) &&
-             p.bc.vbc_n0 != 1 && p.bc.vbc_n0 != 3 && p.bc.vbc_n0 != 11 && p.bc.vbc_n0 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n0 is not 1, 3, 11, or 13.");
-        }
-        if ( !letters(iboundn1) &&
-             p.bc.vbc_n1 != 1 && p.bc.vbc_n1 != 3 && p.bc.vbc_n1 != 11 && p.bc.vbc_n1 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n1 is not 1, 3, 11, or 13.");
-        }
-        if ( !letters(iboundn2) &&
-             p.bc.vbc_n2 != 1 && p.bc.vbc_n2 != 3 && p.bc.vbc_n2 != 11 && p.bc.vbc_n2 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n2 is not 1, 3, 11, or 13.");
-        }
-        if ( !letters(iboundn3) &&
-             p.bc.vbc_n3 != 1 && p.bc.vbc_n3 != 3 && p.bc.vbc_n3 != 11 && p.bc.vbc_n3 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n3 is not 1, 3, 11, or 13.");
+        for (int i=iboundn0; i<=iboundn3; ++i) {
+            if (!bc.vbc_text[i].empty()) continue;
+            const int code = bc.*side_vbc_code[i];
+            if (code == 1 || code == 3 || code == 11 || code == 13) continue;
+            const std::string msg = std::string("bc.vbc_") + side_name[i] + " is not 1, 3, 11, or 13.";
+            die(EXIT_CONFIG_VALUE, msg.c_str());
         }
 
         convert_bc_codes(p);

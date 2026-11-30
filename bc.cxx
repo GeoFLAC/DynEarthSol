@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -70,21 +69,14 @@ bool is_on_boundary(const uint_vec &bcflag, int node)
 
 
 namespace {
-// Code 0 on a side: no velocity component held (tractions aside).
-bool all_free(const SideBC &s)
+int held_component_count(const SideBC &s)
 {
-    for (int d=0; d<NDIMS; ++d)
-        if (s.type[d] == 'v') return false;
-    return true;
+    return std::count(s.type, s.type + NDIMS, 'v');
 }
 
-// Codes 1 and 11: the normal velocity held, the other components not.
 bool normal_only(const SideBC &s)
 {
-    if (s.type[0] != 'v') return false;
-    for (int d=1; d<NDIMS; ++d)
-        if (s.type[d] == 'v') return false;
-    return true;
+    return s.type[0] == 'v' && held_component_count(s) == 1;
 }
 
 // Whether a side carries the support: where its normal is free, on z0 only with the Winkler
@@ -127,7 +119,7 @@ void convert_bc_codes(Param &p)
         const double v = bc.*side_vbc_value[i];
 
         const std::string &text = bc.vbc_text[i];
-        if (!text.empty() && std::isalpha(static_cast<unsigned char>(text[0]))) {
+        if (!text.empty()) {
             // Given by components: the values are already in the side's frame. A normal not
             // held carries the support; only a held normal value follows the period table, and
             // in 2D the depth profile and the bottom shear zone of x0.
@@ -393,10 +385,12 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
             bb += current[d]*current[d];
         }
         if (!(aa > 0 && bb > 0)) return; // invalid normals rejected before kernel
+        const double earlier_length = std::sqrt(aa);
+        const double current_length = std::sqrt(bb);
         double ab = 0, vn = 0;
         for (int d=0; d<NDIMS; ++d) {
-            earlier[d] /= std::sqrt(aa);
-            current[d] /= std::sqrt(bb);
+            earlier[d] /= earlier_length;
+            current[d] /= current_length;
             ab += earlier[d]*current[d];
             vn += v[d]*current[d];
         }
@@ -486,6 +480,23 @@ void normal_part(ConstArrayAccessor n, bool horizontal, double r[NDIMS])
     for (int d=0; d<NDIMS; ++d) r[d] = (horizontal && d == NDIMS-1) ? 0 : n[d];
 }
 
+// Correct the component along a unit normal, or along its horizontal part for code 11.
+#pragma acc routine seq
+void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, int components, double speed,
+                         double horizontal_scale, double horizontal_length2)
+{
+    double vn = 0;
+    for (int d=0; d<components; ++d) vn += v[d] * n[d];
+    if (components == NDIMS) {
+        for (int d=0; d<NDIMS; ++d)
+            v[d] += (speed - vn) * n[d];
+    }
+    else {
+        for (int d=0; d<NDIMS-1; ++d)
+            v[d] += (speed * horizontal_scale - vn) * n[d] / horizontal_length2;
+    }
+}
+
 // Removes from r its parts along the first k vectors of the orthonormal basis, and puts r.r
 // in left; returns whether more than rounding is left.
 #pragma acc routine seq
@@ -526,7 +537,8 @@ void set_normal_outside(const Variables &var, int ib, uint flag, int axes, const
         double r[NDIMS];
         normal_part((*var.bnormals)[ic], horizontal[ic], r);
         if (!remove_parts(basis, k, r, left)) continue;  // already kept
-        for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / std::sqrt(left);
+        const double length = std::sqrt(left);
+        for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / length;
         ++k;
     }
     double n[NDIMS], p[NDIMS];
@@ -592,14 +604,14 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
 
     for (int i=0; i<nbdrytypes; ++i) {
         const SideBC &s = bc.side[i];
+        const int held_count = held_component_count(s);
         c.held[i] = (s.type[0] == 'v');
         c.horizontal[i] = s.horizontal_normal;
-        c.full[i] = true;
-        for (int d=0; d<NDIMS; ++d)
-            if (s.type[d] != 'v') c.full[i] = false;
+        c.full[i] = (held_count == NDIMS);
         c.n_value[i] = homogeneous ? 0.0 : s.value[0];
         const bool released = var.time > s.release_time;
-        c.meets[i] = (released || all_free(s)) ? MEETS_FREE : !normal_only(s) ? MEETS_HELD
+        const bool holds_normal_only = c.held[i] && held_count == 1;
+        c.meets[i] = (released || held_count == 0) ? MEETS_FREE : !holds_normal_only ? MEETS_HELD
                  : s.horizontal_normal ? MEETS_HORIZONTAL_NORMAL : MEETS_NORMAL;
         // The global axes a side wall or z side holds, and every axis for an n boundary that
         // holds every component; one holding its normal keeps that instead.
@@ -654,26 +666,26 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         if (held[ib]) held_n_sides |= 1U << ib;
 
 #ifndef THREED
-    // find max and min coordinate for BOUNDX0
-    // Side-wall extents as device reductions (a host scan would migrate coord/bcflag every step).
-    // max/min are exact, so the result is order-independent; a wall with no node gets extent 0.
+    // The wall extents scale the depth profiles, and zmin locates the base of the taper.
+    // Reduce on the device to keep the coordinates and boundary flags resident.
     const double big = std::numeric_limits<double>::max();
     double BOUNDX0_max = -big, BOUNDX0_min = big;
     double BOUNDX1_max = -big, BOUNDX1_min = big;
+    double zmin = 0;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) \
-        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min)
+        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
     for (int i=0; i<var.nnode; ++i) {
-        if (! is_on_boundary(*var.bcflag, i)) continue;
-        uint flag = (*var.bcflag)[i];
+        const double z = (*var.coord)[i][1];
+        const uint flag = (*var.bcflag)[i];
+        if (z < zmin) zmin = z;
         if (flag & BOUNDX0) {
-            const double z = (*var.coord)[i][1];
             if (z > BOUNDX0_max) BOUNDX0_max = z;
             if (z < BOUNDX0_min) BOUNDX0_min = z;
         } else if (flag & BOUNDX1) {
-            const double z = (*var.coord)[i][1];
             if (z > BOUNDX1_max) BOUNDX1_max = z;
             if (z < BOUNDX1_min) BOUNDX1_min = z;
         }
@@ -681,10 +693,11 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
     #pragma acc wait
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double extents[] = {-BOUNDX0_max, BOUNDX0_min, -BOUNDX1_max, BOUNDX1_min};
-        var.mpi->minimum(extents, 4);
+        double extents[] = {-BOUNDX0_max, BOUNDX0_min, -BOUNDX1_max, BOUNDX1_min, zmin};
+        var.mpi->minimum(extents, 5);
         BOUNDX0_max=-extents[0]; BOUNDX0_min=extents[1];
         BOUNDX1_max=-extents[2]; BOUNDX1_min=extents[3];
+        zmin = extents[4];
     }
 #endif
     if (BOUNDX0_max < BOUNDX0_min) { BOUNDX0_max = 0.; BOUNDX0_min = 0.; }
@@ -702,27 +715,6 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         vbc_vertical_divisions_x1[i] = - (BOUNDX1_max - c.division[1][i] * BOUNDX1_width);
     }
     double thickness = c.thickness;   // not const: named in shared(), gcc 8 rejects a const there
-
-    double zmin = 0;
-    #pragma acc enter data copyin(zmin) async if(des_acc_offload_enabled())
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(min:zmin)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async reduction(min:zmin)
-    for (int k=0; k<var.nnode; ++k) {
-        ConstArrayAccessor tmpx = (*var.coord)[k];
-        if ( tmpx[NDIMS-1] < zmin )
-            zmin = tmpx[NDIMS-1];
-    }
-#ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel()) {
-        // The device reduction lands in the device copy, and the loop below reads it there.
-        #pragma acc wait
-        #pragma acc update self(zmin) if(des_acc_offload_enabled())
-        var.mpi->minimum(&zmin, 1);
-        #pragma acc update device(zmin) if(des_acc_offload_enabled())
-    }
-#endif
 #endif
 #ifndef ACC
 #ifdef THREED
@@ -742,7 +734,7 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
                held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes])
 #else
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async present(zmin) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(zmin) \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
                held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes])
 #endif
@@ -781,94 +773,56 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         //
         // N
         //
-        for (int ib=iboundn0; ib<=iboundn3; ib++) {
-            ConstArrayAccessor n = (*var.bnormals)[ib]; // unit normal vector
-
-            if ((flag & (1 << ib)) && held[ib]) {
-                // A later n side with a free velocity adds no constraint at the node.
-                const uint earlier_sides = (1U << ib) - 1;
-                const bool single = (flag & (earlier_sides | held_n_sides)) == (1U << ib);
-                double fac = 0;
-                int axes = 0;  // the global axes held by the sides at this node
-                bool held_other = false;  // one of them holds more than its normal
-                for (int ic=iboundx0; ic<ib; ic++) {
-                    if (!(flag & (1 << ic)) || meets[ic] == MEETS_FREE) continue;
-                    axes |= held_axes[ic];
-                    held_other |= meets[ic] == MEETS_HELD;
-                }
-                if (!full[ib] && !horizontal[ib]) {  // the normal held, as code 1
-                    if (single) {
-                        double vn = 0;
-                        for (int d=0; d<NDIMS; d++)
-                            vn += v[d] * n[d];  // normal velocity
-
-                        for (int d=0; d<NDIMS; d++)
-                            v[d] += (n_value[ib] - vn) * n[d];  // setting normal velocity
-                    }
-                    else if (held_other) {  // the sides at this node together
-                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, n_value[ib]);
-                    }
-                    else {  // intersection with another boundary
-                        for (int ic=iboundx0; ic<ib; ic++) {
-                            if (flag & (1 << ic)) {
-                                if (meets[ic] == MEETS_FREE) {
-                                    double vn = 0;
-                                    for (int d=0; d<NDIMS; d++)
-                                        vn += v[d] * n[d];  // normal velocity
-
-                                    for (int d=0; d<NDIMS; d++)
-                                        v[d] += (n_value[ib] - vn) * n[d];  // setting normal velocity
-                                }
-                                else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
-                                    project_boundary_intersection(var, ic, ib, n, v, normalized, n_value[ib],
-                                                                  horizontal[ic], horizontal[ib]);
-                                }
-                            }
-                        }
-                    }
-                }
-                else if (!horizontal[ib]) {  // every component held, as code 3
-                    for (int d=0; d<NDIMS; d++)
-                        v[d] = n_value[ib] * n[d];  // v must be normal to n
-                }
-                else if (!full[ib]) {  // the horizontal normal held, as code 11
-                    fac = 1 / std::sqrt(1 - n[NDIMS-1]*n[NDIMS-1]);  // factor for horizontal normal unit vector
-                    if (single) {
-                        double vn = 0;
-                        for (int d=0; d<NDIMS-1; d++)
-                            vn += v[d] * n[d];  // normal velocity
-
-                        for (int d=0; d<NDIMS-1; d++)
-                            v[d] += (n_value[ib] * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
-                    }
-                    else if (held_other) {  // the sides at this node together
-                        set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v, n_value[ib] / fac);
-                    }
-                    else {  // intersection with another boundary
-                        for (int ic=iboundx0; ic<ib; ic++) {
-                            if (flag & (1 << ic)) {
-                                if (meets[ic] == MEETS_FREE) {
-                                    double vn = 0;
-                                    for (int d=0; d<NDIMS-1; d++)
-                                        vn += v[d] * n[d];  // normal velocity
-
-                                    for (int d=0; d<NDIMS-1; d++)
-                                        v[d] += (n_value[ib] * (normalized ? 1/fac : fac) - vn) * n[d] / (normalized ? (1 - n[NDIMS-1]*n[NDIMS-1]) : 1.0);  // setting normal velocity
-                                }
-                                else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL)) {
-                                    project_boundary_intersection(var, ic, ib, n, v, normalized, n_value[ib],
-                                                                  horizontal[ic], horizontal[ib]);
-                                }
-                            }
-                        }
-                    }
-                }
-                else {  // the horizontal velocity along the horizontal normal, as code 13
-                    fac = 1 / std::sqrt(1 - n[NDIMS-1]*n[NDIMS-1]);  // factor for horizontal normal unit vector
+        for (int ib=iboundn0; ib<=iboundn3; ++ib) {
+            if (!(flag & (1U << ib)) || !held[ib]) continue;
+            ConstArrayAccessor n = (*var.bnormals)[ib];
+            const bool horizontal_normal = horizontal[ib];
+            const double speed = n_value[ib];
+            const double length2 = horizontal_normal ? 1 - n[NDIMS-1]*n[NDIMS-1] : 1.0;
+            const double fac = horizontal_normal ? 1 / std::sqrt(length2) : 1.0;
+            if (full[ib]) {
+                if (horizontal_normal) {
                     for (int d=0; d<NDIMS-1; d++)
-                        v[d] = n_value[ib] * fac * n[d];
+                        v[d] = speed * fac * n[d];
                     v[NDIMS-1] = 0;
                 }
+                else {
+                    for (int d=0; d<NDIMS; ++d)
+                        v[d] = speed * n[d];
+                }
+                continue;
+            }
+
+            const int components = horizontal_normal ? NDIMS-1 : NDIMS;
+            const double scale = horizontal_normal && normalized ? 1/fac : fac;
+            const double divisor = normalized ? length2 : 1.0;
+            // A later n side with a free velocity adds no constraint at the node.
+            const uint earlier_sides = (1U << ib) - 1;
+            if ((flag & (earlier_sides | held_n_sides)) == (1U << ib)) {
+                set_normal_velocity(n, v, components, speed, scale, divisor);
+                continue;
+            }
+
+            int axes = 0;
+            bool held_other = false;
+            for (int ic=iboundx0; ic<ib; ++ic) {
+                if (!(flag & (1U << ic)) || meets[ic] == MEETS_FREE) continue;
+                axes |= held_axes[ic];
+                held_other |= meets[ic] == MEETS_HELD;
+            }
+            if (held_other) {
+                set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v,
+                                   horizontal_normal ? speed / fac : speed);
+                continue;
+            }
+
+            for (int ic=iboundx0; ic<ib; ++ic) {
+                if (!(flag & (1U << ic))) continue;
+                if (meets[ic] == MEETS_FREE)
+                    set_normal_velocity(n, v, components, speed, scale, divisor);
+                else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL))
+                    project_boundary_intersection(var, ic, ib, n, v, normalized, speed,
+                                                  horizontal[ic], horizontal_normal);
             }
         }
 
@@ -881,9 +835,6 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
 
         apply_z_sides(walls, flag, v);
     }
-#ifndef THREED
-    #pragma acc exit data copyout(zmin) async if(des_acc_offload_enabled())
-#endif
     #pragma acc wait
 }
 } // anonymous namespace
@@ -2192,7 +2143,7 @@ void build_velocity_constraints(const Param& param, const Variables& var,
     // to all ranks, which then stop together with one report.
     int bad_normal = 0, bad_horizontal = 0;
     for (int ib=iboundn0; ib<=iboundn3; ++ib) {
-        if (all_free(param.bc.side[ib])) continue;
+        if (held_component_count(param.bc.side[ib]) == 0) continue;
         for (int n=0; n<nn; ++n) {
             if (!((*var.bcflag)[n] & (1U << ib))) continue;
             double norm2 = 0;
