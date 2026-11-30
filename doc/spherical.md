@@ -78,8 +78,9 @@ GPUs.
 Options 1 and 13 put the bottom back on its sphere at each remesh, so a bottom that has
 moved, on an elastic or Winkler foundation, keeps the difference as volume. While a top or bottom
 has zero prescribed radial velocity, its sliding nodes retain their radii during mechanical
-advection. Surface diffusion can then change the top radii. Remeshing preserves a held sphere
-and passes a diffusing top to MMG with its current shape.
+advection. Surface diffusion can then change the top radii. When the diffusing top still lies
+on a sphere within accumulated coordinate roundoff, remeshing places the new nodes on that
+sphere. If it has relief, MMG uses the deformed surface.
 A wall holding more than its normal velocity (code 3 pushing in, for one) takes the
 nodes it shares with such a sphere where its velocity leads, off the sphere; an n wall moving
 along its normal takes them to another radius.

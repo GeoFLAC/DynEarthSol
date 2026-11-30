@@ -340,8 +340,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   top triangles deform and reduce the stable interval.
 - A spherical free-slip boundary retains its radius during mechanical
   advection while its radial velocity is held at zero. Surface diffusion
-  changes the free-slip top after advection. Zero diffusivity uses the
-  inactive surface path, including on restart.
+  changes the free-slip top after advection. A top that remains spherical
+  keeps that shape through remeshing. Zero diffusivity uses the inactive
+  surface path, including on restart.
 - Restarts keep the last surface speed for adaptive timestep selection after
   remeshing.
 - Spherical GPU remeshing with option 13 finishes projecting the bottom

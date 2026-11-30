@@ -3018,7 +3018,7 @@ def check_steep_sector_diffusion(tmp):
                    np.asarray(f['time_sec']).item() == dt and np.array_equal(f['coordinate'][:], end))
 
 
-def check_zero_surface_diffusivity(tmp, ndims):
+def check_held_surface_diffusion(tmp, ndims):
     what = f'{ndims}D held surface with zero diffusivity'
     if h5py_or_skip(what) is None:
         return
@@ -3051,19 +3051,22 @@ def check_zero_surface_diffusivity(tmp, ndims):
 
     # Tangential motion on a flat sphere changes neither its radius nor the
     # diffusion term. A time-limited radial condition also holds until release.
-    cfg['sim']['has_output_during_remeshing'] = 'no'
-    for name, diffusivity, bc in (('diffusing', 1e-4, {}),
-                                  ('timed', 0, {'vbc_val_z1_loading_period': '1.5e12'})):
+    cfg['control']['has_thermal_diffusion'] = 'no'
+    for name, diffusivity, steps, bc in (
+            ('diffusing', 1e-4, 200, {}),
+            ('timed', 0, 20, {'vbc_val_z1_loading_period': '1.5e12'})):
+        cfg['sim'].update(max_steps=str(steps), output_step_interval=str(steps))
+        cfg['mesh']['quality_check_step_interval'] = str(steps)
         cfg['control']['surface_diffusivity'] = str(diffusivity)
         cfg['bc'].update(bc)
         label = f'{ndims}D {name} free-slip top'
         if not ran(label, run(tmp, name, cfg, program)):
             continue
         d = Dynearthsol(str(tmp / name))
-        error = off_spheres(d, d.frames[-1], radius, thickness)[0]
+        error = max(off_spheres(d, fr, radius, thickness)[0] for fr in d.frames)
         release = float(bc.get('vbc_val_z1_loading_period', 'inf'))
-        expect(label + ' keeps a flat radius before remeshing',
-               d.steps[-1] == 20 and d.time[-1] < release and error < 1e-6,
+        expect(label + ' keeps a flat radius through remeshing',
+               bool(after_remesh(d)) and d.steps[-1] == steps and d.time[-1] < release and error < 1e-6,
                f'{error:.6g} m radial error')
 
 
@@ -3558,13 +3561,13 @@ try:
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
     check_advected_sector_diffusion(tmp / 'sector-diffusion-advected')
-    check_zero_surface_diffusivity(tmp / 'zero-diffusivity-2d', 2)
+    check_held_surface_diffusion(tmp / 'held-surface-2d', 2)
     check_unused_surface_diffusivity(tmp / 'unused-diffusivity-2d', 2)
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
-        check_zero_surface_diffusivity(tmp / 'zero-diffusivity-3d', 3)
+        check_held_surface_diffusion(tmp / 'held-surface-3d', 3)
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)

@@ -48,6 +48,7 @@ const double sizefactor = 0.118;
 #else
 const double sizefactor = 0.433;
 #endif
+constexpr double relative_roundoff = 8 * std::numeric_limits<double>::epsilon();
 
 // Size floors from mesh.smallest_size, in mesh units: every remesh size test built on
 // smallest_size reads them here, except MMG's edge floor, mmg_hmin (mmg_utils.hpp).
@@ -249,7 +250,7 @@ void flatten_chunk_walls(const uint_vec &old_bcflag, double *qcoord, const doubl
                          double bottom_radius, double outer_radius, int_vec &points_to_delete,
                          double min_dist)
 {
-    const double rounding = 8 * std::numeric_limits<double>::epsilon() * outer_radius;
+    const double rounding = relative_roundoff * outer_radius;
     double trim[NSIDEWALL] = {};
     for (std::size_t i=0; i<old_bcflag.size(); ++i) {
         const double *p = qcoord + i*NDIMS;
@@ -5066,11 +5067,14 @@ struct OldMesh {
     {}
 };
 
-// The radius of the sphere the old mesh's boundary flag (BOUNDZ0 or BOUNDZ1) lies on to 1e-9 of it
-// (held nodes keep their radii, keep_held_radii), or 0, leaving out its nodes on the walls in skip.
+constexpr double sphere_rel_tol = 1e-9;
+
+// The radius shared by a held boundary's nodes within the relative tolerance, or 0 if they
+// have relief. Leave out the boundary's nodes on the walls in skip.
 // For each such n wall, wall_r takes the one radius its nodes on the boundary share, or 0: a plane
 // moved along its normal carries the points it shares with a sphere onto another sphere.
-double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r[nbdrytypes])
+double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r[nbdrytypes],
+                         double rel_tol = sphere_rel_tol)
 {
     std::vector<uint> at(old.coord.size(), 0);
     for (std::size_t s = 0; s < old.segment.size(); ++s) {
@@ -5101,8 +5105,8 @@ double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r
     }
     for (int b = 0; b < nbdrytypes; ++b)
         wall_r[b] = (b >= iboundn0 && b <= iboundn3 && wmax[b] > 0 &&
-                     wmax[b] - wmin[b] <= 1e-9 * wmax[b]) ? 0.5 * (wmin[b] + wmax[b]) : 0;
-    return (rmax > 0 && rmax - rmin <= 1e-9 * rmax) ? 0.5 * (rmin + rmax) : 0;
+                     wmax[b] - wmin[b] <= rel_tol * wmax[b]) ? 0.5 * (wmin[b] + wmax[b]) : 0;
+    return (rmax > 0 && rmax - rmin <= rel_tol * rmax) ? 0.5 * (rmin + rmax) : 0;
 }
 
 } // anonymous namespace
@@ -5259,13 +5263,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             const uint restored = (param.mesh.remeshing_option == 1 ||
                                    param.mesh.remeshing_option == 13) ? BOUNDZ0 : 0;
             if (restored) put_on_spheres(param, var, restored);
-            uint held = held_spheres(param, var.time) & ~restored;
-            if (param.control.surface_process_option != 0)
-                held &= ~BOUNDZ1;   // diffusion can change the top between remeshes
+            const uint held = held_spheres(param, var.time) & ~restored;
             const uint moving = held ? walls_moving_nodes(param, var) : 0;
             double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
+            // Diffusion can change topography. For an active top allow only
+            // accumulated coordinate roundoff, up to the usual sphere tolerance.
+            const double top_tol = param.control.surface_process_option
+                ? std::min(sphere_rel_tol, relative_roundoff * (var.steps + 1.0))
+                : sphere_rel_tol;
             const double r_top =
-                (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1]) : 0;
+                (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1], top_tol) : 0;
             const double r_bottom =
                 (held & BOUNDZ0) ? old_sphere_radius(old, BOUNDZ0, moving, wall_r[0]) : 0;
             const uint snap = (r_top > 0 ? BOUNDZ1 : 0) | (r_bottom > 0 ? BOUNDZ0 : 0);
