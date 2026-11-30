@@ -94,9 +94,7 @@ void reallocate_variables(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
-    delete var.volume;
     delete var.volume_n;
-    var.volume = new double_vec(e);
     var.volume_n = new double_vec(n);
 
     delete var.mass;

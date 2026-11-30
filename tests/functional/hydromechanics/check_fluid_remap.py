@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check linear Biot fluid content across real remeshes and exact continuation.
+"""Check fluid content, Biot stress, and exact continuation across remeshes.
 
 Fixed saturated material properties only. Across each remesh the mobile
 content changes only by what the domain change removes and adds, as DES
@@ -22,9 +22,10 @@ sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
-from des_case import initial_porosity, material_properties, mean_stress_modulus, read_config, reset_boundaries, run_des, write_json
-from des_test_utils import (checkpoint_array, checkpoint_file, fields, physical_differences,
-                            runtime_key, simplex_heights, simplex_volumes)
+from des_case import (initial_porosity, material_properties, mean_stress_modulus, read_config,
+                      reset_boundaries, run_des, run_model, write_json)
+from des_test_utils import (checkpoint_array, checkpoint_file, edit_checkpoint, fields,
+                            physical_differences, runtime_key, simplex_heights, simplex_volumes)
 
 def configuration(case):
     cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
@@ -232,6 +233,60 @@ def viscous_remap(exe, folder, dim, method):
                 exact_restart_payloads=exact)
 
 
+def effective_stress_remap(exe, folder, dim, method):
+    # A stationary elastic mesh has affine pressure and uniform Biot stress.
+    dt, alpha, effective = .001, .6, -2e4
+    p0, gradient = 1e5, 2e5
+    pt = method == 'pt'
+    cfg = configuration('explicit')
+    cfg['mesh'].update(zlength='1', resolution='1', smallest_size='.25', largest_size='1',
+                       min_quality='.99')
+    cfg['sim'].update(max_steps='1', max_time_in_yr='1')
+    cfg['control'].update(gravity='0', fixed_dt=repr(dt), has_PT=str(pt).lower(),
+                          has_thermal_diffusion='false', damping_option='2', damping_factor='1',
+                          is_using_mixed_stress='false')
+    cfg['ic'].update(pore_pressure_option='1', has_body_force_adjustment='false', weakzone_option='0')
+    cfg['mat'].update(biot_coeff=f'[{alpha}]', hydraulic_perm='[0]', is_plane_strain=str(dim == 2).lower())
+    reset_boundaries(cfg['bc'], hbc='0', stress_bc='0', vbc='3', vbc_val='0')
+    cfg['bc'].update(hbc_x0='2', hbc_x1='2', hbc_val_x0=repr(p0), hbc_val_x1=repr(p0 + gradient))
+    if pt:
+        # Change pressure after mechanics so p and p + dp are distinguishable.
+        jump = .5 * dt / YEAR2SEC
+        for side in ('x0', 'x1'):
+            cfg['bc'].update({f'num_hbc_period_{side}': '3', f'hbc_period_{side}_ratio': '[1, 1, 2]',
+                              f'hbc_period_{side}_time_in_yr': json.dumps([0, jump, jump])})
+    seed = run_model(exe, folder, cfg, 'seed')
+    assert seed.ndims == dim
+    x, cells = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    total = effective - alpha * (p0 + gradient * x[cells, 0].mean(axis=1))
+
+    def set_normal_stress(stress):
+        stress[:, :dim] = total[:, None]
+        return stress
+
+    edit_checkpoint(folder/'seed.save.000000', replace={'stress': set_normal_stress})
+    if dim == 2:
+        edit_checkpoint(folder/'seed.chkpt.000000', replace={'stressyy': total})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    model = run_model(exe, folder, cfg, 'flow')
+    _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
+    assert before['time'] == after['time'] == dt
+    counts, errors = [], []
+    for row in (before, after):
+        frame = row['frame']
+        x, cells, pressure, stress = (model.read_field(frame, key)
+                                      for key in ('coordinate', 'connectivity', 'pore pressure', 'stress'))
+        p_mechanical = p0 + gradient * x[:, 0]
+        np.testing.assert_allclose(pressure, (2 if pt else 1) * p_mechanical, rtol=0, atol=1e-6)
+        recovered = stress[:, :dim] + alpha * p_mechanical[cells].mean(axis=1)[:, None]
+        np.testing.assert_allclose(recovered, effective, rtol=0, atol=1e-6)
+        counts.append(len(cells))
+        errors.append(float(np.max(np.abs(recovered - effective))))
+    assert counts[0] != counts[1]
+    return dict(case=f'{method}-effective-stress', dimension=dim, cells_before_after=counts,
+                maximum_effective_stress_error_pa=max(errors))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -302,10 +357,13 @@ def main():
         case = f'{method}-viscous'
         records.append(viscous_remap(exe, output/case, dim, method))
         print('PASS fluid remap', case, flush=True)
+        case = f'{method}-effective-stress'
+        records.append(effective_stress_remap(exe, output/case, dim, method))
+        print('PASS fluid remap', case, flush=True)
     dt = diffusion_timestep(exe, output/'diffusion-timestep')
     print('PASS post-remesh diffusion timestep', flush=True)
     write_json(output/'summary.json', dict(passed=True, cases=records, dt_after_remesh_s=dt,
-        scope='Fixed-property linear Biot inventories'))
+        scope='Fixed-property linear Biot inventories and stress'))
 
 
 if __name__ == '__main__':

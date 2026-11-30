@@ -108,10 +108,6 @@ void center_stress_to_ref(const Param& param, const Variables& var,
 void spr_elem_to_node(const Param& param, const Variables& var,
                       tensor_t* stress_n, double_vec* stressyy_n);
 
-void spr_node_to_elem(const Param& param, const Variables& var,
-                      const SurfaceTopo& topo, RemeshScratch& rs,
-                      tensor_t* stress, double_vec* stressyy);
-
 void restore_stress_from_ref(const Param& param, const Variables& var,
                              const SurfaceTopo& topo, const RemeshScratch& rs,
                              tensor_t* stress, double_vec* stressyy);

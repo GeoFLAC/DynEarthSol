@@ -1294,35 +1294,54 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
 }
 
 
+static const double_vec* remesh_pore_excess(const Param &param, const Variables &var)
+{
+    if (!param.control.has_hydraulic_diffusion) return nullptr;
+
+    const double weight = param.mat.fluid_rho0[param.mat.mattype_ref] * param.control.gravity;
+    const double head = param.ic.hydrostatic_head;
+    // A pressure step after mechanics leaves dp = p_used - p_current.
+    const bool lagged = !hydraulic_strain_form(param);
+    double_vec &excess = *var.ntmp;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, excess) firstprivate(weight, head, lagged)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int n = 0; n < var.nnode; ++n) {
+        const double z = (*var.coord)[n][NDIMS-1];
+        excess[n] = (*var.ppressure)[n] - hydrostatic_pore_pressure(weight, z, head);
+        if (lagged) excess[n] += (*var.dppressure)[n];
+    }
+    return &excess;
+}
+
+#pragma acc routine seq
+template <bool surface_only>
+static double remesh_pore_load(const Variables &var, const double_vec &excess, int e)
+{
+    const ConstConnAccessor conn = (*var.connectivity)[e];
+    double mean = 0;
+    #pragma acc loop seq
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = conn[j];
+        if (surface_only && !((*var.bcflag)[n] & BOUNDZ1)) continue;
+        mean += excess[n] / NODES_PER_ELEM;
+    }
+    return var.mat->alpha_biot(e) * mean;
+}
+
+
 void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceTopo &topo, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // ----------------------------------------------------------------
-    // Reference the stress to the lithostat on the OLD mesh: add ref_pressure to
-    // each element's diagonal components, and record what was added.
-    //
-    // This serves the whole remap, not just the SPR fit that follows it:
-    //  - for the SPR fit, the polynomial then fits the small deviatoric residual
-    //    instead of the steep lithostatic background. Independent fits for σxx and
-    //    σzz on a one-sided surface-node patch differ by the deviatoric stress, and
-    //    a large pressure background amplifies any extrapolation error at boundary
-    //    nodes. Cold surface ice (η≈visc_max) has a Maxwell time of ~250 Myr, so
-    //    even a tiny artifact persists for the whole simulation.
-    //  - for the NN remap, which is the entire stress remap when the SPR chain is
-    //    off, it is what makes the copy depth-aware: a CHANGED element takes stress
-    //    from a source at another depth, and restore_stress_from_ref subtracting
-    //    p_ref at the DESTINATION centroid supplies the lithostat difference.
-    //    Without it the copy carries the source's lithostat and lands ~rho*g*dz
-    //    wrong.
-    //
-    // Must run before prepare_interpolation (reads old var.stress, var.support,
-    // old_coord, old_connectivity — all still old here). Undone by
-    // restore_stress_from_ref on the new mesh.
-    // ----------------------------------------------------------------
+    // Transfer the stress relative to the lithostat and excess pore load.
+    // This removes the depth dependence for nearest-neighbor interpolation
+    // and reduces extrapolation error in the SPR fit at the surface.
+    const double_vec *pore_excess = remesh_pore_excess(param, var);
     double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, topo, spr_p_ref_old)
+    #pragma omp parallel for default(none) shared(param, var, topo, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -1333,7 +1352,9 @@ void center_stress_to_ref(const Param &param, const Variables &var,
                 c[d] += (*var.coord)[conn[k]][d];
         for (int d = 0; d < NDIMS; ++d)
             c[d] /= NODES_PER_ELEM;
-        double p_ref_old = ref_pressure(param, topo.zeff(c));
+        const double lithostat = ref_pressure(param, topo.zeff(c));
+        double p_ref_old = lithostat;
+        if (pore_excess) p_ref_old += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*var.stress)[e];
         // Shift diagonal components: add p_ref so stress becomes small deviatoric
         for (int d = 0; d < NDIMS; ++d) s[d] += p_ref_old;
@@ -1341,10 +1362,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
         if (param.mat.is_plane_strain)
             (*var.stressyy)[e] += p_ref_old;
 
-        // Record the reference ADDED here so an unchanged element can subtract the
-        // identical value in restore_stress_from_ref (the new-mesh topo table
-        // differs globally).
-        (*spr_p_ref_old)[e] = p_ref_old;
+        // The new topo table can change the lithostat even at untouched elements.
+        (*spr_p_ref_old)[e] = lithostat;
     }
 
     #pragma acc wait
@@ -1357,8 +1376,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
-    // the OLD mesh, which center_stress_to_ref has already referenced to the
-    // lithostat. Same old-mesh preconditions as that function.
+    // the OLD mesh, after center_stress_to_ref removed the reference loads.
 
     // dynamic registration of all fields involved in SPR
     const double* in_ptrs[MAX_SPR_FIELDS];
@@ -1398,9 +1416,9 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 
 }
 
-void spr_node_to_elem(const Param &param, const Variables &var,
-                      const SurfaceTopo &topo, RemeshScratch &rs,
-                      tensor_t *stress, double_vec *stressyy)
+static void spr_node_to_elem(const Param &param, const Variables &var,
+                             const SurfaceTopo &topo, const RemeshScratch &rs,
+                             const double_vec *pore_excess, tensor_t *stress, double_vec *stressyy)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step B: nodal SPR stresses -> new element stresses, then reconcile with the
@@ -1410,8 +1428,8 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     // Pin the top-boundary nodal stress before averaging back to elements: the SPR
     // patch fit is one-sided at surface nodes, its least reliable spot, while the
     // traction there is known exactly -- sigma.n = -p_water n, mirroring the load
-    // apply_stress_bcs puts on this boundary. Centered that is p_ref - p_water,
-    // with p_ref exact because z_eff = 0 at a top node.
+    // apply_stress_bcs puts on this boundary. The pore load at these nodes
+    // is added below with the receiving element's Biot coefficient.
     const double sea_level = param.control.surf_base_level;
     const double rho_w_g = param.bc.has_water_loading
                          ? param.bc.sea_water_density * param.control.gravity : 0.0;
@@ -1477,12 +1495,13 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     // The measure is the mean stress (trace); sigma_yy is reverted atomically
     // with the in-plane tensor so the element is never left in a mixed state.
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn)
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i = 0; i < var.ntop_elems; ++i) {
         int e = (*var.top_elems)[i];
         TensorAccessor s = (*stress)[e];
+        if (pore_excess) s[NDIMS-1] += remesh_pore_load<true>(var, *pore_excess, e);
         ConstTensorAccessor s_nn = stress_nn[e];
         double p = 0.0, p_spr = 0.0;
         for (int d = 0; d < NDIMS; ++d) {
@@ -1539,25 +1558,22 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                              tensor_t *stress, double_vec *stressyy)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Undo center_stress_to_ref on the NEW mesh, whatever produced the centered
-    // stress that arrives here: the Deborah blend of NN and SPR, or -- when the SPR
-    // chain is off -- the NN remap alone. Runs last either way.
-    //
-    // Restore reference pressure at new element centroids.
-    // The SPR operated on pressure-centered stress; add back p_ref at each
-    // new element's depth (below the NEW surface) to recover the total stress.
+    // Restore total stress using the reference loads of the receiving elements.
+    const double_vec *pore_excess = remesh_pore_excess(param, var);
+    if (rs.stress_n)
+        spr_node_to_elem(param, var, topo, rs, pore_excess, stress, stressyy);
+
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
     const double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, stress, stressyy, topo, \
-            remesh_is_changed, spr_p_ref_old)
+            remesh_is_changed, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         double p_ref;
         if ((*remesh_is_changed)[e] == 0) {
-            // Untouched element: subtract exactly what spr_elem_to_node added, so
-            // the round trip is a bit-exact no-op (the new topo table differs).
+            // Keep the old lithostat for untouched elements.
             p_ref = (*spr_p_ref_old)[e];
         } else {
             ConstConnAccessor conn = (*var.connectivity)[e];
@@ -1569,6 +1585,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                 c[d] /= NODES_PER_ELEM;
             p_ref = ref_pressure(param, topo.zeff(c));
         }
+        if (pore_excess) p_ref += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*stress)[e];
         for (int d = 0; d < NDIMS; ++d) s[d] -= p_ref;
 

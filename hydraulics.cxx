@@ -482,7 +482,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
             dppressure[i] = 0;
             continue;
         }
-        ppressure[i] = weight == 0 ? 0 : -weight * (z - param.ic.hydrostatic_head);
+        ppressure[i] = hydrostatic_pore_pressure(weight, z, param.ic.hydrostatic_head);
         if (side < 0) ppressure[i] += pressure_excess;
         dppressure[i] = 0.0;
     }
@@ -909,7 +909,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     if (hydraulic) outside.resize(var.nelem,0.0);
     for (int e = 0; e < var.nelem; ++e) {
         const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
-        const double volume = compute_volume(coordinate);
+        const double volume = (*var.volume)[e];
         double center[NDIMS];
         const double local_radius = enclose(coordinate,center);
         if (hydraulic)
@@ -1023,7 +1023,8 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         (*var.dppressure)[n] += correction[1];
     }
     const double mechanical = correction[0]+(hydraulic_strain_form(param) ? 0 : correction[1]);
-    shift_remapped_stress(var, mechanical, prescribed_change);
+    if (mechanical != 0 || prescribed_change)
+        shift_remapped_stress(var, mechanical, prescribed_change);
     double remaining[2] = {};
     for (int e = 0; e < var.nelem; ++e) {
         const auto coef = remap_coefficients(param,var,e);

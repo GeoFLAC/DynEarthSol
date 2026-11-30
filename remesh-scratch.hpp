@@ -23,7 +23,7 @@ struct RemeshScratch {
     // no viscous component, and each consumer skips its part of the chain on that.
     // - stress_n, stressyy_n: SPR-recovered nodal stress
     // - spr_blend_weight: Deborah weight toward the NN-remapped stress (1 = NN, 0 = SPR)
-    // - spr_p_ref_old: reference pressure added at pressure-centering, per element
+    // - spr_p_ref_old: old lithostatic reference pressure, per element
     // - remesh_is_changed: the NN pass's per-NEW-element is_changed mapping
     //   (0 = geometry identical to an old element, 1 = remapped, -1 = ACM failed)
     std::unique_ptr<tensor_t> stress_n;

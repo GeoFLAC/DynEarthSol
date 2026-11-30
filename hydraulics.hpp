@@ -121,6 +121,12 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e)
     return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * phi;
 }
 
+#pragma acc routine seq
+inline double hydrostatic_pore_pressure(double weight, double z, double head)
+{
+    return weight == 0 ? 0 : -weight * (z - head);
+}
+
 struct ElementPressure {
     double increment, mean;
 };

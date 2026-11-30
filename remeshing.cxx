@@ -4998,6 +4998,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // reset stray marker mattypes in the inflow band before they advect inland
         correct_inflow_band_marker_mattype(param, var, side_inflow.in);
 
+        #pragma acc wait
+        var.volume->resize(var.nelem);
+        compute_volume(*var.coord, *var.connectivity, *var.volume);
         fluid_remap.transfer(param, var, old.coord, old.connectivity);
   
         // old is destroyed before exiting this block
@@ -5031,8 +5034,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     {
         SurfaceTopo topo_new;
         topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
-        if (spr_stress)
-            spr_node_to_elem(param, var, topo_new, rs, var.stress, var.stressyy);
         restore_stress_from_ref(param, var, topo_new, rs, var.stress, var.stressyy);
     }
 
@@ -5046,7 +5047,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     delete var.plstrain_remesh;
     var.plstrain_remesh = new double_vec(*var.plstrain);
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
     place_sources(param, var, &sources);
 
     double_vec surface_area(var.surfinfo.etop);

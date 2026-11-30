@@ -377,6 +377,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Fixed-property saturated remeshing preserves global linear Biot excess
   content and its pending pressure buffer separately. Geometric domain
   transfer and prescribed-pressure reactions have their own report.
+- Saturated stress remapping accounts for excess pore pressure at the
+  mechanical time level when reconstructing total stress on the new mesh.
 - Prescribed hydraulic pressures are enforced at the end of each
   substep and on the remeshed boundary at the same physical time.
 - Point-source windows and hydraulic period tables use substep offsets
