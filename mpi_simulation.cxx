@@ -1186,6 +1186,7 @@ struct MpiSimulation::Impl {
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
             break;
         case MpiOp::Stress:
+            var.slip_step_increment = arg;
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure, *var.viscosity, *var.strain,
                           *var.plstrain, *var.delta_plstrain, *var.strain_rate, *var.ppressure, *var.dppressure,
                           *var.vel, *var.dyn_fric_coeff, *var.state_variable);
@@ -1237,6 +1238,7 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::PhysicalPT:
         case MpiOp::InitialPT:
+            var.slip_step_increment = arg;
             pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) : run_physical_step_pt(param, var);
             if (rank == 0) {
                 master->l2_residual = var.l2_residual;
@@ -1329,7 +1331,7 @@ struct MpiSimulation::Impl {
         case MpiOp::PrescribedSlip: {
             const bool build = arg != 0;
             if (build) geometry();
-            if (rank == 0) prepare_prescribed_slip(param, *master);
+            if (rank == 0) update_prescribed_slip_band(param, *master, build);
             if (build) {
                 // Band construction reads the current geometry and root's material cache.
                 var.slip_eigenstrain = new tensor_t(var.nelem);

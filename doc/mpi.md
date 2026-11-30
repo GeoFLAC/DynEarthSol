@@ -57,7 +57,8 @@ managed buffers on two GPUs.
 For prescribed fault slip, rank zero gathers the current geometry, builds the
 eigenstrain band on the whole mesh, and sends the band rows to each rank that
 holds them. Compact CPU and GPU ranks apply the ramp increment in the
-constitutive update. Each rank releases its band rows when the source ends.
+constitutive update. The stress and physical-step PT commands carry the
+fraction for that step. Each rank releases its band rows when the source ends.
 
 Compact timestep fields use managed allocation and are prefetched after
 distribution. Initialization, MMG, double-precision nearest-neighbor remapping,

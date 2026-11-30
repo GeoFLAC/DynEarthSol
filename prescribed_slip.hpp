@@ -48,18 +48,9 @@ double slip_ramp_fraction(const Param& param, double time);
 void write_prescribed_slip_checkpoint(const Param& param, const Variables& var, HDF5Output& output);
 void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Input& input);
 
-// Fraction applied by the step that ends at time and lasts dt. Consecutive steps
-// telescope, so they sum to 1 over the ramp, to rounding, whatever dt does.
-inline double slip_ramp_increment(const Param& param, double time, double dt)
-{
-    return slip_ramp_fraction(param, time) - slip_ramp_fraction(param, time - dt);
-}
-
-// Called at the start of each step while source.slip_option is on: builds
-// var.slip_eigenstrain from the current mesh when this step applies slip and none exists
-// (the first ramp step, after a remesh, after a restart from outside the ramp), and frees
-// it once the ramp has ended. Under MPI, root does both on its whole mesh and the ranks
-// receive their rows.
-void prepare_prescribed_slip(const Param& param, Variables& var);
+// Use the physical endpoints in seconds for the increment shared by the stress trials.
+void prepare_prescribed_slip(const Param& param, Variables& var, double step_start_time);
+// Rank zero builds or releases the band for the whole mesh under MPI.
+void update_prescribed_slip_band(const Param& param, Variables& var, bool build);
 
 #endif

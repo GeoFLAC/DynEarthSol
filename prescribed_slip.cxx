@@ -514,17 +514,22 @@ void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Inp
 }
 
 
-void prepare_prescribed_slip(const Param& param, Variables& var)
+void prepare_prescribed_slip(const Param& param, Variables& var, double step_start_time)
 {
-    const double before = slip_ramp_fraction(param, var.time - var.dt);
-    const bool applies = slip_ramp_fraction(param, var.time) > before;
+    const double before = slip_ramp_fraction(param, step_start_time);
+    var.slip_step_increment = slip_ramp_fraction(param, var.time) - before;
+    const bool applies = var.slip_step_increment > 0;
     const bool build = applies && !var.slip_eigenstrain;
     const bool done = !applies && var.slip_eigenstrain && before == 1.0;
     if (!build && !done) return;
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PrescribedSlip, var, build)) return;
 #endif
+    update_prescribed_slip_band(param, var, build);
+}
 
+void update_prescribed_slip_band(const Param& param, Variables& var, bool build)
+{
     if (build) {
         build_slip_eigenstrain(param, var);
         return;

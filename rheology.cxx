@@ -10,7 +10,6 @@
 #include "parameters.hpp"
 #include "mpi_simulation.hpp"
 #include "matprops.hpp"
-#include "prescribed_slip.hpp"
 #include "rheology.hpp"
 #include "utils.hpp"
 
@@ -1989,7 +1988,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                    bool trial_reference_geometry, bool initial_equilibrium)
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Stress, var, 0.0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Stress, var, var.slip_step_increment)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
@@ -2019,7 +2018,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     // This step's share of the prescribed-slip eigenstrain; none while the initial
     // stress is equilibrated.
     const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
-        ? slip_ramp_increment(param, var.time, var.dt) : 0.0;
+        ? var.slip_step_increment : 0.0;
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;

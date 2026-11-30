@@ -993,6 +993,7 @@ struct Variables {
     // by prepare_prescribed_slip() at the next step that applies slip; checkpointed while
     // the ramp runs, so a restart continues with the same band.
     tensor_t *slip_eigenstrain = nullptr;
+    double slip_step_increment = 0;  // fraction of the prescribed slip in the current physical step
     elem_cache *tmp_result = nullptr;
     double_vec *etmp = nullptr;
     int_vec *etmp_int = nullptr;

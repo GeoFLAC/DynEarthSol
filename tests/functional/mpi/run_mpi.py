@@ -28,11 +28,13 @@ SLIP_CASES = {
     "ramp": (40, 10),
     "magnitude": (1, 1),
     "subfaults": (5, 1),
+    "pulse-boundary": (3, 1),
 }
 SLIP_BAND_FRAMES = {
     "step": (False,) * 5,
     "ramp": (False, True, True, False, False),
     "subfaults": (False, True, True, True, True, False),
+    "pulse-boundary": (False, False, True, False),
 }
 SLIP_RIGIDITY = 30e9
 
@@ -58,6 +60,7 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
 
 
 def configure_slip(ndims, kind, work):
+    year_seconds = 365.2422 * 86400
     steps, interval = SLIP_CASES[kind]
     cfg = configure(ndims, kind == "ramp", 1000, steps=steps, output_interval=interval)
     length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
@@ -73,7 +76,7 @@ def configure_slip(ndims, kind, work):
         cfg["control"]["fixed_dt"] = "6e6"
     if kind == "ramp":
         cfg["source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
-    if kind in ("magnitude", "subfaults"):
+    if kind in ("magnitude", "subfaults", "pulse-boundary"):
         # In the limit dt << h / c, particle motion and objective rotation are
         # negligible while the prescribed ramp still applies its full increment.
         cfg["control"].update(gravity="0", surface_process_option="0",
@@ -81,7 +84,7 @@ def configure_slip(ndims, kind, work):
         cfg["bc"].update(vbc_val_x0="0", vbc_val_x1="0")
         cfg["ic"]["weakzone_option"] = "0"
         cfg["mat"].update(rheology_type="elastic", shear_modulus=f"[{SLIP_RIGIDITY}]")
-    if kind == "magnitude":
+    if kind in ("magnitude", "pulse-boundary"):
         magnitude = 4.5
         cfg["source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
         for key in ("patch_center", "patch_length", "patch_width", "patch_slip"):
@@ -91,12 +94,16 @@ def configure_slip(ndims, kind, work):
             # Plane strain reports moment per unit strike length. Use the Wells and
             # Coppersmith reverse-fault rupture length in metres (table 2A).
             expected_moment /= 1e3 * 10**(-2.42 + 0.58 * magnitude)
+    if kind == "pulse-boundary":
+        dt = 0.01
+        # Reconstructing the start of step 3 gives a time one ULP below step 2's end.
+        cfg['control']['fixed_dt'] = repr(dt)
+        cfg['source']['slip_start_time_in_yr'] = repr((dt + dt + dt - dt) / year_seconds)
     if kind == "subfaults":
         table = work / f"slip-{kind}-{ndims}d.txt"
         patch_length, patch_width = width / 2, depth / 2
         table.write_text(f"{center[0]} {width / 2} {-depth / 2} 0 45 90 1 {patch_length} {patch_width}\n"
                          f"{center[0] + 500} {width / 2} {-depth / 2} 0 45 90 0.5 {patch_length} {patch_width}\n")
-        year_seconds = 365.2422 * 86400
         cfg["source"] = dict(slip_option="3", subfault_filename=str(table),
                              slip_start_time_in_yr=str(0.5e-6 / year_seconds),
                              slip_duration_in_yr=str(3e-6 / year_seconds))
@@ -169,12 +176,13 @@ def compare(reference, current, frame, env):
     return "Status: BIT-EXACT" in log
 
 
-def check_slip_source(directory, ndims, frames, source, rigidity, expected_moment):
+def check_slip_source(directory, ndims, frames, source, rigidity, expected_moment, *, kind=None):
     """Check integrated moment and applied elastic strain on a fixed, homogeneous mesh."""
     import h5py
     import numpy as np
 
-    with h5py.File(directory / "result.chkpt.000001.vtkhdf", "r") as checkpoint:
+    band_frame = next((i for i, active in enumerate(SLIP_BAND_FRAMES.get(kind, ())) if active), 1)
+    with h5py.File(directory / f"result.chkpt.{band_frame:06d}.vtkhdf", "r") as checkpoint:
         band = checkpoint["prescribed slip eigenstrain"][()]
         volume = checkpoint["volume_old"][()]
     tensor_norm = np.sqrt(np.sum(band[:, :ndims]**2, axis=1)
@@ -193,8 +201,14 @@ def check_slip_source(directory, ndims, frames, source, rigidity, expected_momen
         # Remove the isotropic stress term, which is unrelated to shear eigenstrain.
         applied[:, :ndims] -= applied[:, :ndims].mean(axis=1, keepdims=True)
         fraction = np.clip((time - start) / duration, 0, 1) if duration else float(time > start)
-        np.testing.assert_allclose(applied, fraction * band, rtol=1e-10,
-                                   atol=1e-12 * np.max(np.abs(band)))
+        if kind == "pulse-boundary":
+            # With finite dt, stress rotation perturbs the tensor components. The
+            # projection onto the band measures the cumulative pulse amplitude.
+            amplitude = np.vdot(applied, band) / np.vdot(band, band)
+            np.testing.assert_allclose(amplitude, fraction, rtol=2e-6, atol=1e-12)
+        else:
+            np.testing.assert_allclose(applied, fraction * band, rtol=1e-10,
+                                       atol=1e-12 * np.max(np.abs(band)))
     return moment
 
 
@@ -388,7 +402,8 @@ def main():
             if kind in SLIP_BAND_FRAMES:
                 check_slip_band_frames(reference, SLIP_BAND_FRAMES[kind])
             if expected_moment is not None:
-                moment = check_slip_source(reference, ndims, frames, cfg["source"], SLIP_RIGIDITY, expected_moment)
+                moment = check_slip_source(reference, ndims, frames, cfg["source"], SLIP_RIGIDITY,
+                                           expected_moment, kind=kind)
                 print(f"{name}: moment {moment:.8e}, integrated elastic response verified", flush=True)
             for ranks in (r for r in args.ranks if r > 1):
                 current, timing = run(f"{name}-mpi{ranks}", cfg, mpi, ranks)

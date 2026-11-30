@@ -1165,6 +1165,7 @@ int main(int argc, const char* argv[])
 #ifdef NPROF_DETAIL
         nvtxRangePush("kernel");
 #endif
+        const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
         // Pick up what the previous step's phase changes and remeshing moved.
@@ -1181,7 +1182,7 @@ int main(int argc, const char* argv[])
         // Before the mechanics, whose update_stress() reads the eigenstrain, and after
         // refresh_elem_cache(), whose shear moduli the band's moment report reads.
         if (param.source.slip_option != 0)
-            prepare_prescribed_slip(param, var);
+            prepare_prescribed_slip(param, var, step_start_time);
 
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var));

@@ -64,7 +64,7 @@ The GPU driver checks fixed, repeated-MMG, hydraulic and averaged-output cases i
 both dimensions. It compares complete finite floating datasets within `1e-8`,
 integer/topology datasets exactly, every saved frame/checkpoint, and multi-GPU
 outputs against the one-GPU control. Add `--cases slip-step slip-ramp
-slip-magnitude slip-subfaults` to check the prescribed-slip fixtures shared
+slip-magnitude slip-subfaults slip-pulse-boundary` to check the fixtures shared
 with the CPU driver. Restart checks resume non-averaged MMG runs, including
 active slip ramps, from their own checkpoints and compare equivalent CPU
 continuations. Averaged parent restarts reset their averaging window. The reports
