@@ -34,8 +34,9 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel);
 void apply_platen_force(const Param& param, const Variables& var, array_t& force);
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
-void correct_surface_element(const Variables& var, double_vec& volume, tensor_t& stress, \
-                              tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
+void save_surface_element_volumes(const Variables& var, double_vec& volume);
+void correct_surface_element(const Param& param, const Variables& var, double_vec& volume,
+                             tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
 // Moves the top nodes by this step's surface process and accumulates what the
 // mesh-check marker update reads; part of surface_processes(). It is
 // compute_surface_dh(), this step's change of each top node (surfinfo.dh), then

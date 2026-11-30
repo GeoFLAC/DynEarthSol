@@ -463,10 +463,12 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
     var.support.rebind();
     if (!var.top_elems) var.top_elems = new int_vec;
     var.top_elems->clear();
+    // Surface history is corrected by the element owner and shared by halo exchange.
     if (global.top_elems) {
         for (int id : *global.top_elems) {
             auto at = partition.element_local.find(id);
-            if (at != partition.element_local.end()) var.top_elems->push_back(at->second);
+            if (at != partition.element_local.end() && at->second < partition.owned_elements)
+                var.top_elems->push_back(at->second);
         }
     }
     var.ntop_elems = var.top_elems->size();
@@ -513,7 +515,6 @@ const char* op_name(MpiOp op) {
         OP_NAME(Surface);
         OP_NAME(SurfaceIdle);
         OP_NAME(SurfaceTopography);
-        OP_NAME(SwapVolume);
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
         OP_NAME(Collect);
@@ -955,13 +956,15 @@ struct MpiSimulation::Impl {
         return fields;
     }
 
-    // Correct each rank's surface elements for their volume change since the last coordinate update.
+    // Apply the surface correction and share the corrected element fields.
     void correct_surface() {
         Variables& var = local;
-        correct_surface_element(var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
+        correct_surface_element(param, var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                 *var.plstrain);
+        double* porosity = param.control.has_hydraulic_diffusion ? var.porosity->data() : nullptr;
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
-            {var.stress->data(), NSTR}, {var.strain->data(), NSTR}, {var.strain_rate->data(), NSTR}});
+            {var.stress->data(), NSTR}, {var.strain->data(), NSTR}, {var.strain_rate->data(), NSTR},
+            {porosity, porosity ? 1 : 0}});
     }
 
     void boundary() {
@@ -1212,7 +1215,7 @@ struct MpiSimulation::Impl {
             rotate_stress(var, *var.stress, *var.strain, arg);
             break;
         case MpiOp::Volume:
-            compute_volume(var, *var.volume);
+            update_element_volumes(var);
             exchange(MpiEntity::Element, {{var.volume->data(), 1}});
             break;
         case MpiOp::Mass:
@@ -1248,10 +1251,6 @@ struct MpiSimulation::Impl {
                 master->PT_force_residual_valid = var.PT_force_residual_valid;
             }
             break;
-        case MpiOp::SwapVolume:
-            std::swap(var.volume, var.volume_old);
-            if (rank == 0) std::swap(master->volume, master->volume_old);
-            break;
         case MpiOp::SurfaceIdle:
             // Even without erosion, surface_processes() corrects stress for the
             // volume change since the preceding coordinate update.
@@ -1259,6 +1258,8 @@ struct MpiSimulation::Impl {
             var.surfinfo.max_surf_vel = 0;
             break;
         case MpiOp::SurfaceTopography:
+            if (param.control.has_hydraulic_diffusion)
+                save_surface_element_volumes(var, *var.volume);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
@@ -1643,6 +1644,7 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
         if (idle) {
             std::fill(impl.master->surfinfo.dh->begin(), impl.master->surfinfo.dh->end(), 0.0);
             impl.master->surfinfo.max_surf_vel = 0;
+            if (impl.param.control.has_hydraulic_diffusion) return true;
             op = MpiOp::SurfaceIdle;
         }
         else if (impl.param.control.surface_process_option == 1) {

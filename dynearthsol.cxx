@@ -889,21 +889,7 @@ void update_mesh(const Param& param, Variables& var)
         }
     }
 
-    {
-        PROFILE_RANGE_DETAIL("swap vectors");
-#ifdef USEMPI
-        if (var.mpi && var.mpi->dispatch(MpiOp::SwapVolume, var)) {}
-        else
-#endif
-        {
-            double_vec *tmp = var.volume;
-            var.volume = var.volume_old;
-            var.volume_old = tmp;
-        }
-    //    var.volume->swap(*var.volume_old);
-    }
-
-    compute_volume(var, *var.volume);
+    update_element_volumes(var);
 
     // Surface marker maintenance can change the element composition.
     if (var.steps != 0 && var.steps % param.mesh.quality_check_step_interval == 0) {

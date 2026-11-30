@@ -72,7 +72,12 @@ def edit_checkpoint(path, replace=None, rename=None):
     with h5py.File(found, 'r+') as stream:
         for name, value in (replace or {}).items():
             dataset = stream[name]
-            dataset[...] = value(np.asarray(dataset[...]).copy()) if callable(value) else value
+            if callable(value):
+                value = value(np.asarray(dataset[...]).copy())
+            elif dataset.is_virtual and dataset.ndim > 1 and np.isscalar(value):
+                # Write a virtual field in one selection so the fill reaches every row.
+                value = np.full(dataset.shape, value, dtype=dataset.dtype)
+            dataset[...] = value
         for name, new in (rename or {}).items():
             stream.move(name, new)
 

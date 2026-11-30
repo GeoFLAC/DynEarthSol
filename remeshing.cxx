@@ -4771,24 +4771,25 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
+    SideInflowState side_inflow;
     // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
     // wall neither receives (side_inflow_state) nor has an inflow vbc; LATE-DETECT a wall with no
     // profile once it receives, whatever its vbc (a time-varying vbc, or a vbc or remeshing_option
     // changed at restart).
     if (param.mesh.remeshing_option == 13) {
         const double t_now = var.time / YEAR2SEC;
-        SideInflowState pre = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
+        side_inflow = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
         uint late = 0;
         for (int t = 0; t < NSIDEWALL; ++t) {
             // Use prescribed inflow even if the accepted velocity is stationary.
             const bool inflow_bc = side_wall_vbc_is_inflow(param.bc, t, t_now);
             SideProfile &prof = var.side_profile[t];
-            if (!pre.in[t] && !inflow_bc && !prof.empty()) {
+            if (!side_inflow.in[t] && !inflow_bc && !prof.empty()) {
                 prof.clear_column();
                 std::cout << "  Erased the side profile at " << SIDEWALL_NAME[t]
                           << " (no longer receiving material).\n";
             }
-            if (pre.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
+            if (side_inflow.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
         }
         if (late)
             detect_side_profile(param, var, late);
@@ -4863,10 +4864,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             spr_elem_to_node(param, var, rs.stress_n.get(), rs.stressyy_n.get());
     }
 
-    // The old mesh's SideInflowState (option 13), read after the meshing by
-    // relocate_wall_division_nodes, correct_inflow_band_marker_mattype and restore_side_fields.
-    SideInflowState side_inflow;
-
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
     // recreated (remap_markers, reallocate_variables). reallocate_variables rebuilds it once they
@@ -4885,11 +4882,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
-
-        // while var.bcflag still describes the old mesh
-        if (param.mesh.remeshing_option == 13)
-            side_inflow = side_inflow_state(param, var.time / YEAR2SEC, old_nnode, old.coord,
-                                            *var.bcflag);
 
 #ifdef THREED
         if (param.mesh.meshing_elem_shape == 0) {
@@ -4983,7 +4975,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                            rs, true);
 
             // interpolating fields defined on nodes
-            barycentric_node_interpolation(var, bary, old.coord, old.connectivity, rs);
+            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, rs);
         }
 
         create_support(var);
@@ -4999,6 +4991,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         correct_inflow_band_marker_mattype(param, var, side_inflow.in);
 
         #pragma acc wait
+        restore_side_fields(param, var, side_inflow, rs.node_outside);
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
         fluid_remap.transfer(param, var, old.coord, old.connectivity);
@@ -5036,9 +5029,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
         restore_stress_from_ref(param, var, topo_new, rs, var.stress, var.stressyy);
     }
-
-    // before the plstrain_remesh snapshot below (see restore_side_fields)
-    restore_side_fields(param, var, side_inflow, rs.node_outside);
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
@@ -5081,7 +5071,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // before mass assembly uses its velocity scale.
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-    fluid_remap.restore(param,var,*var.ntmp);
+    fluid_remap.restore(param, var, *var.ntmp);
 
 
     #pragma acc wait

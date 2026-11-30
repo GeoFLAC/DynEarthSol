@@ -10,6 +10,7 @@
 #include "utils.hpp"
 #include "knn.hpp"
 #include "brc-interpolation.hpp"
+#include "matprops.hpp"
 #include "remesh-scratch.hpp"
 
 namespace { // anonymous namespace
@@ -18,13 +19,13 @@ typedef Array2D<double,NODES_PER_ELEM> brc_t;
 
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
-                       const double_vec &source, double_vec &target, int ntarget)
+                       const double_vec &source, double_vec &target, int ntarget, bool add_to_target = false)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)          \
-        shared(brc, el, connectivity, source, target,ntarget)
+        shared(brc, el, connectivity, source, target,ntarget) firstprivate(add_to_target)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<ntarget; i++) {
@@ -34,7 +35,7 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
         for (int j=0; j<NODES_PER_ELEM; j++) {
             result += source[conn[j]] * brc[i][j];
         }
-        target[i] = result;
+        target[i] = add_to_target ? result + target[i] : result;
     }
 }
 
@@ -86,6 +87,7 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 }
 
 
+template<class OutsideNode>
 void prepare_interpolation(const Variables &var,
                            const Barycentric_transformation &bary,
                            const array_t &old_coord,
@@ -93,7 +95,7 @@ void prepare_interpolation(const Variables &var,
                            const Support &old_support,
                            brc_t &brc, int_vec &el,
                            const std::vector<char> *affected_old_node,
-                           std::vector<char> *outside_nodes)
+                           const OutsideNode &outside_node)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // for each new coord point, find the enclosing old element
@@ -160,7 +162,7 @@ void prepare_interpolation(const Variables &var,
 
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   affected_old_node, outside_nodes)
+                   affected_old_node, outside_node)
         for (int i = start; i < end; i++) {
             
             int local_i = i - start;
@@ -292,17 +294,9 @@ void prepare_interpolation(const Variables &var,
                            i, MAX_LAYERS, visited.size(), (int)old_connectivity.size(), best_min_bary);
                 }
             }
-            {
-            //std::cout << "New node is outside of the old domain. \n";
-
-                // Situation: q must be outside the old domain
-                // using nearest old_coord instead
-                e = nn_elem[0];
-                bary.transform(old_coord[nn], e, r);
-                // RemeshScratch::node_outside; per-i write, thread-safe
-                if (outside_nodes)
-                    (*outside_nodes)[i] = 1;
-            }
+            e = nn_elem[0];
+            bary.transform(old_coord[nn], e, r);
+            outside_node(i, nn, e);
         found:
             el[i] = e;
             double sum = 0;
@@ -326,7 +320,7 @@ void prepare_interpolation(const Variables &var,
 
 } // anonymous namespace
 
-void barycentric_node_interpolation(Variables &var,
+void barycentric_node_interpolation(const Param &param, Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
@@ -338,14 +332,24 @@ void barycentric_node_interpolation(Variables &var,
     int_vec el(n);
     brc_t brc(n);
     rs.node_outside.assign(n, 0);
+    double_vec *new_ppressure = new double_vec(n);
+    const double gravity = param.control.has_hydraulic_diffusion ? param.control.gravity : 0;
     prepare_interpolation(var, bary, old_coord, old_connectivity, var.support, brc, el,
-                          &rs.affected_old_node, &rs.node_outside);
+                          &rs.affected_old_node, [&](int i, int donor_node, int donor_element) {
+        rs.node_outside[i] = 1;
+        if (gravity == 0) return;
+        const double dz = old_coord[donor_node][NDIMS-1] - (*var.coord)[i][NDIMS-1];
+        if (dz == 0) return;
+        // Extend constant Darcy potential with the donor element's fluid weight.
+        const double density = MatProps::rho_fluid_reference(param.mat.fluid_rho0,
+                                                            (*var.elemmarkers)[donor_element]);
+        (*new_ppressure)[i] = (density * gravity) * dz;
+    });
 
     double_vec *new_temperature = new double_vec(n);
     interpolate_field(brc, el, old_connectivity, *var.temperature, *new_temperature, n);
 
-    double_vec *new_ppressure = new double_vec(n);
-    interpolate_field(brc, el, old_connectivity, *var.ppressure, *new_ppressure, n);
+    interpolate_field(brc, el, old_connectivity, *var.ppressure, *new_ppressure, n, gravity != 0);
 
     double_vec *new_dppressure = new double_vec(n);
     interpolate_field(brc, el, old_connectivity, *var.dppressure, *new_dppressure, n);
@@ -416,7 +420,7 @@ void barycentric_node_interpolation_forT(const Variables &var,
     int_vec el(var.nnode);
     brc_t brc(var.nnode);
     prepare_interpolation(var, bary, input_coord, input_connectivity, input_support, brc, el,
-                          nullptr, nullptr);
+                          nullptr, [](int, int, int) {});
 
     interpolate_field(brc, el, input_connectivity, inputtemperature, outputtemperature, var.nnode);
 

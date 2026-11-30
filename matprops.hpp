@@ -53,6 +53,8 @@ public:
     #pragma acc routine seq
     double rho_fluid_reference(int e) const;
     #pragma acc routine seq
+    static double rho_fluid_reference(const double_vec &density, const int_vec &marker_counts);
+    #pragma acc routine seq
     double mu_fluid(int e) const;
     #pragma acc routine seq
     double alpha_biot(int e) const;

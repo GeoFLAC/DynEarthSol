@@ -11,7 +11,7 @@ double compute_area_facet(ConstArrayIndirectAccessor coord);
 double compute_facet_measure(ConstArrayIndirectAccessor coord);
 void compute_volume(const array_t &coord, const conn_t &connectivity,
                     double_vec &volume);
-void compute_volume(const Variables &var, double_vec &volume);
+void update_element_volumes(Variables &var);
 // The point of element e with barycentric coordinates w (NODES_PER_ELEM).
 void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS]);
 

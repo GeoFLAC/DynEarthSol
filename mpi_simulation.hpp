@@ -21,7 +21,7 @@ int mpi_launcher_rank();
 enum class MpiOp {
     State, Temperature, PorePressure, StrainRate, Stress, Force, Velocity,
     Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, Mass, MassFixedHydraulics, TimeStep,
-    OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceIdle, SurfaceTopography, SwapVolume,
+    OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceIdle, SurfaceTopography,
     Remesh, PhaseChange, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
 };
 

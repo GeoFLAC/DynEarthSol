@@ -78,12 +78,12 @@ inline bool hydraulic_uses_drained_wave_limit(const Param &param)
            (param.mat.rheol_type & MatProps::rh_elastic);
 }
 
-// Elastic PT drives pressure from the change in mean total stress.
+// An unmixed elastic stress increment gives the local volumetric strain.
 #pragma acc routine seq
 inline bool hydraulic_mean_stress_source(const Param &param)
 {
     return param.control.has_poroelastic_pressure_feedback && !hydraulic_strain_form(param) &&
-           param.mat.rheol_type == MatProps::rh_elastic;
+           param.mat.rheol_type == MatProps::rh_elastic && !param.control.is_using_mixed_stress;
 }
 
 #pragma acc routine seq
@@ -180,7 +180,7 @@ private:
     elem_cache old_content;
     double_vec old_volumetric_strain;
     shapefn outside;
-    double total[2] = {};
+    double total = 0.0;
     double magnitude[2] = {};
     double mapped[2] = {};
 };

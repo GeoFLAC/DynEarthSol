@@ -897,7 +897,12 @@ double MatProps::beta_fluid(int e) const
 
 double MatProps::rho_fluid_reference(int e) const
 {
-    return arithmetic_mean(fluid_rho0, elemmarkers[e]);
+    return rho_fluid_reference(fluid_rho0, elemmarkers[e]);
+}
+
+double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &marker_counts)
+{
+    return arithmetic_mean(density, marker_counts);
 }
 
 double MatProps::mu_fluid(int e) const

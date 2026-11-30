@@ -50,6 +50,7 @@ inline int pressure_boundary(const int n, const Variables &var)
 }
 
 // Type 2 sets a pressure value. Type 1 holds the node's pressure.
+#pragma acc routine seq
 inline bool prescribed_pressure(const Variables &var, int side, const double *boundary_value,
                                 double &value)
 {
@@ -121,12 +122,12 @@ bool same_prescribed_pressure(const BC &bc, int i, int j)
 // Mean p - p_old of the previous physical step, after the nodal residual slots.
 const int pressure_d_slot = NODES_PER_ELEM;
 
-// Only elastic increments give the volumetric strain from the mean stress
-// change and the elastic compliance.
+// Use the accepted strain and pending pressure increment when the stress
+// increment does not give the local dilatation.
 inline bool fixed_stress_strain_source(const Param &param)
 {
     return param.control.has_poroelastic_pressure_feedback &&
-           !hydraulic_strain_form(param) && param.mat.rheol_type != MatProps::rh_elastic;
+           !hydraulic_strain_form(param) && !hydraulic_mean_stress_source(param);
 }
 
 void pressure_increments(const Variables &var, const double_vec &ppressure, const double_vec &dppressure,
@@ -644,8 +645,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         if (side < 0 && mass > 0) {
             increment = tdot[n] * dt / mass;
             pressure -= increment;
-        } else if (side >= 0 && var.hbc_types[side] == 2) {
-            pressure = boundary_value[side];
+        } else if (prescribed_pressure(var, side, boundary_value, pressure)) {
             increment = p0 - pressure;
         }
         const double change = -mass * increment;
@@ -787,33 +787,48 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
 }
 
 // Mobile physical content and numerical fixed-stress buffer.
-void remap_content(const Variables &var, int n, const RemapCoefficients &coef, bool feedback,
-                   double value[2])
+double remap_content(const Variables &var, int n, const RemapCoefficients &coef, bool feedback,
+                     double value[2])
 {
-    value[0] = coef.storage*(*var.ppressure)[n];
+    const double pressure_content = coef.storage*(*var.ppressure)[n];
+    value[0] = pressure_content;
     if (feedback) value[0] += coef.strain;
     value[1] = -coef.lag*(*var.dppressure)[n];
+    return pressure_content;
 }
 
-// A mesh projection leaves the effective stress at the mechanical time level
-// unchanged. The free-node correction and any imposed pressures both contribute.
-void shift_remapped_stress(const Variables &var, double free_change,
-                           const double_vec *prescribed_change)
+void restore_remapped_stress(const Variables &var, bool viscous, bool lagged,
+                             double free_change, const double_vec *prescribed_change)
 {
+    const bool plane_strain = var.mat->is_plane_strain;
     for (int e = 0; e < var.nelem; ++e) {
-        int free = 0;
-        double fixed_change = 0;
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            const int n = (*var.connectivity)[e][j];
-            free += pressure_boundary(n,var) < 0;
-            if (prescribed_change) fixed_change += (*prescribed_change)[n];
-        }
+        TensorAccessor stress = (*var.stress)[e];
         const double alpha = var.mat->alpha_biot(e);
-        double shift = -alpha*free_change*free;
-        if (prescribed_change) shift -= alpha*fixed_change;
-        shift /= NODES_PER_ELEM;
-        for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += shift;
-        if (var.mat->is_plane_strain) (*var.stressyy)[e] += shift;
+        double shift;
+        if (viscous) {
+            // Only the deviatoric stress comes from interpolation. The bulk
+            // stress follows the remapped dilatation and its mechanical pressure.
+            const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
+                                                   lagged, true);
+            const double bulk = var.mat->bulkm(e) * trace((*var.strain)[e]);
+            const double mean = plane_strain ? (trace(stress) + (*var.stressyy)[e]) / 3
+                                             : trace(stress) / NDIMS;
+            shift = bulk - alpha * (p.mean + p.increment) - mean;
+        } else {
+            // Preserve effective stress when free or prescribed pressures change.
+            int free = 0;
+            double fixed_change = 0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = (*var.connectivity)[e][j];
+                free += pressure_boundary(n,var) < 0;
+                if (prescribed_change) fixed_change += (*prescribed_change)[n];
+            }
+            shift = -alpha*free_change*free;
+            if (prescribed_change) shift -= alpha*fixed_change;
+            shift /= NODES_PER_ELEM;
+        }
+        for (int d = 0; d < NDIMS; ++d) stress[d] += shift;
+        if (plane_strain) (*var.stressyy)[e] += shift;
     }
 }
 
@@ -833,9 +848,9 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var)
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             double value[2];
             remap_content(var,(*var.connectivity)[e][j],coef,feedback,value);
+            total += volume*value[0]/NODES_PER_ELEM;
             for (int k = 0; k < 2; ++k) {
                 old_content[e][k*NODES_PER_ELEM+j] = value[k];
-                total[k] += volume*value[k]/NODES_PER_ELEM;
                 magnitude[k] += volume*std::fabs(value[k])/NODES_PER_ELEM;
             }
         }
@@ -952,17 +967,17 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                         mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
                 }
         }
+        const double uncovered = std::max(volume - covered_volume, 0.0);
         if (transfer_porosity) {
             if (covered_volume - volume > 1e-9 * volume)
                 die(EXIT_MESH_QUALITY, "Overlapping donor cells in porosity remapping.");
-            const double uncovered = std::max(volume - covered_volume, 0.0);
             if (uncovered > 0)
                 pore_volume += uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
             (*var.porosity)[e] = pore_volume / (covered_volume + uncovered);
         }
+        // New material outside the donor mesh contributes zero dilatation.
+        strain_adjustment -= uncovered * strain;
         if (strain_adjustment != 0) {
-            // Average the donor dilatation over the new cell. The uncovered
-            // part keeps the strain supplied by mechanical interpolation.
             const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
             for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
         }
@@ -986,6 +1001,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
 {
     if (!param.control.has_hydraulic_diffusion) return;
     #pragma acc wait
+    const bool lagged = !hydraulic_strain_form(param);
     const double_vec *prescribed_change = nullptr;
     if (std::find(std::begin(var.hbc_types), std::end(var.hbc_types), 2) != std::end(var.hbc_types)) {
         double boundary_value[nbdrytypes_hydro] = {};
@@ -994,8 +1010,14 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             double &p = (*var.ppressure)[n];
             const double old = p;
             prescribed_pressure(var, pressure_boundary(n,var), boundary_value, p);
-            pressure_change[n] = p - old;
-            if (pressure_change[n] != 0) prescribed_change = &pressure_change;
+            const double change = p - old;
+            if (lagged) {
+                // Enforce the current boundary value while preserving p + dp.
+                if (change != 0) (*var.dppressure)[n] -= change;
+            } else {
+                pressure_change[n] = change;
+                if (change != 0) prescribed_change = &pressure_change;
+            }
         }
     }
     double current[2] = {}, current_magnitude[2] = {}, imported[2] = {}, capacity[2] = {};
@@ -1006,12 +1028,13 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = (*var.connectivity)[e][j];
             double value[2];
-            remap_content(var,n,coef,feedback,value);
+            const double pressure_content = remap_content(var,n,coef,feedback,value);
             for (int k = 0; k < 2; ++k) {
                 current[k] += volume*value[k]/NODES_PER_ELEM;
                 current_magnitude[k] += volume*std::fabs(value[k])/NODES_PER_ELEM;
-                imported[k] += outside[e][j]*value[k];
             }
+            imported[0] += outside[e][j]*pressure_content;
+            imported[1] += outside[e][j]*value[1];
             if (pressure_boundary(n,var) < 0) {
                 capacity[0] += volume*coef.storage/NODES_PER_ELEM;
                 capacity[1] += volume*coef.lag/NODES_PER_ELEM;
@@ -1035,9 +1058,10 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         (*var.ppressure)[n] += correction[0];
         (*var.dppressure)[n] += correction[1];
     }
-    const double mechanical = correction[0]+(hydraulic_strain_form(param) ? 0 : correction[1]);
-    if (mechanical != 0 || prescribed_change)
-        shift_remapped_stress(var, mechanical, prescribed_change);
+    const bool viscous = param.mat.rheol_type == MatProps::rh_viscous;
+    const double mechanical = correction[0]+(lagged ? correction[1] : 0);
+    if (viscous || mechanical != 0 || prescribed_change)
+        restore_remapped_stress(var, viscous, lagged, mechanical, prescribed_change);
     double remaining[2] = {};
     for (int e = 0; e < var.nelem; ++e) {
         const auto coef = remap_coefficients(param,var,e);
@@ -1054,6 +1078,6 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             die(EXIT_INTERNAL_ASSERT,"Fluid remapping fails its inventory constraint.");
     std::printf("    Biot content remap: removed/added/Dirichlet [m^%d] = %.17g %.17g %.17g; "
                 "dp [Pa] = %.17g; buffer correction [m^%d] = %.17g\n",
-                NDIMS,total[0]-mapped[0],imported[0],reaction[0],correction[0],NDIMS,
+                NDIMS,total-mapped[0],imported[0],reaction[0],correction[0],NDIMS,
                 capacity[1]*(-correction[1]));
 }

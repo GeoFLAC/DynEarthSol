@@ -201,33 +201,24 @@ double compute_volume(ConstArrayIndirectAccessor coord)
 #endif
 }
 
-void compute_volume(const array_t &coord, const conn_t &connectivity,
-                    double_vec &volume)
+static void compute_volume(const array_t &coord, const conn_t &connectivity,
+                           double_vec &volume, int nelem)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)      \
-        shared(coord, connectivity, volume)
+        shared(coord, connectivity, volume) firstprivate(nelem)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int e=0; e<int(volume.size()); ++e) {
-        int n0 = connectivity[e][0];
-        int n1 = connectivity[e][1];
-        int n2 = connectivity[e][2];
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(nelem)
+    for (int e=0; e<nelem; ++e)
+        volume[e] = compute_volume(coord.view_const(connectivity[e]));
+}
 
-        ConstArrayAccessor a = coord[n0];
-        ConstArrayAccessor b = coord[n1];
-        ConstArrayAccessor c = coord[n2];
-
-#ifdef THREED
-        int n3 = connectivity[e][3];
-        ConstArrayAccessor d = coord[n3];
-        volume[e] = tetrahedron_volume(a, b, c, d);
-#else
-        volume[e] = triangle_area(a, b, c);
-#endif
-    }
+void compute_volume(const array_t &coord, const conn_t &connectivity,
+                    double_vec &volume)
+{
+    compute_volume(coord, connectivity, volume, int(volume.size()));
 }
 
 void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS])
@@ -239,38 +230,13 @@ void barycentric_point(const Variables &var, int e, const double *w, double x[ND
     }
 }
 
-void compute_volume(const Variables &var,
-                    double_vec &volume)
+void update_element_volumes(Variables &var)
 {
+    std::swap(var.volume, var.volume_old);
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var, 0.0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var)) return;
 #endif
-    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-
-    PROFILE_RANGE_DETAIL(__FUNCTION__);
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, volume) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-    for (int e=mpi_eb; e<mpi_ee; ++e) {
-        int n0 = (*var.connectivity)[e][0];
-        int n1 = (*var.connectivity)[e][1];
-        int n2 = (*var.connectivity)[e][2];
-
-        ConstArrayAccessor a = (*var.coord)[n0];
-        ConstArrayAccessor b = (*var.coord)[n1];
-        ConstArrayAccessor c = (*var.coord)[n2];
-
-#ifdef THREED
-        int n3 = (*var.connectivity)[e][3];
-        ConstArrayAccessor d = (*var.coord)[n3];
-        volume[e] = tetrahedron_volume(a, b, c, d);
-#else
-        volume[e] = triangle_area(a, b, c);
-#endif
-    }
+    compute_volume(*var.coord, *var.connectivity, *var.volume, mpi_element_end(var));
 }
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)

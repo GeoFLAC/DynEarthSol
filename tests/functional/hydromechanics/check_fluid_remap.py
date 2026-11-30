@@ -11,6 +11,7 @@ fixed-stress contribution at the next physical step.
 """
 import argparse
 import json
+from math import comb
 from pathlib import Path
 import re
 import sys
@@ -24,8 +25,9 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 from des_case import (initial_porosity, material_properties, mean_stress_modulus, read_config,
                       reset_boundaries, run_des, run_model, write_json)
-from des_test_utils import (checkpoint_array, checkpoint_file, edit_checkpoint, fields,
-                            physical_differences, runtime_key, simplex_heights, simplex_volumes)
+from des_test_utils import (checkpoint_array, checkpoint_arrays, checkpoint_file, edit_checkpoint,
+                            fields, lumped_volumes, physical_differences, runtime_key,
+                            simplex_gradients, simplex_heights, simplex_volumes)
 
 def configuration(case):
     cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
@@ -294,6 +296,60 @@ def effective_stress_remap(exe, folder, dim, method):
                 maximum_effective_stress_error_pa=max(errors))
 
 
+def viscous_bulk_stress_remap(exe, folder, dim, method):
+    cfg = stationary_remesh_configuration(dim)
+    dt = cfg.getfloat('control', 'fixed_dt')
+    pt = method == 'pt'
+    p0 = 4e4
+    cfg['control'].update(has_PT=str(pt).lower(), is_using_mixed_stress='true')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
+    cfg['mat'].update(rheology_type='viscous', is_plane_strain='false',
+                      min_viscosity='1e5', max_viscosity='1e5')
+    if pt:
+        jump = .5 * dt / YEAR2SEC
+        for side in ('x0', 'x1'):
+            cfg['bc'].update({f'hbc_{side}': '2', f'hbc_val_{side}': repr(p0),
+                              f'num_hbc_period_{side}': '3', f'hbc_period_{side}_ratio': '[1, 1, 2]',
+                              f'hbc_period_{side}_time_in_yr': json.dumps([0, jump, jump])})
+    mat = material_properties(cfg)
+    seed = run_model(exe, folder, cfg, 'seed')
+    assert seed.ndims == dim
+    x, cells = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    dilatation = -1e-3 * x[cells, 0].mean(axis=1)
+    total = mat['bulk'] * dilatation - mat['biot'] * p0
+
+    def with_normals(field, normal):
+        field[:, :dim] = normal[:, None]
+        return field
+
+    edit_checkpoint(folder/'seed.save.000000', replace={
+        'strain': lambda a: with_normals(a, dilatation/dim),
+        'stress': lambda a: with_normals(a, total),
+    })
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    model = run_model(exe, folder, cfg, 'flow')
+    regular, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
+    assert before['time'] == after['time'] == dt
+    if pt:
+        dp = checkpoint_array(folder/f"flow.chkpt.{regular['frame']:06d}", 'pending pore pressure increment')
+        np.testing.assert_allclose(dp, -p0, rtol=0, atol=1e-6)
+    counts, errors = [], []
+    for row in (before, after):
+        frame = row['frame']
+        strain, pressure, stress = (model.read_field(frame, key) for key in
+                                    ('strain', 'pore pressure', 'stress'))
+        np.testing.assert_allclose(pressure, (2 if pt else 1)*p0, rtol=1e-9, atol=1e-6)
+        mean = stress[:, :dim].mean(axis=1)
+        expected = mat['bulk'] * strain[:, :dim].sum(axis=1) - mat['biot'] * p0
+        counts.append(len(strain))
+        errors.append(float(np.max(np.abs(mean - expected))))
+    assert counts[0] != counts[1]
+    np.testing.assert_allclose(errors, 0., rtol=0, atol=1e-5,
+                               err_msg='Viscous mean total stress before and after remeshing (Pa)')
+    return dict(case=f'{method}-viscous-bulk-stress', dimension=dim, cells_before_after=counts,
+                mean_stress_errors_pa=errors)
+
+
 def hydrostatic_remap(exe, folder, dim):
     cfg = stationary_remesh_configuration(dim)
     gravity, head, fluid_density = 10., .5, 1200.
@@ -317,6 +373,231 @@ def hydrostatic_remap(exe, folder, dim):
     np.testing.assert_allclose(integrals[1], integrals[0], rtol=0, atol=1e-14)
     return dict(case='hydrostatic', dimension=dim, cells_before_after=counts,
                 volumetric_strain_integrals=integrals, maximum_pressure_error_pa=max(pressure_errors))
+
+
+def translated_remesh(exe, folder, cfg, dim, direction, advance, dilatation, pressure_at_z=None):
+    axis = {'x': 0, 'z': dim-1}[direction]
+    dt = cfg.getfloat('control', 'fixed_dt')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0')
+    for side in (0, 1):
+        cfg['bc'][f'vbc_val_{direction}{side}'] = repr(advance/dt)
+    seed = run_model(exe, folder, cfg, 'seed')
+    assert seed.ndims == dim
+    x0, cells0 = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    initial_dilatation = dilatation(x0[cells0, axis].mean(axis=1))
+
+    def set_dilatation(strain):
+        strain[:, :dim] = initial_dilatation[:, None]/dim
+        return strain
+
+    def set_velocity(velocity):
+        velocity[...] = 0.
+        velocity[:, axis] = advance/dt
+        return velocity
+
+    edit_checkpoint(folder/'seed.save.000000', replace={
+        'strain': set_dilatation, 'velocity': set_velocity, 'stress': 0.,
+    })
+    np.testing.assert_array_equal(seed.read_field(0, 'stress'), 0.)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    model = run_model(exe, folder, cfg, 'flow')
+    _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
+    assert before['time'] == after['time'] == dt
+    shift = np.zeros(dim)
+    shift[axis] = advance
+    frame = before['frame']
+    np.testing.assert_array_equal(model.read_field(frame, 'connectivity'), cells0)
+    np.testing.assert_allclose(model.read_field(frame, 'coordinate'), x0+shift, rtol=0, atol=1e-12)
+    eps0 = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
+    np.testing.assert_allclose(eps0, initial_dilatation, rtol=0, atol=1e-14)
+    expected_pressure = (cfg.getfloat('ic', 'pore_pressure_value') if pressure_at_z is None
+                         else pressure_at_z(x0[:, -1] + shift[-1]))
+    np.testing.assert_allclose(model.read_field(frame, 'pore pressure'), expected_pressure, rtol=0, atol=1e-6)
+    fields_after = tuple(model.read_field(after['frame'], key) for key in
+                         ('coordinate', 'connectivity', 'strain', 'pore pressure'))
+    return float(simplex_volumes(x0, cells0) @ eps0), fields_after
+
+
+def side_inflow_remap(exe, folder, dim, regular=True):
+    cfg = stationary_remesh_configuration(dim)
+    advance, dilatation, p0 = (.5 if regular else .125), -1e-3, 4e4
+    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='13',
+                       min_quality='.01', max_boundary_distortion='.02')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
+    initial, (x, cells, eps, pressure) = translated_remesh(
+        exe, folder, cfg, dim, 'x', advance, lambda c: np.full_like(c, dilatation))
+    np.testing.assert_allclose([x[:, 0].min(), x[:, 0].max()], [0., 1.], rtol=0, atol=1e-12)
+    element_strain = eps[:, :dim].sum(axis=1)
+    volumes = simplex_volumes(x, cells)
+    np.testing.assert_allclose(volumes.sum(), 1., rtol=0, atol=1e-12)
+    integral_error = abs(float(volumes @ element_strain) - (1-advance)*initial)
+    pressure_error = float(np.max(np.abs(pressure - p0)))
+    assert integral_error <= 1e-14 and pressure_error <= 1e-5, (dim, regular, integral_error, pressure_error)
+    result = dict(case='side-inflow' if regular else 'side-inflow-mmg', dimension=dim,
+                  dilatation_integral_error=integral_error, maximum_pressure_error_pa=pressure_error)
+    if regular:
+        np.testing.assert_array_equal(np.unique(x[:, 0]), [0., 1.])
+        # The Beta tail of the right-wall barycentric weights is the overlap fraction.
+        right = np.count_nonzero(x[cells, 0] == 1., axis=1)
+        covered = np.array([sum(comb(dim, k)*advance**k*(1-advance)**(dim-k)
+                                for k in range(n)) for n in right])
+        assert np.all((covered > 0) & (covered < 1))
+        strain_error = float(np.max(np.abs(element_strain - covered*dilatation)))
+        assert strain_error <= 1e-14, (dim, strain_error)
+        result['maximum_dilatation_error'] = strain_error
+    return result
+
+
+def bottom_inflow_remap(exe, folder, dim, regular=True):
+    cfg = stationary_remesh_configuration(dim)
+    advance, p0 = .125, 4e4
+    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='1',
+                       min_quality='.01', max_boundary_distortion='.02')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
+    initial, (x, cells, eps, pressure) = translated_remesh(
+        exe, folder, cfg, dim, 'z', advance, lambda z: -1e-3*(1+z))
+    np.testing.assert_allclose([x[:, -1].min(), x[:, -1].max()], [-1., advance], rtol=0, atol=1e-12)
+    volumes = simplex_volumes(x, cells)
+    np.testing.assert_allclose(volumes.sum(), 1+advance, rtol=0, atol=1e-12)
+    # The restored domain contains the entire translated mesh plus an unstrained layer.
+    integral_error = abs(float(volumes @ eps[:, :dim].sum(axis=1)) - initial)
+    pressure_error = float(np.max(np.abs(pressure - p0)))
+    assert integral_error <= 1e-14 and pressure_error <= 1e-5, (dim, regular, integral_error, pressure_error)
+    return dict(case='bottom-inflow' if regular else 'bottom-inflow-mmg', dimension=dim,
+                dilatation_integral_error=integral_error, maximum_pressure_error_pa=pressure_error)
+
+
+def hydrostatic_bottom_remap(exe, folder, dim, regular):
+    cfg = stationary_remesh_configuration(dim)
+    advance, gravity, head, density = .125, 10., .5, 1200.
+    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='1',
+                       min_quality='.01', max_boundary_distortion='.02')
+    cfg['control'].update(gravity=repr(gravity), fixed_dt='1e-6')
+    cfg['ic'].update(pore_pressure_option='0', hydrostatic_head=repr(head))
+    cfg['mat'].update(fluid_rho0=f'[{density}]', hydraulic_perm='[1e-12]')
+    weight = density * gravity
+
+    def pressure_at_z(z):
+        return weight * (head + advance - z)
+
+    _, (x, cells, _, pressure) = translated_remesh(
+        exe, folder, cfg, dim, 'z', advance, np.zeros_like, pressure_at_z)
+    np.testing.assert_allclose([x[:, -1].min(), x[:, -1].max()], [-1., advance], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(simplex_volumes(x, cells).sum(), 1+advance, rtol=0, atol=1e-12)
+    pressure_error = float(np.max(np.abs(pressure - pressure_at_z(x[:, -1]))))
+    mat = material_properties(cfg)
+    storage = mat['porosity']/mat['fluid_bulk'] + (mat['biot']-mat['porosity'])/mat['grain_bulk']
+    expected_added = advance * storage * pressure_at_z(-1 + advance/2)
+    log = (folder/'flow.log').read_text()
+    added, = re.findall(r'Biot content remap: removed/added/Dirichlet \[m\^\d\] = \S+ (\S+) \S+;', log)
+    added_error = abs(float(added) - expected_added)
+    assert pressure_error <= 1e-5 and added_error <= 1e-14, (dim, regular, pressure_error, added_error)
+    return dict(case='hydrostatic-bottom' if regular else 'hydrostatic-bottom-mmg', dimension=dim,
+                maximum_pressure_error_pa=pressure_error, added_content_error=added_error)
+
+
+def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
+    # Clip an affine flow pressure while the lagged mechanical pressure is uniform.
+    dt, shift = .001, -.125
+    p0, bottom_pressure, top_pressure = 4e4, 6e4, 5e4
+    cfg = stationary_remesh_configuration(dim)
+    cfg['sim']['max_steps'] = '2'
+    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='1',
+                       min_quality='.01', max_boundary_distortion='.02')
+    cfg['control'].update(has_PT='true', fixed_dt=repr(dt), PT_relative_tolerance='1e-9')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
+    cfg['mat'].update(rheology_type=rheology, min_viscosity='1e5', max_viscosity='1e5')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0')
+    cfg['bc'].update(vbc_val_z0=repr(shift/dt), vbc_val_z1=repr(shift/dt))
+    jump = .5*dt/YEAR2SEC
+    for side, end in (('z0', bottom_pressure), ('z1', top_pressure)):
+        cfg['bc'].update({f'hbc_{side}': '2', f'hbc_val_{side}': repr(p0),
+                          f'num_hbc_period_{side}': '3',
+                          f'hbc_period_{side}_time_in_yr': json.dumps([0, jump, jump]),
+                          f'hbc_period_{side}_ratio': json.dumps([1, 1, end/p0])})
+    mat = material_properties(cfg)
+    alpha = mat['biot']
+    storage = mat['porosity']/mat['fluid_bulk'] + (alpha-mat['porosity'])/mat['grain_bulk']
+    lag = alpha**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
+    seed = run_model(exe, folder, cfg, 'seed')
+    assert seed.ndims == dim
+
+    def velocity(v):
+        v[:, -1] = shift/dt
+        return v
+
+    def stress(s):
+        s[:, :dim] = -alpha*p0
+        return s
+
+    edit_checkpoint(folder/'seed.save.000000', replace={'velocity': velocity, 'stress': stress, 'strain': 0.})
+    if dim == 2:
+        edit_checkpoint(folder/'seed.chkpt.000000', replace={'stressyy': -alpha*p0})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    model = run_model(exe, folder, cfg, 'flow')
+    rows = scan_frames(model.modelname)
+    first, before, after = [row['frame'] for row in rows if row['steps'] == 1 and row['time'] == dt]
+    second = next(row['frame'] for row in rows if row['steps'] == 2 and row['time'] == 2*dt)
+    x, cells, p, strain, stress = (model.read_field(after, key) for key in
+                                  ('coordinate', 'connectivity', 'pore pressure', 'strain', 'stress'))
+    z = x[:, -1]
+    np.testing.assert_allclose([z.min(), z.max()], [-1., shift], rtol=0, atol=1e-12)
+    pressure_gradient = top_pressure - bottom_pressure
+    affine = bottom_pressure + pressure_gradient*(z+1-shift)
+    old_z = model.read_field(before, 'coordinate')[:, -1]
+    np.testing.assert_allclose(old_z, seed.read_field(0, 'coordinate')[:, -1]+shift, rtol=0, atol=1e-12)
+    old_p = bottom_pressure + pressure_gradient*(old_z+1-shift)
+    np.testing.assert_allclose(model.read_field(before, 'pore pressure'), old_p, rtol=0, atol=1e-5)
+    pending = 'pending pore pressure increment'
+    dp = checkpoint_array(folder/f'flow.chkpt.{first:06d}', pending)
+    np.testing.assert_allclose(dp+old_p, p0, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(strain, 0, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(stress[:, :dim], -alpha*p0, rtol=0, atol=1e-5,
+                               err_msg='Total stress must retain the lagged pressure at the remesh')
+
+    volume = simplex_volumes(x, cells)
+    np.testing.assert_allclose(volume.sum(), 1+shift, rtol=0, atol=1e-12)
+    lump = lumped_volumes(x, cells, volume)
+    bottom, top = np.isclose(z, -1., rtol=0, atol=1e-12), np.isclose(z, shift, rtol=0, atol=1e-12)
+    free = ~(bottom | top)
+    expected = affine.copy()
+    expected[bottom], expected[top] = bottom_pressure, top_pressure
+    cap = lump[free].sum()
+    if cap > 0:
+        expected[free] += (lump @ (affine-expected))/cap
+    np.testing.assert_allclose(p, expected, rtol=0, atol=1e-5)
+    remap_reaction = storage*(lump @ (expected-affine))
+    reactions = re.findall(r'Biot content remap: removed/added/Dirichlet \[m\^\d\] = \S+ (\S+) (\S+);',
+                           (folder/'flow.log').read_text())
+    np.testing.assert_allclose([float(value) for value in reactions[0]], [0, remap_reaction],
+                               rtol=0, atol=1e-14)
+
+    np.testing.assert_array_equal(model.read_field(second, 'connectivity'), cells)
+    # Reconstruct dilatation during the pressure solve, before surface updates.
+    velocity = model.read_field(second, 'velocity')
+    div = np.einsum('ejd,ejd->e', simplex_gradients(x, cells), velocity[cells])
+    nodal_div = lumped_volumes(x, cells, volume*div)/lump
+    eps_next = dt*nodal_div[cells].mean(axis=1)
+    # With zero Darcy flux, the lumped coupled residual is alpha*dilatation + L*dp.
+    source = volume*(alpha*eps_next + lag*(p0-expected[cells].mean(axis=1)))
+    residual = lumped_volumes(x, cells, source)
+    expected_next = expected.copy()
+    expected_next[free] -= residual[free]/((storage+lag)*lump[free])
+    p_next = model.read_field(second, 'pore pressure')
+    np.testing.assert_allclose(p_next, expected_next, rtol=0, atol=1e-5)
+    data = checkpoint_arrays(folder/f'flow.chkpt.{second:06d}', (pending, 'fluid balance'))
+    dp_next = data[pending]
+    np.testing.assert_allclose(dp_next, expected-expected_next, rtol=0, atol=1e-5)
+    balance = data['fluid balance']
+    reaction = residual[~free].sum()
+    defect = lump @ (storage*(p_next-p) - lag*(dp_next-(p0-expected))) + alpha*(volume @ eps_next) - reaction
+    np.testing.assert_allclose([balance[3], defect], [reaction, 0], rtol=0, atol=1e-14)
+    return dict(dimension=dim, regular=regular, rheology=rheology,
+                maximum_current_pressure_error_pa=float(np.max(np.abs(p-expected))),
+                maximum_mechanical_pressure_error_pa=float(np.max(np.abs(stress[:, :dim]/alpha+p0))),
+                maximum_next_pressure_error_pa=float(np.max(np.abs(p_next-expected_next))),
+                remap_reaction=float(remap_reaction), next_reaction=float(reaction),
+                next_inventory_error=float(abs(defect)))
 
 
 def main():
@@ -387,12 +668,31 @@ def main():
         print('PASS depth-dependent boundary remesh restart', flush=True)
     records.append(hydrostatic_remap(exe, output/'hydrostatic', dim))
     print('PASS hydrostatic remap', flush=True)
+    records.append(side_inflow_remap(exe, output/'side-inflow', dim))
+    print('PASS side inflow remap', flush=True)
+    records.append(side_inflow_remap(exe, output/'side-inflow-mmg', dim, regular=False))
+    print('PASS MMG side inflow remap', flush=True)
+    for regular in (True, False):
+        case = 'bottom-inflow' if regular else 'bottom-inflow-mmg'
+        records.append(bottom_inflow_remap(exe, output/case, dim, regular))
+        print('PASS fluid remap', case, flush=True)
+        result = hydrostatic_bottom_remap(exe, output/(f'hydrostatic-{case}'), dim, regular)
+        records.append(result)
+        print('PASS fluid remap', result['case'], flush=True)
+        for rheology in ('elastic', 'viscous'):
+            case = f'prescribed-bottom-{"regular" if regular else "mmg"}-{rheology}'
+            result = prescribed_bottom_pt_remap(exe, output/case, dim, regular, rheology)
+            records.append(dict(case=case, **result))
+            print('PASS fluid remap', case, flush=True)
     for method in ('explicit', 'pt'):
         case = f'{method}-viscous'
         records.append(viscous_remap(exe, output/case, dim, method))
         print('PASS fluid remap', case, flush=True)
         case = f'{method}-effective-stress'
         records.append(effective_stress_remap(exe, output/case, dim, method))
+        print('PASS fluid remap', case, flush=True)
+        case = f'{method}-viscous-bulk-stress'
+        records.append(viscous_bulk_stress_remap(exe, output/case, dim, method))
         print('PASS fluid remap', case, flush=True)
     dt = diffusion_timestep(exe, output/'diffusion-timestep')
     print('PASS post-remesh diffusion timestep', flush=True)

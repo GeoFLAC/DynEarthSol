@@ -1785,15 +1785,32 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
     }
 }
 
-void correct_surface_element(const Variables& var, double_vec& volume, \
+void save_surface_element_volumes(const Variables& var, double_vec& volume)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, volume)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i = 0; i < var.ntop_elems; ++i) {
+        const int e = (*var.top_elems)[i];
+        volume[e] = compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    }
+}
+
+void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    const bool plane_strain = hydraulic && param.mat.is_plane_strain;
+    const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
+    const bool lagged = !hydraulic_strain_form(param);
+    const double sediment_phi = hydraulic ? param.ic.porosity[param.mat.mattype_sediment] : 0;
 #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain)
+        shared(var, volume, stress, strain, strain_rate, plstrain) firstprivate(hydraulic, plane_strain, viscous, lagged, sediment_phi)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(hydraulic, plane_strain, viscous, lagged, sediment_phi)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
@@ -1801,15 +1818,29 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
         double new_volumes = compute_volume(coord1);
         double rdv =  new_volumes / volume[e];
         volume[e] = new_volumes;
-        if (rdv < 1.0) continue;
+        if (rdv <= 1.0) continue;
 
-        // correct stress and strain
+        // Dilute the element history when sedimentation adds volume.
+        if (plane_strain) (*var.stressyy)[e] /= rdv;
         plstrain[e] /= rdv;
-        // correct the plastic strain overestimation of surface element caused by sedimentation.
         for (int j=0;j<NSTR;j++) {
             stress[e][j] /= rdv;
             strain[e][j] /= rdv;
             strain_rate[e][j] /= rdv;
+        }
+        if (!hydraulic) continue;
+        const double added = (rdv - 1) / rdv;
+        // Mix the retained and deposited pore volumes before markers are sampled.
+        double& phi = (*var.porosity)[e];
+        if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+        if (viscous) {
+            // Viscous skeleton stress dilutes with strain and strain rate.
+            // The pore load uses the retained pressure at the mechanical time.
+            const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
+                                                   lagged, true);
+            const double shift = var.mat->alpha_biot(e) * (p.mean + p.increment) * added;
+            for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
+            if (plane_strain) (*var.stressyy)[e] -= shift;
         }
     }
 
@@ -1867,7 +1898,6 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
     #pragma omp parallel default(none) shared(var, coord)
 #endif
     {
-        // go through all surface nodes and abject all surface node by dh
 #ifndef ACC
         #pragma omp for
 #endif
@@ -1899,19 +1929,6 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
         }
     }
 
-//     if (var.steps%1000 == 0) {
-//         double sum = 0.;
-// #ifndef ACC
-//         #pragma omp parallel default(none) shared(var) reduction(+:sum)
-// #endif
-//         #pragma acc parallel loop gang vector async reduction(+:sum)
-//         for (int i=0; i<var.surfinfo.etop; i++) {
-//             sum += (*var.surfinfo.edvacc_surf)[i];
-//         }
-//         #pragma acc wait
-//         printf("Sum of accu. surface deposition volume: %.2e\n", sum);
-//     }
-
     // find max surface velocity
     double maxdh = 0.;
 #ifndef ACC
@@ -1933,6 +1950,11 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
 {
     compute_surface_dh(param, var, coord);
+    if (param.control.surface_process_option == 0) {
+        #pragma acc wait
+        surfinfo.max_surf_vel = 0;
+        return;
+    }
     apply_surface_dh(var, coord, surfinfo);
 }
 
@@ -1947,15 +1969,39 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
+    const bool topography_active = param.control.surface_process_option != 0;
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    // Biot storage already accounts for material dilatation. Only added
+    // sediment dilutes the accepted strain and stress history.
+    if (hydraulic && topography_active) save_surface_element_volumes(var, volume);
     update_surface_topography(param, var, coord, surfinfo);
 
-    correct_surface_element(var, volume, stress, strain, strain_rate, plstrain);
+    if (!hydraulic || topography_active)
+        correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);
 
-    if (var.steps != 0) {
-        // The main loop rebuilds the serpentinization grid under this same step
-        // test, because it must index every marker; change the two together.
-        if ( var.steps % param.mesh.quality_check_step_interval == 0) {
-            markersets[0]->correct_surface_marker(param, var, *var.surfinfo.dhacc, elemmarkers, markers_in_elem);
+    // The main loop rebuilds the serpentinization grid on marker maintenance steps.
+    if (var.steps != 0 && var.steps % param.mesh.quality_check_step_interval == 0) {
+        const bool need_current_volume = hydraulic && !topography_active;
+        double_vec& dhacc = *surfinfo.dhacc;
+        double_vec& edvacc = *surfinfo.edvacc_surf;
+        // Material motion preserves marker weights. A restart can carry pending
+        // surface displacement and deposition even with surface processes off.
+        const bool move_markers = !need_current_volume ||
+            std::any_of(surfinfo.top_nodes->begin(), surfinfo.top_nodes->end(),
+                        [&dhacc](int n) { return dhacc[n] != 0.; });
+        const bool deposit_markers = !need_current_volume ||
+            std::any_of(edvacc.begin(), edvacc.end(), [](double dv) { return dv != 0.; });
+        if (need_current_volume && (move_markers || deposit_markers)) {
+            save_surface_element_volumes(var, *var.etmp);
+            if (!move_markers) {
+                // Deposition reads the new volumes on the host.
+                #pragma acc wait
+            }
+        }
+        const double_vec& marker_volume = need_current_volume ? *var.etmp : volume;
+        if (move_markers) {
+            markersets[0]->correct_surface_marker(param, var, marker_volume, dhacc,
+                                                  elemmarkers, markers_in_elem);
 
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var)
@@ -1963,15 +2009,13 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i=0;i<var.surfinfo.ntop;i++)
                 (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
-
-            // set marker of sediment.
-            markersets[0]->set_surface_marker(param, var, param.mesh.smallest_size, param.mat.mattype_sediment, *var.surfinfo.edvacc_surf, elemmarkers, markers_in_elem);
         }
+        if (deposit_markers)
+            markersets[0]->set_surface_marker(param, var, marker_volume, param.mat.mattype_sediment,
+                                             edvacc, elemmarkers, markers_in_elem);
     }
 
-#ifdef THREED
-    // todo
-#else
+#ifndef THREED
     if (!(var.steps % param.mesh.quality_check_step_interval &&  var.steps != 0))
         // correct the plastic strain of urface element for preventing surface landslide.
         surface_plstrain_diffusion(var,plstrain);
@@ -1981,7 +2025,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
         for (int i=0;i<var.surfinfo.ntop;i++) {
             max_dh = std::max(max_dh, (*var.surfinfo.dh)[i]);
             min_dh = std::min(min_dh, (*var.surfinfo.dh)[i]);
-            // std::cout << n << "  dh:  " << dh << '\n';
         }
 
         std::cout << "\tMax erosion / sedimentation rate (mm/yr):  "
