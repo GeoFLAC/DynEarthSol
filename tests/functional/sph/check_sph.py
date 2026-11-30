@@ -3070,6 +3070,67 @@ def check_held_surface_diffusion(tmp, ndims):
                f'{error:.6g} m radial error')
 
 
+def check_diffusing_relief_remesh(tmp, ndims, lonlat=False, top_bc=1):
+    what = 'diffusing relief on a longitude-latitude chunk' if lonlat else (
+        f'{ndims}D diffusing relief with a restored side wall')
+    if top_bc == 0:
+        what += ' with a free top'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    program = exe if ndims == 2 else exe3d
+    radius = 1e6
+    mesh = {} if ndims == 2 else dict(CHUNK, xlength=350e3, ylength=300e3, resolution=50e3)
+    thickness = 150e3 if ndims == 2 else 90e3
+    steps, dt = 250, 6e8
+    option = 13
+    bc = {'vbc_z0': 1, 'vbc_z1': top_bc, 'vbc_val_z1': 0, 'vbc_val_n0': -1e-9}
+    if lonlat:
+        mesh = dict(chunk_option=0, lon_min=-40, lon_max=-15, lat_min=20, lat_max=37, resolution=35e3)
+        steps, dt, thickness, option = 5, 1e7, 150e3, 0
+        bc.update(vbc_y0=3, vbc_y1=3, vbc_val_n0=0)
+    cfg = case(mesh=dict(mesh, outer_radius=radius, zlength=thickness, remeshing_option=option,
+                         min_quality=0.99, quality_check_step_interval=steps,
+                         mmg_remesh_pin_surface='no'),
+               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               control={'fixed_dt': dt, 'has_thermal_diffusion': 'no'}, bc=bc)
+    if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
+        return
+    save = hdf5_frame0(tmp / 'seed', what)
+    if save is None:
+        return
+    with h5py.File(save, 'r+') as f:
+        x = f['coordinate'][:]
+        mask = (f['bcflag'][:].astype(int) & 32) != 0
+        p = x[mask]
+        relief = (2e-3 * p[:, 0] * p[:, -1] / radius**2 if lonlat else
+                  2e-4 * (p[:, 0] - p[:, 0].min()) / np.ptp(p[:, 0]))
+        x[mask] = (1 + relief / np.linalg.norm(p, axis=1))[:, None] * p
+        set_nodal(f, 'coordinate', x)
+    cfg['sim'].update(max_steps=str(steps), output_step_interval=str(steps), is_restarting='yes',
+                      restarting_from_modelname='seed', restarting_from_frame='0')
+    cfg['control'].update(has_moving_mesh='yes', surface_process_option='1',
+                          surface_diffusivity='1e-4', inertial_scaling='100')
+    if not ran(what, run(tmp, 'moved', cfg, program)):
+        return
+    d = Dynearthsol(str(tmp / 'moved'))
+    frames = after_remesh(d)
+    expect(what + ' remeshes', len(frames) == 1)
+    if len(frames) != 1:
+        return
+    frame = frames[0]
+    radii = []
+    for fr in (frame - 1, frame):
+        on = (d.read_field(fr, 'bcflag').astype(int) & 32) != 0
+        radii.append(np.linalg.norm(d.read_field(fr, 'coordinate')[on], axis=1))
+    old, new = radii
+    expect(what + ' retains resolved height without new extrema',
+           np.ptp(old) > 1e-4 and np.ptp(new) > 0.5 * np.ptp(old) and
+           new.min() >= old.min() - 1e-6 and new.max() <= old.max() + 1e-6,
+           'radius range %.6g m before and %.6g m after' % (np.ptp(old), np.ptp(new)))
+
+
 def check_unused_surface_diffusivity(tmp, ndims):
     what = f'{ndims}D restart with unused surface diffusivity controls'
     h5py = h5py_or_skip(what)
@@ -3562,12 +3623,16 @@ try:
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
     check_advected_sector_diffusion(tmp / 'sector-diffusion-advected')
     check_held_surface_diffusion(tmp / 'held-surface-2d', 2)
+    check_diffusing_relief_remesh(tmp / 'held-relief-2d', 2)
     check_unused_surface_diffusivity(tmp / 'unused-diffusivity-2d', 2)
     check_coarse_arcs(tmp)
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
         check_held_surface_diffusion(tmp / 'held-surface-3d', 3)
+        check_diffusing_relief_remesh(tmp / 'held-relief-3d', 3)
+        check_diffusing_relief_remesh(tmp / 'held-relief-lonlat', 3, lonlat=True)
+        check_diffusing_relief_remesh(tmp / 'free-relief-lonlat', 3, lonlat=True, top_bc=0)
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)

@@ -80,7 +80,12 @@ moved, on an elastic or Winkler foundation, keeps the difference as volume. Whil
 has zero prescribed radial velocity, its sliding nodes retain their radii during mechanical
 advection. Surface diffusion can then change the top radii. When the diffusing top still lies
 on a sphere within accumulated coordinate roundoff, remeshing places the new nodes on that
-sphere. If it has relief, MMG uses the deformed surface.
+sphere. For the deformed surface of a diffusing top,
+remeshing interpolates the previous nodal elevations at the new node directions.
+Where wall restoration extends the angular domain, it uses the restored wall
+geometry with the previous nodal elevations. New directions beyond that surface
+use the elevation at its closest boundary point. This keeps chord sag out of the
+new elevations.
 A wall holding more than its normal velocity (code 3 pushing in, for one) takes the
 nodes it shares with such a sphere where its velocity leads, off the sphere; an n wall moving
 along its normal takes them to another radius.

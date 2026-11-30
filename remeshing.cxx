@@ -3399,10 +3399,217 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
 } // anonymous namespace
 #endif
 
+// Evaluate the nodal radial field on the angular mesh. A ray hit on
+// the unscaled Cartesian facet would add chord sag to the elevation.
+template <class Point, class Node, class Flag, class Height>
+void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
+                        Point point, Node node, Flag flag, Height height,
+                        MMGOutput &out, int_vec &remaining, bool extend)
+{
+    int_vec surface_id(nnode, -1), nodes;
+    int nfacet = 0;
+    for (int s = 0; s < nseg; ++s) {
+        if (!(flag(s) & BOUNDZ1)) continue;
+        ++nfacet;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = node(s, j);
+            if (surface_id[n] >= 0) continue;
+            surface_id[n] = nodes.size();
+            nodes.push_back(n);
+        }
+    }
+    if (!nfacet) return;
+
+    array_t direction(nodes.size());
+    double_vec radius(nodes.size());
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const int n = nodes[i];
+        const auto x = point(n);
+        double r2 = 0.0;
+        for (int d = 0; d < NDIMS; ++d) r2 += x[d] * x[d];
+        const double r = std::sqrt(r2);
+        for (int d = 0; d < NDIMS; ++d) direction[i][d] = x[d] / r;
+        radius[i] = height(n, r);
+    }
+
+    conn_t facets(nfacet);
+    array_t centers(nfacet);
+    double cap_distance2 = 0.0;
+    int f = 0;
+    for (int s = 0; s < nseg; ++s) {
+        if (!(flag(s) & BOUNDZ1)) continue;
+        double center[NDIMS] = {};
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = surface_id[node(s, j)];
+            facets[f][j] = n;
+            for (int d = 0; d < NDIMS; ++d) center[d] += direction[n][d];
+        }
+        const double length = std::sqrt(std::inner_product(center, center+NDIMS, center, 0.0));
+        for (int d = 0; d < NDIMS; ++d)
+            centers[f][d] = length > relative_roundoff ? center[d] / length : direction[facets[f][0]][d];
+        // A cap smaller than a hemisphere contains the cone of its vertices.
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const auto u = direction[facets[f][j]];
+            double cosine = 0.0;
+            for (int d = 0; d < NDIMS; ++d) cosine += u[d] * centers[f][d];
+            cap_distance2 = std::max(cap_distance2, cosine > 0 ? 2*(1-cosine) : 4);
+        }
+        ++f;
+    }
+
+    const double_vec unused_area;
+    const Barycentric_transformation surface(mesh, direction, facets, unused_area);
+    #pragma acc wait
+    const PointCloud cloud(centers);
+    const NANOKDTree tree(NDIMS, cloud);
+    std::vector<nanoflann::ResultItem<NANOKDTree::IndexType, double>> matches;
+    auto move_radially = [](double *x, const double *u, double r, double step) {
+        if (std::abs(step) > relative_roundoff * r)
+            for (int d = 0; d < NDIMS; ++d) x[d] += step * u[d];
+    };
+    auto unresolved = remaining.begin();
+    for (int n : remaining) {
+        double *x = out.coord.data() + std::size_t(n)*NDIMS;
+        const double r = std::sqrt(std::inner_product(x, x+NDIMS, x, 0.0));
+        double u[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) u[d] = x[d] / r;
+        tree.radiusSearch(u, cap_distance2 + relative_roundoff, matches);
+        bool found = false;
+        for (const auto &neighbor : matches) {
+            const int face = static_cast<int>(neighbor.first);
+            double w[NDIMS];
+            surface.transform(u, face, w);
+            if (!surface.is_inside(w)) continue;
+            double total = 0.0, delta = 0.0;
+            for (int j = 0; j < NODES_PER_FACET; ++j) {
+                total += w[j];
+                delta += w[j] * (radius[facets[face][j]] - r);
+            }
+            move_radially(x, u, r, delta / total);
+            found = true;
+            break;
+        }
+        if (!found) *unresolved++ = n;
+    }
+    remaining.erase(unresolved, remaining.end());
+    if (!extend || remaining.empty()) return;
+
+    // MMG can move a curved side's top edge outside the old angular surface.
+    // Extend the nodal radius from the closest point of its boundary.
+    using Edge = std::array<int, NODES_PER_FACET - 1>;
+    std::vector<Edge> edges;
+    edges.reserve(std::size_t(nfacet)*NODES_PER_FACET);
+    for (int f = 0; f < nfacet; ++f) {
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            Edge edge;
+            for (int k = 0; k < NODES_PER_FACET - 1; ++k)
+                edge[k] = facets[f][(j+k)%NODES_PER_FACET];
+            std::sort(edge.begin(), edge.end());
+            edges.push_back(edge);
+        }
+    }
+    std::sort(edges.begin(), edges.end());
+    auto rim = edges.begin();
+    for (auto first = edges.begin(); first != edges.end();) {
+        auto last = std::upper_bound(first, edges.end(), *first);
+        if (last - first == 1) *rim++ = *first;
+        first = last;
+    }
+    edges.erase(rim, edges.end());
+    if (edges.empty()) return;
+
+    for (int n : remaining) {
+        double *x = out.coord.data() + std::size_t(n)*NDIMS;
+        const double r = std::sqrt(std::inner_product(x, x+NDIMS, x, 0.0));
+        double u[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) u[d] = x[d] / r;
+        double best = std::numeric_limits<double>::max();
+        double dr = 0.0;
+        for (const Edge &edge : edges) {
+            const auto a = direction[edge[0]];
+            double q[NDIMS], height = radius[edge[0]];
+#ifdef THREED
+            const auto b = direction[edge[1]];
+            // Project the ray onto the arc's plane in the orthogonal
+            // directions a+b and b-a, then clamp its chord parameter.
+            double sum2 = 0.0, diff2 = 0.0, along_sum = 0.0, along_diff = 0.0;
+            for (int d = 0; d < NDIMS; ++d) {
+                const double sum = a[d] + b[d], diff = b[d] - a[d];
+                sum2 += sum*sum;
+                diff2 += diff*diff;
+                along_sum += u[d]*sum;
+                along_diff += u[d]*diff;
+            }
+            const double t = (along_sum > 0.0 && diff2 > 0.0)
+                ? std::clamp(0.5 + along_diff*sum2 / (2.0*along_sum*diff2), 0.0, 1.0)
+                : (along_diff > 0.0 ? 1.0 : 0.0);
+            for (int d = 0; d < NDIMS; ++d) q[d] = (1.0-t)*a[d] + t*b[d];
+            const double length = std::sqrt(std::inner_product(q, q+NDIMS, q, 0.0));
+            if (length == 0.0) continue;
+            for (int d = 0; d < NDIMS; ++d) q[d] /= length;
+            height += t * (radius[edge[1]] - height);
+#else
+            for (int d = 0; d < NDIMS; ++d) q[d] = a[d];
+#endif
+            double distance = 0.0;
+            for (int d = 0; d < NDIMS; ++d) {
+                const double delta = q[d] - u[d];
+                distance += delta*delta;
+            }
+            if (distance < best) {
+                best = distance;
+                dr = height - r;
+            }
+        }
+        move_radially(x, u, r, dr);
+    }
+}
+
+void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segment_t &old_seg,
+                        const segflag_t &old_flags, uint moving, const MMGInput &in,
+                        const int_vec &new_to_old, MMGOutput &out, bool prepared_angles)
+{
+    uint_vec flags(out.nnode, 0U);
+    for (int s = 0; s < out.nseg; ++s) {
+        const uint flag = static_cast<uint>(out.segflag[s]) & (BOUNDZ1 | moving);
+        if (!flag) continue;
+        for (int j = 0; j < NODES_PER_FACET; ++j) flags[out.seg[s*NODES_PER_FACET+j]] |= flag;
+    }
+    int_vec remaining;
+    for (int n = 0; n < out.nnode; ++n)
+        if ((flags[n] & BOUNDZ1) && !(flags[n] & moving)) remaining.push_back(n);
+    if (remaining.empty()) return;
+
+    double_vec old_radius(old_coord.size(), 0.0);
+    transfer_top_radii(mesh, old_coord.size(), old_seg.size(),
+        [&](int n) { return old_coord[n]; },
+        [&](int s, int j) { return old_seg[s][j]; },
+        [&](int s) { return static_cast<uint>(old_flags[s][0]); },
+        [&](int n, double r) { return old_radius[n] = r; }, out, remaining, !prepared_angles);
+    if (!prepared_angles || remaining.empty()) return;
+
+    // A restored wall can extend beyond the old angular surface. Use the
+    // prepared angles and the pre-restoration heights there.
+    transfer_top_radii(mesh, in.nnode, in.nseg,
+        [&](int n) { return ConstArrayAccessor(in.coord + std::size_t(n)*NDIMS, 1); },
+        [&](int s, int j) { return in.seg[s*NODES_PER_FACET+j]; },
+        [&](int s) { return static_cast<uint>(in.segflag[s]); },
+        [&](int n, double) {
+            const int old = new_to_old.empty() ? n : new_to_old[n];
+            double &r = old_radius[old];
+            if (r == 0.0) {
+                double r2 = 0.0;
+                for (int d = 0; d < NDIMS; ++d) r2 += old_coord[old][d] * old_coord[old][d];
+                r = std::sqrt(r2);
+            }
+            return r;
+        }, out, remaining, true);
+}
+
 void optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
                    const array_t &original_coord, const conn_t &original_connectivity,
                    const segment_t &original_segment, const segflag_t &original_segflag,
-                   std::vector<char> &affected_old_node)
+                   std::vector<char> &affected_old_node, bool transfer_relief, uint moving_walls)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
@@ -3705,6 +3912,13 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
     }
 
 #endif
+
+    if (transfer_relief) {
+        const int option = param.mesh.remeshing_option;
+        const bool prepared_angles = collapse_needed || option == 12 || option == 13;
+        restore_top_relief(param.mesh, original_coord, original_segment, original_segflag,
+                           moving_walls, mmg_in, c_new_to_old_node, mmg_out, prepared_angles);
+    }
 
     var.nnode = mmg_out.nnode;
     var.nelem = mmg_out.nelem;
@@ -5089,15 +5303,19 @@ double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r
         if (!(static_cast<uint>(old.segflag[s][0]) & flag)) continue;
         for (int j = 0; j < NODES_PER_FACET; ++j) {
             const int n = old.segment[s][j];
+            const uint walls = at[n];
+            if (walls & flag) continue;
+            at[n] |= flag;
             double r2 = 0;
             for (int d = 0; d < NDIMS; ++d) r2 += old.coord[n][d] * old.coord[n][d];
             const double r = std::sqrt(r2);
-            if (!at[n]) {
+            if (!walls) {
                 rmin = std::min(rmin, r);
                 rmax = std::max(rmax, r);
+                continue;
             }
             for (int b = 0; b < nbdrytypes; ++b) {
-                if (!(at[n] & (1U << b))) continue;
+                if (!(walls & (1U << b))) continue;
                 wmin[b] = std::min(wmin[b], r);
                 wmax[b] = std::max(wmax[b], r);
             }
@@ -5235,13 +5453,29 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         const int old_nseg  = old.segment.size();
         const char *remesh_engine = "?";
 
+        const uint restored = (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13)
+                            ? BOUNDZ0 : 0;
+        const uint held = held_spheres(param, var.time) & ~restored;
+        const bool diffusing_top = param.mesh.geometry_option == 1 &&
+                                   param.control.surface_process_option == 1;
+        const uint moving = (held || diffusing_top) ? walls_moving_nodes(param, var) : 0;
+        double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
+        // The diffusing top can change shape. Allow accumulated coordinate
+        // roundoff up to the usual sphere tolerance.
+        const double top_tol = param.control.surface_process_option
+            ? std::min(sphere_rel_tol, relative_roundoff * (var.steps + 1.0))
+            : sphere_rel_tol;
+        const double r_top =
+            (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1], top_tol) : 0;
+        const bool transfer_relief = diffusing_top && r_top == 0;
+
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
         if (param.mesh.meshing_elem_shape == 0) {
             remesh_engine = "MMG";
             optimize_mesh(param, var, side_inflow, old.coord, old.connectivity,
-                          old.segment, old.segflag, rs.affected_old_node);
+                          old.segment, old.segflag, rs.affected_old_node, transfer_relief, moving);
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -5260,19 +5494,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
         // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it
         if (param.mesh.geometry_option == 1) {
-            const uint restored = (param.mesh.remeshing_option == 1 ||
-                                   param.mesh.remeshing_option == 13) ? BOUNDZ0 : 0;
             if (restored) put_on_spheres(param, var, restored);
-            const uint held = held_spheres(param, var.time) & ~restored;
-            const uint moving = held ? walls_moving_nodes(param, var) : 0;
-            double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
-            // Diffusion can change topography. For an active top allow only
-            // accumulated coordinate roundoff, up to the usual sphere tolerance.
-            const double top_tol = param.control.surface_process_option
-                ? std::min(sphere_rel_tol, relative_roundoff * (var.steps + 1.0))
-                : sphere_rel_tol;
-            const double r_top =
-                (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1], top_tol) : 0;
             const double r_bottom =
                 (held & BOUNDZ0) ? old_sphere_radius(old, BOUNDZ0, moving, wall_r[0]) : 0;
             const uint snap = (r_top > 0 ? BOUNDZ1 : 0) | (r_bottom > 0 ? BOUNDZ0 : 0);
