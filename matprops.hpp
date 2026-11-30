@@ -10,6 +10,8 @@ constexpr double prem_max_depth = 2891e3;
 
 #pragma acc routine seq
 double ref_pressure(const Param& param, double z);
+double initial_porosity(const IC &ic, const int_vec &marker_counts);
+void initialize_porosity(const Param &param, Variables &var);
 
 
 class MatProps
@@ -52,6 +54,8 @@ public:
     double mu_fluid(int e) const;
     #pragma acc routine seq
     double alpha_biot(int e) const;
+    #pragma acc routine seq
+    double failure_pressure_coeff(int e) const;
     #pragma acc routine seq
     double beta_mineral(int e) const;
     // rate-and-state friction parameters
@@ -147,7 +151,7 @@ public:
 
     // Rebuild the per-element property means if elemmarkers changed since the last call.
     // Must be called after ANYTHING that mutates elemmarkers, before the next read.
-    void refresh_elem_cache();
+    bool refresh_elem_cache();
 
     const bool is_plane_strain;
     const double visc_min;
@@ -189,10 +193,10 @@ private:
 
     // The hot means, rebuilt by refresh_elem_cache(): pure functions of elemmarkers.
     // Not exhaustive -- rho/visc CANNOT be cached (T, stress, edot). Stride 8 keeps one
-    // element's slots in a 64 B line; seven separate arrays measured 1.6x slower.
+    // element's slots in a 64 B line.
     static constexpr int MP_STRIDE = 8;
-    enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_PHI, MPC_ALPHA_BIOT,
-                           MPC_CP, MPC_K, MPC_BETA_FLUID };
+    enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
+                           MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE };
     double_vec cache_props;
 
     // Flat copy of elemmarkers, kept ONLY to detect that it moved. A version counter
@@ -211,9 +215,10 @@ private:
     const double_vec &tan_table;
     const double_vec &sin_table;
 
-    double_vec porosity, hydraulic_perm, fluid_rho0;
+    const double_vec *porosity;
+    double_vec hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
-    double_vec biot_coeff, bulk_modulus_s;
+    double_vec biot_coeff, bulk_modulus_s, failure_pressure_coefficients;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

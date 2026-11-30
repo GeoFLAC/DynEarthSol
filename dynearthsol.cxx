@@ -221,8 +221,8 @@ void init(const Param& param, Variables& var)
 
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
-    // initial_temperature() reassigns mantle to asthenosphere, moving elemmarkers.
-    var.mat->refresh_elem_cache();
+    // Use the final initial material classification to seed the pore fraction.
+    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     if(param.control.has_hydraulic_diffusion)
@@ -427,6 +427,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // Replacing create_markers()
     var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("markerset")));
 
+    if (bin_save.has_array("porosity")) {
+        var.porosity = new double_vec(var.nelem);
+        bin_save.read_array(*var.porosity, "porosity");
+        if (!std::all_of(var.porosity->begin(), var.porosity->end(),
+                         [](double phi) { return phi >= 0 && phi <= 1; }))
+            die(EXIT_IO_RESTART, "Invalid porosity in the restart frame.");
+    }
     allocate_variables(param, var);
     var.init_elem_size_n->resize(var.nnode);
     var.refined_elem_size_n->resize(var.nnode);

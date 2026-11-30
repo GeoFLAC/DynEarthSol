@@ -33,6 +33,7 @@ void allocate_variables(const Param &param, Variables& var)
 
     allocate_hydraulic_state(var);
     allocate_source_fields(param, var);
+    if (!var.porosity) initialize_porosity(param, var);
 
     {
         // these fields are reallocated during remeshing interpolation

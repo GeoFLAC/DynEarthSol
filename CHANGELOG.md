@@ -203,6 +203,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Hydraulic material inputs now require physical finite moduli, viscosity,
   density and permeability, with `0 <= porosity <= biot_coeff <= 1` and
   nonzero `biot_coeff` when transport is enabled.
+- `ic.porosity` initializes the element pore fraction. It follows the
+  mesh, is transferred by overlap volume on remeshing, and is saved with
+  the element fields. `mat.porosity` is accepted as an input alias. A
+  restart frame without the field initializes it from the saved markers.
+- Mohr–Coulomb and rate-and-state strength use `mat.failure_pressure_coeff`
+  for the weight of pore pressure. It defaults to 1 (Terzaghi effective
+  stress). For a nonunit `mat.biot_coeff`, specify the same failure
+  coefficient to recover Biot-weighted strength.
 
 - **Breaking.** Remove the experimental `control.has_hydration_processes` and
   `control.hydration_migration_speed`, with the hydrous marker set they enabled;

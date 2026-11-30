@@ -155,7 +155,7 @@ void assemble_well_source(const Param &param, const Variables &var);
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
-    void transfer(const Variables &var, const array_t &old_coordinate,
+    void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity);
     void restore(const Param &param, Variables &var) const;
 private:

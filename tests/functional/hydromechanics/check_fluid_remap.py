@@ -29,8 +29,13 @@ def configuration(case):
     cfg['sim'].update(modelname='flow', max_steps='3', has_marker_output='true',
                       has_output_during_remeshing='true')
     cfg['control']['PT_absolute_tolerance'] = '1e-8'
-    if case == 'sealed':
+    if case in ('sealed', 'porosity'):
         cfg['bc']['hbc_z1'] = '0'
+    if case == 'porosity':
+        cfg['mat'].update(num_materials='2')
+        cfg['mat'].pop('porosity')
+        cfg['ic'].update(porosity='[0.15, 0.45]', mattype_option='1',
+                         layer_mattypes='[0, 1]', mattype_layer_depths='[0.5]')
     if case in ('explicit', 'gvs'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
@@ -55,7 +60,8 @@ def inventories(model, frame, cfg):
     x, cells = (model.read_field(frame, key) for key in ('coordinate', 'connectivity'))
     volume = simplex_volumes(x, cells)
     value = lambda key: json.loads(cfg['mat'][key])[0]
-    phi, alpha = value('porosity'), value('biot_coeff')
+    phi = model.read_field(frame, 'porosity')
+    alpha = value('biot_coeff')
     storage = phi/value('fluid_bulk_modulus')+(alpha-phi)/value('bulk_modulus_s')
     feedback = cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     if not feedback:
@@ -63,7 +69,7 @@ def inventories(model, frame, cfg):
     pressure = model.read_field(frame, 'pore pressure')[cells].mean(axis=1)
     strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
     mobile = float(volume@(storage*pressure+(alpha*strain if feedback else 0)))
-    return dict(volume=float(volume.sum()), mobile=mobile,
+    return dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
                 max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
 
 
@@ -127,7 +133,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     records = []
     for case in ('drained', 'sealed', 'explicit', 'gvs',
-                 'uncoupled', 'domain-add', 'domain-remove'):
+                 'uncoupled', 'domain-add', 'domain-remove', 'porosity'):
         folder = output/case
         folder.mkdir()
         cfg = configuration(case)
@@ -142,7 +148,9 @@ def main():
                           (map(float, m) for m in re.findall(
                               r'Biot content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+);', log))]
         assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
-        defects = []
+        if case == 'porosity':
+            assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
+        defects, pore_defects = [], []
         for i, (a, b) in enumerate(remeshes):
             before, after = (inventories(model, r['frame'], cfg) for r in (a, b))
             scale = max(abs(before['mobile']), 1e-20)
@@ -151,6 +159,9 @@ def main():
                 assert abs(mobile_changes[i]-swept) < 1e-10*scale, (case, a['frame'], mobile_changes[i], swept)
             else:
                 assert abs(after['volume']/before['volume']-1) < 1e-6, (case, a['frame'], before['volume'], after['volume'])
+            if case == 'porosity':
+                pore_defects.append(abs(after['pore_volume']/before['pore_volume']-1))
+                assert pore_defects[-1] < 1e-6, (a['frame'], b['frame'], pore_defects[-1])
             defect = after['mobile']-before['mobile']-mobile_changes[i]
             defects.append(abs(defect)/scale)
             assert defects[-1] < 1e-10, (case, a['frame'], b['frame'], defect)
@@ -163,6 +174,8 @@ def main():
             exact = continuation(exe, folder, cfg, rows)
         records.append(dict(case=case, maximum_relative_remap_defect=max(defects),
                             exact_restart_payloads=exact, remeshes=len(remeshes)))
+        if pore_defects:
+            records[-1]['maximum_relative_pore_volume_defect'] = max(pore_defects)
         print('PASS fluid remap', case, flush=True)
     dt = diffusion_timestep(exe, output/'diffusion-timestep')
     print('PASS post-remesh diffusion timestep', flush=True)

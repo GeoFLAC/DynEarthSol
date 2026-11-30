@@ -18,7 +18,7 @@ from Dynearthsol import Dynearthsol, scan_frames
 import fluid_content as water
 
 
-from des_case import digest, mean_stress_modulus, read_config, write_json
+from des_case import digest, initial_porosity, mean_stress_modulus, read_config, write_json
 from des_test_utils import checkpoint_file, simplex_volumes
 
 def analyze(config, until=None):
@@ -29,7 +29,7 @@ def analyze(config, until=None):
     assert not cfg.getboolean('control', 'has_moving_mesh', fallback=True)
 
     def prop(name):
-        values = json.loads(cfg['mat'][name])
+        values = initial_porosity(cfg) if name == 'porosity' else json.loads(cfg['mat'][name])
         assert len(set(values)) == 1, ('nonuniform coefficient', name)
         return values[0]
 

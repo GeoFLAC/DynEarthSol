@@ -57,7 +57,7 @@ struct Fixture {
     tensor_t stress;
     elem_cache tmp_result;
     double_vec volume;
-    double_vec temperature, pressure, pressure_increment, lookup;
+    double_vec temperature, pressure, pressure_increment, porosity, lookup;
     double_vec hydraulic_mass;
     double_vec volume_rate, balance;
     uint_vec boundary_flags;
@@ -187,9 +187,11 @@ static void bind_fields(Fixture& m, double temperature, double pressure = 0,
     m.var.log_table = m.var.tan_table = m.var.sin_table = &m.lookup;
 }
 
-// Build the material of var again from param.mat.
+// Rebuild the fixture's material and seed its element pore fractions.
 static void reset_material(Fixture& m) {
     delete m.var.mat;
+    m.var.porosity = &m.porosity;
+    initialize_porosity(m.param, m.var);
     m.var.mat = new MatProps(m.param, m.var);
 }
 
@@ -413,7 +415,7 @@ static void test_body_force() {
     auto& p = m->param.mat;
     p.nmat = 1;
     p.rheol_type = MatProps::rh_elastic;
-    p.rho0 = {2500.0}; p.alpha = {0.0}; p.porosity = {0.2};
+    p.rho0 = {2500.0}; p.alpha = {0.0}; m->param.ic.porosity = {0.2};
     p.bulk_modulus = {1e9}; p.shear_modulus = {1e9};
     p.visc_exponent = {1.0}; p.visc_coefficient = {1.0};
     p.biot_coeff = {1.0}; p.heat_capacity = {1.0};
@@ -644,7 +646,7 @@ struct MaterialFixture {
         m->var.dt=0.1; m->var.time=1;
         auto& p=m->param.mat;
         p.nmat=1; p.rheol_type=model; p.is_plane_strain=NDIMS==2;
-        p.rho0={2500}; p.alpha={0}; p.porosity={0.2};
+        p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
         p.bulk_modulus={1e9}; p.shear_modulus={1e9};
         p.visc_exponent={1}; p.visc_coefficient={1};
         p.visc_activation_energy={0}; p.visc_activation_volume={0};
@@ -1266,7 +1268,7 @@ static void mix_two_materials(MaterialFixture& f, bool pure_2d) {
     if(pure_2d) p.is_plane_strain=false;
     set_mc_material(f, 0);
     p.nmat=2;
-    for(auto* v : {&p.rho0,&p.alpha,&p.porosity,&p.bulk_modulus,&p.shear_modulus,
+    for(auto* v : {&p.rho0,&p.alpha,&p.bulk_modulus,&p.shear_modulus,
                    &p.visc_exponent,&p.visc_coefficient,&p.visc_activation_energy,
                    &p.visc_activation_volume,&p.biot_coeff,&p.heat_capacity,&p.therm_cond,
                    &p.fluid_bulk_modulus,&p.friction_angle0,&p.friction_angle1,
@@ -1766,7 +1768,7 @@ static void test_darcy_gravity_limit() {
     for(int i=0;i<nbdrytypes_hydro;++i) m->var.hbc_types[i]=0;
     auto& p=m->param.mat;
     p.nmat=1; p.rheol_type=MatProps::rh_elastic;
-    p.rho0={2500}; p.alpha={0}; p.porosity={0.2};
+    p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
@@ -1849,7 +1851,7 @@ static void test_darcy_gravity_limit() {
         reset_material(*m);
         const double storage=hydraulic_inverse_biot_modulus(*m->var.mat,0);
         ContentRemap remap(m->param,m->var);
-        remap.transfer(m->var,m->coord,m->connectivity);
+        remap.transfer(m->param,m->var,m->coord,m->connectivity);
         m->pressure.assign(nn,2e5); m->pressure_increment.assign(nn,-500);
         for(int e=0;e<ne;++e) {
             strain[e][0]=.002;
@@ -1868,7 +1870,7 @@ static void test_darcy_gravity_limit() {
                   .6*(2e5-500)/1e5);
         }
         ContentRemap fixed(m->param,m->var);
-        fixed.transfer(m->var,m->coord,m->connectivity);
+        fixed.transfer(m->param,m->var,m->coord,m->connectivity);
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
         std::fill(flags->begin(),flags->end(),BOUNDZ1); m->var.hbc_types[iboundz1]=1;
@@ -1890,7 +1892,7 @@ static void test_strain_pressure(bool scaled = false) {
     bind_fields(*m,273.01,5e4,999);
     auto& p=m->param.mat;
     p.nmat=1; p.rheol_type=MatProps::rh_elastic;
-    p.rho0={2500}; p.alpha={3e-5}; p.porosity={.2}; p.biot_coeff={.6};
+    p.rho0={2500}; p.alpha={3e-5}; m->param.ic.porosity={.2}; p.biot_coeff={.6};
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9};

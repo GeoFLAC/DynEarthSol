@@ -164,6 +164,28 @@ namespace {
 }
 
 
+double initial_porosity(const IC &ic, const int_vec &marker_counts)
+{
+    return arithmetic_mean(ic.porosity, marker_counts);
+}
+
+
+void initialize_porosity(const Param &param, Variables &var)
+{
+    if (!var.porosity) {
+        const auto &initial = param.ic.porosity;
+        if (!param.control.has_hydraulic_diffusion &&
+            std::none_of(initial.begin(), initial.end(), [](double phi) { return phi != 0; }))
+            return;
+        var.porosity = new double_vec;
+    }
+    #pragma acc wait
+    var.porosity->resize(var.nelem);
+    for (int e = 0; e < var.nelem; ++e)
+        (*var.porosity)[e] = initial_porosity(param.ic, (*var.elemmarkers)[e]);
+}
+
+
 double ref_pressure(const Param& param, double z)
 {
     // Get pressure at this depth
@@ -173,8 +195,10 @@ double ref_pressure(const Param& param, double z)
     if (param.control.ref_pressure_option == 0) {
         if (param.control.has_hydraulic_diffusion) {
         // Modified density considering porosity for hydraulic diffusion
-            p = (param.mat.rho0[param.mat.mattype_ref] * (1 - param.mat.porosity[param.mat.mattype_ref]) + \
-                param.mat.fluid_rho0[param.mat.mattype_ref] * param.mat.porosity[param.mat.mattype_ref]) * param.control.gravity * depth;
+            const int ref = param.mat.mattype_ref;
+            const double phi = param.ic.porosity[ref];
+            p = (param.mat.rho0[ref]*(1 - phi) + param.mat.fluid_rho0[ref]*phi)
+                * param.control.gravity * depth;
         } else {
             // Standard reference pressure without hydraulic diffusion
             p = param.mat.rho0[param.mat.mattype_ref] * param.control.gravity * depth;
@@ -213,7 +237,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   elemmarkers(*var.elemmarkers),
   log_table(table_or_empty(var.log_table)),
   tan_table(table_or_empty(var.tan_table)),
-  sin_table(table_or_empty(var.sin_table))
+  sin_table(table_or_empty(var.sin_table)),
+  porosity(var.porosity)
 {
     rho0 = p.mat.rho0;
     alpha = p.mat.alpha;
@@ -246,13 +271,13 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     }
 
     // Hydraulic parameters
-    porosity = p.mat.porosity;
     hydraulic_perm = p.mat.hydraulic_perm;
     fluid_rho0 = p.mat.fluid_rho0;
     fluid_alpha = p.mat.fluid_alpha;
     fluid_bulk_modulus = p.mat.fluid_bulk_modulus;
     fluid_visc = p.mat.fluid_visc;
     biot_coeff = p.mat.biot_coeff;
+    failure_pressure_coefficients = p.mat.failure_pressure_coeff;
     bulk_modulus_s = p.mat.bulk_modulus_s;
     // Rate-and-state friction parameters
     direct_a = p.mat.direct_a;
@@ -285,7 +310,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
 /* Rebuild the per-element property means only if elemmarkers moved; they are a pure
  * function of it. Every call site sits right after something that moves elemmarkers;
  * a missed one is silent staleness. */
-void MatProps::refresh_elem_cache()
+bool MatProps::refresh_elem_cache()
 {
     const int nelem = elemmarkers.size();
 
@@ -312,7 +337,7 @@ void MatProps::refresh_elem_cache()
             if (cache_markers[i] != v) { cache_markers[i] = v; changed = 1; }
         }
     }
-    if (!changed) return;
+    if (!changed) return false;
 
 #ifndef ACC
     #pragma omp parallel for default(none) firstprivate(nelem)
@@ -322,13 +347,14 @@ void MatProps::refresh_elem_cache()
         double* c = &cache_props[std::size_t(e) * MP_STRIDE];
         c[MPC_BULKM]      = harmonic_mean(bulk_modulus, elemmarkers[e]);
         c[MPC_SHEARM]     = harmonic_mean(shear_modulus, elemmarkers[e]);
-        c[MPC_PHI]        = arithmetic_mean(porosity, elemmarkers[e]);
         c[MPC_ALPHA_BIOT] = arithmetic_mean(biot_coeff, elemmarkers[e]);
+        c[MPC_FAILURE_PRESSURE] = arithmetic_mean(failure_pressure_coefficients, elemmarkers[e]);
         c[MPC_CP]         = arithmetic_mean(heat_capacity, elemmarkers[e]);
         c[MPC_K]          = arithmetic_mean(therm_cond, elemmarkers[e]);
         // Stored as the compressibility, so beta_fluid() is a plain load like the others.
         c[MPC_BETA_FLUID] = 1.0 / harmonic_mean(fluid_bulk_modulus, elemmarkers[e]);
     }
+    return true;
 }
 
 
@@ -340,7 +366,7 @@ MatProps::~MatProps()
     #pragma acc exit data delete(friction_angle0,friction_angle1,dilation_angle0,dilation_angle1)
 
     // Deleting hydraulic properties
-    #pragma acc exit data delete(porosity,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,bulk_modulus_s)
+    #pragma acc exit data delete(hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,bulk_modulus_s,failure_pressure_coefficients)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
     // #pragma acc exit data delete(static_friction_coefficient)
@@ -843,7 +869,7 @@ double MatProps::k(int e) const
 // hydraulic parameters
 double MatProps::phi(int e) const
 {
-    return cache_props[std::size_t(e) * MP_STRIDE + MPC_PHI];
+    return porosity ? (*porosity)[e] : 0;
 }
 
 double MatProps::perm(int e) const
@@ -875,6 +901,11 @@ double MatProps::mu_fluid(int e) const
 double MatProps::alpha_biot(int e) const
 {
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_ALPHA_BIOT];
+}
+
+double MatProps::failure_pressure_coeff(int e) const
+{
+    return cache_props[std::size_t(e) * MP_STRIDE + MPC_FAILURE_PRESSURE];
 }
 
 double MatProps::beta_mineral(int e) const

@@ -4973,8 +4973,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         {
             Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
 
-            fluid_remap.transfer(var, old.coord, old.connectivity);
-
             // interpolating fields defined on elements
             nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
 
@@ -4999,6 +4997,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // reset stray marker mattypes in the inflow band before they advect inland
         correct_inflow_band_marker_mattype(param, var, side_inflow.in);
+
+        fluid_remap.transfer(param, var, old.coord, old.connectivity);
   
         // old is destroyed before exiting this block
     }

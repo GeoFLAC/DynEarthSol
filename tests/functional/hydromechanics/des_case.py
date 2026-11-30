@@ -45,9 +45,16 @@ def material_options(props):
     return {MATERIAL_KEYS[name]: f'[{value!r}]' for name, value in props.items() if name in MATERIAL_KEYS}
 
 
+def initial_porosity(cfg):
+    return json.loads(cfg.get('ic', 'porosity', fallback=cfg.get('mat', 'porosity', fallback='[0]')))
+
+
 def material_properties(cfg):
-    """The first material's MATERIAL_KEYS properties in cfg [mat]."""
-    return {name: float(json.loads(cfg['mat'][key])[0]) for name, key in MATERIAL_KEYS.items()}
+    """The first material's poroelastic properties from the input."""
+    values = {name: float(json.loads(cfg['mat'][key])[0])
+              for name, key in MATERIAL_KEYS.items() if name != 'porosity'}
+    values['porosity'] = float(initial_porosity(cfg)[0])
+    return values
 
 
 def mean_stress_modulus(dim, bulk, shear):

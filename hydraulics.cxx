@@ -469,7 +469,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
     const int ref = mat.mattype_ref;
     const double weight = mat.fluid_rho0[ref] * param.control.gravity;
     const double alpha = mat.biot_coeff[ref];
-    const double storage = pore_weighted(mat.porosity[ref], alpha,
+    const double storage = pore_weighted(param.ic.porosity[ref], alpha,
                                         1.0 / mat.fluid_bulk_modulus[ref], 1.0 / mat.bulk_modulus_s[ref]);
     const double modulus = mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0;
     const double pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.excess_pore_pressure;
@@ -814,11 +814,25 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
     }
 }
 
-void ContentRemap::transfer(const Variables &var, const array_t &old_coordinate,
-                         const conn_t &old_connectivity)
+void ContentRemap::transfer(const Param &param, Variables &var, const array_t &old_coordinate,
+                            const conn_t &old_connectivity)
 {
-    if (!linear) return;
+    if (!linear && !var.porosity) return;
     #pragma acc wait
+    double_vec old_porosity;
+    if (var.porosity) {
+        const double seed = param.ic.porosity.front();
+        const auto matches_seed = [seed](double phi) { return phi == seed; };
+        if (std::all_of(param.ic.porosity.begin(), param.ic.porosity.end(), matches_seed) &&
+            std::all_of(var.porosity->begin(), var.porosity->end(), matches_seed)) {
+            var.porosity->resize(var.nelem, seed);
+        } else {
+            old_porosity.swap(*var.porosity);
+            var.porosity->resize(var.nelem);
+        }
+    }
+    const bool transfer_porosity = !old_porosity.empty();
+    if (!linear && !transfer_porosity) return;
     // Centroid of a simplex and the radius about it that encloses the simplex.
     auto enclose = [](const auto &coordinate, double center[NDIMS]) {
         double radius2 = 0;
@@ -866,13 +880,14 @@ void ContentRemap::transfer(const Variables &var, const array_t &old_coordinate,
     std::vector<Candidate> candidates, nearby;
     candidates.reserve(64);
     nearby.reserve(64);
-    outside.resize(var.nelem,0.0);
+    if (linear) outside.resize(var.nelem,0.0);
     for (int e = 0; e < var.nelem; ++e) {
         const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
         const double volume = compute_volume(coordinate);
         double center[NDIMS];
         const double local_radius = enclose(coordinate,center);
-        for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
+        if (linear)
+            for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
         candidates.clear();
         for (const auto &entry : groups) {
             const DonorGroup &group = entry.second;
@@ -887,10 +902,16 @@ void ContentRemap::transfer(const Variables &var, const array_t &old_coordinate,
         std::sort(candidates.begin(),candidates.end(),[](const Candidate &a, const Candidate &b) {
             return a.second < b.second || (a.second == b.second && a.first < b.first);
         });
+        double covered_volume = 0, pore_volume = 0;
         for (const auto &candidate : candidates) {
             const int old = candidate.first;
             const SimplexOverlap overlap = simplex_overlap(old_coordinate.view_const(old_connectivity[old]),coordinate);
             if (overlap.volume == 0) continue;
+            if (transfer_porosity) {
+                covered_volume += overlap.volume;
+                pore_volume += overlap.volume * old_porosity[old];
+            }
+            if (!linear) continue;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
                     outside[e][i] -= overlap.product[i][j];
@@ -898,6 +919,15 @@ void ContentRemap::transfer(const Variables &var, const array_t &old_coordinate,
                         mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
                 }
         }
+        if (transfer_porosity) {
+            if (covered_volume - volume > 1e-9 * volume)
+                die(EXIT_MESH_QUALITY, "Overlapping donor cells in porosity remapping.");
+            const double uncovered = std::max(volume - covered_volume, 0.0);
+            if (uncovered > 0)
+                pore_volume += uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
+            (*var.porosity)[e] = pore_volume / (covered_volume + uncovered);
+        }
+        if (!linear) continue;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             if (outside[e][j] < -1e-9*volume) {
                 std::fprintf(stderr,"Error: remap element %d, node %d has excess donor weight %.17g of volume %.17g.\n",

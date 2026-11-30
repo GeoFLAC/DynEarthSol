@@ -456,6 +456,7 @@ struct IC {
     int pore_pressure_option;
     double pore_pressure_value;
     double hydrostatic_head;
+    double_vec porosity = {0.0};
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;
@@ -521,13 +522,13 @@ struct Mat {
     double_vec dilation_angle0, dilation_angle1;
 
     // hydraulic parameters
-    double_vec porosity;
     double_vec hydraulic_perm;
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus
     double_vec fluid_visc;  // pore fluid dynamic viscosity
     double_vec biot_coeff;  // Biot-Willis coefficient
+    double_vec failure_pressure_coeff = {1.0};
     bool derive_biot_coeff_from_bulk_moduli;
     double_vec bulk_modulus_s;  // bulk modulus of solid grain (mineral)
 
@@ -974,6 +975,7 @@ struct Variables {
     double_vec *radiogenic_source = nullptr;
 
     // For hydraulic processes
+    double_vec *porosity = nullptr; // pore volume fraction in each element
     double_vec *ppressure = nullptr; // pore pressure
     double_vec *dppressure = nullptr; // delta pore pressure
     double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)

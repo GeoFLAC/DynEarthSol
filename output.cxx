@@ -195,6 +195,8 @@ void Output::_write(const Variables& var, bool disable_averaging)
     
     bin.write_array(*var.temperature, "temperature", var.temperature->size());
     bin.write_array(*var.ppressure, "pore pressure", var.ppressure->size());
+    if (var.porosity)
+        bin.write_cell_array(*var.porosity, "porosity", var.porosity->size());
     if (param_.control.has_hydraulic_diffusion && var.fluid_balance)
         bin.write_aux_array(*var.fluid_balance, "fluid balance", var.fluid_balance->size());
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source", var.radiogenic_source->size());

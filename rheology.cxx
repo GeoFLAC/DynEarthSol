@@ -2100,7 +2100,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         int rejection = 0;
 
         double dpp = 0.0;
-        double pore_strength_pressure = 0;
+        double pore_pressure_shift = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
         const bool increment = has_hydraulic_diffusion && !viscous_material;
         const bool strength = param.control.has_hydraulic_diffusion &&
@@ -2110,7 +2110,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
             dpp = pressure.increment * alpha;
-            pore_strength_pressure = pressure.mean * alpha;
+            pore_pressure_shift = pressure.mean * (strength ? var.mat->failure_pressure_coeff(e) : alpha);
         }
 
         // No vz in 2D: compute_slip_rate2 takes the vertical component as its second
@@ -2207,7 +2207,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
-                        plane_viscous ? &syy : nullptr, pore_strength_pressure);
+                        plane_viscous ? &syy : nullptr, pore_pressure_shift);
             }
             break;
         case MatProps::rh_maxwell:
@@ -2228,7 +2228,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double shearm = var.mat->shearm(e);
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
-                                                      pore_strength_pressure, start_angles,
+                                                      pore_pressure_shift, start_angles,
                                                       piece);
                 int failure_mode;
                 if (var.mat->is_plane_strain) {
@@ -2263,7 +2263,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
-                                                      pore_strength_pressure, start_angles,
+                                                      pore_pressure_shift, start_angles,
                                                       piece);
                 // stress due to elasto-plastic rheology
                 double sp[NSTR], spyy = syy;
@@ -2320,7 +2320,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                        dyn_fric_coeff[e], state_variable[e],
                                                        var.dt, param.mat.state_var_model,
                                                        initial_equilibrium,
-                                                       pore_strength_pressure, start_angles);
+                                                       pore_pressure_shift, start_angles);
                 int failure_mode;
                 if (var.mat->is_plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
@@ -2370,7 +2370,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                        dyn_fric_coeff[e], state_variable[e],
                                                        var.dt, param.mat.state_var_model,
                                                        initial_equilibrium,
-                                                       pore_strength_pressure, start_angles);
+                                                       pore_pressure_shift, start_angles);
                 // stress due to elasto-plastic rheology
                 double sp[NSTR], spyy = syy;
                 #pragma acc loop seq

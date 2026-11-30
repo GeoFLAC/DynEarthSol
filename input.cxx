@@ -1067,6 +1067,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Initial pressure: 0 hydrostatic/excess, 1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
          "Uniform initial pressure in Pa for pore_pressure_option=2.")
+        ("ic.porosity", opt::list()->default_value("[0.0]"),
+         "Initial pore volume fraction, one value for all materials or one per material.")
         ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
          "Hydrostatic zero-pressure elevation in m for pore_pressure_option=0. Pressure is rho_f*g*(hydrostatic_head - z).")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
@@ -1281,7 +1283,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Dilation angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
 
         ("mat.porosity", opt::list()->default_value("[0.0]"),
-         "Porosity of the materials '[d0, d1, d2, ...]' (no unit)")
+         "Alias for ic.porosity.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
          "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
         ("mat.fluid_rho0", opt::list()->default_value("[1000]"),
@@ -1296,6 +1298,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Dynamic viscosity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in Pa s).")
         ("mat.biot_coeff", opt::list()->default_value("[1.0]"),
          "Biot-Willis coefficient (HM coupling coeff) '[d0, d1, d2, ...]' (no unit)")
+        ("mat.failure_pressure_coeff", opt::list()->default_value("[1.0]"),
+         "Pore-pressure coefficient for the yield law '[d0, d1, ...]' (no unit). One gives Terzaghi effective stress.")
         ("mat.bulk_modulus_s", opt::list()->default_value("[37e9]"),
          "Bulk modulus of the solid grains or minerals '[d0, d1, d2, ...]' (Pa)")
         // for rate-and-state friction
@@ -2404,13 +2408,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.dilation_angle1", p.mat.dilation_angle1, p.mat.nmat, nmat_key, true);
 
         // Hydraulic parameters
-        get_numbers(vm, "mat.porosity", p.mat.porosity, p.mat.nmat, nmat_key, true);
+        const bool legacy_porosity = !vm.defaulted("mat.porosity");
+        if (legacy_porosity && !vm.defaulted("ic.porosity"))
+            die(EXIT_CONFIG_VALUE, "Specify only ic.porosity or mat.porosity.");
+        get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity",
+                    p.ic.porosity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_rho0", p.mat.fluid_rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.bulk_modulus_s", p.mat.bulk_modulus_s, p.mat.nmat, nmat_key, true);
         if (p.mat.derive_biot_coeff_from_bulk_moduli)
             for (int m = 0; m < p.mat.nmat; ++m) {
@@ -2422,8 +2431,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.has_hydraulic_diffusion) {
             const auto positive = [](double x) { return x > 0 && std::isfinite(x); };
             for (int m = 0; m < p.mat.nmat; ++m) {
-                const double phi = p.mat.porosity[m];
+                const double phi = p.ic.porosity[m];
                 const double alpha = p.mat.biot_coeff[m];
+                const double failure_coeff = p.mat.failure_pressure_coeff[m];
                 if (!(phi >= 0 && phi <= alpha && alpha <= 1) ||
                     !positive(p.mat.bulk_modulus[m]) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
@@ -2432,11 +2442,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     !positive(p.mat.fluid_visc[m]) ||
                     !positive(p.mat.fluid_rho0[m]) ||
                     !(p.mat.hydraulic_perm[m] >= 0 && std::isfinite(p.mat.hydraulic_perm[m])) ||
-                    alpha == 0) {
+                    !(failure_coeff >= 0 && std::isfinite(failure_coeff)) || alpha == 0) {
                     std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
                     die(EXIT_CONFIG_VALUE,
                         "Hydraulics requires 0 <= porosity <= biot_coeff <= 1, nonzero "
-                        "biot_coeff, positive finite bulk moduli, fluid_visc and fluid_rho0, "
+                        "biot_coeff, nonnegative finite failure_pressure_coeff, "
+                        "positive finite bulk moduli, fluid_visc and fluid_rho0, "
                         "and nonnegative finite shear_modulus and hydraulic_perm.");
                 }
             }

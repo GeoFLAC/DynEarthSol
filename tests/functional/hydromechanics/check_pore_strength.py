@@ -4,7 +4,7 @@
 Normal extensions +e and -e give zero volume change and principal shear
 stress t=2*G*e. At zero dilation the mean stress remains -C. The yield
 load follows directly from the Mohr circle:
-t_y = c*cos(phi) + (C - alpha*p)*sin(phi).
+t_y = c*cos(phi) + (C - failure_coeff*p)*sin(phi).
 All nodes have prescribed velocities; no equilibrium or mesh error can
 obscure the pressure level. EP-RSF is checked in its constant-friction
 limit (a=b=0), independently of state/slip-rate accuracy.
@@ -25,14 +25,15 @@ from des_case import digest, file_hashes, read_config, reset_boundaries, run_des
 
 G, COHESION, PHI, STRAIN, STEPS = 1e9, 1e5, np.pi/6, .0005, 64
 CASES = (
-    ('dry-effective', 2e5, 0., 1.),
-    ('pressurized', 1e6, 8e5, 1.),
-    ('dry-total', 1e6, 0., 1.),
-    ('biot', 1e6, 8e5, .6),
+    ('dry-effective', 2e5, 0., 1., None),
+    ('pressurized', 1e6, 8e5, 1., None),
+    ('dry-total', 1e6, 0., 1., None),
+    ('default-failure', 1e6, 8e5, .6, None),
+    ('custom-failure', 1e6, 8e5, .6, .6),
 )
 
 
-def config(ndims, rheology, confinement, pressure, biot):
+def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
     cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname='cell', max_steps=str(STEPS), max_time_in_yr='1',
                       output_step_interval='4', output_time_interval_in_yr='1e9',
@@ -51,17 +52,20 @@ def config(ndims, rheology, confinement, pressure, biot):
                       pore_pressure_option='2', pore_pressure_value=repr(pressure), has_body_force_adjustment='false')
     cfg['mat'].update(rheology_type=rheology, bulk_modulus='[1e9]', shear_modulus='[1e9]',
                       alpha='[0]', hydraulic_perm='[0]', biot_coeff=f'[{biot}]', is_plane_strain=str(ndims == 2).lower(),
-                      porosity='[0.3]', fluid_bulk_modulus='[2.2e9]', bulk_modulus_s='[1e20]', fluid_visc='[1e-3]',
+                      fluid_bulk_modulus='[2.2e9]', bulk_modulus_s='[1e20]', fluid_visc='[1e-3]',
                       cohesion0='[1e5]', cohesion1='[1e5]', friction_angle0='[30]', friction_angle1='[30]',
                       dilation_angle0='[0]', dilation_angle1='[0]', max_tension='1e9',
                       direct_a='[0]', evolution_b='[0]', state_var_model='1')
+    cfg['ic']['porosity'] = cfg['mat'].pop('porosity')
+    if failure_coeff is not None:
+        cfg['mat']['failure_pressure_coeff'] = f'[{failure_coeff}]'
     return cfg
 
 
-def compare(folder, ndims, confinement, pressure, biot):
+def compare(folder, ndims, confinement, pressure, failure_coeff):
     model = Dynearthsol(str(folder/'cell'))
     assert model.nnode_list[0] == 2**ndims
-    q = biot*pressure
+    q = pressure*failure_coeff
     yield_load = float(COHESION*np.cos(PHI)+(confinement-q)*np.sin(PHI))
     worst, final_load = 0., None
     for row in scan_frames(str(folder/'cell')):
@@ -93,10 +97,11 @@ def study(executable, output, ndims, show_failure):
     report = dict(executable=str(executable), executable_sha256=binary_hash, ndims=ndims,
                   source_sha256=file_hashes(sources), cases={})
     for rheology in ('elasto-plastic', 'elasto-plastic-rate-state-friction'):
-        for name, confinement, pressure, biot in CASES:
+        for name, confinement, pressure, biot, failure_coeff in CASES:
             folder = output/f'{rheology}-{name}'; folder.mkdir()
-            run_des(executable, folder, 'input', config(ndims, rheology, confinement, pressure, biot))
-            case = compare(folder, ndims, confinement, pressure, biot)
+            cfg = config(ndims, rheology, confinement, pressure, biot, failure_coeff)
+            run_des(executable, folder, 'input', cfg)
+            case = compare(folder, ndims, confinement, pressure, 1 if failure_coeff is None else failure_coeff)
             report['cases'][folder.name] = case
             print(folder.name, json.dumps(case), flush=True)
     assert digest(executable) == binary_hash
