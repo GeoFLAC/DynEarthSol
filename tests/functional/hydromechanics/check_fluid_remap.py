@@ -6,7 +6,8 @@ content changes only by what the domain change removes and adds, as DES
 reports it; a remesh that is not meant to change the domain changes its
 volume by at most 1e-6, and the moving-domain controls, a rigid translation,
 add or remove the uniform excess content of the swept volume. This does not
-check total retained mass.
+check total retained mass. Sealed viscous cases also check the pending
+fixed-stress contribution at the next physical step.
 """
 import argparse
 import json
@@ -22,7 +23,8 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
 from des_case import initial_porosity, material_properties, mean_stress_modulus, read_config, reset_boundaries, run_des, write_json
-from des_test_utils import checkpoint_file, fields, physical_differences, runtime_key, simplex_heights, simplex_volumes
+from des_test_utils import (checkpoint_array, checkpoint_file, fields, physical_differences,
+                            runtime_key, simplex_heights, simplex_volumes)
 
 def configuration(case):
     cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
@@ -73,10 +75,10 @@ def configuration(case):
     return cfg
 
 
-def inventories(model, frame, cfg):
+def inventories(model, frame, cfg, *, cell_volumes=None):
     dim = int(model.ndims)
     x, cells = (model.read_field(frame, key) for key in ('coordinate', 'connectivity'))
-    volume = simplex_volumes(x, cells)
+    volume = simplex_volumes(x, cells) if cell_volumes is None else cell_volumes
     nmat = cfg.getint('mat', 'num_materials', fallback=1)
     fractions = None
     if nmat > 1:
@@ -157,10 +159,62 @@ def diffusion_timestep(exe, folder):
     return dict(observed=float(accepted), expected=float(expected))
 
 
+def viscous_remap(exe, folder, dim, method):
+    cfg = configuration('explicit')
+    dt, rate = .001, 1e-4
+    cfg['sim']['max_steps'] = '2'
+    cfg['mesh']['zlength'] = '1'
+    cfg['control'].update(gravity='0', has_thermal_diffusion='false', fixed_dt=repr(dt),
+                          has_PT=str(method == 'pt').lower(), PT_relative_tolerance='1e-9')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
+                     pore_pressure_option='2', pore_pressure_value='0')
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['mat'].update(rheology_type='viscous', is_plane_strain=str(dim == 2).lower(),
+                      min_viscosity='1e5', max_viscosity='1e5', biot_coeff='[0.6]', hydraulic_perm='[0]')
+    cfg['fluid_source'] = dict(num_points='1', point_x='[0.33]', point_z='[-0.42]',
+                               point_unit='m', point_rate_model='constant_rate', point_rate=f'[{rate}]',
+                               point_start_time_in_yr='[0]', point_end_time_in_yr=json.dumps([dt/YEAR2SEC]))
+    if dim == 3:
+        cfg['fluid_source']['point_y'] = '[0.47]'
+    run_des(exe, folder, 'input', cfg)
+    model = Dynearthsol(str(folder/'flow'))
+    assert model.ndims == dim
+    rows = scan_frames(model.modelname)
+    _, before, after = [r for r in rows if r['steps'] == 1]
+    assert before['time'] == after['time'] == dt
+    a, b = (inventories(model, r['frame'], cfg) for r in (before, after))
+    assert (a['nodes'], a['cells']) != (b['nodes'], b['cells'])
+    np.testing.assert_allclose(a['volume'], b['volume'], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(b['mobile'], a['mobile'], rtol=1e-10, atol=0,
+                               err_msg='Biot content across viscous remesh')
+
+    # The second pressure step uses the geometry before that step's mesh motion.
+    current = next(r for r in rows if r['steps'] == 2)['frame']
+    x, cells = (model.read_field(after['frame'], key) for key in ('coordinate', 'connectivity'))
+    np.testing.assert_array_equal(model.read_field(current, 'connectivity'), cells)
+    vol = simplex_volumes(x, cells)
+    content = inventories(model, current, cfg, cell_volumes=vol)['mobile']
+    buffer = 0.
+    if method == 'pt':
+        mat = material_properties(cfg)
+        lag = mat['biot']**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
+        dp = checkpoint_array(folder/f'flow.chkpt.{current:06d}', 'pending pore pressure increment')
+        buffer = -lag*float(vol @ dp[cells].mean(axis=1))
+        assert buffer > 0
+    supplied = dt*rate
+    np.testing.assert_allclose(content + buffer, supplied, rtol=1e-10, atol=0)
+    exact = continuation(exe, folder, cfg, rows)
+    return dict(case=f'{method}-viscous', dimension=dim,
+                maximum_relative_remap_defect=abs(b['mobile']/a['mobile']-1),
+                relative_supplied_volume_defect=abs((content+buffer)/supplied-1),
+                exact_restart_payloads=exact)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3))
     args = parser.parse_args()
     exe, output = args.executable.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -172,6 +226,9 @@ def main():
         cfg = configuration(case)
         run_des(exe, folder, 'input', cfg)
         model = Dynearthsol(str(folder/'flow'))
+        dim = int(model.ndims)
+        if args.ndims is not None:
+            assert dim == args.ndims
         rows = scan_frames(model.modelname)
         pairs = [(a, b) for a, b in zip(rows, rows[1:]) if a['steps'] == b['steps'] and a['time'] == b['time']]
         remeshes = [(a, b) for a, b in pairs
@@ -215,6 +272,10 @@ def main():
                             exact_restart_payloads=exact, remeshes=len(remeshes)))
         if pore_defects:
             records[-1]['maximum_relative_pore_volume_defect'] = max(pore_defects)
+        print('PASS fluid remap', case, flush=True)
+    for method in ('explicit', 'pt'):
+        case = f'{method}-viscous'
+        records.append(viscous_remap(exe, output/case, dim, method))
         print('PASS fluid remap', case, flush=True)
     dt = diffusion_timestep(exe, output/'diffusion-timestep')
     print('PASS post-remesh diffusion timestep', flush=True)

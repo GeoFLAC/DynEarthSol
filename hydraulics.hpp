@@ -151,8 +151,7 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 // The pieces move with the mesh, so it changes only when they are placed.
 void assemble_well_source(const Param &param, const Variables &var);
 
-// One exact-overlap transfer for the fluid inventories. The linear model
-// applies a storage-weighted correction.
+// Exact overlap supplies the fluid inventory for a storage-weighted correction.
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
@@ -160,7 +159,6 @@ public:
                   const conn_t &old_connectivity);
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
-    bool linear;
     elem_cache old_content;
     shapefn outside;
     double total[2] = {};

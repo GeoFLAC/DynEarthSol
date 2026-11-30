@@ -412,6 +412,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The first timestep on a remeshed grid uses its current hydraulic
   diffusivities. Conservative overlap groups remap donors by size. In 3D,
   the clipped faces and their cap use the same tolerance-offset plane.
+- Saturated viscous models conserve linear Biot content through remeshing,
+  including the separate pending pressure contribution in fixed-stress PT.
 
 - Hydrostatic initialization, Darcy gravity, saturated mixture weight, dynamic
   mass and foundation loads honor `mat.fluid_rho0` instead of assuming

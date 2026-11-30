@@ -818,12 +818,9 @@ void shift_remapped_stress(const Variables &var, double free_change,
 
 } // namespace
 
-ContentRemap::ContentRemap(const Param &param, const Variables &var) :
-    linear(param.control.has_hydraulic_diffusion &&
-           (!param.control.has_poroelastic_pressure_feedback ||
-            (param.mat.rheol_type & MatProps::rh_elastic)))
+ContentRemap::ContentRemap(const Param &param, const Variables &var)
 {
-    if (!linear) return;
+    if (!param.control.has_hydraulic_diffusion) return;
     #pragma acc wait
     old_content.resize(var.nelem);
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
@@ -845,7 +842,8 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
 void ContentRemap::transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                             const conn_t &old_connectivity)
 {
-    if (!linear && !var.porosity) return;
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    if (!hydraulic && !var.porosity) return;
     #pragma acc wait
     double_vec old_porosity;
     if (var.porosity) {
@@ -860,7 +858,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         }
     }
     const bool transfer_porosity = !old_porosity.empty();
-    if (!linear && !transfer_porosity) return;
+    if (!hydraulic && !transfer_porosity) return;
     // Centroid of a simplex and the radius about it that encloses the simplex.
     auto enclose = [](const auto &coordinate, double center[NDIMS]) {
         double radius2 = 0;
@@ -908,13 +906,13 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     std::vector<Candidate> candidates, nearby;
     candidates.reserve(64);
     nearby.reserve(64);
-    if (linear) outside.resize(var.nelem,0.0);
+    if (hydraulic) outside.resize(var.nelem,0.0);
     for (int e = 0; e < var.nelem; ++e) {
         const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
         const double volume = compute_volume(coordinate);
         double center[NDIMS];
         const double local_radius = enclose(coordinate,center);
-        if (linear)
+        if (hydraulic)
             for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
         candidates.clear();
         for (const auto &entry : groups) {
@@ -939,7 +937,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 covered_volume += overlap.volume;
                 pore_volume += overlap.volume * old_porosity[old];
             }
-            if (!linear) continue;
+            if (!hydraulic) continue;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
                     outside[e][i] -= overlap.product[i][j];
@@ -955,7 +953,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 pore_volume += uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
             (*var.porosity)[e] = pore_volume / (covered_volume + uncovered);
         }
-        if (!linear) continue;
+        if (!hydraulic) continue;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             if (outside[e][j] < -1e-9*volume) {
                 std::fprintf(stderr,"Error: remap element %d, node %d has excess donor weight %.17g of volume %.17g.\n",
@@ -986,10 +984,6 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             pressure_change[n] = p - old;
             if (pressure_change[n] != 0) prescribed_change = &pressure_change;
         }
-    }
-    if (!linear) {
-        if (prescribed_change) shift_remapped_stress(var, 0, prescribed_change);
-        return;
     }
     double current[2] = {}, current_magnitude[2] = {}, imported[2] = {}, capacity[2] = {};
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
