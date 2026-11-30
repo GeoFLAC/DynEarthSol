@@ -606,7 +606,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.initial_equilibrium_done = var.steps > 0;
             }
         }
-        // previous-step volume for volumetric strain rate.
+        // The previous step's volume, for the volumetric strain rate; a top element's also
+        // holds its growth by the surface move.
         bin.read_array(*var.volume_old, "volume_old");
 
         bin.read_array(*var.surfinfo.edvacc_surf, "dv surface acc");

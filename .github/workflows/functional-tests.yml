@@ -70,6 +70,9 @@ jobs:
     - name: test elastic plane-strain stress update
       run: python3 plane_strain_elastic/run_plane_strain_elastic.py ../../dynearthsol2d
 
+    - name: test that the mean stress of surface elements follows their volume change
+      run: python3 surface_volume/check_surface_volume.py ../../dynearthsol2d
+
     - name: test monitor CSV restart
       run: python3 monitor_restart/run_monitor_restart.py --exe ../../dynearthsol2d --threads 1
 
