@@ -3459,6 +3459,79 @@ def check_remesh_traction(tmp):
            % (err_t, err_n, rebuilt.sum()))
 
 
+def check_planar_chunk(tmp):
+    """Redistributing a tilted planar top keeps its plane over successive remeshes."""
+    what = '3D tilted planar top'
+    h5py = h5py_or_skip(what)
+    if h5py is None:
+        return
+    folder = tmp / 'planar-chunk'
+    folder.mkdir(parents=True)
+    radius = 1e6
+    angles = [-17.5, -10, -4, 2, 7, 10, 14, 17.5]
+    normal = np.array([1.0, 0.12, 0.09])
+
+    def ray(a, b, r=1):
+        x = np.array([1.0, np.tan(np.deg2rad(a)), np.tan(np.deg2rad(b))])
+        return x * (r / np.linalg.norm(x))
+
+    top = [ray(a, b) for b in (-4, 4) for a in angles]
+    points = [radius * u / np.dot(u, normal) for u in top]
+    points += [ray(a, b, 850e3) for b in (-4, 4) for a in (angles[0], angles[-1])]
+    n = len(angles)
+    bounds = []
+    for j in range(n - 1):
+        bounds.extend([((j, j + 1, n + j + 1), 32), ((j, n + j + 1, n + j), 32)])
+    bounds.extend([(tuple(range(n)) + (2*n+1, 2*n), 256),
+                   (tuple(range(n, 2*n)) + (2*n+3, 2*n+2), 512),
+                   ((0, n, 2*n+2), 64), ((0, 2*n+2, 2*n), 64),
+                   ((n-1, 2*n-1, 2*n+3), 128), ((n-1, 2*n+3, 2*n+1), 128),
+                   ((2*n, 2*n+1, 2*n+3), 16), ((2*n, 2*n+3, 2*n+2), 16)])
+    poly = folder / 'tilted.poly'
+    write_poly(poly, points, bounds, ray(0, 0, 920e3), 1e13)
+    cfg = case(mesh=dict(CHUNK, meshing_option=90, poly_filename=poly, outer_radius=radius,
+                         xlength=np.deg2rad(35)*radius, ylength=np.deg2rad(8)*radius,
+                         zlength=150e3, chunk_center_lon=0, chunk_center_lat=0, chunk_azimuth=0,
+                         resolution=35e3, min_quality=0.99, mmg_remesh_pin_surface='no'),
+               sim={'max_steps': 1, 'checkpoint_frame_interval': 1,
+                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
+               control={'has_moving_mesh': 'yes'},
+               bc={'vbc_z0': 1, 'vbc_z1': 0, 'vbc_n2': 1, 'vbc_n3': 1})
+    if not ran(what + ' seed', run(folder, 'tilted', cfg, exe3d)):
+        return
+    with (h5py.File(folder / 'tilted.save.000001.vtkhdf') as save,
+          h5py.File(folder / 'tilted.chkpt.000001.vtkhdf', 'r+') as checkpoint):
+        coord = save['coordinate'][:]
+        segments, flags = checkpoint['segment'][:], checkpoint['segflag'][:]
+        ids = np.flatnonzero((flags.ravel().astype(int) & 32) != 0)
+        tri = coord[segments[ids]]
+        base = tri[:, 0]
+        normals = np.cross(tri[:, 1] - base, tri[:, 2] - base)
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        vertices = coord[np.unique(segments[ids])]
+        residual = np.abs(np.einsum('fij,fj->fi', vertices[None] - base[:, None], normals))
+        # Change the order without changing the surface.
+        order = np.arange(len(segments))
+        worst = ids[np.argmax(residual.max(axis=1))]
+        order[ids[0]], order[worst] = order[worst], order[ids[0]]
+        checkpoint['segment'][:] = segments[order]
+        checkpoint['segflag'][:] = flags[order]
+    cfg['sim'].update(max_steps='2', is_restarting='yes', restarting_from_modelname='tilted',
+                      restarting_from_frame='1')
+    if not ran(what, run(folder, 'resumed', cfg, exe3d)):
+        return
+    d = Dynearthsol(str(folder / 'resumed'))
+    remeshed = after_remesh(d)
+    expect(what + ' remeshes twice', len(remeshed) == 2)
+    if len(remeshed) != 2:
+        return
+    error = 0.0
+    for frame in remeshed:
+        at_top = (d.read_field(frame, 'bcflag').astype(int) & 32) != 0
+        error = max(error, np.abs(d.read_field(frame, 'coordinate')[at_top] @ normal - radius).max())
+    expect(what + ' stays on the original plane', error < 1e-6, 'maximum error %.6g m' % error)
+
+
 def check_surface_budget(tmp, ndims):
     """A remesh must keep deposited thickness on the same side of a curved top."""
     what = '%dD spherical surface budget' % ndims
@@ -3642,6 +3715,7 @@ try:
                                     top_bc=0, diffuse=False)
         check_unused_surface_diffusivity(tmp / 'unused-diffusivity-3d', 3)
         check_surface_budget(tmp, 3)
+        check_planar_chunk(tmp)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)

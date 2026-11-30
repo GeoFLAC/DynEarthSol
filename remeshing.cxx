@@ -3573,39 +3573,60 @@ void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
 
 // MMG already represents a plane exactly. Angular interpolation of
 // its nodal radii would bend it.
-bool top_is_planar(const array_t &coord, const segment_t &segments, const segflag_t &flags)
+bool top_is_planar(const array_t &coord, const int_vec &top)
 {
-    double normal[NDIMS], anchor[NDIMS], tol = 0.0;
-    bool defined = false;
-    for (std::size_t s = 0; s < segments.size(); ++s) {
-        if (!(static_cast<uint>(flags[s][0]) & BOUNDZ1)) continue;
-        const auto face = coord.view_const(segments[s]);
-        if (!defined) {
-            facet_area_normal(face, normal);
-            const double magnitude = std::sqrt(std::inner_product(normal, normal+NDIMS, normal, 0.0));
-            if (magnitude == 0.0) continue;
-            for (int d = 0; d < NDIMS; ++d) {
-                normal[d] /= magnitude;
-                anchor[d] = face[0][d];
-            }
-            tol = relative_roundoff *
-                  std::sqrt(std::inner_product(anchor, anchor+NDIMS, anchor, 0.0));
-            defined = true;
-        }
-        for (int j = 0; j < NODES_PER_FACET; ++j) {
-            double distance = 0.0;
-            for (int d = 0; d < NDIMS; ++d) distance += (face[j][d] - anchor[d]) * normal[d];
-            if (std::abs(distance) > tol) return false;
+    if (top.size() < NDIMS) return false;
+    const int first = top.front();
+    const auto anchor = coord[first];
+    int far = first;
+    double span2 = 0.0;
+    for (int n : top) {
+        const double separation = dist2(anchor, coord[n]);
+        if (separation > span2) {
+            span2 = separation;
+            far = n;
         }
     }
-    return defined;
+    if (span2 == 0.0) return false;
+
+    // Use widely separated vertices so a small facet cannot amplify roundoff
+    // in the normal used across the whole top.
+    int support[NDIMS] = {first, far};
+    double normal[NDIMS];
+    double normal2 = span2;
+#ifdef THREED
+    normal2 = 0.0;
+    for (int n : top) {
+        support[2] = n;
+        double cross[NDIMS];
+        facet_area_normal(coord.view_const(support), cross);
+        const double area2 = std::inner_product(cross, cross+NDIMS, cross, 0.0);
+        if (area2 > normal2) {
+            normal2 = area2;
+            std::copy(cross, cross+NDIMS, normal);
+        }
+    }
+    if (normal2 == 0.0) return false;
+#else
+    facet_area_normal(coord.view_const(support), normal);
+#endif
+    double anchor2 = 0.0;
+    for (int d = 0; d < NDIMS; ++d) anchor2 += anchor[d] * anchor[d];
+    const double tol = relative_roundoff * (std::sqrt(anchor2) + std::sqrt(span2)) *
+                       std::sqrt(normal2);
+    for (int n : top) {
+        const auto point = coord[n];
+        double distance = 0.0;
+        for (int d = 0; d < NDIMS; ++d) distance += (point[d] - anchor[d]) * normal[d];
+        if (std::abs(distance) > tol) return false;
+    }
+    return true;
 }
 
 void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segment_t &old_seg,
                         const segflag_t &old_flags, uint moving, const MMGInput &in,
                         const int_vec &new_to_old, MMGOutput &out, bool prepared_angles)
 {
-    if (top_is_planar(old_coord, old_seg, old_flags)) return;
     uint_vec flags(out.nnode, 0U);
     for (int s = 0; s < out.nseg; ++s) {
         const uint flag = static_cast<uint>(out.segflag[s]) & (BOUNDZ1 | moving);
@@ -3950,7 +3971,7 @@ void optimize_mesh(const Param &param, Variables &var, const SideInflowState &si
 
 #endif
 
-    if (transfer_relief) {
+    if (transfer_relief && !top_is_planar(original_coord, *var.bnodes[iboundz1])) {
         const int option = param.mesh.remeshing_option;
         const bool prepared_angles = collapse_needed || option == 12 || option == 13;
         restore_top_relief(param.mesh, original_coord, original_segment, original_segflag,
