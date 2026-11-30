@@ -3459,12 +3459,15 @@ def check_remesh_traction(tmp):
            % (err_t, err_n, rebuilt.sum()))
 
 
-def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_shear=0):
+def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_shear=0,
+                      release_time=None):
     """Check the wall intersections and surface relief of a restored mesh."""
     surface = 'a held sphere' if held else 'a top with relief' if bump else 'a planar top'
     what = f'{ndims}D wall restoration under {surface}, shear {shear:g}'
     if cross_shear:
         what += f', transverse shear {cross_shear:g}'
+    if release_time is not None:
+        what += f', top released at {release_time:g} s'
     h5py = h5py_or_skip(what)
     if h5py is None:
         return
@@ -3476,7 +3479,7 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_she
     if held and not cross_shear:
         mesh.update(xlength=260e3, ylength=180e3, resolution=20e3)
     cfg = case(mesh=dict(mesh, min_quality=0.05 if bump or held else 0.99,
-                         mmg_remesh_pin_surface='yes' if cross_shear else 'no'),
+                         mmg_remesh_pin_surface='yes' if cross_shear and release_time is None else 'no'),
                sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
                     'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
                bc={'vbc_z0': 1, 'vbc_z1': int(held)})
@@ -3526,10 +3529,21 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_she
                 top_r += relief(ray)
             x = (inner + layer * (top_r - inner))[:, None] * ray
         set_nodal(f, 'coordinate', x)
+        if release_time is not None:
+            r = np.linalg.norm(x, axis=1)
+            direction = x / r[:, None]
+            y, z = direction[:, 1] / direction[:, 0], direction[:, 2] / direction[:, 0]
+            speed = 0.06 * np.exp(-((y + 0.08) / 0.13)**2 - ((z + 0.07) / 0.10)**2)
+            speed *= (r - inner) / (radius - inner)
+            set_nodal(f, 'velocity', direction * speed[:, None])
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed',
                       restarting_from_frame='0')
     cfg['control']['has_moving_mesh'] = 'yes'
     cfg['mesh']['remeshing_option'] = '13'
+    if release_time is not None:
+        cfg['bc']['vbc_val_z1_loading_period'] = str(release_time)
+        cfg['control'].update(surface_process_option='1', surface_diffusivity='1e-4',
+                              has_thermal_diffusion='no')
     if cross_shear:
         cfg['sim']['max_steps'] = '3'
     if not ran(what, run(tmp, 'restored', cfg, program)):
@@ -3539,7 +3553,7 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_she
     expect(what + ' remeshes', len(remeshed) > 0 if cross_shear else len(remeshed) == 1)
     if not remeshed:
         return
-    fr = remeshed[-1]
+    fr = d.frames[-1] if release_time is not None else remeshed[-1]
     flags = d.read_field(fr, 'bcflag').astype(int)
     coords = d.read_field(fr, 'coordinate')
     top = coords[(flags & 32) != 0]
@@ -3547,10 +3561,20 @@ def check_wall_remesh(tmp, ndims, shear=0.002, bump=False, held=False, cross_she
                      for w, m in zip(walls, wall_normals))
     if held:
         bottom = coords[(flags & 16) != 0]
-        error = max(np.abs(np.linalg.norm(top, axis=1) - radius).max(),
-                    np.abs(np.linalg.norm(bottom, axis=1) - inner).max())
-        expect(what + ' keeps both radii and restores the walls',
-               max(error, wall_error) < 1e-6, 'radius error %.6g m, wall error %.6g m' % (error, wall_error))
+        bottom_error = np.abs(np.linalg.norm(bottom, axis=1) - inner).max()
+        if release_time is None:
+            top_error = np.abs(np.linalg.norm(top, axis=1) - radius).max()
+            expect(what + ' keeps both radii and restores the walls',
+                   max(bottom_error, top_error, wall_error) < 1e-6,
+                   'radius error %.6g m, wall error %.6g m' % (max(bottom_error, top_error), wall_error))
+        else:
+            first = remeshed[0]
+            before = d.read_field(first, 'coordinate')[(d.read_field(first, 'bcflag').astype(int) & 32) != 0]
+            before_error = np.abs(np.linalg.norm(before, axis=1) - radius).max()
+            expect(what + ' preserves the held top before release and keeps the bottom and walls',
+                   first < fr and d.steps[-1] == 3 and max(before_error, bottom_error, wall_error) < 1e-6,
+                   'held top error %.6g m, bottom error %.6g m, wall error %.6g m'
+                   % (before_error, bottom_error, wall_error))
     elif bump:
         r = np.linalg.norm(top, axis=1)
         ray = top / r[:, None]
@@ -3840,6 +3864,8 @@ try:
         check_wall_remesh(tmp / 'relief-wall-cut-3d', 3, shear=-0.08, bump=True)
         check_wall_remesh(tmp / 'held-wall-cut-3d', 3, shear=-0.24, held=True)
         check_wall_remesh(tmp / 'held-corner-cut-3d', 3, shear=-0.36, held=True, cross_shear=-0.36)
+        check_wall_remesh(tmp / 'released-corner-cut-3d', 3, shear=-0.36, held=True,
+                          cross_shear=-0.36, release_time=1500)
         check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)

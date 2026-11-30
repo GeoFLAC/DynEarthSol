@@ -5811,17 +5811,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             };
             restore_spheres();
 #ifdef THREED
-            while (wall_cut == ChunkWallCut::collapse ||
-                   (r_top > 0 && (wall_cut == ChunkWallCut::project ||
-                                  wall_cut == ChunkWallCut::uncut))) {
+            while (wall_cut == ChunkWallCut::collapse || wall_cut == ChunkWallCut::project ||
+                   wall_cut == ChunkWallCut::uncut) {
                 if (first_folded_element(*var.coord, *var.connectivity, var.nelem) < 0) {
                     mesh_checked = true;
                     break;
                 }
                 const auto retry = wall_cut == ChunkWallCut::collapse ? ChunkWallCut::project
                                                                      : ChunkWallCut::keep_caps;
-                // Preserve exact spherical faces during MMG when it has moved them
-                // into a configuration that cannot be snapped back without folding.
+                // Keep the prepared top and bottom faces if restoring their geometry
+                // after MMG would otherwise fold the mesh.
                 if (param.mesh.meshing_verbosity >= 0)
                     std::cout << "      [collapse] retrying with "
                               << (retry == ChunkWallCut::project ? "projected walls" : "fixed spherical facets")
