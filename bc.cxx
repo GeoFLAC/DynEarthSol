@@ -79,8 +79,8 @@ bool normal_only(const SideBC &s)
     return s.type[0] == 'v' && held_component_count(s) == 1;
 }
 
-// Whether a side carries the support: where its normal is free, on z0 only with the Winkler
-// foundation and on z1 only with water loading.
+// Whether a side carries the support: where its normal is free ('f'), on z0 only with the
+// Winkler foundation and on z1 only with water loading.
 bool supported(const BC &bc, int i, bool free_normal)
 {
     return (i == iboundz0) ? free_normal && bc.has_winkler_foundation
@@ -120,20 +120,21 @@ void convert_bc_codes(Param &p)
 
         const std::string &text = bc.vbc_text[i];
         if (!text.empty()) {
-            // Given by components: the values are already in the side's frame. A normal not
-            // held carries the support; only a held normal value follows the period table, and
-            // in 2D the depth profile and the bottom shear zone of x0.
+            // Given by components: the values are already in the side's frame. A free normal
+            // carries the support; a normal traction is the whole normal load, without it. Only
+            // a held normal value follows the period table, and in 2D the depth profile and the
+            // bottom shear zone of x0.
             for (int d=0; d<NDIMS; ++d) {
                 if (text[d] == 'f') continue;
                 s.type[d] = text[d];
                 s.value[d] = bc.vbc_component_values[i][d];
                 if (text[d] == 'v') s.max_speed = std::max(s.max_speed, std::fabs(s.value[d]));
             }
-            const bool free_normal = (text[0] != 'v');
-            s.support = supported(bc, i, free_normal);
+            const bool held_normal = (text[0] == 'v');
+            s.support = supported(bc, i, text[0] == 'f');
             if (i < iboundz0) {
-                s.normal_follows_period = !free_normal;
-                s.taper = (NDIMS == 2 && i == iboundx0 && !free_normal);
+                s.normal_follows_period = held_normal;
+                s.taper = (NDIMS == 2 && i == iboundx0 && held_normal);
             }
             continue;
         }

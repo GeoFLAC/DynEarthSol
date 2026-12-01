@@ -275,10 +275,11 @@ struct SideBC {
     char type[NDIMS];            // 'v': velocity held at value; 't': traction; 'f': free
     double value[NDIMS];         // along the frame axis: m/s for 'v', Pa for 't' (outward positive)
     bool normal_follows_period;  // normal value times the period table (2D: and depth profile)
-    bool taper;                  // 2D x0 code 3: normal value tapers off near the bottom
+    bool taper;                  // 2D x0, code 3 or a held normal in letters: the normal value
+                                 // tapers off over the bottom shear zone
     bool horizontal_normal;      // n boundaries 11, 13: n is the horizontal part of the normal
-    bool support;                // a normal not held ('f' or 't') carries the lithostatic, Winkler
-                                 // or water load
+    bool support;                // a free normal ('f') carries the lithostatic, Winkler or water
+                                 // load; a normal traction ('t') is the whole normal load
     double max_speed;            // the largest held value, which find_max_vbc takes
     double release_time;         // in s; the side is free after it (bc.vbc_val_z1_loading_period)
     int stress_axis;             // stress_bc_*: adds stress_value * normal[axis]; -1 for none

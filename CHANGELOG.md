@@ -21,8 +21,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   component of the side's frame (outward normal, then two tangents): `v` holds
   the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
   value per letter in `vbc_val_*`, for example `vbc_x0 = vff` and
-  `vbc_val_x0 = [1e-9, 0, 0]`. The integer codes still work, and the log lists
-  each side's resulting conditions at startup ([#146]).
+  `vbc_val_x0 = [1e-9, 0, 0]`. A free normal carries the side's support: the
+  lithostatic pressure beyond a side wall, the Winkler foundation on z0 and
+  water loading on z1, which then need `f` for the normal. A normal traction is
+  the whole normal traction, without the support, so `t` with 0 is a
+  traction-free side under gravity. A traction is per unit of the facet's
+  actual area: on a facet tilted by θ it gives 1/cos θ times the vertical load
+  of `stress_bc_z1 = 3`, which is per unit of map area. The integer codes still
+  work, and the log lists each side's resulting conditions at startup ([#146]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

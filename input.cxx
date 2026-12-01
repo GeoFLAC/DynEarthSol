@@ -619,8 +619,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.mantle_temperature", opt::value<double>(&p.bc.mantle_temperature)->default_value(1600),
          "Mantle temperature (in Kelvin)")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
-         "Using Winkler foundation for the bottom boundary? It frees the velocity of z0: an integer "
-         "code becomes 0, and in letters v becomes f (a traction t stays).")
+         "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
+         "code becomes 0, and letters must give the normal as f.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
@@ -630,8 +630,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Elastic constant for elastic foundation.")
 
         ("bc.has_water_loading", opt::value<bool>(&p.bc.has_water_loading)->default_value(true),
-         "Applying water loading for top boundary that is below sea level? It frees the velocity of "
-         "z1: an integer code becomes 0, and in letters v becomes f (a traction t stays).")
+         "Applying water loading for top boundary that is below sea level? It carries a free z1 "
+         "normal: an integer code becomes 0, and letters must give the normal as f.")
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
@@ -704,9 +704,11 @@ static void declare_parameters(opt::Registry &cfg,
          "t_h = up x n (+x on the top and bottom) and t_v = n x t_h; here (-x, -y, +z), in 2D (-x, +z). "
          "'v' holds the component at its value in bc.vbc_val_x0, then a list such as '[1e-9, 0, 0]' "
          "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
-         "the frame axis, outward and tension positive, times the facet area); 'f' leaves it free. A "
-         "normal that is not held keeps the lithostatic support (z0: with the Winkler foundation; z1: "
-         "with water loading), and a traction adds to it. On a side wall, only a held normal value "
+         "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
+         "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
+         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
+         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
+         "is the whole normal traction, without the support. On a side wall, only a held normal value "
          "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
          "over the bottom shear zone. With letters, "
          "bc.stress_bc_* is refused; give a traction as t.")
@@ -1015,7 +1017,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.excess_pore_pressure", opt::value<double>(&p.ic.excess_pore_pressure)->default_value(0.0),
          "Initial excess_pore_pressure except for boundary.\n")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
-         "Conducting PT loop to get initial stress field from inital guess")
+         "With control.has_PT, solve for an initial stress in equilibrium before the first step. "
+         "Boundary tractions (stress_bc_* and t) are left out of that solve and apply from the first "
+         "step.")
         ("ic.initial_stress_option", opt::value<int>(&p.ic.initial_stress_option)->default_value(0),
          "How to initialize stress?\n"
          "0: lithostatic stress and strain from gravity; zero stress when gravity = 0.\n"
@@ -1829,29 +1833,33 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     {
         read_side_bcs(vm, p);
         BC &bc = p.bc;
-        // The support frees the side's velocity components. Applied tractions add to the load.
-        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support) {
+        // The support carries a free normal. An integer code becomes 0, which frees every
+        // component; letters must give the normal as f, and keep their tangents.
+        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support,
+                                                 const char *key) {
             if (!enabled) return;
             if (p.control.gravity == 0) {
                 enabled = false;
                 std::cerr << "Warning: no gravity, " << support << " is turned off.\n";
                 return;
             }
-            std::string &text = bc.vbc_text[i];
-            if (text.empty()) {
-                int &code = bc.*side_vbc_code[i];
-                if (code == 0) return;
-                code = 0;
+            const std::string &text = bc.vbc_text[i];
+            if (!text.empty()) {
+                if (text[0] != 'f')
+                    die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", text, ": ", support,
+                              " (", key, ", on by default) carries the ", side_name[i],
+                              " normal; give it as f, or set ", key, " = no.");
+                return;
             }
-            else {
-                if (text.find('v') == std::string::npos) return;
-                std::replace(text.begin(), text.end(), 'v', 'f');
-            }
+            int &code = bc.*side_vbc_code[i];
+            if (code == 0) return;
+            code = 0;
             std::cerr << "Warning: " << support << " is turned on, setting bc.vbc_"
-                      << side_name[i] << " to " << (text.empty() ? "0" : text) << ".\n";
+                      << side_name[i] << " to 0.\n";
         };
-        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation");
-        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading");
+        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation",
+                                "bc.has_winkler_foundation");
+        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
 
         // A side-wall or z code that sets no component is refused: it left the side free
         // without the support code 0 gives.
