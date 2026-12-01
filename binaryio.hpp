@@ -33,6 +33,7 @@ private:
     std::string kind, block_base;
 
     void write_header();
+    std::string data_group(hsize_t len, const char *name) const;
 
 public:
     HDF5Output(const char *filename, const int hdf5_compression_level,

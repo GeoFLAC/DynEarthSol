@@ -424,23 +424,24 @@ void HDF5Output::write_scalar<int>(const int& A, const std::string& name);
 template
 void HDF5Output::write_scalar<double>(const double& A, const std::string& name);
 
+// The group of the current block for an array of this length: per node, per element, or
+// the block itself for the per-segment and per-top-element checkpoint arrays.
+std::string HDF5Output::data_group(hsize_t len, const char *name) const
+{
+    if (!has_metadata) return "";
+    if (len == hsize_t(nnode)) return "PointData/";
+    if (len == hsize_t(nelem)) return "CellData/";
+    // 0: an averaged field of a frame with no averaging window yet
+    if (len == hsize_t(nseg) || len == hsize_t(etop) || len == 0) return "";
+    printf("name = %s\n", name);
+    die(EXIT_INTERNAL_ASSERT);
+}
+
 // 1D array
 template<typename T>
 void HDF5Output::write_array(const std::vector<T> &A, const char *name, hsize_t len)
 {
-    std::string mid;
-    if (has_metadata) {
-        if (len == nnode) {
-            mid = "PointData/";
-        } else if (len == nelem) {
-            mid = "CellData/";
-        } else if (len == nseg || len == etop) {
-        } else {
-            printf("name = %s\n", name);
-            die(EXIT_INTERNAL_ASSERT);
-        }
-    }
-    std::string full_name = "/VTKHDF/" + block_base + "/" + mid + name;
+    std::string full_name = "/VTKHDF/" + block_base + "/" + data_group(len, name) + name;
 
     hid_t space_id = H5Screate_simple(1, &len, nullptr);
 
@@ -513,20 +514,7 @@ void HDF5Output::write_aux_array<double>(const double_vec& A, const char *name, 
 template<typename T, int N>
 void HDF5Output::write_array(const Array2D<T, N>& A, const char *name, hsize_t len, int dest_N)
 {
-    std::string mid;
-    if (has_metadata) {
-        if (len == nnode) {
-            mid = "PointData/";
-        } else if (len == nelem) {
-            mid = "CellData/";
-        } else if (len == nseg || len == etop) {
-        } else {
-            printf("name = %s\n", name);
-            die(EXIT_INTERNAL_ASSERT);
-        }
-    }
-
-    std::string full_name = "/VTKHDF/" + block_base + "/" + mid + name;
+    std::string full_name = "/VTKHDF/" + block_base + "/" + data_group(len, name) + name;
 
     hsize_t dims[2] = { len, (hsize_t)N };
     hid_t space_id = H5Screate_simple(2, dims, nullptr);
