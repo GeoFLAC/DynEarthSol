@@ -38,8 +38,11 @@ sides hold keep their values.
 Cases ending in "-letters" give the same conditions as letters in the side frames
 (vbc_x0 = vff, vbc_val_x0 = [..]); they run with the current executable only, and must
 match the integer-code case they repeat bit for bit, but for the record of the conditions in
-the checkpoints, which keeps the values each input gives. Other letters cases check
-conditions the codes cannot give and the input the letters reject.
+the checkpoints, which keeps the values each input gives. Letters cases with parent_bc run
+the parent with those bc values instead and must match it the same way: a side wall's normal
+traction of 0 under gravity is the free wall without support that a code setting no
+component gave before #115. Other letters cases check conditions the codes cannot give and
+the input the letters reject.
 
     python3 tests/functional/bc/run_bc_cases.py \
         --parent2d <parent build>/dynearthsol2d --current2d ./dynearthsol2d \
@@ -104,15 +107,16 @@ def base(ndims, mesh):
 
 def case(name, ndims, bc=None, control=None, mesh='box', noop=False, exit_code=0, letters=False,
          same_as=None, refused=False, restart=False, corner=None, quoted=(), changed_restart=None,
-         edge_restart=False, facet_loads=False, speed_restart=False):
+         edge_restart=False, facet_loads=False, speed_restart=False, parent_bc=None):
     # exit_code is the parent's; input that set nothing ran there and is refused now.
     # corner is (sides, frame, {global axis: value held there}); quoted lists the bc keys
-    # written in quotes; changed_restart holds the bc values a restart changes.
+    # written in quotes; changed_restart holds the bc values a restart changes; parent_bc
+    # holds the bc values with which the parent gives a letters case's conditions.
     return dict(name=name, ndims=ndims, bc=bc or {}, control=control or {}, mesh=mesh, noop=noop,
                 exit_code=exit_code, current_exit=11 if noop or refused else exit_code, letters=letters,
                 same_as=same_as, restart=restart, corner=corner, quoted=quoted,
                 changed_restart=changed_restart, edge_restart=edge_restart, facet_loads=facet_loads,
-                speed_restart=speed_restart)
+                speed_restart=speed_restart, parent_bc=parent_bc)
 
 
 def effective_cfg(spec, quoted=False):
@@ -302,11 +306,28 @@ def cases():
     for nd in (2, 3):
         d, zeros = f'{nd}d', '[' + ', '.join(['0'] * nd) + ']'
         held, free = 'v' * nd, 'f' * nd
-        # The Winkler foundation and water loading free a held z0 and z1, as they do code 1 to 3.
+        # The Winkler foundation and water loading carry a free z0 and z1 normal: letters that
+        # hold it or give it a traction are refused, and the tangents they give stay.
         found.append(case(f'{d}-winkler-held-letters', nd, dict(has_winkler_foundation='yes',
-                          vbc_z0=held, vbc_val_z0=zeros), letters=True, same_as=f'{d}-winkler'))
+                          vbc_z0=held, vbc_val_z0=zeros), letters=True, exit_code=11))
         found.append(case(f'{d}-water-loading-held-letters', nd, dict(has_water_loading='yes',
-                          vbc_z1=held, vbc_val_z1=zeros), letters=True, same_as=f'{d}-water-loading'))
+                          vbc_z1=held, vbc_val_z1=zeros), letters=True, exit_code=11))
+        found.append(case(f'{d}-winkler-normal-traction-letters', nd, dict(has_winkler_foundation='yes',
+                          vbc_z0='t' + 'f' * (nd - 1), vbc_val_z0='[-3e4' + ', 0' * (nd - 1) + ']'),
+                          letters=True, exit_code=11))
+        found.append(case(f'{d}-water-loading-normal-traction-letters', nd, dict(has_water_loading='yes',
+                          vbc_z1='t' + 'f' * (nd - 1), vbc_val_z1='[-2e4' + ', 0' * (nd - 1) + ']'),
+                          letters=True, exit_code=11))
+        found.append(case(f'{d}-winkler-tangents-letters', nd, dict(has_winkler_foundation='yes',
+                          vbc_z0='f' + 'v' * (nd - 1), vbc_val_z0='[0, 1e-10' + ', 0' * (nd - 2) + ']'),
+                          letters=True))
+        # A normal traction is the whole normal traction: 0 under gravity is the free wall
+        # without support of a code that set no component before #115 (8), which the parent runs.
+        found.append(case(f'{d}-x1-traction-free-letters', nd, dict(vbc_x1='t' + 'f' * (nd - 1),
+                          vbc_val_x1=zeros, vbc_val_x1_l='0'), letters=True,
+                          parent_bc=dict(vbc_x1='8', vbc_val_x1='0')))
+        found.append(case(f'{d}-x1-normal-traction-letters', nd, dict(vbc_x1='t' + 'f' * (nd - 1),
+                          vbc_val_x1='[-5e5' + ', 0' * (nd - 1) + ']', vbc_val_x1_l='0'), letters=True))
         # What the codes cannot give: a free (supported) n boundary, and one under a normal
         # traction. Both bend; their frame stays that of the starting mesh, also on restart.
         found.append(case(f'{d}-n-free-letters', nd, dict(vbc_n0=free, vbc_val_n0=zeros), mesh='cut',
@@ -314,8 +335,8 @@ def cases():
         found.append(case(f'{d}-n-normal-traction-letters', nd, dict(vbc_n0='t' + 'f' * (nd - 1),
                           vbc_val_n0='[-2e4' + ', 0' * (nd - 1) + ']'), mesh='cut', letters=True,
                           restart=True))
-        # Tractions the codes cannot give: shear on a side wall and on an n boundary, and a
-        # traction that stays when the Winkler foundation or water loading frees the velocity.
+        # Tractions the codes cannot give: shear on a side wall, on an n boundary, and on z0 and
+        # z1 beside the Winkler foundation and water loading.
         found.append(case(f'{d}-x0-shear-letters', nd, dict(vbc_x0='ft' + 'f' * (nd - 2), vbc_val_x0_l='0',
                           vbc_val_x0='[0, 5e4' + ', 0' * (nd - 2) + ']'), letters=True))
         traction = dict(vbc_n0='vt' + 'f' * (nd - 2), vbc_val_n0='[1.2e-9, -2e4' + ', 0' * (nd - 2) + ']')
@@ -324,10 +345,10 @@ def cases():
         found.append(case(f'{d}-n-traction-letters', nd, traction, mesh='cut', letters=True, restart=True,
                           edge_restart=nd == 3))
         found.append(case(f'{d}-winkler-traction-letters', nd, dict(has_winkler_foundation='yes',
-                          vbc_z0='tv' + 'f' * (nd - 2), vbc_val_z0='[-3e4, 1e-10' + ', 0' * (nd - 2) + ']'),
+                          vbc_z0='ft' + 'f' * (nd - 2), vbc_val_z0='[0, -3e4' + ', 0' * (nd - 2) + ']'),
                           letters=True))
         found.append(case(f'{d}-water-loading-traction-letters', nd, dict(has_water_loading='yes',
-                          vbc_z1='tv' + 'f' * (nd - 2), vbc_val_z1='[-2e4, 1e-10' + ', 0' * (nd - 2) + ']'),
+                          vbc_z1='ft' + 'f' * (nd - 2), vbc_val_z1='[0, -2e4' + ', 0' * (nd - 2) + ']'),
                           letters=True))
         rejected = [('length', dict(vbc_x0='v' * (nd + 1), vbc_val_x0='[' + ', '.join(['0'] * (nd + 1)) + ']')),
                     ('letter', dict(vbc_x0='x' + 'f' * (nd - 1), vbc_val_x0=zeros)),
@@ -399,7 +420,7 @@ def support_options(cfg):
 
 
 def letters_support(side, types, winkler, water):
-    free = types[0] != 'v'  # f, or t, which adds to the support
+    free = types[0] == 'f'  # a normal traction t is the whole normal traction
     return free and (winkler if side == 'z0' else water if side == 'z1' else True)
 
 
@@ -412,8 +433,6 @@ def letters_entry(ndims, side, bc, winkler, water):
     """A side given as letters: the values are already in its frame."""
     types = bc['vbc_' + side]
     values = side_values(bc, side)
-    if (side == 'z0' and winkler) or (side == 'z1' and water):
-        types = types.replace('v', 'f')  # the velocity is freed; a traction stays
     held = [v for c, v in zip(types, values) if c == 'v']
     return dict(frame=FRAMES[ndims][side] if side[0] != 'n' else 'normal', types=types,
                 values=[v if c != 'f' else 0.0 for c, v in zip(types, values)],
@@ -631,7 +650,8 @@ def largest_difference(old, new):
 
 # What the current build adds to its checkpoints: the boundary normals that a restart keeps,
 # the velocity conditions in force, and the speed used for timestep and mass scaling.
-RECORD = ('boundary condition control count', 'boundary condition controls')
+RECORD = ('boundary condition controls version', 'boundary condition control count',
+          'boundary condition controls')
 ADDED_FIELDS = ('boundary normals', 'max_vbc_val') + RECORD
 
 
@@ -733,7 +753,8 @@ def edge_restart(exe, result):
     before the checkpoint, x1's period table changed after the checkpoint time, or x0's code 5
     given as the same letters, the conditions at the checkpoint are the run's, and the restart
     keeps the velocity. With x1's value changed, it applies them on x1 only, and not at its
-    edge with n0, where the edge map leaves no part of x1's normal."""
+    edge with n0, where the edge map leaves no part of x1's normal. A checkpoint whose record
+    has another layout version restarts as one without the record."""
     import h5py
     import numpy as np
     import shutil
@@ -747,6 +768,19 @@ def edge_restart(exe, result):
         for key in found:
             del stream[key]
     restart_from_1(exe, bare, result, 'old')  # the run's conditions applied to the checkpointed velocity
+    other = folder/'other-layout'
+    other.mkdir()
+    for name in ('bc.info', 'bc.save.000001.vtkhdf', 'bc.chkpt.000001.vtkhdf'):
+        shutil.copyfile(folder/name, other/name)
+    with h5py.File(other/'bc.chkpt.000001.vtkhdf', 'r+') as stream:
+        found = []
+        stream.visit(lambda key: found.append(key) if key.split('/')[-1] == RECORD[0] else None)
+        if not found:
+            raise RuntimeError('the checkpoint has no record of the layout version')
+        for key in found:
+            stream[key][...] = 2
+    restart_from_1(exe, other, result, 'old')
+    layout = same_outputs(bare, other, 'old')
     run = fields(folder/'bc.save.000001')
     flag = saved_field(run, 'bcflag')
     velocity = lambda frame: saved_field(frame, 'velocity').reshape(flag.size, -1)
@@ -790,9 +824,10 @@ def edge_restart(exe, result):
     restart_from_1(exe, bare, result, 'changed', change)
     count = same_outputs(bare, folder, 'changed')
     return 'x1 holding the y velocity of the edge map at node {}: restart matches the one ' \
-           'without the record ({} files); ones changing only the n0 traction, n1, a released z1, ' \
-           'a later x1 period or the spelling of x0 keep the velocity, and x1\'s value changes it on ' \
-           'x1 off n0 only ({} nodes)'.format(int(node), count, int(moved.sum()))
+           'without the record ({} files), as does one from a record of layout 2 ({} files); ones ' \
+           'changing only the n0 traction, n1, a released z1, a later x1 period or the spelling of ' \
+           'x0 keep the velocity, and x1\'s value changes it on x1 off n0 only ({} nodes)'.format(
+               int(node), count, layout, int(moved.sum()))
 
 
 def facet_loads(exe, result):
@@ -851,7 +886,9 @@ def compare_letters(current, spec, reference):
     # The record of the conditions keeps the values the input gives, also those without effect,
     # such as that of a free component; a restart compares their effect at each node.
     count = same_outputs(reference.folder, current.folder, ignored=RECORD)
-    return 'bit-exact with {} ({} files), table as expected'.format(spec['same_as'], count)
+    what = spec['same_as'] or 'the parent with {}'.format(
+        ', '.join('{} = {}'.format(k, v) for k, v in spec['parent_bc'].items()))
+    return 'bit-exact with {} ({} files), table as expected'.format(what, count)
 
 
 def main():
@@ -893,6 +930,9 @@ def main():
         current = run(current_exe, work/'current'/spec['name'], spec)
         ran[spec['name']] = current
         reference = None
+        if spec['parent_bc']:
+            parent_spec = dict(spec, bc=dict(spec['bc'], **spec['parent_bc']))
+            reference = run(parent_exe, work/'parent'/spec['name'], parent_spec)
         if spec['same_as']:
             if spec['same_as'] not in ran:
                 ran[spec['same_as']] = run(current_exe, work/'current'/spec['same_as'], every[spec['same_as']])

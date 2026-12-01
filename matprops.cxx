@@ -50,8 +50,9 @@ namespace {
         if (depth <= 0) return 0;
 
         // Deeper than prem_max_depth no row matches: the last segment is extrapolated. mesh.zlength
-        // is checked against the limit at input, so only nodes that move deeper, as in a diverged
-        // run, get there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
+        // is checked against the limit at input and the mesh itself before the initial stress
+        // (check_prem_depth in ic.cxx), so only nodes that move deeper, as in a diverged run, get
+        // there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
         int n;
         for (n=1; n<nlayers-1; n++) {
             if (depth <= ref_depth[n]) break;
@@ -100,8 +101,9 @@ namespace {
         if (depth <= 0) return 0;
 
         // Deeper than prem_max_depth no row matches: the last segment is extrapolated. mesh.zlength
-        // is checked against the limit at input, so only nodes that move deeper, as in a diverged
-        // run, get there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
+        // is checked against the limit at input and the mesh itself before the initial stress
+        // (check_prem_depth in ic.cxx), so only nodes that move deeper, as in a diverged run, get
+        // there. A NaN depth gives a NaN pressure, which the run's NaN checks catch.
         int n;
         for (n=1; n<nlayers-1; n++) {
             if (depth <= ref_depth[n]) break;
@@ -265,9 +267,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     characteristic_distance = p.mat.characteristic_distance;
     // static_friction_coefficient = p.mat.static_friction_coefficient;
 
-    // Material-only terms of the creep law, in the association visc() evaluates them in
-    // so the per-element result is bit-identical at opt <= 2. Round-off-equivalent only
-    // under -ffast-math and on openacc=1 (device -> host libm).
+    // Cache the material-only creep terms with the grouping used by visc(), so the
+    // result is bit-identical at opt <= 2.
     {
         // J mol^-1 K^-1, as the Chen & Morgan creep law uses it.
         const double gas_constant = 8.3144;

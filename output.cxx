@@ -26,8 +26,8 @@ std::string model_location(const std::string& modelname)
 {
     const std::size_t slash = modelname.rfind('/');
     const bool bare = (slash == std::string::npos);
-    char *dir = realpath(bare ? "." : modelname.substr(0, slash + 1).c_str(), NULL);
-    if (dir == NULL) return modelname;
+    char *dir = realpath(bare ? "." : modelname.substr(0, slash + 1).c_str(), nullptr);
+    if (dir == nullptr) return modelname;
     const std::string location = std::string(dir) + "/" + modelname.substr(bare ? 0 : slash + 1);
     std::free(dir);
     return location;
@@ -120,9 +120,8 @@ void Output::write_info(const Variables& var, double dt)
     else
         f = std::fopen(filename.c_str(), "a");
 
-    if (f == NULL) {
-        std::cerr << "Error: cannot open file '" << filename << "' for writing\n";
-        die(EXIT_IO_OPEN);
+    if (f == nullptr) {
+        die_error(EXIT_IO_OPEN, "cannot open file '", filename, "' for writing");
     }
 
     if (std::fputs(buffer, f) == EOF) {
@@ -499,6 +498,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     if (!param.control.has_PT) {
         // The run's velocity boundary conditions in force now, which a restart compares.
         const double_vec vbc = vbc_controls(param, var);
+        bin.write_scalar(vbc_controls_version, "boundary condition controls version");
         bin.write_scalar(static_cast<int>(vbc.size()), "boundary condition control count");
         bin.write_aux_array(vbc, "boundary condition controls", vbc.size());
     }

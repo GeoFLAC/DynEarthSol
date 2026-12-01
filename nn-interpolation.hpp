@@ -1,8 +1,8 @@
 #ifndef DYNEARTHSOL3D_NN_INTERPOLATION_HPP
 #define DYNEARTHSOL3D_NN_INTERPOLATION_HPP
 
-typedef Array2D<int, 32> nn_t;
-typedef Array2D<double, 32> ratio_t;
+using nn_t = Array2D<int, 32>;
+using ratio_t = Array2D<double, 32>;
 
 struct RemeshScratch;
 

@@ -52,9 +52,9 @@ void read_external_temperature_from_comsol(const Param &param,
                 iss>>x>>y>>T;
             // A row short of a value would keep its default, 0 K at a node that matches.
             if (iss.fail()) {
-                std::cerr << "Error: line " << lineno << " of '" << param.ic.Temp_filename << "' is not "
-                          << NDIMS + 1 << " numbers (coordinates, then temperature): \"" << line << "\"\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", param.ic.Temp_filename,
+                          "' is not ", NDIMS + 1, " numbers (coordinates, then temperature): \"",
+                          line, "\"");
             }
 
             xs.push_back(x);
@@ -93,9 +93,8 @@ void read_external_temperature_from_comsol(const Param &param,
             else
                 iss>>x>>y;
             if (iss.fail()) {
-                std::cerr << "Error: line " << lineno << " of '" << param.ic.Nodes_filename << "' is not "
-                          << NDIMS << " coordinates: \"" << nline << "\"\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", param.ic.Nodes_filename,
+                          "' is not ", NDIMS, " coordinates: \"", nline, "\"");
             }
 
             // Exact coordinates distinguish vertices of thin elements inside the 1 mm tolerance.
@@ -186,11 +185,10 @@ void read_external_temperature_from_comsol(const Param &param,
             for (int l=0; l<NODES_PER_ELEM; ++l)
                 if (nodes[l] < 0 || nodes[l] >= nnodes) is_bad = true;
             if (is_bad) {
-                std::cerr << "Error: element " << e << " of '" << param.ic.Connectivity_filename
-                          << "' is not " << NODES_PER_ELEM << " node numbers in [0, " << nnodes - 1
-                          << "], the nodes of '" << param.ic.Nodes_filename << "' counted from 0: \""
-                          << eline << "\"\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "element ", e, " of '", param.ic.Connectivity_filename,
+                          "' is not ", NODES_PER_ELEM, " node numbers in [0, ", nnodes - 1,
+                          "], the nodes of '", param.ic.Nodes_filename, "' counted from 0: \"",
+                          eline, "\"");
             }
             n0s.push_back(n0);
             n1s.push_back(n1);

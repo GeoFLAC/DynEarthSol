@@ -85,15 +85,11 @@ void reallocate_tmp(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
-    delete var.ntmp;
-    var.ntmp = new double_vec(n);
+    renew(var.ntmp, n);
 
-    delete var.tmp_result;
-    var.tmp_result = new elem_cache(e);
-    delete var.etmp;
-    var.etmp = new double_vec(e);
-    delete var.etmp_int;
-    var.etmp_int = new int_vec(e);
+    renew(var.tmp_result, e);
+    renew(var.etmp, e);
+    renew(var.etmp_int, e);
 }
 
 
@@ -102,46 +98,33 @@ void reallocate_variables(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
-    delete var.volume;
-    delete var.volume_n;
-    var.volume = new double_vec(e);
-    var.volume_n = new double_vec(n);
+    renew(var.volume, e);
+    renew(var.volume_n, n);
 
-    delete var.mass;
-    delete var.tmass;
-    var.mass = new double_vec(n);
-    var.tmass = new double_vec(n);
+    renew(var.mass, n);
+    renew(var.tmass, n);
 
-    delete var.hmass;
-    var.hmass = new double_vec(n);
-    delete var.ymass;
-    var.ymass = new double_vec(n);
+    renew(var.hmass, n);
+    renew(var.ymass, n);
   
-    delete var.edvoldt;
-    var.edvoldt = new double_vec(e);
+    renew(var.edvoldt, e);
 
 
-    delete var.dpressure;
-    var.dpressure = new double_vec(e, 0);
-    delete var.viscosity;
-    var.viscosity = new double_vec(e,param.mat.visc_max);
-    delete var.force;
-    var.force = new array_t(n, 0);
+    renew(var.dpressure, e, 0);
+    renew(var.viscosity, e,param.mat.visc_max);
+    renew(var.force, n, 0);
 
-    delete var.force_residual;
-    var.force_residual = new array_t(n, 0);
+    renew(var.force_residual, n, 0);
     if (param.control.has_PT) var.PT_force_residual_valid = false;
 
-    delete var.strain_rate;
-    var.strain_rate = new tensor_t(e, 0);
+    renew(var.strain_rate, e, 0);
 
     // var.stress and var.stressyy are NOT reallocated here: the NN interpolation
     // already swapped in remapped copies sized to the new mesh, which
     // spr_node_to_elem reads before overwriting with the SPR average.
 
     if (param.control.has_hydraulic_diffusion) {
-        delete var.old_mean_stress;
-        var.old_mean_stress = new double_vec(var.nelem);
+        renew(var.old_mean_stress, var.nelem);
     }
 
     // Must run AFTER remap_markers(), which deletes and recreates *var.elemmarkers:
@@ -149,8 +132,7 @@ void reallocate_variables(const Param& param, Variables& var)
     // Called earlier the cache is built from empty counts -- wrong means, not a crash.
     // It also binds strain_rate, recreated above. remesh() freed it (null) when the old
     // mesh was moved out.
-    delete var.mat;
-    var.mat = new MatProps(param, var);
+    renew(var.mat, param, var);
 
 }
 
@@ -230,6 +212,8 @@ void update_temperature(const Param &param, const Variables &var,
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows)
             for(int row=0;row<rows.count;++row) {
                 const int n=rows.ids?rows.ids[row]:row;
+                // Prescribed temperature at the top (and the bottom, if bc.has_bottom_temperature) and
+                // zero normal heat flux on the other boundaries.
                 if ((*var.bcflag)[n] & BOUNDZ1)
                     temperature[n] = param.bc.surface_temperature;
                 else if (param.bc.has_bottom_temperature && ((*var.bcflag)[n] & BOUNDZ0))
@@ -237,31 +221,17 @@ void update_temperature(const Param &param, const Variables &var,
                 else {
                     double tdot = 0;
 
-                    // Same element order, so bit-identical; saves ~100 probes/node in 3D.
+                    // The node support preserves the mesh element order for the sum.
                     const int npatch = var.support.size(n);
                     const int* patch = var.support.patch(n);
                     const int* lpatch = var.support.local(n);
                     for (int k=0; k<npatch; ++k)
                         tdot += tmp_result[patch[k]][lpatch[k]];
-                    // Combining temperature update and bc in the same loop for efficiency,
-                    // since only the top boundary (and the bottom, if bc.has_bottom_temperature)
-                    // has Dirichlet bc, and all the other boundaries have no heat flux bc.
                     temperature[n] -= var.dt * tdot / (*var.tmass)[n];
                 }
             }
         }
     }
-
-    // Combining temperature update and bc in the same loop for efficiency,
-    // since only the top boundary has Dirichlet bc, and all the other boundaries
-    // have no heat flux bc.
-//    #pragma omp parallel for default(none) shared(var, param, tdot, temperature)
-//    for (int n=0; n<var.nnode; ++n) {
-//        if ((*var.bcflag)[n] & BOUNDZ1)
-//            temperature[n] = param.bc.surface_temperature;
-//        else
-//            temperature[n] -= tdot[n] * var.dt / (*var.tmass)[n];
-//    }
 }
 
 // Function to check if a node is a boundary node

@@ -1490,46 +1490,15 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 // ============================================================================
 //  FREEZE / REQUIRED POLICY
 // ============================================================================
-// Every entity MMG rebuilds is re-interpolated, which diffuses the fields, above all the
-// localized plastic strain. MMG rebuilds everything not forbidden, so this policy forbids it
-// explicitly: MMG never moves or deletes a required VERTEX and never touches a required ELEMENT.
+// Pin quiet regions during MMG adaptation to limit interpolation of fields
+// such as localized plastic strain. derive_required maps the grades to MMG.
 //
-// Grades:
-//   node : MOVABLE, or PINNED (MMG-required; its nodal fields are carried verbatim).
-//   elem : FREE   -- split, collapse and swap, with the nodes its rule frees (full repair);
-//          SPLIT  -- split and swap only; R2 frees no node, so refinement carries the band's
-//                    plastic strain verbatim. MMG never splits or swaps an edge it shares with a
-//                    required element;
-//          FROZEN -- MMG-required when all its nodes are pinned, else a HINGE: an element with a
-//                    movable node is never required (derive_required).
-// At a node on a required edge MMG starts from the required edges' length, not the metric,
-// except at a SPLIT element's node (mmg_adapt).
-//
-// Rules, in order; each may only raise freedom (details at each function):
-//   R1 REPAIR, R2 REFINE  rule_repair_and_refine: distorted or tiny -> FREE; yielding -> SPLIT.
-//   R3 BOUNDARY           rule_boundary_nodes: which boundary nodes are movable.
-//   R4 SIDE STRIP         rule_side_strip (option 13): the band of a receiving or outward wall.
-//   R5 SIZE RECOVERY      rule_size_recovery: fossil-fine or oversized quiet elements -> FREE.
-//   R6 FLATTEN-BROKEN     detect_flatten_broken, mark_quiet_required: what flatten_* broke -> FREE.
-//   R7 COLLAPSE-REGION    mark_quiet_required (collapse path): the collapse region + 1 ring.
-//
-// POST-OUTPUT QUALITY GATE: mmg_adapt_quality_gated, with unfreeze_near_bad_output.
-// INIT-TIME (mesh.cxx): refine_initial_weak_zone and refine_initial_side_walls free part of the
-// initial mesh in the same way, under the same gate.
-//
-// KNOBS ([mesh]): min_quality, mmg_remesh_defensive_quality_ratio (R1), mmg_remesh_active_plstrain
-// (R2), smallest_size and resolution (floors), mmg_remesh_defensive_tiny_ratio (MMG floor, metric
-// floor, gate, R1 tiny), mmg_remesh_size_recovery_ratio (R5; 0 = off).
-//
-// Rejected (measured), do not retry:
-//   an unbounded undersized flood-fill unfreeze, or R5 against init_elem_size_n instead of the
-//     gradation envelope: re-frees MMG's own hgrad transition at every remesh;
-//   freeing wider than REPAIR around flatten damage on the direct path: NaN;
-//   dissolving small required islands: more bad outputs and retries;
-//   R1's tiny floor at the metric floor: frees REFINE-pinned band nodes, diffuses the band;
-//   an explicit extra hinge ring: no effect;
-//   SPLIT instead of FREE for R1's quality term: MMG cannot fix distortion without moving nodes,
-//     so the badness reaches the gate's blunter unfreeze; more remeshes, no preservation gain.
+// Each rule may only increase the freedom allowed for a node or element.
+// R1/R2 rule_repair_and_refine, R3 rule_boundary_nodes, R4 rule_side_strip,
+// R5 rule_size_recovery. detect_flatten_broken supplies the R6 flags.
+// mark_quiet_required applies R6 and combines it with R7 on the collapse path.
+// mmg_adapt_quality_gated checks the result. Initial refinement in mesh.cxx
+// uses the same gate.
 // ============================================================================
 
 
@@ -1537,7 +1506,11 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 //  Freedom masks + rules R1-R5 (the OLD-mesh part of the policy)
 // ----------------------------------------------------------------------------
 
-// Element grades (FREEZE / REQUIRED POLICY); derive_required maps them to MMG's inputs.
+// FREE permits splits, collapses and swaps. SPLIT permits refinement and
+// retains the node grades set by other rules. MMG may collapse an edge of a
+// SPLIT element if the node it would remove is movable.
+// Edges shared with a required element stay intact.
+// FROZEN elements become required when all their nodes are pinned.
 enum ElemGrade : char { ELEM_FROZEN = 0, ELEM_SPLIT = 1, ELEM_FREE = 2 };
 
 // node_rule codes are the rule numbers: 0 = not freed by R1-R5, else 1, 3, 4 or 5 (R2 frees no
@@ -1555,7 +1528,9 @@ struct FreezeCounts {
 };
 
 struct FreezeMask {
-    std::vector<char> node_movable;   // 1 = MOVABLE, 0 = PINNED
+    // MOVABLE (1) lets MMG move the node. PINNED (0) marks it required and
+    // keeps its nodal fields verbatim through remapping.
+    std::vector<char> node_movable;
     std::vector<char> node_rule;      // first rule that made the node movable (compute_active_mask)
     std::vector<char> elem_grade;     // ElemGrade
     FreezeCounts counts;
@@ -1608,7 +1583,7 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
                             int nelem, FreezeMask &m)
 {
     const double q_thr = param.mesh.min_quality * param.mesh.mmg_remesh_defensive_quality_ratio;
-    // MMG's floor, not the metric floor (rejected designs, FREEZE / REQUIRED POLICY)
+    // Use MMG's volume floor to avoid freeing nodes pinned by the refinement rule.
     const double repair_vol = refine_floors(param.mesh).smallest_vol
                               * param.mesh.mmg_remesh_defensive_tiny_ratio;
     const double pls_thr = param.mesh.mmg_remesh_active_plstrain;
@@ -1632,6 +1607,8 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
         const bool low_q = q < q_thr;
         const bool tiny  = (*var.volume)[e] < repair_vol;
         const bool refine = ((*var.plstrain)[e] - (*var.plstrain_remesh)[e]) > pls_thr;
+        // Distortion can require node motion. SPLIT alone can leave those nodes
+        // pinned and push the repair to the quality gate's wider unfreeze.
         m.elem_grade[e] = (low_q || tiny) ? ELEM_FREE
                                           : (refine ? ELEM_SPLIT : ELEM_FROZEN);
         if (tiny) {                        // every node
@@ -1723,8 +1700,7 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
 //   outward:   flatten_* snaps the wall back, which narrows a frozen band by the drift. EVERY band
 //              node off that wall becomes movable (interface nodes, the top and bottom rows, in 3D
 //              the adjacent walls): only moving them restores the edges the snap shortened.
-// The band is chosen by the wall, not by the flatten displacement, and is no wider than a
-// receiving side's, so it is not the rejected flatten-damage freeing (FREEZE / REQUIRED POLICY).
+// Wall connectivity sets the strip width for both cases.
 void rule_side_strip(const Param &param, const Variables &var, const conn_t &connectivity,
                      int nnode, int nelem, const SideInflowState &sis, uint side_bits,
                      FreezeMask &m)
@@ -2019,7 +1995,8 @@ void rule_size_recovery(const Param &param, const Variables &var,
         }
         elem_mat[e] = mt;
     }
-    // (3) free fossil-fine and oversized elements
+    // Test for fossil-fine elements against the gradation envelope to preserve
+    // MMG's hgrad transition. Restrict recovery to qualifying elements.
     int n_freed = 0, n_oversized = 0, n_top_skipped = 0, n_mat_skipped = 0, n_fixed_skipped = 0;
     for (int e = 0; e < nelem; ++e) {
         if (m.elem_grade[e] == ELEM_SPLIT) continue;   // R2 growing band: nodes stay pinned
@@ -2153,8 +2130,8 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     return m;
 }
 
-// MMG's required arrays from the grades (FREEZE / REQUIRED POLICY); split_node = the nodes of
-// SPLIT elements (mmg_adapt's keep_metric).
+// Map the freedom grades to MMG. split_node identifies nodes of SPLIT elements
+// that keep their metric on required edges. See apply_required_edge_size().
 void derive_required(const FreezeMask &m, int mnode, int melem, const int *conn,
                      std::vector<char> &required_node, std::vector<char> &required_elem,
                      std::vector<char> &split_node, int &n_req_node, int &n_req_elem)
@@ -2170,6 +2147,8 @@ void derive_required(const FreezeMask &m, int mnode, int melem, const int *conn,
     }
     for (int n = 0; n < mnode; ++n)
         if (!m.node_movable[n]) { required_node[n] = 1; ++n_req_node; }
+    // Keep small required islands to limit bad outputs and retries. Movable
+    // nodes define the hinge elements. An extra ring had no effect.
     for (int e = 0; e < melem; ++e) {
         if (m.elem_grade[e] != ELEM_FROZEN) continue;   // repair/refine element: MMG may split/remesh it
         const int *el = conn + (std::size_t)e*NODES_PER_ELEM;
@@ -2287,7 +2266,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
 // active region. Active = plastic strain still GROWING (R2, against plstrain_remesh), not
 // accumulated: every re-adapted element is re-interpolated, so keying on the accumulated strain
 // would smear the whole band at every remesh. A fossil band is carried verbatim (is_changed == 0).
-// The collapse path (remap non-NULL) renumbers the mesh: steps (1)-(4) below. R6 is needed
+// The collapse path (remap non-null) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
 void mark_quiet_required(const Param &param, const Variables &var, const SideInflowState &side_inflow,
@@ -2311,7 +2290,8 @@ void mark_quiet_required(const Param &param, const Variables &var, const SideInf
         // Direct path: old and MMG ids match 1:1 (mnode == old_nnode, melem == old_nelem).
         if (mnode != old_nnode || melem != old_nelem)
             die(EXIT_INTERNAL_ASSERT, "mark_quiet_required: direct-path mesh is not the old mesh");
-        // R6: free what flatten broke.
+        // R6 frees the damaged elements and their nodes. Widening that region
+        // on the direct path produced NaNs.
         int n_r6_free = 0;
         for (int e = 0; e < melem; ++e) {
             if (!flatten_broken[e]) continue;
@@ -2618,7 +2598,7 @@ void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &
         if (attempt >= 3) {   // 4 MMG passes: heuristic cap, untuned
             // Retries exhausted: keep the last mesh, but say so when it is still bad --
             // a silent bad element re-triggers remeshing a few steps later.
-            const int nbad = collect_bad_output(param, out, NULL, NULL);
+            const int nbad = collect_bad_output(param, out, nullptr, nullptr);
             if (nbad)
                 std::cout << "      [quality] WARNING: retries exhausted; keeping a mesh with "
                           << nbad << " below-min_quality/tiny element(s) "
@@ -2678,7 +2658,7 @@ static bool rebuild_collapsed_segments(int nseg, const int *segment, const int *
                                        bool verbose, int_vec *fold = nullptr, bool require_manifold = false)
 {
     // faces of the surviving elements: sorted node set -> {owner count, the owner's node order}
-    typedef std::array<int, NODES_PER_FACET> Facet;
+    using Facet = std::array<int, NODES_PER_FACET>;
     std::map<Facet, std::pair<int, Facet>> faces;
     for (int e = 0; e < ne; ++e)
         for (int f = 0; f < FACETS_PER_ELEM; ++f) {
@@ -3336,18 +3316,12 @@ int majority_sign(const double *xz, const int *conn, int ne)
     return (2 * npos >= ne) ? 1 : -1;
 }
 
-// TEMPORARY repair of the bottom-snap fold: flatten_bottom() lifts a bottom node that sank below
-// the bottom plane back onto it, sometimes so far that a triangle above it turns inside out; MMG
-// reorients it silently and returns a folded mesh, which check_mesh_tangle() stops on. Lift
-// interior nodes (on no boundary segment) of the input's inverted triangles, so they move up with
-// the bottom node, each by the least amount that gives its triangle a measure of FRAC x its
-// longest edge^2 (before the lift), and repeat for the triangles a lift inverts in turn. Up only:
-// the snap moved the bottom up, and a node moved down would close on the restored bottom. A
-// triangle's measure is linear in one node's z, so each lift hits its target exactly. Returns the
-// number of nodes lifted (0: nothing inverted), or -1 when a triangle has no interior node a lift
-// unfolds, or the passes run out. Called only on a fold, so a remesh that does not fold is
-// untouched. The full fix, the bc.has_winkler_bottom_restore option, comes in a later release;
-// this repair then goes. In a sector (radius > 0, as for elevation()) up is along the radius.
+// Fallback when flatten_bottom() inverts 2D triangles. Lift interior nodes
+// upward to preserve clearance above the restored bottom. The signed area is
+// linear in the lifted coordinate. Return the number of nodes lifted (0: nothing
+// inverted), or -1 if a triangle cannot be unfolded or the pass limit is reached.
+// In a sector (radius > 0, as for elevation()) up is along the radius.
+// TODO: Remove this fallback when bc.has_winkler_bottom_restore replaces it.
 int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, int ns,
                    double radius, double &max_lift)
 {
@@ -3972,8 +3946,7 @@ ChunkWallCut optimize_mesh(const Param &param, Variables &var, const SideInflowS
         }
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -4190,7 +4163,7 @@ ChunkWallCut optimize_mesh(const Param &param, Variables &var, const SideInflowS
     MMGOutput mmg_out;
     mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
 #ifndef THREED
-    // Use the same fold test as check_mesh_tangle before retrying with lifted inputs.
+    // Use the same fold test as check_mesh_tangle() before retrying with lifted inputs.
     auto out_measure = [&](int e, double &m, double &tol) {
         const double *x = mmg_out.coord.data();
         const int *cn = &mmg_out.conn[3*e];
@@ -4601,13 +4574,12 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
             bool oppB = (d1 >  tolB && d2 < -tolB) || (d1 < -tolB && d2 >  tolB);
             bool oppA = (d3 >  tolA && d4 < -tolA) || (d3 < -tolA && d4 >  tolA);
             if (oppA && oppB) {
-                std::cerr << "Error: tangled mesh (" << when << "): boundary segments #" << s
-                          << " [flag " << segflag[s][0] << "] (" << p1[0] << "," << p1[1] << ")-("
-                          << p2[0] << "," << p2[1] << ") and #" << t << " [flag " << segflag[t][0]
-                          << "] (" << p3[0] << "," << p3[1] << ")-(" << p4[0] << "," << p4[1]
-                          << ") cross.\n       The free surface has self-collapsed (self-intersecting "
-                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.\n";
-                die(EXIT_MESH_QUALITY);
+                die_error(EXIT_MESH_QUALITY, "tangled mesh (", when, "): boundary segments #", s,
+                          " [flag ", segflag[s][0], "] (", p1[0], ",", p1[1], ")-(", p2[0], ",",
+                          p2[1], ") and #", t, " [flag ", segflag[t][0], "] (", p3[0], ",", p3[1],
+                          ")-(", p4[0], ",", p4[1],
+                          ") cross.\n       The free surface has self-collapsed (self-intersecting "
+                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.");
             }
         }
     }
@@ -5804,8 +5776,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                            old.segment, old.segflag);
 #endif
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }
 
         // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
@@ -5993,8 +5965,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     var.last_remesh_time = var.time;
 
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
-    delete var.plstrain_remesh;
-    var.plstrain_remesh = new double_vec(*var.plstrain);
+    renew(var.plstrain_remesh, *var.plstrain);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 

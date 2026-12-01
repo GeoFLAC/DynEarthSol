@@ -34,8 +34,17 @@ For a release, the full auto-generated list of merged pull requests is in its
   component of the side's frame (outward normal, then two tangents): `v` holds
   the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
   value per letter in `vbc_val_*`, for example `vbc_x0 = vff` and
-  `vbc_val_x0 = [1e-9, 0, 0]`. The integer codes still work, and the log lists
-  each side's resulting conditions at startup ([#146]).
+  `vbc_val_x0 = [1e-9, 0, 0]`. A free normal carries the side's support: the
+  lithostatic pressure beyond a side wall, the Winkler foundation on z0 and
+  water loading on z1, which then need `f` for the normal. A normal traction is
+  the whole normal traction, without the support, so `t` with 0 is a
+  traction-free side under gravity. A traction is per unit of the facet's
+  actual area: on a facet tilted by θ it gives 1/cos θ times the vertical load
+  of `stress_bc_z1 = 3`, which is per unit of map area. In 2D a held x0 normal
+  in letters tapers over the bottom shear zone whatever the other component,
+  where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
+  `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
+  lists each side's resulting conditions at startup ([#146]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -160,7 +169,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   first step; a node where the change has no effect, such as a side wall's
   normal value at its edge with an `n` boundary, keeps its velocity.
   Checkpoints record the velocity conditions in force at their time, tractions
-  aside; older ones apply them everywhere, as before ([#146]).
+  aside, with a layout version; older ones, and ones with another layout, apply
+  them everywhere, as before ([#146]).
+- A restart keeps the normals of the oblique (`n`) boundaries in the starting
+  mesh, as the run itself does; checkpoints now carry them. It recomputed them
+  from the mesh it restarted from, so a restart from a new checkpoint differs
+  from one before wherever an `n` boundary has rotated since the start, and
+  one that has bent, as code 1 can at its corners, no longer stops the restart
+  with "boundary 6 is curved". Older checkpoints restart as before ([#146]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
   inputs. `--help` no longer lists `surface_process_option = 2`, which was never
@@ -358,10 +374,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   (`surface_process_option` 1 and 102), so a high surface diffusivity no
   longer makes the top blow up; at the default diffusivity the bound is far
   above the usual time step.
-- A restart no longer stops with "boundary 6 is curved" when an oblique (`n`)
-  boundary has bent since the start, as code 1 can at its corners: checkpoints
-  carry the boundary normals of the starting mesh, and the restart keeps them.
-  Older checkpoints restart as before ([#146]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
@@ -395,6 +407,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   the default convergence threshold has the same rounding floor as
   `PT_use_running_scale`, and that floor now ignores boundary tractions
   ([#140](https://github.com/GeoFLAC/DynEarthSol/issues/140)).
+- The 3×3 eigensolver retains very small shear stresses in its reduction.
+  Mohr–Coulomb models can advance when these stresses previously produced
+  nonfinite principal stresses and exit 54.
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,

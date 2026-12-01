@@ -33,9 +33,8 @@ bool world_spherical = false;
 // GWB reports a bad world file or query by throwing; turn that into a config error.
 [[noreturn]] void gwb_failed(const Param &param, const char *what)
 {
-    std::cerr << "Error: Geodynamic World Builder, world '" << param.ic.gwb_filename
-              << "': " << what << '\n';
-    die(EXIT_CONFIG_VALUE);
+    die_error(EXIT_CONFIG_VALUE, "Geodynamic World Builder, world '", param.ic.gwb_filename, "': ",
+              what);
 }
 
 // GWB's tag property is the index of a feature's tag in the list of distinct tags, in feature
@@ -184,18 +183,22 @@ void gwb_build(const Param &param)
     if (param.ic.weakzone_option != 936) return;
     read_world_file(param);
     if (fault_tags.empty()) {
-        std::cerr << "Error: ic.weakzone_option 936 needs a fault feature in the Geodynamic World "
-                     "Builder world '" << param.ic.gwb_filename << "'; it has none.\n";
-        die(EXIT_CONFIG_DATA);
+        die_error(EXIT_CONFIG_DATA,
+                  "ic.weakzone_option 936 needs a fault feature in the Geodynamic World "
+                     "Builder world '",
+                  param.ic.gwb_filename, "'; it has none.");
     }
     // GWB finds a fault's plane by its name, the first feature of that name.
     if (param.ic.gwb_fault_is_gaussian)
         for (std::size_t i = 0; i < fault_names.size(); ++i)
             if (std::count(fault_names.begin(), fault_names.end(), fault_names[i]) > 1) {
-                std::cerr << "Error: ic.gwb_fault_is_gaussian needs the faults of the Geodynamic "
-                             "World Builder world '" << param.ic.gwb_filename << "' to have distinct "
-                             "names; '" << fault_names[i] << "' is used more than once.\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA,
+                          "ic.gwb_fault_is_gaussian needs the faults of the Geodynamic "
+                             "World Builder world '",
+                          param.ic.gwb_filename,
+                          "' to have distinct "
+                             "names; '",
+                          fault_names[i], "' is used more than once.");
             }
 }
 

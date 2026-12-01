@@ -174,11 +174,6 @@ void init(const Param& param, Variables& var)
     // The RSF state variable is initialized below; skip its bound for this
     // bootstrap call. main() recomputes dt after state initialization.
     var.dt = compute_dt(param, var, false);
-    // compute_mass runs at the END of init(): it reads rho(e), a function of var.temperature
-    // and elemmarkers, which the initial_* calls below are the first to write.
-
-
-
 
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
@@ -202,11 +197,10 @@ void init(const Param& param, Variables& var)
     for (int e=0; e<var.nelem; ++e)
         (*var.viscosity)[e] = var.mat->visc(e);
 
-    // Must run after the initial_* block and refresh_elem_cache(): rho(e) reads var.temperature
-    // and elemmarkers, which those calls are the first to write -- before them tmass was built at
-    // T = 0 K, too large by rho0*(1 + 273*alpha)/rho(e) (5.4 % on hot silicate). On a static mesh
-    // the time loop gates update_mesh and remesh on has_moving_mesh, so only its rate-and-state
-    // branch and its rebuild after phase changes rebuild the masses; isostasy_adjustment() calls
+    // Assemble mass after initial_temperature() and refresh_elem_cache().
+    // rho(e) reads the initialized nodal temperatures and marker counts; run
+    // earlier, tmass would be built at T = 0 K.
+    // Initial isostasy can rebuild mass on a fixed mesh because it calls
     // update_mesh() ungated before the loop.
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
@@ -244,7 +238,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     std::snprintf(filename, 255, "%s.info", param.sim.restarting_from_modelname.c_str());
     bool got_meta = false;
     std::FILE *f = std::fopen(filename, "r");
-    if (f != NULL) {
+    if (f != nullptr) {
         int frame, steps, nnode, nelem, nseg;
         while (1) {
             int n = std::fscanf(f, "%d %d %*f %*f %*f %d %d %d\n",
@@ -277,9 +271,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin_save.read_scalar(var.nelem, "nelem");
             bin_save.read_scalar(var.nseg, "nseg");
         } else {
-            std::cerr << "Error: cannot read frame metadata from " << filename
-                      << " and " << filename_save << " has none embedded.\n";
-            die(EXIT_IO_RESTART);
+            die_error(EXIT_IO_RESTART, "cannot read frame metadata from ", filename, " and ",
+                      filename_save, " has none embedded.");
         }
     }
 
@@ -676,10 +669,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // of an n boundary once more, since its edge map is not a projection, so the restart
     // applies its own only at the nodes where they give that velocity another value than the
     // checkpoint's do; the first step then moves the mesh with them and strains it.
-    // Checkpoints without that record apply them everywhere. PT checkpoints carry the
-    // accepted velocity.
+    // Checkpoints without that record, or with another layout of it (vbc_controls_version),
+    // apply them everywhere. PT checkpoints carry the accepted velocity.
     if (!param.control.has_PT) {
-        if (bin_chkpt.has_array("boundary condition control count")) {
+        int version = 0;
+        if (bin_chkpt.has_array("boundary condition controls version"))
+            bin_chkpt.read_scalar(version, "boundary condition controls version");
+        if (version == vbc_controls_version) {
             int count = 0;
             bin_chkpt.read_scalar(count, "boundary condition control count");
             double_vec saved(count);

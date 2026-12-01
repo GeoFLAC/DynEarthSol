@@ -698,9 +698,9 @@ static void declare_parameters(opt::Registry &cfg,
          "bc.mantle_temperature? Off: no heat flows through it, but mesh.remeshing_option 1 and "
          "13, which rebuild the bottom, set its nodes to the initial field's highest temperature.")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
-         "Using Winkler foundation for the bottom boundary? It frees the velocity of z0: an integer "
-         "code becomes 0, and in letters v becomes f (a traction t stays). With mesh.geometry_option "
-         "1 it is off unless set, and acts along the radius.")
+         "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
+         "code becomes 0, and letters must give the normal as f. With mesh.geometry_option 1 it is "
+         "off unless set, and acts along the radius.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
@@ -711,8 +711,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Elastic constant for elastic foundation.")
 
         ("bc.has_water_loading", opt::value<bool>(&p.bc.has_water_loading)->default_value(true),
-         "Applying water loading for top boundary that is below sea level? It frees the velocity of "
-         "z1: an integer code becomes 0, and in letters v becomes f (a traction t stays).")
+         "Applying water loading for top boundary that is below sea level? It carries a free z1 "
+         "normal: an integer code becomes 0, and letters must give the normal as f.")
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
@@ -785,9 +785,11 @@ static void declare_parameters(opt::Registry &cfg,
          "t_h = up x n (+x on the top and bottom) and t_v = n x t_h; here (-x, -y, +z), in 2D (-x, +z). "
          "'v' holds the component at its value in bc.vbc_val_x0, then a list such as '[1e-9, 0, 0]' "
          "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
-         "the frame axis, outward and tension positive, times the facet area); 'f' leaves it free. A "
-         "normal that is not held keeps the lithostatic support (z0: with the Winkler foundation; z1: "
-         "with water loading), and a traction adds to it. On a side wall, only a held normal value "
+         "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
+         "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
+         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
+         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
+         "is the whole normal traction, without the support. On a side wall, only a held normal value "
          "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
          "over the bottom shear zone. With letters, "
          "bc.stress_bc_* is refused; give a traction as t.")
@@ -1107,7 +1109,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.excess_pore_pressure", opt::value<double>(&p.ic.excess_pore_pressure)->default_value(0.0),
          "Initial excess_pore_pressure except for boundary.\n")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
-         "Conducting PT loop to get initial stress field from inital guess")
+         "With control.has_PT, solve for an initial stress in equilibrium before the first step. "
+         "Boundary tractions (stress_bc_* and t) are left out of that solve and apply from the first "
+         "step.")
         ("ic.initial_stress_option", opt::value<int>(&p.ic.initial_stress_option)->default_value(0),
          "How to initialize stress?\n"
          "0: lithostatic stress and strain from gravity; zero stress when gravity = 0.\n"
@@ -1436,13 +1440,10 @@ static void get_numbers(const opt::Registry &vm, const char *name,
                         bool one_for_all=false)
 {
     if ( ! vm.count(name) ) {
-        std::cerr << "Error: " << name << " is not provided.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " is not provided.");
     }
     if (len < 0) {
-        std::cerr << "Error: " << name << " cannot list " << len << " numbers ("
-                  << len_name << ").\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " cannot list ", len, " numbers (", len_name, ").");
     }
 
     std::string str = vm.str(name);
@@ -1456,11 +1457,10 @@ static void get_numbers(const opt::Registry &vm, const char *name,
     }
 
     if (err) {
-        std::cerr << "Error: " << name << " must list " << len
-                  << (len == 1 ? " number (" : " numbers (") << len_name << ")"
-                  << (one_for_all && len != 1 ? " or 1 for all" : "")
-                  << " as '[d0, d1, ...]', got '" << str << "'.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " must list ", len,
+                  (len == 1 ? " number (" : " numbers ("), len_name, ")",
+                  (one_for_all && len != 1 ? " or 1 for all" : ""), " as '[d0, d1, ...]', got '",
+                  str, "'.");
     }
 }
 
@@ -1478,17 +1478,15 @@ static void check_stress_bcs(const Param &p)
         const std::string key = std::string("bc.stress_bc_") + side_name[i];
 #ifndef THREED
         if (i == iboundy0 || i == iboundy1) {
-            std::cerr << "Error: " << key << " = " << code << ": 2D has no y walls.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, ": 2D has no y walls.");
         }
         const int axis = (code == 1) ? 0 : (code == 3) ? 1 : -1;
 #else
         const int axis = (code >= 1 && code <= 3) ? code - 1 : -1;
 #endif
         if (axis < 0) {
-            std::cerr << "Error: " << key << " = " << code << " is not "
-                      << (NDIMS == 3 ? "1 (x), 2 (y) or 3 (z)" : "1 (x) or 3 (z)") << ".\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, " is not ",
+                      (NDIMS == 3 ? "1 (x), 2 (y) or 3 (z)" : "1 (x) or 3 (z)"), ".");
         }
     }
 }
@@ -1542,13 +1540,11 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
         const long code = std::strtol(text.c_str(), &end, 10);
         if (!text.empty() && *end == '\0') {
             if (code < std::numeric_limits<int>::min() || code > std::numeric_limits<int>::max()) {
-                std::cerr << "Error: " << key << " = " << text << " is out of range.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, " is out of range.");
             }
             if (read_numbers(list, numbers, 1)) {
-                std::cerr << "Error: " << value_key << " takes one number with an integer "
-                          << key << ", got '" << list << "'.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, value_key, " takes one number with an integer ", key,
+                          ", got '", list, "'.");
             }
             bc.*side_vbc_code[i] = static_cast<int>(code);
             bc.*side_vbc_value[i] = numbers[0];
@@ -1562,32 +1558,27 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
         bc.*side_vbc_value[i] = 0;
 
         if (text.size() != NDIMS || text.find_first_not_of("vft") != std::string::npos) {
-            std::cerr << "Error: " << key << " must be an integer code or " << NDIMS
-                      << " letters from v (velocity), t (traction) and f (free), one per component "
-                         "of the side's frame, got '" << text << "'.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " must be an integer code or ", NDIMS,
+                      " letters from v (velocity), t (traction) and f (free), one per component "
+                      "of the side's frame, got '", text, "'.");
         }
 #ifndef THREED
         if (i == iboundy0 || i == iboundy1) {
-            std::cerr << "Error: " << key << " = " << text << ": 2D has no y walls.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": 2D has no y walls.");
         }
 #endif
         if (read_numbers(list, numbers, NDIMS)) {
-            std::cerr << "Error: " << value_key << " must list " << NDIMS << " numbers, one per "
-                      << "letter of " << key << " = " << text << ", got '" << list << "'.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, value_key, " must list ", NDIMS, " numbers, one per letter of ",
+                      key, " = ", text, ", got '", list, "'.");
         }
         for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = numbers[d];
         if (i < 4 && bc.*side_vbc_lateral[i] != 0) {
-            std::cerr << "Error: bc.vbc_val_" << side_name[i] << "_l is for the integer codes; with "
-                      << key << " = " << text << ", give the tangential values in " << value_key << ".\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_val_", side_name[i], "_l is for the integer codes; with ",
+                      key, " = ", text, ", give the tangential values in ", value_key, ".");
         }
         if (i < nbdrytypes_hydro && bc.*side_stress_code[i] != 0) {
-            std::cerr << "Error: bc.stress_bc_" << side_name[i] << " is for the integer codes; with "
-                      << key << " = " << text << ", give a traction as t.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "bc.stress_bc_", side_name[i], " is for the integer codes; with ",
+                      key, " = ", text, ", give a traction as t.");
         }
         if (i >= iboundn0) {
             // An n boundary holds the velocity of its normal, of every component with the
@@ -1599,10 +1590,8 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
             bool zero_tangents = true;
             for (int d=1; d<NDIMS; ++d) zero_tangents = zero_tangents && numbers[d] == 0;
             if (!(held == normal || held == none || (held == all && zero_tangents))) {
-                std::cerr << "Error: " << key << " = " << text << ": an n boundary holds the "
-                          << "velocity of its normal only, of every component with tangential "
-                          << "values 0, or of none.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": an n boundary holds the velocity of "
+                          "its normal only, of every component with tangential values 0, or of none.");
             }
         }
     }
@@ -1628,10 +1617,9 @@ static void check_mpi_support(const Param& p)
     };
     for (const Checked& option : options) {
         if (option.value < option.first || option.value > option.last) {
-            std::cerr << "Error: " << option.name << " = " << option.value
-                      << " has not been checked with MPI; this build accepts "
-                      << option.first << " to " << option.last << ".\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, option.name, " = ", option.value,
+                      " has not been checked with MPI; this build accepts ", option.first, " to ",
+                      option.last, ".");
         }
     }
 }
@@ -1662,9 +1650,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     // The viscosity limits are the two ends of a clamp; the test also stops a NaN.
     if ( ! (p.mat.visc_min <= p.mat.visc_max) ) {
-        std::cerr << "Error: mat.min_viscosity (" << p.mat.visc_min
-                  << ") must not be above mat.max_viscosity (" << p.mat.visc_max << ").\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mat.min_viscosity (", p.mat.visc_min,
+                  ") must not be above mat.max_viscosity (", p.mat.visc_max, ").");
     }
 
     if ( ! (vm.count("sim.output_step_interval") || vm.count("sim.output_time_interval_in_yr")) ) {
@@ -1747,9 +1734,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zonex");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zonex,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zonex,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zonex.first = tmp[0];
         p.mesh.refined_zonex.second = tmp[1];
@@ -1757,9 +1743,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zoney");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zoney,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zoney,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zoney.first = tmp[0];
         p.mesh.refined_zoney.second = tmp[1];
@@ -1767,9 +1752,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zonez");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zonez,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zonez,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zonez.first = tmp[0];
         p.mesh.refined_zonez.second = tmp[1];
@@ -1781,9 +1765,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     if (p.mesh.mmg_metric_refine_coeff < 0) {
         // 1 + coeff*plstrain divides the target volume: it must stay positive.
-        std::cerr << "Error: mesh.mmg_metric_refine_coeff must be non-negative "
-                     "(0 disables plastic-strain refinement).\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE,
+                  "mesh.mmg_metric_refine_coeff must be non-negative "
+                     "(0 disables plastic-strain refinement).");
     }
 
     // ratio < 1 puts MMG's floor below the trigger: a just-remeshed element re-triggers at once.
@@ -1808,8 +1792,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     if (p.mesh.mmg_remesh_defensive_quality_ratio < 1.0) {
         // ratio < 1 can leave a below-trigger element frozen, re-triggering at every remesh.
-        std::cerr << "Error: mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE,
+                  "mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).");
     }
 
     // Quality <= 1, so near a product of 1 R1 frees almost every element at every remesh.
@@ -1825,8 +1809,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     if (p.mesh.mmg_remesh_size_recovery_ratio != 0.0 && p.mesh.mmg_remesh_size_recovery_ratio <= 1.0) {
         // ratio <= 1 frees elements on the gradation envelope itself, at every remesh.
-        std::cerr << "Error: mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.");
     }
 
     if (p.mesh.remesh_deborah_min <= 0 ||
@@ -1962,29 +1945,33 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     {
         read_side_bcs(vm, p);
         BC &bc = p.bc;
-        // The support frees the side's velocity components. Applied tractions add to the load.
-        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support) {
+        // The support carries a free normal. An integer code becomes 0, which frees every
+        // component; letters must give the normal as f, and keep their tangents.
+        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support,
+                                                 const char *key) {
             if (!enabled) return;
             if (p.control.gravity == 0) {
                 enabled = false;
                 std::cerr << "Warning: no gravity, " << support << " is turned off.\n";
                 return;
             }
-            std::string &text = bc.vbc_text[i];
-            if (text.empty()) {
-                int &code = bc.*side_vbc_code[i];
-                if (code == 0) return;
-                code = 0;
+            const std::string &text = bc.vbc_text[i];
+            if (!text.empty()) {
+                if (text[0] != 'f')
+                    die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", text, ": ", support,
+                              " (", key, ", on by default) carries the ", side_name[i],
+                              " normal; give it as f, or set ", key, " = no.");
+                return;
             }
-            else {
-                if (text.find('v') == std::string::npos) return;
-                std::replace(text.begin(), text.end(), 'v', 'f');
-            }
+            int &code = bc.*side_vbc_code[i];
+            if (code == 0) return;
+            code = 0;
             std::cerr << "Warning: " << support << " is turned on, setting bc.vbc_"
-                      << side_name[i] << " to " << (text.empty() ? "0" : text) << ".\n";
+                      << side_name[i] << " to 0.\n";
         };
-        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation");
-        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading");
+        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation",
+                                "bc.has_winkler_foundation");
+        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
 
         // A side-wall or z code that sets no component is refused: it left the side free
         // without the support code 0 gives.
@@ -1999,15 +1986,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             sets_something = sets_something && code != 5 && code != 7;
 #endif
             if (sets_something) continue;
-            std::cerr << "Error: bc.vbc_" << side_name[i] << " = " << code << " sets no velocity "
-                      << "component. Use 0 for a free side with lithostatic support, another code "
-#ifdef THREED
-                      << "from 1 to 7, "
-#else
-                      << "from 1, 2, 3, 4 and 6, "
-#endif
-                      << "or one letter per component; 11 and 13 are for the n boundaries.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", code, " sets no velocity "
+                      "component. Use 0 for a free side with lithostatic support, another code ",
+                      (NDIMS == 3 ? "from 1 to 7" : "from 1, 2, 3, 4 and 6"),
+                      ", or one letter per component; 11 and 13 are for the n boundaries.");
         }
         if (bc.vbc_z0 < 0 || bc.vbc_z1 < 0) {
             die(EXIT_CONFIG_VALUE, "bc.vbc_z0 and bc.vbc_z1 cannot be negative.");
@@ -2045,9 +2027,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {
-            std::cerr << "Error: control.ref_pressure_option must be 0, 1, or 2 (got "
-                      << p.control.ref_pressure_option << ").\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "control.ref_pressure_option must be 0, 1, or 2 (got ",
+                      p.control.ref_pressure_option, ").");
         }
         if (p.control.iterative_return_mapping_option != 0 &&
             p.control.iterative_return_mapping_option != 1) {
@@ -2101,9 +2082,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             get_numbers(vm, "ic.mattype_layer_depths", p.ic.mattype_layer_depths, p.ic.num_mattype_layers-1, "ic.num_mattype_layers - 1");
             // mattype_layer_depths must be already sorted
             if (! std::is_sorted(p.ic.mattype_layer_depths.begin(), p.ic.mattype_layer_depths.end())) {
-                std::cerr << "Error: the content of ic.mattype_layer_depths is not ordered from"
-                    " small to big values.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE,
+                          "the content of ic.mattype_layer_depths is not ordered from"
+                    " small to big values.");
             }
         }
 
@@ -2180,8 +2161,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                  str == std::string("elasto-visco-plastic-rsf"))
             p.mat.rheol_type = MatProps::rh_evp_rsf;
         else {
-            std::cerr << "Error: unknown rheology: '" << str << "'\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown rheology: '", str, "'");
         }
 
         if ((p.mat.rheol_type & MatProps::rh_rsf) && !p.control.use_global_velocity_scaling) {
@@ -2320,10 +2300,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         };
         for (const auto& m : mattypes) {
             if (m.second < 0 || m.second >= p.mat.nmat) {
-                std::cerr << "Error: mat." << m.first << " (" << m.second
-                          << ") must be within [0, mat.num_materials-1] = [0, "
-                          << p.mat.nmat - 1 << "].\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, "mat.", m.first, " (", m.second,
+                          ") must be within [0, mat.num_materials-1] = [0, ", p.mat.nmat - 1, "].");
             }
         }
         // Each layer's mattype is counted into the per-material marker arrays, like the base ones above.
@@ -2331,10 +2309,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (std::size_t i = 0; i < p.ic.layer_mattypes.size(); ++i) {
                 const int mt = p.ic.layer_mattypes[i];
                 if (mt < 0 || mt >= p.mat.nmat) {
-                    std::cerr << "Error: ic.layer_mattypes[" << i << "] (" << mt
-                              << ") must be within [0, mat.num_materials-1] = [0, "
-                              << p.mat.nmat - 1 << "].\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE, "ic.layer_mattypes[", i, "] (", mt,
+                              ") must be within [0, mat.num_materials-1] = [0, ", p.mat.nmat - 1,
+                              "].");
                 }
             }
         }
@@ -2359,8 +2336,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "ic.temperature_option, ic.mattype_option or ic.weakzone_option "
                     "936 needs ic.gwb_filename.");
             if (! std::ifstream(p.ic.gwb_filename)) {
-                std::cerr << "Error: cannot open ic.gwb_filename '" << p.ic.gwb_filename << "'.\n";
-                die(EXIT_IO_OPEN);
+                die_error(EXIT_IO_OPEN, "cannot open ic.gwb_filename '", p.ic.gwb_filename, "'.");
             }
         }
         if (p.ic.weakzone_option == 936 && p.ic.gwb_fault_is_gaussian && p.ic.weakzone_standard_deviation <= 0)
@@ -2437,8 +2413,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         };
         for (const auto& t : period_times) {
             if (! std::is_sorted(t.second->begin(), t.second->end())) {
-                std::cerr << "Error: bc." << t.first << " must be non-decreasing.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, "bc.", t.first, " must be non-decreasing.");
             }
         }
 
@@ -2552,15 +2527,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (int m = 0; m < p.mat.nmat; ++m) {
                 if (!std::isfinite(p.mat.characteristic_velocity[m]) ||
                     p.mat.characteristic_velocity[m] <= 0.0) {
-                    std::cerr << "Error: mat.characteristic_velocity must be > 0 for RSF materials "
-                              << "(material index " << m << ").\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE,
+                              "mat.characteristic_velocity must be > 0 for RSF materials ",
+                              "(material index ", m, ").");
                 }
                 if (!std::isfinite(p.mat.characteristic_distance[m]) ||
                     p.mat.characteristic_distance[m] <= 0.0) {
-                    std::cerr << "Error: mat.characteristic_distance must be > 0 for RSF materials "
-                              << "(material index " << m << ").\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE,
+                              "mat.characteristic_distance must be > 0 for RSF materials ",
+                              "(material index ", m, ").");
                 }
             }
         }

@@ -65,8 +65,8 @@ bool radial_normal(const Param &param, int i)
            normal_only(param.bc.side[i]);
 }
 
-// Whether a side carries the support: where its normal is free, on z0 only with the Winkler
-// foundation and on z1 only with water loading.
+// Whether a side carries the support: where its normal is free ('f'), on z0 only with the
+// Winkler foundation and on z1 only with water loading.
 bool supported(const BC &bc, int i, bool free_normal)
 {
     return (i == iboundz0) ? free_normal && bc.has_winkler_foundation
@@ -123,23 +123,24 @@ void convert_bc_codes(Param &p)
 
         const std::string &text = bc.vbc_text[i];
         if (!text.empty()) {
-            // Given by components: the values are already in the side's frame. A normal not
-            // held carries the support; only a held normal value follows the period table, and
-            // in 2D the depth profile and the bottom shear zone of x0 (of n0 in a sector).
+            // Given by components: the values are already in the side's frame. A free normal
+            // carries the support; a normal traction is the whole normal load, without it. Only
+            // a held normal value follows the period table, and in 2D the depth profile and the
+            // bottom shear zone of x0 (of n0 in a sector).
             for (int d=0; d<NDIMS; ++d) {
                 if (text[d] == 'f') continue;
                 s.type[d] = text[d];
                 s.value[d] = bc.vbc_component_values[i][d];
                 if (text[d] == 'v') s.max_speed = std::max(s.max_speed, std::fabs(s.value[d]));
             }
-            const bool free_normal = (text[0] != 'v');
-            s.support = supported(bc, i, free_normal);
+            const bool held_normal = (text[0] == 'v');
+            s.support = supported(bc, i, text[0] == 'f');
             if (i < iboundz0) {
-                s.normal_follows_period = !free_normal;
-                s.taper = (NDIMS == 2 && i == iboundx0 && !free_normal);
+                s.normal_follows_period = held_normal;
+                s.taper = (NDIMS == 2 && i == iboundx0 && held_normal);
             }
             if (i == iboundn0)
-                s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && !free_normal);
+                s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && held_normal);
             continue;
         }
 
@@ -1497,23 +1498,22 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
                 double p;
                 if (i==iboundz0 && param.bc.has_winkler_foundation) {
-                    double rho_effective = var.mat->rho(e);  // Base density of the solid material
+                    double rho_effective = var.mat->rho(e);
 
-                    // If hydraulic diffusion is active, modify the density to account for porosity and fluid content
+                    // Use the density of the saturated mixture in the hydraulic branch.
                     if (param.control.has_hydraulic_diffusion) {
                         rho_effective = (var.mat->rho(e) * (1 - var.mat->phi(e)) + 1000.0 * var.mat->phi(e));
                         // 1000.0 is the fluid density (e.g., water, in kg/m³)
                         // Winkler foundation for the bottom boundary with adjusted effective density
                         p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *  // Effective density with hydraulic diffusion
-                            param.control.gravity * (zcenter + param.mesh.zlength);  // Adjust for depth from base
+                            (rho_effective + param.bc.winkler_delta_rho) *
+                            param.control.gravity * (zcenter + param.mesh.zlength);
                     }
                     else
                     {
-                        // Winkler foundation for the bottom boundary with adjusted effective density
                         p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *  // Effective density with hydraulic diffusion
-                            param.control.gravity * (zcenter + param.mesh.zlength);  // Adjust for depth from base
+                            (rho_effective + param.bc.winkler_delta_rho) *
+                            param.control.gravity * (zcenter + param.mesh.zlength);
                     }
                 }
                 else if (i==iboundz1 && param.bc.has_water_loading) {
@@ -1525,14 +1525,10 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                     }
                 }
                 else {
-                    // sidewalls: lithostatic support pressure (Archimedes) from the exterior column.
-                    // Floor at zero: for a wall facet ABOVE the datum (zcenter > 0, wall-edge
-                    // topography) ref_pressure_option 0/4 extrapolate linearly NEGATIVE, which would
-                    // flip the traction into an unphysical OUTWARD suction that actively pulls the
-                    // topographic strip out of the domain. The true exterior there is air/vacuum
-                    // (zero traction), so clamp. Options 1/2/3 already return 0 above the datum, so
-                    // this only changes options 0/4; below the datum (the usual case) p > 0 and the
-                    // clamp is inert -> normal runs are bit-identical.
+                    // Floor exterior lithostatic pressure at zero so extrapolation
+                    // above the datum cannot pull the wall outward: the exterior there is
+                    // air, with zero traction. Only ref_pressure_option 0 goes negative
+                    // above the datum; the PREM options return 0 there.
                     p = ref_pressure(param, zcenter);
                     if (p < 0.0) p = 0.0;
                 }

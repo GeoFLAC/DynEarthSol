@@ -182,8 +182,8 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
         std::printf("      [mmg] kept the metric at %d node(s) on a required edge (keep_metric); "
                     "MMG's required-edge size at the others.\n", n_kept);
 
-    MMG5_pMesh mmgMesh = NULL;
-    MMG5_pSol  mmgSol  = NULL;
+    MMG5_pMesh mmgMesh = nullptr;
+    MMG5_pSol  mmgSol  = nullptr;
 
 #ifdef THREED
     // 2D only: MMG3D drops an interior triangle between tetrahedra of equal reference, so a
@@ -211,8 +211,8 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
                 ridges.emplace_back(e.first, e.second);
     }
     MMG_OK(MMG3D_Set_meshSize(mmgMesh, in.nnode, in.nelem, 0, nseg_in, 0, ridges.size()));
-    MMG_OK(MMG3D_Set_vertices(mmgMesh, const_cast<double*>(in.coord), NULL));
-    MMG_OK(MMG3D_Set_tetrahedra(mmgMesh, conn1.data(), NULL));
+    MMG_OK(MMG3D_Set_vertices(mmgMesh, const_cast<double*>(in.coord), nullptr));
+    MMG_OK(MMG3D_Set_tetrahedra(mmgMesh, conn1.data(), nullptr));
     MMG_OK(MMG3D_Set_triangles(mmgMesh, seg1.data(), segref.data()));
     if (in.required_boundary)
         for (int s=0; s<nseg_in; ++s)
@@ -267,7 +267,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     }
 
     int na;
-    MMG_OK(MMG3D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, NULL, &out.nseg, NULL, &na));
+    MMG_OK(MMG3D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, nullptr, &out.nseg, nullptr, &na));
     out.coord.resize((std::size_t)out.nnode * NDIMS);
     out.conn.resize((std::size_t)out.nelem * NODES_PER_ELEM);
     out.seg.resize((std::size_t)out.nseg * NODES_PER_FACET);
@@ -275,15 +275,15 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
 
     for (int i = 0; i < out.nnode; ++i)
         MMG_OK(MMG3D_Get_vertex(mmgMesh, &out.coord[i*NDIMS+0], &out.coord[i*NDIMS+1],
-                                &out.coord[i*NDIMS+2], NULL, NULL, NULL));
+                                &out.coord[i*NDIMS+2], nullptr, nullptr, nullptr));
     for (int i = 0; i < out.nelem; ++i) {
         int *c = &out.conn[(std::size_t)i*NODES_PER_ELEM];
-        MMG_OK(MMG3D_Get_tetrahedron(mmgMesh, &c[0], &c[1], &c[2], &c[3], NULL, NULL));
+        MMG_OK(MMG3D_Get_tetrahedron(mmgMesh, &c[0], &c[1], &c[2], &c[3], nullptr, nullptr));
         for (int j = 0; j < NODES_PER_ELEM; ++j) c[j] -= 1;
     }
     for (int i = 0; i < out.nseg; ++i) {
         int *s = &out.seg[(std::size_t)i*NODES_PER_FACET];
-        MMG_OK(MMG3D_Get_triangle(mmgMesh, &s[0], &s[1], &s[2], &out.segflag[i], NULL));
+        MMG_OK(MMG3D_Get_triangle(mmgMesh, &s[0], &s[1], &s[2], &out.segflag[i], nullptr));
         for (int j = 0; j < NODES_PER_FACET; ++j) s[j] -= 1;
     }
     // MMG's ref=0 echoes of required-element facets (dedup_facets, drop_unflagged_facets)
@@ -309,10 +309,10 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     const int nseg_all = nseg_in + n_iface;
 
     MMG_OK(MMG2D_Set_meshSize(mmgMesh, in.nnode, in.nelem, 0, nseg_all));
-    MMG_OK(MMG2D_Set_vertices(mmgMesh, const_cast<double*>(in.coord), NULL));
+    MMG_OK(MMG2D_Set_vertices(mmgMesh, const_cast<double*>(in.coord), nullptr));
     std::vector<int> eref;   // mutable copy: MMG's setters take non-const int*
     if (in.elem_ref) eref.assign(in.elem_ref, in.elem_ref + in.nelem);
-    MMG_OK(MMG2D_Set_triangles(mmgMesh, conn1.data(), in.elem_ref ? eref.data() : NULL));
+    MMG_OK(MMG2D_Set_triangles(mmgMesh, conn1.data(), in.elem_ref ? eref.data() : nullptr));
     MMG_OK(MMG2D_Set_edges(mmgMesh, seg1.data(), segref.data()));
     for (int k = 0; k < n_iface; ++k)   // 1-based; interface edges are the last n_iface entries
         MMG_OK(MMG2D_Set_requiredEdge(mmgMesh, nseg_in + k + 1));
@@ -356,7 +356,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
         if (!in.tolerate_low_failure) die(EXIT_MESH_MMG);
     }
 
-    MMG_OK(MMG2D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, NULL, &out.nseg));
+    MMG_OK(MMG2D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, nullptr, &out.nseg));
     out.coord.resize((std::size_t)out.nnode * NDIMS);
     out.conn.resize((std::size_t)out.nelem * NODES_PER_ELEM);
     out.seg.resize((std::size_t)out.nseg * NODES_PER_FACET);
@@ -364,17 +364,17 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
 
     for (int i = 0; i < out.nnode; ++i)
         MMG_OK(MMG2D_Get_vertex(mmgMesh, &out.coord[i*NDIMS+0], &out.coord[i*NDIMS+1],
-                                NULL, NULL, NULL));
+                                nullptr, nullptr, nullptr));
     out.elem_ref.assign(in.elem_ref ? out.nelem : 0, 0);
     for (int i = 0; i < out.nelem; ++i) {
         int *c = &out.conn[(std::size_t)i*NODES_PER_ELEM];
         MMG_OK(MMG2D_Get_triangle(mmgMesh, &c[0], &c[1], &c[2],
-                                  in.elem_ref ? &out.elem_ref[i] : NULL, NULL));
+                                  in.elem_ref ? &out.elem_ref[i] : nullptr, nullptr));
         for (int j = 0; j < NODES_PER_ELEM; ++j) c[j] -= 1;
     }
     for (int i = 0; i < out.nseg; ++i) {
         int *s = &out.seg[(std::size_t)i*NODES_PER_FACET];
-        MMG_OK(MMG2D_Get_edge(mmgMesh, &s[0], &s[1], &out.segflag[i], NULL, NULL));
+        MMG_OK(MMG2D_Get_edge(mmgMesh, &s[0], &s[1], &out.segflag[i], nullptr, nullptr));
         for (int j = 0; j < NODES_PER_FACET; ++j) s[j] -= 1;
     }
     if (n_iface) {   // drop the interface edges (internal constraints) from the boundary segments

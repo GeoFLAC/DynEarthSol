@@ -41,7 +41,7 @@ const int iboundn3 = 9;
 const int nbdrytypes = 10;
 const int nbdrytypes_hydro = 6;
 
-typedef unsigned int uint;
+using uint = unsigned int;
 const uint BOUNDX0 = 1 << iboundx0;  //    1, western (left in 2D)
 const uint BOUNDX1 = 1 << iboundx1;  //    2, eastern (right in 2D)
 const uint BOUNDY0 = 1 << iboundy0;  //    4, southern
