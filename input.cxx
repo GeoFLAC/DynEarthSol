@@ -785,7 +785,8 @@ static void declare_parameters(opt::Registry &cfg,
          "3.7e5x (test-cf-rockfreeze-pair-tiny) and ~1e20x (a softening shear zone that slips\n"
          "~65 m), both recovering. The default sits above them. Use output_time_interval_in_yr;\n"
          "with output_step_interval it may never trip. 0 = off; the first interval after a start\n"
-         "or restart is not checked.\n")
+         "or restart is not checked.\n"
+         "DEV(provisional, 2026-12-01): 1e25 rests on one run set (doc/dev/compaction-flow.md, dt-collapse-guard).\n")
 
         ("control.damping_option", opt::value<int>(&p.control.damping_option)->default_value(1),
          "How to damp the elastic wave?\n"
