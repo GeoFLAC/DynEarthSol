@@ -1730,6 +1730,7 @@ double compute_dt(const Param& param, Variables& var)
                 const double alpha = var.mat->alpha_biot(e);
                 modulus += alpha*alpha / inverse_biot;
             }
+            // Use the same CFL safety factor (1/5) as global_dt_min below.
             if (!param.control.is_quasi_static) {
                 const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));

@@ -65,9 +65,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   rates inject and negative rates extract. Point sources support signed
   rates or total amounts and exact partial-step schedules. Contributions at
   prescribed-pressure nodes enter the boundary reaction.
-- Explicit hydraulic transport supports independent face values and period
-  tables for prescribed pressure or flux, and a checkpointed fluid balance.
-  Large fixed timesteps use stable hydraulic substeps.
+- Explicit hydraulic transport supports independent face values
+  (`bc.hbc_val_*`) and period tables (`bc.num_hbc_period_*`,
+  `bc.hbc_period_*`) for prescribed pressure or flux, and a checkpointed
+  fluid balance. Large fixed timesteps use stable hydraulic substeps.
+  If too many substeps are needed, the run stops with exit 52.
+- `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
+  pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
+  sets the uniform pressure in Pa.
 
 - Vertical rate-controlled wells in `[fluid_source]` share one period table
   that scales every rate. Screens and point sources move with the
@@ -197,14 +202,18 @@ For a release, the full auto-generated list of merged pull requests is in its
   GVS, advance pressure before stress. With feedback enabled this uses the
   current strain increment and inverse Biot modulus. PT advances pressure
   after mechanics and uses fixed-stress storage. Disabling mechanical
-  feedback selects fixed-stress storage at either inertia setting.
+  feedback with `control.has_poroelastic_pressure_feedback = no` selects
+  fixed-stress storage at either inertia setting.
 - **Breaking.** Hydraulic checkpoints from an incompatible pressure update
-  order stop at restart with exit 22.
+  order stop at restart with exit 22. This includes checkpoints saved after
+  step 0 by earlier non-PT hydraulic runs when restarted with the
+  strain-first update.
 - **Breaking.** Saturated hydraulic materials require
   `0 < porosity <= biot_coeff <= 1` and consistent grain modulus and Biot
   coefficient. Supply either `mat.bulk_modulus_s` or `mat.biot_coeff` to
   derive the other, or omit both for incompressible grains. Inconsistent
-  pairs are rejected.
+  pairs are rejected. `mat.derive_biot_coeff_from_bulk_moduli` is accepted
+  for compatibility and has no effect.
 - Elements with zero reference porosity share the mechanical mesh with
   saturated elements and contribute zero hydraulic storage, flux and
   pressure coupling. Hydraulic sources must lie in porous elements.
@@ -214,6 +223,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   storage uses the reference porosity of the current material mixture.
   `mat.porosity` is accepted as an input alias. A restart frame without
   the field initializes it from the saved markers.
+  If donor overlaps exceed the receiving element's volume or nodal weight
+  during porosity or fluid remapping, the run stops with exit 42.
 - Mohr–Coulomb and rate-and-state strength use `mat.failure_pressure_coeff`
   for the weight of pore pressure. It defaults to 1 (Terzaghi effective
   stress). For a nonunit `mat.biot_coeff`, specify the same failure
