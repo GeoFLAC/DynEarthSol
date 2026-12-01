@@ -1380,17 +1380,15 @@ static void check_stress_bcs(const Param &p)
         const std::string key = std::string("bc.stress_bc_") + side_name[i];
 #ifndef THREED
         if (i == iboundy0 || i == iboundy1) {
-            std::cerr << "Error: " << key << " = " << code << ": 2D has no y walls.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, ": 2D has no y walls.");
         }
         const int axis = (code == 1) ? 0 : (code == 3) ? 1 : -1;
 #else
         const int axis = (code >= 1 && code <= 3) ? code - 1 : -1;
 #endif
         if (axis < 0) {
-            std::cerr << "Error: " << key << " = " << code << " is not "
-                      << (NDIMS == 3 ? "1 (x), 2 (y) or 3 (z)" : "1 (x) or 3 (z)") << ".\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, " is not ",
+                      (NDIMS == 3 ? "1 (x), 2 (y) or 3 (z)" : "1 (x) or 3 (z)"), ".");
         }
     }
 }
@@ -1444,13 +1442,11 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
         const long code = std::strtol(text.c_str(), &end, 10);
         if (!text.empty() && *end == '\0') {
             if (code < std::numeric_limits<int>::min() || code > std::numeric_limits<int>::max()) {
-                std::cerr << "Error: " << key << " = " << text << " is out of range.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, " is out of range.");
             }
             if (read_numbers(list, numbers, 1)) {
-                std::cerr << "Error: " << value_key << " takes one number with an integer "
-                          << key << ", got '" << list << "'.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, value_key, " takes one number with an integer ", key,
+                          ", got '", list, "'.");
             }
             bc.*side_vbc_code[i] = static_cast<int>(code);
             bc.*side_vbc_value[i] = numbers[0];
@@ -1464,32 +1460,27 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
         bc.*side_vbc_value[i] = 0;
 
         if (text.size() != NDIMS || text.find_first_not_of("vft") != std::string::npos) {
-            std::cerr << "Error: " << key << " must be an integer code or " << NDIMS
-                      << " letters from v (velocity), t (traction) and f (free), one per component "
-                         "of the side's frame, got '" << text << "'.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " must be an integer code or ", NDIMS,
+                      " letters from v (velocity), t (traction) and f (free), one per component "
+                      "of the side's frame, got '", text, "'.");
         }
 #ifndef THREED
         if (i == iboundy0 || i == iboundy1) {
-            std::cerr << "Error: " << key << " = " << text << ": 2D has no y walls.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": 2D has no y walls.");
         }
 #endif
         if (read_numbers(list, numbers, NDIMS)) {
-            std::cerr << "Error: " << value_key << " must list " << NDIMS << " numbers, one per "
-                      << "letter of " << key << " = " << text << ", got '" << list << "'.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, value_key, " must list ", NDIMS, " numbers, one per letter of ",
+                      key, " = ", text, ", got '", list, "'.");
         }
         for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = numbers[d];
         if (i < 4 && bc.*side_vbc_lateral[i] != 0) {
-            std::cerr << "Error: bc.vbc_val_" << side_name[i] << "_l is for the integer codes; with "
-                      << key << " = " << text << ", give the tangential values in " << value_key << ".\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_val_", side_name[i], "_l is for the integer codes; with ",
+                      key, " = ", text, ", give the tangential values in ", value_key, ".");
         }
         if (i < nbdrytypes_hydro && bc.*side_stress_code[i] != 0) {
-            std::cerr << "Error: bc.stress_bc_" << side_name[i] << " is for the integer codes; with "
-                      << key << " = " << text << ", give a traction as t.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "bc.stress_bc_", side_name[i], " is for the integer codes; with ",
+                      key, " = ", text, ", give a traction as t.");
         }
         if (i >= iboundn0) {
             // An n boundary holds the velocity of its normal, of every component with the
@@ -1501,10 +1492,8 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
             bool zero_tangents = true;
             for (int d=1; d<NDIMS; ++d) zero_tangents = zero_tangents && numbers[d] == 0;
             if (!(held == normal || held == none || (held == all && zero_tangents))) {
-                std::cerr << "Error: " << key << " = " << text << ": an n boundary holds the "
-                          << "velocity of its normal only, of every component with tangential "
-                          << "values 0, or of none.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": an n boundary holds the velocity of "
+                          "its normal only, of every component with tangential values 0, or of none.");
             }
         }
     }
@@ -1877,15 +1866,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             sets_something = sets_something && code != 5 && code != 7;
 #endif
             if (sets_something) continue;
-            std::cerr << "Error: bc.vbc_" << side_name[i] << " = " << code << " sets no velocity "
-                      << "component. Use 0 for a free side with lithostatic support, another code "
-#ifdef THREED
-                      << "from 1 to 7, "
-#else
-                      << "from 1, 2, 3, 4 and 6, "
-#endif
-                      << "or one letter per component; 11 and 13 are for the n boundaries.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", code, " sets no velocity "
+                      "component. Use 0 for a free side with lithostatic support, another code ",
+                      (NDIMS == 3 ? "from 1 to 7" : "from 1, 2, 3, 4 and 6"),
+                      ", or one letter per component; 11 and 13 are for the n boundaries.");
         }
         if (bc.vbc_z0 < 0 || bc.vbc_z1 < 0) {
             die(EXIT_CONFIG_VALUE, "bc.vbc_z0 and bc.vbc_z1 cannot be negative.");
