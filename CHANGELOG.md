@@ -153,7 +153,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   first step; a node where the change has no effect, such as a side wall's
   normal value at its edge with an `n` boundary, keeps its velocity.
   Checkpoints record the velocity conditions in force at their time, tractions
-  aside; older ones apply them everywhere, as before ([#146]).
+  aside, with a layout version; older ones, and ones with another layout, apply
+  them everywhere, as before ([#146]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
   inputs. `--help` no longer lists `surface_process_option = 2`, which was never

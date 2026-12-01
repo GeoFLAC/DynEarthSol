@@ -650,7 +650,8 @@ def largest_difference(old, new):
 
 # What the current build adds to its checkpoints: the boundary normals that a restart keeps,
 # the velocity conditions in force, and the speed used for timestep and mass scaling.
-RECORD = ('boundary condition control count', 'boundary condition controls')
+RECORD = ('boundary condition controls version', 'boundary condition control count',
+          'boundary condition controls')
 ADDED_FIELDS = ('boundary normals', 'max_vbc_val') + RECORD
 
 
@@ -752,7 +753,8 @@ def edge_restart(exe, result):
     before the checkpoint, x1's period table changed after the checkpoint time, or x0's code 5
     given as the same letters, the conditions at the checkpoint are the run's, and the restart
     keeps the velocity. With x1's value changed, it applies them on x1 only, and not at its
-    edge with n0, where the edge map leaves no part of x1's normal."""
+    edge with n0, where the edge map leaves no part of x1's normal. A checkpoint whose record
+    has another layout version restarts as one without the record."""
     import h5py
     import numpy as np
     import shutil
@@ -766,6 +768,19 @@ def edge_restart(exe, result):
         for key in found:
             del stream[key]
     restart_from_1(exe, bare, result, 'old')  # the run's conditions applied to the checkpointed velocity
+    other = folder/'other-layout'
+    other.mkdir()
+    for name in ('bc.info', 'bc.save.000001.vtkhdf', 'bc.chkpt.000001.vtkhdf'):
+        shutil.copyfile(folder/name, other/name)
+    with h5py.File(other/'bc.chkpt.000001.vtkhdf', 'r+') as stream:
+        found = []
+        stream.visit(lambda key: found.append(key) if key.split('/')[-1] == RECORD[0] else None)
+        if not found:
+            raise RuntimeError('the checkpoint has no record of the layout version')
+        for key in found:
+            stream[key][...] = 2
+    restart_from_1(exe, other, result, 'old')
+    layout = same_outputs(bare, other, 'old')
     run = fields(folder/'bc.save.000001')
     flag = saved_field(run, 'bcflag')
     velocity = lambda frame: saved_field(frame, 'velocity').reshape(flag.size, -1)
@@ -809,9 +824,10 @@ def edge_restart(exe, result):
     restart_from_1(exe, bare, result, 'changed', change)
     count = same_outputs(bare, folder, 'changed')
     return 'x1 holding the y velocity of the edge map at node {}: restart matches the one ' \
-           'without the record ({} files); ones changing only the n0 traction, n1, a released z1, ' \
-           'a later x1 period or the spelling of x0 keep the velocity, and x1\'s value changes it on ' \
-           'x1 off n0 only ({} nodes)'.format(int(node), count, int(moved.sum()))
+           'without the record ({} files), as does one from a record of layout 2 ({} files); ones ' \
+           'changing only the n0 traction, n1, a released z1, a later x1 period or the spelling of ' \
+           'x0 keep the velocity, and x1\'s value changes it on x1 off n0 only ({} nodes)'.format(
+               int(node), count, layout, int(moved.sum()))
 
 
 def facet_loads(exe, result):
