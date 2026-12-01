@@ -314,6 +314,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The 3×3 eigensolver retains very small shear stresses in its reduction.
   Mohr–Coulomb models can advance when these stresses previously produced
   nonfinite principal stresses and exit 54.
+- A 3D Mohr–Coulomb return of a nearly isotropic stress, one whose principal
+  stresses spread over about 1e-3 to 1e-1 of their mean, no longer stores a
+  wrong stress that can lie outside the yield surface. The principal axes now
+  come from the deviator, also for the maximum-shear slip rate of 3D
+  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160]).
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,
@@ -689,3 +694,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
+[#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
