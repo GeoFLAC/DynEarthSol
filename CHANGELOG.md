@@ -27,8 +27,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   the whole normal traction, without the support, so `t` with 0 is a
   traction-free side under gravity. A traction is per unit of the facet's
   actual area: on a facet tilted by θ it gives 1/cos θ times the vertical load
-  of `stress_bc_z1 = 3`, which is per unit of map area. The integer codes still
-  work, and the log lists each side's resulting conditions at startup ([#146]).
+  of `stress_bc_z1 = 3`, which is per unit of map area. In 2D a held x0 normal
+  in letters tapers over the bottom shear zone whatever the other component,
+  where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
+  `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
+  lists each side's resulting conditions at startup ([#146]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -155,6 +158,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   Checkpoints record the velocity conditions in force at their time, tractions
   aside, with a layout version; older ones, and ones with another layout, apply
   them everywhere, as before ([#146]).
+- A restart keeps the normals of the oblique (`n`) boundaries in the starting
+  mesh, as the run itself does; checkpoints now carry them. It recomputed them
+  from the mesh it restarted from, so a restart from a new checkpoint differs
+  from one before wherever an `n` boundary has rotated since the start, and
+  one that has bent, as code 1 can at its corners, no longer stops the restart
+  with "boundary 6 is curved". Older checkpoints restart as before ([#146]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
   inputs. `--help` no longer lists `surface_process_option = 2`, which was never
@@ -326,10 +335,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- A restart no longer stops with "boundary 6 is curved" when an oblique (`n`)
-  boundary has bent since the start, as code 1 can at its corners: checkpoints
-  carry the boundary normals of the starting mesh, and the restart keeps them.
-  Older checkpoints restart as before ([#146]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
