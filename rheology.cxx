@@ -74,15 +74,24 @@ static void principal_values3(T s, double p[3])
 }
 
 /* Eigenvalues AND eigenvectors, p ascending, v holding eigenvectors as columns.
- * Vendored dsyevh3, reached only on the branch that needs vectors.
+ * Vendored dsyevh3 gets the deviator: on the full tensor its Cardano
+ * discriminant cancels terms of order mean^6, and a nearly isotropic stress
+ * gets vectors that are not orthonormal.
  */
 #pragma acc routine seq
 template <typename T>
 static void principal_stresses3(T s, double p[3], double v[3][3])
 {
+    const double mean = trace(s) / 3;
     double a[3][3];
     unflatten_stress3(s, a);
+    a[0][0] -= mean;
+    a[1][1] -= mean;
+    a[2][2] -= mean;
     dsyevh3(a, v, p);
+    p[0] += mean;
+    p[1] += mean;
+    p[2] += mean;
     sort_principal3(p, v);
 }
 
