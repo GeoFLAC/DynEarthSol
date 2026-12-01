@@ -44,8 +44,8 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
         regularly_spaced_markers(param, var);
         break;
     default:
-        std::cerr << "Error: unknown init_marker_option: " << param.markers.init_marker_option << ". The only valid option is '1'.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown init_marker_option: ",
+                  param.markers.init_marker_option, ". The only valid option is '1'.");
         break;
     }
 
@@ -314,13 +314,10 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
         double dv_apply = (*var.volume)[e] / nmarkers;
         double edh = dv_apply / base;
 
-        // Guard against a DEGENERATE (near-zero-area) surface facet -- e.g. a collapsed "cliff" at a
-        // convergent trench. There dv_apply/base blows up, so the marker (placed edh below the
-        // surface) lands absurdly far down (observed z ~ -2.5e13 m for a 1.5e5 m-deep domain), where
-        // it cannot be located in any element -- the old code then aborted the whole run (exit 168).
-        // A well-formed deposit sits a small fraction of an element below the surface (edh << element
-        // size); only a degenerate facet drives edh past the element's own scale. Skip deposition on
-        // such a facet and KEEP edvacc, so it deposits once the next remesh regularises the surface.
+        // A near-zero facet area can put the marker outside the mesh. A normal deposit
+        // is much thinner than its element, so only a degenerate facet exceeds the
+        // element's own size. Leave edvacc pending then: it deposits once the next
+        // remesh regularises the surface.
         double char_size = std::sqrt((*var.volume)[e]);
 #ifdef THREED
         char_size = std::cbrt((*var.volume)[e]);
@@ -518,7 +515,7 @@ void MarkerSet::random_markers( const Param& param, Variables &var, int genesis 
     if (param.markers.random_seed)
         srand(param.markers.random_seed);
     else
-        srand(time(NULL));
+        srand(time(nullptr));
 
     // Generate particles in each element.
     for( int e = 0; e < ne; e++ )
@@ -561,9 +558,9 @@ void MarkerSet::regularly_spaced_markers( const Param& param, Variables &var, in
     for (int i=0; i<NDIMS; i++)
         ngrid *= (domain_max[i] - domain_min[i]) / spacing + 1;
     if (!(ngrid * over_alloc_ratio < std::numeric_limits<int>::max())) {
-        std::cerr << "Error: markers.init_marker_spacing = " << param.markers.init_marker_spacing
-                  << " (" << spacing << " m) gives " << ngrid << " markers. Raise markers.init_marker_spacing.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "markers.init_marker_spacing = ",
+                  param.markers.init_marker_spacing, " (", spacing, " m) gives ", ngrid,
+                  " markers. Raise markers.init_marker_spacing.");
     }
 
     const double xlength = domain_max[0] - domain_min[0];
@@ -689,8 +686,7 @@ int MarkerSet::initial_mattype( const Param& param, const Variables &var,
             mt = gwb_mattype(param, p);
             break;
         default:
-            std::cerr << "Error: unknown ic.mattype_option: " << param.ic.mattype_option << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown ic.mattype_option: ", param.ic.mattype_option);
         }
     }
     return mt;
@@ -914,7 +910,7 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
 
 
 void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const {
-        // Get depth and temperature at the marker
+        // Interpolate the vertical coordinate and temperature at the marker.
         Z = T = 0;
         ConstShapefnAccessor eta = (*_eta)[m];
         ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
@@ -923,8 +919,7 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double 
             T += (*var.temperature)[conn[i]] * eta[i];
         }
 
-        // Get pressure, which is constant in the element
-        // P = - trace((*var.stress)[e]) / NDIMS;
+        // Reference pressure at the marker's elevation relative to the datum.
         P = ref_pressure(param, Z);    
 }
 
@@ -1623,8 +1618,7 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
     }
 
     if (_nmarkers != ncount) {
-        std::cerr << "Error: markers count mismatch: " << _nmarkers << " vs " << ncount << '\n';
-        die(EXIT_INTERNAL_ASSERT);
+        die_error(EXIT_INTERNAL_ASSERT, "markers count mismatch: ", _nmarkers, " vs ", ncount);
     } else if (is_error > 0) {
         die(EXIT_INTERNAL_ASSERT);
     }
@@ -1821,8 +1815,8 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
             replenish_markers_homogeneous_or_nn(param, var, unplenished_elems, 3, true, markers_in_elem_info);
             break;
         default:
-            std::cerr << "Error: unknown markers.replenishment_option: " << param.markers.replenishment_option << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
+                      param.markers.replenishment_option);
         }
 
         // for (int i=0; i<var.ntop_elems; i++) {
@@ -1985,8 +1979,8 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         replenish_markers_homogeneous_or_nn(param, var, *rest, 1);
         break;
     default:
-        std::cerr << "Error: unknown markers.replenishment_option: " << param.markers.replenishment_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
+                  param.markers.replenishment_option);
     }
 
 }

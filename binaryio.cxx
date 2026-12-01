@@ -67,11 +67,9 @@ void provenance_fields(Sink& sink, const BuildInfo& build, const CpuInfo& cpu,
 
 
 void rename_to_old_backup(const char *filename) {
-    // Find the highest-numbered existing backup (.old, .old2, .old3, ...) and
-    // rename filename to max+1, so new backups always append after the largest
-    // rather than filling gaps left by manual deletions.
-    // fopen on a nonexistent file returns NULL immediately (ENOENT, no disk IO),
-    // so probing 200 past the last found is effectively free.
+    // Use the next number after the highest backup found (.old, .old2, ...).
+    // The search stops after 200 consecutive candidates fail to open; fopen on a
+    // missing file returns at once, so the probes cost little.
     std::string fpath(filename);
     int max_n = 0;
     for (int n = 1; n <= max_n + 200; ++n) {
@@ -105,8 +103,7 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
     H5Pclose(fapl_id);
 
     if (file_id < 0) {
-        std::cerr << "Error: H5Fcreate failed: " << filename << '\n';
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "H5Fcreate failed: ", filename);
     }
 
     write_header();
@@ -131,8 +128,7 @@ hid_t HDF5Output::create_group_with_order(const std::string& path) {
     H5Pclose(gcpl_id);
 
     if (gid < 0) {
-        std::cerr << "Error: H5Gcreate2 failed for " << path << '\n';
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "H5Gcreate2 failed for ", path);
     }
     return gid;
 }
@@ -143,8 +139,7 @@ void HDF5Output::add_soft_link(const std::string& assemblyNodePath,
                           const std::string& targetAbsPath) {
     hid_t gid = H5Gopen2(file_id, assemblyNodePath.c_str(), H5P_DEFAULT);
     if (gid < 0) {
-        std::cerr << "Error: H5Gopen2 failed for " << assemblyNodePath << '\n';
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "H5Gopen2 failed for ", assemblyNodePath);
     }
 
     herr_t status = H5Lcreate_soft(targetAbsPath.c_str(),
@@ -154,8 +149,7 @@ void HDF5Output::add_soft_link(const std::string& assemblyNodePath,
                                    H5P_DEFAULT);
     H5Gclose(gid);
     if (status < 0) {
-        std::cerr << "Error: H5Lcreate_soft failed for link '" << linkName << "'\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "H5Lcreate_soft failed for link '", linkName, "'");
     }
 }
 
@@ -710,8 +704,7 @@ HDF5Input::HDF5Input(const char *filename)
     file_id = H5Fopen(filename, H5F_ACC_RDONLY, fapl_id);
     H5Pclose(fapl_id);
     if (file_id < 0) {
-        std::cerr << "Error: cannot open HDF5 file for reading: " << filename << "\n";
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "cannot open HDF5 file for reading: ", filename);
     }
 
     read_header();
@@ -732,9 +725,8 @@ void HDF5Input::read_header()
     H5Aclose(attr);
 
     if (ndims != NDIMS) {
-        std::cerr << "Error: mismatching ndims in HDF5 file\n"
-                  << "  Expect: " << NDIMS << "  Got: " << ndims << '\n';
-        die(EXIT_IO_RESTART);
+        die_error(EXIT_IO_RESTART, "mismatching ndims in HDF5 file\n", "  Expect: ", NDIMS,
+                  "  Got: ", ndims);
     }
 
     if (H5Aexists(file_id, "revision") <= 0) {
@@ -750,9 +742,8 @@ void HDF5Input::read_header()
     H5Aclose(attr);
 
     if (revision != FILE_REVISION) {
-        std::cerr << "Error: mismatching revision in HDF5 file\n"
-                  << "  Expect: " << FILE_REVISION << "  Got: " << revision << '\n';
-        die(EXIT_IO_RESTART);
+        die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file\n", "  Expect: ",
+                  FILE_REVISION, "  Got: ", revision);
     }
 }
 
@@ -775,42 +766,35 @@ void HDF5Input::read_scalar(T& A, const std::string& name)
 {
     hid_t dset_id = H5Dopen2(file_id, name.c_str(), H5P_DEFAULT);
     if (dset_id < 0) {
-        std::cerr << "Error: cannot open dataset: " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot open dataset: ", name);
     }
     hid_t space_id = H5Dget_space(dset_id);
     if (space_id < 0) {
         H5Dclose(dset_id);
-        std::cerr << "Error: cannot get dataspace for " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot get dataspace for ", name);
     }
     int rank = H5Sget_simple_extent_ndims(space_id);
     if (rank < 0) {
         H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: cannot get rank for " << name << "\n";
-        die(EXIT_IO_RESTART);
+        die_error(EXIT_IO_RESTART, "cannot get rank for ", name);
     }
     if (rank == 0 || rank > 1) {
         H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: dataset rank mismatch for " << name
-                  << ", expected rank 1, got " << rank << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "dataset rank mismatch for ", name, ", expected rank 1, got ", rank);
     }
 
     hid_t mspace_id =  H5Screate(H5S_SCALAR);
 
     if (mspace_id < 0) {
         H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: cannot create memspace for " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot create memspace for ", name);
     }
 
     hid_t dtype_id = H5Native<T>::id();
 
     if (H5Dread(dset_id, dtype_id, mspace_id, space_id, H5P_DEFAULT, &A) < 0) {
         H5Sclose(mspace_id); H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: failed to read dataset: " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "failed to read dataset: ", name);
     }
 
     H5Sclose(mspace_id);
@@ -828,34 +812,29 @@ void HDF5Input::read_array(std::vector<T>& A, const char *name, std::size_t size
 {
     size = size > 0 ? size : A.size();
     if (size == 0) {
-        std::cerr << "Error: array size is 0: " << name << '\n';
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "array size is 0: ", name);
     }
 
     hid_t dset_id = H5Dopen2(file_id, name, H5P_DEFAULT);
     if (dset_id < 0) {
-        std::cerr << "Error: cannot open dataset: " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot open dataset: ", name);
     }
     hid_t space_id = H5Dget_space(dset_id);
     if (space_id < 0) {
         H5Dclose(dset_id);
-        std::cerr << "Error: cannot get dataspace for " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot get dataspace for ", name);
     }
     int rank = H5Sget_simple_extent_ndims(space_id);
     if (rank != 1) {
         H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: dataset rank mismatch for " << name
-                  << ", expected rank 0 or 1, got " << rank << "\n";
-        die(EXIT_IO_RESTART);
+        die_error(EXIT_IO_RESTART, "dataset rank mismatch for ", name,
+                  ", expected rank 0 or 1, got ", rank);
     }
     hsize_t dims[1];
     H5Sget_simple_extent_dims(space_id, dims, nullptr);
     if (dims[0] != size) {
-        std::cerr << "Error: array size is not matched: " << name
-                  << " (file dim = " << dims[0] << ", expected = " << size << ")\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "array size is not matched: ", name, " (file dim = ", dims[0],
+                  ", expected = ", size, ")");
     }
 
     hid_t mspace_id = H5Screate_simple(1, dims, nullptr);
@@ -863,8 +842,7 @@ void HDF5Input::read_array(std::vector<T>& A, const char *name, std::size_t size
 
     if (H5Dread(dset_id, dtype_id, mspace_id, space_id, H5P_DEFAULT, A.data()) < 0) {
         H5Sclose(mspace_id); H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: failed to read dataset: " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "failed to read dataset: ", name);
     }
 
     H5Sclose(mspace_id);
@@ -880,35 +858,29 @@ void HDF5Input::read_array(Array2D<T,N>& A, const char *name, std::size_t size)
 
     size = size > 0 ? size : A.size();
     if (A.size() == 0) {
-        std::cerr << "Error: array size is 0: " << name << '\n';
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "array size is 0: ", name);
     }
 
     hid_t dset_id = H5Dopen2(file_id, name, H5P_DEFAULT);
     if (dset_id < 0) {
-        std::cerr << "Error: cannot open dataset: " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot open dataset: ", name);
     }
     hid_t space_id = H5Dget_space(dset_id);
     if (space_id < 0) {
         H5Dclose(dset_id);
-        std::cerr << "Error: cannot get dataspace for " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "cannot get dataspace for ", name);
     }
     int rank = H5Sget_simple_extent_ndims(space_id);
     if (rank != 2) {
-        std::cerr << "Error: dataset rank mismatch for " << name 
-                  << ", expected 2 dims, got " << rank << '\n';
-        die(EXIT_IO_RESTART);
+        die_error(EXIT_IO_RESTART, "dataset rank mismatch for ", name, ", expected 2 dims, got ",
+                  rank);
     }
 
     hsize_t dims[2];
     H5Sget_simple_extent_dims(space_id, dims, nullptr);
     if (dims[0] != size || dims[1] != static_cast<hsize_t>(N)) {
-        std::cerr << "Error: dataset dimensions mismatch for " << name
-                  << ": file dims = (" << dims[0] << ", " << dims[1]
-                  << "), expected (" << size << ", " << N << ")\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "dataset dimensions mismatch for ", name, ": file dims = (", dims[0],
+                  ", ", dims[1], "), expected (", size, ", ", N, ")");
     }
     hid_t mspace_id = H5Screate_simple(2, dims, nullptr);
     hid_t dtype_id = H5Native<T>::id();
@@ -920,8 +892,7 @@ void HDF5Input::read_array(Array2D<T,N>& A, const char *name, std::size_t size)
 
     if (H5Dread(dset_id, dtype_id, mspace_id, space_id, H5P_DEFAULT, buffer.data()) < 0) {
         H5Sclose(mspace_id); H5Sclose(space_id); H5Dclose(dset_id);
-        std::cerr << "Error: failed to read dataset: " << name << "\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "failed to read dataset: ", name);
     }
 
     A.load_from_buffer(buffer.data(), size, false);

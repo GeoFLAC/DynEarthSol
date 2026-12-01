@@ -975,23 +975,22 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
                 double p;
                 if (i==iboundz0 && param.bc.has_winkler_foundation) {
-                    double rho_effective = var.mat->rho(e);  // Base density of the solid material
+                    double rho_effective = var.mat->rho(e);
 
-                    // If hydraulic diffusion is active, modify the density to account for porosity and fluid content
+                    // Use the density of the saturated mixture in the hydraulic branch.
                     if (param.control.has_hydraulic_diffusion) {
                         rho_effective = (var.mat->rho(e) * (1 - var.mat->phi(e)) + 1000.0 * var.mat->phi(e));
                         // 1000.0 is the fluid density (e.g., water, in kg/m³)
                         // Winkler foundation for the bottom boundary with adjusted effective density
                         p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *  // Effective density with hydraulic diffusion
-                            param.control.gravity * (zcenter + param.mesh.zlength);  // Adjust for depth from base
+                            (rho_effective + param.bc.winkler_delta_rho) *
+                            param.control.gravity * (zcenter + param.mesh.zlength);
                     }
                     else
                     {
-                        // Winkler foundation for the bottom boundary with adjusted effective density
                         p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *  // Effective density with hydraulic diffusion
-                            param.control.gravity * (zcenter + param.mesh.zlength);  // Adjust for depth from base
+                            (rho_effective + param.bc.winkler_delta_rho) *
+                            param.control.gravity * (zcenter + param.mesh.zlength);
                     }
                 }
                 else if (i==iboundz1 && param.bc.has_water_loading) {
@@ -1003,14 +1002,10 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                     }
                 }
                 else {
-                    // sidewalls: lithostatic support pressure (Archimedes) from the exterior column.
-                    // Floor at zero: for a wall facet ABOVE the datum (zcenter > 0, wall-edge
-                    // topography) ref_pressure_option 0/4 extrapolate linearly NEGATIVE, which would
-                    // flip the traction into an unphysical OUTWARD suction that actively pulls the
-                    // topographic strip out of the domain. The true exterior there is air/vacuum
-                    // (zero traction), so clamp. Options 1/2/3 already return 0 above the datum, so
-                    // this only changes options 0/4; below the datum (the usual case) p > 0 and the
-                    // clamp is inert -> normal runs are bit-identical.
+                    // Floor exterior lithostatic pressure at zero so extrapolation
+                    // above the datum cannot pull the wall outward: the exterior there is
+                    // air, with zero traction. Only ref_pressure_option 0 goes negative
+                    // above the datum; the PREM options return 0 there.
                     p = ref_pressure(param, zcenter);
                     if (p < 0.0) p = 0.0;
                 }
@@ -2030,19 +2025,6 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
             (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
         }
     }
-
-//     if (var.steps%1000 == 0) {
-//         double sum = 0.;
-// #ifndef ACC
-//         #pragma omp parallel default(none) shared(var) reduction(+:sum)
-// #endif
-//         #pragma acc parallel loop gang vector async reduction(+:sum)
-//         for (int i=0; i<var.surfinfo.etop; i++) {
-//             sum += (*var.surfinfo.edvacc_surf)[i];
-//         }
-//         #pragma acc wait
-//         printf("Sum of accu. surface deposition volume: %.2e\n", sum);
-//     }
 
     // find max surface velocity
     double maxdh = 0.;
