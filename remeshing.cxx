@@ -2087,7 +2087,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
 // active region. Active = plastic strain still GROWING (R2, against plstrain_remesh), not
 // accumulated: every re-adapted element is re-interpolated, so keying on the accumulated strain
 // would smear the whole band at every remesh. A fossil band is carried verbatim (is_changed == 0).
-// The collapse path (remap non-NULL) renumbers the mesh: steps (1)-(4) below. R6 is needed
+// The collapse path (remap non-null) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
 void mark_quiet_required(const Param &param, const Variables &var,
@@ -2419,7 +2419,7 @@ void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &
         if (attempt >= 3) {   // 4 MMG passes: heuristic cap, untuned
             // Retries exhausted: keep the last mesh, but say so when it is still bad --
             // a silent bad element re-triggers remeshing a few steps later.
-            const int nbad = collect_bad_output(param, out, NULL, NULL);
+            const int nbad = collect_bad_output(param, out, nullptr, nullptr);
             if (nbad)
                 std::cout << "      [quality] WARNING: retries exhausted; keeping a mesh with "
                           << nbad << " below-min_quality/tiny element(s) "
@@ -2479,7 +2479,7 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
                                        bool verbose, int_vec *fold = nullptr)
 {
     // faces of the surviving elements: sorted node set -> {owner count, the owner's node order}
-    typedef std::array<int, NODES_PER_FACET> Facet;
+    using Facet = std::array<int, NODES_PER_FACET>;
     std::map<Facet, std::pair<int, Facet>> faces;
     for (int e = 0; e < ne; ++e)
         for (int f = 0; f < FACETS_PER_ELEM; ++f) {
@@ -3122,8 +3122,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
         flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -3350,8 +3349,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -3886,13 +3884,12 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
             bool oppB = (d1 >  tolB && d2 < -tolB) || (d1 < -tolB && d2 >  tolB);
             bool oppA = (d3 >  tolA && d4 < -tolA) || (d3 < -tolA && d4 >  tolA);
             if (oppA && oppB) {
-                std::cerr << "Error: tangled mesh (" << when << "): boundary segments #" << s
-                          << " [flag " << segflag[s][0] << "] (" << p1[0] << "," << p1[1] << ")-("
-                          << p2[0] << "," << p2[1] << ") and #" << t << " [flag " << segflag[t][0]
-                          << "] (" << p3[0] << "," << p3[1] << ")-(" << p4[0] << "," << p4[1]
-                          << ") cross.\n       The free surface has self-collapsed (self-intersecting "
-                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.\n";
-                die(EXIT_MESH_QUALITY);
+                die_error(EXIT_MESH_QUALITY, "tangled mesh (", when, "): boundary segments #", s,
+                          " [flag ", segflag[s][0], "] (", p1[0], ",", p1[1], ")-(", p2[0], ",",
+                          p2[1], ") and #", t, " [flag ", segflag[t][0], "] (", p3[0], ",", p3[1],
+                          ")-(", p4[0], ",", p4[1],
+                          ") cross.\n       The free surface has self-collapsed (self-intersecting "
+                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.");
             }
         }
     }
@@ -4875,8 +4872,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
                     old.segment, old.segflag);
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }
 #else  // if 2d
         if (param.mesh.meshing_elem_shape == 0) {
@@ -4892,8 +4889,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
                 old.segment, old.segflag);
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }        
 #endif
 
@@ -5014,8 +5011,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     var.last_remesh_time = var.time;
 
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
-    delete var.plstrain_remesh;
-    var.plstrain_remesh = new double_vec(*var.plstrain);
+    renew(var.plstrain_remesh, *var.plstrain);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 

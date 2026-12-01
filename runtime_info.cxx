@@ -188,17 +188,17 @@ std::string gib_or_unknown(double gib)
     return (gib > 0) ? format_double("%.1f", gib) : std::string("unknown");
 }
 
-// The variable's value, or NULL when unset or empty: an empty export governs nothing.
+// The variable's value, or null when unset or empty: an empty export governs nothing.
 const char* env_value(const char* name)
 {
     const char* v = std::getenv(name);
-    return (v && *v) ? v : NULL;
+    return (v && *v) ? v : nullptr;
 }
 
 // The .manifest uses the input files' own layout: "[section]" then "key = value".
 // A value may contain spaces (cpu_model, compiler) but never a newline.
-typedef std::pair<std::string, std::string> Field;
-typedef std::vector<Field> Fields;
+using Field = std::pair<std::string, std::string>;
+using Fields = std::vector<Field>;
 
 void add(Fields& fs, const std::string& key, const std::string& value)
 {
@@ -241,7 +241,7 @@ void write_section(std::FILE* f, const std::string& section, const Fields& fs)
 std::FILE* open_manifest(const std::string& filename, const char* mode, const char* lost)
 {
     std::FILE* f = std::fopen(filename.c_str(), mode);
-    if (f == NULL)
+    if (f == nullptr)
         std::cerr << "Warning: cannot open file '" << filename << "' for writing; "
                   << lost << " not recorded\n";
     return f;
@@ -303,7 +303,7 @@ int sysctl_int32(const char* name)
 {
     int32_t value = 0;
     std::size_t len = sizeof(value);
-    if (sysctlbyname(name, &value, &len, NULL, 0) != 0 || len != sizeof(value))
+    if (sysctlbyname(name, &value, &len, nullptr, 0) != 0 || len != sizeof(value))
         return -1;
     return value;
 }
@@ -312,7 +312,7 @@ uint64_t sysctl_uint64(const char* name)
 {
     uint64_t value = 0;
     std::size_t len = sizeof(value);
-    if (sysctlbyname(name, &value, &len, NULL, 0) != 0 || len != sizeof(value))
+    if (sysctlbyname(name, &value, &len, nullptr, 0) != 0 || len != sizeof(value))
         return 0;
     return value;
 }
@@ -320,10 +320,10 @@ uint64_t sysctl_uint64(const char* name)
 std::string sysctl_string(const char* name)
 {
     std::size_t len = 0;
-    if (sysctlbyname(name, NULL, &len, NULL, 0) != 0 || len == 0)
+    if (sysctlbyname(name, nullptr, &len, nullptr, 0) != 0 || len == 0)
         return std::string();
     std::string value(len, '\0');
-    if (sysctlbyname(name, &value[0], &len, NULL, 0) != 0)
+    if (sysctlbyname(name, &value[0], &len, nullptr, 0) != 0)
         return std::string();
     // len counts the trailing NUL, which does not belong in a std::string.
     value.resize(len > 0 ? len - 1 : 0);
@@ -457,7 +457,7 @@ std::string read_os_release()
     std::string id, version, line;
     while (std::getline(f, line)) {
         // Values may be quoted; both fields are single-word by spec.
-        std::string* out = NULL;
+        std::string* out = nullptr;
         std::string value;
         if (line.compare(0, 3, "ID=") == 0) { out = &id; value = line.substr(3); }
         else if (line.compare(0, 11, "VERSION_ID=") == 0) { out = &version; value = line.substr(11); }
@@ -583,7 +583,7 @@ int omp_team_size_now()
 
 std::string local_now()
 {
-    return local_stamp(std::time(NULL));
+    return local_stamp(std::time(nullptr));
 }
 
 // Free+inactive pages on macOS (free_count includes the speculative ones), MemAvailable
@@ -932,7 +932,7 @@ void write_manifest(const Param& param, const Manifest& manifest, bool keep_exis
     // replaces no frames, so it must not replace their record.
     const bool append = param.sim.is_restarting || keep_existing;
     std::FILE* f = open_manifest(filename, append ? "a" : "w", "run provenance");
-    if (f == NULL) return;
+    if (f == nullptr) return;
 
     // A seam between records, but none before the first (a restart into a new directory).
     std::fseek(f, 0, SEEK_END);
@@ -1004,7 +1004,7 @@ void write_manifest_end(const Param& param, const Manifest& manifest, const Vari
     // Appended to this run's record: after its start sections, before any restart's seam.
     const std::string filename(param.sim.modelname + ".manifest");
     std::FILE* f = open_manifest(filename, "a", "run end");
-    if (f == NULL) return;
+    if (f == nullptr) return;
     // The start record exists only in this file: one deleted or emptied during the run
     // gets it back from memory, so the end never stands alone.
     std::fseek(f, 0, SEEK_END);

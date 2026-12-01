@@ -265,7 +265,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     std::snprintf(filename, 255, "%s.info", param.sim.restarting_from_modelname.c_str());
     bool got_meta = false;
     std::FILE *f = std::fopen(filename, "r");
-    if (f != NULL) {
+    if (f != nullptr) {
         int frame, steps, nnode, nelem, nseg;
         while (1) {
             int n = std::fscanf(f, "%d %d %*f %*f %*f %d %d %d\n",
@@ -298,9 +298,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin_save.read_scalar(var.nelem, "nelem");
             bin_save.read_scalar(var.nseg, "nseg");
         } else {
-            std::cerr << "Error: cannot read frame metadata from " << filename
-                      << " and " << filename_save << " has none embedded.\n";
-            die(EXIT_IO_RESTART);
+            die_error(EXIT_IO_RESTART, "cannot read frame metadata from ", filename, " and ",
+                      filename_save, " has none embedded.");
         }
     }
 
