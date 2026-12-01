@@ -61,9 +61,7 @@ struct MonitorCsvRestartPlan {
 void monitor_csv_restart_error(const std::string& filename,
                                const std::string& detail)
 {
-    std::cerr << "Error: monitor restart file '" << filename << "' "
-              << detail << ".\n";
-    die(EXIT_IO_RESTART);
+    die_error(EXIT_IO_RESTART, "monitor restart file '", filename, "' ", detail, ".");
 }
 
 void monitor_csv_io_error(const std::string& filename, const char* operation,

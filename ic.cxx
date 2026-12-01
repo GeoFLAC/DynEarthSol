@@ -641,8 +641,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         break;
     }
     default:
-        std::cerr << "Error: unknown weakzone_option: " << param.ic.weakzone_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown weakzone_option: ", param.ic.weakzone_option);
     }
 
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector

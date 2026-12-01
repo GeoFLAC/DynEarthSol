@@ -202,14 +202,10 @@ void clear_inactive_pressure_nodes(const Variables &var)
 
 void reset_hydraulic_assembly(const Param &param, Variables &var)
 {
-    delete var.hmass;
-    var.hmass = new double_vec(var.nnode);
-    delete var.fluid_source;
-    var.fluid_source = new double_vec(var.nnode);
-    if (param.control.has_hydraulic_diffusion) {
-        delete var.old_mean_stress;
-        var.old_mean_stress = new double_vec(var.nelem);
-    }
+    renew(var.hmass, var.nnode);
+    renew(var.fluid_source, var.nnode);
+    if (param.control.has_hydraulic_diffusion)
+        renew(var.old_mean_stress, var.nelem);
     // Pressure and its pending increment were already transferred by the
     // nodal remapper. Reallocating them here would discard the remapped state.
 }

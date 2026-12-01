@@ -1404,13 +1404,10 @@ static void get_numbers(const opt::Registry &vm, const char *name,
                         bool one_for_all=false)
 {
     if ( ! vm.count(name) ) {
-        std::cerr << "Error: " << name << " is not provided.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " is not provided.");
     }
     if (len < 0) {
-        std::cerr << "Error: " << name << " cannot list " << len << " numbers ("
-                  << len_name << ").\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " cannot list ", len, " numbers (", len_name, ").");
     }
 
     std::string str = vm.str(name);
@@ -1424,11 +1421,10 @@ static void get_numbers(const opt::Registry &vm, const char *name,
     }
 
     if (err) {
-        std::cerr << "Error: " << name << " must list " << len
-                  << (len == 1 ? " number (" : " numbers (") << len_name << ")"
-                  << (one_for_all && len != 1 ? " or 1 for all" : "")
-                  << " as '[d0, d1, ...]', got '" << str << "'.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " must list ", len,
+                  (len == 1 ? " number (" : " numbers ("), len_name, ")",
+                  (one_for_all && len != 1 ? " or 1 for all" : ""), " as '[d0, d1, ...]', got '",
+                  str, "'.");
     }
 }
 
@@ -1480,17 +1476,13 @@ static void parse_period(const opt::Registry &vm, int count, const std::string &
                          const std::string &name, double_vec &times, double_vec &ratios,
                          double time_scale = 1)
 {
-    if (count < 1) {
-        const std::string msg = count_name + " must be positive.";
-        die(EXIT_CONFIG_VALUE, msg.c_str());
-    }
+    if (count < 1)
+        die_error(EXIT_CONFIG_VALUE, count_name, " must be positive.");
     const std::string time_name = name + "_time_in_yr";
     get_numbers(vm, time_name.c_str(), times, count, count_name.c_str());
     get_numbers(vm, (name + "_ratio").c_str(), ratios, count, count_name.c_str());
-    if (!std::is_sorted(times.begin(), times.end())) {
-        const std::string msg = time_name + " must be non-decreasing.";
-        die(EXIT_CONFIG_VALUE, msg.c_str());
-    }
+    if (!std::is_sorted(times.begin(), times.end()))
+        die_error(EXIT_CONFIG_VALUE, time_name, " must be non-decreasing.");
     if (time_scale != 1)
         for (double &t : times) t *= time_scale;
 }
@@ -1523,10 +1515,9 @@ static void check_mpi_support(const Param& p)
     };
     for (const Checked& option : options) {
         if (option.value < option.first || option.value > option.last) {
-            std::cerr << "Error: " << option.name << " = " << option.value
-                      << " has not been checked with MPI; this build accepts "
-                      << option.first << " to " << option.last << ".\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, option.name, " = ", option.value,
+                      " has not been checked with MPI; this build accepts ", option.first, " to ",
+                      option.last, ".");
         }
     }
     const int stress_bc[] = {p.bc.stress_bc_x0, p.bc.stress_bc_x1, p.bc.stress_bc_y0,
@@ -1643,9 +1634,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     // The viscosity limits are the two ends of a clamp; the test also stops a NaN.
     if ( ! (p.mat.visc_min <= p.mat.visc_max) ) {
-        std::cerr << "Error: mat.min_viscosity (" << p.mat.visc_min
-                  << ") must not be above mat.max_viscosity (" << p.mat.visc_max << ").\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mat.min_viscosity (", p.mat.visc_min,
+                  ") must not be above mat.max_viscosity (", p.mat.visc_max, ").");
     }
 
     if ( ! (vm.count("sim.output_step_interval") || vm.count("sim.output_time_interval_in_yr")) ) {
@@ -1728,9 +1718,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zonex");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zonex,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zonex,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zonex.first = tmp[0];
         p.mesh.refined_zonex.second = tmp[1];
@@ -1738,9 +1727,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zoney");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zoney,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zoney,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zoney.first = tmp[0];
         p.mesh.refined_zoney.second = tmp[1];
@@ -1748,9 +1736,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zonez");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zonez,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zonez,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zonez.first = tmp[0];
         p.mesh.refined_zonez.second = tmp[1];
@@ -1762,9 +1749,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     if (p.mesh.mmg_metric_refine_coeff < 0) {
         // 1 + coeff*plstrain divides the target volume: it must stay positive.
-        std::cerr << "Error: mesh.mmg_metric_refine_coeff must be non-negative "
-                     "(0 disables plastic-strain refinement).\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE,
+                  "mesh.mmg_metric_refine_coeff must be non-negative "
+                     "(0 disables plastic-strain refinement).");
     }
 
     // ratio < 1 puts MMG's floor below the trigger: a just-remeshed element re-triggers at once.
@@ -1789,8 +1776,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     if (p.mesh.mmg_remesh_defensive_quality_ratio < 1.0) {
         // ratio < 1 can leave a below-trigger element frozen, re-triggering at every remesh.
-        std::cerr << "Error: mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE,
+                  "mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).");
     }
 
     // Quality <= 1, so near a product of 1 R1 frees almost every element at every remesh.
@@ -1806,8 +1793,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     if (p.mesh.mmg_remesh_size_recovery_ratio != 0.0 && p.mesh.mmg_remesh_size_recovery_ratio <= 1.0) {
         // ratio <= 1 frees elements on the gradation envelope itself, at every remesh.
-        std::cerr << "Error: mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.");
     }
 
     if (p.mesh.remesh_deborah_min <= 0 ||
@@ -1962,9 +1948,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {
-            std::cerr << "Error: control.ref_pressure_option must be 0, 1, or 2 (got "
-                      << p.control.ref_pressure_option << ").\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "control.ref_pressure_option must be 0, 1, or 2 (got ",
+                      p.control.ref_pressure_option, ").");
         }
         if (p.control.iterative_return_mapping_option != 0 &&
             p.control.iterative_return_mapping_option != 1) {
@@ -2018,9 +2003,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             get_numbers(vm, "ic.mattype_layer_depths", p.ic.mattype_layer_depths, p.ic.num_mattype_layers-1, "ic.num_mattype_layers - 1");
             // mattype_layer_depths must be already sorted
             if (! std::is_sorted(p.ic.mattype_layer_depths.begin(), p.ic.mattype_layer_depths.end())) {
-                std::cerr << "Error: the content of ic.mattype_layer_depths is not ordered from"
-                    " small to big values.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE,
+                          "the content of ic.mattype_layer_depths is not ordered from"
+                    " small to big values.");
             }
         }
 
@@ -2092,8 +2077,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                  str == std::string("elasto-visco-plastic-rsf"))
             p.mat.rheol_type = MatProps::rh_evp_rsf;
         else {
-            std::cerr << "Error: unknown rheology: '" << str << "'\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown rheology: '", str, "'");
         }
 
         if ((p.mat.rheol_type & MatProps::rh_rsf) && !p.control.use_global_velocity_scaling) {
@@ -2232,10 +2216,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         };
         for (const auto& m : mattypes) {
             if (m.second < 0 || m.second >= p.mat.nmat) {
-                std::cerr << "Error: mat." << m.first << " (" << m.second
-                          << ") must be within [0, mat.num_materials-1] = [0, "
-                          << p.mat.nmat - 1 << "].\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, "mat.", m.first, " (", m.second,
+                          ") must be within [0, mat.num_materials-1] = [0, ", p.mat.nmat - 1, "].");
             }
         }
         // Each layer's mattype is counted into the per-material marker arrays, like the base ones above.
@@ -2243,10 +2225,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (std::size_t i = 0; i < p.ic.layer_mattypes.size(); ++i) {
                 const int mt = p.ic.layer_mattypes[i];
                 if (mt < 0 || mt >= p.mat.nmat) {
-                    std::cerr << "Error: ic.layer_mattypes[" << i << "] (" << mt
-                              << ") must be within [0, mat.num_materials-1] = [0, "
-                              << p.mat.nmat - 1 << "].\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE, "ic.layer_mattypes[", i, "] (", mt,
+                              ") must be within [0, mat.num_materials-1] = [0, ", p.mat.nmat - 1,
+                              "].");
                 }
             }
         }
@@ -2271,8 +2252,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "ic.temperature_option, ic.mattype_option or ic.weakzone_option "
                     "936 needs ic.gwb_filename.");
             if (! std::ifstream(p.ic.gwb_filename)) {
-                std::cerr << "Error: cannot open ic.gwb_filename '" << p.ic.gwb_filename << "'.\n";
-                die(EXIT_IO_OPEN);
+                die_error(EXIT_IO_OPEN, "cannot open ic.gwb_filename '", p.ic.gwb_filename, "'.");
             }
         }
         if (p.ic.weakzone_option == 936 && p.ic.gwb_fault_is_gaussian && p.ic.weakzone_standard_deviation <= 0)
@@ -2547,15 +2527,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (int m = 0; m < p.mat.nmat; ++m) {
                 if (!std::isfinite(p.mat.characteristic_velocity[m]) ||
                     p.mat.characteristic_velocity[m] <= 0.0) {
-                    std::cerr << "Error: mat.characteristic_velocity must be > 0 for RSF materials "
-                              << "(material index " << m << ").\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE,
+                              "mat.characteristic_velocity must be > 0 for RSF materials ",
+                              "(material index ", m, ").");
                 }
                 if (!std::isfinite(p.mat.characteristic_distance[m]) ||
                     p.mat.characteristic_distance[m] <= 0.0) {
-                    std::cerr << "Error: mat.characteristic_distance must be > 0 for RSF materials "
-                              << "(material index " << m << ").\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE,
+                              "mat.characteristic_distance must be > 0 for RSF materials ",
+                              "(material index ", m, ").");
                 }
             }
         }
