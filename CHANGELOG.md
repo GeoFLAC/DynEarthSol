@@ -198,12 +198,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   current strain increment and inverse Biot modulus. PT advances pressure
   after mechanics and uses fixed-stress storage. Disabling mechanical
   feedback selects fixed-stress storage at either inertia setting.
-  Checkpoints with an incompatible pressure order stop with exit 22.
-
-- Saturated hydraulic inputs require `0 < porosity <= biot_coeff <= 1`
-  and consistent grain modulus and Biot coefficient. Supply either
-  `mat.bulk_modulus_s` or `mat.biot_coeff` to derive the other, or omit both
-  for incompressible grains. Inconsistent pairs are rejected.
+- **Breaking.** Hydraulic checkpoints from an incompatible pressure update
+  order stop at restart with exit 22.
+- **Breaking.** Saturated hydraulic materials require
+  `0 < porosity <= biot_coeff <= 1` and consistent grain modulus and Biot
+  coefficient. Supply either `mat.bulk_modulus_s` or `mat.biot_coeff` to
+  derive the other, or omit both for incompressible grains. Inconsistent
+  pairs are rejected.
 - Elements with zero reference porosity share the mechanical mesh with
   saturated elements and contribute zero hydraulic storage, flux and
   pressure coupling. Hydraulic sources must lie in porous elements.

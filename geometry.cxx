@@ -1839,13 +1839,15 @@ double compute_dt(const Param& param, Variables& var)
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << " sec\n";
+                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                  << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << "\n";
+                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                      << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
         die(EXIT_RUNTIME_NAN);
