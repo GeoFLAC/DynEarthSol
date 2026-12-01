@@ -778,7 +778,7 @@ def edge_restart(exe, result):
         if not found:
             raise RuntimeError('the checkpoint has no record of the layout version')
         for key in found:
-            stream[key][...] = 2
+            stream[key][...] = stream[key][()] + 1  # a later layout than this build writes
     restart_from_1(exe, other, result, 'old')
     layout = same_outputs(bare, other, 'old')
     run = fields(folder/'bc.save.000001')

@@ -669,18 +669,18 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // of an n boundary once more, since its edge map is not a projection, so the restart
     // applies its own only at the nodes where they give that velocity another value than the
     // checkpoint's do; the first step then moves the mesh with them and strains it.
-    // Checkpoints without that record, or with another layout of it (vbc_controls_version),
-    // apply them everywhere. PT checkpoints carry the accepted velocity.
+    // Checkpoints without that record, or with a layout of it other than 1 and
+    // vbc_controls_version, apply them everywhere. PT checkpoints carry the accepted velocity.
     if (!param.control.has_PT) {
         int version = 0;
         if (bin_chkpt.has_array("boundary condition controls version"))
             bin_chkpt.read_scalar(version, "boundary condition controls version");
-        if (version == vbc_controls_version) {
+        if (version == 1 || version == vbc_controls_version) {
             int count = 0;
             bin_chkpt.read_scalar(count, "boundary condition control count");
             double_vec saved(count);
             bin_chkpt.read_array(saved, "boundary condition controls");
-            apply_changed_vbcs(param, var, saved, *var.vel);
+            apply_changed_vbcs(param, var, saved, version, *var.vel);
         }
         else
             apply_vbcs(param, var, *var.vel);

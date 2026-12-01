@@ -782,7 +782,8 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     c.thickness = bc.bottom_shear_zone_thickness;
 }
 
-// The shorter checkpoint record stores taper flags with the axis-aligned sides only.
+// Layout 1 of the checkpoint record (short_record) stores taper flags with the axis-aligned
+// sides only.
 template <typename Put>
 void each_value(SideConditions &c, bool short_record, Put put)
 {
@@ -1063,16 +1064,16 @@ double_vec vbc_controls(const Param &param, const Variables &var)
 // (saved by vbc_controls); a node where they are the same keeps its velocity vel, even where
 // applying them moves it. At each node the conditions map its velocity affinely, so two are
 // the same there if they give vel and vel plus each unit vector the same values. All of them
-// if saved does not read as a record.
+// if saved does not read as a record of layout version.
 void apply_changed_vbcs(const Param &param, const Variables &var, const double_vec &saved,
-                        array_t &vel)
+                        int version, array_t &vel)
 {
     SideConditions now;
     side_conditions(param, var, false, now);
+    const bool short_record = (version == 1);
     std::size_t count = 0;
-    each_value(now, false, [&count](auto &) { ++count; });
-    const bool short_record = saved.size() == count - (nbdrytypes - nbdrytypes_hydro);
-    if (saved.size() != count && !short_record) {
+    each_value(now, short_record, [&count](auto &) { ++count; });
+    if (saved.size() != count) {
         apply_conditions(param, var, now, vel, false);
         return;
     }
