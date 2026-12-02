@@ -210,6 +210,13 @@ def changes(spec):
                 continue
             if any(normal[a] for a in held) and any(normal[a] for a in normal if a not in held):
                 found.append('n0 sets its normal on the {} edge through what {} leaves free'.format(side, side))
+    # The explicit run removes the reaction of an n boundary that holds only its oblique normal
+    # before damping each component (damping options 1, 3 and 4).
+    n0 = table['n0']
+    if (spec['mesh'] == 'cut' and n0['frame'] == 'normal' and n0['types'][0] == 'v'
+            and 'v' not in n0['types'][1:] and cfg['control'].get('has_PT') != 'yes'
+            and cfg['control']['damping_option'] in ('1', '3', '4')):
+        found.append('the n0 reaction is left out of the damping')
     return '; '.join(found) or None
 
 
@@ -660,12 +667,24 @@ def field_name(key):
     return key.split('/')[-1].lstrip('@').replace('.layout', '')
 
 
+# Checkpoint fields that a later layout extends at the end, with the field giving their layout
+# version: the current build's values start with the parent's.
+EXTENDED_FIELDS = {'dt controls': 'dt controls version'}
+
+
 def same_fields(a, b, name, ignored=()):
     added = {k for k in b.keys() - a.keys() if field_name(k) in ADDED_FIELDS}
     if a.keys() != b.keys() - added:
         raise RuntimeError('{}: field sets differ: {}'.format(name, sorted(a.keys() ^ (b.keys() - added))))
     for key in a:
-        if field_name(key) not in ('walltime_sec', 'provenance') + ignored and a[key] != b[key]:
+        field = field_name(key)
+        if field in ('walltime_sec', 'provenance') + ignored:
+            continue
+        if field in EXTENDED_FIELDS or field in EXTENDED_FIELDS.values():
+            same = key.startswith('@') or field not in EXTENDED_FIELDS or b[key].startswith(a[key])
+        else:
+            same = a[key] == b[key]
+        if not same:
             raise RuntimeError('{}: {} differs'.format(name, key))
 
 
