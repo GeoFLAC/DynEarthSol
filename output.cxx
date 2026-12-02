@@ -134,7 +134,8 @@ void Output::write_info(const Variables& var, double dt)
 }
 
 
-void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging)
+void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging,
+                    CheckpointStage stage)
 {
 #ifdef USEMPI
     if (var.mpi) var.mpi->collect(var, is_averaged && !disable_averaging);
@@ -277,7 +278,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     bin.write_array(*var.bcflag, "bcflag", var.bcflag->size());
 
     if (is_checkpoint)
-        write_checkpoint_arrays(bin, var);
+        write_checkpoint_arrays(bin, var, stage);
 
     if (has_marker_output) {
         for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
@@ -324,10 +325,10 @@ void Output::write(Variables& var)
 }
 
 
-void Output::write_exact(Variables& var, bool is_checkpoint)
+void Output::write_exact(Variables& var, CheckpointStage stage)
 {
     ScopedTimer timer(var.func_time.output_time);
-    _write(var, is_checkpoint, true);
+    _write(var, true, true, stage);
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
@@ -423,7 +424,8 @@ void Output::average_fields(const Variables& var, int interval, double& time0,
 
 
 // The state a restart needs beyond the fields of every frame, into the frame's grid block.
-void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var) const
+void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
+                                     CheckpointStage stage) const
 {
     bin.write_scalar(var.info_display_next_step, "info_display_next_step");
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
@@ -458,6 +460,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var) cons
     bin.write_scalar(param_.sim.output_step_interval, "output step interval");
     bin.write_scalar(param_.sim.output_time_interval_in_yr, "output time interval");
     bin.write_scalar(var.nremesh_prior + var.nremesh, "nremesh");
+    bin.write_scalar(static_cast<int>(stage), "checkpoint stage");
 
     bin.write_array(*var.segment, "segment", var.segment->size());
     bin.write_array(*var.segflag, "segflag", var.segflag->size());

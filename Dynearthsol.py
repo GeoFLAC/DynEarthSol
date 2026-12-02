@@ -201,9 +201,8 @@ class Dynearthsol:
 
 
 class DynearthsolCheckpoint(Dynearthsol):
-    '''Read the checkpoint data of 2D/3D DynEarthSol. Every frame file holds it but the frames
-    of sim.has_output_during_remeshing and the frame written at a fatal error; read_field() and
-    read_markers() return it like any other frame data.'''
+    '''Read the checkpoint data of 2D/3D DynEarthSol. Every frame file holds it, but the frame
+    written at a fatal error; read_field() and read_markers() return it like any other frame data.'''
 
     def __init__(self, modelname, frame):
         self.suffix = 'save'

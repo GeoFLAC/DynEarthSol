@@ -32,10 +32,7 @@ def check_continuation(exe, out, cfg):
                for a, b in zip(rows, rows[1:])), 'No before/after remesh frames'
     def exists(path):
         return checkpoint_file(path) is not None
-    def is_checkpoint(path):  # only a checkpoint frame holds the segments
-        return any(key.split('/')[-1] == 'segment' for key in fields(path))
-    checkpoint = next(r['frame'] for r in rows if r['steps']==1 and
-                      is_checkpoint(fresh/f"reset.save.{r['frame']:06d}"))
+    checkpoint = next(r['frame'] for r in rows if r['steps']==1)
     cfg['sim'].update(modelname='continued',is_restarting='true',
         restarting_from_modelname=str(fresh/'reset'),restarting_from_frame=str(checkpoint))
     resumed = out/'resumed'; run_des(exe, resumed, 'input', cfg, timeout=90)

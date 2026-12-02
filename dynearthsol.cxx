@@ -59,6 +59,7 @@ void init_var(const Param& param, Variables& var)
     var.output_start_step = 0;
     var.output_next_regular_frame = 1;
     var.output_schedule_restored = false;
+    var.checkpoint_stage = checkpoint_regular;
     // fixed_dt returns before compute_dt fills these diagnostics. Initialize
     // them explicitly for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
@@ -306,8 +307,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // The frame written at a fatal error holds no segments.
     if (!bin.has_array("segment")) {
         die_error(EXIT_IO_RESTART, filename_save, " holds no checkpoint data, so the run cannot "
-                  "restart from it. Every frame holds it except the frames of "
-                  "sim.has_output_during_remeshing and the frame written at a fatal error.");
+                  "restart from it. Every frame holds it except the frame written at a fatal "
+                  "error.");
     }
 
     //
@@ -362,6 +363,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_scalar(var.reference_frame_time, "reference_frame_time");
         bin.read_scalar(var.last_remesh_time, "last_remesh_time");
         bin.read_scalar(var.nremesh_prior, "nremesh");
+        // A converted checkpoint has no stage: it holds the state of a regular frame.
+        if (bin.has_array("checkpoint stage")) {
+            int stage;
+            bin.read_scalar(stage, "checkpoint stage");
+            if (stage < checkpoint_regular || stage > checkpoint_after_remesh)
+                die(EXIT_IO_RESTART, "Unknown \"checkpoint stage\" in checkpoint.");
+            var.checkpoint_stage = static_cast<CheckpointStage>(stage);
+        }
         if (param.control.has_PT && param.control.PT_use_running_scale) {
             const int fields = bin.has_array("PT initial residual maximum") +
                 bin.has_array("PT skip scale update");
@@ -420,10 +429,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
         }
     }
-
-    if (var.steps % param.mesh.quality_check_step_interval == 0 &&
-        var.steps >= var.info_display_next_step)
-        var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
 
     // Restore the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so the restart carries forward the EXACT
@@ -633,8 +638,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     // PT checkpoints carry the accepted velocity. The legacy boundary map can
     // change it (notably on oblique boundaries); the next PT solve imposes its
-    // own constraints at the next physical time.
-    if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+    // own constraints at the next physical time. After a remesh, the next step starts
+    // from the remapped velocity, which no boundary condition has touched yet.
+    if (!param.control.has_PT && var.checkpoint_stage != checkpoint_after_remesh)
+        apply_vbcs(param, var, *var.vel);
 
     if (param.ic.is_restarting_weakzone) {
         std::cout << "  Creating new weakzone...\n";
@@ -849,9 +856,12 @@ void isostasy_adjustment(const Param &param, Variables &var)
 }
 
 
-// Complete the mesh stage after an accepted physical step. Checkpoints precede
+// Complete the mesh stage after an accepted physical step. Regular checkpoints precede
 // this stage, so a restart at a quality-check boundary must also execute it.
-static double remesh_if_needed(const Param& param, Variables& var)
+// resumes_before_remesh: the restart read the frame written before this remesh, so it does
+// not write that frame again. Its state is the regular state of the step, so a restart with
+// other mesh settings may also not remesh.
+static double remesh_if_needed(const Param& param, Variables& var, bool resumes_before_remesh = false)
 {
     double min_quality = 1.0;
     if (param.control.has_moving_mesh)
@@ -859,8 +869,8 @@ static double remesh_if_needed(const Param& param, Variables& var)
         int quality_is_bad, bad_quality_index;
         quality_is_bad = bad_mesh_quality(param, var, bad_quality_index, min_quality);
         if (quality_is_bad) {
-            if (param.sim.has_output_during_remeshing) {
-                var.output->write_exact(var, false);
+            if (param.sim.has_output_during_remeshing && !resumes_before_remesh) {
+                var.output->write_exact(var, checkpoint_before_remesh);
             }
 
             monitor_before_remesh(param, var);
@@ -868,7 +878,7 @@ static double remesh_if_needed(const Param& param, Variables& var)
             monitor_remesh_update(param, var);
 
             if (param.sim.has_output_during_remeshing) {
-                var.output->write_exact(var, false);
+                var.output->write_exact(var, checkpoint_after_remesh);
             }
         }
     }
@@ -1111,11 +1121,7 @@ int main(int argc, const char* argv[])
     // Before the frame: the frame holds the monitor point state.
     monitor_initialize(param, var, monitor_checkpoint_state);
     // A restart rewrites the frame it read.
-    var.output->write_exact(var, true);
-
-    if (param.sim.is_restarting && var.steps > 0 &&
-        var.steps % param.mesh.quality_check_step_interval == 0)
-        remesh_if_needed(param, var);
+    var.output->write_exact(var, var.checkpoint_stage);
 
     if (!var.output_schedule_restored) {
         var.output_start_time = var.reference_frame_time;
@@ -1130,6 +1136,16 @@ int main(int argc, const char* argv[])
     if (!param.control.use_global_velocity_scaling)
         var.reference_frame_time = var.output_start_time +
             next_regular_frame * reference_interval_in_yr * YEAR2SEC;
+
+    // The rest of a restart step at a quality check, in the order of the time loop: after the
+    // output block above, the remesh stage, which a frame written after the remesh already holds,
+    // then the progress line's next step.
+    if (param.sim.is_restarting && var.steps % param.mesh.quality_check_step_interval == 0) {
+        if (var.steps > 0 && var.checkpoint_stage != checkpoint_after_remesh)
+            remesh_if_needed(param, var, var.checkpoint_stage == checkpoint_before_remesh);
+        if (var.steps >= var.info_display_next_step)
+            var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
+    }
 
     const int first_step = var.steps;  // a restart resumes the step count
     EarthquakeState earthquake;

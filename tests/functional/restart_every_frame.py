@@ -3,8 +3,11 @@
 
 Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.KEY=VALUE ...]
 
-1. Every frame holds a checkpoint. A restart from each frame but the last must
-   reproduce every later frame of the fresh run, byte for byte.
+1. Every frame holds a checkpoint. A restart from each frame of a run before its
+   last step must reproduce every later frame of the fresh run, byte for byte. With
+   sim.has_output_during_remeshing, this includes the frames before and after a remesh.
+   With monitor.enabled, each restart continues a copy of the fresh run's monitor CSV
+   files, which must end equal to the fresh run's.
 2. A run with sim.has_marker_output = no must refuse a restart: no frame holds the markers.
 3. A restart from a frame without checkpoint data, as the frame written at a fatal error,
    must stop with exit 22.
@@ -25,6 +28,8 @@ PER_PROCESS = ('walltime_sec',)
 
 def run(executable, cfg, output, name, timeout, **sim):
     cfg['sim'].update(modelname=name, **sim)
+    if cfg.has_section('monitor'):
+        cfg['monitor']['output_prefix'] = name + '_monitor'
     with (output / (name + '.cfg')).open('w') as stream:
         cfg.write(stream)
     with (output / (name + '.log')).open('w') as stream:
@@ -43,6 +48,16 @@ def fields(path):
                 result[name] = (value.shape, value.dtype.str, value.tobytes())
         stream.visititems(read_dataset)
     return result
+
+
+def monitor_files(output, name):
+    return sorted(output.glob(name + '_monitor_*.csv'))
+
+
+def step_of(output, name, frame):
+    import h5py
+    with h5py.File(output / f'{name}.save.{frame:06d}.vtkhdf', 'r') as stream:
+        return int(stream['steps'][0])
 
 
 def frames_of(output, name):
@@ -82,6 +97,7 @@ def main():
     for item in args.set:
         key, value = item.split('=', 1)
         section, option = key.split('.', 1)
+        cfg.setdefault(section, {})
         cfg[section][option] = value
     if cfg.getint('mesh', 'meshing_option', fallback=1) in (90, 91):
         poly = Path(cfg['mesh']['poly_filename'])
@@ -94,14 +110,27 @@ def main():
     assert run(executable, cfg, output, 'fresh', args.timeout, is_restarting='no') == 0
     frames = frames_of(output, 'fresh')
     assert len(frames) > 2, 'The config must write more than two frames'
-    for frame in frames[:-1]:
+    monitored = cfg.getboolean('monitor', 'enabled', fallback=False)
+    if monitored:
+        assert monitor_files(output, 'fresh'), 'The fresh run wrote no monitor CSV file'
+    # A run restarted at its last step runs one more step, so no frame of that step.
+    last_step = step_of(output, 'fresh', frames[-1])
+    starts = [f for f in frames if step_of(output, 'fresh', f) < last_step]
+    for frame in starts:
         name = f'from{frame}'
+        if monitored:
+            for path in monitor_files(output, 'fresh'):
+                shutil.copyfile(path, output / path.name.replace('fresh_', name + '_', 1))
         code = run(executable, cfg, output, name, args.timeout, is_restarting='yes',
                    restarting_from_modelname=str(output / 'fresh'),
                    restarting_from_frame=str(frame))
         assert code == 0, f'Restart from frame {frame} exited with {code}'
         assert frames_of(output, name) == [f for f in frames if f >= frame], name
         result.update(differences(output, 'fresh', name, [f for f in frames if f > frame]))
+        if monitored:
+            for path in monitor_files(output, 'fresh'):
+                if path.read_bytes() != (output / path.name.replace('fresh_', name + '_', 1)).read_bytes():
+                    result[f'{name}.{path.name}'] = ['monitor CSV']
 
     # 2. No marker output: no frame holds the markers.
     assert run(executable, cfg, output, 'nomarkers', args.timeout, is_restarting='no',
@@ -125,7 +154,7 @@ def main():
 
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert not result, result
-    print(f'PASS: restart from each of frames {frames[0]}-{frames[-2]} reproduces the run; '
+    print(f'PASS: restart from each of frames {starts[0]}-{starts[-1]} reproduces the run; '
           'frames without markers or checkpoint data are refused')
 
 

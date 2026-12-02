@@ -64,7 +64,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Output the markers in every frame? With no, no frame holds them, so the run cannot "
          "restart.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
-         "Output immediately before and after remeshing? A run cannot restart from these frames.")
+         "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
          "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, and stress.\n"
          "no: output instantaneous fields. The velocity and strain-rate might oscillate temporally.\n"

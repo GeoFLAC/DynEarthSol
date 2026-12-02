@@ -79,8 +79,19 @@ jobs:
       working-directory: ./tests/earthquake-moment-test
       run: make ndims=2 check && make ndims=3 check
 
-    - name: test 2d restart from every frame, averaged output on
-      run: OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg "$RUNNER_TEMP/restart-every-frame" --set sim.is_outputting_averaged_fields=yes
+    # One run of 2d-ep-irregular.cfg, with remeshing, restarted from each frame, also those
+    # before and after a remesh. The geotherm and thermal expansion
+    # make the remesh's bottom-temperature reset change the masses, so the restart from the
+    # frame after a remesh fails if remesh() builds them before that reset.
+    - name: test 2d restart from every frame, with remesh frames, averaged output, monitor points and a geotherm
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/restart-every-frame" --set sim.has_output_during_remeshing=yes
+        --set sim.is_outputting_averaged_fields=yes
+        --set monitor.enabled=yes --set monitor.num_points=2 --set 'monitor.points_x=[30e3, 50e3]'
+        --set 'monitor.points_z=[-2e3, -5e3]' --set monitor.remesh_output=both
+        --set monitor.step_interval=500 --set monitor.output_stress=yes
+        --set bc.mantle_temperature=1273 --set 'mat.alpha=[3e-5]'
 
     - name: test 2d RSF ATS benchmark subset
       run: bash 2d-rsf-ats.sh

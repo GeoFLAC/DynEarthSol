@@ -809,6 +809,14 @@ struct SurfaceInfo {
 class MatProps;
 class MarkerSet;
 class VirtualTopology;
+// Where in its step the state of a checkpoint frame is. Only sim.has_output_during_remeshing
+// writes the remesh stages.
+enum CheckpointStage {
+    checkpoint_regular = 0,
+    checkpoint_before_remesh = 1,
+    checkpoint_after_remesh = 2
+};
+
 struct Variables {
 #ifdef USEMPI
     MpiSimulation *mpi = nullptr; // owned by main; null in ordinary serial builds
@@ -825,6 +833,7 @@ struct Variables {
     int output_start_step;
     int output_next_regular_frame;
     bool output_schedule_restored;
+    CheckpointStage checkpoint_stage;  // of the frame a restart read
     int steps;
     int nremesh;        // this run's remeshes, which the time summary and the manifest count
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
