@@ -14,7 +14,8 @@ permissions:
 
 on:
   workflow_run:
-    workflows: ["macOS build", "OMP g++ matrix", "C++20 compatibility"]
+    # Glob patterns: a literal `+` needs a `\`, or GitHub cannot start the workflow.
+    workflows: ['macOS build', 'OMP g\+\+ matrix', 'C\+\+20 compatibility']
     types: [completed]
 
 jobs:
