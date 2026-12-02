@@ -18,11 +18,17 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
    marker file whose marker times are changed, frame 1 must restart. A frame with the
    markers, converted into a directory that holds an earlier conversion with its marker
    file, must keep that pair as <file>.old, byte for byte. A conversion whose last replace
-   fails must leave the earlier conversion in the directory as it was.
+   fails, and one that stops on a .info of another run, must leave the earlier conversion
+   in the directory as it was.
 3. A run with sim.has_marker_output = no must refuse a restart, and the converter its frame:
    no frame holds the markers.
 4. A restart from a frame without checkpoint data, as the frame written at a fatal error,
    must stop with exit 22.
+5. A restart reads no .info: one from a copy of frame 1 alone must continue bit-exactly.
+6. Dynearthsol.py, on a copy of the fresh run: the frames are the frame column of .info, and
+   each frame's step, time and mesh sizes are the frame's own (time to the bit, not .info's 7
+   digits). A frame whose file is gone, or that lacks these values (as from a build that did
+   not write them), takes its .info row. Without .info, the frames are those on disk.
 
 The output directory keeps the configs, logs and comparison.json.
 """
@@ -93,6 +99,51 @@ def differences(output, a, b, frames, root_only=False):
         if diff:
             result[f'{b}.{frame}'] = diff
     return result
+
+
+def check_readers(output, frames):
+    """Part 6, on a copy of the fresh run's frames and .info in output/readers."""
+    import h5py
+    import Dynearthsol
+    d = output / 'readers'
+    d.mkdir()
+    for path in [output / 'fresh.info'] + [output / f'fresh.save.{f:06d}.vtkhdf' for f in frames]:
+        shutil.copyfile(path, d / path.name)
+    model = str(d / 'fresh')
+    frame_file = lambda f: d / f'fresh.save.{f:06d}.vtkhdf'
+
+    def values(frame):
+        with h5py.File(frame_file(frame), 'r') as stream:
+            return dict(steps=int(stream['steps'][0]), time=float(stream['time_sec'][0]),
+                        nnode=int(stream['nnode'][0]), nelem=int(stream['nelem'][0]))
+
+    def read(des, i):
+        return dict(steps=des.steps[i], time=des.time[i], nnode=des.nnode_list[i],
+                    nelem=des.nelem_list[i])
+
+    rows = [line.split() for line in (d / 'fresh.info').read_text().splitlines() if line.strip()]
+    row_of = {int(r[0]): dict(steps=int(r[1]), time=float(r[2]), nnode=int(r[5]),
+                              nelem=int(r[6])) for r in rows}
+    assert [int(r[0]) for r in rows] == frames, 'fresh.info does not list the frames on disk'
+    assert any(row_of[f]['time'] != values(f)['time'] for f in frames), \
+        'the .info times equal the frames\'; the check cannot tell the two sources apart'
+    gone, old = frames[2], frames[1]
+    des = Dynearthsol.Dynearthsol(model)
+    assert des.frames == frames, des.frames
+    for i, f in enumerate(frames):
+        assert read(des, i) == values(f), (f, read(des, i))
+    # A frame whose file is gone, and a frame without the values: their .info rows.
+    shutil.move(frame_file(gone), d / 'gone.vtkhdf')
+    with h5py.File(frame_file(old), 'r+') as stream:
+        del stream['steps']
+    des = Dynearthsol.Dynearthsol(model)
+    assert des.frames == frames, des.frames
+    for f in (gone, old):
+        assert read(des, frames.index(f)) == row_of[f], f
+    # Without .info: the frames on disk.
+    (d / 'fresh.info').unlink()
+    des = Dynearthsol.Dynearthsol(model)
+    assert des.frames == [f for f in frames if f != gone], des.frames
 
 
 def convert(output, model, frame, outdir):
@@ -191,6 +242,40 @@ def check_failed_replace_restores(output, names):
                              sorted(set(after) ^ set(before)))
 
 
+def check_info_keeps_destination(output):
+    '''A .vtkhdf pair of revision 4 made from fresh's frame 1, without its step and mesh sizes,
+    which the converter takes from .info: converted once, then again with a .info of another
+    time, which must stop and leave the first conversion.'''
+    import h5py
+    d = output / 'pair'
+    d.mkdir()
+    save = d / 'pair.save.000001.vtkhdf'
+    shutil.copyfile(output / 'fresh.save.000001.vtkhdf', save)
+    with h5py.File(save, 'r+') as stream:
+        stream.attrs['revision'] = 4
+        for name in ('steps', 'nnode', 'nelem', 'nseg'):
+            del stream[name]
+    with h5py.File(save, 'r') as stream:
+        ndims = stream.attrs['ndims']
+    with h5py.File(d / 'pair.chkpt.000001.vtkhdf', 'w') as stream:
+        stream.attrs['revision'] = 4
+        stream.attrs['ndims'] = ndims
+    shutil.copyfile(output / 'fresh.info', d / 'pair.info')
+    assert convert(output, 'pair/pair', 1, 'pair-converted').returncode == 0
+    first = (output / 'pair-converted' / 'pair.save.000001.vtkhdf').read_bytes()
+    rows = (d / 'pair.info').read_text().splitlines(keepends=True)
+    for i, row in enumerate(rows):
+        cols = row.split()
+        if cols and int(cols[0]) == 1:
+            rows[i] = row.replace(cols[2], ('%12.6e' % (2 * float(cols[2]) + 1)).strip(), 1)
+    (d / 'pair.info').write_text(''.join(rows))
+    converted = convert(output, 'pair/pair', 1, 'pair-converted')
+    assert converted.returncode != 0 and 'the .info is of another run' in converted.stderr, converted
+    assert (output / 'pair-converted' / 'pair.save.000001.vtkhdf').read_bytes() == first, \
+        'A conversion that stopped on .info changed the frame of an earlier conversion'
+    assert not list((output / 'pair-converted').glob('*.tmp')), 'The converter left its .tmp file'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -273,6 +358,7 @@ def main():
                restarting_from_frame='1', has_separate_marker_file='yes') == 0
     result.update(differences(output, 'split', 'fromconverted', later))
     check_frame_id(executable, cfg, output, args.timeout)
+    check_info_keeps_destination(output)
 
     # 3. No marker output: no frame holds the markers.
     assert run(executable, cfg, output, 'nomarkers', args.timeout, is_restarting='no',
@@ -295,11 +381,23 @@ def main():
     assert code == 22, f'A restart from a frame without checkpoint data exited with {code}'
     assert 'holds no checkpoint data' in (output / 'nockpt1.log').read_text()
 
+    # 5. A copy of frame 1 without .info. run() keeps the options of the parts before.
+    shutil.copyfile(output / 'fresh.save.000001.vtkhdf', output / 'noinfo.save.000001.vtkhdf')
+    assert run(executable, cfg, output, 'noinfo1', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'noinfo'), restarting_from_frame='1',
+               has_marker_output='yes', has_separate_marker_file='no') == 0
+    assert '.info' not in (output / 'noinfo1.log').read_text()
+    result.update(differences(output, 'fresh', 'noinfo1', [f for f in frames if f > 1]))
+
+    # 6. The Python reader.
+    check_readers(output, frames)
+
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert not result, result
     print(f'PASS: restart from each of frames {starts[0]}-{starts[-1]} reproduces the run; '
           'frames without markers or checkpoint data, or with the marker file of another write, '
-          'are refused; a failed conversion keeps the earlier one')
+          'are refused; a failed conversion keeps the earlier one; a frame without .info restarts; '
+          'Dynearthsol.py lists the frames of .info with the frames\' values')
 
 
 if __name__ == '__main__':

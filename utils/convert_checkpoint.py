@@ -19,6 +19,9 @@ the MMG remesher reads:
                        in such a checkpoint;
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
+A pair whose frame does not hold its step and mesh sizes (steps, nnode, nelem,
+nseg), as from a build that did not write them into the frames, gets them from
+the frame's row in MODEL.info: DES takes them from the frame.
 The frame and MODEL.info go to DIR, and DES restarts from them with
   restarting_from_modelname = DIR/<the last part of MODEL>
   restarting_from_frame = FRAME
@@ -167,6 +170,38 @@ def add_element_sizes(path):
     return 'without MMG, element-size records added'
 
 
+def add_frame_sizes(path, source, model, frame):
+    """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
+    PATH, converted from SOURCE, if it holds none of them; say which."""
+    names = ('steps', 'nnode', 'nelem', 'nseg')
+    with h5py.File(path, 'r+') as f:
+        held = [name in f for name in names]
+        if all(held):
+            return ''
+        assert not any(held), (path, held)
+        row = None
+        if os.path.isfile(model + '.info'):
+            # columns as Output::write_info() in output.cxx: frame, steps, time, dt,
+            # walltime, nnode, nelem, nseg
+            with open(model + '.info') as stream:
+                for line in stream:
+                    cols = line.split()
+                    if cols and int(cols[0]) == frame:
+                        row = cols
+        if row is None:
+            die('%s holds no step and mesh sizes, and %s.info is missing or has no row of '
+                'frame %d' % (source, model, frame))
+        # A .info of another run under this name has a row of this frame too; its time has 7
+        # digits (%12.6e in Output::write_info()).
+        time = next((float(f[k][0]) for k in ('time_sec', 'time') if k in f), None)
+        if time is not None and abs(float(row[2]) - time) > 1e-6 * abs(time):
+            die('%s.info gives time %s s for frame %d, but %s is at %.6e s: the .info is of '
+                'another run' % (model, row[2], frame, source, time))
+        for name, col in zip(names, (1, 5, 6, 7)):
+            f.create_dataset(name, data=np.array([int(row[col])], dtype=I4))
+    return ', step and mesh sizes added from %s.info' % model
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('model', help='output path prefix of the run, without an extension')
@@ -235,7 +270,7 @@ def main():
     tmp = dst['save'] + '.tmp'
     created, moved, n = [tmp], [], 1
     try:
-        sizes = build_frame(kind, src, tmp)
+        sizes = build_frame(kind, src, tmp, args.model, args.frame)
         while any(os.path.exists(backup(path, n)) for path in dst.values()):
             n += 1
         for path in dst.values():
@@ -269,7 +304,7 @@ def backup(path, n):
     return path + '.old' + ('' if n == 1 else str(n))
 
 
-def build_frame(kind, src, out):
+def build_frame(kind, src, out, model, frame):
     '''Write the converted frame of SRC to OUT and return the note on what was added.'''
     if kind == '.vtkhdf pair':
         # The save file keeps its VTKHDF layout; the checkpoint's records join it at the root.
@@ -293,7 +328,9 @@ def build_frame(kind, src, out):
         write_hdf5(out, ndims, arrays)
     else:
         shutil.copyfile(src['save'] + '.vtkhdf', out)
-    return add_element_sizes(out)
+    is_pair = kind != 'checkpoint frame'
+    sizes = add_frame_sizes(out, src['save'], model, frame) if is_pair else ''
+    return add_element_sizes(out) + sizes
 
 
 if __name__ == '__main__':
