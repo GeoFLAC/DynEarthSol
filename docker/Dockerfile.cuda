@@ -46,9 +46,10 @@ COPY --from=sdk /opt/nvidia/hpc_sdk /opt/nvidia/hpc_sdk
 # not, and the build leans on more of it than just the compiler:
 #   gcc, g++       nvc++ has no standard library of its own (see the FROM note),
 #                  and the mmg build names them explicitly.
-#   git            the Makefile initialises the nanoflann, knn-bvh and mmg
-#                  submodules itself and aborts outright when git is missing;
-#                  the workflow also marks the checkout a safe.directory first.
+#   git            actions/checkout fetches the nanoflann, knn-bvh and mmg
+#                  submodules with it, and stops on `submodules:` without
+#                  it. The workflow also marks the checkout a safe.directory
+#                  first.
 #   ca-certificates  so those submodule fetches can reach github.com.
 #   cmake          configures the mmg submodule.
 RUN apt-get update && \
