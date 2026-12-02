@@ -43,20 +43,25 @@ Install the dependencies with your package manager; the build finds them on its
 own, with no paths to edit and none to pass on the command line.
 
 ```bash
-# macOS (Homebrew) -- libomp because Apple clang ships no OpenMP runtime
+# macOS (Homebrew, with the Xcode Command Line Tools for clang, make and git)
+# -- libomp because Apple clang ships no OpenMP runtime
 brew install libomp cmake hdf5
 
 # Debian / Ubuntu
-sudo apt install g++ make cmake libhdf5-dev
+sudo apt install git g++ make cmake libhdf5-dev
 
 # Fedora / RHEL
-sudo dnf install gcc-c++ make cmake hdf5-devel
+sudo dnf install git gcc-c++ make cmake hdf5-devel
 ```
 
 The requirements in detail:
 * You will need a C++17 compiler: g++ 8 or newer, nvc++ 25.7 or newer (NVIDIA
   HPC SDK), or clang++ 5 or newer. CI builds with g++ 8 through 15, nvc++
-  25.7, clang 18 and the Apple clang of the current macOS runner.
+  25.7, clang 14 and 18, and the Apple clang of the current macOS runner.
+  Intel's compilers, the classic `icpc` and the oneAPI `icpx`, are not
+  supported, nor is PGI's `pgc++`: `make check-deps` refuses them.
+* Git, which `make` uses to fetch the submodules (see
+  [Getting the Source Code](#getting-the-source-code)).
 * cmake 3.5 or newer, which configures the `mmg` submodule (see
   [Submodules](#submodules)).
 * [HDF5](https://www.hdfgroup.org/solutions/hdf5/): DES writes its results in
