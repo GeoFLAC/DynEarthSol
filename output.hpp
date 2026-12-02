@@ -4,6 +4,8 @@
 #include "array2d.hpp"
 #include "runtime_info.hpp"
 
+class HDF5Output;
+
 class Output
 {
 #ifdef USEMPI
@@ -41,7 +43,10 @@ private:
     double_vec delta_plstrain_avg;
 
     void write_info(const Variables& var, double dt);
-    void _write(const Variables& var, bool disable_averaging=false);
+    // is_checkpoint: the frame holds the arrays a restart needs; false only for the frames of
+    // sim.has_output_during_remeshing and the frame written at a fatal error.
+    void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false);
+    void write_checkpoint_arrays(HDF5Output& bin, const Variables& var) const;
     // Shared with compact compute ranks; the caller waits before host use.
     static void average_fields(const Variables&, int interval, double& time0,
                                array_t& coord0, tensor_t& strain0,
@@ -53,9 +58,8 @@ public:
            int start_frame);
     ~Output();
     void write(Variables& var);
-    void write_exact(Variables& var);
+    void write_exact(Variables& var, bool is_checkpoint);
     void write_exact_error(const Variables& var);
-    void write_checkpoint(const Param& param, const Variables& var);
     void average_fields(Variables& var);
     // The running peak with one more sample folded in, for the manifest's end record.
     double update_peak_rss_gib();

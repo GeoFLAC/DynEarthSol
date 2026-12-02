@@ -53,22 +53,18 @@ static void declare_parameters(opt::Registry &cfg,
          "[build] then [runtime]. On by default: it is the start-of-run report every\n"
          "run printed before this option. The .manifest is written regardless.")
 
-        ("sim.checkpoint_frame_interval", opt::value<int>(&p.sim.checkpoint_frame_interval)->default_value(10),
-         "How frequent to write checkpoint file (used for restarting simulation)?")
         ("sim.restarting_from_modelname", opt::value<std::string>(&p.sim.restarting_from_modelname),
-         "Prefix for the checkpoint and save files for restarting.")
+         "Prefix of the frame files to restart from.")
         ("sim.restarting_from_frame", opt::value<int>(&p.sim.restarting_from_frame),
-         "Which output frame to read for restarting?")
+         "Which frame to restart from? Every frame holds the checkpoint data a restart needs.")
         ("sim.is_restarting", opt::value<bool>(&p.sim.is_restarting)->default_value(false),
-         "Restarting from previous checkpoint file?")
+         "Restart from a frame?")
 
-        ("sim.has_initial_checkpoint", opt::value<bool>(&p.sim.has_initial_checkpoint)->default_value(true),
-         "Output checkpoint file at 0th step?")
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
-         "Output the markers in every frame? With no, no frame holds them, not even a checkpoint "
-         "frame, so the run cannot restart.")
+         "Output the markers in every frame? With no, no frame holds them, so the run cannot "
+         "restart.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
-         "Output immediately before and after remeshing?")
+         "Output immediately before and after remeshing? A run cannot restart from these frames.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
          "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, and stress.\n"
          "no: output instantaneous fields. The velocity and strain-rate might oscillate temporally.\n"
@@ -1416,9 +1412,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     // Both are modulo divisors, the first one just below, so a zero is a SIGFPE.
     if (p.mesh.quality_check_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "mesh.quality_check_step_interval must be positive.");
-    }
-    if (p.sim.checkpoint_frame_interval < 1) {
-        die(EXIT_CONFIG_VALUE, "sim.checkpoint_frame_interval must be positive.");
     }
     // A restart reads the markers from a frame, so a run without them cannot restart.
     if (! p.sim.has_marker_output)

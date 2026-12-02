@@ -142,14 +142,12 @@ struct Sim {
     double output_time_interval_in_yr;
     int max_steps;
     int output_step_interval;
-    int checkpoint_frame_interval;
     int restarting_from_frame;
     int hdf5_compression_level;
     int info_display_step_interval;
     bool has_runtime_info_display;
     bool is_outputting_averaged_fields;
     bool is_restarting;
-    bool has_initial_checkpoint;
     bool has_output_during_remeshing;
     bool has_marker_output;
     int earthquake_output_step_interval;

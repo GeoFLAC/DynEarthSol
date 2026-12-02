@@ -6,7 +6,6 @@
 
 #include "constants.hpp"
 #include "output.hpp"
-#include "utils.hpp"
 
 bool output_allowed(const Param& param, const Variables& var)
 {
@@ -68,11 +67,6 @@ void handle_ats_output(const Param& param,
         state.allow_earthquake_output &&
         output_allowed(param, var)) {
 
-        if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-            ScopedTimer timer(var.func_time.output_time);
-            output.write_checkpoint(param, var);
-        }
-
         output.write(var);
 
         state.last_output_step = var.steps;
@@ -85,11 +79,6 @@ void handle_ats_output(const Param& param,
             wrote_earthquake_output && state.last_output_step == var.steps;
 
         if (!regular_frame_satisfied_by_earthquake_output) {
-            if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-                ScopedTimer timer(var.func_time.output_time);
-                output.write_checkpoint(param, var);
-            }
-
             output.write(var);
         }
 

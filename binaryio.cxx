@@ -86,8 +86,8 @@ void rename_to_old_backup(const char *filename) {
 
 
 HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
-                       const bool is_chkpt, const bool rename_if_exists)
-    : compression_level(hdf5_compression_level), is_checkpoint(is_chkpt)
+                       const bool rename_if_exists)
+    : compression_level(hdf5_compression_level)
 {
     if (rename_if_exists) rename_to_old_backup(filename);
 
@@ -230,19 +230,17 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
 
         nnode = var.nnode;
         nelem = var.nelem;
+        // the lengths of the checkpoint arrays that are per segment and per top element
+        nseg = var.segment->size();
+        etop = var.surfinfo.etop;
 
-        if (!is_checkpoint) {
-            write_nodal_vec_array(*var.coord, "Points", nnode);
+        write_nodal_vec_array(*var.coord, "Points", nnode);
 
-            int_vec buffer;
-            var.connectivity->pack_to(buffer);
-            int* conn_ptr = buffer.data();
-            int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
-            write_array(int_tmp, "Connectivity",  nelem*nnode_cell);
-        } else {
-            nseg = var.segment->size();
-            etop = var.surfinfo.etop;
-        }
+        int_vec buffer;
+        var.connectivity->pack_to(buffer);
+        int* conn_ptr = buffer.data();
+        int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
+        write_array(int_tmp, "Connectivity",  nelem*nnode_cell);
     } else {
         kind = "marker";
         // The blocks are numbered in file order, after the grid block.
@@ -253,33 +251,28 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
 
         nnode = ms->get_nmarkers();
         nelem = nnode;
+        nseg = 0;
+        etop = 0;
 
-        if (!is_checkpoint) {
-            array_t mcoord(nnode);
-            ms->calculate_marker_coord(var, mcoord); // coordinate of markers
-            write_nodal_vec_array(mcoord, "Points", nnode);
+        array_t mcoord(nnode);
+        ms->calculate_marker_coord(var, mcoord); // coordinate of markers
+        write_nodal_vec_array(mcoord, "Points", nnode);
 
-            int_vec int_tmp(nelem);
-            for (int i=0; i<nelem; i++) int_tmp[i] = i;
-            write_array(int_tmp, "Connectivity",  nelem);
-        } else {
-            nseg = 0;
-            etop = 0;
-        }
+        int_vec int_tmp(nelem);
+        for (int i=0; i<nelem; i++) int_tmp[i] = i;
+        write_array(int_tmp, "Connectivity",  nelem);
     }
 
-    if (!is_checkpoint) {
-        int_vec offset(nelem+1);
-        for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
-        write_array(offset, "Offsets",  nelem+1);
+    int_vec offset(nelem+1);
+    for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
+    write_array(offset, "Offsets",  nelem+1);
 
-        uchar_vec types(nelem, cell_type);
-        write_array(types, "Types",  nelem);
+    uchar_vec types(nelem, cell_type);
+    write_array(types, "Types",  nelem);
 
-        write_scalar(nnode, "NumberOfPoints");
-        write_scalar(nelem, "NumberOfCells");
-        write_scalar(nelem * nnode_cell, "NumberOfConnectivityIds");
-    }
+    write_scalar(nnode, "NumberOfPoints");
+    write_scalar(nelem, "NumberOfCells");
+    write_scalar(nelem * nnode_cell, "NumberOfConnectivityIds");
     write_attribute(link_idx, "Index", gid_block);
     H5Gclose(gid_block);
     has_metadata = true;

@@ -10,9 +10,9 @@
 #include "H5Spublic.h"
 #include "array2d.hpp"
 
-// Layout revision of the frame and checkpoint files: each file's "revision" attribute, which
-// a restart checks. Bump it whenever the layout changes.
-#define FILE_REVISION 4
+// Layout revision of the frame files: each file's "revision" attribute, which a restart
+// checks. Bump it whenever the layout changes.
+#define FILE_REVISION 5
 
 struct BuildInfo;
 struct CpuInfo;
@@ -29,7 +29,6 @@ private:
     long nnode = 0, nelem = 0, nseg = 0, etop = 0, nnode_cell = 0;
     bool has_metadata = false;
     int nmarker_blocks = 0;  // marker blocks written so far
-    const bool is_checkpoint;
     std::string kind, block_base;
 
     void write_header();
@@ -37,7 +36,7 @@ private:
 
 public:
     HDF5Output(const char *filename, const int hdf5_compression_level,
-               const bool is_chkpt=false, const bool rename_if_exists=false);
+               const bool rename_if_exists=false);
     ~HDF5Output();
 
     template<typename T>

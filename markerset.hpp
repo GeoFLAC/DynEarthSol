@@ -12,7 +12,7 @@ class MarkerSet
 public:
     MarkerSet( const Param& param, Variables& var, const std::string& name );
     template <class T>
-    MarkerSet( const Param& param, Variables& var, T& bin_save, T& bin_chkpt, const std::string& name );
+    MarkerSet( const Param& param, Variables& var, T& bin, const std::string& name );
     ~MarkerSet()
     {
         delete _slope;
@@ -47,9 +47,7 @@ public:
     void remove_markers(const Param& param, const Variables& var, int_vec& markers, int_vec2D& markers_in_elem);
     void resize(const int);
     template <class T>
-    void write_chkpt_file(T &bin) const;
-    template <class T>
-    void read_chkpt_file(Variables &var, T &bin_save, T &bin_chkpt);
+    void read_save_file(Variables &var, T &bin);
     template <class T>
     void write_save_file(const Variables &var, T &bin) const;
     void calculate_marker_coord(const Variables &var, array_t& points) const;

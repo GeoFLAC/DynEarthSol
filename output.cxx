@@ -134,7 +134,7 @@ void Output::write_info(const Variables& var, double dt)
 }
 
 
-void Output::_write(const Variables& var, bool disable_averaging)
+void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging)
 {
 #ifdef USEMPI
     if (var.mpi) var.mpi->collect(var, is_averaged && !disable_averaging);
@@ -153,7 +153,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     char filename[256];
     std::snprintf(filename, 255, "%s.save.%06d.vtkhdf", modelname.c_str(), frame);
-    HDF5Output bin(filename, hdf5_compression_level, false,
+    HDF5Output bin(filename, hdf5_compression_level,
                    may_overwrite_ && (frame == start_frame_));
 
     bin.write_block_metadata(var, "grid");
@@ -276,6 +276,9 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     bin.write_array(*var.bcflag, "bcflag", var.bcflag->size());
 
+    if (is_checkpoint)
+        write_checkpoint_arrays(bin, var);
+
     if (has_marker_output) {
         for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
             bin.write_block_metadata(var, (*ms)->get_name(), *ms);
@@ -316,15 +319,15 @@ void Output::_write(const Variables& var, bool disable_averaging)
 void Output::write(Variables& var)
 {
     ScopedTimer timer(var.func_time.output_time);
-    _write(var);
+    _write(var, true);
     var.noutput += 1;
 }
 
 
-void Output::write_exact(Variables& var)
+void Output::write_exact(Variables& var, bool is_checkpoint)
 {
     ScopedTimer timer(var.func_time.output_time);
-    _write(var, true);
+    _write(var, is_checkpoint, true);
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
@@ -333,7 +336,7 @@ void Output::write_exact(Variables& var)
 
 void Output::write_exact_error(const Variables& var)
 {
-    _write(var, true);
+    _write(var, false, true);
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
@@ -419,22 +422,9 @@ void Output::average_fields(const Variables& var, int interval, double& time0,
 }
 
 
-void Output::write_checkpoint(const Param& param, const Variables& var)
+// The state a restart needs beyond the fields of every frame, into the frame's grid block.
+void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var) const
 {
-#ifdef USEMPI
-    if (var.mpi) var.mpi->collect(var);
-#endif
-    PROFILE_RANGE(__FUNCTION__);
-    char filename[256];
-    std::snprintf(filename, 255, "%s.chkpt.%06d.vtkhdf", modelname.c_str(), frame);
-    HDF5Output bin(filename, hdf5_compression_level, true,
-                   may_overwrite_ && (frame == start_frame_));
-
-    bin.write_block_metadata(var, "grid");
-
-    bin.write_run_provenance(build, cpu, dev, restart_from, peak_rss_gib);
-
-    bin.write_scalar(var.time, "time");
     bin.write_scalar(var.info_display_next_step, "info_display_next_step");
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
@@ -443,20 +433,20 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
-    const double_vec controls = dt_controls(param);
+    const double_vec controls = dt_controls(param_);
     bin.write_scalar(1, "dt controls version");
     bin.write_aux_array(controls, "dt controls", controls.size());
-    const MonitorCheckpoint monitor = monitor_checkpoint(param, var);
+    const MonitorCheckpoint monitor = monitor_checkpoint(param_, var);
     if (!monitor.positions.empty()) {
-        bin.write_scalar(param.monitor.num_points, "monitor point count");
+        bin.write_scalar(param_.monitor.num_points, "monitor point count");
         bin.write_aux_array(monitor.positions, "monitor point positions", monitor.positions.size());
         bin.write_aux_array(monitor.elements, "monitor point elements", monitor.elements.size());
         bin.write_aux_array(monitor.weights, "monitor point weights", monitor.weights.size());
     }
-    if (param.control.has_hydraulic_diffusion)
+    if (param_.control.has_hydraulic_diffusion)
         bin.write_array(*var.dppressure, "pending pore pressure increment", var.dppressure->size());
-    if (param.control.has_PT) {
-        if (param.control.PT_use_running_scale) {
+    if (param_.control.has_PT) {
+        if (param_.control.PT_use_running_scale) {
             bin.write_scalar(var.PT_initial_residual_max, "PT initial residual maximum");
             bin.write_scalar(static_cast<int>(var.PT_skip_scale_update), "PT skip scale update");
         }
@@ -465,8 +455,8 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.output_start_time, "output start time");
     bin.write_scalar(var.output_start_step, "output start step");
     bin.write_scalar(var.output_next_regular_frame, "next regular frame");
-    bin.write_scalar(param.sim.output_step_interval, "output step interval");
-    bin.write_scalar(param.sim.output_time_interval_in_yr, "output time interval");
+    bin.write_scalar(param_.sim.output_step_interval, "output step interval");
+    bin.write_scalar(param_.sim.output_time_interval_in_yr, "output time interval");
     bin.write_scalar(var.nremesh_prior + var.nremesh, "nremesh");
 
     bin.write_array(*var.segment, "segment", var.segment->size());
@@ -554,11 +544,8 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
             }
         }
     }
-    if (param.mat.is_plane_strain)
+    if (param_.mat.is_plane_strain)
         bin.write_array(*var.stressyy, "stressyy", var.stressyy->size());
-    if (param.mat.rheol_type & MatProps::rh_rsf) {
-        bin.write_array(*var.state_variable, "friction state variable", var.state_variable->size());
-    }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged
     // binning the continuous run had at this step, instead of a fresher rebuild
@@ -580,10 +567,5 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         // its length is recorded alongside vtopo_len for the restart reader.
         int_vec vt_dlen(1, static_cast<int>(vt_d.size()));
         bin.write_aux_array(vt_dlen, "vtopo_dbl_len", vt_dlen.size());
-    }
-
-    for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
-        bin.write_block_metadata(var, (*ms)->get_name(), *ms);
-        (*ms)->write_chkpt_file(bin);
     }
 }

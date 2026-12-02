@@ -253,12 +253,12 @@ void init(const Param& param, Variables& var)
 
 void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
-    std::cout << "Initializing mesh and field data from checkpoints...\n";
+    std::cout << "Initializing mesh and field data from a checkpoint frame...\n";
 
     char filename_save[256];
     std::snprintf(filename_save, 255, "%s.save.%06d.vtkhdf",
                   param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
-    HDF5Input bin_save(filename_save);
+    HDF5Input bin(filename_save);
     std::cout << "  Reading " << filename_save << "...\n";
 
     char filename[256];
@@ -292,22 +292,23 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 
     if (!got_meta) {
-        if (bin_save.has_array("steps") && bin_save.has_array("nseg")) {
-            bin_save.read_scalar(var.steps, "steps");
-            bin_save.read_scalar(var.nnode, "nnode");
-            bin_save.read_scalar(var.nelem, "nelem");
-            bin_save.read_scalar(var.nseg, "nseg");
+        if (bin.has_array("steps") && bin.has_array("nseg")) {
+            bin.read_scalar(var.steps, "steps");
+            bin.read_scalar(var.nnode, "nnode");
+            bin.read_scalar(var.nelem, "nelem");
+            bin.read_scalar(var.nseg, "nseg");
         } else {
             die_error(EXIT_IO_RESTART, "cannot read frame metadata from ", filename, " and ",
                       filename_save, " has none embedded.");
         }
     }
 
-    char filename_chkpt[256];
-    std::snprintf(filename_chkpt, 255, "%s.chkpt.%06d.vtkhdf",
-                  param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
-    HDF5Input bin_chkpt(filename_chkpt);
-    std::cout << "  Reading " << filename_chkpt << "...\n";
+    // The frame written at a fatal error holds no segments.
+    if (!bin.has_array("segment")) {
+        die_error(EXIT_IO_RESTART, filename_save, " holds no checkpoint data, so the run cannot "
+                  "restart from it. Every frame holds it except the frames of "
+                  "sim.has_output_during_remeshing and the frame written at a fatal error.");
+    }
 
     //
     // Following the same procedure in init()
@@ -316,17 +317,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // Reading mesh, replacing create_new_mesh()
     {
         var.coord = new array_t(var.nnode);
-        bin_save.read_array(*var.coord, "coordinate");
+        bin.read_array(*var.coord, "coordinate");
         var.connectivity = new conn_t(var.nelem);
-        bin_save.read_array(*var.connectivity, "connectivity");
+        bin.read_array(*var.connectivity, "connectivity");
 
         var.segment = new segment_t(var.nseg);
-        bin_chkpt.read_array(*var.segment, "segment");
+        bin.read_array(*var.segment, "segment");
         var.segflag = new segflag_t(var.nseg);
-        bin_chkpt.read_array(*var.segflag, "segflag");
-        // Note: regattr is not needed for restarting
-        // var.regattr = new regattr_t(var.nelem);
-        // bin_chkpt.read_array(*var.regattr, "regattr", var.nelem);
+        bin.read_array(*var.segflag, "segflag");
+        // regattr is not needed for restarting
     }
 
     create_boundary_flags(var);
@@ -336,12 +335,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // create_neighbor(var);
     create_elemmarkers(param, var);
 
+    // Replacing create_markers()
     // sim.has_marker_output = no writes no markers, so no frame of such a run can restart.
-    if (!bin_save.has_array("markerset.nmarkers"))
+    if (!bin.has_array("markerset.nmarkers"))
         die_error(EXIT_IO_RESTART, filename_save, " holds no markers (sim.has_marker_output = no), "
                   "so the run cannot restart from it.");
-    // Replacing create_markers()
-    var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("markerset")));
+    var.markersets.push_back(new MarkerSet(param, var, bin, std::string("markerset")));
 
     allocate_variables(param, var);
     var.init_elem_size_n->resize(var.nnode);
@@ -350,27 +349,27 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     create_top_elems(var);
     create_surface_info(param,var,var.surfinfo);
 
-    bin_save.read_array(*var.coord0, "coord0");
+    bin.read_array(*var.coord0, "coord0");
 
     // Misc. items
     {
-        bin_chkpt.read_scalar(var.time, "time");
-        bin_chkpt.read_scalar(var.info_display_next_step, "info_display_next_step");
-        bin_chkpt.read_scalar(var.compensation_pressure, "compensation_pressure");
-        bin_chkpt.read_scalar(var.bottom_temperature, "bottom_temperature");
-        bin_chkpt.read_scalar(var.dt, "dt");
-        bin_chkpt.read_scalar(var.max_global_vel_mag, "max_global_vel_mag");
-        bin_chkpt.read_scalar(var.reference_frame_time, "reference_frame_time");
-        bin_chkpt.read_scalar(var.last_remesh_time, "last_remesh_time");
-        bin_chkpt.read_scalar(var.nremesh_prior, "nremesh");
+        bin.read_scalar(var.time, "time_sec");
+        bin.read_scalar(var.info_display_next_step, "info_display_next_step");
+        bin.read_scalar(var.compensation_pressure, "compensation_pressure");
+        bin.read_scalar(var.bottom_temperature, "bottom_temperature");
+        bin.read_scalar(var.dt, "dt");
+        bin.read_scalar(var.max_global_vel_mag, "max_global_vel_mag");
+        bin.read_scalar(var.reference_frame_time, "reference_frame_time");
+        bin.read_scalar(var.last_remesh_time, "last_remesh_time");
+        bin.read_scalar(var.nremesh_prior, "nremesh");
         if (param.control.has_PT && param.control.PT_use_running_scale) {
-            const int fields = bin_chkpt.has_array("PT initial residual maximum") +
-                bin_chkpt.has_array("PT skip scale update");
+            const int fields = bin.has_array("PT initial residual maximum") +
+                bin.has_array("PT skip scale update");
             if (fields != 2)
                 die(EXIT_IO_RESTART, "Running-scale PT restart requires its complete checkpoint state.");
             int skip = 0;
-            bin_chkpt.read_scalar(var.PT_initial_residual_max, "PT initial residual maximum");
-            bin_chkpt.read_scalar(skip, "PT skip scale update");
+            bin.read_scalar(var.PT_initial_residual_max, "PT initial residual maximum");
+            bin.read_scalar(skip, "PT skip scale update");
             if (!std::isfinite(var.PT_initial_residual_max) || var.PT_initial_residual_max < 0 ||
                 (skip != 0 && skip != 1))
                 die(EXIT_IO_RESTART, "Invalid running-scale PT checkpoint state.");
@@ -379,14 +378,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
         {
             // Prefer the common keys; older PT checkpoints use a "PT " prefix.
-            auto read_clock = [&bin_chkpt](auto& value, const char* name) {
-                if (bin_chkpt.has_array(name)) {
-                    bin_chkpt.read_scalar(value, name);
+            auto read_clock = [&bin](auto& value, const char* name) {
+                if (bin.has_array(name)) {
+                    bin.read_scalar(value, name);
                     return 1;
                 }
                 const std::string alias = std::string("PT ") + name;
-                if (!bin_chkpt.has_array(alias.c_str())) return 0;
-                bin_chkpt.read_scalar(value, alias);
+                if (!bin.has_array(alias.c_str())) return 0;
+                bin.read_scalar(value, alias);
                 return 1;
             };
             const int fields = read_clock(var.output_start_time, "output start time") +
@@ -402,15 +401,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             } else if (var.steps > 0) {
                 std::cerr << "Warning: checkpoint lacks output schedule; using legacy restart scheduling.\n";
             }
-            const int periods = bin_chkpt.has_array("output step interval") +
-                bin_chkpt.has_array("output time interval");
+            const int periods = bin.has_array("output step interval") +
+                bin.has_array("output time interval");
             if (periods != 0 && (periods != 2 || fields != 3))
                 die(EXIT_IO_RESTART, "Incomplete output cadence in checkpoint.");
             if (periods == 2) {
                 int step_interval;
                 double time_interval;
-                bin_chkpt.read_scalar(step_interval, "output step interval");
-                bin_chkpt.read_scalar(time_interval, "output time interval");
+                bin.read_scalar(step_interval, "output step interval");
+                bin.read_scalar(time_interval, "output time interval");
                 if (step_interval != param.sim.output_step_interval ||
                     time_interval != param.sim.output_time_interval_in_yr) {
                     // An explicitly changed cadence starts at the restart point.
@@ -435,24 +434,24 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // index. has_array-gated: a checkpoint written by a run without the grid
     // has no vtopo arrays -> var.vtopo stays null and the first
     // phase_changes rebuilds it lazily.
-    if (uses_serpentinization_grid(param) && bin_chkpt.has_array("vtopo_int")) {
+    if (uses_serpentinization_grid(param) && bin.has_array("vtopo_int")) {
         // read_array does not auto-resize; pre-size from the known layout.
         // vtopo_int is variable length (VirtualTopology::serialize()), so
         // vtopo_len records that length up front.
         int_vec vt_len(1);
-        bin_chkpt.read_array(vt_len, "vtopo_len");
+        bin.read_array(vt_len, "vtopo_len");
         if (vt_len[0] < 1)
             die(EXIT_IO_RESTART, "vtopo_len is not a length");
         int_vec vt_i(vt_len[0]);
-        bin_chkpt.read_array(vt_i, "vtopo_int");
+        bin.read_array(vt_i, "vtopo_int");
         // vtopo_dbl is variable length too (VirtualTopology::serialize()),
         // recorded in vtopo_dbl_len like vtopo_len.
         int_vec vt_dlen(1);
-        bin_chkpt.read_array(vt_dlen, "vtopo_dbl_len");
+        bin.read_array(vt_dlen, "vtopo_dbl_len");
         if (vt_dlen[0] < 1)
             die(EXIT_IO_RESTART, "vtopo_dbl_len is not a length");
         double_vec vt_d(vt_dlen[0]);
-        bin_chkpt.read_array(vt_d, "vtopo_dbl");
+        bin.read_array(vt_d, "vtopo_dbl");
         delete var.vtopo;
         var.vtopo = VirtualTopology::deserialize(vt_i, vt_d);
         // The input checks validated the cfg's cell size, not the checkpoint's:
@@ -478,29 +477,29 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     // Initializing field variables
     {
-        bin_save.read_array(*var.vel, "velocity");
-        bin_save.read_array(*var.temperature, "temperature");
-        bin_save.read_array(*var.strain, "strain");
-        bin_save.read_array(*var.stress, "stress");
-        bin_save.read_array(*var.plstrain, "plastic strain");
+        bin.read_array(*var.vel, "velocity");
+        bin.read_array(*var.temperature, "temperature");
+        bin.read_array(*var.strain, "strain");
+        bin.read_array(*var.stress, "stress");
+        bin.read_array(*var.plstrain, "plastic strain");
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
-        bin_chkpt.read_array(*var.plstrain_remesh, "plstrain_remesh");
-        bin_save.read_array(*var.radiogenic_source, "radiogenic source");
-        bin_save.read_array(*var.ppressure, "pore pressure");
+        bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
+        bin.read_array(*var.radiogenic_source, "radiogenic source");
+        bin.read_array(*var.ppressure, "pore pressure");
         if (param.control.has_hydraulic_diffusion) {
-            if (!bin_chkpt.has_array("pending pore pressure increment"))
+            if (!bin.has_array("pending pore pressure increment"))
                 die(EXIT_IO_RESTART, "Hydraulic checkpoint lacks the pending pressure increment; exact continuation is not recoverable.");
-            bin_chkpt.read_array(*var.dppressure, "pending pore pressure increment");
+            bin.read_array(*var.dppressure, "pending pore pressure increment");
         }
         if (param.control.has_PT) {
             // Optional save diagnostic, not a new checkpoint requirement.
-            if (bin_save.has_array("PT residual force")) {
-                bin_save.read_array(*var.force_residual, "PT residual force");
+            if (bin.has_array("PT residual force")) {
+                bin.read_array(*var.force_residual, "PT residual force");
                 var.PT_force_residual_valid = true;
             }
-            if (bin_chkpt.has_array("initial equilibrium done")) {
+            if (bin.has_array("initial equilibrium done")) {
                 int complete = 0;
-                bin_chkpt.read_scalar(complete, "initial equilibrium done");
+                bin.read_scalar(complete, "initial equilibrium done");
                 var.initial_equilibrium_done = complete != 0;
             } else {
                 // Legacy output is written before adjustment at step zero and
@@ -509,15 +508,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
         }
         // previous-step volume for volumetric strain rate.
-        bin_chkpt.read_array(*var.volume_old, "volume_old");
+        bin.read_array(*var.volume_old, "volume_old");
 
-        bin_chkpt.read_array(*var.surfinfo.edvacc_surf, "dv surface acc");
+        bin.read_array(*var.surfinfo.edvacc_surf, "dv surface acc");
         {   // The entries follow the top-facet order of the run that wrote them; put each on its facet.
             const int_vec ids = top_facet_ids(var);
             double_vec& acc = *var.surfinfo.edvacc_surf;
-            if (bin_chkpt.has_array("dv surface acc facets")) {
+            if (bin.has_array("dv surface acc facets")) {
                 int_vec written(ids.size());
-                bin_chkpt.read_array(written, "dv surface acc facets");
+                bin.read_array(written, "dv surface acc facets");
                 std::vector<std::pair<int,int>> slot(ids.size());   // (facet, index here)
                 for (std::size_t i = 0; i < ids.size(); ++i)
                     slot[i] = std::pair(ids[i], int(i));
@@ -532,6 +531,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     acc[s->second] = saved[i];
                 }
             } else {
+                // A checkpoint that utils/convert_checkpoint.py converted from an earlier build.
                 // An element's two top facets may hold each other's entries (ids are sorted by
                 // element). Equal entries restart the same either way; different ones cannot.
                 for (std::size_t i = 1; i < ids.size(); ++i)
@@ -541,30 +541,30 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
         }
         // for surface marker correction after surface processes
-        bin_chkpt.read_array(*var.surfinfo.dhacc, "dhacc");
-        bin_chkpt.read_array(*var.init_elem_size_n, "init_elem_size_n");
-        bin_chkpt.read_array(*var.refined_elem_size_n, "refined_elem_size_n");
-        {   // the last surface-process dh, stored per node (Output::write_checkpoint)
+        bin.read_array(*var.surfinfo.dhacc, "dhacc");
+        bin.read_array(*var.init_elem_size_n, "init_elem_size_n");
+        bin.read_array(*var.refined_elem_size_n, "refined_elem_size_n");
+        {   // the last surface-process dh, stored per node (Output::write_checkpoint_arrays)
             double_vec dh_n(var.nnode);
-            bin_chkpt.read_array(dh_n, "surface dh");
+            bin.read_array(dh_n, "surface dh");
             for (int i = 0; i < var.surfinfo.ntop; ++i)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
         if (param.mat.is_plane_strain)
-            bin_chkpt.read_array(*var.stressyy, "stressyy");
+            bin.read_array(*var.stressyy, "stressyy");
     }
 
     // Restored side-wall columns and wall shifts (remeshing_option 13, SideProfile); no record = no
     // column and no shift at the checkpoint. remesh()'s side-profile lifecycle handles a side that
     // changed at the restart. A restart without option 13 drops them: nothing would erase them,
     // and the marker replenishment would keep refilling from them.
-    if (param.mesh.remeshing_option == 13 && bin_chkpt.has_array("side_prof_sizes")) {
+    if (param.mesh.remeshing_option == 13 && bin.has_array("side_prof_sizes")) {
         int_vec psz(3 * NSIDEWALL);
-        bin_chkpt.read_array(psz, "side_prof_sizes");
+        bin.read_array(psz, "side_prof_sizes");
         char aname[64];
         double_vec shifts(NSIDEWALL, 0.), rises(NSIDEWALL, 0.);   // wall-restore shifts, top rises
-        bin_chkpt.read_array(shifts, "side_prof_wall_shift");
-        bin_chkpt.read_array(rises, "side_prof_top_rise");
+        bin.read_array(shifts, "side_prof_wall_shift");
+        bin.read_array(rises, "side_prof_top_rise");
         for (int t = 0; t < NSIDEWALL; ++t) {
             SideProfile &prof = var.side_profile[t];
             prof.clear_column();
@@ -576,7 +576,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             auto rd = [&](double_vec &a, const char *name, int size) {
                 a.resize(size);
                 std::snprintf(aname, 64, "side_prof_%s.%s", name, sfx_t);
-                bin_chkpt.read_array(a, aname);
+                bin.read_array(a, aname);
             };
             rd(prof.node_reldepth, "node_reldepth", nn);
             rd(prof.node_coord0_z, "node_coord0_z", nn);
@@ -586,22 +586,22 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             rd(prof.node_strike, "node_strike", nn);
             prof.facet_node.resize(ns * NODES_PER_FACET);
             std::snprintf(aname, 64, "side_prof_facet_node.%s", sfx_t);
-            bin_chkpt.read_array(prof.facet_node, aname);
+            bin.read_array(prof.facet_node, aname);
             prof.facet_elem.resize(ns);
             std::snprintf(aname, 64, "side_prof_facet_elem.%s", sfx_t);
-            bin_chkpt.read_array(prof.facet_elem, aname);
+            bin.read_array(prof.facet_elem, aname);
 #else
             prof.node_support_idx.resize(nn + 1);
             std::snprintf(aname, 64, "side_prof_node_support_idx.%s", sfx_t);
-            bin_chkpt.read_array(prof.node_support_idx, aname);
+            bin.read_array(prof.node_support_idx, aname);
             prof.node_support_arr.resize(ns);
             std::snprintf(aname, 64, "side_prof_node_support_arr.%s", sfx_t);
-            bin_chkpt.read_array(prof.node_support_arr, aname);
+            bin.read_array(prof.node_support_arr, aname);
             rd(prof.elem_reldepth, "elem_reldepth", ne);
 #endif
             prof.elem_mattype.resize(ne);
             std::snprintf(aname, 64, "side_prof_elem_mattype.%s", sfx_t);
-            bin_chkpt.read_array(prof.elem_mattype, aname);
+            bin.read_array(prof.elem_mattype, aname);
             rd(prof.elem_radiogenic_source, "elem_radiogenic_source", ne);
             side_profile_index_elems(prof);
         }
@@ -617,12 +617,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // the following fields are not required for restarting, yet
     {
         // for shear heating
-        bin_save.read_array(*var.strain_rate, "strain-rate");
+        bin.read_array(*var.strain_rate, "strain-rate");
         // for tidal heating
-        bin_save.read_array(*var.viscosity, "viscosity");
-        bin_save.read_array(*var.force, "force");
+        bin.read_array(*var.viscosity, "viscosity");
+        bin.read_array(*var.force, "force");
         // delta_plstrain carries per-element state across steps:
-        bin_save.read_array(*var.delta_plstrain, "plastic strain-rate");
+        bin.read_array(*var.delta_plstrain, "plastic strain-rate");
     }
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
@@ -649,11 +649,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // dynamic friction coefficient from the restored state and current fields.
     if (param.mat.rheol_type & MatProps::rh_rsf) {
         bool restored_state_variable = false;
-        if (bin_chkpt.has_array("friction state variable")) {
-            bin_chkpt.read_array(*var.state_variable, "friction state variable");
-            restored_state_variable = true;
-        } else if (bin_save.has_array("friction state variable")) {
-            bin_save.read_array(*var.state_variable, "friction state variable");
+        if (bin.has_array("friction state variable")) {
+            bin.read_array(*var.state_variable, "friction state variable");
             restored_state_variable = true;
         } else {
             initial_state_variable(param, var, *var.state_variable);
@@ -671,25 +668,25 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 
     bool dt_controls_changed = false;
-    const int control_fields = bin_chkpt.has_array("dt controls version") +
-                               bin_chkpt.has_array("dt controls");
+    const int control_fields = bin.has_array("dt controls version") +
+                               bin.has_array("dt controls");
     if (control_fields) {
         if (control_fields != 2)
             die(EXIT_IO_RESTART, "Incomplete timestep controls in checkpoint.");
         int version = 0;
-        bin_chkpt.read_scalar(version, "dt controls version");
+        bin.read_scalar(version, "dt controls version");
         if (version != 1)
             die(EXIT_IO_RESTART, "Unsupported timestep-controls checkpoint version.");
         const double_vec current = dt_controls(param);
         double_vec saved(current.size());
-        bin_chkpt.read_array(saved, "dt controls");
+        bin.read_array(saved, "dt controls");
         if (saved.size() != current.size() ||
             std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
             die(EXIT_IO_RESTART, "Invalid timestep controls in checkpoint.");
         dt_controls_changed = saved != current;
     } else {
         // The old PT clock identifies PT checkpoints without saved dt controls.
-        dt_controls_changed = (!param.control.has_PT && bin_chkpt.has_array("PT output start time")) ||
+        dt_controls_changed = (!param.control.has_PT && bin.has_array("PT output start time")) ||
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
 
@@ -702,14 +699,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 
     if (param.monitor.enabled) {
-        const int fields = bin_chkpt.has_array("monitor point count") +
-            bin_chkpt.has_array("monitor point positions") +
-            bin_chkpt.has_array("monitor point elements") + bin_chkpt.has_array("monitor point weights");
+        const int fields = bin.has_array("monitor point count") +
+            bin.has_array("monitor point positions") +
+            bin.has_array("monitor point elements") + bin.has_array("monitor point weights");
         if (fields != 0 && fields != 4)
             die(EXIT_IO_RESTART,"Incomplete monitor checkpoint state.");
         int count = 0;
         if (fields == 4)
-            bin_chkpt.read_scalar(count, "monitor point count");
+            bin.read_scalar(count, "monitor point count");
         if (count < 0)
             die(EXIT_IO_RESTART,"Invalid monitor checkpoint count.");
         // A changed point set relocates the configured points.
@@ -717,9 +714,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             monitor.positions.resize(std::size_t(count)*NDIMS);
             monitor.elements.resize(count);
             monitor.weights.resize(std::size_t(count)*NODES_PER_ELEM);
-            bin_chkpt.read_array(monitor.positions, "monitor point positions");
-            bin_chkpt.read_array(monitor.elements, "monitor point elements");
-            bin_chkpt.read_array(monitor.weights, "monitor point weights");
+            bin.read_array(monitor.positions, "monitor point positions");
+            bin.read_array(monitor.elements, "monitor point elements");
+            bin.read_array(monitor.weights, "monitor point weights");
         }
     }
 
@@ -862,9 +859,8 @@ static double remesh_if_needed(const Param& param, Variables& var)
         int quality_is_bad, bad_quality_index;
         quality_is_bad = bad_mesh_quality(param, var, bad_quality_index, min_quality);
         if (quality_is_bad) {
-
             if (param.sim.has_output_during_remeshing) {
-                var.output->write_exact(var);
+                var.output->write_exact(var, false);
             }
 
             monitor_before_remesh(param, var);
@@ -872,7 +868,7 @@ static double remesh_if_needed(const Param& param, Variables& var)
             monitor_remesh_update(param, var);
 
             if (param.sim.has_output_during_remeshing) {
-                var.output->write_exact(var);
+                var.output->write_exact(var, false);
             }
         }
     }
@@ -1008,9 +1004,6 @@ int main(int argc, const char* argv[])
         // phase_changes step.  Built after isostasy adjustment so the
         // bounding box sees the settled mesh.
         build_serpentinization_grid(param, var);
-
-        if (param.sim.has_initial_checkpoint && !param.control.has_PT)
-            var.output->write_checkpoint(param, var);
     }
     else {
         // The serpentinization grid is not built here: restart() restores it
@@ -1110,16 +1103,15 @@ int main(int argc, const char* argv[])
     var.initial_equilibrium_done = true;
     param.ic.has_body_force_adjustment = false;
 
-    if (!param.sim.is_restarting && param.control.has_PT && param.sim.has_initial_checkpoint)
-        var.output->write_checkpoint(param, var);
-
     int64_t init_time = get_nanoseconds() - var.func_time.start_time;
     // Initiate already holds the surface processes of an isostasy adjustment.
     var.func_time.surface_time = 0;
     var.nsurface = 0;
 
-    var.output->write_exact(var);
+    // Before the frame: the frame holds the monitor point state.
     monitor_initialize(param, var, monitor_checkpoint_state);
+    // A restart rewrites the frame it read.
+    var.output->write_exact(var, true);
 
     if (param.sim.is_restarting && var.steps > 0 &&
         var.steps % param.mesh.quality_check_step_interval == 0)
@@ -1274,11 +1266,6 @@ int main(int argc, const char* argv[])
         } else {
             if (regular_output_is_due(param, var, next_regular_frame, false)) {
                 var.output_next_regular_frame = next_regular_frame + 1;
-                if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-                    ScopedTimer timer(var.func_time.output_time);
-                    var.output->write_checkpoint(param, var);
-                }
-
                 var.output->write(var);
 
                 next_regular_frame ++;
