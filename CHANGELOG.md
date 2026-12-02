@@ -123,6 +123,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
   compatibility*, up to three times, when every failed job failed because no
   runner took it or its container pull failed ([#164]).
+- `sim.has_separate_marker_file = yes` writes the markers of each frame to
+  `modelname.marker.NNNNNN.vtkhdf` instead of into the frame; a restart reads
+  either layout ([#165]).
+- `sim.has_derived_fields = yes` writes the fields that `sim.derived_fields`
+  lists (initial position, invariants, tensor components, principal stresses,
+  heat flux, melting) into each frame, so ParaView shows them without
+  `2vtk.py`. `2vtk.py` takes a derived field from the frame, and `2vtk.py -o`
+  calculates it again ([#165]).
+- A run restarts from the frames that `sim.has_output_during_remeshing` writes
+  before and after a remesh ([#165]).
 
 ### Changed
 
@@ -231,6 +241,22 @@ For a release, the full auto-generated list of merged pull requests is in its
   and `2vtk.py` read only `.vtkhdf` frames; des-binary frames convert with
   `2vtk-legacy.py`, and des-binary checkpoints restart after
   `utils/convert_checkpoint.py` ([#145]).
+- **Breaking.** Every frame holds the checkpoint data, and DES writes no
+  `.chkpt` files; the frame layout revision is 5. Frames are larger, and a run
+  restarts from any frame. DES restarts only from a revision-5 frame; an older
+  checkpoint restarts after `utils/convert_checkpoint.py`. A restart from the
+  frame written at a fatal error stops with exit 22 ([#165]).
+- **Breaking.** `sim.checkpoint_frame_interval` and `sim.has_initial_checkpoint`
+  are retired; a config file that sets them stops at input ([#165]).
+- A restart reads nothing from `.info`: it takes the step and the mesh sizes
+  from the frame. `Dynearthsol.py` and `Dynearthsol_legacy.py` take only the
+  frame list from `.info` and read each frame's step, time and mesh sizes from
+  the frame, so `2vtk.py` writes the exact time, not the 7 digits of `.info`
+  ([#165]).
+- **Breaking.** In `Dynearthsol.py` and `Dynearthsol_legacy.py`, `steps`,
+  `time`, `nnode_list` and `nelem_list` are sequences that read each frame when
+  indexed, not lists: list methods such as `.index()` and `+` do not work
+  ([#165]).
 - **Breaking.** `HDF5_INCLUDE_DIR` and `HDF5_LIB_DIR` must be set together
   ([#145]).
 - On Linux, `make check-deps` stops when libexodus or GoSPL's h5py loads a
@@ -516,6 +542,13 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Under `mpirun`, each line that an MPI executable writes to stderr reaches the
   log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
   output ([#163]).
+- A run with `sim.has_marker_output = no`, whose frames hold no markers, warns
+  at startup that it cannot restart; a restart from it stops with exit 22 and
+  names the switch, not exit 21 with an HDF5 error ([#165]).
+- The step after a remesh with `remeshing_option` 1 or 13 builds its thermal
+  mass from the reset bottom temperature, not the temperature before the reset.
+  Results after a remesh change by the thermal expansion of that reset: by
+  round-off where the bottom is still near its initial temperature ([#165]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -706,3 +739,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
