@@ -188,7 +188,7 @@ def check_continuation(exe, out, cfg):
         b=fields(current)
         assert a.keys() == b.keys(), (frame, a.keys() ^ b.keys())
         for key in a:
-            if key.split('/')[-1] not in ('walltime_sec','provenance'):
+            if key.split('/')[-1] not in ('walltime_sec','frame id','provenance'):
                 assert a[key]==b[key],(frame,key);matched+=1
     return matched
 

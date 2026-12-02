@@ -1,9 +1,11 @@
 #include <algorithm>  // For std::max_element
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>   // For realpath, std::free
 #include <iterator>  // For std::distance
 #include <iostream>
+#include <random>    // For std::random_device
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -131,6 +133,22 @@ void Output::write_info(const Variables& var, double dt)
 }
 
 
+namespace {
+
+// A number drawn for one frame write, never from the run's state: every frame holds it, and so
+// does its marker file, so a restart takes only the marker file written with the frame, also
+// against another run of the same mesh and step. A user may edit the marker properties before a
+// restart.
+// std::random_device reads the system's entropy source in libstdc++ and libc++.
+std::uint64_t new_frame_id()
+{
+    std::random_device device;
+    return (std::uint64_t(device()) << 32) | device();
+}
+
+} // anonymous namespace
+
+
 void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging,
                     CheckpointStage stage)
 {
@@ -155,16 +173,21 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     HDF5Output bin(filename, hdf5_compression_level,
                    may_overwrite_ && (frame == start_frame_));
 
+    // The frame's metadata, written alike into the frame and its marker file.
+    const std::uint64_t id = new_frame_id();
+    const auto write_frame_metadata = [&](HDF5Output& out) {
+        out.write_fieldData(var.time/YEAR2SEC, "time_yr");
+        out.write_fieldData(var.steps, "steps");
+        out.write_fieldData(double(run_time_ns) * 1e-9, "walltime_sec");
+        out.write_fieldData(id, "frame id");
+        out.write_run_provenance(build, cpu, dev, restart_from, peak_rss_gib);
+        out.write_scalar(var.time, "time_sec");
+        out.write_scalar(dt, "dt_sec");
+        out.write_scalar(var.nseg, "nseg");
+    };
+
     bin.write_block_metadata(var, "grid");
-    bin.write_fieldData(var.time/YEAR2SEC, "time_yr");
-    bin.write_fieldData(var.steps, "steps");
-    bin.write_fieldData(double(run_time_ns) * 1e-9, "walltime_sec");
-
-    bin.write_run_provenance(build, cpu, dev, restart_from, peak_rss_gib);
-
-    bin.write_scalar(var.time, "time_sec");
-    bin.write_scalar(dt, "dt_sec");
-    bin.write_scalar(var.nseg, "nseg");
+    write_frame_metadata(bin);
 
     bin.write_point_vec_array(*var.vel, "velocity");
     if (averaged) {
@@ -272,10 +295,29 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (is_checkpoint)
         write_checkpoint_arrays(bin, var, stage);
 
+    const bool backup = may_overwrite_ && (frame == start_frame_);
+    std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf", modelname.c_str(), frame);
+    if (!(has_marker_output && param_.sim.has_separate_marker_file)) {
+        // A marker file that an earlier run left under this name is not of this frame.
+        if (backup) rename_to_old_backup(filename);
+        else std::remove(filename);
+    }
     if (has_marker_output) {
-        for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
-            bin.write_block_metadata(var, (*ms)->get_name(), *ms);
-            (*ms)->write_save_file(var, bin);
+        const auto write_markers = [&var](HDF5Output& out) {
+            for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
+                out.write_block_metadata(var, (*ms)->get_name(), *ms);
+                (*ms)->write_save_file(var, out);
+            }
+        };
+        if (param_.sim.has_separate_marker_file) {
+            HDF5Output marker_bin(filename, hdf5_compression_level, backup);
+            write_markers(marker_bin);
+            // The grid's sizes, of the type the frame's grid block holds them in.
+            marker_bin.write_fieldData(long(var.nnode), "nnode");
+            marker_bin.write_fieldData(long(var.nelem), "nelem");
+            write_frame_metadata(marker_bin);
+        } else {
+            write_markers(bin);
         }
     }
 

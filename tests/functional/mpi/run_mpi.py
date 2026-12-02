@@ -78,7 +78,7 @@ def compare_physical_hdf5(reference, current, frame, prefix="result", finite=Tru
         def datasets(file):
             found = {}
             def visit(path, obj):
-                if isinstance(obj, h5py.Dataset) and path.split("/")[-1] != "walltime_sec":
+                if isinstance(obj, h5py.Dataset) and path.split("/")[-1] not in ("walltime_sec", "frame id"):
                     found[path] = obj
             for group in groups:
                 if group in file:
@@ -161,7 +161,7 @@ def main():
     launcher = shlex.split(args.launcher)
     env = dict(os.environ, OMP_NUM_THREADS="1", OMP_DYNAMIC="FALSE")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
-    results = {"comparison": "All VTKHDF and Checkpoint datasets exact and finite; walltime_sec excluded",
+    results = {"comparison": "All VTKHDF and Checkpoint datasets exact and finite; walltime_sec and frame id excluded",
                "executables": {k: str(v) for k, v in executables.items()}, "checks": []}
 
     def run(name, cfg, exe, ranks=None, threads=1):

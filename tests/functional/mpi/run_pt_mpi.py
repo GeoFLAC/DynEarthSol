@@ -38,7 +38,7 @@ def compare_outputs(reference, current, rtol, atol):
             a, b = {}, {}
             for source, target in ((left, a), (right, b)):
                 def visit(name, obj):
-                    if isinstance(obj, h5py.Dataset) and name.split('/')[-1] not in ('walltime_sec', 'provenance'):
+                    if isinstance(obj, h5py.Dataset) and name.split('/')[-1] not in ('walltime_sec', 'frame id', 'provenance'):
                         target[name] = obj[()]
                 source.visititems(visit)
             assert a.keys() == b.keys(), filename

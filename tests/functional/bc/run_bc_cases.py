@@ -639,7 +639,8 @@ def largest_difference(old, new):
     for file in common_outputs(old, new):
         a, b = fields(old/file), fields(new/file)
         for key in a:
-            if key.startswith('@') or '@' + key + '.layout' not in a or key.split('/')[-1] == 'walltime_sec':
+            if (key.startswith('@') or '@' + key + '.layout' not in a
+                    or key.split('/')[-1] in ('walltime_sec', 'frame id')):
                 continue
             dtype = field_dtype(a, key)
             if not dtype.lstrip('<>|=').startswith('f') or key not in b:
@@ -672,7 +673,7 @@ def same_fields(a, b, name, ignored=()):
     if a.keys() != b.keys() - added:
         raise RuntimeError('{}: field sets differ: {}'.format(name, sorted(a.keys() ^ (b.keys() - added))))
     for key in a:
-        if field_name(key) not in ('walltime_sec', 'provenance') + ignored and a[key] != b[key]:
+        if field_name(key) not in ('walltime_sec', 'frame id', 'provenance') + ignored and a[key] != b[key]:
             raise RuntimeError('{}: {} differs'.format(name, key))
 
 

@@ -64,6 +64,12 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
          "Output marker coordinate and material?")
+        ("sim.has_separate_marker_file", opt::value<bool>(&p.sim.has_separate_marker_file)->default_value(false),
+         "Write the markers of a frame into their own file, modelname.marker.NNNNNN.vtkhdf, beside the mesh in "
+         "modelname.save.NNNNNN.vtkhdf? With no, the frame holds them. A restart reads the markers from the "
+         "frame that holds them or from its marker file, whatever this switch is. Every frame "
+         "holds a random id of its write, and its marker file the same, so a restart refuses a marker "
+         "file of any other write; the marker properties may be edited before a restart.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
          "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),

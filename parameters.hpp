@@ -151,6 +151,7 @@ struct Sim {
     bool is_restarting;
     bool has_output_during_remeshing;
     bool has_marker_output;
+    bool has_separate_marker_file;
     int earthquake_output_step_interval;
     bool seismic_moment_calculate_output;
     double earthquake_start_factor;

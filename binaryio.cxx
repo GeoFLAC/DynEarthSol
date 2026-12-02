@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -222,8 +223,10 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
     if (base == "grid") {
         gid = create_group_with_order("/VTKHDF/"+base+"/FieldData");
         H5Gclose(gid);
+        field_block = base;
 
         kind = "grid";
+        has_grid = true;
         link_idx = 0;
         cell_type = NDIMS == 3 ? 10 : 5; // VTK_TETRA=10, VTK_TRIANGLE=5
         nnode_cell = NODES_PER_ELEM;
@@ -240,8 +243,14 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
         write_dataset(int_tmp, "Connectivity", nelem*nnode_cell, Group::block);
     } else {
         kind = "marker";
-        // The blocks are numbered in file order, after the grid block.
-        link_idx = 1 + nmarker_blocks;
+        // The blocks are numbered in file order: after the grid block, or from 0 in a file of
+        // markers only, which keeps the field data in its first block.
+        link_idx = (has_grid ? 1 : 0) + nmarker_blocks;
+        if (!has_grid && nmarker_blocks == 0) {
+            gid = create_group_with_order("/VTKHDF/"+base+"/FieldData");
+            H5Gclose(gid);
+            field_block = base;
+        }
         ++nmarker_blocks;
         cell_type = 1; // VTK_VERTEX=1
         nnode_cell = 1;
@@ -277,6 +286,7 @@ template<typename T> struct H5Native;
 template<> struct H5Native<int>            { static hid_t id() { return H5T_NATIVE_INT; } };
 template<> struct H5Native<unsigned int>   { static hid_t id() { return H5T_NATIVE_UINT; } };
 template<> struct H5Native<long>           { static hid_t id() { return H5T_NATIVE_LONG; } };
+template<> struct H5Native<std::uint64_t>  { static hid_t id() { return H5T_NATIVE_UINT64; } };
 template<> struct H5Native<float>          { static hid_t id() { return H5T_NATIVE_FLOAT; } };
 template<> struct H5Native<double>         { static hid_t id() { return H5T_NATIVE_DOUBLE; } };
 template<> struct H5Native<unsigned char>  { static hid_t id() { return H5T_NATIVE_UCHAR; } };
@@ -285,7 +295,7 @@ template<> struct H5Native<std::string>    { static hid_t id() { return H5T_C_S1
 template<typename T>
 void HDF5Output::write_fieldData(const T& A, const std::string& name)
 {
-    std::string full_name = "/VTKHDF/" + block_base + "/FieldData/" + name;
+    std::string full_name = "/VTKHDF/" + field_block + "/FieldData/" + name;
     hid_t dtype_id = H5Native<T>::id();
 
     hsize_t one = 1;
@@ -306,6 +316,8 @@ template
 void HDF5Output::write_fieldData<double>(const double& A, const std::string& name);
 template
 void HDF5Output::write_fieldData<long>(const long& A, const std::string& name);
+template
+void HDF5Output::write_fieldData<std::uint64_t>(const std::uint64_t& A, const std::string& name);
 
 
 // scalear
@@ -399,7 +411,7 @@ void HDF5Output::write_scalar(const T &A, const std::string& name)
         
         if (is_field) {
             create_virtual_dataset(full_name, vis_name, space_id, dtype_id); // Create at root for restart/legacy
-            std::string field_name = "/VTKHDF/grid/FieldData/" + vis_name;
+            std::string field_name = "/VTKHDF/" + field_block + "/FieldData/" + vis_name;
             create_virtual_dataset(full_name, field_name, space_id, dtype_id); // Create in FieldData for ParaView
         }
     }
@@ -773,6 +785,8 @@ template
 void HDF5Input::read_scalar<int>(int& A, const std::string& name);
 template
 void HDF5Input::read_scalar<double>(double& A, const std::string& name);
+template
+void HDF5Input::read_scalar<std::uint64_t>(std::uint64_t& A, const std::string& name);
 
 template <typename T>
 void HDF5Input::read_array(std::vector<T>& A, const char *name, std::size_t size)

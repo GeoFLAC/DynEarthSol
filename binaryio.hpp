@@ -28,8 +28,10 @@ private:
     const int compression_level;
     long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
+    bool has_grid = false;   // the file holds the grid block
     int nmarker_blocks = 0;  // marker blocks written so far
     std::string kind, block_base;
+    std::string field_block;   // the block that holds the file's field data
     bool in_checkpoint = false;  // a CheckpointScope is open
 
     // Where a block's array goes: into the block itself (its structure and its scalars), its

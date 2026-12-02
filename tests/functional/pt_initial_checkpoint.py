@@ -96,7 +96,7 @@ def main():
         # Runtime/provenance records differ between fresh and restarted
         # processes. All physical state still requires byte equality.
         differences[f'save.{frame}'] = [key for key in a
-            if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a[key] != b[key]]
+            if key.split('/')[-1] not in ('walltime_sec', 'frame id', 'provenance') and a[key] != b[key]]
     (output / 'comparison.json').write_text(json.dumps(differences, indent=2) + '\n')
     assert not any(differences.values()), differences
     if args.require_stationary:

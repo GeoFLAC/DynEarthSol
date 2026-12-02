@@ -6,7 +6,8 @@ usage: python utils/convert_checkpoint.py MODEL FRAME -o DIR
 MODEL is the run's output path prefix, without an extension; FRAME is the frame of
 the checkpoint. The input is a des-binary pair (MODEL.save.NNNNNN and
 MODEL.chkpt.NNNNNN, without an extension), a .vtkhdf pair, or a checkpoint frame
-(MODEL.save.NNNNNN.vtkhdf). A pair becomes one frame that holds both files' records. A checkpoint
+(MODEL.save.NNNNNN.vtkhdf, with its MODEL.marker.NNNNNN.vtkhdf if the run wrote the
+markers apart). A pair becomes one frame that holds both files' records. A checkpoint
 without init_elem_size_n, written by a build without MMG, also gets the records that
 the MMG remesher reads:
   init_elem_size_n     the volume-weighted mean size of the elements around each
@@ -21,6 +22,8 @@ the MMG remesher reads:
 The frame and MODEL.info go to DIR, and DES restarts from them with
   restarting_from_modelname = DIR/<the last part of MODEL>
   restarting_from_frame = FRAME
+An earlier conversion of the frame in DIR is kept as <file>.old (.old2, ...), as DES
+keeps a frame that a restart writes over.
 A des-binary save frame becomes a file of named arrays that only the restart reads;
 2vtk-legacy.py converts the frame itself.
 '''
@@ -174,9 +177,9 @@ def main():
     if os.path.abspath(args.outdir) == os.path.abspath(os.path.dirname(args.model) or '.'):
         die('-o must name another directory than the run\'s: the tool never writes in place')
     base = os.path.basename(args.model)
-    src = {k: '%s.%s.%06d' % (args.model, k, args.frame) for k in ('save', 'chkpt')}
+    src = {k: '%s.%s.%06d' % (args.model, k, args.frame) for k in ('save', 'chkpt', 'marker')}
     dst = {k: os.path.join(args.outdir, '%s.%s.%06d.vtkhdf' % (base, k, args.frame))
-           for k in ('save',)}
+           for k in ('save', 'marker')}
     save_revision = None
     if os.path.isfile(src['save'] + '.vtkhdf'):
         with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
@@ -188,6 +191,22 @@ def main():
         with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
             if 'segment' not in save:
                 die('%s.vtkhdf is not a checkpoint frame' % src['save'])
+            has_markers = 'markerset.nmarkers' in save
+            frame_id = save['frame id'][0] if 'frame id' in save else None
+        # DES reads the frame's markers, else its marker file, so the marker file must be the
+        # frame's: written with it, which the frame id of both tells.
+        if not has_markers:
+            if not os.path.isfile(src['marker'] + '.vtkhdf'):
+                die('%s.vtkhdf holds no markers, and its marker file %s.vtkhdf is missing '
+                    '(sim.has_marker_output = no): this checkpoint cannot restart'
+                    % (src['save'], src['marker']))
+            if frame_id is None:
+                die('%s.vtkhdf holds no frame id, so nothing tells that %s.vtkhdf is its '
+                    'marker file' % (src['save'], src['marker']))
+            with h5py.File(src['marker'] + '.vtkhdf', 'r') as marker:
+                if 'frame id' not in marker or marker['frame id'][0] != frame_id:
+                    die('%s.vtkhdf is not the marker file of %s.vtkhdf: their frame ids '
+                        'differ' % (src['marker'], src['save']))
     elif os.path.isfile(src['chkpt'] + '.vtkhdf'):
         kind = '.vtkhdf pair'
         if save_revision != PAIR_REVISION:
@@ -209,11 +228,53 @@ def main():
     else:
         die('none of %s.vtkhdf, %s and %s.vtkhdf exists' % (src['chkpt'], src['chkpt'], src['save']))
     os.makedirs(args.outdir, exist_ok=True)
+    # The frame is built in a temporary file. Only then does an earlier conversion of the frame
+    # in DIR move aside, as DES keeps a frame that a restart writes over: to <file>.oldN, with
+    # one N for the save and the marker file, so the two stay a pair. A failure removes what
+    # this call wrote and puts the earlier pair back.
+    tmp = dst['save'] + '.tmp'
+    created, moved, n = [tmp], [], 1
+    try:
+        sizes = build_frame(kind, src, tmp)
+        while any(os.path.exists(backup(path, n)) for path in dst.values()):
+            n += 1
+        for path in dst.values():
+            if os.path.exists(path):
+                os.rename(path, backup(path, n))
+                moved.append(path)
+        if kind == 'checkpoint frame' and not has_markers:
+            created.append(dst['marker'])
+            shutil.copyfile(src['marker'] + '.vtkhdf', dst['marker'])
+        os.replace(tmp, dst['save'])
+    except BaseException:
+        for path in created:
+            if os.path.exists(path):
+                os.remove(path)
+        for path in moved:
+            os.rename(backup(path, n), path)
+        raise
+    print('%s: %s %s, converted' % (src['save'], kind, sizes))
+    for path in moved:
+        print('The earlier %s is kept as %s' % (path, backup(path, n)))
 
+    if os.path.isfile(args.model + '.info'):
+        shutil.copyfile(args.model + '.info', os.path.join(args.outdir, base + '.info'))
+    print('Restart with:\n  restarting_from_modelname = %s\n  restarting_from_frame = %d'
+          % (os.path.join(args.outdir, base), args.frame))
+
+
+def backup(path, n):
+    '''The name of the Nth kept copy of PATH, as rename_to_old_backup() in binaryio.cxx
+    names it: PATH.old, PATH.old2, ...'''
+    return path + '.old' + ('' if n == 1 else str(n))
+
+
+def build_frame(kind, src, out):
+    '''Write the converted frame of SRC to OUT and return the note on what was added.'''
     if kind == '.vtkhdf pair':
         # The save file keeps its VTKHDF layout; the checkpoint's records join it at the root.
-        shutil.copyfile(src['save'] + '.vtkhdf', dst['save'])
-        with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt, h5py.File(dst['save'], 'r+') as save:
+        shutil.copyfile(src['save'] + '.vtkhdf', out)
+        with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt, h5py.File(out, 'r+') as save:
             # int32: HDF5Input reads the attribute into an int with the file's type.
             save.attrs['revision'] = np.int32(REVISION)
             for name in chkpt:
@@ -229,15 +290,10 @@ def main():
         if 'markerset.eta' not in arrays:
             die('%s holds no markers (sim.has_marker_output = no), and the checkpoint of a pair '
                 'holds only their ids: this checkpoint cannot restart' % src['save'])
-        write_hdf5(dst['save'], ndims, arrays)
+        write_hdf5(out, ndims, arrays)
     else:
-        shutil.copyfile(src['save'] + '.vtkhdf', dst['save'])
-    print('%s: %s %s, converted' % (src['save'], kind, add_element_sizes(dst['save'])))
-
-    if os.path.isfile(args.model + '.info'):
-        shutil.copyfile(args.model + '.info', os.path.join(args.outdir, base + '.info'))
-    print('Restart with:\n  restarting_from_modelname = %s\n  restarting_from_frame = %d'
-          % (os.path.join(args.outdir, base), args.frame))
+        shutil.copyfile(src['save'] + '.vtkhdf', out)
+    return add_element_sizes(out)
 
 
 if __name__ == '__main__':

@@ -459,7 +459,7 @@ small examples and expected results for CPU MPI and multiple GPUs.
   lists the options, among them markers (`-m`), principal stresses (`-p`) and
   full tensors (`-t`).
 * What a frame contains is set in the input file (`has_marker_output`,
-  `is_outputting_averaged_fields`, ... in the `[sim]` section of
+  `has_separate_marker_file`, `is_outputting_averaged_fields`, ... in the `[sim]` section of
   `examples/defaults.cfg`), not by editing sources.
 * The output is already `.vtkhdf`, which
   [ParaView](https://www.paraview.org/download/) opens directly; `2vtk.py -u` adds

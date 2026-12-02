@@ -29,7 +29,7 @@ def compare_fields(reference, current, frame, rtol=1e-8, prefix='result'):
         found={}
         with h5py.File(str(path),'r') as file:
             def visit(name,obj):
-                if isinstance(obj,h5py.Dataset) and name.split('/')[-1]!='walltime_sec':
+                if isinstance(obj,h5py.Dataset) and name.split('/')[-1] not in ('walltime_sec','frame id'):
                     found[name]=obj[()]
             for group in ('VTKHDF', 'Checkpoint'):
                 file[group].visititems(visit)

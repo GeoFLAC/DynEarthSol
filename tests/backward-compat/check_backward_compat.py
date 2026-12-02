@@ -8,7 +8,8 @@ either format; EXE is the current dynearthsol2d. The check
   1. converts every frame to .vtu and .vtp: des-binary frames with 2vtk-legacy.py,
      .vtkhdf frames with 2vtk.py, which reads them through Dynearthsol.py;
   2. converts the last checkpoint with utils/convert_checkpoint.py: the last .chkpt
-     file, or for a build without them the last frame that holds the checkpoint;
+     file, or for a build without them the last frame that holds the checkpoint,
+     with its marker file if the build wrote the markers apart;
   3. restarts EXE from it for one more frame, whose datasets must be finite;
   4. converts that frame with 2vtk.py.
 It stops at the first step that fails. WORK (default: a new temporary directory)
@@ -117,6 +118,10 @@ def main():
     msg = run([sys.executable, os.path.join(ROOT, 'utils', 'convert_checkpoint.py'),
                os.path.join(old, MODEL), str(last), '-o', os.path.join(work, 'restart')],
               work, 'convert_checkpoint.py')
+    marker = '%s.marker.%06d.vtkhdf' % (MODEL, last)
+    if (os.path.isfile(os.path.join(old, marker))
+            and not os.path.isfile(os.path.join(work, 'restart', marker))):
+        fail('convert_checkpoint.py did not copy %s' % marker)
     print('2. ' + msg.splitlines()[0])
 
     # 3. the current DES restarts from it and writes one more finite frame

@@ -116,7 +116,7 @@ def main():
             a = fields(output/f'reference.save.{other:06d}')
             b = fields(output/f'resumed.save.{frame:06d}')
             differences[f'save.{frame}'] = [key for key in a.keys() | b.keys()
-                if key.split('/')[-1] not in clock | {'walltime_sec', 'provenance'}
+                if key.split('/')[-1] not in clock | {'walltime_sec', 'frame id', 'provenance'}
                 and a.get(key) != b.get(key)]
         result = dict(method=args.method, schedule=args.schedule, step_after_restart=args.step_after_restart,
                       time_after_restart=args.time_after_restart,
@@ -130,7 +130,7 @@ def main():
             a = fields(output / f'fresh.save.{frame:06d}')
             b = fields(output / f'resumed.save.{frame:06d}')
             differences[f'save.{frame}'] = [key for key in a.keys() | b.keys()
-                if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a.get(key) != b.get(key)]
+                if key.split('/')[-1] not in ('walltime_sec', 'frame id', 'provenance') and a.get(key) != b.get(key)]
     result = {'method': args.method, 'schedule': args.schedule, 'histories': histories, 'differences': differences}
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert histories['fresh'] == histories['resumed'], result

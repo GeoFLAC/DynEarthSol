@@ -30,6 +30,10 @@ files, -u or -hdf adds the calculated fields.
     2vtk.py -u -g model         a restarted model's whole series, the parents'
     2vtk.py -hdf -g model       frames linked under this model's name
                                 (-hdf -g -copy: copies under it instead)
+A run with sim.has_separate_marker_file keeps each frame's markers in
+model.marker.NNNNNN.vtkhdf. -u and -hdf leave these files as they are and
+list them in model.marker.vtkhdf.series; -u -g also links the parents'
+marker files under this model's name.
 
 Des-binary frames (model.save.NNNNNN, without an extension): 2vtk-legacy.py
 converts them; 2vtk-legacy.py -h lists its options.
@@ -92,7 +96,7 @@ import h5py
 from scipy import spatial
 from numpy.linalg  import eigh
 from fractions import Fraction
-from Dynearthsol import Dynearthsol
+from Dynearthsol import Dynearthsol, marker_filename
 
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.
@@ -668,10 +672,10 @@ def link_frames(batch, prefix, names):
                 link_file(target, name.format(prefix, suffix))
 
 
-def write_series_file(series, file_of, filename):
+def write_series_file(series, file_of, filename, optional=False):
     '''List the frames of the series whose file_of(des, i) exists in filename, the JSON file ParaView
     opens as one series: names relative to it, times each frame's time_yr (the .info time keeps
-    7 digits).'''
+    7 digits). optional: write no file when none of them exists.'''
     here = os.path.realpath(os.path.dirname(filename))
     files = []
     for des, i in series:
@@ -679,6 +683,8 @@ def write_series_file(series, file_of, filename):
         if os.path.exists(fn):
             files.append({'name': os.path.relpath(os.path.realpath(fn), here),
                           'time': des.read_field(des.frames[i], 'time_yr')[0]})
+    if optional and not files:
+        return
     with open(unlinked(filename), 'w') as f:
         json.dump({'file-series-version': '1.0', 'files': files}, f, indent=1)
     nrun = len({des.modelname for des, _ in series})
@@ -775,11 +781,18 @@ def main(modelname, start, end, delta):
                     continue
                 link_file(target, link)
                 nlinked += 1
+                marker, marker_link = d.marker_file(d.frames[i]), marker_filename(prefix, d.frames[i])
+                if marker and (os.path.islink(marker_link) or not os.path.exists(marker_link)):
+                    link_file(marker, marker_link)
             print(f'Linked {nlinked} frames as {prefix}.save.NNNNNN.vtkhdf.', file=sys.stderr)
         write_series_file(series, lambda d, i: d.get_fn(d.frames[i]), prefix + '.save.vtkhdf.series')
+        write_series_file(series, lambda d, i: d.marker_file(d.frames[i]) or '',
+                          prefix + '.marker.vtkhdf.series', optional=True)
     elif hdf_copies:
         write_series_file(series, lambda d, i: '{0}.{1:0=6}.vtkhdf'.format(own_prefix(d), d.frames[i]),
                           prefix + '.vtkhdf.series')
+        write_series_file(series, lambda d, i: d.marker_file(d.frames[i]) or '',
+                          prefix + '.marker.vtkhdf.series', optional=True)
     return
 
 
