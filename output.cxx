@@ -280,10 +280,28 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (is_checkpoint)
         write_checkpoint_arrays(bin, var, stage);
 
+    const bool backup = may_overwrite_ && (frame == start_frame_);
+    std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf", modelname.c_str(), frame);
+    if (!(has_marker_output && param_.sim.has_separate_marker_file)) {
+        // A marker file that an earlier run left under this name is not of this frame.
+        if (backup) rename_to_old_backup(filename);
+        else std::remove(filename);
+    }
     if (has_marker_output) {
-        for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
-            bin.write_block_metadata(var, (*ms)->get_name(), *ms);
-            (*ms)->write_save_file(var, bin);
+        const auto write_markers = [&var](HDF5Output& out) {
+            for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
+                out.write_block_metadata(var, (*ms)->get_name(), *ms);
+                (*ms)->write_save_file(var, out);
+            }
+        };
+        if (param_.sim.has_separate_marker_file) {
+            HDF5Output marker_bin(filename, hdf5_compression_level, backup);
+            marker_bin.write_run_provenance(build, cpu, dev, restart_from, peak_rss_gib);
+            write_markers(marker_bin);
+            marker_bin.write_fieldData(var.time/YEAR2SEC, "time_yr");
+            marker_bin.write_fieldData(var.steps, "steps");
+        } else {
+            write_markers(bin);
         }
     }
 

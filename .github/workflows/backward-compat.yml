@@ -10,7 +10,9 @@ permissions:
 # A merge whose Makefile still has the hdf5 and usemmg knobs is built twice, default and
 # hdf5=1 usemmg=1. The newest merge that has them stays in the list after it leaves the
 # five, with also hdf5=1 usemmg=0 and hdf5=0 usemmg=1, so that des-binary output and output
-# without MMG stay covered. One job builds one merge, all its builds in one tree.
+# without MMG stay covered. A build that has sim.has_separate_marker_file also runs with it
+# on, so that a frame with its marker file stays covered. One job builds one merge, all its
+# builds in one tree.
 
 on:
   push:
@@ -117,7 +119,8 @@ jobs:
         env:
           OMP_NUM_THREADS: 2
         # a build that has sim.checkpoint_frame_interval checkpoints only every 10th frame by
-        # default, so it gets 1; a later build checkpoints every frame and rejects the key
+        # default, so it gets 1; a later build checkpoints every frame and rejects the key.
+        # A build that has sim.has_separate_marker_file runs again with it on, into -markerfile.
         run: |
           set -eu
           if grep -q '"sim.checkpoint_frame_interval"' old/input.cxx; then
@@ -132,6 +135,17 @@ jobs:
             mkdir -p $d
             (cd $d && ../../exe/dynearthsol2d.$b ../../compat-old.cfg)
           done
+          if grep -q '"sim.has_separate_marker_file"' old/input.cxx; then
+            sed 's/^\[sim\]$/[sim]\nhas_separate_marker_file = yes/' \
+              compat-old.cfg > compat-markerfile.cfg
+            grep -q '^has_separate_marker_file = yes$' compat-markerfile.cfg
+            for b in ${{ matrix.builds }}; do
+              d=out/${{ matrix.name }}-$b-markerfile
+              mkdir -p $d
+              (cd $d && ../../exe/dynearthsol2d.$b ../../compat-markerfile.cfg)
+              ls $d/compat.marker.*.vtkhdf > /dev/null
+            done
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

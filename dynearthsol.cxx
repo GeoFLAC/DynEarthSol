@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -336,12 +337,29 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // create_neighbor(var);
     create_elemmarkers(param, var);
 
-    // Replacing create_markers()
-    // sim.has_marker_output = no writes no markers, so no frame of such a run can restart.
-    if (!bin.has_array("markerset.nmarkers"))
-        die_error(EXIT_IO_RESTART, filename_save, " holds no markers (sim.has_marker_output = no), "
-                  "so the run cannot restart from it.");
-    var.markersets.push_back(new MarkerSet(param, var, bin, std::string("markerset")));
+    // Replacing create_markers(). The markers are in the frame, or in the frame's marker file
+    // (sim.has_separate_marker_file of the run that wrote it).
+    std::unique_ptr<HDF5Input> marker_file;
+    if (!bin.has_array("markerset.nmarkers")) {
+        std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf",
+                      param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
+        std::FILE *exists = std::fopen(filename, "r");
+        if (exists == nullptr)
+            die_error(EXIT_IO_RESTART, filename_save, " holds no markers, and its marker file ",
+                      filename, " is missing. A run with sim.has_marker_output = no writes neither, "
+                      "so it cannot restart.");
+        std::fclose(exists);
+        std::cout << "  Reading the markers from " << filename << "...\n";
+        marker_file = std::make_unique<HDF5Input>(filename);
+        // A marker file of another step holds markers of another mesh.
+        int marker_steps;
+        marker_file->read_scalar(marker_steps, "steps");
+        if (marker_steps != var.steps)
+            die_error(EXIT_IO_RESTART, filename, " is of step ", marker_steps, ", but ",
+                      filename_save, " is of step ", var.steps, ".");
+    }
+    HDF5Input& marker_bin = marker_file ? *marker_file : bin;
+    var.markersets.push_back(new MarkerSet(param, var, marker_bin, std::string("markerset")));
 
     allocate_variables(param, var);
     var.init_elem_size_n->resize(var.nnode);

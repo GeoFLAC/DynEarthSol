@@ -28,8 +28,10 @@ private:
     const int compression_level;
     long nnode = 0, nelem = 0, nseg = 0, etop = 0, nnode_cell = 0;
     bool has_metadata = false;
+    bool has_grid = false;   // the file holds the grid block
     int nmarker_blocks = 0;  // marker blocks written so far
     std::string kind, block_base;
+    std::string field_block;   // the block that holds the file's field data
 
     void write_header();
     std::string data_group(hsize_t len, const char *name) const;

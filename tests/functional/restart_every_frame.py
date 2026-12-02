@@ -8,8 +8,12 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
    sim.has_output_during_remeshing, this includes the frames before and after a remesh.
    With monitor.enabled, each restart continues a copy of the fresh run's monitor CSV
    files, which must end equal to the fresh run's.
-2. A run with sim.has_marker_output = no must refuse a restart: no frame holds the markers.
-3. A restart from a frame without checkpoint data, as the frame written at a fatal error,
+2. The markers in their own files (sim.has_separate_marker_file) must continue
+   bit-exactly across a restart from frame 1: from such a run with the switch off, from
+   a run with the markers in the frames with the switch on, and from such a run's frame
+   as utils/convert_checkpoint.py copies it with its marker file.
+3. A run with sim.has_marker_output = no must refuse a restart: no frame holds the markers.
+4. A restart from a frame without checkpoint data, as the frame written at a fatal error,
    must stop with exit 22.
 
 The output directory keeps the configs, logs and comparison.json.
@@ -20,6 +24,9 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+CONVERTER = Path(__file__).resolve().parents[2] / 'utils' / 'convert_checkpoint.py'
 
 
 # These differ between two processes; every other dataset must be equal.
@@ -37,16 +44,22 @@ def run(executable, cfg, output, name, timeout, **sim):
                               stderr=subprocess.STDOUT, timeout=timeout).returncode
 
 
-def fields(path):
-    """Every dataset of a frame as bytes, with its shape and type."""
+def fields(output, name, frame, root_only):
+    """Every dataset of a frame as bytes, with its shape and type: of the frame file and of
+    its marker file, if there is one. root_only: the datasets at the root, which have the
+    same names whichever file holds the markers."""
     import h5py
     result = {}
-    with h5py.File(path, 'r') as stream:
-        def read_dataset(name, obj):
-            if isinstance(obj, h5py.Dataset):
-                value = obj[...]
-                result[name] = (value.shape, value.dtype.str, value.tobytes())
-        stream.visititems(read_dataset)
+    for kind in ('save', 'marker'):
+        path = output / f'{name}.{kind}.{frame:06d}.vtkhdf'
+        if kind == 'marker' and not path.exists():
+            continue
+        with h5py.File(path, 'r') as stream:
+            def read_dataset(name, obj):
+                if isinstance(obj, h5py.Dataset) and not (root_only and '/' in name):
+                    value = obj[...]
+                    result[name] = (value.shape, value.dtype.str, value.tobytes())
+            stream.visititems(read_dataset)
     return result
 
 
@@ -64,11 +77,11 @@ def frames_of(output, name):
     return sorted(int(p.name.split('.')[2]) for p in output.glob(name + '.save.*.vtkhdf'))
 
 
-def differences(output, a, b, frames):
+def differences(output, a, b, frames, root_only=False):
     result = {}
     for frame in frames:
-        x = fields(output / f'{a}.save.{frame:06d}.vtkhdf')
-        y = fields(output / f'{b}.save.{frame:06d}.vtkhdf')
+        x = fields(output, a, frame, root_only)
+        y = fields(output, b, frame, root_only)
         diff = sorted(key for key in x.keys() | y.keys()
                       if key.split('/')[-1] not in PER_PROCESS and x.get(key) != y.get(key))
         if diff:
@@ -132,7 +145,35 @@ def main():
                 if path.read_bytes() != (output / path.name.replace('fresh_', name + '_', 1)).read_bytes():
                     result[f'{name}.{path.name}'] = ['monitor CSV']
 
-    # 2. No marker output: no frame holds the markers.
+    # 2. The markers in their own files.
+    assert run(executable, cfg, output, 'split', args.timeout, is_restarting='no',
+               has_separate_marker_file='yes') == 0
+    assert all((output / f'split.marker.{f:06d}.vtkhdf').exists() for f in frames)
+    assert run(executable, cfg, output, 'joined', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'split'), restarting_from_frame='1',
+               has_separate_marker_file='no') == 0
+    assert frames_of(output, 'joined') == [f for f in frames if f >= 1]
+    assert not list(output.glob('joined.marker.*'))
+    result.update(differences(output, 'split', 'joined', [f for f in frames if f > 1], root_only=True))
+    assert run(executable, cfg, output, 'tosplit', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'fresh'), restarting_from_frame='1',
+               has_separate_marker_file='yes') == 0
+    later = [f for f in frames if f > 1]
+    assert all((output / f'tosplit.marker.{f:06d}.vtkhdf').exists() for f in later)
+    import h5py
+    for f in later:
+        with h5py.File(output / f'tosplit.save.{f:06d}.vtkhdf', 'r') as stream:
+            assert 'markerset.nmarkers' not in stream, f'tosplit.save.{f:06d} holds the markers'
+    result.update(differences(output, 'fresh', 'tosplit', later, root_only=True))
+    subprocess.run([sys.executable, str(CONVERTER), str(output / 'split'), '1',
+                    '-o', str(output / 'converted')], check=True, stdout=subprocess.DEVNULL)
+    assert (output / 'converted' / 'split.marker.000001.vtkhdf').exists()
+    assert run(executable, cfg, output, 'fromconverted', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'converted' / 'split'),
+               restarting_from_frame='1', has_separate_marker_file='yes') == 0
+    result.update(differences(output, 'split', 'fromconverted', later))
+
+    # 3. No marker output: no frame holds the markers.
     assert run(executable, cfg, output, 'nomarkers', args.timeout, is_restarting='no',
                has_marker_output='no') == 0
     code = run(executable, cfg, output, 'nomarkers1', args.timeout, is_restarting='yes',
@@ -140,8 +181,7 @@ def main():
     assert code != 0, 'A restart from a frame without markers must fail'
     assert 'holds no markers' in (output / 'nomarkers1.log').read_text()
 
-    # 3. A frame without checkpoint data: a copy of frame 1 without the segments.
-    import h5py
+    # 4. A frame without checkpoint data: a copy of frame 1 without the segments.
     shutil.copyfile(output / 'fresh.save.000001.vtkhdf', output / 'nockpt.save.000001.vtkhdf')
     with h5py.File(output / 'nockpt.save.000001.vtkhdf', 'r+') as stream:
         for name in ('segment', 'VTKHDF/grid/segment'):

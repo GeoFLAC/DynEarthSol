@@ -49,6 +49,11 @@ def scan_frames(modelname):
     return rows
 
 
+def marker_filename(modelname, frame):
+    '''The name of the marker file of a frame of a run with sim.has_separate_marker_file.'''
+    return '{0}.marker.{1:0=6}.vtkhdf'.format(modelname, frame)
+
+
 class Dynearthsol:
     '''Read output file of 2D/3D DynEarthSol'''
 
@@ -95,6 +100,22 @@ class Dynearthsol:
 
     def get_fn(self, frame):
         return '{0}.{1}.{2:0=6}.vtkhdf'.format(self.modelname, self.suffix, frame)
+
+    def marker_file(self, frame):
+        '''This frame's marker file (sim.has_separate_marker_file), as a restart takes it: the
+        frame holds no markers and the file is of the frame's step. None otherwise.'''
+        import os, h5py
+        fn = marker_filename(self.modelname, frame)
+        if not os.path.exists(fn):
+            return None
+        with h5py.File(self.get_fn(frame), 'r') as f, h5py.File(fn, 'r') as m:
+            if 'markerset.nmarkers' in f or m['steps'][0] != f['steps'][0]:
+                return None
+        return fn
+
+    def get_marker_fn(self, frame):
+        "The file with this frame's markers: its marker file, else the frame itself."
+        return self.marker_file(frame) or self.get_fn(frame)
 
     def read_header(self, frame):
         self._header_frame = frame
@@ -180,7 +201,7 @@ class Dynearthsol:
         if frame is None: frame = self._header_frame
         if frame != self._header_frame: self.read_header(frame)
         import h5py
-        with h5py.File(self.get_fn(frame), 'r') as f:
+        with h5py.File(self.get_marker_fn(frame), 'r') as f:
             return sorted(k[:-len('.nmarkers')] for k in f.keys()
                           if k.endswith('.nmarkers'))
 
@@ -189,7 +210,7 @@ class Dynearthsol:
         'Read and return marker data'
         if frame != self._header_frame: self.read_header(frame)
         import h5py
-        with h5py.File(self.get_fn(frame), 'r') as f:
+        with h5py.File(self.get_marker_fn(frame), 'r') as f:
             marker_data = {}
             for var in f.keys():
                 if var.startswith(markername):
