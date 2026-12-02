@@ -319,6 +319,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio` and
   `mesh.mmg_aniso_wall_ratio`. The other MMG ratio checks and `mesh.remesh_deborah_min`
   also refuse a NaN.
+- A uniform initial mesh's area or volume cap below 5e-7 (mesh units) reached Triangle and
+  TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
+  six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
+  of 8.7e-5.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
