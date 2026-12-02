@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Tectonic rifting and subduction | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/tutorial/tectonics"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Tectonic rifting and subduction | DynEarthSol Documentation"><meta data-rh="true" name="description" content="Set up, run and interpret rifting and subduction models with DynEarthSol"><meta data-rh="true" property="og:description" content="Set up, run and interpret rifting and subduction models with DynEarthSol"><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/tutorial/tectonics"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/tutorial/tectonics" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/tutorial/tectonics" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Tutorials","item":"https://geoflac.github.io/DynEarthSol/docs/category/tutorial"},{"@type":"ListItem","position":2,"name":"Fault mechanics and tectonics","item":"https://geoflac.github.io/DynEarthSol/docs/category/fault-mechanics-and-tectonics"},{"@type":"ListItem","position":3,"name":"Tectonic rifting and subduction","item":"https://geoflac.github.io/DynEarthSol/docs/tutorial/tectonics"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.ff66ba5d.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.18274678.js" defer="defer"></script>
 <script src="/DynEarthSol/assets/js/main.9cd15dc6.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -21,7 +21,7 @@ run them as they are and then modify one ingredient at a time.</p>
 Deformation localizes where plastic strain accumulates, and with MMG remeshing
 the mesh is refined there, so faults stay sharp as the model runs. The first
 case takes minutes on a laptop; the second about half an hour.</p>
-<div class="theme-admonition theme-admonition-info admonition_xJq3 alert alert--info"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M7 2.3c3.14 0 5.7 2.56 5.7 5.7s-2.56 5.7-5.7 5.7A5.71 5.71 0 0 1 1.3 8c0-3.14 2.56-5.7 5.7-5.7zM7 1C3.14 1 0 4.14 0 8s3.14 7 7 7 7-3.14 7-7-3.14-7-7-7zm1 3H6v5h2V4zm0 6H6v2h2v-2z"></path></svg></span>At a glance</div><div class="admonitionContent_BuS1"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>Dimension</td><td>2D</td></tr><tr><td>Build</td><td><code>make ndims=2 usemmg=1</code></td></tr><tr><td>Run time</td><td>12 minutes (rifting, to 100 kyr) and 22 minutes (subduction, to 5 Myr) on 6 threads</td></tr><tr><td>Inputs</td><td><code>examples/tectonics/core-complex.cfg</code>, <code>examples/tectonics/subduction.cfg</code> and the tutorial package</td></tr><tr><td>Checked with</td><td>Part 1: DynEarthSol <code>68cc2a0</code> (relief, dip and element count as stated); Part 2: DynEarthSol <code>68cc2a0</code> (slab-tip depths, mesh growth and step count as stated; serpentinite and eclogite counts within 10 %; deepest trench point about 1 km deeper than stated, within the run-to-run scatter described under Exercise 3)</td></tr></tbody></table></div></div>
+<div class="theme-admonition theme-admonition-info admonition_xJq3 alert alert--info"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M7 2.3c3.14 0 5.7 2.56 5.7 5.7s-2.56 5.7-5.7 5.7A5.71 5.71 0 0 1 1.3 8c0-3.14 2.56-5.7 5.7-5.7zM7 1C3.14 1 0 4.14 0 8s3.14 7 7 7 7-3.14 7-7-3.14-7-7-7zm1 3H6v5h2V4zm0 6H6v2h2v-2z"></path></svg></span>At a glance</div><div class="admonitionContent_BuS1"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>Dimension</td><td>2D</td></tr><tr><td>Build</td><td><code>make ndims=2</code></td></tr><tr><td>Run time</td><td>12 minutes (rifting, to 100 kyr) and 22 minutes (subduction, to 5 Myr) on 6 threads</td></tr><tr><td>Inputs</td><td><code>examples/tectonics/core-complex.cfg</code>, <code>examples/tectonics/subduction.cfg</code> and the tutorial package</td></tr><tr><td>Checked with</td><td>Part 1: DynEarthSol <code>68cc2a0</code> (relief, dip and element count as stated); Part 2: DynEarthSol <code>68cc2a0</code> (slab-tip depths, mesh growth and step count as stated; serpentinite and eclogite counts within 10 %; deepest trench point about 1 km deeper than stated, within the run-to-run scatter described under Exercise 3)</td></tr></tbody></table></div></div>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="what-you-will-learn">What you will learn<a href="#what-you-will-learn" class="hash-link" aria-label="Direct link to What you will learn" title="Direct link to What you will learn" translate="no">​</a></h2>
 <ul>
 <li class="">How a DES <code>.cfg</code> file is organized and which sections matter for tectonics</li>
@@ -56,7 +56,8 @@ README; <code>resources/SETUP.md</code> has a short build recipe.</p></div></div
 <p>This tutorial follows the ones before it in this section and uses what they
 cover. Before starting, ensure you have:</p>
 <ul>
-<li class="">✅ DynEarthSol compiled in 2D with MMG, <code>make ndims=2 usemmg=1</code>; see
+<li class="">✅ DynEarthSol compiled in 2D, <code>make ndims=2</code> (a source tree from before
+late November 2026 needs <code>make ndims=2 usemmg=1</code>); see
 <a class="" href="/DynEarthSol/docs/usage">Build</a> and <a class="" href="/DynEarthSol/docs/usage/run">Running DES3D</a>. MMG is a
 git submodule that <code>make</code> fetches and builds for you; the build is described
 in <a class="" href="/DynEarthSol/docs/tutorial/usingmmg">Adaptive mesh refinement with MMG</a></li>
@@ -73,18 +74,13 @@ zone and Part 2 the plate interface with a segment one</li>
 examples are 2D with steady wall velocities and no earthquake cycles. The
 next tutorial, <a class="" href="/DynEarthSol/docs/tutorial/couplinggospl">Coupling with GoSPL</a>, adds surface processes
 to models like these.</p>
-<div class="theme-admonition theme-admonition-caution admonition_xJq3 alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8.893 1.5c-.183-.31-.52-.5-.887-.5s-.703.19-.886.5L.138 13.499a.98.98 0 0 0 0 1.001c.193.31.53.501.886.501h13.964c.367 0 .704-.19.877-.5a1.03 1.03 0 0 0 .01-1.002L8.893 1.5zm.133 11.497H6.987v-2.003h2.039v2.003zm0-3.004H6.987V5.987h2.039v4.006z"></path></svg></span>A default build is not enough</div><div class="admonitionContent_BuS1"><p>A plain <code>make</code> builds the 3D executable without MMG, and that is what the
-build instructions and the first tutorial leave you with. This tutorial needs
-the 2D MMG build, <code>make ndims=2 usemmg=1</code>, which takes a few minutes on a
-laptop and leaves the 3D executable in place. Check it with
-<code>./dynearthsol2d --help | grep -c mmg</code>, which must print a number above zero.
-Part 2 also needs a source tree from after 30 October 2026; see its note.</p></div></div>
+<div class="theme-admonition theme-admonition-caution admonition_xJq3 alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8.893 1.5c-.183-.31-.52-.5-.887-.5s-.703.19-.886.5L.138 13.499a.98.98 0 0 0 0 1.001c.193.31.53.501.886.501h13.964c.367 0 .704-.19.877-.5a1.03 1.03 0 0 0 .01-1.002L8.893 1.5zm.133 11.497H6.987v-2.003h2.039v2.003zm0-3.004H6.987V5.987h2.039v4.006z"></path></svg></span>A default build is not enough</div><div class="admonitionContent_BuS1"><p>A plain <code>make</code> builds the 3D executable, and that is what the build
+instructions and the first tutorial leave you with. This tutorial needs the 2D
+executable, <code>make ndims=2</code>, which takes a few minutes on a laptop and leaves
+the 3D executable in place. Part 2 also needs a source tree from after
+30 October 2026; see its note.</p></div></div>
 <div class="theme-admonition theme-admonition-tip admonition_xJq3 alert alert--success"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 12 16"><path fill-rule="evenodd" d="M6.5 0C3.48 0 1 2.19 1 5c0 .92.55 2.25 1 3 1.34 2.25 1.78 2.78 2 4v1h5v-1c.22-1.22.66-1.75 2-4 .45-.75 1-2.08 1-3 0-2.81-2.48-5-5.5-5zm3.64 7.48c-.25.44-.47.8-.67 1.11-.86 1.41-1.25 2.06-1.45 3.23-.02.05-.02.11-.02.17H5c0-.06 0-.13-.02-.17-.2-1.17-.59-1.83-1.45-3.23-.2-.31-.42-.67-.67-1.11C2.44 6.78 2 5.65 2 5c0-2.2 2.02-4 4.5-4 1.22 0 2.36.42 3.22 1.19C10.55 2.94 11 3.94 11 5c0 .66-.44 1.78-.86 2.48zM4 14h5c-.23 1.14-1.3 2-2.5 2s-2.27-.86-2.5-2z"></path></svg></span>Which build?</div><div class="admonitionContent_BuS1"><p>Both examples are 2D; a 3D build (<code>make</code>) runs the same physics at a much
-higher cost. Part 1 runs on either build: a plain Triangle build
-(<code>make ndims=2</code>) remeshes uniformly, an MMG build refines along the fault,
-and the MMG box in Part 1 says what changes. Part 2 needs the MMG build,
-because its restored side walls (<code>remeshing_option = 13</code>) are only available
-with MMG. If you build once, build with <code>usemmg=1</code>.</p></div></div>
+higher cost.</p></div></div>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="how-the-model-works">How the model works<a href="#how-the-model-works" class="hash-link" aria-label="Direct link to How the model works" title="Direct link to How the model works" translate="no">​</a></h2>
 <p>DynEarthSol&#x27;s rheology is built from three responses that can be switched on
 per run with <code>rheology_type</code>. Part 1 uses <code>elasto-plastic</code>; Part 2 adds
@@ -188,27 +184,16 @@ when the dome is fully formed; to reproduce them, change one line:</p>
 model time and <code>dt</code>, and a <code>remeshing</code> notice whenever the mesh is rebuilt.
 Output goes to <code>result3.save.*</code> and <code>result3.info</code> in the working directory.</p>
 <p>Cost on a laptop: the stock 50 kyr run takes a few minutes. To 100 kyr the
-MMG build took 12 minutes on 6 threads while another run shared the machine,
-6.2 million steps, 23 remeshes, 720 to about 1300 elements. The Triangle build
-needs about the same number of steps and ends with about 1800 elements. It
-remeshes some 20 times for the usual reasons, but twice in the run a surface
-element at the fault scarp, x = 53 km, sits just below <code>min_quality</code> after
-each rebuild, so every quality
-check remeshes again, over 1100 times in all. Remeshing is still about 1 % of
-the wall time with Triangle and 0.03 % with MMG; the time step, not the mesh,
-is the cost.</p>
-<div class="theme-admonition theme-admonition-tip admonition_xJq3 alert alert--success"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 12 16"><path fill-rule="evenodd" d="M6.5 0C3.48 0 1 2.19 1 5c0 .92.55 2.25 1 3 1.34 2.25 1.78 2.78 2 4v1h5v-1c.22-1.22.66-1.75 2-4 .45-.75 1-2.08 1-3 0-2.81-2.48-5-5.5-5zm3.64 7.48c-.25.44-.47.8-.67 1.11-.86 1.41-1.25 2.06-1.45 3.23-.02.05-.02.11-.02.17H5c0-.06 0-.13-.02-.17-.2-1.17-.59-1.83-1.45-3.23-.2-.31-.42-.67-.67-1.11C2.44 6.78 2 5.65 2 5c0-2.2 2.02-4 4.5-4 1.22 0 2.36.42 3.22 1.19C10.55 2.94 11 3.94 11 5c0 .66-.44 1.78-.86 2.48zM4 14h5c-.23 1.14-1.3 2-2.5 2s-2.27-.86-2.5-2z"></path></svg></span>With and without MMG</div><div class="admonitionContent_BuS1"><p>The runs shown below use the MMG build from the prerequisites. The same file
-also runs on a plain Triangle build (<code>make ndims=2</code>); nothing in the config
-changes. The difference is in how the mesh is rebuilt. MMG sizes elements
+run took 12 minutes on 6 threads while another run shared the machine,
+6.2 million steps, 23 remeshes, 720 to about 1300 elements. Remeshing is about
+0.03 % of the wall time; the time step, not the mesh, is the cost.</p>
+<div class="theme-admonition theme-admonition-tip admonition_xJq3 alert alert--success"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 12 16"><path fill-rule="evenodd" d="M6.5 0C3.48 0 1 2.19 1 5c0 .92.55 2.25 1 3 1.34 2.25 1.78 2.78 2 4v1h5v-1c.22-1.22.66-1.75 2-4 .45-.75 1-2.08 1-3 0-2.81-2.48-5-5.5-5zm3.64 7.48c-.25.44-.47.8-.67 1.11-.86 1.41-1.25 2.06-1.45 3.23-.02.05-.02.11-.02.17H5c0-.06 0-.13-.02-.17-.2-1.17-.59-1.83-1.45-3.23-.2-.31-.42-.67-.67-1.11C2.44 6.78 2 5.65 2 5c0-2.2 2.02-4 4.5-4 1.22 0 2.36.42 3.22 1.19C10.55 2.94 11 3.94 11 5c0 .66-.44 1.78-.86 2.48zM4 14h5c-.23 1.14-1.3 2-2.5 2s-2.27-.86-2.5-2z"></path></svg></span>How MMG remeshes</div><div class="admonitionContent_BuS1"><p>MMG sizes elements
 from accumulated plastic strain, within a band set by two parameters the file
 already has: the largest edge is <code>resolution × largest_size^(1/2)</code> and the
 smallest <code>resolution × (smallest_size × mmg_remesh_defensive_tiny_ratio)^(1/2)</code>,
 3.2 km and 0.12 km here, and it is conservative, freezing elements that are
 not yielding, distorted or tiny so that each remesh touches mainly the fault
-band. Triangle rebuilds the whole mesh at the initial sizes. To 100 kyr the
-MMG run ends with about 1300 elements after 23 remeshes, the Triangle run
-with about 1800 after over 1100, nearly all of them repeats on a surface
-element at the fault scarp that a rebuild does not improve.</p><p>The build is described in <a class="" href="/DynEarthSol/docs/tutorial/usingmmg">Adaptive mesh refinement with MMG</a>.
+band. To 100 kyr the run ends with about 1300 elements after 23 remeshes.</p><p>The build is described in <a class="" href="/DynEarthSol/docs/tutorial/usingmmg">Adaptive mesh refinement with MMG</a>.
 The full parameter list, with a one-line tuning rule for each, is in the
 <code>[mesh]</code> section of
 <a href="https://github.com/GeoFLAC/DynEarthSol/blob/master/examples/defaults.cfg" target="_blank" rel="noopener noreferrer" class=""><code>examples/defaults.cfg</code></a>
@@ -271,7 +256,7 @@ rather than a sharp crest.</li>
 <p>That is why relief alone is a poor measure of what a fault has done, and why
 the horizons are worth drawing. Each run took 4 to 12 minutes on 6 threads.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="exercise-2-change-how-small-the-elements-may-get">Exercise 2: change how small the elements may get<a href="#exercise-2-change-how-small-the-elements-may-get" class="hash-link" aria-label="Direct link to Exercise 2: change how small the elements may get" title="Direct link to Exercise 2: change how small the elements may get" translate="no">​</a></h3>
-<p>Requires the MMG build (<code>make ndims=2 usemmg=1</code>). Two parameters decide how
+<p>Two parameters decide how
 fine the mesh becomes along the fault. <code>smallest_size</code> is the area of the
 smallest allowed element relative to one of edge <code>resolution</code>: with MMG it
 sets the floor of the refinement band,
@@ -331,7 +316,7 @@ uses (<code>phase_change_option = 3</code> on a virtual-topology marker grid) re
 DynEarthSol <code>master</code> on 30 October 2026 with
 <a href="https://github.com/GeoFLAC/DynEarthSol/pull/110" target="_blank" rel="noopener noreferrer" class="">pull request #110</a>. A clone
 or build from before that date does not have them: <code>git pull</code> and rebuild
-with <code>make ndims=2 usemmg=1</code> first. A quick check is
+with <code>make ndims=2</code> first. A quick check is
 <code>./dynearthsol2d --help | grep -c serpentinization</code>, which must print a
 number above zero.</p></div></div>
 <p>The example
@@ -423,8 +408,7 @@ boundaries slightly.</p>
 <p>The parameters you will change most often:</p>
 <table><thead><tr><th>Parameter</th><th>What it sets</th></tr></thead><tbody><tr><td><code>vbc_val_x0</code></td><td>Convergence rate, m/s</td></tr><tr><td><code>oceanic_plate_age_in_yr</code></td><td>Thermal age, hence strength and negative buoyancy, of the incoming plate</td></tr><tr><td><code>friction_angle0/1</code> of sediment and serpentinite</td><td>Plate-interface strength; controls dip and forearc style</td></tr><tr><td><code>serpentinization_thickness</code></td><td>How thick the weak layer above the slab can grow, in whole grid cells; must be positive and at least one cell, so &quot;none&quot; is <code>has_serpentinization = no</code></td></tr><tr><td><code>has_serpentinization</code>, <code>has_eclogitization</code></td><td>Turn each reaction off for a control run</td></tr><tr><td><code>rho0</code> of eclogite</td><td>Slab pull at depth</td></tr><tr><td><code>surface_diffusivity</code></td><td>Trench fill and forearc erosion</td></tr><tr><td><code>max_time_in_yr</code></td><td>5 Myr is about 160 km of convergence</td></tr></tbody></table>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="step-3-run-1">Step 3: Run<a href="#step-3-run-1" class="hash-link" aria-label="Direct link to Step 3: Run" title="Direct link to Step 3: Run" translate="no">​</a></h3>
-<p>Run from <code>examples/tectonics/</code> so the <code>.poly</code> path resolves. The MMG build from the
-prerequisites is required here, since the restored side walls need it:</p>
+<p>Run from <code>examples/tectonics/</code> so the <code>.poly</code> path resolves:</p>
 <div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#393A34;--prism-background-color:#f6f8fa"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style="color:#393A34;background-color:#f6f8fa"><code class="codeBlockLines_e6Vv"><span class="token-line" style="color:#393A34"><span class="token plain">cd DynEarthSol/examples/tectonics</span><br></span><span class="token-line" style="color:#393A34"><span class="token plain">OMP_NUM_THREADS=6 ../../dynearthsol2d subduction.cfg</span><br></span></code></pre></div></div>
 <p>The full run takes about 22 minutes on 6 threads, with the mesh growing from
 about 2600 to 4500 elements. Output goes to <code>model-subduction.save.*</code>; the
@@ -573,7 +557,7 @@ bottom row does, rather than with a single frame.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="troubleshooting">Troubleshooting<a href="#troubleshooting" class="hash-link" aria-label="Direct link to Troubleshooting" title="Direct link to Troubleshooting" translate="no">​</a></h2>
 <p>The rows marked &quot;observed&quot; come from runs made for this tutorial; the
 others are the usual causes.</p>
-<table><thead><tr><th>Symptom</th><th>Part</th><th>Cause and fix</th></tr></thead><tbody><tr><td>Strain stays diffuse, no single fault</td><td>1</td><td>The band cannot be narrower than its elements: <code>smallest_size</code> too large (observed at 1, Exercise 2) or <code>resolution</code> too coarse. Or softening is too slow: <code>pls1</code> large, or <code>weakzone_plstrain</code> below <code>pls1</code> so the seed is not pre-softened</td></tr><tr><td>Fault dies and a new one forms</td><td>1</td><td>Slow softening or a thick layer favours several short-lived faults over one long-lived one; lower <code>pls1</code> or thin the layer (Lavier, Buck &amp; Poliakov 2000)</td></tr><tr><td>Time step shrinks and the run slows</td><td>both</td><td><code>dt</code> follows the smallest element; the mesh has refined more than you want. Raise <code>smallest_size</code> or lower <code>mmg_metric_refine_coeff</code> (observed: 0.017 yr at the stock 0.01 against 0.11 yr at 1)</td></tr><tr><td>Stops at input with a <code>mattype_*</code> message</td><td>2</td><td>Each active rule needs its source and target set to distinct, valid materials; check the <code>mattype_*</code> lines against <code>num_materials</code></td></tr><tr><td>Stops at input: <code>serpentinization_thickness</code> too small</td><td>2</td><td>It must be at least one grid cell, <code>resolution × vt_size</code></td></tr><tr><td><code>remeshing_option 13</code> refused</td><td>2</td><td>Restored side walls need an MMG build: <code>make ndims=2 usemmg=1</code></td></tr><tr><td>Serpentinite appears far from the slab</td><td>2</td><td>The rule has no temperature gate below 150 km; a slab bend can make a whole grid column crust-dominant. Set <code>serpentinization_wet_crust_margin &gt;= 0</code> to confine it</td></tr><tr><td>Slab stalls, plates thicken and buckle</td><td>2</td><td>The interface is too strong: this is the <code>has_serpentinization = no</code> case of Exercise 3. Check <code>mattype_serpentinite</code> is set and the sediment and serpentinite friction angles are low. Such a run also piles up bottom-drift remeshes and can end in <code>[DES exit 41]</code>; to carry it on, restart from the last checkpoint with <code>max_boundary_distortion</code> halved to 0.5</td></tr></tbody></table>
+<table><thead><tr><th>Symptom</th><th>Part</th><th>Cause and fix</th></tr></thead><tbody><tr><td>Strain stays diffuse, no single fault</td><td>1</td><td>The band cannot be narrower than its elements: <code>smallest_size</code> too large (observed at 1, Exercise 2) or <code>resolution</code> too coarse. Or softening is too slow: <code>pls1</code> large, or <code>weakzone_plstrain</code> below <code>pls1</code> so the seed is not pre-softened</td></tr><tr><td>Fault dies and a new one forms</td><td>1</td><td>Slow softening or a thick layer favours several short-lived faults over one long-lived one; lower <code>pls1</code> or thin the layer (Lavier, Buck &amp; Poliakov 2000)</td></tr><tr><td>Time step shrinks and the run slows</td><td>both</td><td><code>dt</code> follows the smallest element; the mesh has refined more than you want. Raise <code>smallest_size</code> or lower <code>mmg_metric_refine_coeff</code> (observed: 0.017 yr at the stock 0.01 against 0.11 yr at 1)</td></tr><tr><td>Stops at input with a <code>mattype_*</code> message</td><td>2</td><td>Each active rule needs its source and target set to distinct, valid materials; check the <code>mattype_*</code> lines against <code>num_materials</code></td></tr><tr><td>Stops at input: <code>serpentinization_thickness</code> too small</td><td>2</td><td>It must be at least one grid cell, <code>resolution × vt_size</code></td></tr><tr><td>Serpentinite appears far from the slab</td><td>2</td><td>The rule has no temperature gate below 150 km; a slab bend can make a whole grid column crust-dominant. Set <code>serpentinization_wet_crust_margin &gt;= 0</code> to confine it</td></tr><tr><td>Slab stalls, plates thicken and buckle</td><td>2</td><td>The interface is too strong: this is the <code>has_serpentinization = no</code> case of Exercise 3. Check <code>mattype_serpentinite</code> is set and the sediment and serpentinite friction angles are low. Such a run also piles up bottom-drift remeshes and can end in <code>[DES exit 41]</code>; to carry it on, restart from the last checkpoint with <code>max_boundary_distortion</code> halved to 0.5</td></tr></tbody></table>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="next-steps">Next Steps<a href="#next-steps" class="hash-link" aria-label="Direct link to Next Steps" title="Direct link to Next Steps" translate="no">​</a></h2>
 <ul>
 <li class="">Copy the example files to start your own model, rather than writing configs from scratch</li>
