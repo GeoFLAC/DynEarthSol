@@ -33,7 +33,9 @@ jobs:
       matrix:
         gcc: [8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-latest
-    container: gcc:${{ matrix.gcc }}
+    # Docker Hub's official gcc images, from their mirror on Amazon ECR Public:
+    # Docker Hub refuses a pull now and then.
+    container: public.ecr.aws/docker/library/gcc:${{ matrix.gcc }}
     steps:
       - uses: actions/checkout@v4
         with:

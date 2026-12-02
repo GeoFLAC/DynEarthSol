@@ -2,7 +2,7 @@ name: Rerun infrastructure failures
 
 # Reruns a run whose every failed job failed on GitHub's side, not in DES: a
 # macOS arm64 job that no runner took (GitHub cancels it after 15 minutes), or a
-# gcc container that Docker Hub refused after the runner's own three pulls. A run
+# gcc container that its registry refused after the runner's own three pulls. A run
 # with any other failed or cancelled job, such as a compile error, a test failure
 # or a cancel by a newer push, is not rerun.
 #

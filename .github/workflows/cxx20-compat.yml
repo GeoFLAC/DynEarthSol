@@ -31,7 +31,8 @@ concurrency:
 jobs:
   gcc:
     runs-on: ubuntu-latest
-    container: gcc:15
+    # From ECR Public, as in omp-gcc-matrix.
+    container: public.ecr.aws/docker/library/gcc:15
     steps:
       - uses: actions/checkout@v4
         with:
