@@ -507,6 +507,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A build with the system HDF5 of Fedora or RHEL no longer records `/usr/lib64`
   as an rpath, so an MPI that ships its own libraries links against them
   ([#152]).
+- Under `mpirun`, each line that an MPI executable writes to stderr reaches the
+  log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
+  output ([#163]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -695,3 +698,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
