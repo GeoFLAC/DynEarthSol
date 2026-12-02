@@ -17,6 +17,12 @@ inline double mmg_hmin(const Mesh &mesh)
     return remesh_min_edge(mesh) * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
 }
 
+// MMG's hmax, the longest edge a remesh builds: largest_size^(1/NDIMS) * resolution.
+inline double mmg_hmax(const Mesh &mesh)
+{
+    return std::pow(mesh.largest_size, 1.0 / NDIMS) * mesh.resolution;
+}
+
 // The most by which MMG3D draws an edge longer than its target: sqrt(2) (MMG3D_LOPTL_DEL).
 inline double mmg_edge_stretch() { return std::sqrt(2.0); }
 

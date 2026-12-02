@@ -2556,8 +2556,7 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
 double mmg_metric_floor(const Mesh &m)
 {
     const double r = m.mmg_remesh_defensive_tiny_ratio;
-    return std::min(refine_floors(m).hmin * std::pow(r, 2.0 / NDIMS),
-                    std::pow(m.largest_size, 1.0 / NDIMS) * m.resolution);
+    return std::min(refine_floors(m).hmin * std::pow(r, 2.0 / NDIMS), mmg_hmax(m));
 }
 
 // esize[e] = the edge of an equilateral element of e's volume; target[n] = min over n's elements
@@ -3263,7 +3262,10 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
                 if (nu == 0) ++nu;
                 else add_to_basis(u, nu, u[nu]);
             }
-            const double along = 1.0/(h*h), across = 1.0/(h*ratio*h*ratio);
+            // The wall-normal length h*ratio stops at MMG's hmax, where MMG caps it, and not below
+            // h: a longer one leaves across - along within along's rounding and M singular.
+            const double hn = std::max(h, std::min(h * ratio, mmg_hmax(mesh)));
+            const double along = 1.0/(h*h), across = 1.0/(hn*hn);
             double *m = &aniso[(std::size_t)n * NT];
             int k = 0;   // the upper triangle, row by row: (11,12,22), (11,12,13,22,23,33)
             for (int i = 0; i < NDIMS; ++i)

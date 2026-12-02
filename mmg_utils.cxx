@@ -146,7 +146,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     // The size band of the contract (mmg_utils.hpp); validate_parameters caps the ratio so that
     // hmin < hmax.
     const double res   = mesh.resolution;
-    const double hmax  = std::pow(mesh.largest_size,  1.0 / NDIMS) * res;
+    const double hmax  = mmg_hmax(mesh);
     const double hmin  = mmg_hmin(mesh);
     const double hausd = mesh.mmg_hausd_factor * res;
 
