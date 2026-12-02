@@ -33,6 +33,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: check that every per-mesh field reaches the compute ranks or is listed
         run: python3 tests/functional/mpi/check_mpi_fields.py

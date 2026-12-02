@@ -1,0 +1,56 @@
+name: Rerun infrastructure failures
+
+# Reruns a run whose every failed job failed on GitHub's side, not in DES: a
+# macOS arm64 job that no runner took (GitHub cancels it after 15 minutes), or a
+# gcc container that its registry refused after the runner's own three pulls. A run
+# with any other failed or cancelled job, such as a compile error, a test failure
+# or a cancel by a newer push, is not rerun.
+#
+# GitHub reads a workflow_run workflow only from the default branch.
+
+permissions:
+  actions: write
+  checks: read
+
+on:
+  workflow_run:
+    workflows: ["macOS build", "OMP g++ matrix", "C++20 compatibility"]
+    types: [completed]
+
+jobs:
+  rerun:
+    # Four attempts, about an hour of 15-minute waits: untuned. GitHub may not start
+    # this workflow for a rerun that its own token started; then one rerun is all.
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      # A fork's author names this branch: pass it in env, never into the script.
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      EVENT: ${{ github.event.workflow_run.event }}
+    steps:
+      # A full rerun, not --failed: the docs do not say that --failed reruns a
+      # cancelled job, and a job that no runner took ends cancelled.
+      - name: rerun a run that only a runner or a container pull failed
+        run: |
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
+          [ -n "$jobs" ] || exit 0
+          for job in $jobs; do
+            gh api "repos/$GH_REPO/check-runs/$job/annotations" \
+                --jq '.[] | select(.annotation_level == "failure") | .message' \
+              | grep -q -E 'not acquired by Runner|Docker pull failed' \
+              || { echo "Job $job failed for another reason: run $RUN_ID is not rerun."; exit 0; }
+          done
+          # A rerun of a run that a newer push replaced would cancel the newer run
+          # (cancel-in-progress) or take a runner from it. A fork's branch of the
+          # same name can hide the run; then it is not rerun.
+          newest=$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+          [ "$newest" = "$RUN_ID" ] || { echo "Run $newest replaced run $RUN_ID: it is not rerun."; exit 0; }
+          echo "Every failed job of attempt $ATTEMPT failed on GitHub's side: rerunning run $RUN_ID."
+          gh run rerun "$RUN_ID"

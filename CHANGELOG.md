@@ -120,6 +120,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   `.vtkhdf` checkpoint that restarts ([#145]).
 - A CI workflow builds DES at the last five merges to master and checks that
   the current tools and DES still convert and restart their output ([#145]).
+- A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
+  compatibility*, up to three times, when every failed job failed because no
+  runner took it or its container pull failed ([#164]).
 
 ### Changed
 
@@ -351,8 +354,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
-- NVHPC CI installs Boost development headers and Python before compiling,
-  including when the published build container lacks those dependencies.
+- NVHPC CI builds in an image that holds Python, so its jobs install nothing
+  before they compile ([#164]).
+- CI build jobs fetch the submodules with `actions/checkout` and the job's
+  token, and pull the gcc images from Amazon ECR Public, not Docker Hub. A
+  failed GoSPL image test prints the end of its log ([#164]).
 
 - PT step-based output keeps a finite checkpoint clock when the time-output
   interval is omitted, including fresh and resumed runs with either scheduler.
@@ -699,3 +705,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
+[#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
