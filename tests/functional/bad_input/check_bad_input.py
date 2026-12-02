@@ -182,6 +182,35 @@ REJECTED = [
      replace("remeshing_option = 0", "remeshing_option = 11"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
 ]
 
+
+def mesh_options(**values):
+    """An edit that sets [mesh] options the base cfg leaves at their defaults."""
+    return replace("[mesh]\n", "[mesh]\n" + "".join(f"{k} = {v}\n" for k, v in values.items()))
+
+
+# (mesh option, values it must refuse, part of the message); a NaN must fail every range test
+BAD_MESH_VALUES = [
+    ("smallest_size", ["-0.01", "nan", "inf"], "mesh.smallest_size must be finite and nonnegative"),
+    ("largest_size", ["0", "nan", "inf"], "mesh.largest_size must be finite and positive"),
+    ("min_quality", ["-0.1", "1.5", "nan"], "mesh.min_quality must be between 0 and 1"),
+    ("min_angle", ["60", "nan", "inf"], "mesh.min_angle must be at most 34"),
+    ("mmg_hausd_factor", ["0", "-0.01", "nan", "inf"], "mesh.mmg_hausd_factor must be finite and positive"),
+    ("mmg_init_coarsening_factor", ["1e-100", "nan", "inf"],
+     "mesh.mmg_init_coarsening_factor must be finite and >= 1"),
+    ("mmg_metric_refine_coeff", ["-1", "nan", "inf"],
+     "mesh.mmg_metric_refine_coeff must be finite and non-negative"),
+    ("mmg_remesh_defensive_tiny_ratio", ["0.5", "nan", "inf"],
+     "mesh.mmg_remesh_defensive_tiny_ratio must be finite and >= 1"),
+    ("mmg_remesh_defensive_quality_ratio", ["nan"], "mesh.mmg_remesh_defensive_quality_ratio must be >= 1"),
+    ("mmg_remesh_size_recovery_ratio", ["nan"], "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1"),
+    ("remesh_deborah_min", ["nan"], "mesh.remesh_deborah_min must be positive"),
+    ("mmg_aniso_wall_ratio", ["0.5", "nan", "inf"], "mesh.mmg_aniso_wall_ratio must be 0 (off) or a finite"),
+]
+REJECTED += [(f"mesh.{key} = {v}", mesh_options(**{key: v}), EXIT_CONFIG_VALUE, text)
+             for key, values, text in BAD_MESH_VALUES for v in values]
+REJECTED.append(("mesh.smallest_size = 0 on an unstructured 2D mesh", mesh_options(smallest_size="0"),
+                 EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D"))
+
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("unchanged config", lambda t: t, None),
@@ -201,6 +230,9 @@ ACCEPTED = [
      replace("modelname = plane-strain-elastic", "modelname = 'abc"), "'abc"),
     ("string kept whole: commas, spaces and quotes",
      replace("modelname = plane-strain-elastic", 'modelname = "a,b  c"'), '"a,b  c"'),
+    ("mesh options at the ends of their ranges",
+     mesh_options(smallest_size="1e-6", min_quality="1", min_angle="34", mmg_init_coarsening_factor="1",
+                  mmg_remesh_defensive_tiny_ratio="1", mmg_aniso_wall_ratio="1"), None),
 ]
 
 
