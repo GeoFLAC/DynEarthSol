@@ -19,6 +19,9 @@ the MMG remesher reads:
                        in such a checkpoint;
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
+A pair whose frame does not hold its step and mesh sizes (steps, nnode, nelem,
+nseg), as from a build that did not write them into the frames, gets them from
+the frame's row in MODEL.info: DES takes them from the frame.
 The frame and MODEL.info go to DIR, and DES restarts from them with
   restarting_from_modelname = DIR/<the last part of MODEL>
   restarting_from_frame = FRAME
@@ -165,6 +168,31 @@ def add_element_sizes(path):
     return 'without MMG, element-size records added'
 
 
+def add_frame_sizes(path, model, frame):
+    """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
+    PATH if it holds none of them; say which."""
+    names = ('steps', 'nnode', 'nelem', 'nseg')
+    with h5py.File(path, 'r+') as f:
+        held = [name in f for name in names]
+        if all(held):
+            return ''
+        assert not any(held), (path, held)
+        row = None
+        if os.path.isfile(model + '.info'):
+            # columns as Output::write_info() in output.cxx: frame, steps, time, dt,
+            # walltime, nnode, nelem, nseg
+            for line in open(model + '.info'):
+                cols = line.split()
+                if cols and int(cols[0]) == frame:
+                    row = cols
+        if row is None:
+            die('%s holds no step and mesh sizes, and %s.info is missing or has no row of '
+                'frame %d' % (path, model, frame))
+        for name, col in zip(names, (1, 5, 6, 7)):
+            f.create_dataset(name, data=np.array([int(row[col])], dtype=I4))
+    return ', step and mesh sizes added from %s.info' % model
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('model', help='output path prefix of the run, without an extension')
@@ -235,7 +263,8 @@ def main():
         shutil.copyfile(src['save'] + '.vtkhdf', dst['save'])
         if os.path.isfile(src['marker'] + '.vtkhdf'):
             shutil.copyfile(src['marker'] + '.vtkhdf', dst['marker'])
-    print('%s: %s %s, converted' % (src['save'], kind, add_element_sizes(dst['save'])))
+    sizes = add_frame_sizes(dst['save'], args.model, args.frame) if kind != 'checkpoint frame' else ''
+    print('%s: %s %s%s, converted' % (src['save'], kind, add_element_sizes(dst['save']), sizes))
 
     if os.path.isfile(args.model + '.info'):
         shutil.copyfile(args.model + '.info', os.path.join(args.outdir, base + '.info'))

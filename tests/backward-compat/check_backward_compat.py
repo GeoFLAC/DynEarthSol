@@ -86,15 +86,6 @@ def convert(tool, model, outdir, numbers):
                 fail('%s wrote no %s' % (tool, out))
 
 
-def info_steps(path, frame):
-    '''The step of FRAME in a .info file (columns as Output::write_info() in output.cxx).'''
-    for line in open(path):
-        cols = line.split()
-        if int(cols[0]) == frame:
-            return int(cols[1])
-    fail('frame %d is not in %s' % (frame, path))
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('old', help='directory with the earlier build\'s output of compat-2d.cfg')
@@ -125,7 +116,9 @@ def main():
     print('2. ' + msg.splitlines()[0])
 
     # 3. the current DES restarts from it and writes one more finite frame
-    step = info_steps(os.path.join(old, MODEL + '.info'), last)
+    # the step as the restart takes it: from the converted frame
+    with h5py.File(os.path.join(work, 'restart', '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
+        step = int(h['steps'][0])
     keys = ('[sim]\nis_restarting = yes\nrestarting_from_modelname = %s\nrestarting_from_frame = %d\n'
             % (os.path.join(work, 'restart', MODEL), last))
     cfg = open(CFG).read()

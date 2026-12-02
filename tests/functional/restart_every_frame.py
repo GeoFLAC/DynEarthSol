@@ -15,6 +15,12 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
 3. A run with sim.has_marker_output = no must refuse a restart: no frame holds the markers.
 4. A restart from a frame without checkpoint data, as the frame written at a fatal error,
    must stop with exit 22.
+5. A restart reads no .info: one from a copy of frame 1 alone must continue bit-exactly.
+6. Dynearthsol.py and Dynearthsol_legacy.py, on a copy of the fresh run: the frames are the
+   frame column of .info, and each frame's step, time and mesh sizes are the frame's own (time
+   to the bit, not .info's 7 digits). A frame whose file is gone, or that lacks these values
+   (as from a build that did not write them), takes its .info row. Without .info, the frames
+   are those on disk.
 
 The output directory keeps the configs, logs and comparison.json.
 """
@@ -26,7 +32,8 @@ import shutil
 import subprocess
 import sys
 
-CONVERTER = Path(__file__).resolve().parents[2] / 'utils' / 'convert_checkpoint.py'
+ROOT = Path(__file__).resolve().parents[2]
+CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
 
 
 # These differ between two processes; every other dataset must be equal.
@@ -87,6 +94,57 @@ def differences(output, a, b, frames, root_only=False):
         if diff:
             result[f'{b}.{frame}'] = diff
     return result
+
+
+def check_readers(output, frames):
+    """Part 6, on a copy of the fresh run's frames and .info in output/readers."""
+    import h5py
+    sys.path.insert(0, str(ROOT))
+    import Dynearthsol
+    import Dynearthsol_legacy
+    readers = (Dynearthsol, Dynearthsol_legacy)
+    d = output / 'readers'
+    d.mkdir()
+    for path in [output / 'fresh.info'] + [output / f'fresh.save.{f:06d}.vtkhdf' for f in frames]:
+        shutil.copyfile(path, d / path.name)
+    model = str(d / 'fresh')
+    frame_file = lambda f: d / f'fresh.save.{f:06d}.vtkhdf'
+
+    def values(frame):
+        with h5py.File(frame_file(frame), 'r') as stream:
+            return dict(steps=int(stream['steps'][0]), time=float(stream['time_sec'][0]),
+                        nnode=int(stream['nnode'][0]), nelem=int(stream['nelem'][0]))
+
+    def read(des, i):
+        return dict(steps=des.steps[i], time=des.time[i], nnode=des.nnode_list[i],
+                    nelem=des.nelem_list[i])
+
+    rows = [line.split() for line in (d / 'fresh.info').read_text().splitlines() if line.strip()]
+    row_of = {int(r[0]): dict(steps=int(r[1]), time=float(r[2]), nnode=int(r[5]),
+                              nelem=int(r[6])) for r in rows}
+    assert [int(r[0]) for r in rows] == frames, 'fresh.info does not list the frames on disk'
+    assert any(row_of[f]['time'] != values(f)['time'] for f in frames), \
+        'the .info times equal the frames\'; the check cannot tell the two sources apart'
+    gone, old = frames[2], frames[1]
+    for reader in readers:
+        des = reader.Dynearthsol(model)
+        assert des.frames == frames, (reader.__name__, des.frames)
+        for i, f in enumerate(frames):
+            assert read(des, i) == values(f), (reader.__name__, f, read(des, i))
+    # A frame whose file is gone, and a frame without the values: their .info rows.
+    shutil.move(frame_file(gone), d / 'gone.vtkhdf')
+    with h5py.File(frame_file(old), 'r+') as stream:
+        del stream['steps']
+    for reader in readers:
+        des = reader.Dynearthsol(model)
+        assert des.frames == frames, (reader.__name__, des.frames)
+        for f in (gone, old):
+            assert read(des, frames.index(f)) == row_of[f], (reader.__name__, f)
+    # Without .info: the frames on disk.
+    (d / 'fresh.info').unlink()
+    for reader in readers:
+        des = reader.Dynearthsol(model)
+        assert des.frames == [f for f in frames if f != gone], (reader.__name__, des.frames)
 
 
 def main():
@@ -192,10 +250,22 @@ def main():
     assert code == 22, f'A restart from a frame without checkpoint data exited with {code}'
     assert 'holds no checkpoint data' in (output / 'nockpt1.log').read_text()
 
+    # 5. A copy of frame 1 without .info. run() keeps the options of the parts before.
+    shutil.copyfile(output / 'fresh.save.000001.vtkhdf', output / 'noinfo.save.000001.vtkhdf')
+    assert run(executable, cfg, output, 'noinfo1', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'noinfo'), restarting_from_frame='1',
+               has_marker_output='yes', has_separate_marker_file='no') == 0
+    assert '.info' not in (output / 'noinfo1.log').read_text()
+    result.update(differences(output, 'fresh', 'noinfo1', [f for f in frames if f > 1]))
+
+    # 6. The Python readers.
+    check_readers(output, frames)
+
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert not result, result
     print(f'PASS: restart from each of frames {starts[0]}-{starts[-1]} reproduces the run; '
-          'frames without markers or checkpoint data are refused')
+          'frames without markers or checkpoint data are refused; a frame without .info restarts; '
+          'the Python readers list the frames of .info with the frames\' values')
 
 
 if __name__ == '__main__':

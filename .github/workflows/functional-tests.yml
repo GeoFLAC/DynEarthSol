@@ -80,9 +80,9 @@ jobs:
       run: make ndims=2 check && make ndims=3 check
 
     # One run of 2d-ep-irregular.cfg, with remeshing, restarted from each frame, also those
-    # before and after a remesh. The geotherm and thermal expansion
-    # make the remesh's bottom-temperature reset change the masses, so the restart from the
-    # frame after a remesh fails if remesh() builds them before that reset.
+    # before and after a remesh; it also checks the Python readers. The geotherm and thermal
+    # expansion make the remesh's bottom-temperature reset change the masses, so the restart
+    # from the frame after a remesh fails if remesh() builds them before that reset.
     - name: test 2d restart from every frame, with remesh frames, averaged output, monitor points and a geotherm
       run: >-
         OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg

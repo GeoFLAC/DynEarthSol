@@ -263,47 +263,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     HDF5Input bin(filename_save);
     std::cout << "  Reading " << filename_save << "...\n";
 
-    char filename[256];
-    std::snprintf(filename, 255, "%s.info", param.sim.restarting_from_modelname.c_str());
-    bool got_meta = false;
-    std::FILE *f = std::fopen(filename, "r");
-    if (f != nullptr) {
-        int frame, steps, nnode, nelem, nseg;
-        while (1) {
-            int n = std::fscanf(f, "%d %d %*f %*f %*f %d %d %d\n",
-                                &frame, &steps, &nnode, &nelem, &nseg);
-            if (n != 5) break;   // EOF or malformed line: stop scanning, fall back
-            if (frame == param.sim.restarting_from_frame) {
-                var.steps = steps;
-                var.nnode = nnode;
-                var.nelem = nelem;
-                var.nseg = nseg;
-                got_meta = true;
-                break;
-            }
-        }
-        std::fclose(f);
-        if (!got_meta) {
-            std::cerr << "Warning: frame " << param.sim.restarting_from_frame
-                      << " not found in " << filename << "; using metadata embedded in "
-                      << filename_save << ".\n";
-        }
-    } else {
-        std::cerr << "Warning: cannot open info file " << filename
-                << "; using metadata embedded in " << filename_save << ".\n";
-    }
-
-    if (!got_meta) {
-        if (bin.has_array("steps") && bin.has_array("nseg")) {
-            bin.read_scalar(var.steps, "steps");
-            bin.read_scalar(var.nnode, "nnode");
-            bin.read_scalar(var.nelem, "nelem");
-            bin.read_scalar(var.nseg, "nseg");
-        } else {
-            die_error(EXIT_IO_RESTART, "cannot read frame metadata from ", filename, " and ",
-                      filename_save, " has none embedded.");
-        }
-    }
+    // The step and the mesh sizes come from the frame, which holds them as every frame of
+    // this layout and every frame that utils/convert_checkpoint.py writes do. .info is not read.
+    for (const char *name : {"steps", "nnode", "nelem", "nseg"})
+        if (!bin.has_array(name))
+            die_error(EXIT_IO_RESTART, filename_save, " holds no \"", name, "\".");
+    bin.read_scalar(var.steps, "steps");
+    bin.read_scalar(var.nnode, "nnode");
+    bin.read_scalar(var.nelem, "nelem");
+    bin.read_scalar(var.nseg, "nseg");
 
     // The frame written at a fatal error holds no segments.
     if (!bin.has_array("segment")) {
@@ -341,6 +309,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // (sim.has_separate_marker_file of the run that wrote it).
     std::unique_ptr<HDF5Input> marker_file;
     if (!bin.has_array("markerset.nmarkers")) {
+        char filename[256];
         std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf",
                       param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
         std::FILE *exists = std::fopen(filename, "r");
