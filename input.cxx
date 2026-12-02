@@ -65,7 +65,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("sim.has_initial_checkpoint", opt::value<bool>(&p.sim.has_initial_checkpoint)->default_value(true),
          "Output checkpoint file at 0th step?")
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
-         "Output marker coordinate and material?")
+         "Output the markers in every frame? With no, no frame holds them, not even a checkpoint "
+         "frame, so the run cannot restart.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
          "Output immediately before and after remeshing?")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
@@ -1419,6 +1420,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.sim.checkpoint_frame_interval < 1) {
         die(EXIT_CONFIG_VALUE, "sim.checkpoint_frame_interval must be positive.");
     }
+    // A restart reads the markers from a frame, so a run without them cannot restart.
+    if (! p.sim.has_marker_output)
+        std::cerr << "Warning: sim.has_marker_output = no: no frame holds the markers, so the run "
+                     "cannot restart from any of its frames.\n";
 
     if (p.sim.is_outputting_averaged_fields == true)
         if (vm.count("sim.output_step_interval") &&

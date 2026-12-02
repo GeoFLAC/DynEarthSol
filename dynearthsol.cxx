@@ -336,6 +336,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // create_neighbor(var);
     create_elemmarkers(param, var);
 
+    // sim.has_marker_output = no writes no markers, so no frame of such a run can restart.
+    if (!bin_save.has_array("markerset.nmarkers"))
+        die_error(EXIT_IO_RESTART, filename_save, " holds no markers (sim.has_marker_output = no), "
+                  "so the run cannot restart from it.");
     // Replacing create_markers()
     var.markersets.push_back(new MarkerSet(param, var, bin_save, bin_chkpt, std::string("markerset")));
 
