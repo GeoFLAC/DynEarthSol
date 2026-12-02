@@ -462,8 +462,10 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `has_separate_marker_file`, `is_outputting_averaged_fields`, ... in the `[sim]` section of
   `examples/defaults.cfg`), not by editing sources.
 * The output is already `.vtkhdf`, which
-  [ParaView](https://www.paraview.org/download/) opens directly; `2vtk.py -u` adds
-  the derived fields to it in place. Plain VTK files open in ParaView or
+  [ParaView](https://www.paraview.org/download/) opens directly. With
+  `sim.has_derived_fields = yes` it also holds the derived fields (invariants,
+  tensor components, initial positions, ...) that `sim.derived_fields` lists;
+  `2vtk.py -u` adds them in place to a frame written without them. Plain VTK files open in ParaView or
   [VisIt](https://visit-dav.github.io/visit-website/).
 * Des-binary frames (`modelname.save.NNNNNN`, without an extension) convert with
   `2vtk-legacy.py modelname`; `2vtk-legacy.py -h` lists its options.

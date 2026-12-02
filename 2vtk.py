@@ -21,8 +21,12 @@ frames (and may be restarted itself).
     2vtk.py -g -copy model      the whole series, the parents' frames written
                                 under this model's name instead of linked
 
-.vtkhdf frames: ParaView reads them as they are. Instead of writing .vtu
-files, -u or -hdf adds the calculated fields.
+.vtkhdf frames: ParaView reads them as they are. With sim.has_derived_fields,
+DES writes the calculated fields that sim.derived_fields lists into them. For
+frames without them, -u or -hdf adds the calculated fields instead of writing
+.vtu files. The fields DES wrote are used as they are: a .vtu takes them from
+the frame, and -u and -hdf leave them. With -o, a field that this script also
+calculates is calculated again and overwrites the frame's.
     2vtk.py -u model            into the frames themselves, listed in
                                 model.save.vtkhdf.series for ParaView
     2vtk.py -hdf model          into copies, model.NNNNNN.vtkhdf, listed in
@@ -48,6 +52,10 @@ options:
                 under this model's name
     -hdf        write each .vtkhdf frame with calculated fields as a copy
     -m          save marker data
+    -o          overwrite a field that DES wrote into the frame (sim.derived_fields)
+                with this script's own calculation of the same name (default:
+                use the frame's). A field is known by its name only, so -o also
+                refreshes one that an earlier -u or -hdf pass wrote.
     -p          save principal components (s1 and s3) of deviatoric stress
     -t          save all tensor components (default: only 1st/2nd invariants)
     -u          update the .vtkhdf frames in place with calculated fields,
@@ -127,6 +135,9 @@ update_vtkhdf = False
 # Write updated copies as modelname.NNNNNN.vtkhdf instead (-hdf)?
 hdf_copies = False
 
+# Overwrite a derived field that DES wrote with this script's calculation (-o)?
+overwrite_frame_fields = False
+
 # Link a parent run's output under this model's name (-copy: write it under this name)?
 link_parent_frames = True
 
@@ -138,7 +149,8 @@ mutiprocessing_threads = 4
 
 # Options the workers read, passed to them: spawned workers (the macOS default) skip __main__.
 WORKER_OPTIONS = ('output_in_binary', 'hdf_copies', 'output_tensor_components',
-                  'output_principle_stress', 'output_markers', 'output_melting')
+                  'output_principle_stress', 'output_markers', 'output_melting',
+                  'overwrite_frame_fields')
 
 ########################
 # Is numpy version < 1.8?
@@ -281,6 +293,39 @@ def calculate_derived_data(des, frame):
         
     return point_data, cell_data
 
+def frame_derived_fields(des, frame):
+    '''The derived fields that DES wrote into the frame (sim.derived_fields), as
+    (point_data, cell_data) of {name: (values, components)}.'''
+    point_names = ('horizon', 'location_x', 'location_y')
+    cell_names = ['strain I', 'strain II', 'strain-rate II log10', 'stress I', 'stress II',
+                  'effective viscosity', 's1', 's3', 'heat flux', 'melting']
+    if frame != getattr(des, '_header_frame', None):
+        des.read_header(frame)
+    cell_names += [q + ' ' + c for q in ('strain', 'strain-rate', 'stress')
+                   for c in des.component_names]
+    found = ({}, {})
+    with h5py.File(des.get_fn(frame), 'r') as f:
+        for names, group, out in ((point_names, 'PointData', found[0]),
+                                  (cell_names, 'CellData', found[1])):
+            path = 'VTKHDF/grid/' + group
+            for name in names:
+                if path in f and name in f[path]:
+                    values = f[path][name][...]
+                    out[name] = (values, values.shape[1] if values.ndim > 1 else 1)
+    return found
+
+
+def derived_data(des, frame):
+    '''The calculated fields of a .vtu: this script's, and the ones DES wrote into the frame,
+    which win over this script's of the same name unless -o.'''
+    point_data, cell_data = calculate_derived_data(des, frame)
+    for data, held in zip((point_data, cell_data), frame_derived_fields(des, frame)):
+        for name, value in held.items():
+            if not (overwrite_frame_fields and name in data):
+                data[name] = value
+    return point_data, cell_data
+
+
 def unlinked(filename):
     '''filename with any link there removed, so writing it replaces a parent's file.'''
     if os.path.islink(filename):
@@ -326,9 +371,9 @@ def process_single_frame(args):
             # reports this once across all workers and selected frame ranges.
             pt_residual_missing = True
         
-        # Calculate derived data
-        point_data, cell_data = calculate_derived_data(des, frame)
-        
+        # Calculate derived data, with the fields DES wrote into the frame
+        point_data, cell_data = derived_data(des, frame)
+
         # Write Point Data
         for name, (data, comps) in point_data.items():
             vtk_dataarray(fvtu, data, name, comps)
@@ -528,16 +573,20 @@ def process_vtkhdf_update(args):
                     del f[link_name]
                 f[link_name] = h5py.SoftLink(path)
 
-            # Calculate derived data
+            # Calculate derived data; a field DES wrote stays unless -o
             point_data, cell_data = calculate_derived_data(des, frame)
-            
+            held_point, held_cell = ({}, {}) if overwrite_frame_fields else \
+                frame_derived_fields(des, frame)
+
             # Write Point Data
             for name, (data, comps) in point_data.items():
-                write_dataset('/VTKHDF/grid/PointData/' + name, data, name)
-                
+                if name not in held_point:
+                    write_dataset('/VTKHDF/grid/PointData/' + name, data, name)
+
             # Write Cell Data
             for name, (data, comps) in cell_data.items():
-                write_dataset('/VTKHDF/grid/CellData/' + name, data, name)
+                if name not in held_cell:
+                    write_dataset('/VTKHDF/grid/CellData/' + name, data, name)
 
     except Exception as e:
         print(f"Error processing frame {frame}: {e}", file=sys.stderr)
@@ -1127,6 +1176,8 @@ if __name__ == '__main__':
         update_vtkhdf = True
     if '-hdf' in sys.argv:
         hdf_copies = True
+    if '-o' in sys.argv:
+        overwrite_frame_fields = True
     if '-copy' in sys.argv:
         link_parent_frames = False
     if '-g' in sys.argv:

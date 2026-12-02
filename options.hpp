@@ -232,8 +232,8 @@ private:
 };
 
 
-// A bracketed list of numbers, e.g. "[1e3, 2e3]". Elements are kept as text so
-// the caller can parse them as int or double.
+// A bracketed list of numbers or names, e.g. "[1e3, 2e3]". Elements are kept as text so
+// the caller can parse them.
 class List : public detail::SpecBase {
 public:
     List* default_value(const std::string &s) {
@@ -392,8 +392,8 @@ public:
                       "strings are not supported), got '" + value + "'");
             else if (e->tokens) {
                 if (! detail::is_plain_list(value))
-                    defer("option '" + key + "' must be a list written as "
-                          "'[d0, d1, ...]' of plain numbers, got '" + value + "'");
+                    defer("option '" + key + "' must be a list written as '[d0, d1, ...]', "
+                          "each item of letters, digits, '+', '-' and '.', got '" + value + "'");
             }
             else if (! value.empty() && value.front() == '[')
                 defer("option '" + key + "' is not a list, but its value starts with '[': '"
@@ -415,6 +415,14 @@ public:
     {
         const detail::Entry *e = find(name);
         return e && e->has_default && e->opt->count() == 0;
+    }
+
+    // The items of a list option.
+    const std::vector<std::string>& tokens(const std::string &name) const
+    {
+        const detail::Entry *e = find(name);
+        if (! e || ! e->tokens) throw std::out_of_range("unknown list option " + name);
+        return *e->tokens;
     }
 
     // The value as text. A list reads back as "[a, b, c]".
