@@ -1394,9 +1394,7 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
                 normal_part(n, horizontal_normal, r);
                 add_to_basis(basis, k, r, SAME_WALL_SIN2);
             } else {
-                double fn = 0;
-                for (int d=0; d<NDIMS; ++d) fn += f[d] * n[d];
-                for (int d=0; d<NDIMS; ++d) f[d] -= fn * n[d];
+                set_normal_velocity(n, f, 0.0);
             }
         }
         if ((flag & radial) && k<NDIMS) {
