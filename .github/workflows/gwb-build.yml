@@ -39,10 +39,10 @@ jobs:
     - name: Install Python dependencies
       run: python -m pip install --upgrade pip numpy h5py
 
-    - name: get boost and hdf5
+    - name: get hdf5
       run: |
         sudo apt-get update
-        sudo apt-get install -y libboost-program-options-dev libhdf5-serial-dev pkg-config
+        sudo apt-get install -y libhdf5-serial-dev pkg-config
 
     - name: cache GWB
       id: cache-gwb
