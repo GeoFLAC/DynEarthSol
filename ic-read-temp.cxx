@@ -1,6 +1,9 @@
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <fstream>
 #include <vector>
@@ -9,7 +12,6 @@
 #include "parameters.hpp"
 #include "ic-read-temp.hpp"
 #include "barycentric-fn.hpp"
-#include "brc-interpolation.hpp"
 #include "geometry.hpp"
 #include "utils.hpp"
 
@@ -46,6 +48,108 @@ static void for_each_row(const std::string &filename, const char *option, F row)
     }
 }
 
+// A simplex lies in the ball that encloses its vertices. Grouping the radii
+// by scale keeps one large element from widening every centroid search.
+static void interpolate_external_temperature(const Variables &var, const array_t &coord,
+                                             const conn_t &conn, const Barycentric_transformation &bary,
+                                             const double_vec &source, double_vec &target)
+{
+    struct ElementGroup {
+        int_vec elements;
+        array_t points;
+        PointCloud cloud{points};
+        std::unique_ptr<NANOKDTree> tree;
+        double radius2 = 0.0;
+    };
+    std::map<int, ElementGroup> groups;
+    {
+        array_t centers(conn.size(), 0.0);
+        for (std::size_t e=0; e<conn.size(); ++e) {
+            const auto cell = coord.view_const(conn[e]);
+            for (int j=0; j<NODES_PER_ELEM; ++j)
+                for (int d=0; d<NDIMS; ++d)
+                    centers[e][d] += cell[j][d] / NODES_PER_ELEM;
+            double radius2 = 0.0;
+            for (int j=0; j<NODES_PER_ELEM; ++j) {
+                double distance2 = 0.0;
+                for (int d=0; d<NDIMS; ++d) {
+                    const double dx = cell[j][d] - centers[e][d];
+                    distance2 += dx*dx;
+                }
+                radius2 = std::max(radius2, distance2);
+            }
+            auto &group = groups[std::ilogb(radius2)];
+            group.radius2 = std::max(group.radius2, radius2);
+            group.elements.push_back(e);
+        }
+        for (auto &entry : groups) {
+            auto &group = entry.second;
+            group.points.resize(group.elements.size());
+            for (std::size_t j=0; j<group.elements.size(); ++j)
+                for (int d=0; d<NDIMS; ++d)
+                    group.points[j][d] = centers[group.elements[j]][d];
+            group.tree = std::make_unique<NANOKDTree>(NDIMS, group.cloud);
+            // Admit the small extrapolation allowed by the barycentric face tolerance.
+            group.radius2 = std::nextafter(group.radius2 * (1.0 + 1e-9),
+                                           std::numeric_limits<double>::infinity());
+        }
+    }
+
+    PointCloud node_cloud(coord);
+    NANOKDTree nodes(NDIMS, node_cloud);
+    int outside = 0;
+    #pragma omp parallel default(none) shared(var, coord, conn, bary, source, target, groups, nodes) reduction(+:outside)
+    {
+        std::vector<nanoflann::ResultItem<NANOKDTree::IndexType, double>> candidates;
+        #pragma omp for
+        for (int n=0; n<var.nnode; ++n) {
+            double query[NDIMS];
+            for (int d=0; d<NDIMS; ++d) query[d] = (*var.coord)[n][d];
+            NANOKDTree::IndexType nearest;
+            double nearest_distance2;
+            if (nodes.knnSearch(query, 1, &nearest, &nearest_distance2) != 1)
+                die(EXIT_RUNTIME_LOOKUP, "No source node for external temperature interpolation.");
+
+            bool coincides = true;
+            for (int d=0; d<NDIMS; ++d) coincides &= query[d] == coord[nearest][d];
+            if (coincides) {
+                target[n] = source[nearest];
+                continue;
+            }
+
+            double weights[NDIMS];
+            int donor = -1;
+            for (const auto &entry : groups) {
+                const auto &group = entry.second;
+                group.tree->radiusSearch(query, group.radius2, candidates);
+                for (const auto &candidate : candidates) {
+                    const int e = group.elements[candidate.first];
+                    bary.transform(query, e, weights);
+                    if (bary.is_inside(weights)) {
+                        donor = e;
+                        break;
+                    }
+                }
+                if (donor >= 0) break;
+            }
+            if (donor < 0) {
+                target[n] = source[nearest];
+                ++outside;
+                continue;
+            }
+            double value = 0.0, sum = 0.0;
+            for (int j=0; j<NDIMS; ++j) {
+                value += source[conn[donor][j]] * weights[j];
+                sum += weights[j];
+            }
+            target[n] = value + source[conn[donor][NDIMS]] * (1.0 - sum);
+        }
+    }
+    if (outside)
+        std::cerr << "Warning: external temperature uses the nearest source node at "
+                  << outside << " node(s) outside the source mesh.\n";
+}
+
 // ic.temperature_option = 91: interpolates to the nodes a temperature given at the nodes of
 // another mesh. ic.Nodes_filename holds NDIMS coordinates per line, ic.Connectivity_filename
 // NODES_PER_ELEM node numbers per line (counted from 0 in the node file's order, either
@@ -60,7 +164,8 @@ void read_external_temperature(const Param &param,
     double_vec xs;
     for_each_row(nodes_file, "ic.Nodes_filename", [&](const std::string &line, int lineno) {
         double x[NDIMS];
-        if (! read_row(line, NDIMS, x))
+        if (! read_row(line, NDIMS, x) ||
+            ! std::all_of(x, x + NDIMS, [](double v) { return std::isfinite(v); }))
             die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", nodes_file, "' is not ", NDIMS,
                       " coordinates: \"", line, "\"");
         xs.insert(xs.end(), x, x + NDIMS);
@@ -76,7 +181,7 @@ void read_external_temperature(const Param &param,
     double_vec inputtemperature;
     for_each_row(temp_file, "ic.Temp_filename", [&](const std::string &line, int lineno) {
         double t;
-        if (! read_row(line, 1, &t))
+        if (! read_row(line, 1, &t) || ! std::isfinite(t))
             die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", temp_file,
                       "' is not one temperature: \"", line, "\"");
         inputtemperature.push_back(t);
@@ -86,7 +191,7 @@ void read_external_temperature(const Param &param,
                   " temperatures for the ", nnodes, " nodes of '", nodes_file,
                   "': it needs one per node, in their order.");
 
-    // The node numbers index the node list and the support arrays below, counting from 0.
+    // The node numbers index the node list, counting from 0.
     int_vec ns;
     for_each_row(conn_file, "ic.Connectivity_filename", [&](const std::string &line, int) {
         int n[NODES_PER_ELEM];
@@ -102,39 +207,14 @@ void read_external_temperature(const Param &param,
     if (ns.empty())
         die_error(EXIT_CONFIG_DATA, "'", conn_file, "' has no elements.");
 
-    /* Write nodes to conn_t connectivity(nelem).*/
-    int nelem = ns.size() / NODES_PER_ELEM;
-    conn_t input_connectivity(nelem);	// connectivity[elem#][0-NODES_PER_ELEM-1]
-    int_vec input_sup_idx(nnodes + 1, 0);   // CSR row-pointers for the input mesh
-    for (int m=0; m<nelem; ++m) {
-        for (int l=0; l<NODES_PER_ELEM; ++l) {
-            input_connectivity[m][l] = ns[m * NODES_PER_ELEM + l];
-            input_sup_idx[input_connectivity[m][l] + 1]++;
-        }
-    }
-    // prefix-sum the counts into start offsets, then fill
-    for (int n=1; n<=nnodes; ++n) input_sup_idx[n] += input_sup_idx[n-1];
-    // The interpolation looks a node up by its nearest input node, which must be in an element.
+    const int nelem = ns.size() / NODES_PER_ELEM;
+    conn_t input_connectivity(ns.data(), nelem);
+    std::vector<char> used(nnodes, 0);
+    for (int node : ns) used[node] = 1;
     for (int n=0; n<nnodes; ++n)
-        if (input_sup_idx[n+1] == input_sup_idx[n]) {
-            std::cerr << "Error: node " << n << " of ic.Nodes_filename is in no element of "
-                      << "ic.Connectivity_filename\n";
-            die(EXIT_CONFIG_DATA);
-        }
-    int_vec input_sup_arr(input_sup_idx[nnodes]);
-    {
-        int_vec cursor(input_sup_idx.begin(), input_sup_idx.end() - 1);
-        for (int m=0; m<nelem; ++m) {
-            ConstConnAccessor conn = input_connectivity[m];
-            for (size_t l=0; l<NODES_PER_ELEM; ++l)
-                input_sup_arr[cursor[conn[l]]++] = m;
-        }
-    }
-    // lidx left empty: prepare_interpolation reads element ids only.
-    Support input_support;
-    input_support.arr_data.swap(input_sup_arr);
-    input_support.idx_data.swap(input_sup_idx);
-    input_support.rebind();
+        if (! used[n])
+            die_error(EXIT_CONFIG_DATA, "node ", n, " of ic.Nodes_filename is in no element of ",
+                      "ic.Connectivity_filename.");
     double_vec volume(nelem);
     int_vec origin_node(nelem, 0);
     compute_volume(input_coord, input_connectivity, volume);
@@ -209,7 +289,6 @@ void read_external_temperature(const Param &param,
     }
 
     Barycentric_transformation bary(input_coord, input_connectivity, volume, origin_node);
-    barycentric_node_interpolation_forT(var, bary, input_coord, input_connectivity, input_support, inputtemperature, temperature);
-
-    return;
+    interpolate_external_temperature(var, input_coord, input_connectivity, bary,
+                                     inputtemperature, temperature);
 }

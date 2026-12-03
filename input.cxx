@@ -1119,7 +1119,7 @@ static void declare_parameters(opt::Registry &cfg,
         // for temperature_option = 91
         ("ic.Temp_filename", opt::value<std::string>(&p.ic.Temp_filename)->default_value("Thermal.dat"),
          "Temperatures for ic.temperature_option = 91: one per line, in the order of the nodes of "
-         "ic.Nodes_filename.\n")
+         "ic.Nodes_filename. At points outside the source mesh, use its nearest node.\n")
         ("ic.Nodes_filename", opt::value<std::string>(&p.ic.Nodes_filename)->default_value("Coord.dat"),
          "Nodes of the mesh for ic.temperature_option = 91: x z (2D) or x y z (3D) per line.\n")
         ("ic.Connectivity_filename", opt::value<std::string>(&p.ic.Connectivity_filename)->default_value("Connectivity.dat"),

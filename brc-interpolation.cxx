@@ -88,12 +88,6 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 }
 
 
-// The last vertex's weight is implicit in r.
-void barycentric_vertex(ConstConnAccessor conn, int node, double r[NDIMS])
-{
-    for (int d=0; d<NDIMS; ++d) r[d] = conn[d] == node ? 1.0 : 0.0;
-}
-
 // The old element that encloses new node i at q, with q's barycentric coordinates in r: one
 // around q's nearest old node nn (at squared distance dd), then a capped search outward, else
 // the element of nn with nn's own coordinates and notify outside_node.
@@ -114,13 +108,9 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
     // distance, same tolerance as the element path in nn-interpolation)
     if (dd < 1e-15) {
         e = nn_elem[0];
-        if (bary.uses_element_origin()) {
-            barycentric_vertex(old_connectivity[e], nn, r);
-        } else {
-            bary.transform(q, e, r);
-            for (int d=0; d<NDIMS; ++d)
-                r[d] = (r[d] > 0.9) ? 1.0 : 0.0;
-        }
+        bary.transform(q, e, r);
+        for (int d=0; d<NDIMS; ++d)
+            r[d] = (r[d] > 0.9) ? 1.0 : 0.0;
         return e;
     }
 
@@ -223,10 +213,7 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
         }
     }
     e = nn_elem[0];
-    if (bary.uses_element_origin())
-        barycentric_vertex(old_connectivity[e], nn, r);
-    else
-        bary.transform(old_coord[nn], e, r);
+    bary.transform(old_coord[nn], e, r);
     outside_node(i, nn, e);
     return e;
 }
@@ -607,23 +594,4 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         rs.avg_stress_n = std::move(new_avg_stress_n);
     }
 
-}
-
-
-void barycentric_node_interpolation_forT(const Variables &var,
-                                         const Barycentric_transformation &bary,
-                                         const array_t &input_coord,
-                                         const conn_t &input_connectivity,
-                                         const Support &input_support,
-					 const double_vec &inputtemperature,
-					 double_vec &outputtemperature)
-{
-    int_vec el(var.nnode);
-    brc_t brc(var.nnode);
-    prepare_interpolation(var, bary, input_coord, input_connectivity, input_support, brc, el,
-                          nullptr, [](int, int, int) {});
-
-    interpolate_field(brc, el, input_connectivity, inputtemperature, outputtemperature, var.nnode);
-
-    #pragma acc wait
 }

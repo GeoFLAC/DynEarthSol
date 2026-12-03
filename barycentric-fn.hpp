@@ -49,7 +49,6 @@ public:
     #pragma acc routine seq
     template <typename T>
     void transform(T point, int e, double *result) const;
-    bool uses_element_origin() const { return element_origin_.size() != 0; }
     bool is_inside_elem(ConstArrayAccessor point, int elem) const;
     #pragma acc routine seq
     bool is_inside(const double *result) const;
