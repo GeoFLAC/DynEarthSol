@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <numeric>
 #include <sstream>
 #include <fstream>
 #include <vector>
@@ -29,6 +32,10 @@ void read_external_temperature_from_comsol(const Param &param,
     double_vec xs, ys, zs, Ts;
     {
         std::ifstream inputFile(param.ic.Temp_filename.c_str());
+        if (! inputFile) {
+            std::cerr << "Error: Cannot open ic.Temp_filename '" << param.ic.Temp_filename << "'\n";
+            die(EXIT_IO_OPEN);
+        }
         std::string line;
         int lineno = 0;
 
@@ -57,13 +64,21 @@ void read_external_temperature_from_comsol(const Param &param,
         }
     }
 
+    // Limit each match to the rows close in x.
+    std::vector<std::size_t> order(xs.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(), [&xs](std::size_t a, std::size_t b) { return xs[a] < xs[b]; });
+    std::vector<bool> assigned(xs.size(), false);
+
     /* Read the Coord file(x-coord y-coord z-coord). The order of nodes in this file != the order of nodes in thermal file.*/
     double_vec nxs, nys, nzs, nTs;
-    int_vec nis;
     {
         std::ifstream ninputFile(param.ic.Nodes_filename.c_str());
+        if (! ninputFile) {
+            std::cerr << "Error: Cannot open ic.Nodes_filename '" << param.ic.Nodes_filename << "'\n";
+            die(EXIT_IO_OPEN);
+        }
         std::string nline;
-        int ni = 0;
         int lineno = 0;
 
         while(std::getline(ninputFile, nline)) {
@@ -82,40 +97,59 @@ void read_external_temperature_from_comsol(const Param &param,
                           "' is not ", NDIMS, " coordinates: \"", nline, "\"");
             }
 
-            nis.push_back(ni);
+            // Exact coordinates distinguish vertices of thin elements inside the 1 mm tolerance.
+            constexpr double tolerance = 0.001;
+            auto row = std::lower_bound(order.begin(), order.end(), x - tolerance,
+                                        [&xs](std::size_t j, double start) { return xs[j] < start; });
+            std::size_t match = 0;
+            bool has_exact = false;
+            int nmatch = 0;
+            for (; row != order.end(); ++row) {
+                const std::size_t j = *row;
+                const double dx = xs[j] - x, dy = ys[j] - y, dz = zs[j] - z;
+                if (dx >= tolerance) break;
+                const bool exact = dx == 0 && dy == 0 && dz == 0;
+                if (exact && !has_exact) {
+                    nmatch = 0;
+                    has_exact = true;
+                }
+                if (!exact && (has_exact || std::abs(dx) >= tolerance ||
+                               std::abs(dy) >= tolerance || std::abs(dz) >= tolerance))
+                    continue;
+                match = j;
+                ++nmatch;
+            }
+            if (nmatch != 1) {
+                std::cerr << "Error: node " << nxs.size() << " (" << x << ", " << y;
+#ifdef THREED
+                std::cerr << ", " << z;
+#endif
+                std::cerr << ") of '" << param.ic.Nodes_filename << "' matches " << nmatch
+                          << " temperatures in '" << param.ic.Temp_filename << "' "
+                          << (has_exact ? "at its exact coordinates" : "within 1 mm")
+                          << "; it needs exactly 1.\n";
+                die(EXIT_CONFIG_DATA);
+            }
+            if (assigned[match]) {
+                std::cerr << "Error: node " << nxs.size() << " of '" << param.ic.Nodes_filename
+                          << "' matches a temperature row in '" << param.ic.Temp_filename
+                          << "' already assigned to another node.\n";
+                die(EXIT_CONFIG_DATA);
+            }
+            assigned[match] = true;
             nxs.push_back(x);
             nys.push_back(y);
             nzs.push_back(z);
-
-            /* Assign temperature to the nodes according to the order in node-coord profile.*/
-            int nmatch = 0;
-            for (size_t j=0; j<xs.size();++j) {
-                if (std::abs(nxs[ni]-xs[j])<0.001 && std::abs(nys[ni]-ys[j])<0.001 && std::abs(nzs[ni]-zs[j])<0.001) {
-                    nTs.push_back(Ts[j]);
-                    ++nmatch;
-                }
-            }
-            // Below, nTs[n] is the temperature of node n: one match per node keeps the two aligned.
-            if (nmatch != 1) {
-                std::cerr << "Error: node " << ni << " (" << nxs[ni] << ", " << nys[ni]
-#ifdef THREED
-                          << ", " << nzs[ni]
-#endif
-                          << ") of '" << param.ic.Nodes_filename << "' matches " << nmatch
-                          << " temperatures in '" << param.ic.Temp_filename
-                          << "' within 1 mm; it needs exactly 1.\n";
-                die(EXIT_CONFIG_DATA);
-            }
-            ++ni;
+            nTs.push_back(Ts[match]);
         }
     }
 
     /* Write x&y-coord to array_t coord(nnodes). Write temperature to double_vec temperature(nnodes).*/
-    int nnodes = nis.size();
+    int nnodes = nxs.size();
     array_t input_coord(nnodes);	// coord[node#][dim#];
     double_vec inputtemperature(nnodes);
 
-    for (size_t n=0; n<nis.size(); ++n) {
+    for (int n=0; n<nnodes; ++n) {
         input_coord[n][0] = nxs[n];
         input_coord[n][1] = nys[n];
 #ifdef THREED
@@ -128,6 +162,10 @@ void read_external_temperature_from_comsol(const Param &param,
     int_vec es, n0s, n1s, n2s, n3s;
     {
         std::ifstream einputFile(param.ic.Connectivity_filename.c_str());
+        if (! einputFile) {
+            std::cerr << "Error: Cannot open ic.Connectivity_filename '" << param.ic.Connectivity_filename << "'\n";
+            die(EXIT_IO_OPEN);
+        }
         std::string eline;
         int e = 0;
 
@@ -161,6 +199,11 @@ void read_external_temperature_from_comsol(const Param &param,
             ++e;
         }
     }
+    if (es.empty()) {
+        std::cerr << "Error: ic.Connectivity_filename '" << param.ic.Connectivity_filename
+                  << "' has no elements\n";
+        die(EXIT_CONFIG_DATA);
+    }
 
     /* Write nodes to conn_t connectivity(nelem).*/
     int nelem = es.size();
@@ -180,6 +223,13 @@ void read_external_temperature_from_comsol(const Param &param,
     }
     // prefix-sum the counts into start offsets, then fill
     for (int n=1; n<=nnodes; ++n) input_sup_idx[n] += input_sup_idx[n-1];
+    // The interpolation looks a node up by its nearest input node, which must be in an element.
+    for (int n=0; n<nnodes; ++n)
+        if (input_sup_idx[n+1] == input_sup_idx[n]) {
+            std::cerr << "Error: node " << n << " of ic.Nodes_filename is in no element of "
+                      << "ic.Connectivity_filename\n";
+            die(EXIT_CONFIG_DATA);
+        }
     int_vec input_sup_arr(input_sup_idx[nnodes]);
     {
         int_vec cursor(input_sup_idx.begin(), input_sup_idx.end() - 1);
@@ -197,6 +247,74 @@ void read_external_temperature_from_comsol(const Param &param,
     double_vec volume(es.size());
     compute_volume(input_coord, input_connectivity, volume);
     //print(std::cout, volume);
+    #pragma acc wait
+    // Signed volumes (2D areas signed by their nodes' turn); one within its rounding (Shewchuk's
+    // orient bounds) is retaken from the node leaving the least, and refused if still within it.
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (int m=0; m<nelem; ++m) {
+        ConstConnAccessor conn = input_connectivity[m];
+        double e[NDIMS][NDIMS];
+#ifdef THREED
+        const double bound = 8 * eps, scale = 6;
+        auto orient = [&](double &det, double &terms) {
+            const double t0 = e[1][1]*e[2][2], t1 = e[1][2]*e[2][1];
+            const double t2 = e[1][2]*e[2][0], t3 = e[1][0]*e[2][2];
+            const double t4 = e[1][0]*e[2][1], t5 = e[1][1]*e[2][0];
+            det = e[0][0] * (t0 - t1) + e[0][1] * (t2 - t3) + e[0][2] * (t4 - t5);
+            terms = std::fabs(e[0][0]) * (std::fabs(t0) + std::fabs(t1)) +
+                    std::fabs(e[0][1]) * (std::fabs(t2) + std::fabs(t3)) +
+                    std::fabs(e[0][2]) * (std::fabs(t4) + std::fabs(t5));
+        };
+        double det, terms;
+        // compute_volume's differences 0-1, 1-2 and 2-3
+        for (int i=0; i<3; ++i)
+            for (int d=0; d<NDIMS; ++d)
+                e[i][d] = input_coord[conn[i]][d] - input_coord[conn[i+1]][d];
+        orient(det, terms);
+        if (std::fabs(scale * volume[m]) > bound * terms && volume[m] != 0) continue;
+#else
+        const double bound = 4 * eps, scale = 2;
+        auto orient = [&](double &det, double &terms) {
+            const double t0 = e[0][0]*e[1][1], t1 = e[0][1]*e[1][0];
+            det = t0 - t1;
+            terms = std::fabs(t0) + std::fabs(t1);
+        };
+        double det, terms;
+        // compute_volume's edges from node 0
+        for (int i=0; i<2; ++i)
+            for (int d=0; d<NDIMS; ++d)
+                e[i][d] = input_coord[conn[i+1]][d] - input_coord[conn[0]][d];
+        orient(det, terms);
+        if (std::fabs(scale * volume[m]) > bound * terms && volume[m] != 0) {
+            volume[m] = std::copysign(volume[m], det);
+            continue;
+        }
+#endif
+        // the edges from each node in turn: the determinant from an even node has the sign of
+        // the order, that from an odd node the opposite
+        double best = std::numeric_limits<double>::max(), signed_det = 0;
+        for (int b=0; b<NODES_PER_ELEM; ++b) {
+            for (int i=0, k=0; i<NODES_PER_ELEM; ++i) {
+                if (i == b) continue;
+                for (int d=0; d<NDIMS; ++d)
+                    e[k][d] = input_coord[conn[i]][d] - input_coord[conn[b]][d];
+                ++k;
+            }
+            orient(det, terms);
+            if (terms < best) {
+                best = terms;
+                signed_det = (b % 2 == 0) ? det : -det;
+            }
+        }
+        if (std::fabs(signed_det) <= bound * best) {
+            std::cerr << "Error: element " << m << " of ic.Connectivity_filename has no "
+                      << (NDIMS == 3 ? "volume: its nodes lie on a plane" :
+                                       "area: its nodes lie on a line")
+                      << " to the rounding of its coordinates\n";
+            die(EXIT_CONFIG_DATA);
+        }
+        volume[m] = signed_det / scale;
+    }
 
     Barycentric_transformation bary(input_coord, input_connectivity, volume);
     barycentric_node_interpolation_forT(var, bary, input_coord, input_connectivity, input_support, inputtemperature, temperature);
