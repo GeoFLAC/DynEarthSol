@@ -297,6 +297,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- In 3D, stress and strain rotated against the material spin: the co-rotational
+  (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
+  a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
+  run with elasticity change wherever the velocity field has vorticity.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope

@@ -1804,6 +1804,96 @@ static void test_darcy_gravity_limit() {
     delete m->var.mat; delete flags; delete old_mean; delete rate; delete mass; delete m;
 }
 
+// Stress rotation: under a rigid rotation v = Omega x, rotate_stress must give
+// dt*(Omega*S - S*Omega), the co-rotational change, for stress and strain alike, and
+// many small steps must turn a uniaxial stress with the material.
+template <class Tensor>
+static void tensor_of(const Tensor& s, double t[NDIMS][NDIMS]) {
+#ifdef THREED
+    const int ij[NSTR][2] = {{0,0},{1,1},{2,2},{0,1},{0,2},{1,2}};
+#else
+    const int ij[NSTR][2] = {{0,0},{1,1},{0,1}};
+#endif
+    for (int k=0; k<NSTR; ++k) t[ij[k][0]][ij[k][1]] = t[ij[k][1]][ij[k][0]] = s[k];
+}
+
+static void set_rigid_rotation(Fixture& m, const double omega[NDIMS][NDIMS]) {
+    for (int n=0; n<m.var.nnode; ++n)
+        for (int i=0; i<NDIMS; ++i) {
+            m.vel[n][i] = 0;
+            for (int j=0; j<NDIMS; ++j) m.vel[n][i] += omega[i][j] * m.coord[n][j];
+        }
+}
+
+static void test_stress_rotation() {
+    Fixture m;
+    build_mesh(m);
+    tensor_t strain(m.var.nelem);
+    // Omega_ij = dv_i/dx_j, antisymmetric; a positive Omega[1][0] turns x toward the next axis.
+    double omega[NDIMS][NDIMS] = {};
+    const double a = 0.3, b = -0.7, c = 1.1;
+    omega[1][0] = a; omega[0][1] = -a;
+#ifdef THREED
+    omega[2][0] = b; omega[0][2] = -b;
+    omega[2][1] = c; omega[1][2] = -c;
+#else
+    (void)b; (void)c;
+#endif
+    set_rigid_rotation(m, omega);
+
+#ifdef THREED
+    const double s0[NSTR] = {1.0, -2.0, 0.5, 0.3, -0.4, 0.8};
+#else
+    const double s0[NSTR] = {1.0, -2.0, 0.3};
+#endif
+    for (int e=0; e<m.var.nelem; ++e)
+        for (int k=0; k<NSTR; ++k) { m.stress[e][k] = s0[k]; strain[e][k] = 2*s0[k]; }
+
+    const double dt = 1e-3;
+    rotate_stress(m.var, m.stress, strain, dt);
+
+    double S[NDIMS][NDIMS], expected[NDIMS][NDIMS];
+    tensor_of(s0, S);
+    for (int i=0; i<NDIMS; ++i)
+        for (int j=0; j<NDIMS; ++j) {
+            expected[i][j] = S[i][j];
+            for (int k=0; k<NDIMS; ++k)
+                expected[i][j] += dt * (omega[i][k]*S[k][j] - S[i][k]*omega[k][j]);
+        }
+    for (int e=0; e<m.var.nelem; ++e) {
+        double got[NDIMS][NDIMS], got_strain[NDIMS][NDIMS];
+        tensor_of(m.stress[e], got);
+        tensor_of(strain[e], got_strain);
+        for (int i=0; i<NDIMS; ++i)
+            for (int j=i; j<NDIMS; ++j) {
+                char what[96];
+                std::snprintf(what, sizeof what, "rotation stress[%d] (%d,%d)", e, i, j);
+                check(what, got[i][j], expected[i][j]);
+                std::snprintf(what, sizeof what, "rotation strain[%d] (%d,%d)", e, i, j);
+                check(what, got_strain[i][j], 2*expected[i][j]);
+            }
+    }
+
+    // A uniaxial x stress turned by +45 degrees from x toward the last axis gains
+    // sigma_x,last = +1/2.
+    double turn[NDIMS][NDIMS] = {};
+    turn[NDIMS-1][0] = 1; turn[0][NDIMS-1] = -1;
+    set_rigid_rotation(m, turn);
+    for (int k=0; k<NSTR; ++k) m.stress[0][k] = 0;
+    m.stress[0][0] = 1;
+    const int nstep = 20000;
+    const double step = (M_PI/4) / nstep;
+    for (int n=0; n<nstep; ++n) rotate_stress(m.var, m.stress, strain, step);
+    double got[NDIMS][NDIMS];
+    tensor_of(m.stress[0], got);
+    if (std::fabs(got[0][NDIMS-1] - 0.5) < 1e-3 && std::fabs(got[0][0] - 0.5) < 1e-3) ++npass;
+    else {
+        ++nfail;
+        std::printf("FAIL 45-degree rotation: sigma_xx %.6f sigma_x,last %.6f, expected 0.5 and 0.5\n",
+                    got[0][0], got[0][NDIMS-1]);
+    }
+}
+
 int main(int argc, char** argv) {
     if(argc==2 && (std::strcmp(argv[1],"--reject-mc-return")==0 ||
                    std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0)) {
@@ -1835,6 +1925,7 @@ int main(int argc, char** argv) {
     test_rotated_isotropic_return();
 #endif
     test_eigen_scales();
+    test_stress_rotation();
     test_constraints();
     test_cancellation();
     test_traction();
