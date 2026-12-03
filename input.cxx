@@ -612,11 +612,11 @@ static void declare_parameters(opt::Registry &cfg,
          "102: diffusion plus terrigenous and, when their rates are positive, hemipelagic and pelagic "
          "deposition (2D only).")
         ("control.surface_diffusivity", opt::value<double>(&p.control.surface_diffusivity)->default_value(1e-6),
-         "Standard diffusition coefficient of surface topography (m^2/s)")
+         "Finite nonnegative diffusivity of surface topography (m^2/s).")
         ("control.surf_diff_ratio_terrig", opt::value<double>(&p.control.surf_diff_ratio_terrig)->default_value(1.),
-         "Ratio between terrigenous and standard Diffusition coefficients.")
+         "Finite nonnegative ratio of terrigenous to standard diffusivity in 2D.")
         ("control.surf_diff_ratio_marine", opt::value<double>(&p.control.surf_diff_ratio_marine)->default_value(1.),
-         "Ratio between marine and standard Diffusition coefficients.")
+         "Finite nonnegative ratio of marine to standard diffusivity in 2D.")
         ("control.surf_base_level",opt::value<double>(&p.control.surf_base_level)->default_value(0.e0),
          "Base level of surface processes (m); also the sea level used by bc.has_water_loading.")
         ("control.surface_process_gospl_config_file", opt::value<std::string>(&p.control.surface_process_gospl_config_file)->default_value(""),
@@ -2682,6 +2682,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (s == 102)
                 die(EXIT_UNSUPPORTED_DIM, "control.surface_process_option = 102 is not available in 3D.");
 #endif
+            if (s == 1 || s == 102) {
+                const Control& c = p.control;
+                if (!std::isfinite(c.surface_diffusivity) || c.surface_diffusivity < 0)
+                    die(EXIT_CONFIG_VALUE, "control.surface_diffusivity must be finite and nonnegative.");
+#ifndef THREED
+                if (!std::isfinite(c.surf_diff_ratio_terrig) || c.surf_diff_ratio_terrig < 0)
+                    die(EXIT_CONFIG_VALUE, "control.surf_diff_ratio_terrig must be finite and nonnegative.");
+                if (!std::isfinite(c.surf_diff_ratio_marine) || c.surf_diff_ratio_marine < 0)
+                    die(EXIT_CONFIG_VALUE, "control.surf_diff_ratio_marine must be finite and nonnegative.");
+                if (!std::isfinite(c.surface_diffusivity *
+                                   std::max({1.0, c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine})))
+                    die(EXIT_CONFIG_VALUE, "control.surface_diffusivity times the largest diffusion ratio must be finite.");
+#endif
+            }
         }
         if (p.control.ref_pressure_option != 0 && p.mesh.zlength > prem_max_depth) {
             std::ostringstream msg;
