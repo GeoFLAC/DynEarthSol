@@ -702,6 +702,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
 
+    // Remeshing can use the last physical step's surface speed when it selects the next dt.
+    if (param.control.has_moving_mesh && param.control.surface_process_option > 0 &&
+        bin_chkpt.has_array("max_surf_vel")) {
+        bin_chkpt.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
+        if (!std::isfinite(var.surfinfo.max_surf_vel) || var.surfinfo.max_surf_vel < 0)
+            die(EXIT_IO_RESTART, "Invalid surface speed in checkpoint.");
+    }
+
     // Unchanged controls retain the saved next interval and velocity scale.
     // Changed controls must use the same timestep/mass pair as a fresh stage.
     if (dt_controls_changed ||
