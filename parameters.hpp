@@ -609,6 +609,10 @@ struct Source {
     int slip_option;
     double slip_start_time_in_yr;
     double slip_duration_in_yr;
+    // The two times above in s, each rounded once when the input is read, so that
+    // a compiler cannot fuse the conversion into a later subtraction.
+    double slip_start_time;
+    double slip_duration;
     double band_halfwidth;      // in mesh.resolution
 
     // slip_option 1: one rectangular patch (a segment in 2D)

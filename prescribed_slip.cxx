@@ -481,13 +481,11 @@ bool slip_patch_is_in_plane(double strike, double dip, double rake)
 
 double slip_ramp_fraction(const Param& param, double time)
 {
-    const double t0 = param.source.slip_start_time_in_yr * YEAR2SEC;
-    const double duration = param.source.slip_duration_in_yr * YEAR2SEC;
-    const double elapsed = time - t0;
+    const double elapsed = time - param.source.slip_start_time;
     if (elapsed <= 0) return 0;
     // The absolute end time can round down by a significant part of a short ramp.
-    if (elapsed >= duration) return 1;
-    return elapsed / duration;
+    if (elapsed >= param.source.slip_duration) return 1;
+    return elapsed / param.source.slip_duration;
 }
 
 

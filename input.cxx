@@ -2334,12 +2334,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.source.slip_option < 0 || p.source.slip_option > 3) {
             die(EXIT_CONFIG_VALUE, "source.slip_option must be 0, 1, 2 or 3.");
         }
+        p.source.slip_start_time = p.source.slip_start_time_in_yr * YEAR2SEC;
+        p.source.slip_duration = p.source.slip_duration_in_yr * YEAR2SEC;
         if (p.source.slip_option != 0) {
             if (p.mat.rheol_type == MatProps::rh_viscous) {
                 die(EXIT_CONFIG_VALUE, "source.slip_option needs a rheology with elasticity; "
                     "a viscous material has no elastic strain for the slip to load.");
             }
-            const double end_time = (p.source.slip_start_time_in_yr + p.source.slip_duration_in_yr) * YEAR2SEC;
+            const double end_time = p.source.slip_start_time + p.source.slip_duration;
             if (!std::isfinite(end_time) || p.source.slip_start_time_in_yr < 0 ||
                 p.source.slip_duration_in_yr < 0) {
                 die(EXIT_CONFIG_VALUE, "source.slip_start_time_in_yr and source.slip_duration_in_yr "

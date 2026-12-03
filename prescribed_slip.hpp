@@ -45,8 +45,7 @@ bool slip_patch_is_in_plane(double strike, double dip, double rake);
 #endif
 
 // Cumulative fraction of the slip applied by time (in s): a linear ramp over
-// [source.slip_start_time_in_yr, + source.slip_duration_in_yr], a step if the
-// duration is 0.
+// [source.slip_start_time, + source.slip_duration], a step if the duration is 0.
 double slip_ramp_fraction(const Param& param, double time);
 
 void write_prescribed_slip_checkpoint(const Param& param, const Variables& var, HDF5Output& output);
