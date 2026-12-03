@@ -210,6 +210,13 @@ def changes(spec):
                 continue
             if any(normal[a] for a in held) and any(normal[a] for a in normal if a not in held):
                 found.append('n0 sets its normal on the {} edge through what {} leaves free'.format(side, side))
+    # The explicit run removes the reaction of an n boundary that holds only its oblique normal
+    # before damping each component (damping options 1, 3 and 4).
+    n0 = table['n0']
+    if (spec['mesh'] == 'cut' and n0['frame'] == 'normal' and n0['types'][0] == 'v'
+            and 'v' not in n0['types'][1:] and cfg['control'].get('has_PT') != 'yes'
+            and cfg['control']['damping_option'] in ('1', '3', '4')):
+        found.append('the n0 reaction is left out of the damping')
     return '; '.join(found) or None
 
 
