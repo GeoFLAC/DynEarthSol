@@ -325,17 +325,17 @@ For a release, the full auto-generated list of merged pull requests is in its
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
 - A serial run that runs out of memory stops with exit 52 and a message, as an
-  MPI run does, instead of ending in an uncaught exception.
+  MPI run does, instead of ending in an uncaught exception ([#167]).
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
-  no longer crashes or turns non-finite at the first remesh.
+  no longer crashes or turns non-finite at the first remesh ([#167]).
 - A restart of a moving mesh with surface processes keeps the last surface
   speed, which bounds the time step chosen after a remesh, so it continues as
-  the run would have.
+  the run would have ([#167]).
 - `control.surface_process_option` 1 and 102 stop at startup (exit 11) when
   `control.surface_diffusivity` is negative or not finite, as are the 2D
   ratios `surf_diff_ratio_terrig` and `surf_diff_ratio_marine`, or when the
   diffusivity times the larger ratio overflows. Such a run finished with exit 0
-  and a growing or non-finite top.
+  and a growing or non-finite top ([#167]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -392,8 +392,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   the row, node or element when temperatures are missing or ambiguous, a row is
   incomplete, connectivity indexes outside the node list, a node is in no
   element, or an element has no area or volume. It stops with exit 20 when it
-  cannot open a file. It skips blank lines even in CRLF files ([#138]). In 2D,
-  a clockwise input triangle now gives each corner its own temperature.
+  cannot open a file. It skips blank lines even in CRLF files. In 2D, a
+  clockwise input triangle now gives each corner its own temperature ([#138],
+  [#167]).
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
@@ -749,6 +750,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#167]: https://github.com/GeoFLAC/DynEarthSol/pull/167
 [#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
