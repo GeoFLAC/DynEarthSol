@@ -606,8 +606,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   activation energy. It now adds P·V with P the pressure, positive in compression.
   Results of runs with a nonzero activation volume change; negating
   `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
-- A serial run that runs out of memory stops with exit 52 and a message, as an
-  MPI run does, instead of ending in an uncaught exception ([#167]).
+- A failed allocation stops a serial run with exit 52 and a message, as it
+  does an MPI run, instead of ending in an uncaught exception ([#167]).
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
   no longer crashes or turns non-finite at the first remesh ([#167]).
 - `opt=3` builds keep their NaN checks. With `-ffast-math`, g++ and clang drop
