@@ -35,9 +35,10 @@ def check_surface_displacement(before, after):
         old_reference = old['coord0'][()]
         ndims = old_reference.shape[1]
         original = old['displacement'][()][:, :ndims - 1]
-        top = (new['bcflag'][()].ravel() & 32) != 0  # BOUNDZ1 in constants.hpp
+        flags = new['bcflag'][()].ravel()
+        top = (flags & 32) != 0  # BOUNDZ1 in constants.hpp
         assert top.any(), after
-        updated = new['displacement'][()][top, :ndims - 1]
+        updated = new['displacement'][()][flags != 0, :ndims - 1]
         lower, upper = original.min(axis=0), original.max(axis=0)
         # P1 interpolation and nearest-point extension preserve the old nodal bounds.
         # Allow for cancellation in x - coord0 and the remapper's face tolerance.
@@ -143,6 +144,20 @@ def check_curved_surface(exe, out, ndims):
     check_sloped_reference(exe, out/'sloped-reference', cfg, model, row)
 
 
+def check_flattened_bottom(exe, out):
+    cfg = configuration()
+    cfg['sim']['modelname'] = 'floor'
+    cfg['mesh'].update(resolution='.2', remeshing_option='1')
+    cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_x0='0', vbc_val_x1='0',
+                     vbc_val_z0='.1', vbc_val_z1='0')
+    run_des(exe, out, 'input', cfg)
+    model = Dynearthsol(str(out/'floor'))
+    rows = check_remesh_frames(out/'floor')
+    before_z = model.read_field(rows[-2]['frame'], 'coordinate')[:, -1].min()
+    after_z = model.read_field(rows[-1]['frame'], 'coordinate')[:, -1].min()
+    assert after_z < before_z, (before_z, after_z)
+
+
 def check_continuation(exe, out, cfg):
     out.mkdir(parents=True, exist_ok=False)
     cfg['sim']['max_steps'] = '3'
@@ -189,6 +204,7 @@ def main():
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
+    check_flattened_bottom(exe, out/'flattened-bottom')
     check_curved_surface(exe, out/'curved-surface', ndims)
     (out/'summary.json').write_text(json.dumps(dict(passed=True,
         exact_restart_payloads=matched, surface_displacement_bounds=True),indent=2)+'\n')

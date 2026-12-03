@@ -543,9 +543,9 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
 
     transfer_surface_height(var, old_coord, old_surface, *new_coord0);
     if (param.mesh.remeshing_option != 13) {  // Option 13 restores horizontal displacement separately.
-        // Outside the old mesh, extend horizontal displacement from the fallback point.
+        // A reconstructed boundary extends horizontal displacement from the fallback point.
         for (int i = 0; i < n; ++i) {
-            if (!rs.node_outside[i] || !((*var.bcflag)[i] & BOUNDZ1)) continue;
+            if (!rs.node_outside[i] || (*var.bcflag)[i] == 0) continue;
             ConstConnAccessor conn = old_connectivity[el[i]];
             for (int d = 0; d < NDIMS - 1; ++d) {
                 double old_x = 0;

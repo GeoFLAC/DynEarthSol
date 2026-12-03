@@ -303,8 +303,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
   a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
   run with elasticity change wherever the velocity field has vorticity.
-- Remeshed surface nodes outside the old domain retain nearby horizontal
-  displacement, so changes in surface sampling do not appear as ground motion ([#171]).
+- New boundary nodes outside the old mesh inherit the fallback point's horizontal
+  displacement, including where remeshing flattens a raised bottom ([#171]).
 - Remeshed surface nodes inherit their reference elevation from the closest point on the old
   surface. An initially level surface keeps its datum through repeated remeshing. The reported
   vertical displacement includes any reshaping of the surface by MMG ([#171]).
