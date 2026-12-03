@@ -2176,7 +2176,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 viscosity[e] = var.mat->visc(e);
                 double dv = trial_reference_geometry ? trace(edot)*var.dt
                     : (*var.volume)[e] / (*var.volume_old)[e] - 1;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, s,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, dv, de, s,
                         trial_reference_geometry && var.mat->is_plane_strain ? &syy : nullptr,
                         trial_reference_geometry ? dpp : 0);
             }
@@ -2225,7 +2225,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
                 const bool plane_trial = trial_reference_geometry && var.mat->is_plane_strain;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, dv, de, sv,
                         plane_trial ? &svyy : nullptr, trial_reference_geometry ? dpp : 0);
                 double svII = plane_trial ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
@@ -2343,7 +2343,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
                 const bool plane_trial = trial_reference_geometry && var.mat->is_plane_strain;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, dv, de, sv,
                         plane_trial ? &svyy : nullptr, trial_reference_geometry ? dpp : 0);
                 double svII = plane_trial ? second_invariant2(sv, svyy) : second_invariant2(sv);
 

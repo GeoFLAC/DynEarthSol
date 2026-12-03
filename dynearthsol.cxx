@@ -992,7 +992,7 @@ int main(int argc, const char* argv[])
         }
 
         var.dt = compute_dt(param, var);
-        var.motion_dt = var.dt;
+        if (var.motion_dt == 0.0) var.motion_dt = var.dt;
 
         // Option 13: record the inflow walls' columns (detect_side_profile) after mesh and markers
         // exist and before the initial checkpoint. A restart reads the checkpointed ones instead.
