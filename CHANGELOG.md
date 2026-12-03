@@ -316,9 +316,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   (nonnegative; positive when MMG2D can run), `mesh.largest_size`, `mesh.min_quality`
   (0 to 1), `mesh.min_angle` (2D, at most 34 degrees), `mesh.max_ratio` (3D, nonpositive
   or at least 1.2), `mesh.mmg_hausd_factor`, `mesh.mmg_init_coarsening_factor` (at least 1),
-  `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio` and
-  `mesh.mmg_aniso_wall_ratio`. The other MMG ratio checks and `mesh.remesh_deborah_min`
-  also refuse a NaN ([#169]).
+  `mesh.min_tet_angle`, `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio`,
+  `mesh.mmg_remesh_defensive_quality_ratio`, `mesh.mmg_remesh_size_recovery_ratio`,
+  `mesh.mmg_aniso_wall_ratio` and the two `mesh.remesh_deborah_*` thresholds ([#169]).
 - A uniform initial mesh's area or volume cap below 5e-7 (mesh units) reached Triangle and
   TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead

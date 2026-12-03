@@ -201,9 +201,10 @@ BAD_MESH_VALUES = [
      "mesh.mmg_metric_refine_coeff must be finite and non-negative"),
     ("mmg_remesh_defensive_tiny_ratio", ["0.5", "nan", "inf"],
      "mesh.mmg_remesh_defensive_tiny_ratio must be finite and >= 1"),
-    ("mmg_remesh_defensive_quality_ratio", ["nan"], "mesh.mmg_remesh_defensive_quality_ratio must be >= 1"),
-    ("mmg_remesh_size_recovery_ratio", ["nan"], "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1"),
+    ("mmg_remesh_defensive_quality_ratio", ["nan", "inf"], "mesh.mmg_remesh_defensive_quality_ratio must be finite"),
+    ("mmg_remesh_size_recovery_ratio", ["nan", "inf"], "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite"),
     ("remesh_deborah_min", ["nan"], "mesh.remesh_deborah_min must be positive"),
+    ("remesh_deborah_max", ["inf"], "less than a finite mesh.remesh_deborah_max"),
     ("mmg_aniso_wall_ratio", ["0.5", "nan", "inf"], "mesh.mmg_aniso_wall_ratio must be 0 (off) or a finite"),
 ]
 REJECTED += [(f"mesh.{key} = {v}", mesh_options(**{key: v}), EXIT_CONFIG_VALUE, text)
@@ -321,15 +322,17 @@ def main() -> int:
     if args.exe3d:
         exe3d = args.exe3d.resolve()
         base3d = (HERE.parent / "3d-evp-regular.cfg").read_text()
-        for value in ("nan", "inf", "-inf", "0.5"):
-            with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
-                result = run(exe3d, mesh_options(max_ratio=value)(base3d), Path(tmp))
-                check(f"rejects: mesh.max_ratio = {value} (3D)",
-                      result.returncode == EXIT_CONFIG_VALUE and
-                      "mesh.max_ratio must be finite" in result.stdout,
-                      f"want a max_ratio error (exit {EXIT_CONFIG_VALUE}), got "
-                      f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
-                tested_3d += 1
+        for key, values in (("max_ratio", ("nan", "inf", "-inf", "0.5")),
+                            ("min_tet_angle", ("nan", "inf", "-inf"))):
+            for value in values:
+                with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
+                    result = run(exe3d, mesh_options(**{key: value})(base3d), Path(tmp))
+                    check(f"rejects: mesh.{key} = {value} (3D)",
+                          result.returncode == EXIT_CONFIG_VALUE and
+                          f"mesh.{key} must be finite" in result.stdout,
+                          f"want a {key} error (exit {EXIT_CONFIG_VALUE}), got "
+                          f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
+                    tested_3d += 1
 
     for name, edit, text in PREM_REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:

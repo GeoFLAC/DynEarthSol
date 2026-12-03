@@ -208,7 +208,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Set <= 0 to disable the cap (Triangle default: unlimited).")
         // for 3D only
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
-         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), for 3D only")
+         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), finite, for 3D only.")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
          "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. A finite nonpositive "
          "value turns the bound off. A positive value must be finite and at least 1.2.")
@@ -317,7 +317,7 @@ static void declare_parameters(opt::Registry &cfg,
          "bodies meet) every element of quality below "
          "min_quality * this ratio, so a marginal element is rebuilt before it crosses the "
          "min_quality remesh trigger instead of triggering another remesh a few steps later. The "
-         "trigger itself stays at min_quality. Must be >= 1 (1: repair only below the trigger). "
+         "trigger itself stays at min_quality. Must be finite and >= 1 (1: repair only below the trigger). "
          "Default 1.5, heuristic.")
         ("mesh.mmg_remesh_size_recovery_ratio", opt::value<double>(&p.mesh.mmg_remesh_size_recovery_ratio)->default_value(1.4),
          "Size recovery in MMG remeshing. A quiet element (e.g. one that entered at ~resolution "
@@ -332,7 +332,7 @@ static void declare_parameters(opt::Registry &cfg,
          "and wall-band skips. On a moving "
          "mesh, a Triangle/TetGen initial mesh also gets the 2x split in its weak zone before any "
          "field exists, except on a top-surface node or a region boundary ('[weakzone]' log lines). "
-         "0 disables all three; otherwise must be > 1 (a margin against re-freeing the legal size "
+         "0 disables all three; otherwise must be finite and > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
@@ -346,7 +346,7 @@ static void declare_parameters(opt::Registry &cfg,
          "stress is purely the SPR recovery.")
 
         ("mesh.remesh_deborah_max", opt::value<double>(&p.mesh.remesh_deborah_max)->default_value(1e2),
-         "De at or above which the remeshed stress is purely the NN-remapped stress. "
+         "Finite De at or above which the remeshed stress is purely the NN-remapped stress. "
          "The default puts the two limits two decades apart, which keeps them clear of "
          "the De = 1 crossover while remesh intervals themselves vary by a factor of a "
          "few between events; widen it to blend more of the domain, narrow it to make "
@@ -1526,6 +1526,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     // the refinement need not end. 0 or less leaves the quality switch off.
     if (!std::isfinite(p.mesh.max_ratio) || (p.mesh.max_ratio > 0 && p.mesh.max_ratio < 1.2))
         die(EXIT_CONFIG_VALUE, "mesh.max_ratio must be finite and either nonpositive (off) or >= 1.2.");
+    if (!std::isfinite(p.mesh.min_tet_angle))
+        die(EXIT_CONFIG_VALUE, "mesh.min_tet_angle must be finite.");
 #else
     // Triangle's refinement ends in practice for angle bounds up to 34 degrees. 0 or less leaves
     // the quality switch off.
@@ -1568,10 +1570,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         p.mesh.mmg_remesh_defensive_tiny_ratio = cap;
     }
 
-    if (!(p.mesh.mmg_remesh_defensive_quality_ratio >= 1.0)) {
+    if (!(p.mesh.mmg_remesh_defensive_quality_ratio >= 1.0 &&
+          std::isfinite(p.mesh.mmg_remesh_defensive_quality_ratio))) {
         // ratio < 1 can leave a below-trigger element frozen, re-triggering at every remesh.
         die_error(EXIT_CONFIG_VALUE,
-                  "mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).");
+                  "mesh.mmg_remesh_defensive_quality_ratio must be finite and >= 1 (1 = repair only below the trigger).");
     }
 
     // Quality <= 1, so near a product of 1 R1 frees almost every element at every remesh.
@@ -1585,14 +1588,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                      "(low-quality/tiny)' count gives their number, tiny elements included.\n";
     }
 
-    if (!(p.mesh.mmg_remesh_size_recovery_ratio == 0.0 || p.mesh.mmg_remesh_size_recovery_ratio > 1.0)) {
+    if (!(p.mesh.mmg_remesh_size_recovery_ratio == 0.0 ||
+          (p.mesh.mmg_remesh_size_recovery_ratio > 1.0 && std::isfinite(p.mesh.mmg_remesh_size_recovery_ratio)))) {
         // ratio <= 1 frees elements on the gradation envelope itself, at every remesh.
-        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.");
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite value > 1.");
     }
 
     if (!(p.mesh.remesh_deborah_min > 0 &&
-          p.mesh.remesh_deborah_min < p.mesh.remesh_deborah_max)) {
-        die(EXIT_CONFIG_VALUE, "mesh.remesh_deborah_min must be positive and less than mesh.remesh_deborah_max.");
+          p.mesh.remesh_deborah_min < p.mesh.remesh_deborah_max &&
+          std::isfinite(p.mesh.remesh_deborah_max))) {
+        die(EXIT_CONFIG_VALUE, "mesh.remesh_deborah_min must be positive and less than a finite mesh.remesh_deborah_max.");
     }
 
     //
