@@ -594,6 +594,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
 - A serial run that runs out of memory stops with exit 52 and a message, as an
   MPI run does, instead of ending in an uncaught exception.
+- In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
+  no longer crashes or turns non-finite at the first remesh.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
