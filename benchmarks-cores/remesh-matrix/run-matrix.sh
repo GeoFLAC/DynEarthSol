@@ -15,7 +15,7 @@ mk() { # mk <name> <base> <remeshing_option or -> <quality_interval> <max_steps>
   [ "$ropt" != "-" ] && sed -i '' -E "s/^[[:space:]]*remeshing_option[[:space:]]*=.*/remeshing_option = $ropt/" $name.cfg
   printf '\n[sim]\nmodelname = %s\nhas_output_during_remeshing = yes\nmax_steps = %s\noutput_step_interval = %s\nis_restarting = no\nrestarting_from_modelname = %s\nrestarting_from_frame = 0\n[mesh]\nmin_quality = 0.9\nquality_check_step_interval = %s\n' $name $ms $osi $name $q >> $name.cfg
 }
-run() { local name=$1 exe=$2 omp=$3; rm -f $name.info $name.manifest $name.compaction $name.probe; for f in $name.save.*.vtkhdf $name.chkpt.*.vtkhdf; do [ -e "$f" ] && rm -f "$f"; done
+run() { local name=$1 exe=$2 omp=$3; rm -f $name.info $name.manifest $name.compaction $name.probe; for f in $name.save.*.vtkhdf; do [ -e "$f" ] && rm -f "$f"; done
   OMP_NUM_THREADS=$omp $exe $name.cfg > $name.log 2>&1; echo $?; }
 for spec in "evp11 test-tiny-long.cfg - 500 2000 700 $EXE2 1" "evp0 test-tiny-long.cfg 0 500 2000 700 $EXE2 1" "evp1 test-tiny-long.cfg 1 500 2000 700 $EXE2 1" \
             "evp10 test-tiny-long.cfg 10 500 2000 700 $EXE2 1" "evp13 test-tiny-long.cfg 13 500 2000 700 $EXE2 1" \

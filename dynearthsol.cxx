@@ -1177,6 +1177,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.fluid_pressure, "fluid pressure");
             bin.read_array(*var.compaction, "compaction pressure");
             bin.read_array(*var.divq, "divq");
+            // Refilled within each step, but the restart step's remesh stage comes first: the
+            // delta_c metric (mesh.mmg_dc_nodes) reads zeta, the frame written before that remesh
+            // shows all three, and the remesh carries the heat rate to the frame after it.
+            bin.read_array(*var.zeta, "compaction viscosity");
+            bin.read_array(*var.pf_target, "fluid pressure target");
+            bin.read_array(*var.cf_adv_heat_rate, "fluid heat advection");
             // dt_cf: lagged state, restored, not recomputed (its parameters.hpp field).
             bin.read_scalar(var.dt_cf, "dt_compaction");
             // control.compaction_cfl_factor guard state, lagged like dt_cf. A cfg that lowers the factor
@@ -1259,6 +1265,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             if (param.bc.melting_law == cf_melting_katz && param.mat.mattype_solidified_melt >= 0
                 && bin.has_array("rock solid acc"))
                 bin.read_array(*var.rock_solid_acc, "rock solid acc");
+            // The step's melting caches, for the frame written before a remesh on the restart step.
+            // A frame written with melting off has none: they stay zero, as in a fresh frame 0.
+            if (param.bc.melting_law != cf_melting_off && bin.has_array("rock melt rate")) {
+                bin.read_array(*var.rock_melt_phi_eq, "rock melt phi_eq");
+                bin.read_array(*var.rock_melt_rate, "rock melt rate");
+                bin.read_array(*var.rock_melt_depl, "rock melt depletion");
+            }
         }
     }
 

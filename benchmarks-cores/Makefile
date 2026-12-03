@@ -372,6 +372,11 @@ restart-cmp:
 #      test-cf-phi-sealed-tiny pins mesh.mmg_metric_phi_sealed: test-cf-damage-tiny (crust 0.01 < phi_c 0.02 <
 #      mantle 0.03, damage on) at coeff 20, where the linear rule never splits -- 55 R9 splits, all crust melt,
 #      against 0 with the switch off.
+#  35. Restart from every frame, the remesh frames included (test-cf-kitchen-tiny forced to remesh at
+#      each quality check, with has_output_during_remeshing): restart_every_frame.py. A step-only
+#      array a restart does not read back shows in the frame written before a remesh on the restart
+#      step, though every later regular frame stays bit-exact. One thread: the frame's melt-ledger
+#      scalars are OpenMP sums in thread-arrival order (Mac libomp, 4 threads: 3 of 26 differ run to run).
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 # A drifted case: 'make pins PIN=<case>' names the build that made its pin; classify the drift
@@ -397,6 +402,12 @@ cf-t0-run:
 	${MAKE} cmp CASE=test-cf-fs-tiny.cfg
 	${MAKE} cmp CASE=test-cf-und-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-tiny.cfg FRAME=2
+	rm -rf cf-kitchen-remesh-restart
+	OMP_NUM_THREADS=1 ${PYTHON} ../tests/functional/restart_every_frame.py ${EXE} compaction-flow-tests/test-cf-kitchen-tiny.cfg \
+		cf-kitchen-remesh-restart --timeout 900 --set sim.has_output_during_remeshing=yes \
+		--set mesh.min_quality=0.99 --set mesh.quality_check_step_interval=10 \
+		--set sim.output_step_interval=10
+	rm -rf cf-kitchen-remesh-restart
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-f4-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-basefeed-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-toppin-tiny.cfg FRAME=2
