@@ -592,6 +592,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   activation energy. It now adds P·V with P the pressure, positive in compression.
   Results of runs with a nonzero activation volume change; negating
   `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
+- A serial run that runs out of memory stops with exit 52 and a message, as an
+  MPI run does, instead of ending in an uncaught exception.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
