@@ -651,6 +651,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
         bin.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
+        if (!std::isfinite(var.surfinfo.max_surf_vel) || var.surfinfo.max_surf_vel < 0)
+            die(EXIT_IO_RESTART, "Invalid surface speed in checkpoint.");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
     }

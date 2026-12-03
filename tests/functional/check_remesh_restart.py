@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check surface displacement and exact explicit/GVS continuation across remesh.
+"""Check surface displacement and exact explicit, GVS and surface-diffusion restart.
 
 GVS runs once with the fixture's fixed dt and once choosing dt itself, so the
 dt of the last mesh motion differs from the next step's and must survive the
@@ -28,6 +28,19 @@ def configuration():
         min_quality='.99', max_boundary_distortion='2e-7', remeshing_option='0')
     cfg['control']['fixed_dt'] = '.001'
     cfg['bc'].update(vbc_val_x0='.001', vbc_val_x1='.001', vbc_val_z0='-.001', vbc_val_z1='-.001')
+    return cfg
+
+
+def diffusing_surface(poly):
+    """A peaked top whose diffusion is faster than the boundaries and so sets the time step."""
+    poly.write_text('5 2 0 0\n0 0 -1\n1 1 -1\n2 1 0\n3 .5 .1\n4 0 0\n'
+                    '5 1\n0 0 1 16\n1 1 2 2\n2 2 3 32\n3 3 4 32\n4 4 0 1\n'
+                    '0\n1\n0 .5 -.5 0 .05\n')
+    cfg = configuration()
+    cfg['mesh'].update(meshing_option='90', poly_filename=str(poly))
+    cfg['control'].update(fixed_dt='0', surface_process_option='1', surface_diffusivity='1e-5')
+    cfg['bc'].update(vbc_z1='0', vbc_val_x0='1e-7', vbc_val_x1='1e-7', vbc_val_z0='0',
+                     vbc_val_z1='0')
     return cfg
 
 
@@ -167,14 +180,18 @@ def check_flattened_bottom(exe, out):
 def check_continuation(exe, out, cfg):
     out.mkdir(parents=True, exist_ok=False)
     cfg['sim']['max_steps'] = '3'
-    fresh = out/'fresh'; run_des(exe, fresh, 'input', cfg, timeout=90)
+    fresh = out/'fresh'
+    result = run_des(exe, fresh, 'input', cfg, timeout=90)
+    assert 'HDF5-DIAG:' not in result.stdout, fresh/'input.log'
     rows = check_remesh_frames(fresh/'reset')
     def exists(path):
         return checkpoint_file(path) is not None
     checkpoint = next(r['frame'] for r in rows if r['steps']==1)
     cfg['sim'].update(modelname='continued',is_restarting='true',
         restarting_from_modelname=str(fresh/'reset'),restarting_from_frame=str(checkpoint))
-    resumed = out/'resumed'; run_des(exe, resumed, 'input', cfg, timeout=90)
+    resumed = out/'resumed'
+    result = run_des(exe, resumed, 'input', cfg, timeout=90)
+    assert 'HDF5-DIAG:' not in result.stdout, resumed/'input.log'
     child = Dynearthsol(str(resumed/'continued')); matched = 0
     for row in scan_frames(child.modelname):
         frame=row['frame']
@@ -286,11 +303,12 @@ def main():
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
+    matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
     check_flattened_bottom(exe, out/'flattened-bottom')
     check_curved_surface(exe, out/'curved-surface', ndims)
     (out/'summary.json').write_text(json.dumps(dict(passed=True,
         exact_restart_payloads=matched, surface_displacement_bounds=True),indent=2)+'\n')
-    print('PASS remeshed surface displacement and explicit/GVS continuation;',matched,'exact payloads')
+    print('PASS remeshed surface displacement and explicit/GVS/surface continuation;',matched,'exact payloads')
 
 
 if __name__=='__main__': main()

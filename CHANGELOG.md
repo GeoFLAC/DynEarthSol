@@ -596,6 +596,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   MPI run does, instead of ending in an uncaught exception.
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
   no longer crashes or turns non-finite at the first remesh.
+- A checkpoint with a non-finite or negative surface speed stops the restart
+  with exit 22.
 - `control.surface_process_option` 1 and 102 stop at startup (exit 11) when
   `control.surface_diffusivity` is negative or not finite, as are the 2D
   ratios `surf_diff_ratio_terrig` and `surf_diff_ratio_marine`, or when the
