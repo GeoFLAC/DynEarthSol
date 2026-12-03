@@ -355,9 +355,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin_chkpt.read_scalar(var.compensation_pressure, "compensation_pressure");
         bin_chkpt.read_scalar(var.bottom_temperature, "bottom_temperature");
         bin_chkpt.read_scalar(var.dt, "dt");
-        var.motion_dt = var.dt;
+        var.motion_dt = param.control.has_moving_mesh ? var.dt : 0.0;
         if (bin_chkpt.has_array("motion dt"))
             bin_chkpt.read_scalar(var.motion_dt, "motion dt");
+        if (!param.control.has_moving_mesh && var.steps > 0) var.motion_dt = 0.0;
         bin_chkpt.read_scalar(var.max_global_vel_mag, "max_global_vel_mag");
         bin_chkpt.read_scalar(var.reference_frame_time, "reference_frame_time");
         bin_chkpt.read_scalar(var.last_remesh_time, "last_remesh_time");
@@ -812,7 +813,6 @@ void isostasy_adjustment(const Param &param, Variables &var)
     std::cout << "Adjusting isostasy for " << param.ic.isostasy_adjustment_time_in_yr << " yrs...\n";
 
     var.dt = compute_dt(param, var);
-    var.motion_dt = var.dt;
     int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
 
     for (int n=0; n<iso_steps; n++) {
@@ -992,7 +992,6 @@ int main(int argc, const char* argv[])
         }
 
         var.dt = compute_dt(param, var);
-        if (var.motion_dt == 0.0) var.motion_dt = var.dt;
 
         // Option 13: record the inflow walls' columns (detect_side_profile) after mesh and markers
         // exist and before the initial checkpoint. A restart reads the checkpointed ones instead.
@@ -1215,6 +1214,7 @@ int main(int argc, const char* argv[])
         // if the update below selects var.dt for the next step.
         const double rotation_dt = var.dt;
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+        if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         if (param.control.has_moving_mesh)
             update_mesh(param, var);
         else if (param.control.rsf_dtheta_max > 0.0 ||

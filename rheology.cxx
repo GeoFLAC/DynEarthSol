@@ -2009,14 +2009,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_maximum_shear;
     const bool start_angles = param.control.iterative_return_mapping_option == 0;
-    // An explicit step strains the elements by the previous step's velocity, which has
-    // already moved and rotated them over the previous step's dt. The strain must use
-    // that dt too, or strain and mesh drift apart by the velocity times the change of
-    // dt, step after step. Global velocity scaling changes dt every step. Other
-    // explicit runs change it little and seldom and keep the step's dt, as before;
-    // a PT step solves its velocity with its own dt.
+    // An explicit GVS increment uses the interval that moved the mesh with the
+    // current velocity. A PT trial uses the interval of the step it solves.
+    // Isostasy advances explicitly even when the subsequent steps use PT.
     const double strain_dt = (param.control.use_global_velocity_scaling &&
-                              !param.control.has_PT && param.control.has_moving_mesh)
+                              !trial_reference_geometry && var.motion_dt > 0.0)
         ? var.motion_dt : var.dt;
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.

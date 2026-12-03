@@ -330,7 +330,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   (`PROFILE_RANGE` in `profile_range.hpp`) ([#153]).
 - Explicit GVS runs strain the elements over the timestep that moved them, so
   stress and mesh no longer drift apart while the timestep changes; their
-  results change, and runs without GVS are unchanged ([#170]).
+  results change, and runs without GVS are unchanged. Initial isostasy uses
+  this interval even when the subsequent physical steps use PT ([#170]).
 - Explicit/GVS output cadence and pending remesh stages survive restart.
   Changed timestep controls refresh timestep and mass together; fixed-mesh
   GVS also refreshes both from the accepted velocity. Large output intervals
