@@ -356,9 +356,18 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin_chkpt.read_scalar(var.bottom_temperature, "bottom_temperature");
         bin_chkpt.read_scalar(var.dt, "dt");
         var.motion_dt = param.control.has_moving_mesh ? var.dt : 0.0;
-        if (bin_chkpt.has_array("motion dt"))
+        const bool has_motion_dt = bin_chkpt.has_array("motion dt");
+        if (has_motion_dt)
             bin_chkpt.read_scalar(var.motion_dt, "motion dt");
-        if (!param.control.has_moving_mesh && var.steps > 0) var.motion_dt = 0.0;
+        if (bin_chkpt.has_array("motion dt version")) {
+            int version = 0;
+            bin_chkpt.read_scalar(version, "motion dt version");
+            if (version != 1 || !has_motion_dt)
+                die(EXIT_IO_RESTART, "Invalid mesh motion interval in checkpoint.");
+        } else if (!param.control.has_moving_mesh && var.steps > 0) {
+            // An unversioned checkpoint can carry the initial dt from a fixed mesh.
+            var.motion_dt = 0.0;
+        }
         bin_chkpt.read_scalar(var.max_global_vel_mag, "max_global_vel_mag");
         bin_chkpt.read_scalar(var.reference_frame_time, "reference_frame_time");
         bin_chkpt.read_scalar(var.last_remesh_time, "last_remesh_time");
