@@ -136,6 +136,7 @@ void read_external_temperature(const Param &param,
     input_support.idx_data.swap(input_sup_idx);
     input_support.rebind();
     double_vec volume(nelem);
+    int_vec origin_node(nelem, 0);
     compute_volume(input_coord, input_connectivity, volume);
     #pragma acc wait
     // Signed volumes (2D areas signed by their nodes' turn); one within its rounding (Shewchuk's
@@ -194,6 +195,7 @@ void read_external_temperature(const Param &param,
             if (terms < best) {
                 best = terms;
                 signed_det = (b % 2 == 0) ? det : -det;
+                origin_node[m] = b;
             }
         }
         if (std::fabs(signed_det) <= bound * best) {
@@ -206,7 +208,7 @@ void read_external_temperature(const Param &param,
         volume[m] = signed_det / scale;
     }
 
-    Barycentric_transformation bary(input_coord, input_connectivity, volume);
+    Barycentric_transformation bary(input_coord, input_connectivity, volume, origin_node);
     barycentric_node_interpolation_forT(var, bary, input_coord, input_connectivity, input_support, inputtemperature, temperature);
 
     return;

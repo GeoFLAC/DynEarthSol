@@ -87,6 +87,12 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 }
 
 
+// The last vertex's weight is implicit in r.
+void barycentric_vertex(ConstConnAccessor conn, int node, double r[NDIMS])
+{
+    for (int d=0; d<NDIMS; ++d) r[d] = conn[d] == node ? 1.0 : 0.0;
+}
+
 // The old element that encloses new node i at q, with q's barycentric coordinates in r: one
 // around q's nearest old node nn (at squared distance dd), then a capped search outward, else
 // the element of nn with nn's own coordinates, and i is marked in outside_nodes.
@@ -106,12 +112,13 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
     // distance, same tolerance as the element path in nn-interpolation)
     if (dd < 1e-15) {
         e = nn_elem[0];
-        bary.transform(q, e, r);
-        // r should be a permutation of [1, 0, 0]
-        // normalize r to remove round-off error
-        for (int d=0; d<NDIMS; d++)
-            r[d] = (r[d] > 0.9) ? 1 : 0;
-
+        if (bary.uses_element_origin()) {
+            barycentric_vertex(old_connectivity[e], nn, r);
+        } else {
+            bary.transform(q, e, r);
+            for (int d=0; d<NDIMS; ++d)
+                r[d] = (r[d] > 0.9) ? 1.0 : 0.0;
+        }
         return e;
     }
 
@@ -219,7 +226,10 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
         // Situation: q must be outside the old domain
         // using nearest old_coord instead
         e = nn_elem[0];
-        bary.transform(old_coord[nn], e, r);
+        if (bary.uses_element_origin())
+            barycentric_vertex(old_connectivity[e], nn, r);
+        else
+            bary.transform(old_coord[nn], e, r);
         // RemeshScratch::node_outside; per-i write, thread-safe
         if (outside_nodes)
             (*outside_nodes)[i] = 1;
