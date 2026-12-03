@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Check ic.temperature_option 90, which interpolates a temperature given on its own mesh.
+"""Check ic.temperature_option 91, which interpolates a temperature given at the nodes of another mesh.
 
 A field linear in the coordinates comes back at every node of a box, whatever the order of the
-nodes of an input element, and a missing, incomplete or ambiguous input stops the run with its
+nodes of an input element, and a missing, malformed or mismatched input stops the run with its
 exit code. --exe3d adds the tetrahedra of a 3D box.
 
 Usage: check_external_temperature.py --exe ../../dynearthsol2d [--exe3d ../../dynearthsol3d]
@@ -80,12 +80,12 @@ def run(folder, name, program, ic):
 
 
 def external(folder, name, points, temperatures, elements):
-    """Writes an input mesh and its temperatures; the [ic] keys that read them."""
-    rows = [' '.join('%.17g' % v for v in p) for p in points]
-    (folder / (name + '.nodes')).write_text(''.join(p + '\n' for p in rows))
-    (folder / (name + '.T')).write_text(''.join('%s %.17g\n' % r for r in zip(rows, temperatures)))
+    """Writes an input mesh and its temperatures in node order; the [ic] keys that read them."""
+    (folder / (name + '.nodes')).write_text(
+        ''.join(' '.join('%.17g' % v for v in p) + '\n' for p in points))
+    (folder / (name + '.T')).write_text(''.join('%.17g\n' % t for t in temperatures))
     (folder / (name + '.conn')).write_text(''.join(' '.join(map(str, e)) + '\n' for e in elements))
-    return {'temperature_option': '90', 'Temp_filename': name + '.T',
+    return {'temperature_option': '91', 'Temp_filename': name + '.T',
             'Nodes_filename': name + '.nodes', 'Connectivity_filename': name + '.conn'}
 
 
@@ -139,37 +139,30 @@ def check_2d(folder, exe):
     if xz is None:
         return
 
-    # one row 0.4 mm off its node is still that node's
-    rows = (folder / 'grid.T').read_text().splitlines(True)
-    u, v, t = (float(s) for s in rows[0].split())
-    near = ['%.17g %.17g %.17g\n' % (u + shift, v, t) for shift in (-0.0004, 0.0004)]
-    (folder / 'rounded.T').write_text(' \t% COMSOL export\n\n' + near[0] + ''.join(rows[1:]))
-    expect_field('a row within 1 mm of its node gives the same field', folder, 'rounded',
-                 run(folder, 'rounded', exe, {**ic, 'Temp_filename': 'rounded.T'}), field)
+    # comments, blank lines and CRLF line ends are skipped
+    rows = (folder / 'grid.T').read_text().splitlines()
+    (folder / 'crlf.T').write_bytes(
+        ('# temperatures in node order\n \t\n\n' + '\r\n'.join(rows) + '\r\n').encode())
+    expect_field('comments, blank lines and CRLF line ends give the same field', folder, 'crlf',
+                 run(folder, 'crlf', exe, {**ic, 'Temp_filename': 'crlf.T'}), field)
 
     nodes = (folder / 'grid.nodes').read_text()
     lone = '%.17g %.17g' % tuple(xz[inner_node(xz)] + 1)
     (folder / 'lone.nodes').write_text(nodes + lone + '\n')
-    for name, text in (('short', rows[:-1]), ('column', [rows[0].rsplit(' ', 1)[0] + '\n'] + rows[1:]),
-                       ('same', rows[:1] + rows), ('ambiguous', near + rows[1:]),
-                       ('lone', rows + [lone + ' 1000\n'])):
-        (folder / (name + '.T')).write_text(''.join(text))
+    coordinates = nodes.splitlines()
+    for name, text in (('short', rows[:-1]), ('long', rows + ['1000']),
+                       ('pairs', ['%s %s' % r for r in zip(coordinates, rows)]),
+                       ('word', ['T'] + rows[1:]), ('lone', rows + ['1000'])):
+        (folder / (name + '.T')).write_text(''.join(t + '\n' for t in text))
     for what, tfile, nfile, code in (
             ('a missing temperature file', 'none.T', 'grid.nodes', EXIT_IO_OPEN),
-            ('a node without a temperature', 'short.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('a row without its temperature', 'column.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('two rows at the same coordinates', 'same.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('two rows within 1 mm, neither exact', 'ambiguous.T', 'grid.nodes', EXIT_CONFIG_DATA),
+            ('one temperature fewer than nodes', 'short.T', 'grid.nodes', EXIT_CONFIG_DATA),
+            ('one temperature more than nodes', 'long.T', 'grid.nodes', EXIT_CONFIG_DATA),
+            ('coordinates before each temperature', 'pairs.T', 'grid.nodes', EXIT_CONFIG_DATA),
+            ('a line that is not a number', 'word.T', 'grid.nodes', EXIT_CONFIG_DATA),
             ('a node in no triangle', 'lone.T', 'lone.nodes', EXIT_CONFIG_DATA)):
         r = run(folder, 'bad', exe, {**ic, 'Temp_filename': tfile, 'Nodes_filename': nfile})
         expect('%s exits %d' % (what, code), r.returncode == code, 'exit %d' % r.returncode)
-
-    bad = external(folder, 'near', [(0, -20e3), (0.0004, -20e3), (0, -10e3)], [1000] * 3, [(0, 1, 2)])
-    (folder / 'near.T').write_text('0 -20000 1000\n0 -10000 1200\n')
-    r = run(folder, 'near', exe, bad)
-    expect('two nodes within 1 mm cannot share a temperature row',
-           r.returncode == EXIT_CONFIG_DATA and 'already assigned to another node' in r.stdout,
-           'exit %d' % r.returncode)
 
     # one more triangle, on three nodes of a column, has no area
     flat = external(folder, 'flat', points, field(points), triangles + [(0, nx, 2 * nx)])
@@ -226,9 +219,9 @@ def check_3d(folder, exe):
         expect('a tetrahedron with its nodes on %s exits %d naming it' % (what, EXIT_CONFIG_DATA),
                r.returncode == EXIT_CONFIG_DATA and 'element 0 ' in r.stdout, 'exit %d' % r.returncode)
 
-    # the box's own tetrahedra, from a run without option 90
+    # the box's own tetrahedra, from a run without option 91
     if run(folder, 'seed', exe, {'temperature_option': '0'}).returncode != 0:
-        expect('a run without option 90', False)
+        expect('a run without option 91', False)
         return
     d = Dynearthsol(str(folder / 'seed'))
     x = d.read_field(0, 'coordinate')

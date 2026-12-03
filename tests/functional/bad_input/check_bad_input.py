@@ -196,6 +196,9 @@ REJECTED = [
      replace("surface_process_option = 0", "surface_process_option = 1\nsurface_diffusivity = 1e308\n"
              "surf_diff_ratio_terrig = 2"),
      EXIT_CONFIG_VALUE, "the largest diffusion ratio must be finite"),
+    ("temperature option 90, retired for 91",
+     replace("[ic]\n", "[ic]\ntemperature_option = 90\n"), EXIT_CONFIG_VALUE,
+     "ic.temperature_option 90 is retired: use 91"),
     ("viscosity limits in the wrong order",
      replace("[mat]\n", "[mat]\nmin_viscosity = 1e25\n"), EXIT_CONFIG_VALUE,
      "must not be above mat.max_viscosity"),

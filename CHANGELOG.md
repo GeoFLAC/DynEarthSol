@@ -229,6 +229,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   check that ends a full window, so that every regular frame holds averages.
   The run may then go a window or more past `max_steps` or `max_time_in_yr`
   ([#165]).
+- `ic.temperature_option = 91` interpolates to the nodes a temperature given at
+  the nodes of another mesh: `ic.Nodes_filename` lists its nodes,
+  `ic.Connectivity_filename` its elements (node numbers counted from 0, in
+  either orientation) and `ic.Temp_filename` one temperature per line, in the
+  order of the nodes. It stops with exit 12, naming the line, node or element,
+  when a line does not hold the numbers it needs, the temperature and node
+  files have different numbers of lines, a node number is out of range, a node
+  is in no element or an element has no area or volume, and with exit 20 when
+  a file does not open ([#167]).
 
 ### Changed
 
@@ -506,6 +515,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
+- **Breaking.** `ic.temperature_option = 90` stops at startup (exit 11) with a
+  message naming option 91. It paired each line of `ic.Temp_filename`,
+  coordinates and a temperature, with the node within 1 mm; for option 91,
+  write the temperatures alone, one per line in the order of
+  `ic.Nodes_filename` ([#167]).
 
 - The *macOS build* workflow runs on a self-hosted macOS runner of the
   repository when one is online and idle, else on `macos-latest`; a pull
@@ -741,14 +755,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   they never read ([#138]).
 - Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
   a few bytes at every step that finds no basin ([#138]).
-- `ic.temperature_option = 90` uses each node's exact temperature row when
-  present, or a unique match within 1 mm. It stops with exit 12 and names
-  the row, node or element when temperatures are missing or ambiguous, a row is
-  incomplete, connectivity indexes outside the node list, a node is in no
-  element, or an element has no area or volume. It stops with exit 20 when it
-  cannot open a file. It skips blank lines even in CRLF files. In 2D, a
-  clockwise input triangle now gives each corner its own temperature ([#138],
-  [#167]).
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).

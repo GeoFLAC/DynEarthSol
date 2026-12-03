@@ -1,8 +1,6 @@
-#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
-#include <numeric>
 #include <sstream>
 #include <fstream>
 #include <vector>
@@ -16,210 +14,103 @@
 #include "utils.hpp"
 
 // A line with nothing to read: empty, only blanks (a blank line of a CRLF file keeps its '\r'),
-// or a comment starting with `comment`.
-static bool skip_line(const std::string &line, char comment)
+// or a comment starting with '#'.
+static bool skip_line(const std::string &line)
 {
     const std::size_t first = line.find_first_not_of(" \t\r");
-    return first == std::string::npos || line[first] == comment;
+    return first == std::string::npos || line[first] == '#';
 }
 
-void read_external_temperature_from_comsol(const Param &param,
-                                           const Variables &var,
-                                           double_vec &temperature)
+// Reads the n numbers of line into v; false if it has fewer or more, or one is not a number.
+template <typename T>
+static bool read_row(const std::string &line, int n, T *v)
 {
+    std::istringstream iss(line);
+    for (int i=0; i<n; ++i)
+        if (! (iss >> v[i])) return false;
+    iss >> std::ws;
+    return iss.eof();
+}
 
-    /* Read the thermal file (x-coord y-coord z-coord temperature). The order of nodes in this file != the order of nodes_per_elem in Coord file.*/
-    double_vec xs, ys, zs, Ts;
-    {
-        std::ifstream inputFile(param.ic.Temp_filename.c_str());
-        if (! inputFile) {
-            std::cerr << "Error: Cannot open ic.Temp_filename '" << param.ic.Temp_filename << "'\n";
-            die(EXIT_IO_OPEN);
-        }
-        std::string line;
-        int lineno = 0;
+// Calls row(line, lineno) on each line of the file that option names, skipping those with
+// nothing to read; exit 20 if it does not open.
+template <typename F>
+static void for_each_row(const std::string &filename, const char *option, F row)
+{
+    std::ifstream file(filename);
+    if (! file)
+        die_error(EXIT_IO_OPEN, "cannot open ", option, " '", filename, "'.");
+    std::string line;
+    for (int lineno = 1; std::getline(file, line); ++lineno)
+        if (! skip_line(line)) row(line, lineno);
+}
 
-        while(std::getline(inputFile, line)) {
-            ++lineno;
-            if (skip_line(line, '%'))
-                continue;
-            std::istringstream iss(line);
+// ic.temperature_option = 91: interpolates to the nodes a temperature given at the nodes of
+// another mesh. ic.Nodes_filename holds NDIMS coordinates per line, ic.Connectivity_filename
+// NODES_PER_ELEM node numbers per line (counted from 0 in the node file's order, either
+// orientation), and ic.Temp_filename one temperature per line, in the node file's order.
+void read_external_temperature(const Param &param,
+                               const Variables &var,
+                               double_vec &temperature)
+{
+    const std::string &nodes_file = param.ic.Nodes_filename, &temp_file = param.ic.Temp_filename,
+        &conn_file = param.ic.Connectivity_filename;
 
-            double x = 0., y = 0., z = 0., T = 0.;
-            if (NDIMS ==3)
-                iss>>x>>y>>z>>T;
-            else
-                iss>>x>>y>>T;
-            // A row short of a value would keep its default, 0 K at a node that matches.
-            if (iss.fail()) {
-                die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", param.ic.Temp_filename,
-                          "' is not ", NDIMS + 1, " numbers (coordinates, then temperature): \"",
-                          line, "\"");
-            }
-
-            xs.push_back(x);
-            ys.push_back(y);
-            zs.push_back(z);
-            Ts.push_back(T);
-        }
-    }
-
-    // Limit each match to the rows close in x.
-    std::vector<std::size_t> order(xs.size());
-    std::iota(order.begin(), order.end(), std::size_t{0});
-    std::sort(order.begin(), order.end(), [&xs](std::size_t a, std::size_t b) { return xs[a] < xs[b]; });
-    std::vector<bool> assigned(xs.size(), false);
-
-    /* Read the Coord file(x-coord y-coord z-coord). The order of nodes in this file != the order of nodes in thermal file.*/
-    double_vec nxs, nys, nzs, nTs;
-    {
-        std::ifstream ninputFile(param.ic.Nodes_filename.c_str());
-        if (! ninputFile) {
-            std::cerr << "Error: Cannot open ic.Nodes_filename '" << param.ic.Nodes_filename << "'\n";
-            die(EXIT_IO_OPEN);
-        }
-        std::string nline;
-        int lineno = 0;
-
-        while(std::getline(ninputFile, nline)) {
-            ++lineno;
-            if (skip_line(nline, '#'))
-                continue;
-            std::istringstream iss(nline);
-
-            double x = 0., y = 0., z = 0.;
-            if (NDIMS == 3)
-                iss>>x>>y>>z;
-            else
-                iss>>x>>y;
-            if (iss.fail()) {
-                die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", param.ic.Nodes_filename,
-                          "' is not ", NDIMS, " coordinates: \"", nline, "\"");
-            }
-
-            // Exact coordinates distinguish vertices of thin elements inside the 1 mm tolerance.
-            constexpr double tolerance = 0.001;
-            auto row = std::lower_bound(order.begin(), order.end(), x - tolerance,
-                                        [&xs](std::size_t j, double start) { return xs[j] < start; });
-            std::size_t match = 0;
-            bool has_exact = false;
-            int nmatch = 0;
-            for (; row != order.end(); ++row) {
-                const std::size_t j = *row;
-                const double dx = xs[j] - x, dy = ys[j] - y, dz = zs[j] - z;
-                if (dx >= tolerance) break;
-                const bool exact = dx == 0 && dy == 0 && dz == 0;
-                if (exact && !has_exact) {
-                    nmatch = 0;
-                    has_exact = true;
-                }
-                if (!exact && (has_exact || std::abs(dx) >= tolerance ||
-                               std::abs(dy) >= tolerance || std::abs(dz) >= tolerance))
-                    continue;
-                match = j;
-                ++nmatch;
-            }
-            if (nmatch != 1) {
-                std::cerr << "Error: node " << nxs.size() << " (" << x << ", " << y;
-#ifdef THREED
-                std::cerr << ", " << z;
-#endif
-                std::cerr << ") of '" << param.ic.Nodes_filename << "' matches " << nmatch
-                          << " temperatures in '" << param.ic.Temp_filename << "' "
-                          << (has_exact ? "at its exact coordinates" : "within 1 mm")
-                          << "; it needs exactly 1.\n";
-                die(EXIT_CONFIG_DATA);
-            }
-            if (assigned[match]) {
-                std::cerr << "Error: node " << nxs.size() << " of '" << param.ic.Nodes_filename
-                          << "' matches a temperature row in '" << param.ic.Temp_filename
-                          << "' already assigned to another node.\n";
-                die(EXIT_CONFIG_DATA);
-            }
-            assigned[match] = true;
-            nxs.push_back(x);
-            nys.push_back(y);
-            nzs.push_back(z);
-            nTs.push_back(Ts[match]);
-        }
-    }
-
-    /* Write x&y-coord to array_t coord(nnodes). Write temperature to double_vec temperature(nnodes).*/
-    int nnodes = nxs.size();
+    double_vec xs;
+    for_each_row(nodes_file, "ic.Nodes_filename", [&](const std::string &line, int lineno) {
+        double x[NDIMS];
+        if (! read_row(line, NDIMS, x))
+            die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", nodes_file, "' is not ", NDIMS,
+                      " coordinates: \"", line, "\"");
+        xs.insert(xs.end(), x, x + NDIMS);
+    });
+    const int nnodes = xs.size() / NDIMS;
     array_t input_coord(nnodes);	// coord[node#][dim#];
-    double_vec inputtemperature(nnodes);
+    for (int n=0; n<nnodes; ++n)
+        for (int d=0; d<NDIMS; ++d)
+            input_coord[n][d] = xs[n * NDIMS + d];
 
-    for (int n=0; n<nnodes; ++n) {
-        input_coord[n][0] = nxs[n];
-        input_coord[n][1] = nys[n];
-#ifdef THREED
-    	input_coord[n][2] = nzs[n];
-#endif
-   	    inputtemperature[n] = nTs[n];
-    }
+    double_vec inputtemperature;
+    for_each_row(temp_file, "ic.Temp_filename", [&](const std::string &line, int lineno) {
+        double t;
+        if (! read_row(line, 1, &t))
+            die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", temp_file,
+                      "' is not one temperature: \"", line, "\"");
+        inputtemperature.push_back(t);
+    });
+    if (inputtemperature.size() != static_cast<std::size_t>(nnodes))
+        die_error(EXIT_CONFIG_DATA, "'", temp_file, "' has ", inputtemperature.size(),
+                  " temperatures for the ", nnodes, " nodes of '", nodes_file,
+                  "': it needs one per node, in their order.");
 
-    /* Read the Connectivity file(n0 n1 n2).*/
-    int_vec es, n0s, n1s, n2s, n3s;
-    {
-        std::ifstream einputFile(param.ic.Connectivity_filename.c_str());
-        if (! einputFile) {
-            std::cerr << "Error: Cannot open ic.Connectivity_filename '" << param.ic.Connectivity_filename << "'\n";
-            die(EXIT_IO_OPEN);
-        }
-        std::string eline;
-        int e = 0;
-
-        while(std::getline(einputFile, eline)) {
-            if (skip_line(eline, '#'))
-                continue;
-            std::istringstream iss(eline);
-
-            int n0 = 0, n1 = 0, n2 = 0, n3 = 0;
-            if (NDIMS == 3)
-                iss>>n0>>n1>>n2>>n3;
-            else
-                iss>>n0>>n1>>n2;
-            // The node numbers index the node list and the support arrays below, counting from 0.
-            const int nodes[4] = {n0, n1, n2, n3};
-            bool is_bad = iss.fail();
-            for (int l=0; l<NODES_PER_ELEM; ++l)
-                if (nodes[l] < 0 || nodes[l] >= nnodes) is_bad = true;
-            if (is_bad) {
-                die_error(EXIT_CONFIG_DATA, "element ", e, " of '", param.ic.Connectivity_filename,
-                          "' is not ", NODES_PER_ELEM, " node numbers in [0, ", nnodes - 1,
-                          "], the nodes of '", param.ic.Nodes_filename, "' counted from 0: \"",
-                          eline, "\"");
-            }
-            n0s.push_back(n0);
-            n1s.push_back(n1);
-            n2s.push_back(n2);
-            n3s.push_back(n3);
-            es.push_back(e);
-
-            ++e;
-        }
-    }
-    if (es.empty()) {
+    // The node numbers index the node list and the support arrays below, counting from 0.
+    int_vec ns;
+    for_each_row(conn_file, "ic.Connectivity_filename", [&](const std::string &line, int) {
+        int n[NODES_PER_ELEM];
+        bool is_bad = ! read_row(line, NODES_PER_ELEM, n);
+        for (int l=0; l<NODES_PER_ELEM && ! is_bad; ++l)
+            if (n[l] < 0 || n[l] >= nnodes) is_bad = true;
+        if (is_bad)
+            die_error(EXIT_CONFIG_DATA, "element ", ns.size() / NODES_PER_ELEM, " of '", conn_file,
+                      "' is not ", NODES_PER_ELEM, " node numbers in [0, ", nnodes - 1,
+                      "], the nodes of '", nodes_file, "' counted from 0: \"", line, "\"");
+        ns.insert(ns.end(), n, n + NODES_PER_ELEM);
+    });
+    if (ns.empty()) {
         std::cerr << "Error: ic.Connectivity_filename '" << param.ic.Connectivity_filename
                   << "' has no elements\n";
         die(EXIT_CONFIG_DATA);
     }
 
     /* Write nodes to conn_t connectivity(nelem).*/
-    int nelem = es.size();
+    int nelem = ns.size() / NODES_PER_ELEM;
     conn_t input_connectivity(nelem);	// connectivity[elem#][0-NODES_PER_ELEM-1]
     int_vec input_sup_idx(nnodes + 1, 0);   // CSR row-pointers for the input mesh
-    for (size_t m=0; m<es.size(); ++m) {
-  	input_connectivity[m][0] = n0s[m];
-   	input_connectivity[m][1] = n1s[m];
-   	input_connectivity[m][2] = n2s[m];
-#ifdef THREED
-	input_connectivity[m][3] = n3s[m];
-#endif
-	ConstConnAccessor conn = input_connectivity[m];
-	for (size_t l=0; l<NODES_PER_ELEM; ++l) {
-	    input_sup_idx[conn[l] + 1]++;
-	}
+    for (int m=0; m<nelem; ++m) {
+        for (int l=0; l<NODES_PER_ELEM; ++l) {
+            input_connectivity[m][l] = ns[m * NODES_PER_ELEM + l];
+            input_sup_idx[input_connectivity[m][l] + 1]++;
+        }
     }
     // prefix-sum the counts into start offsets, then fill
     for (int n=1; n<=nnodes; ++n) input_sup_idx[n] += input_sup_idx[n-1];
@@ -233,7 +124,7 @@ void read_external_temperature_from_comsol(const Param &param,
     int_vec input_sup_arr(input_sup_idx[nnodes]);
     {
         int_vec cursor(input_sup_idx.begin(), input_sup_idx.end() - 1);
-        for (size_t m=0; m<es.size(); ++m) {
+        for (int m=0; m<nelem; ++m) {
             ConstConnAccessor conn = input_connectivity[m];
             for (size_t l=0; l<NODES_PER_ELEM; ++l)
                 input_sup_arr[cursor[conn[l]]++] = m;
@@ -244,7 +135,7 @@ void read_external_temperature_from_comsol(const Param &param,
     input_support.arr_data.swap(input_sup_arr);
     input_support.idx_data.swap(input_sup_idx);
     input_support.rebind();
-    double_vec volume(es.size());
+    double_vec volume(nelem);
     compute_volume(input_coord, input_connectivity, volume);
     //print(std::cout, volume);
     #pragma acc wait
