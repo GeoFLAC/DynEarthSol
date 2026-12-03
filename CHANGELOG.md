@@ -302,11 +302,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
   run with elasticity change wherever the velocity field has vorticity.
 - Remeshed surface nodes outside the old domain retain nearby horizontal
-  displacement, so changes in surface sampling do not appear as ground motion.
+  displacement, so changes in surface sampling do not appear as ground motion ([#171]).
 - Remeshed surface nodes inherit their reference elevation from the old surface.
-  An initially level surface keeps its exact datum through repeated remeshing.
+  An initially level surface keeps its exact datum through repeated remeshing ([#171]).
 - MMG skips the overlap search after remeshing when it has no frozen mesh
-  entities to release. The mesh quality check still runs.
+  entities to release. The mesh quality check still runs ([#171]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -716,3 +716,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
