@@ -128,6 +128,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 - MMG skips the overlap search after remeshing when it has no frozen mesh
   entities to release. The mesh quality check still runs ([#171]).
+- Reference-elevation transfer skips facet projections when a facet's distance bound
+  rules it out ([#171]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
   inputs. `--help` no longer lists `surface_process_option = 2`, which was never

@@ -413,6 +413,7 @@ void transfer_surface_height(const Variables &var, const array_t &old_coord,
     }
 
     array_t centroids(old_surface.size());
+    double_vec facet_radius(old_surface.size());
     double max_radius2 = 0.0;
     for (std::size_t f=0; f<old_surface.size(); ++f) {
         ConstConnAccessor facet = old_surface[f];
@@ -421,20 +422,23 @@ void transfer_surface_height(const Variables &var, const array_t &old_coord,
             for (int j=0; j<NODES_PER_FACET; ++j) centroids[f][d] += old_coord[facet[j]][d];
             centroids[f][d] /= NODES_PER_FACET;
         }
+        double facet_radius2 = 0.0;
         for (int j=0; j<NODES_PER_FACET; ++j) {
             double radius2 = 0.0;
             for (int d=0; d<NDIMS; ++d) {
                 const double delta = centroids[f][d] - old_coord[facet[j]][d];
                 radius2 += delta*delta;
             }
-            max_radius2 = std::max(max_radius2, radius2);
+            facet_radius2 = std::max(facet_radius2, radius2);
         }
+        facet_radius[f] = std::sqrt(facet_radius2);
+        max_radius2 = std::max(max_radius2, facet_radius2);
     }
 
     const double max_radius = std::sqrt(max_radius2);
     const PointCloud cloud(centroids);
     NANOKDTree tree(NDIMS, cloud);
-    #pragma omp parallel default(none) shared(var, old_coord, old_surface, reference, target, tree) firstprivate(max_radius, z)
+    #pragma omp parallel default(none) shared(var, old_coord, old_surface, reference, target, tree, facet_radius) firstprivate(max_radius, z)
     {
         std::vector<nanoflann::ResultItem<NANOKDTree::IndexType, double>> nearby;
         #pragma omp for
@@ -452,17 +456,24 @@ void transfer_surface_height(const Variables &var, const array_t &old_coord,
             double closest = closest_surface_height(q, old_coord, old_surface[best_facet], reference, height);
             // A closer facet's centroid is at most its own radius farther away
             // than its closest point, by the triangle inequality.
-            const double radius = std::sqrt(closest) + max_radius;
+            double closest_distance = std::sqrt(closest);
+            const double radius = closest_distance + max_radius;
             tree.radiusSearch(point, std::nextafter(radius*radius, std::numeric_limits<double>::infinity()),
                               nearby, nanoflann::SearchParameters(0.0f, false));
             for (const auto &candidate : nearby) {
                 const auto f = candidate.first;
                 if (f == best_facet) continue;
+                // Screen by this facet's radius before evaluating its projection.
+                // Round the bound outwards to cover squared-distance arithmetic.
+                constexpr double rounding = 1.0 + 16.0 * std::numeric_limits<double>::epsilon();
+                const double bound = closest_distance + facet_radius[f];
+                if (candidate.second > bound * bound * rounding) continue;
                 double value;
                 const double distance = closest_surface_height(q, old_coord, old_surface[f], reference, value);
                 if (distance < closest || (distance == closest && f < best_facet)) {
                     height = value;
                     closest = distance;
+                    closest_distance = std::sqrt(distance);
                     best_facet = f;
                 }
             }
