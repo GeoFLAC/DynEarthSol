@@ -1057,7 +1057,8 @@ static void declare_parameters(opt::Registry &cfg,
          "2: equilibrium temperature for crustal radiogenic heating.\n"
          "3: continental thermal gradient with adiabatic mantle.\n"
          "91: the temperature at the nodes of another mesh (ic.Nodes_filename, ic.Connectivity_filename,\n"
-         "    ic.Temp_filename), interpolated to the nodes.\n"
+         "    ic.Temp_filename), interpolated to the nodes; blank lines and lines starting with # are\n"
+         "    skipped.\n"
          "936: from the Geodynamic World Builder world ic.gwb_filename (needs a build with usegwb=1).\n")
 
         // for temperature_option = 0
@@ -2428,6 +2429,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "ic.radiogenic_heat_dome_width must be greater than 0 for ic.temperature_option=3.");
             }
         }
+        // A restart takes its temperatures from the checkpoint and reads none of the files.
+        if (p.ic.temperature_option == 90 && ! p.sim.is_restarting)
+            die(EXIT_CONFIG_VALUE, "ic.temperature_option 90 is retired: use 91, whose "
+                "ic.Temp_filename holds one temperature per line, in the order of ic.Nodes_filename, "
+                "without coordinates.");
     }
 
     //
@@ -2637,11 +2643,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 + std::to_string(p.mat.mattype_continental_crust) + ") in [0, mat.num_materials).";
             die(EXIT_CONFIG_VALUE, msg.c_str());
         }
-
-        if (p.ic.temperature_option == 90)
-            die(EXIT_CONFIG_VALUE, "ic.temperature_option 90 is retired: use 91, whose "
-                "ic.Temp_filename holds one temperature per line, in the order of ic.Nodes_filename, "
-                "without coordinates.");
 
         // Geodynamic World Builder initial conditions
         if (p.sim.is_restarting && p.ic.is_restarting_weakzone && p.ic.weakzone_option == 936)

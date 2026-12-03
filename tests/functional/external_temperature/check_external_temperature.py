@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check ic.temperature_option 91, which interpolates a temperature given at the nodes of another mesh.
+"""Check ic.temperature_option 91, which interpolates a temperature given on another mesh.
 
 A field linear in the coordinates comes back at every node of a box, whatever the order of the
 nodes of an input element, and a missing, malformed or mismatched input stops the run with its
@@ -70,11 +70,12 @@ def expect(what, ok, detail=''):
         failures.append(what)
 
 
-def run(folder, name, program, ic):
-    """Runs the box as model name with the given [ic] keys."""
+def run(folder, name, program, ic, sim=None):
+    """Runs the box as model name with the given [ic] keys and [sim] keys."""
     cfg = read_config()
     cfg.read_string(BOX)
     cfg['sim']['modelname'] = name
+    cfg['sim'].update(sim or {})
     cfg['ic'].update(ic)
     return run_des(program, folder, name, cfg, check=False)
 
@@ -142,33 +143,67 @@ def check_2d(folder, exe):
     # comments, blank lines and CRLF line ends are skipped
     rows = (folder / 'grid.T').read_text().splitlines()
     (folder / 'crlf.T').write_bytes(
-        ('# temperatures in node order\n \t\n\n' + '\r\n'.join(rows) + '\r\n').encode())
+        '\r\n'.join(['# temperatures in node order', ' \t', ''] + rows + ['']).encode())
     expect_field('comments, blank lines and CRLF line ends give the same field', folder, 'crlf',
                  run(folder, 'crlf', exe, {**ic, 'Temp_filename': 'crlf.T'}), field)
 
-    nodes = (folder / 'grid.nodes').read_text()
+    coordinates = (folder / 'grid.nodes').read_text().splitlines()
+    elements = (folder / 'grid.conn').read_text().splitlines()
     lone = '%.17g %.17g' % tuple(xz[inner_node(xz)] + 1)
-    (folder / 'lone.nodes').write_text(nodes + lone + '\n')
-    coordinates = nodes.splitlines()
-    for name, text in (('short', rows[:-1]), ('long', rows + ['1000']),
-                       ('pairs', ['%s %s' % r for r in zip(coordinates, rows)]),
-                       ('word', ['T'] + rows[1:]), ('lone', rows + ['1000'])):
-        (folder / (name + '.T')).write_text(''.join(t + '\n' for t in text))
-    for what, tfile, nfile, code in (
-            ('a missing temperature file', 'none.T', 'grid.nodes', EXIT_IO_OPEN),
-            ('one temperature fewer than nodes', 'short.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('one temperature more than nodes', 'long.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('coordinates before each temperature', 'pairs.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('a line that is not a number', 'word.T', 'grid.nodes', EXIT_CONFIG_DATA),
-            ('a node in no triangle', 'lone.T', 'lone.nodes', EXIT_CONFIG_DATA)):
-        r = run(folder, 'bad', exe, {**ic, 'Temp_filename': tfile, 'Nodes_filename': nfile})
-        expect('%s exits %d' % (what, code), r.returncode == code, 'exit %d' % r.returncode)
+    for name, text in (('short.T', rows[:-1]), ('long.T', rows + ['1000']),
+                       ('pairs.T', ['%s %s' % r for r in zip(coordinates, rows)]),
+                       ('word.T', ['T'] + rows[1:]), ('lone.T', rows + ['1000']),
+                       ('lone.nodes', coordinates + [lone]),
+                       ('xyz.nodes', [coordinates[0] + ' 0'] + coordinates[1:]),
+                       ('empty.nodes', ['# no nodes']), ('empty.conn', ['# no elements']),
+                       ('one-based.conn', [' '.join(str(int(n) + 1) for n in e.split())
+                                           for e in elements])):
+        (folder / name).write_text(''.join(t + '\n' for t in text))
+    for what, files, code, message in (
+            ('a missing temperature file', {'Temp_filename': 'none.T'}, EXIT_IO_OPEN,
+             'cannot open ic.Temp_filename'),
+            ('a missing node file', {'Nodes_filename': 'none.nodes'}, EXIT_IO_OPEN,
+             'cannot open ic.Nodes_filename'),
+            ('a missing connectivity file', {'Connectivity_filename': 'none.conn'}, EXIT_IO_OPEN,
+             'cannot open ic.Connectivity_filename'),
+            ('one temperature fewer than nodes', {'Temp_filename': 'short.T'}, EXIT_CONFIG_DATA,
+             'temperatures for the'),
+            ('one temperature more than nodes', {'Temp_filename': 'long.T'}, EXIT_CONFIG_DATA,
+             'temperatures for the'),
+            ('coordinates before each temperature', {'Temp_filename': 'pairs.T'}, EXIT_CONFIG_DATA,
+             'is not one temperature'),
+            ('a line that is not a number', {'Temp_filename': 'word.T'}, EXIT_CONFIG_DATA,
+             'is not one temperature'),
+            ('a node line with 3 coordinates', {'Nodes_filename': 'xyz.nodes'}, EXIT_CONFIG_DATA,
+             'is not 2 coordinates'),
+            ('a node file without nodes', {'Nodes_filename': 'empty.nodes'}, EXIT_CONFIG_DATA,
+             'has no nodes'),
+            ('a connectivity file without elements', {'Connectivity_filename': 'empty.conn'},
+             EXIT_CONFIG_DATA, 'has no elements'),
+            ('node numbers counted from 1', {'Connectivity_filename': 'one-based.conn'},
+             EXIT_CONFIG_DATA, 'node numbers in [0, '),
+            ('a node in no triangle', {'Temp_filename': 'lone.T', 'Nodes_filename': 'lone.nodes'},
+             EXIT_CONFIG_DATA, 'is in no element')):
+        r = run(folder, 'bad', exe, {**ic, **files})
+        expect('%s exits %d naming it' % (what, code), r.returncode == code and message in r.stdout,
+               'exit %d' % r.returncode)
+
+    # a restart takes its temperatures from the checkpoint and reads no option 90 file; a restart
+    # needs the markers in the checkpoint
+    markers = {'has_marker_output': 'yes'}
+    seed = run(folder, 'seed2d', exe, {'temperature_option': '0'}, markers)
+    r = run(folder, 'restart90', exe, {'temperature_option': '90'},
+            {**markers, 'is_restarting': 'yes', 'restarting_from_modelname': 'seed2d',
+             'restarting_from_frame': '0'})
+    expect('a restart with option 90 in its cfg runs', seed.returncode == 0 and r.returncode == 0,
+           'exit %d, %d' % (seed.returncode, r.returncode))
 
     # one more triangle, on three nodes of a column, has no area
     flat = external(folder, 'flat', points, field(points), triangles + [(0, nx, 2 * nx)])
     r = run(folder, 'flat', exe, flat)
     expect('a triangle on a line exits %d naming it' % EXIT_CONFIG_DATA,
-           r.returncode == EXIT_CONFIG_DATA and 'element %d ' % len(triangles) in r.stdout,
+           r.returncode == EXIT_CONFIG_DATA and
+           'element %d of ic.Connectivity_filename has no area' % len(triangles) in r.stdout,
            'exit %d' % r.returncode)
 
     # a triangle on a node of the run; and a thin one, whose area taken from its far node rounds
@@ -217,7 +252,9 @@ def check_3d(folder, exe):
     for what, points in (('a plane', flat), ('a turned plane', flat @ turn.T)):
         r = run(folder, 'plane', exe, external(folder, 'plane', points, field(points), [(0, 1, 2, 3)]))
         expect('a tetrahedron with its nodes on %s exits %d naming it' % (what, EXIT_CONFIG_DATA),
-               r.returncode == EXIT_CONFIG_DATA and 'element 0 ' in r.stdout, 'exit %d' % r.returncode)
+               r.returncode == EXIT_CONFIG_DATA and
+               'element 0 of ic.Connectivity_filename has no volume' in r.stdout,
+               'exit %d' % r.returncode)
 
     # the box's own tetrahedra, from a run without option 91
     if run(folder, 'seed', exe, {'temperature_option': '0'}).returncode != 0:

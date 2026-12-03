@@ -13,11 +13,10 @@
 #include "geometry.hpp"
 #include "utils.hpp"
 
-// A line with nothing to read: empty, only blanks (a blank line of a CRLF file keeps its '\r'),
-// or a comment starting with '#'.
+// A line with nothing to read: empty, only blanks, or a comment starting with '#'.
 static bool skip_line(const std::string &line)
 {
-    const std::size_t first = line.find_first_not_of(" \t\r");
+    const std::size_t first = line.find_first_not_of(" \t");
     return first == std::string::npos || line[first] == '#';
 }
 
@@ -32,8 +31,8 @@ static bool read_row(const std::string &line, int n, T *v)
     return iss.eof();
 }
 
-// Calls row(line, lineno) on each line of the file that option names, skipping those with
-// nothing to read; exit 20 if it does not open.
+// Calls row(line, lineno) on each line of the file that option names, without the '\r' that
+// ends a line of a CRLF file, skipping those with nothing to read; exit 20 if it does not open.
 template <typename F>
 static void for_each_row(const std::string &filename, const char *option, F row)
 {
@@ -41,8 +40,10 @@ static void for_each_row(const std::string &filename, const char *option, F row)
     if (! file)
         die_error(EXIT_IO_OPEN, "cannot open ", option, " '", filename, "'.");
     std::string line;
-    for (int lineno = 1; std::getline(file, line); ++lineno)
+    for (int lineno = 1; std::getline(file, line); ++lineno) {
+        if (! line.empty() && line.back() == '\r') line.pop_back();
         if (! skip_line(line)) row(line, lineno);
+    }
 }
 
 // ic.temperature_option = 91: interpolates to the nodes a temperature given at the nodes of
@@ -65,6 +66,8 @@ void read_external_temperature(const Param &param,
         xs.insert(xs.end(), x, x + NDIMS);
     });
     const int nnodes = xs.size() / NDIMS;
+    if (nnodes == 0)
+        die_error(EXIT_CONFIG_DATA, "'", nodes_file, "' has no nodes.");
     array_t input_coord(nnodes);	// coord[node#][dim#];
     for (int n=0; n<nnodes; ++n)
         for (int d=0; d<NDIMS; ++d)
@@ -96,11 +99,8 @@ void read_external_temperature(const Param &param,
                       "], the nodes of '", nodes_file, "' counted from 0: \"", line, "\"");
         ns.insert(ns.end(), n, n + NODES_PER_ELEM);
     });
-    if (ns.empty()) {
-        std::cerr << "Error: ic.Connectivity_filename '" << param.ic.Connectivity_filename
-                  << "' has no elements\n";
-        die(EXIT_CONFIG_DATA);
-    }
+    if (ns.empty())
+        die_error(EXIT_CONFIG_DATA, "'", conn_file, "' has no elements.");
 
     /* Write nodes to conn_t connectivity(nelem).*/
     int nelem = ns.size() / NODES_PER_ELEM;
@@ -137,7 +137,6 @@ void read_external_temperature(const Param &param,
     input_support.rebind();
     double_vec volume(nelem);
     compute_volume(input_coord, input_connectivity, volume);
-    //print(std::cout, volume);
     #pragma acc wait
     // Signed volumes (2D areas signed by their nodes' turn); one within its rounding (Shewchuk's
     // orient bounds) is retaken from the node leaving the least, and refused if still within it.
