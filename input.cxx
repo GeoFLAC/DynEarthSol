@@ -1171,7 +1171,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.visc_activation_energy", opt::list()->default_value("[3.76e5]"),
          "Activation energy of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in J/mol)")
         ("mat.visc_activation_volume", opt::list()->default_value("[0.e-6]"),
-         "Activation volume of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in m^3/mol)")
+         "Activation volume of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in m^3/mol). "
+         "The creep law uses E + P*V, with P the pressure of the element, positive in compression.")
 
         ("mat.heat_capacity", opt::list()->default_value("[1e3]"),
          "Heat capacity (isobaric) of the materials '[d0, d1, d2, ...]' (in J/kg/Kelvin)")
