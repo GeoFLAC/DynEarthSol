@@ -342,6 +342,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   MPI run does, instead of ending in an uncaught exception ([#167]).
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
   no longer crashes or turns non-finite at the first remesh ([#167]).
+- `opt=3` builds keep their NaN checks. With `-ffast-math`, g++ and clang drop
+  every `std::isnan` and `std::isfinite` test, so such a build accepted, for
+  example, `control.surface_diffusivity = nan`; the flags now add
+  `-fno-finite-math-only` ([#169]).
 - A restart of a moving mesh with surface processes keeps the last surface
   speed, which bounds the time step chosen after a remesh, so it continues as
   the run would have ([#167]).
