@@ -303,12 +303,15 @@ def main():
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
-    matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
+    cases = 'explicit/GVS'
+    if ndims == 2:  # The peaked-top diffusion fixture uses a 2D .poly file.
+        matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
+        cases += '/surface'
     check_flattened_bottom(exe, out/'flattened-bottom')
     check_curved_surface(exe, out/'curved-surface', ndims)
     (out/'summary.json').write_text(json.dumps(dict(passed=True,
         exact_restart_payloads=matched, surface_displacement_bounds=True),indent=2)+'\n')
-    print('PASS remeshed surface displacement and explicit/GVS/surface continuation;',matched,'exact payloads')
+    print('PASS remeshed surface displacement and', cases, 'continuation;', matched, 'exact payloads')
 
 
 if __name__=='__main__': main()
