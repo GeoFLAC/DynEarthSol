@@ -70,12 +70,14 @@ def expect(what, ok, detail=''):
         failures.append(what)
 
 
-def run(folder, name, program, ic, sim=None):
+def run(folder, name, program, ic, sim=None, *, mesh=None, control=None):
     """Runs the box as model name with the given [ic] keys and [sim] keys."""
     cfg = read_config()
     cfg.read_string(BOX)
     cfg['sim']['modelname'] = name
     cfg['sim'].update(sim or {})
+    cfg['mesh'].update(mesh or {})
+    cfg['control'].update(control or {})
     cfg['ic'].update(ic)
     return run_des(program, folder, name, cfg, check=False)
 
@@ -139,6 +141,24 @@ def check_2d(folder, exe):
                       run(folder, 'grid', exe, ic), field)
     if xz is None:
         return
+
+    # One component covers the whole box, but all its nodes are farther away
+    # than those of a separate component above the box.
+    covering = np.array([[-1e6, 1e3], [1e6, 1e3], [0, -1e6],
+                         [48e3, 1200], [52e3, 1200], [50e3, 1500]])
+    separated = external(folder, 'separated', covering, field(covering), [(0, 1, 2), (3, 4, 5)])
+    expect_field('a nearer disconnected component does not hide the containing element',
+                 folder, 'separated', run(folder, 'separated', exe, separated), field)
+
+    length = 4e-8
+    square = length * np.array([[0, -1], [1, -1], [1, 0], [0, 0]])
+    tiny_field = lambda x: 1000 + (100 * x[:, 0] + 30 * x[:, 1]) / length
+    tiny = external(folder, 'tiny', square, tiny_field(square), [(0, 1, 2), (0, 2, 3)])
+    r = run(folder, 'tiny', exe, tiny,
+            mesh=dict(meshing_elem_shape='1', xlength=str(length), zlength=str(length),
+                      resolution=str(length / 4)),
+            control=dict(fixed_dt='1e-16', has_thermal_diffusion='false'))
+    expect_field('distinct points on a small mesh are still interpolated', folder, 'tiny', r, tiny_field)
 
     # comments, blank lines and CRLF line ends are skipped
     rows = (folder / 'grid.T').read_text().splitlines()
