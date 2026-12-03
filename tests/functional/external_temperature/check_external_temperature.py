@@ -209,6 +209,17 @@ def check_2d(folder, exe):
     # a triangle on a node of the run; and a thin one, whose area taken from its far node rounds
     # away
     i = inner_node(xz)
+    # The quarter point of a small element at a large coordinate must interpolate,
+    # even when the absolute products in the shape functions lose the element area.
+    h = 2**-13
+    points = xz[i] + h * np.array([[-.25, .25], [.75, .25], [-.25, -.75]])
+    ic = external(folder, 'offset', points, [1000, 1400, 1400], [(0, 1, 2)])
+    r = run(folder, 'offset', exe, ic)
+    t = (Dynearthsol(str(folder / 'offset')).read_field(0, 'temperature')[i]
+         if r.returncode == 0 else None)
+    expect('a translated triangle interpolates its interior quarter point',
+           t is not None and abs(t - 1200) <= 1e-6, f'{t} K')
+
     for what, offsets in (('a triangle', [[0, 0], [2**22, 0], [0, 2**22]]),
                           ('a thin triangle', [[0, 0], [2**22, 2**22], [2**-29, -2**-29]])):
         expect_own_temperature('%s gives a node its own temperature in all 6 orders' % what, folder,
