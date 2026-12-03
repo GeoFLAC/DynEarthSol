@@ -12,7 +12,7 @@ A few cases must be accepted. They guard against the parser getting stricter
 than the old one did: a string value is taken whole, with its commas, spaces and
 quotes, and a decimal integer may carry leading zeros.
 
-Usage: check_bad_input.py [--exe PATH]
+Usage: check_bad_input.py [--exe PATH] [--exe3d PATH]
 """
 
 from __future__ import annotations
@@ -208,12 +208,15 @@ BAD_MESH_VALUES = [
 ]
 REJECTED += [(f"mesh.{key} = {v}", mesh_options(**{key: v}), EXIT_CONFIG_VALUE, text)
              for key, values, text in BAD_MESH_VALUES for v in values]
-REJECTED.append(("mesh.smallest_size = 0 on an unstructured 2D mesh", mesh_options(smallest_size="0"),
+REJECTED.append(("mesh.smallest_size = 0 on a moving unstructured 2D mesh",
+                 lambda text: mesh_options(smallest_size="0")(
+                     replace("has_moving_mesh = no", "has_moving_mesh = yes")(text)),
                  EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D"))
 
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("unchanged config", lambda t: t, None),
+    ("mesh.smallest_size = 0 on a fixed Triangle mesh", mesh_options(smallest_size="0"), None),
     ("comment after a value and after a list",
      replace("rho0 = [1]", "rho0 = [1]   # density"), None),
     ("leading zeros on a decimal integer",

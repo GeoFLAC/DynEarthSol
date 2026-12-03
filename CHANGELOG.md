@@ -313,7 +313,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Mesh options with a NaN, an infinity or a value the meshers cannot meet are refused at
   input (exit code 11) instead of hanging Triangle or TetGen, stopping MMG (exit 41) or
   remeshing with a silently coarsened, refined or never-triggered mesh: `mesh.smallest_size`
-  (nonnegative; positive on an unstructured 2D mesh), `mesh.largest_size`, `mesh.min_quality`
+  (nonnegative; positive when MMG2D can run), `mesh.largest_size`, `mesh.min_quality`
   (0 to 1), `mesh.min_angle` (2D, at most 34 degrees), `mesh.max_ratio` (3D, nonpositive
   or at least 1.2), `mesh.mmg_hausd_factor`, `mesh.mmg_init_coarsening_factor` (at least 1),
   `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio` and

@@ -1511,10 +1511,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         die(EXIT_CONFIG_VALUE, "mesh.smallest_size is greater than mesh.largest_size.");
     }
 #ifndef THREED
-    // MMG2D refuses a zero hmin, and it builds an unstructured 2D mesh's refined and remeshed elements.
-    if (p.mesh.meshing_elem_shape == 0 && p.mesh.smallest_size == 0)
-        die(EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D with meshing_elem_shape = 0, "
-            "where MMG2D needs a positive size floor.");
+    // MMG2D needs a positive hmin when initializing or remeshing an unstructured mesh.
+    const bool may_use_mmg2d = p.control.has_moving_mesh ||
+        (!p.sim.is_restarting && (p.mesh.use_mmg_init || p.mesh.remeshing_option == 13));
+    if (p.mesh.meshing_elem_shape == 0 && may_use_mmg2d && p.mesh.smallest_size == 0)
+        die(EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D when MMG2D can run.");
 #endif
 
     if (!(p.mesh.min_quality >= 0 && p.mesh.min_quality <= 1))
