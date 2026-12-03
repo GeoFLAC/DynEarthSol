@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Check surface displacement and exact explicit/GVS continuation across remesh."""
 import argparse
+from itertools import combinations
 import json
 from pathlib import Path
+import shutil
 import sys
 
 import h5py
@@ -62,12 +64,64 @@ def check_remesh_frames(model):
     return rows
 
 
+def check_sloped_reference(exe, out, cfg, model, row):
+    # Start just before a remesh with a nonconstant reference on the curved surface.
+    seed = out/'seed'
+    seed.mkdir(parents=True)
+    saved = Path(f"{model}.save.{row['frame']:06d}.vtkhdf")
+    checkpoint = checkpoint_file(Path(f"{model}.chkpt.{row['frame']:06d}"))
+    assert checkpoint is not None
+    for path in (saved, checkpoint, Path(f'{model}.info')):
+        shutil.copyfile(path, seed/path.name)
+
+    original = Dynearthsol(str(model))
+    points = original.read_field(row['frame'], 'coordinate')
+    with h5py.File(checkpoint, 'r') as frame:
+        facets = frame['segment'][()][(frame['segflag'][()].ravel() & 32) != 0]
+    reference = (points[:, :-1] * np.array([.1, -.2])[:points.shape[1]-1]).sum(axis=1)
+    with h5py.File(seed/saved.name, 'r+') as frame:
+        surface = np.unique(facets)
+        frame['coord0'][surface, -1] = reference[surface]
+
+    cfg['sim'].update(modelname='sloped', max_steps=str(row['steps'] + 1), is_restarting='yes',
+                      restarting_from_modelname=str(seed/model.name),
+                      restarting_from_frame=str(row['frame']))
+    resumed = out/'resumed'
+    run_des(exe, resumed, 'input', cfg)
+    child_model = resumed/'sloped'
+    at_remesh = [r for r in scan_frames(str(child_model)) if r['steps'] == row['steps']]
+    assert len(at_remesh) >= 2, at_remesh
+    remeshed = at_remesh[-1]['frame']
+    child = Dynearthsol(str(child_model))
+    with h5py.File(f'{child_model}.save.{remeshed:06d}.vtkhdf', 'r') as frame:
+        top = (frame['bcflag'][()].ravel() & 32) != 0
+        actual = frame['coord0'][()][top, -1]
+    query = child.read_field(remeshed, 'coordinate')[top]
+
+    # Independent projection: try the unconstrained least-squares point on
+    # every face, edge and vertex, and retain the nearest admissible point.
+    nearest = np.full(len(query), np.inf)
+    expected = np.full(len(query), np.nan)
+    for facet in facets:
+        for size in range(1, len(facet) + 1):
+            for subset in combinations(facet, size):
+                vertices = points[list(subset)]
+                basis = (vertices[1:] - vertices[0]).T
+                w = np.linalg.lstsq(basis, (query - vertices[0]).T, rcond=None)[0].T
+                weights = np.column_stack((1 - w.sum(axis=1), w))
+                distance = ((query - weights @ vertices)**2).sum(axis=1)
+                take = (distance < nearest) & (weights.min(axis=1) >= -1e-12)
+                nearest[take] = distance[take]
+                expected[take] = weights[take] @ reference[list(subset)]
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-7)
+
+
 def check_curved_surface(exe, out, ndims):
     # Extension and surface diffusion curve the top of the core-complex model, and
     # remeshing at every quality check resamples it on both sides of the old surface.
     cfg = read_config(ROOT/'examples/core-complex-mmg.cfg')
     cfg['sim'].update(modelname='surface', max_steps='196', max_time_in_yr='1e20',
-                      output_step_interval='49', output_time_interval_in_yr='1e20',
+                      output_step_interval='10', output_time_interval_in_yr='1e20', checkpoint_frame_interval='1',
                       has_output_during_remeshing='yes', has_marker_output='yes')
     cfg['mesh'].update(resolution='1000', quality_check_step_interval='10', min_quality='.95',
                        max_boundary_distortion='1e-6', mmg_verbose='-1')
@@ -78,10 +132,15 @@ def check_curved_surface(exe, out, ndims):
     assert 'Remeshing starts' in run.stdout, out
     # The initially flat surface keeps its reference elevation of 0 through every remesh. MMG
     # rescales coordinates, so the initial surface itself can sit a round-off away from 0.
-    for row in check_remesh_frames(out/'surface'):
+    model = out/'surface'
+    rows = check_remesh_frames(model)
+    for row in rows:
         with h5py.File(out/f"surface.save.{row['frame']:06d}.vtkhdf", 'r') as frame:
             top = (frame['bcflag'][()].ravel() & 32) != 0
             np.testing.assert_allclose(frame['coord0'][()][top, -1], 0.0, rtol=0, atol=1e-6)
+    row = next(r for r in rows if r['steps'] == 10 and
+               checkpoint_file(Path(f"{model}.chkpt.{r['frame']:06d}")) is not None)
+    check_sloped_reference(exe, out/'sloped-reference', cfg, model, row)
 
 
 def check_continuation(exe, out, cfg):

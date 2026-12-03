@@ -4718,7 +4718,6 @@ struct OldMesh {
     array_t coord;
     conn_t connectivity;
     conn_t connectivity_surface;
-    int_vec top;
     segment_t segment;
     segflag_t segflag;
 
@@ -4726,7 +4725,6 @@ struct OldMesh {
         coord(std::move(*var.coord)),
         connectivity(std::move(*var.connectivity)),
         connectivity_surface(std::move(*var.connectivity_surface)),
-        top(*var.bnodes[iboundz1]),
         segment(std::move(*var.segment)),
         segflag(std::move(*var.segflag))
     {}
@@ -4963,7 +4961,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                            rs, true);
 
             // interpolating fields defined on nodes
-            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.top, rs);
+            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.connectivity_surface, rs);
         }
 
         create_support(var);

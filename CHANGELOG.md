@@ -126,6 +126,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- MMG skips the overlap search after remeshing when it has no frozen mesh
+  entities to release. The mesh quality check still runs ([#171]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
   inputs. `--help` no longer lists `surface_process_option = 2`, which was never
@@ -303,10 +305,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   run with elasticity change wherever the velocity field has vorticity.
 - Remeshed surface nodes outside the old domain retain nearby horizontal
   displacement, so changes in surface sampling do not appear as ground motion ([#171]).
-- Remeshed surface nodes inherit their reference elevation from the old surface.
-  An initially level surface keeps its exact datum through repeated remeshing ([#171]).
-- MMG skips the overlap search after remeshing when it has no frozen mesh
-  entities to release. The mesh quality check still runs ([#171]).
+- Remeshed surface nodes inherit their reference elevation from the closest point on the old
+  surface. An initially level surface keeps its datum through repeated remeshing. The reported
+  vertical displacement includes any reshaping of the surface by MMG ([#171]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
