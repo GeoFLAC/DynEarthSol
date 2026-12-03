@@ -13,10 +13,6 @@
 #include "output.hpp"
 #include "compaction_flow.hpp"
 
-#ifdef NPROF
-#include <nvToolsExt.h>
-#endif
-
 // Element-field copy as a kernel: a std::vector assignment in the chain is a HOST copy, which on
 // the device build migrates both arrays to the host and back every (sub)step.
 static void copy_elem_field(const Variables& var, const double_vec& src, double_vec& dst)
@@ -1587,12 +1583,16 @@ static double decomp_pe_solve(double X, double r0, double P_y, double invR, doub
 // of fluid_pressure. omega: the sweep damping, applied INSIDE the kernel so the writeback and the stored
 // pf are the same value. reuse_solid: reload the substep-invariant solid row. Health flags go to
 // var.cf_ev_flag (CF_EV_*), counted by update_porosity.
-void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                          const double_vec* pf_base, double omega, bool reuse_solid)
+//
+// Not inlined, so the NVTX range of evolve_pore_pressure stays out of the host function that holds
+// this kernel. With an NVTX call there, nvc++ 26.5 gives the kernel extra arguments and other
+// device code, and two nprof runs of the same binary then differ.
+// DEV(open, 2026-12-03): the cause inside nvc++ is not located (an async read of the host frame
+//   is ruled out); commit "refactor(compaction): open the compaction-flow NVTX ranges with PROFILE_RANGE".
+__attribute__((noinline))
+static void evolve_pore_pressure_body(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                                      const double_vec* pf_base, double omega, bool reuse_solid)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
     double beta_f  = cf_beta_f(param);
     bool fs_form = param.control.compaction_pair_fs_form;   // the pair fluid row's fixed-stress identity form
     double dt      = var.dt;
@@ -2207,10 +2207,13 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
     // Under omega < 1 it re-imposes the pin after the blend (a no-op to <= 1 ulp there).
     if (!(yp_pair && omega >= 1.0))
         apply_pf_top_bc(param, var, fluid_pressure, &topo);   // per-step var.surf_topo (fresh here)
+}
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
+void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
+                          const double_vec* pf_base, double omega, bool reuse_solid)
+{
+    PROFILE_RANGE(__FUNCTION__);
+    evolve_pore_pressure_body(param, var, fluid_pressure, pf_base, omega, reuse_solid);
 }
 
 
