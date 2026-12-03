@@ -921,7 +921,7 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     if (M > NG_MAX) M = NG_MAX;
     mg = M; mgy = M;
     const double dxg = Lg / (M - 1), dyg = Lyg / (M - 1);
-    // which grid points carry a value: a mask, not NaN marks, which -ffast-math (opt=3) may not
+    // which grid points carry a value: a mask, not NaN marks, which -ffinite-math-only may not
     // tell from numbers
     gh.assign((size_t)M * M, 0.0);
     std::vector<char> hit((size_t)M * M, 0);
