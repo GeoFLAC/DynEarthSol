@@ -127,11 +127,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   the nodes of another mesh: `ic.Nodes_filename` lists its nodes,
   `ic.Connectivity_filename` its elements (node numbers counted from 0, in
   either orientation) and `ic.Temp_filename` one temperature per line, in the
-  order of the nodes. It stops with exit 12, naming the line, node or element,
-  when a line does not hold the numbers it needs, the temperature and node
-  files have different numbers of lines, a node number is out of range, a node
-  is in no element or an element has no area or volume, and with exit 20 when
-  a file does not open ([#167]).
+  order of the nodes; blank lines and lines starting with `#` are skipped. It
+  stops with exit 12, naming the line, node or element, when a line does not
+  hold the numbers it needs, the temperature file does not hold one
+  temperature per node, a file has no nodes or elements, a node number is out
+  of range, a node is in no element or an element has no area or volume, and
+  with exit 20 when a file does not open ([#167]).
 
 ### Changed
 
@@ -307,10 +308,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
-- **Breaking.** `ic.temperature_option = 90` stops at startup (exit 11) with a
-  message naming option 91. It paired each line of `ic.Temp_filename`,
-  coordinates and a temperature, with the node within 1 mm; for option 91,
-  write the temperatures alone, one per line in the order of
+- **Breaking.** A new run with `ic.temperature_option = 90` stops at startup
+  (exit 11) with a message naming option 91; a restart, which takes its
+  temperatures from the checkpoint, runs. Option 90 paired each line of
+  `ic.Temp_filename`, coordinates and a temperature, with the node within 1 mm;
+  for option 91, write the temperatures alone, one per line in the order of
   `ic.Nodes_filename` ([#167]).
 
 ### Fixed
