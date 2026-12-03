@@ -1658,6 +1658,58 @@ static void test_tiny_shear_return() {
     for(int d=0;d<NSTR;++d)
         check("near-underflow shear leaves the return unchanged",f.m->stress[0][d],reference[d]);
 }
+
+// R diag(p) R^T, in the order {XX, YY, ZZ, XY, XZ, YZ}.
+static void rotate_principal(const double R[3][3], const double p[3], double s[NSTR]) {
+    const int pairs[NSTR][2]={{0,0},{1,1},{2,2},{0,1},{0,2},{1,2}};
+    for(int d=0;d<NSTR;++d) {
+        s[d]=0;
+        for(int k=0;k<3;++k) s[d]+=R[pairs[d][0]][k]*p[k]*R[pairs[d][1]][k];
+    }
+}
+
+// A deviator 1e-2 of a -1e8 Pa mean, no friction: the return lands on the Tresca face,
+// so a rotated trial checks both the eigenvalues and the vectors of the solve. The
+// tolerance, 1e-8 of the deviator, lies between the error of a solve of the full
+// tensor (above 1e-2 here) and that of the deviator (below 1e-12).
+static void test_rotated_isotropic_return() {
+    std::printf("[Mohr-Coulomb return of a rotated, nearly isotropic trial]\n");
+    MaterialFixture f(MatProps::rh_ep, 0);
+    set_mc_material(f, 0);
+    auto& p=f.m->param.mat;
+    p.friction_angle0=p.friction_angle1={0};
+    p.cohesion0=p.cohesion1={4e5};
+    f.set_material();
+    const double deviator=1e6, trial[3]={-1e8,-1e8+0.2*deviator,-1e8+deviator};
+    f.set_principal(trial);
+    f.update();
+    const double returned[3]={f.m->stress[0][0],f.m->stress[0][1],f.m->stress[0][2]};
+    // Face 2c = 8e5 Pa wide, to rounding of the 1e8 Pa mean.
+    check("the trial returns to the Tresca face",std::fabs(returned[2]-returned[0]-8e5)<1e-6,1);
+    for(int r=1;r<=16;++r) {
+        // Fixed rotations, from normalised quaternions.
+        double q[4]={std::cos(1.3*r),std::sin(0.7*r),std::cos(2.1*r),std::sin(1.1*r)};
+        const double n=std::sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
+        for(double& x : q) x/=n;
+        const double a=q[0],b=q[1],c=q[2],d=q[3];
+        const double R[3][3]={{a*a+b*b-c*c-d*d,2*(b*c-a*d),2*(b*d+a*c)},
+                              {2*(b*c+a*d),a*a-b*b+c*c-d*d,2*(c*d-a*b)},
+                              {2*(b*d-a*c),2*(c*d+a*b),a*a-b*b-c*c+d*d}};
+        double rotated[NSTR],expected[NSTR];
+        rotate_principal(R,trial,rotated);
+        rotate_principal(R,returned,expected);
+        for(int e=0;e<f.m->var.nelem;++e) {
+            for(int k=0;k<NSTR;++k) f.m->stress[e][k]=rotated[k];
+            (*f.pls)[e]=(*f.dpls)[e]=0;
+        }
+        f.update();
+        double error=0;
+        for(int k=0;k<NSTR;++k)
+            error=std::max(error,std::fabs(f.m->stress[0][k]-expected[k])/deviator);
+        if(error>=1e-8) std::printf("  rotation %d: error %.3g of the deviator\n",r,error);
+        check("rotated return is the rotated principal return",error<1e-8,1);
+    }
+}
 #endif
 
 // dsyevh3 on one symmetric matrix scaled from 1e-300 to 1e30: the eigenvalues scale
@@ -1814,6 +1866,7 @@ int main(int argc, char** argv) {
     return_mapping_option=0;
 #ifdef THREED
     test_tiny_shear_return();
+    test_rotated_isotropic_return();
 #endif
     test_eigen_scales();
     test_constraints();

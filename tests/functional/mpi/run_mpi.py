@@ -498,7 +498,9 @@ def main():
         log, _ = execute(command + ["model.cfg"], directory, env, expected_failure=True)
         if log.count("[DES exit 54]") != 1 or log.count("no admissible Mohr-Coulomb return") != 1:
             raise RuntimeError(f"{label}: expected one rejected-return report and DES exit 54")
-        reports[label] = [line for line in log.splitlines()
+        # Open MPI 5's launcher ends some of its help messages with a NUL byte, so a report
+        # line that arrives after one starts with that NUL.
+        reports[label] = [line.lstrip("\0") for line in log.splitlines()
                           if "no admissible Mohr-Coulomb return" in line or "First element" in line]
     if reports["serial"] != reports[f"mpi{ranks}"]:
         raise RuntimeError(f"The rejected-return reports differ: {reports}")

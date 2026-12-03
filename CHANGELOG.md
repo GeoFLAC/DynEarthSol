@@ -135,6 +135,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   `.vtkhdf` checkpoint that restarts ([#145]).
 - A CI workflow builds DES at the last five merges to master and checks that
   the current tools and DES still convert and restart their output ([#145]).
+- A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
+  compatibility*, up to three times, when every failed job failed because no
+  runner took it or its container pull failed ([#164]).
 
 ### Changed
 
@@ -371,6 +374,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The 3×3 eigensolver retains very small shear stresses in its reduction.
   Mohr–Coulomb models can advance when these stresses previously produced
   nonfinite principal stresses and exit 54.
+- A 3D Mohr–Coulomb return of a nearly isotropic stress, one whose principal
+  stresses spread over about 1e-3 to 1e-1 of their mean, no longer stores a
+  wrong stress that can lie outside the yield surface. The principal axes now
+  come from the deviator, also for the maximum-shear slip rate of 3D
+  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160]).
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,
@@ -403,8 +411,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
-- NVHPC CI installs Boost development headers and Python before compiling,
-  including when the published build container lacks those dependencies.
+- NVHPC CI builds in an image that holds Python, so its jobs install nothing
+  before they compile ([#164]).
+- CI build jobs fetch the submodules with `actions/checkout` and the job's
+  token, and pull the gcc images from Amazon ECR Public, not Docker Hub. A
+  failed GoSPL image test prints the end of its log ([#164]).
 
 - PT step-based output keeps a finite checkpoint clock when the time-output
   interval is omitted, including fresh and resumed runs with either scheduler.
@@ -559,6 +570,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A build with the system HDF5 of Fedora or RHEL no longer records `/usr/lib64`
   as an rpath, so an MPI that ships its own libraries links against them
   ([#152]).
+- Under `mpirun`, each line that an MPI executable writes to stderr reaches the
+  log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
+  output ([#163]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -747,3 +761,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
+[#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
+[#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164

@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+    # No `submodules:` here: `make` fetches them, the path the README gives a new
+    # user.
     - uses: actions/checkout@v4
     - name: get hdf5
       run: |
