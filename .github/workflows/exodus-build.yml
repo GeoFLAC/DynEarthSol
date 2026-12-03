@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+      with:
+        submodules: recursive
     - name: get exodus
       # Only the exodus C library, on Ubuntu's NetCDF and HDF5, so libexodus loads the libhdf5
       # that DES links. /usr/lib/<triple>/hdf5/serial is Debian's prefix for its serial HDF5.

@@ -953,6 +953,13 @@ static double remesh_if_needed(const Param& param, Variables& var)
 
 int main(int argc, const char* argv[])
 {
+#ifdef USEMPI
+    // mpirun passes on each piece of a rank's output as it reads it, so a line that std::cerr
+    // writes one << at a time can arrive cut. Line-buffered and without unitbuf (a flush per <<),
+    // a line is one write. MPI_Abort flushes no stdio: end a line before it, as die() does.
+    std::setvbuf(stderr, nullptr, _IOLBF, BUFSIZ);
+    std::cerr.unsetf(std::ios_base::unitbuf);
+#endif
     // Only main() can tell its own default from the operator's (omp_wait_policy_src).
     bool wait_policy_from_des = false;
 #if defined(__APPLE__) && defined(_OPENMP)

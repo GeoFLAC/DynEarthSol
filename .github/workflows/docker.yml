@@ -74,7 +74,8 @@ jobs:
         --build-arg GOSPL=${{ matrix.variant.gospl }}
         --build-arg NDIMS=${{ matrix.variant.ndims }}
     steps:
-    # Keep the token out of .git/config, which the image copies.
+    # Keep the token out of .git/config, which the image copies. No `submodules:`:
+    # the image fetches them itself, as it does from a plain clone with build.sh.
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
@@ -154,8 +155,8 @@ jobs:
         docker run --rm --network none -v "$PWD/runs":/home/human/DynEarthSol/runs des-test bash -lc '
           set -e
           cd runs
-          ../dynearthsol-gospl t.cfg > run-default.log 2>&1
-          grep -q "GoSPL: 2 couplings" run-default.log
+          ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
+            || { tail -40 run-default.log; exit 1; }
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;
@@ -168,8 +169,8 @@ jobs:
           pip install -q --force-reinstall --no-deps --only-binary=h5py h5py==3.16.0
           test -d "$(python -c "import h5py, os; print(os.path.dirname(h5py.__file__))")/../h5py.libs"
           cd runs
-          ../dynearthsol-gospl t.cfg > run-wheel.log 2>&1 || { tail -40 run-wheel.log; exit 1; }
-          grep -q "GoSPL: 2 couplings" run-wheel.log
+          ../dynearthsol-gospl t.cfg > run-wheel.log 2>&1 && grep -q "GoSPL: 2 couplings" run-wheel.log \
+            || { tail -40 run-wheel.log; exit 1; }
         '
 
     # After the tests pass. Rebuilds nothing; exports the layers up to env-*,

@@ -148,6 +148,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   `.vtkhdf` checkpoint that restarts ([#145]).
 - A CI workflow builds DES at the last five merges to master and checks that
   the current tools and DES still convert and restart their output ([#145]).
+- A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
+  compatibility*, up to three times, when every failed job failed because no
+  runner took it or its container pull failed ([#164]).
 
 ### Changed
 
@@ -362,10 +365,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Spherical GPU remeshing with option 13 finishes projecting the bottom
   reference coordinates before the host updates them from the adjoining mesh.
 - Restarts ignore unused diffusion settings when restoring the saved timestep.
-- An n boundary that holds only its normal velocity no longer has its normal
-  force damped with the rest: under `control.damping_option` 1, 3 and 4 the
-  damping slowed the motion along a wall whose normal is not along an axis.
-  Results with such a wall change; other boxes keep theirs.
 - The time step is bounded by the explicit surface diffusion
   (`surface_process_option` 1 and 102), so a high surface diffusivity no
   longer makes the top blow up; at the default diffusivity the bound is far
@@ -377,6 +376,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   sets the normal on an edge with a later free `n` boundary or with the top
   after `vbc_val_z1_loading_period` has passed. This changes runs with those
   intersections, for example `vbc_z1 = 2` ([#146]).
+- At an `n` boundary that holds only its normal velocity and is oblique to the
+  axes, `control.damping_option` 1, 3 and 4 no longer damp the boundary's
+  reaction with the rest of the force. They damp each component by its own
+  size, so the reaction changed the force along the wall and the model stopped
+  short of equilibrium. Runs with such a wall change, and the saved `force`
+  there no longer holds the reaction ([#146]).
 - In 2D, side-wall code 4 holds the normal velocity at 0 and no longer adds
   the lithostatic support to the saved `force`; velocities and stresses are
   unchanged ([#146]).
@@ -443,8 +448,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
-- NVHPC CI installs Boost development headers and Python before compiling,
-  including when the published build container lacks those dependencies.
+- NVHPC CI builds in an image that holds Python, so its jobs install nothing
+  before they compile ([#164]).
+- CI build jobs fetch the submodules with `actions/checkout` and the job's
+  token, and pull the gcc images from Amazon ECR Public, not Docker Hub. A
+  failed GoSPL image test prints the end of its log ([#164]).
 
 - PT step-based output keeps a finite checkpoint clock when the time-output
   interval is omitted, including fresh and resumed runs with either scheduler.
@@ -599,6 +607,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A build with the system HDF5 of Fedora or RHEL no longer records `/usr/lib64`
   as an rpath, so an MPI that ships its own libraries links against them
   ([#152]).
+- Under `mpirun`, each line that an MPI executable writes to stderr reaches the
+  log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
+  output ([#163]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -788,3 +799,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
+[#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164

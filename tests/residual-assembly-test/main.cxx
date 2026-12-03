@@ -305,6 +305,51 @@ static void test_damping() {
     delete m;
 }
 
+// A node on one oblique n boundary that holds its normal: the reaction along the normal goes
+// before componentwise damping, so the force along the wall is damped by its own size alone.
+static void test_oblique_wall_damping() {
+    std::printf("[damping on an oblique wall]\n");
+    Fixture* m = new Fixture();
+    m->var.nnode = 1;
+    m->var.time = 0;
+    m->var.bcflag = new uint_vec(1, BOUNDN0);
+    m->var.bnormals = new array_t(nbdrytypes);
+    m->var.vel = &m->vel;
+    m->vel.resize(1);
+    m->force.resize(1);
+    m->param.bc.vbc_n0 = 1;
+    convert_bc_codes(m->param);
+    m->param.control.damping_option = 1;
+    m->param.control.damping_factor = 0.5;
+
+    // Unit normal and tangent in the x-z plane; the node moves along the tangent.
+    double n[NDIMS] = {}, tangent[NDIMS] = {};
+    n[0] = 0.6;
+    n[NDIMS-1] = 0.8;
+    tangent[0] = 0.8;
+    tangent[NDIMS-1] = -0.6;
+    for (int d=0; d<NDIMS; ++d) {
+        (*m->var.bnormals)[iboundn0][d] = n[d];
+        m->vel[0][d] = tangent[d];
+    }
+    for (double along_wall : {0., 2.}) {
+        for (int d=0; d<NDIMS; ++d) m->force[0][d] = 10 * n[d] + along_wall * tangent[d];
+        remove_slant_wall_normal_force(m->param, m->var, m->force);
+        apply_damping(m->param, m->var, m->force);
+        #pragma acc wait
+        double projected = 0, normal = 0;
+        for (int d=0; d<NDIMS; ++d) {
+            projected += m->force[0][d] * tangent[d];
+            normal += m->force[0][d] * n[d];
+        }
+        check("force along an oblique wall after damping", projected, 0.5 * along_wall);
+        check("normal force on an oblique wall after damping", normal, 0.0);
+    }
+    delete m->var.bnormals;
+    delete m->var.bcflag;
+    delete m;
+}
+
 #ifdef THREED
 static void test_corner_damping() {
     std::printf("[damping at intersecting walls]\n");
@@ -1912,6 +1957,7 @@ int main(int argc, char** argv) {
     test_cancellation();
     test_traction();
     test_damping();
+    test_oblique_wall_damping();
 #ifdef THREED
     test_corner_damping();
 #endif

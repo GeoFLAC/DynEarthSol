@@ -1330,7 +1330,8 @@ uint walls_moving_nodes(const Param &param, const Variables &var)
 }
 
 // At a node with a held oblique or radial normal, remove the reaction in every held direction
-// together. Componentwise damping would otherwise turn it into a force along the free edge.
+// together. Componentwise damping (control.damping_option 1, 3 and 4) would otherwise turn part of
+// it into a force along the directions left free.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
     const int option = param.control.damping_option;
