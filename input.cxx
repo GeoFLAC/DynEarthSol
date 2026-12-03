@@ -208,7 +208,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Set <= 0 to disable the cap (Triangle default: unlimited).")
         // for 3D only
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
-         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), finite, for 3D only.")
+         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), 3D only. "
+         "Must be finite. With mesh.max_ratio > 0, the angle must be in [0, 45).")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
          "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. A finite nonpositive "
          "value turns the bound off. A positive value must be finite and at least 1.2.")
@@ -1526,8 +1527,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     // the refinement need not end. 0 or less leaves the quality switch off.
     if (!std::isfinite(p.mesh.max_ratio) || (p.mesh.max_ratio > 0 && p.mesh.max_ratio < 1.2))
         die(EXIT_CONFIG_VALUE, "mesh.max_ratio must be finite and either nonpositive (off) or >= 1.2.");
-    if (!std::isfinite(p.mesh.min_tet_angle))
-        die(EXIT_CONFIG_VALUE, "mesh.min_tet_angle must be finite.");
+    // The TetGen quality request sets the maximum to 180 - 3*min_tet_angle.
+    const double min_tet_angle = p.mesh.min_tet_angle;
+    if (!std::isfinite(min_tet_angle) ||
+        (p.mesh.max_ratio > 0 && (min_tet_angle < 0 || min_tet_angle >= 45)))
+        die(EXIT_CONFIG_VALUE, "mesh.min_tet_angle must be finite and must be in [0, 45) when mesh.max_ratio > 0.");
 #else
     // Triangle's refinement ends in practice for angle bounds up to 34 degrees. 0 or less leaves
     // the quality switch off.

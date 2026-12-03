@@ -323,7 +323,7 @@ def main() -> int:
         exe3d = args.exe3d.resolve()
         base3d = (HERE.parent / "3d-evp-regular.cfg").read_text()
         for key, values in (("max_ratio", ("nan", "inf", "-inf", "0.5")),
-                            ("min_tet_angle", ("nan", "inf", "-inf"))):
+                            ("min_tet_angle", ("nan", "inf", "-inf", "-1", "45", "46", "90"))):
             for value in values:
                 with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
                     result = run(exe3d, mesh_options(**{key: value})(base3d), Path(tmp))
