@@ -334,7 +334,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   stresses spread over about 1e-3 to 1e-1 of their mean, no longer stores a
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
-  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160]).
+  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,
@@ -719,4 +719,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
