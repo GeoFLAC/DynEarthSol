@@ -197,8 +197,8 @@ static void declare_parameters(opt::Registry &cfg,
          "length, hmax = largest_size^(1/NDIMS) * resolution")
         // for 2D only
         ("mesh.min_angle", opt::value<double>(&p.mesh.min_angle)->default_value(32.),
-         "Min. angle of the initial mesh's triangles (in degrees), for 2D only. At most 34: above "
-         "it Triangle's refinement need not end. 0 turns the bound off.")
+         "Min. angle of the initial mesh's triangles (in degrees), for 2D only. Finite and at most 34: "
+         "above it Triangle's refinement need not end. A nonpositive value turns the bound off.")
         ("mesh.max_steiner_factor", opt::value<double>(&p.mesh.max_steiner_factor)->default_value(30.),
          "Cap on the number of Steiner points Triangle may insert while meshing the initial mesh, "
          "expressed as a multiple of the number of input nodes (2D only). This bounds the "
@@ -210,8 +210,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
          "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), for 3D only")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
-         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. 0 turns the "
-         "bound off; otherwise at least 1.2: nearer 1 TetGen's refinement need not end.")
+         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. A finite nonpositive "
+         "value turns the bound off. A positive value must be finite and at least 1.2.")
 
         // for meshing_option = 2 only
         /* read the value as string, then parse as two numbers later */
@@ -1523,13 +1523,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #ifdef THREED
     // TetGen's radius-edge bound: no tetrahedron is below sqrt(6)/4 ~ 0.61, and as the bound nears 1
     // the refinement need not end. 0 or less leaves the quality switch off.
-    if (!(p.mesh.max_ratio <= 0 || (p.mesh.max_ratio >= 1.2 && std::isfinite(p.mesh.max_ratio))))
-        die(EXIT_CONFIG_VALUE, "mesh.max_ratio must be 0 (off) or a finite value >= 1.2.");
+    if (!std::isfinite(p.mesh.max_ratio) || (p.mesh.max_ratio > 0 && p.mesh.max_ratio < 1.2))
+        die(EXIT_CONFIG_VALUE, "mesh.max_ratio must be finite and either nonpositive (off) or >= 1.2.");
 #else
     // Triangle's refinement ends in practice for angle bounds up to 34 degrees. 0 or less leaves
     // the quality switch off.
-    if (!(p.mesh.min_angle <= 34))
-        die(EXIT_CONFIG_VALUE, "mesh.min_angle must be at most 34 degrees (0 turns it off).");
+    if (!std::isfinite(p.mesh.min_angle) || p.mesh.min_angle > 34)
+        die(EXIT_CONFIG_VALUE, "mesh.min_angle must be finite and at most 34 degrees.");
 #endif
 
     if (!(p.mesh.mmg_hausd_factor > 0 && std::isfinite(p.mesh.mmg_hausd_factor)))

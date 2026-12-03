@@ -193,7 +193,7 @@ BAD_MESH_VALUES = [
     ("smallest_size", ["-0.01", "nan", "inf"], "mesh.smallest_size must be finite and nonnegative"),
     ("largest_size", ["0", "nan", "inf"], "mesh.largest_size must be finite and positive"),
     ("min_quality", ["-0.1", "1.5", "nan"], "mesh.min_quality must be between 0 and 1"),
-    ("min_angle", ["60", "nan", "inf"], "mesh.min_angle must be at most 34"),
+    ("min_angle", ["60", "nan", "inf", "-inf"], "mesh.min_angle must be finite and at most 34"),
     ("mmg_hausd_factor", ["0", "-0.01", "nan", "inf"], "mesh.mmg_hausd_factor must be finite and positive"),
     ("mmg_init_coarsening_factor", ["1e-100", "nan", "inf"],
      "mesh.mmg_init_coarsening_factor must be finite and >= 1"),
@@ -293,7 +293,9 @@ def run(exe: Path, cfg_text: str, workdir: Path, filename: str = "case.cfg"):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", type=Path, default=REPO_ROOT / "dynearthsol2d")
-    exe = parser.parse_args().exe.resolve()
+    parser.add_argument("--exe3d", type=Path, help="Optional 3D solver for TetGen input checks")
+    args = parser.parse_args()
+    exe = args.exe.resolve()
     if not exe.is_file():
         raise FileNotFoundError(f"executable not found: {exe}")
     base = BASE_CFG.read_text()
@@ -311,6 +313,20 @@ def main() -> int:
             tail = result.stdout.strip().splitlines()[-4:]
             check(f"rejects: {name}", result.returncode == code and text in result.stdout,
                   f"want exit {code} and {text!r}, got exit {result.returncode}: {tail}")
+
+    tested_3d = 0
+    if args.exe3d:
+        exe3d = args.exe3d.resolve()
+        base3d = (HERE.parent / "3d-evp-regular.cfg").read_text()
+        for value in ("nan", "inf", "-inf", "0.5"):
+            with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
+                result = run(exe3d, mesh_options(max_ratio=value)(base3d), Path(tmp))
+                check(f"rejects: mesh.max_ratio = {value} (3D)",
+                      result.returncode == EXIT_CONFIG_VALUE and
+                      "mesh.max_ratio must be finite" in result.stdout,
+                      f"want a max_ratio error (exit {EXIT_CONFIG_VALUE}), got "
+                      f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
+                tested_3d += 1
 
     for name, edit, text in PREM_REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
@@ -346,7 +362,7 @@ def main() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED)} cases behave as required")
+    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED) + tested_3d} cases behave as required")
     return 0
 
 
