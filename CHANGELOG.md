@@ -127,14 +127,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   slip of one rectangular patch (a segment in 2D) set by `source.patch_*` into
   the band of elements within `source.band_halfwidth` of it, as an eigenstrain
   ramped over `source.slip_duration_in_yr`. The band's moment is exact on any
-  mesh, and the log reports it. Off by default.
+  mesh, and the log reports it. Off by default ([#172]).
 - `source.slip_option = 2` builds the patch from an earthquake's moment
   magnitude, hypocenter and mechanism, sized by Wells and Coppersmith (1994);
   `source.slip_option = 3` reads a table of patches, which
   `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
   `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
   half-space solution: within 2% at a 1 km mesh. CPU and GPU MPI builds
-  support all prescribed-slip options.
+  support all prescribed-slip options ([#172]).
 
 ### Changed
 
@@ -337,20 +337,20 @@ For a release, the full auto-generated list of merged pull requests is in its
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
 - Prescribed slip computes each increment from the actual step endpoints so
-  a pulse at a floating-point step boundary is applied once.
+  a pulse at a floating-point step boundary is applied once ([#172]).
 - Prescribed slip compares elapsed time with the ramp duration to preserve
-  partial increments when the absolute end time rounds down.
-- Reject nonfinite eigenstrain when resuming an active prescribed-slip ramp.
+  partial increments when the absolute end time rounds down ([#172]).
+- Reject nonfinite eigenstrain when resuming an active prescribed-slip ramp ([#172]).
 - Normalize representable prescribed-slip eigenstrain components when the area
-  to band volume ratio exceeds the floating-point range.
+  to band volume ratio exceeds the floating-point range ([#172]).
 - MPI sends only the eigenstrain field when building a prescribed-slip band.
-  Each rank releases its copy when the source ends.
+  Each rank releases its copy when the source ends ([#172]).
 - A restart during an active prescribed-slip ramp rejects changed source values
-  when the checkpoint contains the original inputs.
+  when the checkpoint contains the original inputs ([#172]).
 - Prescribed slip rejects nonfinite source parameters and subfault rows that do
-  not contain exactly nine finite values.
+  not contain exactly nine finite values ([#172]).
 - Prescribed slip checks that patch area, potency, moment and eigenstrain are
-  representable before applying them to the stress update.
+  representable before applying them to the stress update ([#172]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -769,3 +769,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
+[#172]: https://github.com/GeoFLAC/DynEarthSol/pull/172
