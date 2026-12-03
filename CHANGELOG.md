@@ -12,7 +12,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- In 3D, stress and strain rotated against the material spin: the co-rotational
+  (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
+  a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
+  run with elasticity change wherever the velocity field has vorticity ([#173]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -175,3 +180,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#91]: https://github.com/GeoFLAC/DynEarthSol/pull/91
 [#92]: https://github.com/GeoFLAC/DynEarthSol/pull/92
 [#93]: https://github.com/GeoFLAC/DynEarthSol/pull/93
+[#173]: https://github.com/GeoFLAC/DynEarthSol/pull/173
