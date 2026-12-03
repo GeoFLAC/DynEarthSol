@@ -53,21 +53,40 @@ static void declare_parameters(opt::Registry &cfg,
          "[build] then [runtime]. On by default: it is the start-of-run report every\n"
          "run printed before this option. The .manifest is written regardless.")
 
-        ("sim.checkpoint_frame_interval", opt::value<int>(&p.sim.checkpoint_frame_interval)->default_value(10),
-         "How frequent to write checkpoint file (used for restarting simulation)?")
         ("sim.restarting_from_modelname", opt::value<std::string>(&p.sim.restarting_from_modelname),
-         "Prefix for the checkpoint and save files for restarting.")
+         "Prefix of the frame files to restart from.")
         ("sim.restarting_from_frame", opt::value<int>(&p.sim.restarting_from_frame),
-         "Which output frame to read for restarting?")
+         "Which frame to restart from? Every frame holds the checkpoint data a restart needs.")
         ("sim.is_restarting", opt::value<bool>(&p.sim.is_restarting)->default_value(false),
-         "Restarting from previous checkpoint file?")
+         "Restart from a frame?")
 
-        ("sim.has_initial_checkpoint", opt::value<bool>(&p.sim.has_initial_checkpoint)->default_value(true),
-         "Output checkpoint file at 0th step?")
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
-         "Output marker coordinate and material?")
+         "Output the markers in every frame? With no, no frame holds them, so the run cannot "
+         "restart.")
+        ("sim.has_separate_marker_file", opt::value<bool>(&p.sim.has_separate_marker_file)->default_value(false),
+         "Write the markers of a frame into their own file, modelname.marker.NNNNNN.vtkhdf, beside the mesh in "
+         "modelname.save.NNNNNN.vtkhdf? With no, the frame holds them. A restart reads the markers from the "
+         "frame that holds them or from its marker file, whatever this switch is.")
+        ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
+         "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
+         "2vtk.py -u can add them later.")
+        ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
+         "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
+         "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
+         "2vtk.py calculates without -p or -melt.\n"
+         "initial-position: horizon (each node's initial depth coordinate), location_x and, in 3D, location_y.\n"
+         "invariants: strain I and II, stress I and II, strain-rate II log10, and effective viscosity "
+         "(stress II / strain-rate II, twice the viscosity of a viscous element). Stress and strain rate are "
+         "the averaged ones in a frame that holds them.\n"
+         "tensor-components: each component of strain-rate, strain and stress as a scalar field (\"stress XX\", ...).\n"
+         "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
+         "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
+         "melting: \"melting\", 2vtk.py's estimate of each element's temperature above a linear mantle-rock "
+         "solidus, in K: T - 273 + 3e-4 K/m * depth - (1120 + 680/7e9 K/Pa * pressure), with depth below the "
+         "local surface and pressure = depth * 9.8 m/s^2 * 2900 kg/m^3, as in 2vtk.py. Materials 0 and 1 "
+         "only; -1000 in the others.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
-         "Output immediately before and after remeshing?")
+         "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
          "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, and stress.\n"
          "no: output instantaneous fields. The velocity and strain-rate might oscillate temporally.\n"
@@ -1368,6 +1387,31 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     std::cout << "Checking consistency of input parameters...\n";
 
+    {
+        const std::pair<const char*, DerivedField> groups[] = {
+            {"initial-position", derived_initial_position},
+            {"invariants", derived_invariants},
+            {"tensor-components", derived_tensor_components},
+            {"principal-stress", derived_principal_stress},
+            {"heat-flux", derived_heat_flux},
+            {"melting", derived_melting}};
+        p.sim.derived_fields = 0;
+        for (const std::string& name : vm.tokens("sim.derived_fields")) {
+            unsigned bit = 0;
+            std::string names;
+            for (const auto& group : groups) {
+                if (name == group.first) bit = group.second;
+                names += std::string(" ") + group.first;
+            }
+            if (bit == 0)
+                die_error(EXIT_CONFIG_VALUE, "sim.derived_fields lists '", name, "'. The names are:", names);
+            p.sim.derived_fields |= bit;
+        }
+        // The list is checked also with the switch off, so a wrong name fails before the run
+        // that turns the switch on.
+        if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
+    }
+
     //
     // stopping condition and output interval are based on either model time or step
     //
@@ -1416,9 +1460,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.quality_check_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "mesh.quality_check_step_interval must be positive.");
     }
-    if (p.sim.checkpoint_frame_interval < 1) {
-        die(EXIT_CONFIG_VALUE, "sim.checkpoint_frame_interval must be positive.");
-    }
+    // A restart reads the markers from a frame, so a run without them cannot restart.
+    if (! p.sim.has_marker_output)
+        std::cerr << "Warning: sim.has_marker_output = no: no frame holds the markers, so the run "
+                     "cannot restart from any of its frames.\n";
 
     if (p.sim.is_outputting_averaged_fields == true)
         if (vm.count("sim.output_step_interval") &&

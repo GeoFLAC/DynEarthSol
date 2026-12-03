@@ -32,8 +32,7 @@ def check_continuation(exe, out, cfg):
                for a, b in zip(rows, rows[1:])), 'No before/after remesh frames'
     def exists(path):
         return checkpoint_file(path) is not None
-    checkpoint = next(r['frame'] for r in rows if r['steps']==1 and
-                      exists(fresh/f"reset.chkpt.{r['frame']:06d}"))
+    checkpoint = next(r['frame'] for r in rows if r['steps']==1)
     cfg['sim'].update(modelname='continued',is_restarting='true',
         restarting_from_modelname=str(fresh/'reset'),restarting_from_frame=str(checkpoint))
     resumed = out/'resumed'; run_des(exe, resumed, 'input', cfg, timeout=90)
@@ -41,11 +40,9 @@ def check_continuation(exe, out, cfg):
     for row in scan_frames(child.modelname):
         frame=row['frame']
         assert any(r['frame']==frame and r['time']==row['time'] and r['steps']==row['steps'] for r in rows)
-        for kind in ('save','chkpt'):
+        for kind in ('save',):
             original=fresh/f'reset.{kind}.{frame:06d}'
             current=resumed/f'continued.{kind}.{frame:06d}'
-            if kind == 'chkpt' and frame == checkpoint:
-                continue  # Restart opens the seed but writes no duplicate checkpoint.
             assert exists(original)==exists(current),(kind,frame)
             if not exists(original): continue
             a=fields(original)

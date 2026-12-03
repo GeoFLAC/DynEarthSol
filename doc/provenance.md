@@ -112,7 +112,7 @@ plain `cp` or `touch` moves the mtime, so `exe_mtime` dates the file, not the bu
 
 ## Each frame
 
-Every frame and checkpoint names its own origin:
+Every frame names its own origin:
 
 ```bash
 h5dump -A -g /provenance <model>.save.000000.vtkhdf

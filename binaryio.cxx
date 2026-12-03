@@ -86,8 +86,8 @@ void rename_to_old_backup(const char *filename) {
 
 
 HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
-                       const bool is_chkpt, const bool rename_if_exists)
-    : compression_level(hdf5_compression_level), is_checkpoint(is_chkpt)
+                       const bool rename_if_exists)
+    : compression_level(hdf5_compression_level)
 {
     if (rename_if_exists) rename_to_old_backup(filename);
 
@@ -222,64 +222,65 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
     if (base == "grid") {
         gid = create_group_with_order("/VTKHDF/"+base+"/FieldData");
         H5Gclose(gid);
+        field_block = base;
 
         kind = "grid";
+        has_grid = true;
         link_idx = 0;
         cell_type = NDIMS == 3 ? 10 : 5; // VTK_TETRA=10, VTK_TRIANGLE=5
         nnode_cell = NODES_PER_ELEM;
 
         nnode = var.nnode;
         nelem = var.nelem;
+        // the lengths of the checkpoint arrays that are per segment and per top element
+        nseg = var.segment->size();
+        etop = var.surfinfo.etop;
 
-        if (!is_checkpoint) {
-            write_nodal_vec_array(*var.coord, "Points", nnode);
+        write_nodal_vec_array(*var.coord, "Points", nnode);
 
-            int_vec buffer;
-            var.connectivity->pack_to(buffer);
-            int* conn_ptr = buffer.data();
-            int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
-            write_array(int_tmp, "Connectivity",  nelem*nnode_cell);
-        } else {
-            nseg = var.segment->size();
-            etop = var.surfinfo.etop;
-        }
+        int_vec buffer;
+        var.connectivity->pack_to(buffer);
+        int* conn_ptr = buffer.data();
+        int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
+        write_array(int_tmp, "Connectivity",  nelem*nnode_cell);
     } else {
         kind = "marker";
-        // The blocks are numbered in file order, after the grid block.
-        link_idx = 1 + nmarker_blocks;
+        // The blocks are numbered in file order: after the grid block, or from 0 in a file of
+        // markers only, which keeps the field data in its first block.
+        link_idx = (has_grid ? 1 : 0) + nmarker_blocks;
+        if (!has_grid && nmarker_blocks == 0) {
+            gid = create_group_with_order("/VTKHDF/"+base+"/FieldData");
+            H5Gclose(gid);
+            field_block = base;
+        }
         ++nmarker_blocks;
         cell_type = 1; // VTK_VERTEX=1
         nnode_cell = 1;
 
         nnode = ms->get_nmarkers();
         nelem = nnode;
+        nseg = 0;
+        etop = 0;
 
-        if (!is_checkpoint) {
-            array_t mcoord(nnode);
-            ms->calculate_marker_coord(var, mcoord); // coordinate of markers
-            write_nodal_vec_array(mcoord, "Points", nnode);
+        array_t mcoord(nnode);
+        ms->calculate_marker_coord(var, mcoord); // coordinate of markers
+        write_nodal_vec_array(mcoord, "Points", nnode);
 
-            int_vec int_tmp(nelem);
-            for (int i=0; i<nelem; i++) int_tmp[i] = i;
-            write_array(int_tmp, "Connectivity",  nelem);
-        } else {
-            nseg = 0;
-            etop = 0;
-        }
+        int_vec int_tmp(nelem);
+        for (int i=0; i<nelem; i++) int_tmp[i] = i;
+        write_array(int_tmp, "Connectivity",  nelem);
     }
 
-    if (!is_checkpoint) {
-        int_vec offset(nelem+1);
-        for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
-        write_array(offset, "Offsets",  nelem+1);
+    int_vec offset(nelem+1);
+    for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
+    write_array(offset, "Offsets",  nelem+1);
 
-        uchar_vec types(nelem, cell_type);
-        write_array(types, "Types",  nelem);
+    uchar_vec types(nelem, cell_type);
+    write_array(types, "Types",  nelem);
 
-        write_scalar(nnode, "NumberOfPoints");
-        write_scalar(nelem, "NumberOfCells");
-        write_scalar(nelem * nnode_cell, "NumberOfConnectivityIds");
-    }
+    write_scalar(nnode, "NumberOfPoints");
+    write_scalar(nelem, "NumberOfCells");
+    write_scalar(nelem * nnode_cell, "NumberOfConnectivityIds");
     write_attribute(link_idx, "Index", gid_block);
     H5Gclose(gid_block);
     has_metadata = true;
@@ -297,7 +298,7 @@ template<> struct H5Native<std::string>    { static hid_t id() { return H5T_C_S1
 template<typename T>
 void HDF5Output::write_fieldData(const T& A, const std::string& name)
 {
-    std::string full_name = "/VTKHDF/" + block_base + "/FieldData/" + name;
+    std::string full_name = "/VTKHDF/" + field_block + "/FieldData/" + name;
     hid_t dtype_id = H5Native<T>::id();
 
     hsize_t one = 1;
@@ -411,7 +412,7 @@ void HDF5Output::write_scalar(const T &A, const std::string& name)
         
         if (is_field) {
             create_virtual_dataset(full_name, vis_name, space_id, dtype_id); // Create at root for restart/legacy
-            std::string field_name = "/VTKHDF/grid/FieldData/" + vis_name;
+            std::string field_name = "/VTKHDF/" + field_block + "/FieldData/" + vis_name;
             create_virtual_dataset(full_name, field_name, space_id, dtype_id); // Create in FieldData for ParaView
         }
     }
@@ -424,23 +425,24 @@ void HDF5Output::write_scalar<int>(const int& A, const std::string& name);
 template
 void HDF5Output::write_scalar<double>(const double& A, const std::string& name);
 
+// The group of the current block for an array of this length: per node, per element, or
+// the block itself for the per-segment and per-top-element checkpoint arrays.
+std::string HDF5Output::data_group(hsize_t len, const char *name) const
+{
+    if (!has_metadata) return "";
+    if (len == hsize_t(nnode)) return "PointData/";
+    if (len == hsize_t(nelem)) return "CellData/";
+    // 0: an averaged field of a frame with no averaging window yet
+    if (len == hsize_t(nseg) || len == hsize_t(etop) || len == 0) return "";
+    printf("name = %s\n", name);
+    die(EXIT_INTERNAL_ASSERT);
+}
+
 // 1D array
 template<typename T>
 void HDF5Output::write_array(const std::vector<T> &A, const char *name, hsize_t len)
 {
-    std::string mid;
-    if (has_metadata) {
-        if (len == nnode) {
-            mid = "PointData/";
-        } else if (len == nelem) {
-            mid = "CellData/";
-        } else if (len == nseg || len == etop) {
-        } else {
-            printf("name = %s\n", name);
-            die(EXIT_INTERNAL_ASSERT);
-        }
-    }
-    std::string full_name = "/VTKHDF/" + block_base + "/" + mid + name;
+    std::string full_name = "/VTKHDF/" + block_base + "/" + data_group(len, name) + name;
 
     hid_t space_id = H5Screate_simple(1, &len, nullptr);
 
@@ -513,20 +515,7 @@ void HDF5Output::write_aux_array<double>(const double_vec& A, const char *name, 
 template<typename T, int N>
 void HDF5Output::write_array(const Array2D<T, N>& A, const char *name, hsize_t len, int dest_N)
 {
-    std::string mid;
-    if (has_metadata) {
-        if (len == nnode) {
-            mid = "PointData/";
-        } else if (len == nelem) {
-            mid = "CellData/";
-        } else if (len == nseg || len == etop) {
-        } else {
-            printf("name = %s\n", name);
-            die(EXIT_INTERNAL_ASSERT);
-        }
-    }
-
-    std::string full_name = "/VTKHDF/" + block_base + "/" + mid + name;
+    std::string full_name = "/VTKHDF/" + block_base + "/" + data_group(len, name) + name;
 
     hsize_t dims[2] = { len, (hsize_t)N };
     hid_t space_id = H5Screate_simple(2, dims, nullptr);

@@ -65,7 +65,6 @@ def main():
         if not poly.is_absolute():
             cfg['mesh']['poly_filename'] = str((source.resolve().parent / poly).resolve())
     cfg['sim'].update(modelname='fresh', max_steps=str(args.steps), output_step_interval='1',
-                      checkpoint_frame_interval='1', has_initial_checkpoint='yes',
                       has_output_during_remeshing='no',
                       is_restarting='no')
     for phase in ('fresh', 'restart'):
@@ -79,9 +78,8 @@ def main():
             subprocess.run([str(executable), phase + '.cfg'], cwd=output,
                            stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
         if phase == 'fresh':
-            initial = fields(output / 'fresh.chkpt.000000')
-            assert struct.unpack('i', initial['initial equilibrium done'])[0] == 1
             saved = fields(output / 'fresh.save.000000')
+            assert struct.unpack('i', saved['initial equilibrium done'])[0] == 1
             velocity = struct.unpack('d' * (len(saved['velocity']) // 8), saved['velocity'])
             if all(value == 0 for value in velocity):
                 rates = struct.unpack('d' * (len(saved['strain-rate']) // 8), saved['strain-rate'])
@@ -92,14 +90,13 @@ def main():
     b = fields(output / f'resumed.save.{args.restart_frame:06d}')
     differences = {'restored_velocity': [] if a['velocity'] == b['velocity'] else ['velocity']}
     for frame in range(args.restart_frame + 1, args.steps + 1):
-        for suffix in ('save', 'chkpt'):
-            a = fields(output / f'fresh.{suffix}.{frame:06d}')
-            b = fields(output / f'resumed.{suffix}.{frame:06d}')
-            assert a.keys() == b.keys()
-            # Runtime/provenance records differ between fresh and restarted
-            # processes. All physical state still requires byte equality.
-            differences[f'{suffix}.{frame}'] = [key for key in a
-                if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a[key] != b[key]]
+        a = fields(output / f'fresh.save.{frame:06d}')
+        b = fields(output / f'resumed.save.{frame:06d}')
+        assert a.keys() == b.keys()
+        # Runtime/provenance records differ between fresh and restarted
+        # processes. All physical state still requires byte equality.
+        differences[f'save.{frame}'] = [key for key in a
+            if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a[key] != b[key]]
     (output / 'comparison.json').write_text(json.dumps(differences, indent=2) + '\n')
     assert not any(differences.values()), differences
     if args.require_stationary:

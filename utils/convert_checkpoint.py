@@ -1,13 +1,15 @@
 #!/usr/bin/env python
-'''Convert a checkpoint into a .vtkhdf save/checkpoint pair that DES restarts from.
+'''Convert a checkpoint into a .vtkhdf checkpoint frame that DES restarts from.
 
 usage: python utils/convert_checkpoint.py MODEL FRAME -o DIR
 
 MODEL is the run's output path prefix, without an extension; FRAME is the frame of
 the checkpoint. The input is a des-binary pair (MODEL.save.NNNNNN and
-MODEL.chkpt.NNNNNN, without an extension) or a .vtkhdf pair. A checkpoint without
-init_elem_size_n, written by a build without MMG, also gets the records that the
-MMG remesher reads:
+MODEL.chkpt.NNNNNN, without an extension), a .vtkhdf pair, or a checkpoint frame
+(MODEL.save.NNNNNN.vtkhdf, with its MODEL.marker.NNNNNN.vtkhdf if the run wrote the
+markers apart). A pair becomes one frame that holds both files' records. A checkpoint
+without init_elem_size_n, written by a build without MMG, also gets the records that
+the MMG remesher reads:
   init_elem_size_n     the volume-weighted mean size of the elements around each
                        node, as initialize_elem_size_n() in remeshing.cxx computes
                        it at step 0, here on the checkpoint's mesh: the sizes that
@@ -17,7 +19,10 @@ MMG remesher reads:
                        in such a checkpoint;
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
-The pair and MODEL.info go to DIR, and DES restarts from them with
+A pair whose frame does not hold its step and mesh sizes (steps, nnode, nelem,
+nseg), as from a build that did not write them into the frames, gets them from
+the frame's row in MODEL.info: DES takes them from the frame.
+The frame and MODEL.info go to DIR, and DES restarts from them with
   restarting_from_modelname = DIR/<the last part of MODEL>
   restarting_from_frame = FRAME
 A des-binary save frame becomes a file of named arrays that only the restart reads;
@@ -32,7 +37,8 @@ import h5py
 import numpy as np
 
 HEADERLEN = 4096    # the ASCII header of a des-binary file
-REVISION = 4        # FILE_REVISION in binaryio.hpp: the layout that both formats share
+PAIR_REVISION = 4   # the layout of a .save/.chkpt pair, in both formats
+REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 
@@ -43,10 +49,10 @@ def die(msg):
 
 def layout(ndims):
     '''Each des-binary record: its C++ type and its column count (0: one value per row),
-    as the .vtkhdf writers give the record of the same name: Output::_write() and
-    Output::write_checkpoint() in output.cxx, MarkerSet::write_save_file() and
-    write_chkpt_file() in markerset.cxx. Only '<set> size' is des-binary's own (read_binary
-    splits it). A key that starts with '.' is a field of a marker set, '<set>.<field>'.'''
+    as the .vtkhdf writers of revision 4 gave the record of the same name: the frame and
+    checkpoint writers in output.cxx and the marker writers in markerset.cxx. Only
+    '<set> size' is des-binary's own (read_binary splits it). A key that starts with '.' is
+    a field of a marker set, '<set>.<field>'.'''
     npe, nstr = ndims + 1, ndims * (ndims + 1) // 2
     rec = {'connectivity': (I4, npe), 'segment': (I4, ndims), 'segflag': (I4, 1),
            'bcflag': (U4, 0), '.coord': (F8, ndims), '.eta': (F8, npe)}
@@ -84,9 +90,9 @@ def read_binary(path):
         data = f.read()
     lines = data[:HEADERLEN].split(b'\0')[0].decode().splitlines()
     words = dict(w.split('=') for w in lines[0].split()[2:])
-    if int(words['revision']) != REVISION:
+    if int(words['revision']) != PAIR_REVISION:
         die('%s has layout revision %s; this tool reads revision %d'
-            % (path, words['revision'], REVISION))
+            % (path, words['revision'], PAIR_REVISION))
     ndims = int(words['ndims'])
     entries = [(int(line.rsplit('\t', 1)[1]), line.rsplit('\t', 1)[0]) for line in lines[1:]]
     offsets = [off for off, _ in entries]
@@ -152,52 +158,113 @@ def element_size_records(coord, conn):
             'surface dh': np.zeros(nnode)}
 
 
+def add_element_sizes(path):
+    """Add the MMG element-size records to the frame at PATH if it has none; say which."""
+    with h5py.File(path, 'r+') as f:
+        if 'init_elem_size_n' in f:
+            return 'with MMG'
+        for name, a in element_size_records(f['coordinate'][()], f['connectivity'][()]).items():
+            f.create_dataset(name, data=a)
+    return 'without MMG, element-size records added'
+
+
+def add_frame_sizes(path, model, frame):
+    """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
+    PATH if it holds none of them; say which."""
+    names = ('steps', 'nnode', 'nelem', 'nseg')
+    with h5py.File(path, 'r+') as f:
+        held = [name in f for name in names]
+        if all(held):
+            return ''
+        assert not any(held), (path, held)
+        row = None
+        if os.path.isfile(model + '.info'):
+            # columns as Output::write_info() in output.cxx: frame, steps, time, dt,
+            # walltime, nnode, nelem, nseg
+            for line in open(model + '.info'):
+                cols = line.split()
+                if cols and int(cols[0]) == frame:
+                    row = cols
+        if row is None:
+            die('%s holds no step and mesh sizes, and %s.info is missing or has no row of '
+                'frame %d' % (path, model, frame))
+        for name, col in zip(names, (1, 5, 6, 7)):
+            f.create_dataset(name, data=np.array([int(row[col])], dtype=I4))
+    return ', step and mesh sizes added from %s.info' % model
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('model', help='output path prefix of the run, without an extension')
     p.add_argument('frame', type=int, help='frame of the checkpoint')
-    p.add_argument('-o', dest='outdir', required=True, help='directory for the converted pair')
+    p.add_argument('-o', dest='outdir', required=True, help='directory for the converted frame')
     args = p.parse_args()
 
     if os.path.abspath(args.outdir) == os.path.abspath(os.path.dirname(args.model) or '.'):
         die('-o must name another directory than the run\'s: the tool never writes in place')
     base = os.path.basename(args.model)
-    src = {k: '%s.%s.%06d' % (args.model, k, args.frame) for k in ('save', 'chkpt')}
+    src = {k: '%s.%s.%06d' % (args.model, k, args.frame) for k in ('save', 'chkpt', 'marker')}
     dst = {k: os.path.join(args.outdir, '%s.%s.%06d.vtkhdf' % (base, k, args.frame))
-           for k in ('save', 'chkpt')}
-    is_vtkhdf = os.path.isfile(src['chkpt'] + '.vtkhdf')
-    if not is_vtkhdf and not os.path.isfile(src['chkpt']):
-        die('neither %s.vtkhdf nor %s exists' % (src['chkpt'], src['chkpt']))
-    if is_vtkhdf:
+           for k in ('save', 'marker')}
+    save_revision = None
+    if os.path.isfile(src['save'] + '.vtkhdf'):
+        with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
+            save_revision = int(save.attrs['revision'])
+    # A frame of this revision decides: a .chkpt file beside it is of an earlier run under the
+    # same name, as a build of this revision writes none.
+    if save_revision == REVISION:
+        kind = 'checkpoint frame'
+        with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
+            if 'segment' not in save:
+                die('%s.vtkhdf is not a checkpoint frame' % src['save'])
+    elif os.path.isfile(src['chkpt'] + '.vtkhdf'):
+        kind = '.vtkhdf pair'
+        if save_revision != PAIR_REVISION:
+            die('%s.vtkhdf beside %s.vtkhdf is missing or has layout revision %s; this tool reads '
+                'a pair of revision %d' % (src['save'], src['chkpt'], save_revision, PAIR_REVISION))
+        with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
+            if 'markerset.nmarkers' not in save:
+                die('%s.vtkhdf holds no markers (sim.has_marker_output = no), and the checkpoint '
+                    'of a pair holds only their ids: this checkpoint cannot restart' % src['save'])
         with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt:
             if 'init_elem_size_n' not in chkpt and 'side_prof_sizes' in chkpt:
                 die('%s.vtkhdf holds side-wall profiles (remeshing_option = 13) without MMG, '
                     'which this tool does not convert' % src['chkpt'])
+    elif os.path.isfile(src['chkpt']):
+        kind = 'des-binary pair'
+    elif save_revision is not None:
+        die('%s.vtkhdf has layout revision %d and no checkpoint file beside it; this tool reads '
+            'a pair or a frame of revision %d' % (src['save'], save_revision, REVISION))
+    else:
+        die('none of %s.vtkhdf, %s and %s.vtkhdf exists' % (src['chkpt'], src['chkpt'], src['save']))
     os.makedirs(args.outdir, exist_ok=True)
 
-    if is_vtkhdf:
-        for k in src:
-            shutil.copyfile(src[k] + '.vtkhdf', dst[k])
-        with h5py.File(dst['chkpt'], 'r+') as chkpt:
-            if 'init_elem_size_n' in chkpt:
-                print('%s: .vtkhdf from a build with MMG, copied unchanged' % src['chkpt'])
-            else:
-                with h5py.File(dst['save'], 'r') as save:
-                    extra = element_size_records(save['coordinate'][()], save['connectivity'][()])
-                for name, a in extra.items():
-                    chkpt.create_dataset(name, data=a)
-                print('%s: .vtkhdf without MMG, element-size records added' % src['chkpt'])
-    else:
-        ndims, save = read_binary(src['save'])
+    if kind == '.vtkhdf pair':
+        # The save file keeps its VTKHDF layout; the checkpoint's records join it at the root.
+        shutil.copyfile(src['save'] + '.vtkhdf', dst['save'])
+        with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt, h5py.File(dst['save'], 'r+') as save:
+            # int32: HDF5Input reads the attribute into an int with the file's type.
+            save.attrs['revision'] = np.int32(REVISION)
+            for name in chkpt:
+                if isinstance(chkpt[name], h5py.Dataset) and name not in save:
+                    save.create_dataset(name, data=chkpt[name][()])
+    elif kind == 'des-binary pair':
+        ndims, arrays = read_binary(src['save'])
         ndims_c, chkpt = read_binary(src['chkpt'])
         assert ndims_c == ndims, (ndims, ndims_c)
-        note = 'with MMG'
-        if 'init_elem_size_n' not in chkpt:
-            chkpt.update(element_size_records(save['coordinate'], save['connectivity']))
-            note = 'without MMG, element-size records added'
-        write_hdf5(dst['save'], ndims, save)
-        write_hdf5(dst['chkpt'], ndims, chkpt)
-        print('%s: des-binary %s, converted' % (src['chkpt'], note))
+        for name, a in chkpt.items():
+            arrays.setdefault(name, a)
+        # The checkpoint's marker count makes a frame without markers look complete.
+        if 'markerset.eta' not in arrays:
+            die('%s holds no markers (sim.has_marker_output = no), and the checkpoint of a pair '
+                'holds only their ids: this checkpoint cannot restart' % src['save'])
+        write_hdf5(dst['save'], ndims, arrays)
+    else:
+        shutil.copyfile(src['save'] + '.vtkhdf', dst['save'])
+        if os.path.isfile(src['marker'] + '.vtkhdf'):
+            shutil.copyfile(src['marker'] + '.vtkhdf', dst['marker'])
+    sizes = add_frame_sizes(dst['save'], args.model, args.frame) if kind != 'checkpoint frame' else ''
+    print('%s: %s %s%s, converted' % (src['save'], kind, add_element_sizes(dst['save']), sizes))
 
     if os.path.isfile(args.model + '.info'):
         shutil.copyfile(args.model + '.info', os.path.join(args.outdir, base + '.info'))

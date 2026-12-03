@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # The reader of des-binary and .vtkhdf frames that 2vtk-legacy.py uses. Keep this file as it
-# is: new features go to Dynearthsol.py.
+# is: new features go to Dynearthsol.py. Only how it lists the frames and reads their step,
+# time and mesh sizes mirrors Dynearthsol.py, so that both readers agree.
 
 from __future__ import print_function, unicode_literals
 import sys, os
@@ -66,11 +67,9 @@ def _scan_frame_binary(fname):
         )
 
 
-def scan_frames(modelname):
-    '''Read the per-frame .info metadata (frame, steps, time, dt, walltime,
-    nnode, nelem, nseg) directly from <modelname>.save.NNNNNN[.vtkhdf] frame
-    files, sorted by frame number. dt/nseg are None for frames written
-    before they were added to the frame metadata.'''
+def frames_on_disk(modelname):
+    '''(frame, file name, is .vtkhdf) of each <modelname>.save.NNNNNN[.vtkhdf] file, by frame
+    number.'''
     import glob, re
     pat = re.compile(re.escape(os.path.basename(modelname))
                      + r'\.save\.(\d+)(\.vtkhdf)?$')
@@ -79,14 +78,39 @@ def scan_frames(modelname):
         m = pat.search(os.path.basename(fname))
         if m:
             found.append((int(m.group(1)), fname, bool(m.group(2))))
-    found.sort()
+    return sorted(found)
 
+
+def scan_frames(modelname):
+    '''Read the per-frame .info metadata (frame, steps, time, dt, walltime,
+    nnode, nelem, nseg) directly from <modelname>.save.NNNNNN[.vtkhdf] frame
+    files, sorted by frame number. dt/nseg are None for frames written
+    before they were added to the frame metadata.'''
     rows = []
-    for frame, fname, is_hdf5 in found:
+    for frame, fname, is_hdf5 in frames_on_disk(modelname):
         d = _scan_frame_hdf5(fname) if is_hdf5 else _scan_frame_binary(fname)
         d['frame'] = frame
         rows.append(d)
     return rows
+
+
+class _PerFrame:
+    """One value of each frame of des.frames, read from the frame when first asked for:
+    des.steps[i] is the step of frame des.frames[i]."""
+
+    def __init__(self, des, key):
+        self.des, self.key = des, key
+
+    def __len__(self):
+        return len(self.des.frames)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        return self.des.meta(self.des.frames[i])[self.key]
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
 
 
 class Dynearthsol:
@@ -102,32 +126,50 @@ class Dynearthsol:
 
 
     def read_info(self):
-        # The .info index is one small file, so it is read when present; the
-        # metadata embedded in every .save frame is scanned only without it.
+        # The frames are the rows of .info: the frames the run wrote, in order, also when a file
+        # is gone or a stale one of an earlier run is still there. Without .info, the frames on
+        # disk. Each frame's step, time and mesh sizes are read from the frame (meta()).
         info = self.modelname + '.info'
+        self._info_rows = {}
         if os.path.isfile(info):
-            tmp = np.fromfile(info, dtype=float, sep=' ')
-            tmp.shape = (-1, 8)
-            self.frames = list(tmp[:,0].astype(int))
-            self.steps = list(tmp[:,1].astype(int))
-            self.time = list(tmp[:,2].astype(float))
-            self.nnode_list = tmp[:,5].astype(int)
-            self.nelem_list = tmp[:,6].astype(int)
-            return
-        print('Warning: cannot open info file {0}; using metadata embedded in '
-              'the {1}.save.* frames.'.format(info, self.modelname), file=sys.stderr)
-        try:
-            rows = scan_frames(self.modelname)
-        except KeyError as e:
-            raise IOError('{0}; no {1} fallback found'.format(e, info))
-        if not rows:
-            raise IOError('neither {0}.save.* frame files nor {0}.info '
-                          'found'.format(self.modelname))
-        self.frames = [r['frame'] for r in rows]
-        self.steps = [r['steps'] for r in rows]
-        self.time = [r['time'] for r in rows]
-        self.nnode_list = np.array([r['nnode'] for r in rows], dtype=int)
-        self.nelem_list = np.array([r['nelem'] for r in rows], dtype=int)
+            with open(info) as f:
+                rows = [line.split() for line in f if line.strip()]
+            self.frames = [int(r[0]) for r in rows]
+            # columns as Output::write_info() in output.cxx
+            self._info_rows = {int(r[0]): dict(steps=int(r[1]), time=float(r[2]), dt=float(r[3]),
+                                               walltime=float(r[4]), nnode=int(r[5]),
+                                               nelem=int(r[6]), nseg=int(r[7])) for r in rows}
+        else:
+            print('Warning: cannot open info file {0}; the frames are the {1}.save.* frames '
+                  'on disk.'.format(info, self.modelname), file=sys.stderr)
+            self.frames = [frame for frame, _, _ in frames_on_disk(self.modelname)]
+            if not self.frames:
+                raise IOError('neither {0}.save.* frame files nor {0}.info '
+                              'found'.format(self.modelname))
+        self._meta = {}
+        self.steps = _PerFrame(self, 'steps')
+        self.time = _PerFrame(self, 'time')
+        self.nnode_list = _PerFrame(self, 'nnode')
+        self.nelem_list = _PerFrame(self, 'nelem')
+
+
+    def meta(self, frame):
+        '''The step, time (s), dt (s), walltime (s), nnode, nelem and nseg of a frame, as the
+        frame holds them. A frame written before the frames held them, or whose file is gone,
+        takes them from its row in .info.'''
+        if frame not in self._meta:
+            self.get_fn(frame)  # sets self.format
+            # The save frame: a checkpoint file holds none of these values.
+            fn = '{0}.save.{1:0=6}'.format(self.modelname, frame) + \
+                ('.vtkhdf' if self.format == 'hdf5' else '')
+            try:
+                self._meta[frame] = (_scan_frame_hdf5(fn) if self.format == 'hdf5'
+                                     else _scan_frame_binary(fn))
+            except (KeyError, OSError):
+                if frame not in self._info_rows:
+                    raise
+                self._meta[frame] = self._info_rows[frame]
+        return self._meta[frame]
 
 
     def get_fn(self, frame):

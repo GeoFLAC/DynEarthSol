@@ -43,12 +43,6 @@ def compare_outputs(reference, current, rtol, atol):
                 source.visititems(visit)
             assert a.keys() == b.keys(), filename
             pressure_scale = float(np.max(np.abs(a.get('pore pressure', np.array([]))), initial=0))
-            if '.chkpt.' in filename:
-                save = reference/filename.replace('.chkpt.', '.save.')
-                if save.is_file():
-                    with h5py.File(save) as saved:
-                        if 'pore pressure' in saved:
-                            pressure_scale = float(np.max(np.abs(saved['pore pressure'][()]), initial=0))
             for name, value in a.items():
                 other = b[name]
                 assert value.shape == other.shape and value.dtype == other.dtype, (filename, name)
