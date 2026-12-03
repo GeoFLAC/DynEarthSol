@@ -359,13 +359,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   changes the free-slip top after advection. A top that remains spherical
   keeps that shape through remeshing. Zero diffusivity uses the inactive
   surface path, including on restart.
-- Restarts keep the last surface speed for adaptive timestep selection after
-  remeshing.
 - Spherical GPU remeshing with option 13 finishes projecting the bottom
   reference coordinates before the host updates them from the adjoining mesh.
-- Active surface diffusion requires finite, nonnegative diffusivity and
-  applicable scaling ratios. Restarts ignore unused diffusion settings
-  when restoring the saved timestep.
+- Restarts ignore unused diffusion settings when restoring the saved timestep.
 - An n boundary that holds only its normal velocity no longer has its normal
   force damped with the rest: under `control.damping_option` 1, 3 and 4 the
   damping slowed the motion along a wall whose normal is not along an axis.
@@ -436,12 +432,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   they never read ([#138]).
 - Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
   a few bytes at every step that finds no basin ([#138]).
-- `ic.temperature_option = 90` uses each node's exact temperature row when
-  present, or a unique match within 1 mm. It stops with exit 12 and names
-  the row, node or element when temperatures are missing or ambiguous, a row is
-  incomplete, or connectivity indexes outside the node list. It stops with exit
-  20 when it cannot open a file. It skips blank lines even in CRLF files ([#138]).
-  In 2D, a clockwise input triangle now gives each corner its own temperature.
+- `ic.temperature_option = 90` stops with a message naming the node when a node of
+  `ic.Nodes_filename` has no temperature, or more than one, in `ic.Temp_filename`
+  (within 1 mm). It used to read past its list or shift the temperatures of every
+  later node. A connectivity file whose node numbers are not in `[0, number of nodes)`,
+  such as a 1-based one, is rejected the same way instead of overrunning the heap.
+  So is a row of the temperature or node file that is short of a value, which
+  used to give its node 0 K or the coordinate 0. Blank lines are skipped, including
+  lines of only spaces or tabs and the `\r` of a blank line in a CRLF file ([#138]).
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).

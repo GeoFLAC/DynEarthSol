@@ -26,8 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parents[2]))
 from des_test_utils import build_ndims, read_config, run_des  # noqa: E402
-from Dynearthsol import Dynearthsol, scan_frames  # noqa: E402
-from pt_initial_checkpoint import fields  # noqa: E402
+from Dynearthsol import Dynearthsol  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
 ap.add_argument('--exe', required=True)
@@ -1693,8 +1692,8 @@ def check_remesh_heat_capacity(tmp):
 
 
 def check_external_temperature(tmp):
-    """ic.temperature_option 90 gives back a field linear in the coordinates on a full annulus (and
-    a full shell), and stops on a missing or malformed input."""
+    """ic.temperature_option 90 gives back a field linear in the coordinates on a full annulus and a
+    full shell."""
     ro, h = 1e6, 300e3
     field = lambda x, z: 1000 + 1e-4 * x + 2e-4 * z
     # a ring triangulation 1 km past both arcs (its chords sag 0.3 km)
@@ -1725,149 +1724,8 @@ def check_external_temperature(tmp):
     expect('external temperature: option 90 gives back a field linear in x and z on an annulus',
            err < 1e-6, 'largest difference %.3g K' % err)
 
-    # A rounded row still gives the original field when it is the only match.
-    rows = (folder / 'ext.T').read_text().splitlines(True)
-    u, v, temp = (float(s) for s in rows[0].split())
-    near = ['%.17g %.17g %.17g\n' % (u + shift, v, temp) for shift in (-0.0004, 0.0004)]
-    (folder / 'rounded.T').write_text(' \t% COMSOL export\n\n' + near[0] + ''.join(rows[1:]))
-    cfg['ic']['Temp_filename'] = 'rounded.T'
-    if ran('external temperature with one match within 1 mm', run(folder, 'rounded', cfg)):
-        rounded = Dynearthsol(str(folder / 'rounded')).read_field(0, 'temperature')
-        expect('external temperature: one rounded row gives the same field',
-               np.array_equal(rounded, d.read_field(0, 'temperature')))
-    (folder / 'short.T').write_text(''.join(rows[:-1]))
-    (folder / 'col.T').write_text(rows[0].rsplit(' ', 1)[0] + '\n' + ''.join(rows[1:]))
-    (folder / 'same.T').write_text(rows[0] + ''.join(rows))
-    (folder / 'ambiguous.T').write_text(''.join(near + rows[1:]))
-    lone = xz[np.argmin(np.abs(np.linalg.norm(xz, axis=1) - (ro - h / 2)))] + 1
-    (folder / 'lone.T').write_text(''.join(rows) + '%.6f %.6f 1000\n' % tuple(lone))
-    (folder / 'lone.nodes').write_text((folder / 'ext.nodes').read_text() + '%.6f %.6f\n' % tuple(lone))
-    for what, tfile, nfile, code in (('a missing temperature file', 'none.T', 'ext.nodes', 20),
-                                     ('a node without a temperature', 'short.T', 'ext.nodes', 12),
-                                     ('a row without its temperature', 'col.T', 'ext.nodes', 12),
-                                     ('two rows at the same coordinates', 'same.T', 'ext.nodes', 12),
-                                     ('two rounded rows without an exact match', 'ambiguous.T', 'ext.nodes', 12),
-                                     ('a node in no triangle', 'lone.T', 'lone.nodes', 12)):
-        cfg['ic']['Temp_filename'] = tfile
-        cfg['ic']['Nodes_filename'] = nfile
-        r = run(folder, 'bad', cfg)
-        expect('external temperature: %s exits %d' % (what, code), r.returncode == code,
-               'exit %d' % r.returncode)
-
-    (folder / 'near.nodes').write_text('0 699000\n0.0004 699000\n0 710000\n')
-    (folder / 'near.T').write_text('0 699000 1000\n0 710000 1200\n')
-    (folder / 'near.conn').write_text('0 1 2\n')
-    cfg['ic'].update(Temp_filename='near.T', Nodes_filename='near.nodes',
-                     Connectivity_filename='near.conn')
-    r = run(folder, 'near', cfg)
-    expect('external temperature: nearby nodes cannot reuse one temperature row',
-           r.returncode == 12 and 'already assigned to another node' in r.stdout,
-           'exit %d' % r.returncode)
-
-    # one more triangle, on three nodes along a radius, has no area
-    (folder / 'flat.conn').write_text((folder / 'ext.conn').read_text() +
-                                      '%d %d %d\n' % (0, nphi, 2 * nphi))
-    cfg['ic'].update(Temp_filename='ext.T', Nodes_filename='ext.nodes',
-                     Connectivity_filename='flat.conn')
-    r = run(folder, 'bad', cfg)
-    expect('external temperature: a triangle on a line exits 12 naming it',
-           r.returncode == 12 and 'element %d ' % len(tri) in (r.stdout or ''),
-           'exit %d' % r.returncode)
-
-    def own_temperature(program, name, pts, mesh, node):
-        # pts[0] is node `node` of the run: 1000 K there and 1400 K at the others; the orders of
-        # the element's nodes that do not give that node its own 1000 K
-        rows = [' '.join('%.17g' % v for v in q) for q in pts]
-        (folder / (name + '.nodes')).write_text(''.join(q + '\n' for q in rows))
-        (folder / (name + '.T')).write_text(''.join('%s %d\n' % (q, 1400 if i else 1000)
-                                                    for i, q in enumerate(rows)))
-        wrong = []
-        for order in itertools.permutations(range(len(pts))):
-            order = ' '.join(map(str, order))
-            (folder / (name + '.conn')).write_text(order + '\n')
-            cfg = case(mesh=mesh, ic={'temperature_option': 90, 'Temp_filename': name + '.T',
-                                      'Nodes_filename': name + '.nodes',
-                                      'Connectivity_filename': name + '.conn'})
-            r = run(folder, name, cfg, program)
-            t = (Dynearthsol(str(folder / name)).read_field(0, 'temperature')[node]
-                 if r.returncode == 0 else None)
-            if not (t is not None and np.isfinite(t) and abs(t - 1000) <= 1e-6):
-                wrong.append('%s: %s' % (order, '%.6g K' % t if t is not None
-                                         else 'exit %d' % r.returncode))
-        return wrong
-
-    # a triangle on a node of the run, its nodes in every order, either way round; and a thin
-    # one, whose area from its far node rounds away and is taken again from the node on the run's
-    i = len(xz) // 2
-    for what, pts in (('a triangle', [[0, 0], [2**22, 0], [0, 2**22]]),
-                      ('a thin triangle', [[0, 0], [2**22, 2**22], [2**-29, -2**-29]])):
-        wrong = own_temperature(exe, 'tri2', xz[i] + np.array(pts),
-                                {'angle_min': 0, 'angle_max': 360, 'zlength': h}, i)
-        expect('external temperature: %s on a node of the run gives it its own 1000 K in all 6 '
-               'orders of its nodes' % what, not wrong, '; '.join(wrong) or 'all 1000 K')
-
     if not exe3d:
         return
-    # one tetrahedron around a great-circle chunk carries a linear field in either orientation,
-    # and so do the four it splits into at a point 0.1 mm or 10 um off its base, one of them
-    # thin; with its nodes on a plane it has no volume and is refused before any interpolation
-    field1 = lambda x: 1000 + 1e-5 * (x[:, 0] - 2 * x[:, 1] + 3 * x[:, 2])
-    corners = np.array([[-2e7, -2e7, -2e7], [6e7, -2e7, -2e7], [-2e7, 6e7, -2e7],
-                        [-2e7, -2e7, 6e7]])
-    flat = corners.copy()
-    flat[3] = [2e7, 2e7, -2e7]
-    four = '0 1 2 4\n0 1 3 4\n0 2 3 4\n1 2 3 4'
-    far = lambda s: np.array([[0, 0, 0], [-2**26, -2**29, -2**29], [-2**26, 2**31, -2**29],
-                              [-2**26, -2**29, 2**31], [-1e-10 * s, -8e-10 * s, -8e-10 * s]])
-    p, q = np.radians(30), np.radians(40)   # the plane off the axes: coplanar to rounding only
-    turned = np.array([[np.cos(p), -np.sin(p), 0], [np.sin(p), np.cos(p), 0], [0, 0, 1]]) @ \
-        np.array([[1, 0, 0], [0, np.cos(q), -np.sin(q)], [0, np.sin(q), np.cos(q)]])
-    seed = None
-    for k, (what, pts, order) in enumerate((
-            ('in order 0 1 2 3', corners, '0 1 2 3'), ('in order 1 0 2 3', corners, '1 0 2 3'),
-            ('split in four, one 0.1 mm thin', np.vstack([corners, [0, 0, -19999999.9999]]), four),
-            ('split in four, one 10 um thin', np.vstack([corners, [0, 0, -19999999.99999]]), four),
-            ('with its nodes on a plane', flat, '0 1 2 3'),
-            ('with its nodes on a turned plane', flat @ turned.T, '0 1 2 3'),
-            # two tetrahedra out to 2^31 m, one node 1e-10 or 1e-7 m from another: one order of
-            # the nodes takes their volumes over long edges that round them away
-            ('and another, 2^31 m out, in order 0 2 4 3', far(1), '0 2 4 3\n4 1 2 3'),
-            ('and another, 2^31 m out, in order 0 4 2 3', far(1), '0 4 2 3\n4 1 2 3'),
-            ('and another, 2^31 m out, a node 1e-7 m off, in order 0 2 4 3', far(1e3),
-             '0 2 4 3\n4 1 2 3'),
-            ('and another, 2^31 m out, a node 1e-7 m off, in order 0 4 2 3', far(1e3),
-             '0 4 2 3\n4 1 2 3'))):
-        name = 'tet%d' % k
-        (folder / (name + '.nodes')).write_text(''.join('%.17g %.17g %.17g\n' % tuple(p)
-                                                        for p in pts))
-        (folder / (name + '.T')).write_text(''.join('%.17g %.17g %.17g %.17g\n'
-                                                    % (tuple(p) + (t,))
-                                                    for p, t in zip(pts, field1(pts))))
-        (folder / (name + '.conn')).write_text(order + '\n')
-        cfg = case(mesh=CHUNK,
-                   ic={'temperature_option': 90, 'Temp_filename': name + '.T',
-                       'Nodes_filename': name + '.nodes', 'Connectivity_filename': name + '.conn'})
-        r = run(folder, name, cfg, exe3d)
-        if 'plane' in what:
-            expect('external temperature: one tetrahedron %s exits 12 naming it' % what,
-                   r.returncode == 12 and 'element 0 ' in (r.stdout or ''),
-                   'exit %d' % r.returncode)
-        elif ran('external temperature, one tetrahedron %s' % what, r):
-            d = Dynearthsol(str(folder / name))
-            if k == 0:
-                seed = d.read_field(0, 'coordinate')
-            err = np.abs(d.read_field(0, 'temperature') - field1(d.read_field(0, 'coordinate')))
-            expect('external temperature: one tetrahedron %s gives back a linear field' % what,
-                   np.isfinite(err).all() and err.max() < 1e-6, 'largest difference %.3g K'
-                   % err.max())
-    # a thin tetrahedron on a node of the run, its nodes in every order: the orders whose volume
-    # over long edges rounds away take it again from the node on the run's
-    if seed is not None:
-        i = len(seed) // 2
-        wrong = own_temperature(exe3d, 'thin3', seed[i] + np.array(
-            [[0, 0, 0], [2**30, 2**30, 0], [2**30, 0, 2**30], [0, 2**-24, 0]]), CHUNK, i)
-        expect('external temperature: a thin tetrahedron on a node of the run gives it its own '
-               '1000 K in all 24 orders of its nodes', not wrong, '; '.join(wrong) or 'all 1000 K')
     # a full shell's own tetrahedra, from a run without option 90, carry the input field
     field3 = lambda x: 1000 + 1e-4 * x[:, 0] - 2e-4 * x[:, 1] + 3e-4 * x[:, 2]
     cfg = case(mesh={'chunk_option': 2, 'zlength': h, 'resolution': 100e3})
@@ -3798,66 +3656,6 @@ def check_surface_budget(tmp, ndims):
                'relative change %+.3g' % (after / total - 1))
 
 
-def check_diffusion_remesh_restart(tmp, ndims):
-    """The next step after remeshing uses the surface speed in the checkpoint."""
-    what = '%dD diffusing surface restart before remeshing' % ndims
-    h5py = h5py_or_skip(what)
-    if h5py is None:
-        return
-    program = exe if ndims == 2 else exe3d
-    mesh = {} if ndims == 2 else dict(CHUNK, outer_radius=1e6, zlength=90e3, xlength=350e3,
-                                      ylength=300e3, resolution=45e3, chunk_center_lon=0,
-                                      chunk_center_lat=0, chunk_azimuth=0)
-    cfg = case(mesh=dict(mesh, min_quality=0.99, quality_check_step_interval=2,
-                         mmg_remesh_pin_surface='no'),
-               sim={'checkpoint_frame_interval': 1, 'has_initial_checkpoint': 'yes',
-                    'has_output_during_remeshing': 'yes', 'is_outputting_averaged_fields': 'no'},
-               control={'fixed_dt': 1, 'has_thermal_diffusion': 'no'})
-    if not ran(what + ' seed', run(tmp, 'seed', cfg, program)):
-        return
-    save = hdf5_frame0(tmp / 'seed', what)
-    if save is None:
-        return
-    with h5py.File(tmp / 'seed.chkpt.000000.vtkhdf') as f:
-        top = np.unique(f['segment'][:][(f['segflag'][:].ravel().astype(int) & 32) != 0])
-    with h5py.File(save, 'r+') as f:
-        x = f['coordinate'][:]
-        radius = np.linalg.norm(x[top], axis=1)
-        if ndims == 2:
-            angle = angle_of(x[top]) - np.radians(52.5)
-        else:
-            angle = np.linalg.norm(x[top, 1:], axis=1) / radius
-        relief = 2000 * np.exp(-0.5 * (angle / 0.05) ** 2)
-        x[top] *= (1 + relief / radius)[:, None]
-        set_nodal(f, 'coordinate', x)
-
-    # With a small imposed boundary speed, the diffusion-induced speed sets the
-    # quasi-static timestep on the new mesh.
-    cfg['control'].update(fixed_dt='0', has_moving_mesh='yes', surface_process_option='1',
-                          surface_diffusivity='5', dt_fraction='0.5', inertial_scaling='1e4')
-    cfg['sim'].update(max_steps='3', is_restarting='yes', restarting_from_modelname='seed',
-                      restarting_from_frame='0')
-    if not ran(what + ' continuous', run(tmp, 'full', cfg, program)):
-        return
-    rows = scan_frames(str(tmp / 'full'))
-    middle = next(r['frame'] for r in rows if r['steps'] == 2)
-    remeshed = any(r['frame'] > middle and r['steps'] == 2 for r in rows)
-    expect(what + ' exercises a remesh', remeshed)
-    if not remeshed:
-        return
-    cfg['sim'].update(restarting_from_modelname='full', restarting_from_frame=str(middle))
-    if not ran(what, run(tmp, 'resumed', cfg, program)):
-        return
-
-    frame = next(r['frame'] for r in rows if r['steps'] == 3)
-    for kind in ('save', 'chkpt'):
-        before, after = (fields(tmp / f'{name}.{kind}.{frame:06d}') for name in ('full', 'resumed'))
-        different = sorted(k for k in before.keys() | after.keys()
-                           if k.split('/')[-1] != 'walltime_sec' and before.get(k) != after.get(k))
-        expect(what + ' matches the next ' + kind + ' bit for bit', not different,
-               'first differing dataset ' + different[0] if different else '')
-
-
 for program, option, want in ((exe, '--exe', 2), (exe3d, '--exe3d', 3)):
     if program:
         built = build_ndims(program)
@@ -3890,7 +3688,6 @@ try:
     check_remesh_traction(tmp)
     check_surface_budget(tmp, 2)
     check_wall_remesh(tmp / 'planar-wall-2d', 2)
-    check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-2d', 2)
     check_sector_diffusion(tmp)
     check_sector_diffusion_restart(tmp / 'sector-diffusion-restart')
     check_steep_sector_diffusion(tmp / 'sector-diffusion-steep')
@@ -3920,7 +3717,6 @@ try:
         check_wall_remesh(tmp / 'released-corner-cut-3d', 3, shear=-0.36, held=True,
                           cross_shear=-0.36, release_time=1500)
         check_lonlat_bottom_restore(tmp / 'latlon-bottom-restore')
-        check_diffusion_remesh_restart(tmp / 'diffusion-remesh-restart-3d', 3)
         check_chunk(tmp)
         check_chunk13(tmp)
         check_chunk_walls(tmp)

@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "tests/functional"))
 from des_test_utils import read_config  # noqa: E402
 
 # Output fields the current executables write that a reference from an earlier commit may lack.
-ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel"}
+ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val"}
 
 
 def command_text(command):
