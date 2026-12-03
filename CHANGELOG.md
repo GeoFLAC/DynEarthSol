@@ -328,6 +328,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   MPI run does, instead of ending in an uncaught exception.
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
   no longer crashes or turns non-finite at the first remesh.
+- `control.surface_process_option` 1 and 102 stop at startup (exit 11) when
+  `control.surface_diffusivity` is negative or not finite, as are the 2D
+  ratios `surf_diff_ratio_terrig` and `surf_diff_ratio_marine`, or when the
+  diffusivity times the larger ratio overflows. Such a run finished with exit 0
+  and a growing or non-finite top.
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
