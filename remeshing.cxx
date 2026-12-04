@@ -31,6 +31,7 @@
 #include "markerset.hpp"
 #include "remeshing.hpp"
 #include "remesh-scratch.hpp"
+#include "rheology.hpp"
 
 #ifdef THREED
 #include "mmg/mmg3d/libmmg3d.h"
@@ -6020,6 +6021,436 @@ void restore_linear_momentum(Variables &var, const LinearMomentum &target, doubl
             for (int d = 0; d < NDIMS; ++d) (*var.vel)[n][d] += correction[d];
 }
 
+// 1 for each velocity component that the boundary conditions leave free, by node and direction.
+std::vector<char> free_velocity_components(const Param &param, const Variables &var)
+{
+    VelocityConstraints constraints(var.nnode);
+    build_velocity_constraints(param, var, constraints, true);
+    std::vector<char> free(std::size_t(var.nnode) * NDIMS);
+    for (int n = 0; n < var.nnode; ++n)
+        for (int d = 0; d < NDIMS; ++d)
+            free[std::size_t(n) * NDIMS + d] = constraints.projector[n][d*NDIMS+d] > .5;
+    return free;
+}
+
+std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var)
+{
+    for (int face = iboundn0; face <= iboundn3; ++face)
+        if (!var.bnodes[face]->empty() && var.vbc_types[face] != 3)
+            die(EXIT_CONFIG_VALUE, "Conservative stress remapping requires fully prescribed velocities on angled boundaries.");
+    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
+
+    auto acceleration = std::make_unique<array_t>(var.nnode, 0.);
+    const std::vector<char> free = free_velocity_components(param, var);
+    int_vec free_nodes, boundary_nodes;
+    for (int n = 0; n < var.nnode; ++n) {
+        bool all_free = true;
+        for (int d = 0; d < NDIMS; ++d) {
+            if (free[std::size_t(n) * NDIMS + d])
+                (*acceleration)[n][d] = (*var.force)[n][d] / (*var.mass)[n];
+            else
+                all_free = false;
+        }
+        (all_free ? free_nodes : boundary_nodes).push_back(n);
+    }
+    if (free_nodes.empty()) return acceleration;
+
+    // Reactions on prescribed components do not sample the bulk acceleration. Extend the
+    // nearest fully free node's value to each prescribed component so P1 transfer reproduces
+    // a constant acceleration on cells incident to the boundary.
+    array_t points(free_nodes.size());
+    for (std::size_t i = 0; i < free_nodes.size(); ++i)
+        for (int d = 0; d < NDIMS; ++d)
+            points[i][d] = (*var.coord)[free_nodes[i]][d];
+    PointCloud cloud(points);
+    NANOKDTree interior_tree(NDIMS, cloud);
+    for (int n : boundary_nodes) {
+        double position[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) position[d] = (*var.coord)[n][d];
+        std::uint32_t neighbor;
+        double distance2;
+        interior_tree.knnSearch(position, 1, &neighbor, &distance2);
+        for (int d = 0; d < NDIMS; ++d)
+            if (!free[std::size_t(n) * NDIMS + d])
+                (*acceleration)[n][d] = (*acceleration)[free_nodes[neighbor]][d];
+    }
+    return acceleration;
+}
+
+// Orthogonal projection onto the platen's shared vertical displacement.
+void project_platen_components(const int_vec &nodes, double_vec &v)
+{
+    double mean = 0.;
+    for (int n : nodes) mean += v[n*NDIMS + NDIMS - 1];
+    mean /= nodes.size();
+    for (int n : nodes) v[n*NDIMS + NDIMS - 1] = mean;
+}
+
+// Orthonormal nodal rigid motions compatible with the velocity constraints.
+std::vector<double_vec> free_rigid_motions(const Variables &var, const std::vector<char> &free,
+                                          const int_vec *platen)
+{
+    constexpr int count = NDIMS * (NDIMS + 1) / 2;
+    using Coefficients = std::array<double, count>;
+    const array_t &x = *var.coord;
+    const auto origin = x[0];
+    double length = 0.;
+    for (int n = 0; n < var.nnode; ++n)
+        for (int d = 0; d < NDIMS; ++d)
+            length = std::max(length, std::fabs(x[n][d] - origin[d]));
+
+    const auto row = [&](int n, int d) {
+        Coefficients values{};
+        values[d] = 1.;
+        int rotation = NDIMS;
+        for (int a = 0; a < NDIMS; ++a)
+            for (int b = a + 1; b < NDIMS; ++b, ++rotation) {
+                if (d == a) values[rotation] = -(x[n][b] - origin[b]) / length;
+                if (d == b) values[rotation] =  (x[n][a] - origin[a]) / length;
+            }
+        return values;
+    };
+    const auto orthogonalize = [](auto &v, const auto &basis) {
+        for (const auto &u : basis) {
+            const double component = std::inner_product(v.begin(), v.end(), u.begin(), 0.);
+            for (std::size_t i = 0; i < v.size(); ++i) v[i] -= component * u[i];
+        }
+    };
+    constexpr double rank_tolerance = 1e-12;
+    std::vector<Coefficients> constrained;
+    const auto constrain = [&](Coefficients v) {
+        orthogonalize(v, constrained);
+        orthogonalize(v, constrained);
+        const double norm = std::sqrt(std::inner_product(v.begin(), v.end(), v.begin(), 0.));
+        if (norm <= rank_tolerance) return;
+        for (double &value : v) value /= norm;
+        constrained.push_back(v);
+    };
+    for (int n = 0; n < var.nnode; ++n)
+        for (int d = 0; d < NDIMS; ++d) {
+            if (free[n*NDIMS+d]) continue;
+            constrain(row(n, d));
+            if (constrained.size() == count) return {};
+        }
+    if (platen) {
+        const Coefficients base = row(platen->front(), NDIMS - 1);
+        for (int n : *platen) {
+            Coefficients v = row(n, NDIMS - 1);
+            for (int k = 0; k < count; ++k) v[k] -= base[k];
+            constrain(v);
+            if (constrained.size() == count) return {};
+        }
+    }
+
+    std::vector<double_vec> modes;
+    for (int k = 0; k < count && modes.size() < count - constrained.size(); ++k) {
+        Coefficients coefficients{};
+        coefficients[k] = 1.;
+        orthogonalize(coefficients, constrained);
+        double_vec mode(free.size(), 0.);
+        for (int n = 0; n < var.nnode; ++n)
+            for (int d = 0; d < NDIMS; ++d)
+                if (free[n*NDIMS+d]) {
+                    const Coefficients values = row(n, d);
+                    mode[n*NDIMS+d] = std::inner_product(values.begin(), values.end(),
+                                                        coefficients.begin(), 0.);
+                }
+        if (platen) project_platen_components(*platen, mode);
+        orthogonalize(mode, modes);
+        orthogonalize(mode, modes);
+        const double norm = std::sqrt(std::inner_product(mode.begin(), mode.end(), mode.begin(), 0.));
+        if (norm <= rank_tolerance * std::sqrt(var.nnode)) continue;
+        for (double &value : mode) value /= norm;
+        modes.push_back(std::move(mode));
+    }
+    return modes;
+}
+
+// Find the smallest change from the overlap-weighted stress sigma0 in the
+// volume-weighted Frobenius norm. Match the force target on free velocity
+// components after removing the residual along allowed rigid motions.
+// For G = sym(grad), the dual trial stress is P(sigma0 + G lambda). P projects
+// plastic stress onto the Mohr-Coulomb and tension yield limits and is the
+// identity for other rheologies. Semismooth Newton drives the force residual
+// to zero. Commit the corrected stress only after convergence.
+void correct_remapped_stress(const Param &param, Variables &var, const array_t &acceleration)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
+
+    const int size = var.nnode * NDIMS;
+    using Gradients = double[NDIMS][NODES_PER_ELEM];
+    auto gradient = std::make_unique<Gradients[]>(var.nelem);
+    double_vec diagonal(size, 0.), r0(size, 0.);
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto conn = (*var.connectivity)[e];
+        const double volume = (*var.volume)[e];
+        auto &g = gradient[e];
+        get_shape_gradients(var, e, g);
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            double norm2 = 0.;
+            for (int d = 0; d < NDIMS; ++d) norm2 += g[d][i] * g[d][i];
+            for (int d = 0; d < NDIMS; ++d)
+                diagonal[conn[i]*NDIMS+d] += .5 * volume * (norm2 + g[d][i] * g[d][i]);
+        }
+    }
+    const std::vector<char> free = free_velocity_components(param, var);
+    int free_nodes = 0;
+    for (int n = 0; n < var.nnode; ++n) {
+        free_nodes += std::any_of(free.begin() + std::size_t(n) * NDIMS,
+                                  free.begin() + std::size_t(n + 1) * NDIMS, [](char f) { return f != 0; });
+        for (int d = 0; d < NDIMS; ++d) {
+            const int i = n*NDIMS+d;
+            diagonal[i] = free[i] ? 1. / diagonal[i] : 0.;
+            if (free[i]) r0[i] = (*var.force)[n][d] - (*var.mass)[n] * acceleration[n][d];
+        }
+    }
+    // Without a force constraint the plastic solve reduces to the initial
+    // cellwise yield projection.
+    const bool has_yield = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
+    if (free_nodes == 0 && !has_yield) return;
+    // Symmetric stress does no work on a rigid motion. Retain only the part
+    // of the transferred force target that stress can change.
+    const int_vec *platen = param.bc.vbc_z1 == 8 ? var.bnodes[iboundz1] : nullptr;
+    // P D P is the diagonal preconditioner restricted to the shared DOF.
+    if (platen) project_platen_components(*platen, diagonal);
+    const auto modes = free_rigid_motions(var, free, platen);
+    auto dot = [](const double_vec &a, const double_vec &b) {
+        return std::inner_product(a.begin(), a.end(), b.begin(), 0.);
+    };
+    auto project_free = [&](double_vec &r) {
+        for (int i = 0; i < size; ++i)
+            if (!free[i]) r[i] = 0.;
+        // Pair the sum of the top vertical forces with one platen displacement.
+        if (platen) project_platen_components(*platen, r);
+        double removed2 = 0.;
+        for (const auto &mode : modes) {
+            const double component = dot(r, mode);
+            for (int i = 0; i < size; ++i) r[i] -= component * mode[i];
+            removed2 += component * component;
+        }
+        return removed2;
+    };
+    const double rigid_mismatch2 = project_free(r0);
+    if (!std::isfinite(dot(r0, r0)) || !std::isfinite(rigid_mismatch2))
+        die(EXIT_RUNTIME_NAN, "Invalid force target in conservative stress remapping.");
+
+    // A cell's flattened stress, then its out-of-plane stress in plane strain; the Frobenius
+    // weights count each shear component twice.
+    constexpr int width = NSTR + 1;
+    using Cell = std::array<double, width>;
+    auto frobenius = [](const double *a, const double *b) {
+        double sum = 0.;
+        for (int i = 0; i < width; ++i) sum += (i >= NDIMS && i < NSTR ? 2. : 1.) * a[i] * b[i];
+        return sum;
+    };
+    const bool plane_strain = param.mat.is_plane_strain;
+    std::vector<Cell> mean(var.nelem), sigma(var.nelem);
+    std::vector<MatProps::Strength> strength(has_yield ? var.nelem : 0);
+    std::vector<YieldProjection> projection(has_yield ? var.nelem : 0);
+    // A rate-and-state cell keeps its transferred friction coefficient, its strength at the
+    // last step.
+    const bool rate_state = (param.mat.rheol_type & MatProps::rh_rsf) != 0;
+    for (int e = 0; e < var.nelem; ++e) {
+        for (int i = 0; i < NSTR; ++i) mean[e][i] = (*var.stress)[e][i];
+        mean[e][NSTR] = plane_strain ? (*var.stressyy)[e] : 0.;
+        if (!has_yield) continue;
+        const double pls = (*var.plstrain)[e];
+        strength[e] = rate_state
+            ? var.mat->rsf_strength_piece(e, pls, 0., (*var.state_variable)[e], (*var.dyn_fric_coeff)[e],
+                                          param.mat.state_var_model, true).strength
+            : var.mat->strength_here(e, pls).strength;
+    }
+
+    // h = G u on cell e, flattened.
+    auto strain = [&](int e, const double_vec &u, double *h) {
+        const auto conn = (*var.connectivity)[e];
+        const auto &g = gradient[e];
+        int shear = NDIMS;
+        for (int a = 0; a < NDIMS; ++a)
+            for (int b = a; b < NDIMS; ++b) {
+                double component = 0.;
+                for (int i = 0; i < NODES_PER_ELEM; ++i)
+                    component += u[conn[i]*NDIMS+a]*g[b][i] + u[conn[i]*NDIMS+b]*g[a][i];
+                h[a == b ? a : shear++] = .5 * component;
+            }
+        h[NSTR] = 0.;
+    };
+    // part[e] = scale B h on cell e, the nodal load of the cell stress h. gather sums the parts
+    // over each node's support in element order, so the sums do not depend on the threads.
+    std::vector<std::array<double, NODES_PER_ELEM * NDIMS>> part(var.nelem);
+    auto load = [&](int e, const double *h, double scale) {
+        const auto &g = gradient[e];
+        double t[NDIMS][NDIMS];
+        int shear = NDIMS;
+        for (int a = 0; a < NDIMS; ++a)
+            for (int b = a; b < NDIMS; ++b) t[a][b] = t[b][a] = h[a == b ? a : shear++];
+        const double factor = scale * (*var.volume)[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            for (int a = 0; a < NDIMS; ++a) {
+                double component = 0.;
+                for (int b = 0; b < NDIMS; ++b) component += t[a][b] * g[b][i];
+                part[e][i*NDIMS+a] = factor * component;
+            }
+    };
+    auto gather = [&](double_vec &out) {
+        #pragma omp parallel for
+        for (int n = 0; n < var.nnode; ++n) {
+            const int npatch = var.support.size(n);
+            const int *patch = var.support.patch(n);
+            const int *local = var.support.local(n);
+            for (int a = 0; a < NDIMS; ++a) {
+                double sum = 0.;
+                for (int k = 0; k < npatch; ++k) sum += part[patch[k]][local[k]*NDIMS+a];
+                out[n*NDIMS+a] = sum;
+            }
+        }
+    };
+
+    // sigma = P(sigma0 + G lambda), its derivative and F(lambda); returns the dual objective
+    // sum_e V_e (|P(v_e) - v_e|^2 - |G_e lambda|^2) / 2 + lambda . r0 and the cells P moved.
+    double_vec cell_objective(var.nelem);
+    auto evaluate = [&](const double_vec &lambda, double_vec &f, int &moved) {
+        #pragma omp parallel for
+        for (int e = 0; e < var.nelem; ++e) {
+            double w[width], v[width], z[width], change[width];
+            strain(e, lambda, w);
+            for (int i = 0; i < width; ++i) z[i] = v[i] = mean[e][i] + w[i];
+            if (has_yield)
+                project_to_yield(strength[e], z, plane_strain ? z + NSTR : nullptr, &projection[e]);
+            for (int i = 0; i < width; ++i) {
+                sigma[e][i] = z[i];
+                change[i] = z[i] - v[i];
+            }
+            cell_objective[e] = .5 * (*var.volume)[e] * (frobenius(change, change) - frobenius(w, w));
+            for (int i = 0; i < width; ++i) change[i] = z[i] - mean[e][i];
+            load(e, change, -1.);
+        }
+        gather(f);
+        for (int i = 0; i < size; ++i) f[i] += r0[i];
+        project_free(f);
+        moved = 0;
+        double objective = dot(lambda, r0);
+        for (int e = 0; e < var.nelem; ++e) {
+            if (has_yield) moved += projection[e].moved;
+            objective += cell_objective[e];
+        }
+        return objective;
+    };
+
+    // Solves (G^T W D G) x = rhs to |residual| <= tolerance by Jacobi-preconditioned conjugate
+    // gradients, D blending the projection's derivative with a share regularize of the identity
+    // so that the operator stays definite on the free components (Levenberg-Marquardt).
+    double regularize = 1e-3;
+    constexpr int max_iterations = 2000;
+    auto solve = [&](const double_vec &rhs, double_vec &x, double tolerance) {
+        auto apply = [&](const double_vec &u, double_vec &out) {
+            #pragma omp parallel for
+            for (int e = 0; e < var.nelem; ++e) {
+                double h[width];
+                strain(e, u, h);
+                if (has_yield && projection[e].moved) {
+                    double d[width];
+                    std::copy(h, h + width, d);
+                    apply_yield_derivative(projection[e], d, plane_strain ? d + NSTR : nullptr);
+                    for (int i = 0; i < NSTR; ++i) h[i] = (1 - regularize) * d[i] + regularize * h[i];
+                }
+                load(e, h, 1.);
+            }
+            gather(out);
+            project_free(out);
+        };
+        double_vec r = rhs, direction(size), applied(size);
+        std::fill(x.begin(), x.end(), 0.);
+        for (int i = 0; i < size; ++i) direction[i] = diagonal[i] * r[i];
+        double product = dot(r, direction), error = dot(r, r);
+        int iterations = 0;
+        for (; error > tolerance * tolerance; ++iterations) {
+            if (iterations == max_iterations)
+                die(EXIT_RUNTIME_NONCONVERGENCE, "Conservative stress remapping did not reach the force target.");
+            apply(direction, applied);
+            const double curvature = dot(direction, applied);
+            if (!(curvature > 0.) || !std::isfinite(curvature))
+                die(EXIT_RUNTIME_NONCONVERGENCE, "Invalid force projection in conservative stress remapping.");
+            const double step = product / curvature;
+            double next = 0.;
+            error = 0.;
+            for (int i = 0; i < size; ++i) {
+                if (diagonal[i] == 0.) continue;
+                x[i] += step * direction[i];
+                r[i] -= step * applied[i];
+                error += r[i] * r[i];
+                next += diagonal[i] * r[i] * r[i];
+            }
+            const double beta = next / product;
+            for (int i = 0; i < size; ++i) direction[i] = diagonal[i] * r[i] + beta * direction[i];
+            product = next;
+            if (!std::isfinite(error))
+                die(EXIT_RUNTIME_NONCONVERGENCE, "Invalid force residual in conservative stress remapping.");
+        }
+        return iterations;
+    };
+
+    // Scale the rounding floor before cell loads cancel, as they can in equilibrium.
+    constexpr double relative_tolerance = 1e-10;
+    constexpr int max_steps = 50;
+    double_vec lambda(size, 0.), f(size), trial(size), delta(size), f_trial(size);
+    #pragma omp parallel for
+    for (int e = 0; e < var.nelem; ++e) {
+        load(e, mean[e].data(), 1.);
+        for (double &component : part[e]) component = std::abs(component);
+    }
+    gather(trial);
+    for (int i = 0; i < size; ++i)
+        if (!free[i]) trial[i] = 0.;
+    const double loads = std::sqrt(dot(trial, trial));
+    int moved = 0;
+    double objective = evaluate(lambda, f, moved);
+    const double start = std::sqrt(dot(f, f));
+    const double tolerance = relative_tolerance * std::max(std::sqrt(dot(r0, r0)), start) + 1e-14 * loads;
+    const int moved_first = moved;
+    int steps = 0, cg = 0;
+    for (double norm = start; norm > tolerance; ++steps) {
+        if (steps == max_steps)
+            die(EXIT_RUNTIME_NONCONVERGENCE, "Conservative stress remapping could not match the force target within the yield limits.");
+        // Inexact Newton: a loose solve while the yield limits still change the step.
+        const double forcing = moved ? std::min(.1, std::sqrt(norm / start)) * norm : .5 * tolerance;
+        cg += solve(f, delta, std::max(forcing, .5 * tolerance));
+        const double slope = dot(f, delta);
+        // A step counts when the dual objective rises enough or, where rounding hides that
+        // rise, when the force mismatch falls enough.
+        double t = 1.;
+        int trial_moved = 0;
+        for (int halvings = 0;; ++halvings) {
+            for (int i = 0; i < size; ++i) trial[i] = lambda[i] + t * delta[i];
+            const double next = evaluate(trial, f_trial, trial_moved);
+            if (next >= objective + 1e-4 * t * slope ||
+                std::sqrt(dot(f_trial, f_trial)) <= (1 - 1e-4 * t) * norm) {
+                objective = next;
+                break;
+            }
+            if (halvings == 30)
+                die(EXIT_RUNTIME_NONCONVERGENCE, "Conservative stress remapping could not reduce the force mismatch within the yield limits.");
+            t *= .5;
+        }
+        regularize = t == 1. ? std::max(regularize / 10, 1e-6) : std::min(regularize * 10, 1.);
+        lambda.swap(trial);
+        f.swap(f_trial);
+        moved = trial_moved;
+        norm = std::sqrt(dot(f, f));
+    }
+    for (int e = 0; e < var.nelem; ++e) {
+        for (int i = 0; i < NSTR; ++i) (*var.stress)[e][i] = sigma[e][i];
+        if (plane_strain) (*var.stressyy)[e] = sigma[e][NSTR];
+    }
+    const double rms_nodes = std::max(free_nodes, 1);
+    std::cout << "      Stress remap (" << steps << " Newton steps, " << cg << " CG iterations): "
+              << "initial force mismatch RMS " << start / std::sqrt(rms_nodes)
+              << ", final RMS " << std::sqrt(dot(f, f) / rms_nodes)
+              << ", removed rigid-mode RMS " << std::sqrt(rigid_mismatch2 / rms_nodes) << ", "
+              << moved_first << " cells beyond the yield limits, " << moved << " cells held at them\n";
+}
+
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
 struct OldMesh {
     array_t coord;
@@ -6136,7 +6567,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     RemeshScratch rs;
     rs.conservative_plstrain_remap = param.mesh.conservative_plstrain_remap;
 
-    const bool spr_stress = (var.mat->rheol_type & MatProps::rh_viscous) != 0;
+    const bool remap_stress = param.mesh.conservative_stress_remap;
+    rs.conservative_stress_remap = remap_stress;
+    if (remap_stress)
+        rs.stress_remap_acceleration = donor_stress_acceleration(param, var);
+
+    const bool spr_stress = !remap_stress && (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
         rs.stress_n = std::make_unique<tensor_t>(var.nnode);
         if (param.mat.is_plane_strain)
@@ -6385,12 +6821,28 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         ContentRemap::CellTransfer transfer_cells;
         std::vector<SimplexValues> density_moments, density_slope_moments;
         if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() || remap_temperature ||
-            remap_momentum) {
+            remap_momentum || remap_stress) {
             const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
                                  double covered, double uncovered, const double_vec &old_porosity) {
+                if (remap_stress) {
+                    // The overlap mean of the old stress, with the injected stress on the part
+                    // of the cell that no old cell covers.
+                    std::array<double, NSTR> integral{};
+                    for (const auto &row : overlaps) {
+                        const auto donor = (*rs.old_centered_stress)[row.donor];
+                        for (int d = 0; d < NSTR; ++d)
+                            integral[d] += row.intersection.volume * donor[d];
+                    }
+                    auto stress = (*var.stress)[e];
+                    for (int d = 0; d < NSTR; ++d)
+                        stress[d] = (integral[d] + uncovered * stress[d]) / (covered + uncovered);
+                    if (param.mat.is_plane_strain)
+                        (*var.stressyy)[e] = project_cell_average(overlaps, *rs.old_centered_stressyy, covered,
+                                                                  uncovered, (*var.stressyy)[e]);
+                }
                 std::optional<double> porosity;
                 if (remap_material || remap_momentum) {
                     SimplexValues side_moments{}, bottom_moments{};
@@ -6469,6 +6921,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                              remap_temperature || remap_momentum, transfer_cells);
         rs.old_plstrain.reset();
         rs.old_velocity.reset();
+        rs.old_centered_stress.reset();
+        rs.old_centered_stressyy.reset();
   
         // old is destroyed before exiting this block
     }
@@ -6632,6 +7086,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             }
         }
     }
+    if (remap_stress)
+        correct_remapped_stress(param, var, *rs.stress_remap_acceleration);
+
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are
         // outputing right after remeshing

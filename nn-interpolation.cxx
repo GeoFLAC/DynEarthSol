@@ -573,6 +573,7 @@ namespace {
 
             // NN-remap the element stress alongside the other element fields;
             // spr_node_to_elem still owns the final stress on the new mesh.
+            // The conservative stress remap keeps this stress only where no old cell covers a new one.
             tensor_t *new_stress = new tensor_t(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.stress, *new_stress, e);
 
@@ -608,10 +609,14 @@ namespace {
 
             #pragma acc wait
 
-            delete var.stress;
+            if (rs.conservative_stress_remap) {
+                rs.old_centered_stress.reset(var.stress);
+                rs.old_centered_stressyy.reset(var.stressyy);
+            } else {
+                delete var.stress;
+                delete var.stressyy;
+            }
             var.stress = new_stress;
-
-            delete var.stressyy;
             var.stressyy = new_stressyy;
 
             rs.spr_blend_weight = std::move(new_blend_w);
