@@ -123,6 +123,18 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
   compatibility*, up to three times, when every failed job failed because no
   runner took it or its container pull failed ([#164]).
+- `ic.temperature_option = 91` interpolates to the nodes a temperature given at
+  the nodes of another mesh: `ic.Nodes_filename` lists its nodes,
+  `ic.Connectivity_filename` its elements (node numbers counted from 0, in
+  either orientation) and `ic.Temp_filename` one temperature per line, in the
+  order of the nodes; blank lines and lines starting with `#` are skipped.
+  A point outside the source mesh uses its nearest node, and a warning gives the
+  number of such points and the largest distance to that node. It
+  stops with exit 12, naming the line, node or element, when a line does not
+  hold the numbers it needs, the temperature file does not hold one
+  temperature per node, a file has no nodes or elements, a node number is out
+  of range, a node is in no element or an element has no area or volume, and
+  with exit 20 when a file does not open ([#167]).
 
 ### Changed
 
@@ -298,6 +310,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
+- **Breaking.** A new run with `ic.temperature_option = 90` stops at startup
+  (exit 11) with a message naming option 91; a restart, which takes its
+  temperatures from the checkpoint, runs. Option 90 paired each line of
+  `ic.Temp_filename`, coordinates and a temperature, with the node within 1 mm;
+  for option 91, write the temperatures alone, one per line in the order of
+  `ic.Nodes_filename` ([#167]).
 
 ### Fixed
 
@@ -324,6 +342,22 @@ For a release, the full auto-generated list of merged pull requests is in its
   TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
+- A failed allocation stops a serial run with exit 52 and a message, as it
+  does an MPI run, instead of ending in an uncaught exception ([#167]).
+- In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
+  no longer crashes or turns non-finite at the first remesh ([#167]).
+- `opt=3` builds keep their NaN checks. With `-ffast-math`, g++ and clang drop
+  every `std::isnan` and `std::isfinite` test, so such a build accepted, for
+  example, `control.surface_diffusivity = nan`; the flags now add
+  `-fno-finite-math-only` ([#169]).
+- A restart of a moving mesh with surface processes keeps the last surface
+  speed, which bounds the time step chosen after a remesh, so it continues as
+  the run would have ([#167]).
+- `control.surface_process_option` 1 and 102 stop at startup (exit 11) when
+  `control.surface_diffusivity` is negative or not finite, as are the 2D
+  ratios `surf_diff_ratio_terrig` and `surf_diff_ratio_marine`, or when the
+  diffusivity times the larger ratio overflows. Such a run finished with exit 0
+  and a growing or non-finite top ([#167]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -375,14 +409,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   they never read ([#138]).
 - Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
   a few bytes at every step that finds no basin ([#138]).
-- `ic.temperature_option = 90` stops with a message naming the node when a node of
-  `ic.Nodes_filename` has no temperature, or more than one, in `ic.Temp_filename`
-  (within 1 mm). It used to read past its list or shift the temperatures of every
-  later node. A connectivity file whose node numbers are not in `[0, number of nodes)`,
-  such as a 1-based one, is rejected the same way instead of overrunning the heap.
-  So is a row of the temperature or node file that is short of a value, which
-  used to give its node 0 K or the coordinate 0. Blank lines are skipped, including
-  lines of only spaces or tabs and the `\r` of a blank line in a CRLF file ([#138]).
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
@@ -738,6 +764,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#167]: https://github.com/GeoFLAC/DynEarthSol/pull/167
 [#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170

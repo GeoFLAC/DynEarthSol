@@ -441,6 +441,8 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.motion_dt, "motion dt");
     bin.write_scalar(1, "motion dt version");
+    if (var.surfinfo.max_surf_vel != 0)
+        bin.write_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
     bin.write_scalar(var.max_global_vel_mag, "max_global_vel_mag");
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 

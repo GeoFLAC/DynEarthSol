@@ -702,6 +702,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
 
+    // Remeshing can use the last physical step's surface speed when it selects the next dt.
+    if (param.control.has_moving_mesh && param.control.surface_process_option > 0 &&
+        bin_chkpt.has_array("max_surf_vel")) {
+        bin_chkpt.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
+        if (!std::isfinite(var.surfinfo.max_surf_vel) || var.surfinfo.max_surf_vel < 0)
+            die(EXIT_IO_RESTART, "Invalid surface speed in checkpoint.");
+    }
+
     // Unchanged controls retain the saved next interval and velocity scale.
     // Changed controls must use the same timestep/mass pair as a fresh stage.
     if (dt_controls_changed ||
@@ -948,8 +956,8 @@ int main(int argc, const char* argv[])
 #ifdef USEMPI
     MpiSimulation mpi(param);
     if (!mpi.is_root()) return mpi.worker_loop();
-    try {
 #endif
+    try {
 
     const BuildInfo build = probe_build_info();
     const CpuInfo cpu = probe_cpu_info(wait_policy_from_des);
@@ -1409,12 +1417,16 @@ int main(int argc, const char* argv[])
     mpi.report();
 #endif
     return 0;
-#ifdef USEMPI
     } catch (const std::bad_alloc&) {
+#ifdef USEMPI
         die(EXIT_RUNTIME_RESOURCE, "allocation failed on MPI rank zero");
+#else
+        die(EXIT_RUNTIME_RESOURCE, "allocation failed: the run needs more memory than it got");
+#endif
+#ifdef USEMPI
     } catch (const std::exception& error) {
         std::cerr << "MPI rank zero: " << error.what() << '\n';
         die(EXIT_INTERNAL_UNREACHABLE, "exception while MPI workers are active");
-    }
 #endif
+    }
 }
