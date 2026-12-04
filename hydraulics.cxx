@@ -1,8 +1,6 @@
 #include <algorithm>
-#include <cstdint>
 #include <iostream>
 #include <limits>
-#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -922,10 +920,11 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var)
 }
 
 void ContentRemap::transfer(const Param &param, Variables &var, const array_t &old_coordinate,
-                            const conn_t &old_connectivity)
+                            const conn_t &old_connectivity, bool integrate_first_moments,
+                            const CellTransfer &transfer_cells)
 {
     const bool hydraulic = param.control.has_hydraulic_diffusion;
-    if (!hydraulic && !var.porosity) return;
+    if (!hydraulic && !var.porosity && !transfer_cells) return;
     #pragma acc wait
     double_vec old_porosity;
     if (var.porosity) {
@@ -940,94 +939,39 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         }
     }
     const bool transfer_porosity = !old_porosity.empty();
-    if (!hydraulic && !transfer_porosity) return;
+    if (!hydraulic && !transfer_porosity && !transfer_cells) return;
     const bool transfer_strain = !old_volumetric_strain.empty();
     const bool mixed = std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
                        param.ic.porosity.end();
-    // Centroid of a simplex and the radius about it that encloses the simplex.
-    auto enclose = [](const auto &coordinate, double center[NDIMS]) {
-        double radius2 = 0;
-        for (int d = 0; d < NDIMS; ++d) {
-            center[d] = 0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) center[d] += coordinate[j][d]/NODES_PER_ELEM;
-        }
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            double distance2 = 0;
-            for (int d = 0; d < NDIMS; ++d) distance2 += (coordinate[j][d]-center[d])*(coordinate[j][d]-center[d]);
-            radius2 = std::max(radius2,distance2);
-        }
-        return std::sqrt(radius2);
-    };
-    const int count = old_connectivity.size();
-    array_t centers(count);
-    double_vec radii(count, 0.0);
-    // A power-of-two group bounds the search radius by donors of similar size.
-    // A large donor widens only its own group's query.
-    struct DonorGroup {
-        int_vec elements;
-        double radius = 0;
-        array_t points;
-        PointCloud cloud{points};
-        std::unique_ptr<NANOKDTree> tree;
-    };
-    std::map<int, DonorGroup> groups;
-    for (int e = 0; e < count; ++e) {
-        double center[NDIMS];
-        const double radius = enclose(old_coordinate.view_const(old_connectivity[e]),center);
-        radii[e] = radius;
-        for (int d = 0; d < NDIMS; ++d) centers[e][d] = center[d];
-        DonorGroup &group = groups[std::ilogb(radius)];
-        group.radius = std::max(group.radius,radius);
-        group.elements.push_back(e);
-    }
-    for (auto &entry : groups) {
-        DonorGroup &group = entry.second;
-        group.points.resize(group.elements.size());
-        for (std::size_t i = 0; i < group.elements.size(); ++i)
-            for (int d = 0; d < NDIMS; ++d) group.points[i][d] = centers[group.elements[i]][d];
-        group.tree = std::make_unique<NANOKDTree>(NDIMS,group.cloud);
-    }
-    using Candidate = nanoflann::ResultItem<std::uint32_t,double>;
-    std::vector<Candidate> candidates, nearby;
-    candidates.reserve(64);
-    nearby.reserve(64);
     if (hydraulic) outside.resize(var.nelem,0.0);
-    for (int e = 0; e < var.nelem; ++e) {
-        const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
+    visit_cell_overlaps(old_coordinate, old_connectivity, *var.coord, *var.connectivity,
+                        hydraulic, integrate_first_moments,
+                        [&](int e, const std::vector<CellOverlap> &overlaps, double covered_volume) {
         const double volume = (*var.volume)[e];
-        double center[NDIMS];
-        const double local_radius = enclose(coordinate,center);
-        if (hydraulic)
-            for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
-        candidates.clear();
-        for (const auto &entry : groups) {
-            const DonorGroup &group = entry.second;
-            const double reach = (group.radius+local_radius)*(1+1e-12);
-            group.tree->radiusSearch(center,reach*reach,nearby,nanoflann::SearchParameters(0,false));
-            for (const Candidate &item : nearby) {
-                const int old = group.elements[item.first];
-                const double bound = (radii[old]+local_radius)*(1+1e-12);
-                if (item.second <= bound*bound) candidates.emplace_back(old,item.second);
-            }
+        if ((transfer_porosity || transfer_cells) && covered_volume - volume > 1e-9 * volume)
+            die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
+                                                    : "Overlapping donor cells in field remapping.");
+        const double uncovered = std::max(volume - covered_volume, 0.0);
+        const auto porosity = transfer_cells ?
+            transfer_cells(e, overlaps, covered_volume, uncovered, old_porosity) : std::nullopt;
+        if (porosity) {
+            (*var.porosity)[e] = *porosity;
+        } else if (transfer_porosity) {
+            const double exterior = uncovered > 0 ? initial_porosity(param.ic, (*var.elemmarkers)[e]) : 0;
+            (*var.porosity)[e] = project_cell_average(overlaps, old_porosity, covered_volume, uncovered, exterior);
         }
-        std::sort(candidates.begin(),candidates.end(),[](const Candidate &a, const Candidate &b) {
-            return a.second < b.second || (a.second == b.second && a.first < b.first);
-        });
+        if (!hydraulic) return;
+
+        for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
         const bool transfer_element_strain = transfer_strain &&
-            (!mixed || initial_porosity(param.ic, (*var.elemmarkers)[e]) > 0);
+            (!mixed || (var.material_fractions ?
+                initial_porosity(param.ic, (*var.material_fractions)[e]) :
+                initial_porosity(param.ic, (*var.elemmarkers)[e])) > 0);
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
-        double covered_volume = 0, pore_volume = 0, strain_adjustment = 0;
-        for (const auto &candidate : candidates) {
-            const int old = candidate.first;
-            const SimplexOverlap overlap = simplex_overlap(old_coordinate.view_const(old_connectivity[old]),coordinate);
-            if (overlap.volume == 0) continue;
-            if (transfer_porosity || transfer_element_strain)
-                covered_volume += overlap.volume;
-            if (transfer_porosity)
-                pore_volume += overlap.volume * old_porosity[old];
+        double strain_adjustment = 0;
+        for (const auto &[old, overlap] : overlaps) {
             if (transfer_element_strain)
                 strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
-            if (!hydraulic) continue;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
                     outside[e][i] -= overlap.product[i][j];
@@ -1035,25 +979,17 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                         mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
                 }
         }
-        const double uncovered = std::max(volume - covered_volume, 0.0);
-        if (transfer_porosity) {
-            if (covered_volume - volume > 1e-9 * volume)
-                die(EXIT_MESH_QUALITY, "Overlapping donor cells in porosity remapping.");
-            if (uncovered > 0)
-                pore_volume += uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
-            (*var.porosity)[e] = pore_volume / (covered_volume + uncovered);
-        }
         // New material outside the donor mesh contributes zero dilatation.
         strain_adjustment -= uncovered * strain;
         if (strain_adjustment != 0) {
             const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
             for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
         }
-        if (!hydraulic) continue;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             if (outside[e][j] < -1e-9*volume) {
                 std::fprintf(stderr,"Error: remap element %d, node %d has excess donor weight %.17g of volume %.17g.\n",
                              e,j,-outside[e][j],volume);
+                const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
                 for (int i = 0; i < NODES_PER_ELEM; ++i) {
                     for (int d = 0; d < NDIMS; ++d) std::fprintf(stderr," %.17g",coordinate[i][d]);
                     std::fputc('\n',stderr);
@@ -1062,7 +998,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             }
             if (std::fabs(outside[e][j]) < 1e-12*volume) outside[e][j] = 0;
         }
-    }
+    });
 }
 
 void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change) const

@@ -531,7 +531,7 @@ int get_material_index(const Variables& var, int e)
     if (e < 0 || e >= var.nelem || var.elemmarkers == nullptr) return -1;
     const int_vec& a = (*var.elemmarkers)[e];
     if (a.empty()) return -1;
-    return static_cast<int>(std::distance(a.begin(), std::max_element(a.begin(), a.end())));
+    return dominant_material(var, e);
 }
 
 // A nodal field at the point: interpolated (particle) or at the nearest node (grid).

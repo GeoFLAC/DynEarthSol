@@ -1925,7 +1925,7 @@ static void test_darcy_gravity_limit() {
         reset_material(*m);
         const double storage=hydraulic_inverse_biot_modulus(*m->var.mat,0);
         ContentRemap remap(m->param,m->var);
-        remap.transfer(m->param,m->var,m->coord,m->connectivity);
+        remap.transfer(m->param,m->var,m->coord,m->connectivity,false,{});
         m->pressure.assign(nn,2e5); m->pressure_increment.assign(nn,-500);
         for(int e=0;e<ne;++e) {
             strain[e][0]=.002;
@@ -1944,7 +1944,7 @@ static void test_darcy_gravity_limit() {
                   .6*(2e5-500)/1e5);
         }
         ContentRemap fixed(m->param,m->var);
-        fixed.transfer(m->param,m->var,m->coord,m->connectivity);
+        fixed.transfer(m->param,m->var,m->coord,m->connectivity,false,{});
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
         std::fill(flags->begin(),flags->end(),BOUNDZ1); m->var.hbc_types[iboundz1]=1;
@@ -1961,7 +1961,7 @@ static void test_darcy_gravity_limit() {
         for (int e = 0; e < ne; ++e)
             m->stress[e][0] = -1e6;
         ContentRemap prescribed(m->param,m->var);
-        prescribed.transfer(m->param,m->var,m->coord,m->connectivity);
+        prescribed.transfer(m->param,m->var,m->coord,m->connectivity,false,{});
         prescribed.restore(m->param,m->var,*rate);
         check("remap sets the prescribed pressure exactly",m->pressure[0] == 2e5,1);
         double content_change = 0;

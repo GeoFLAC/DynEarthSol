@@ -1803,13 +1803,19 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const bool lagged = !hydraulic_strain_form(param);
     const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
     const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
+    // Deposited solid is mattype_sediment; eroded volume leaves a cell's fractions unchanged.
+    const bool mix_fractions = var.material_fractions && param.control.surface_process_option != 0;
+    const int sediment = param.mat.mattype_sediment;
+    const int nmat = param.mat.nmat;
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, volume, stress, strain, strain_rate, plstrain) \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     mix_fractions, sediment, nmat)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
@@ -1817,14 +1823,30 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         double new_volumes = compute_volume(coord1);
         double rdv =  new_volumes / volume[e];
         volume[e] = new_volumes;
-        // Only volume added by the surface process contributes new pores.
+        // Only volume added by the surface process contributes new pores and sediment.
         double added = 0;
-        if (mix_porosity) {
+        if (mix_porosity || mix_fractions) {
             const double growth = hydraulic ? rdv : new_volumes / (*var.etmp)[e];
             if (growth > 1) {
                 added = (growth - 1) / growth;
-                double& phi = (*var.porosity)[e];
-                if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+                const double phi0 = var.porosity ? (*var.porosity)[e] : 0.;
+                if (mix_porosity) {
+                    double& phi = (*var.porosity)[e];
+                    if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+                }
+                if (mix_fractions) {
+                    // Fractions of the solid, which is the whole cell in a dry run, as in
+                    // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
+                    // solid (1 - sediment_phi) added, per new volume.
+                    const double kept = (hydraulic ? 1 - phi0 : 1.) * (1 - added);
+                    const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
+                    if (kept + deposited > 0) {
+                        double* f = (*var.material_fractions)[e].data();
+                        for (int m=0; m<nmat; ++m)
+                            f[m] *= kept / (kept + deposited);
+                        f[sediment] += deposited / (kept + deposited);
+                    }
+                }
             }
         }
         if (rdv <= 1.0) continue;
@@ -1980,7 +2002,8 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     // Measure pore-volume mixing from the geometry just before deposition.
     // Biot storage already accounts for material dilatation.
-    double_vec* volume_before = hydraulic ? &volume : (var.porosity ? var.etmp : nullptr);
+    double_vec* volume_before = hydraulic ? &volume :
+        (var.porosity || var.material_fractions ? var.etmp : nullptr);
     update_surface_topography(param, var, coord, surfinfo, volume_before);
 
     if (!hydraulic || topography_active)
