@@ -940,7 +940,8 @@ struct MpiSimulation::Impl {
         return fields;
     }
 
-    // Correct each rank's surface elements for their volume change since the last coordinate update.
+    // Correct each rank's surface elements for their growth by the surface move. The caller
+    // holds the top volumes before the move and restores them after this.
     void correct_surface() {
         Variables& var = local;
         correct_surface_element(var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
@@ -1231,12 +1232,15 @@ struct MpiSimulation::Impl {
             if (rank == 0) std::swap(master->volume, master->volume_old);
             break;
         case MpiOp::SurfaceIdle:
-            // Even without erosion, the original surface path corrects stress
-            // for the volume change since the preceding coordinate update.
+            // No surface move: the correction finds no growth and changes no stress.
+            // It runs so that this path does what surface_processes() does.
+            hold_top_volumes(var);
             correct_surface();
+            restore_top_volumes(var, *var.volume);
             var.surfinfo.max_surf_vel = 0;
             break;
         case MpiOp::SurfaceTopography:
+            hold_top_volumes(var);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
@@ -1272,6 +1276,7 @@ struct MpiSimulation::Impl {
             }
             // Each rank corrects its own surface elements.
             correct_surface();
+            restore_top_volumes(var, *var.volume);
             break;
         case MpiOp::Surface: {
             // Option 1 keeps its accumulators on the ranks, so a surface report takes the whole state too.

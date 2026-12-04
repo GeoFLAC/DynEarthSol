@@ -298,6 +298,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
+- **Breaking.** An `elasto-visco-plastic` or `elasto-visco-plastic-rsf` element
+  whose Maxwell stress has the smaller second invariant but is outside the yield
+  surface, and whose plastic return is rejected, stops the run with exit 54; it
+  used to go on with the Maxwell stress ([#161]).
 
 ### Fixed
 
@@ -335,6 +339,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
   rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160]).
+- Elements at the top surface follow their own volume change: the mean stress
+  of `maxwell`, `elasto-visco-plastic` and `elasto-visco-plastic-rsf` did not,
+  and a top element that grew lost stress and strain in every step, for every
+  rheology. Results change in those three rheologies wherever the top deforms,
+  and in the others where a top element grows ([#161]).
+- `elasto-visco-plastic` and `elasto-visco-plastic-rsf` keep the Maxwell stress
+  of a step only on or inside the yield surface; it was also kept outside, with
+  no plastic strain, where its second invariant was the smaller one. In plane
+  strain outside the PT solver the test is on the in-plane stresses ([#161]).
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,
@@ -717,6 +730,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#161]: https://github.com/GeoFLAC/DynEarthSol/pull/161
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
