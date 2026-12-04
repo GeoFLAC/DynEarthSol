@@ -60,11 +60,13 @@ def checkpoint_arrays(path, names):
     return data
 
 
-def edit_checkpoint(path, replace=None, rename=None):
+def edit_checkpoint(path, replace=None, rename=None, add=None):
     """Edit a save or checkpoint in place: set the datasets in replace
-    (name -> value, or a function of the current array) and move those in rename (name -> new
-    name). A virtual dataset is written through to the part of its source it maps, such as the
-    first two columns of a 2D vector stored with three components."""
+    (name -> value, or a function of the current array), move those in rename (name -> new
+    name), and create the root datasets in add (name -> array) that the file does not hold, such
+    as the material volume fractions of a frame before the first remesh. A virtual dataset is
+    written through to the part of its source it maps, such as the first two columns of a 2D
+    vector stored with three components."""
     import h5py
     import numpy as np
     found = checkpoint_file(path)
@@ -80,6 +82,9 @@ def edit_checkpoint(path, replace=None, rename=None):
             dataset[...] = value
         for name, new in (rename or {}).items():
             stream.move(name, new)
+        for name, value in (add or {}).items():
+            assert name not in stream, name
+            stream.create_dataset(name, data=np.asarray(value))
 
 
 def record_name(key):
