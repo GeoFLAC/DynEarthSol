@@ -4,6 +4,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
@@ -96,12 +97,17 @@ void set_verbosity_str(std::string &verbosity, int meshing_verbosity)
 }
 
 
+// Use fixed-point notation for both meshers because Triangle's -a parser
+// reads only digits and a decimal point.
 void set_volume_str(std::string &vol, double max_volume)
 {
     vol.clear();
     if (max_volume > 0) {
-        vol += 'a';
-        vol += std::to_string((long double)max_volume);
+        int decimals = 6;
+        if (max_volume < 0.1) decimals = 5 - static_cast<int>(std::floor(std::log10(max_volume)));
+        std::ostringstream s;
+        s << 'a' << std::fixed << std::setprecision(decimals) << (long double)max_volume;
+        vol += s.str();
     }
     else if (max_volume == 0) {
         // max_volume is set inside regional attributes (usu. read from poly files)

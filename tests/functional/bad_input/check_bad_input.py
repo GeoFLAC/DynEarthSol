@@ -12,7 +12,7 @@ A few cases must be accepted. They guard against the parser getting stricter
 than the old one did: a string value is taken whole, with its commas, spaces and
 quotes, and a decimal integer may carry leading zeros.
 
-Usage: check_bad_input.py [--exe PATH]
+Usage: check_bad_input.py [--exe PATH] [--exe3d PATH]
 """
 
 from __future__ import annotations
@@ -182,9 +182,42 @@ REJECTED = [
      replace("remeshing_option = 0", "remeshing_option = 11"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
 ]
 
+
+def mesh_options(**values):
+    """An edit that sets [mesh] options the base cfg leaves at their defaults."""
+    return replace("[mesh]\n", "[mesh]\n" + "".join(f"{k} = {v}\n" for k, v in values.items()))
+
+
+# (mesh option, values it must refuse, part of the message); a NaN must fail every range test
+BAD_MESH_VALUES = [
+    ("smallest_size", ["-0.01", "nan", "inf"], "mesh.smallest_size must be finite and nonnegative"),
+    ("largest_size", ["0", "nan", "inf"], "mesh.largest_size must be finite and positive"),
+    ("min_quality", ["-0.1", "1.5", "nan"], "mesh.min_quality must be between 0 and 1"),
+    ("min_angle", ["60", "nan", "inf", "-inf"], "mesh.min_angle must be finite and at most 34"),
+    ("mmg_hausd_factor", ["0", "-0.01", "nan", "inf"], "mesh.mmg_hausd_factor must be finite and positive"),
+    ("mmg_init_coarsening_factor", ["1e-100", "nan", "inf"],
+     "mesh.mmg_init_coarsening_factor must be finite and >= 1"),
+    ("mmg_metric_refine_coeff", ["-1", "nan", "inf"],
+     "mesh.mmg_metric_refine_coeff must be finite and non-negative"),
+    ("mmg_remesh_defensive_tiny_ratio", ["0.5", "nan", "inf"],
+     "mesh.mmg_remesh_defensive_tiny_ratio must be finite and >= 1"),
+    ("mmg_remesh_defensive_quality_ratio", ["nan", "inf"], "mesh.mmg_remesh_defensive_quality_ratio must be finite"),
+    ("mmg_remesh_size_recovery_ratio", ["nan", "inf"], "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite"),
+    ("remesh_deborah_min", ["nan"], "mesh.remesh_deborah_min must be positive"),
+    ("remesh_deborah_max", ["inf"], "less than a finite mesh.remesh_deborah_max"),
+    ("mmg_aniso_wall_ratio", ["0.5", "nan", "inf"], "mesh.mmg_aniso_wall_ratio must be 0 (off) or a finite"),
+]
+REJECTED += [(f"mesh.{key} = {v}", mesh_options(**{key: v}), EXIT_CONFIG_VALUE, text)
+             for key, values, text in BAD_MESH_VALUES for v in values]
+REJECTED.append(("mesh.smallest_size = 0 on a moving unstructured 2D mesh",
+                 lambda text: mesh_options(smallest_size="0")(
+                     replace("has_moving_mesh = no", "has_moving_mesh = yes")(text)),
+                 EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D"))
+
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("unchanged config", lambda t: t, None),
+    ("mesh.smallest_size = 0 on a fixed Triangle mesh", mesh_options(smallest_size="0"), None),
     ("comment after a value and after a list",
      replace("rho0 = [1]", "rho0 = [1]   # density"), None),
     ("leading zeros on a decimal integer",
@@ -201,6 +234,9 @@ ACCEPTED = [
      replace("modelname = plane-strain-elastic", "modelname = 'abc"), "'abc"),
     ("string kept whole: commas, spaces and quotes",
      replace("modelname = plane-strain-elastic", 'modelname = "a,b  c"'), '"a,b  c"'),
+    ("mesh options at the ends of their ranges",
+     mesh_options(smallest_size="1e-6", min_quality="1", min_angle="34", mmg_init_coarsening_factor="1",
+                  mmg_remesh_defensive_tiny_ratio="1", mmg_aniso_wall_ratio="1"), None),
 ]
 
 
@@ -261,7 +297,9 @@ def run(exe: Path, cfg_text: str, workdir: Path, filename: str = "case.cfg"):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", type=Path, default=REPO_ROOT / "dynearthsol2d")
-    exe = parser.parse_args().exe.resolve()
+    parser.add_argument("--exe3d", type=Path, help="Optional 3D solver for TetGen input checks")
+    args = parser.parse_args()
+    exe = args.exe.resolve()
     if not exe.is_file():
         raise FileNotFoundError(f"executable not found: {exe}")
     base = BASE_CFG.read_text()
@@ -279,6 +317,22 @@ def main() -> int:
             tail = result.stdout.strip().splitlines()[-4:]
             check(f"rejects: {name}", result.returncode == code and text in result.stdout,
                   f"want exit {code} and {text!r}, got exit {result.returncode}: {tail}")
+
+    tested_3d = 0
+    if args.exe3d:
+        exe3d = args.exe3d.resolve()
+        base3d = (HERE.parent / "3d-evp-regular.cfg").read_text()
+        for key, values in (("max_ratio", ("nan", "inf", "-inf", "0.5")),
+                            ("min_tet_angle", ("nan", "inf", "-inf", "-1", "45", "46", "90"))):
+            for value in values:
+                with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
+                    result = run(exe3d, mesh_options(**{key: value})(base3d), Path(tmp))
+                    check(f"rejects: mesh.{key} = {value} (3D)",
+                          result.returncode == EXIT_CONFIG_VALUE and
+                          f"mesh.{key} must be finite" in result.stdout,
+                          f"want a {key} error (exit {EXIT_CONFIG_VALUE}), got "
+                          f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
+                    tested_3d += 1
 
     for name, edit, text in PREM_REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
@@ -314,7 +368,7 @@ def main() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED)} cases behave as required")
+    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED) + tested_3d} cases behave as required")
     return 0
 
 

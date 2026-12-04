@@ -97,7 +97,7 @@ jobs:
       run: python3 initial_stress/check_initial_stress.py --exe ../../dynearthsol2d
 
     - name: test that bad config files are rejected
-      run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d
+      run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d --exe3d ../../dynearthsol3d
 
     - name: test spherical sectors and chunks
       run: python3 sph/check_sph.py --exe ../../dynearthsol2d --exe3d ../../dynearthsol3d
