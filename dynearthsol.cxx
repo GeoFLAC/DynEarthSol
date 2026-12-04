@@ -28,6 +28,7 @@
 #include "mpi_simulation.hpp"
 #include "output.hpp"
 #include "phasechanges.hpp"
+#include "prescribed_slip.hpp"
 #include "pseudo_transient.hpp"
 #include "remeshing.hpp"
 #include "rheology.hpp"
@@ -494,6 +495,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin_save.read_array(*var.plstrain, "plastic strain");
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin_chkpt.read_array(*var.plstrain_remesh, "plstrain_remesh");
+        read_prescribed_slip_checkpoint(param, var, bin_chkpt);
         bin_save.read_array(*var.radiogenic_source, "radiogenic source");
         bin_save.read_array(*var.ppressure, "pore pressure");
         if (param.control.has_hydraulic_diffusion) {
@@ -1163,6 +1165,7 @@ int main(int argc, const char* argv[])
 #ifdef NPROF_DETAIL
         nvtxRangePush("kernel");
 #endif
+        const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
         // Pick up what the previous step's phase changes and remeshing moved.
@@ -1175,6 +1178,11 @@ int main(int argc, const char* argv[])
 
         if (param.control.has_hydraulic_diffusion)
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
+
+        // Before the mechanics, whose update_stress() reads the eigenstrain, and after
+        // refresh_elem_cache(), whose shear moduli the band's moment report reads.
+        if (param.source.slip_option != 0)
+            prepare_prescribed_slip(param, var, step_start_time);
 
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var));
