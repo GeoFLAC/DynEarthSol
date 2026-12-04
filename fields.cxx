@@ -822,13 +822,15 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
-    // The spin rate tensor, W, and the Cauchy stress tensor, S, are
+    // The tensor W and the Cauchy stress tensor, S, are
     //     [  0  w3  w4]     [s0 s3 s4]
-    // W = [-w3   0  w5],  S=[s3 s1 s5].
+    // W = [-w3   0  w5],  S=[s3 s1 s5],
     //     [-w4 -w5   0]     [s4 s5 s2]
+    // with W_ij = (dv_j/dx_i - dv_i/dx_j) / 2, the transpose of the spin
+    // tensor Omega_ij = (dv_i/dx_j - dv_j/dx_i) / 2. (2D: w2 = W_xz.)
     //
     // Stress (and strain) increment based on the Jaumann rate is
-    // dt*(S*W-W*S). S*W-W*S is also symmetric.
+    // dt*(Omega*S-S*Omega) = dt*(S*W-W*S). S*W-W*S is also symmetric.
     // So, following the indexing of stress tensor,
     // we get
     // sj[0] = dt * ( -2 * s3 * w3 - 2 * s4 * w4)
@@ -857,15 +859,15 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 
             w3 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
-                w3 += 0.5 * (v[i][0] * shpdy[i] - v[i][1] * shpdx[i]);
+                w3 += 0.5 * (v[i][1] * shpdx[i] - v[i][0] * shpdy[i]);
 
             w4 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
-                w4 += 0.5 * (v[i][0] * shpdz[i] - v[i][NDIMS-1] * shpdx[i]);
+                w4 += 0.5 * (v[i][NDIMS-1] * shpdx[i] - v[i][0] * shpdz[i]);
 
             w5 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
-                w5 += 0.5 * (v[i][1] * shpdz[i] - v[i][NDIMS-1] * shpdy[i]);
+                w5 += 0.5 * (v[i][NDIMS-1] * shpdy[i] - v[i][1] * shpdz[i]);
         }
 
         jaumann_rate_3d(stress[e], dt, w3, w4, w5);

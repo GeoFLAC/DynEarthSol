@@ -199,7 +199,8 @@ static void declare_parameters(opt::Registry &cfg,
          "length, hmax = largest_size^(1/NDIMS) * resolution")
         // for 2D only
         ("mesh.min_angle", opt::value<double>(&p.mesh.min_angle)->default_value(32.),
-         "Min. angle of the initial mesh's triangles (in degrees), for 2D only")
+         "Min. angle of the initial mesh's triangles (in degrees), for 2D only. Finite and at most 34: "
+         "above it Triangle's refinement need not end. A nonpositive value turns the bound off.")
         ("mesh.max_steiner_factor", opt::value<double>(&p.mesh.max_steiner_factor)->default_value(30.),
          "Cap on the number of Steiner points Triangle may insert while meshing the initial mesh, "
          "expressed as a multiple of the number of input nodes (2D only). This bounds the "
@@ -209,9 +210,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Set <= 0 to disable the cap (Triangle default: unlimited).")
         // for 3D only
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
-         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), for 3D only")
+         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), 3D only. "
+         "Must be finite. With mesh.max_ratio > 0, the angle must be in [0, 45).")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
-         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only")
+         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. A finite nonpositive "
+         "value turns the bound off. A positive value must be finite and at least 1.2.")
 
         // for meshing_option = 2 only
         /* read the value as string, then parse as two numbers later */
@@ -317,7 +320,7 @@ static void declare_parameters(opt::Registry &cfg,
          "bodies meet) every element of quality below "
          "min_quality * this ratio, so a marginal element is rebuilt before it crosses the "
          "min_quality remesh trigger instead of triggering another remesh a few steps later. The "
-         "trigger itself stays at min_quality. Must be >= 1 (1: repair only below the trigger). "
+         "trigger itself stays at min_quality. Must be finite and >= 1 (1: repair only below the trigger). "
          "Default 1.5, heuristic.")
         ("mesh.mmg_remesh_size_recovery_ratio", opt::value<double>(&p.mesh.mmg_remesh_size_recovery_ratio)->default_value(1.4),
          "Size recovery in MMG remeshing. A quiet element (e.g. one that entered at ~resolution "
@@ -332,7 +335,7 @@ static void declare_parameters(opt::Registry &cfg,
          "and wall-band skips. On a moving "
          "mesh, a Triangle/TetGen initial mesh also gets the 2x split in its weak zone before any "
          "field exists, except on a top-surface node or a region boundary ('[weakzone]' log lines). "
-         "0 disables all three; otherwise must be > 1 (a margin against re-freeing the legal size "
+         "0 disables all three; otherwise must be finite and > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
@@ -346,7 +349,7 @@ static void declare_parameters(opt::Registry &cfg,
          "stress is purely the SPR recovery.")
 
         ("mesh.remesh_deborah_max", opt::value<double>(&p.mesh.remesh_deborah_max)->default_value(1e2),
-         "De at or above which the remeshed stress is purely the NN-remapped stress. "
+         "Finite De at or above which the remeshed stress is purely the NN-remapped stress. "
          "The default puts the two limits two decades apart, which keeps them clear of "
          "the De = 1 crossover while remesh intervals themselves vary by a factor of a "
          "few between events; widen it to blend more of the domain, narrow it to make "
@@ -367,7 +370,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.mmg_init_coarsening_factor", opt::value<double>(&p.mesh.mmg_init_coarsening_factor)->default_value(10.0),
          "Coarsening factor for the two-stage TetGen+MMG init mesh. TetGen creates a mesh "
          "with element volumes scaled by factor^NDIMS; MMG then refines to target resolution. "
-         "Higher values = smaller coarse mesh = faster TetGen but more MMG work. Default: 10.")
+         "Higher values = smaller coarse mesh = faster TetGen but more MMG work. At least 1. "
+         "Default: 10.")
         ("mesh.use_mmg_init", opt::value<bool>(&p.mesh.use_mmg_init)->default_value(false),
          "Use two-stage TetGen+MMG initialization? "
          "Set to yes for metric-aware refinement; no (default) uses plain triangle/tetgen init "
@@ -1546,9 +1550,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if ( ! vm.count("sim.max_time_in_yr") )
         p.sim.max_time_in_yr = std::numeric_limits<double>::max();
 
-    // An aspect ratio: in (0,1) it would refine the wall-normal axis; a negative one means nothing.
-    if ( p.mesh.mmg_aniso_wall_ratio != 0.0 && p.mesh.mmg_aniso_wall_ratio < 1.0 ) {
-        std::cerr << "mesh.mmg_aniso_wall_ratio must be 0 (off) or >= 1 (aspect ratio); "
+    // An aspect ratio: in (0,1) it would refine the wall-normal axis; a negative one means nothing,
+    // and a NaN or an infinite one leaves no wall-normal size.
+    if (!(p.mesh.mmg_aniso_wall_ratio == 0.0 ||
+          (p.mesh.mmg_aniso_wall_ratio >= 1.0 && std::isfinite(p.mesh.mmg_aniso_wall_ratio)))) {
+        std::cerr << "mesh.mmg_aniso_wall_ratio must be 0 (off) or a finite value >= 1 (aspect ratio); "
                      "a smaller ratio would refine the wall or mean nothing.\n";
         die(EXIT_CONFIG_VALUE);
     }
@@ -1664,20 +1670,60 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         p.mesh.refined_zonez.second = tmp[1];
     }
 
+    // Each range test below is written so that a NaN fails it too.
+    if (!(p.mesh.smallest_size >= 0 && std::isfinite(p.mesh.smallest_size)))
+        die(EXIT_CONFIG_VALUE, "mesh.smallest_size must be finite and nonnegative.");
+    if (!(p.mesh.largest_size > 0 && std::isfinite(p.mesh.largest_size)))
+        die(EXIT_CONFIG_VALUE, "mesh.largest_size must be finite and positive.");
     if (p.mesh.smallest_size > p.mesh.largest_size) {
         die(EXIT_CONFIG_VALUE, "mesh.smallest_size is greater than mesh.largest_size.");
     }
+#ifndef THREED
+    // MMG2D needs a positive hmin when initializing or remeshing an unstructured mesh.
+    const bool may_use_mmg2d = p.control.has_moving_mesh ||
+        (!p.sim.is_restarting && (p.mesh.use_mmg_init || p.mesh.remeshing_option == 13));
+    if (p.mesh.meshing_elem_shape == 0 && may_use_mmg2d && p.mesh.smallest_size == 0)
+        die(EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D when MMG2D can run.");
+#endif
 
-    if (p.mesh.mmg_metric_refine_coeff < 0) {
+    if (!(p.mesh.min_quality >= 0 && p.mesh.min_quality <= 1))
+        die(EXIT_CONFIG_VALUE, "mesh.min_quality must be between 0 and 1.");
+
+#ifdef THREED
+    // TetGen's radius-edge bound: no tetrahedron is below sqrt(6)/4 ~ 0.61, and as the bound nears 1
+    // the refinement need not end. 0 or less leaves the quality switch off.
+    if (!std::isfinite(p.mesh.max_ratio) || (p.mesh.max_ratio > 0 && p.mesh.max_ratio < 1.2))
+        die(EXIT_CONFIG_VALUE, "mesh.max_ratio must be finite and either nonpositive (off) or >= 1.2.");
+    // The TetGen quality request sets the maximum to 180 - 3*min_tet_angle.
+    const double min_tet_angle = p.mesh.min_tet_angle;
+    if (!std::isfinite(min_tet_angle) ||
+        (p.mesh.max_ratio > 0 && (min_tet_angle < 0 || min_tet_angle >= 45)))
+        die(EXIT_CONFIG_VALUE, "mesh.min_tet_angle must be finite and must be in [0, 45) when mesh.max_ratio > 0.");
+#else
+    // Triangle's refinement ends in practice for angle bounds up to 34 degrees. 0 or less leaves
+    // the quality switch off.
+    if (!std::isfinite(p.mesh.min_angle) || p.mesh.min_angle > 34)
+        die(EXIT_CONFIG_VALUE, "mesh.min_angle must be finite and at most 34 degrees.");
+#endif
+
+    if (!(p.mesh.mmg_hausd_factor > 0 && std::isfinite(p.mesh.mmg_hausd_factor)))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_hausd_factor must be finite and positive.");
+
+    // factor^NDIMS scales TetGen's target volume up; below 1 TetGen would mesh finer than MMG's target.
+    if (!(p.mesh.mmg_init_coarsening_factor >= 1 && std::isfinite(p.mesh.mmg_init_coarsening_factor)))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_init_coarsening_factor must be finite and >= 1.");
+
+    if (!(p.mesh.mmg_metric_refine_coeff >= 0 && std::isfinite(p.mesh.mmg_metric_refine_coeff))) {
         // 1 + coeff*plstrain divides the target volume: it must stay positive.
         die_error(EXIT_CONFIG_VALUE,
-                  "mesh.mmg_metric_refine_coeff must be non-negative "
+                  "mesh.mmg_metric_refine_coeff must be finite and non-negative "
                      "(0 disables plastic-strain refinement).");
     }
 
     // ratio < 1 puts MMG's floor below the trigger: a just-remeshed element re-triggers at once.
-    if (p.mesh.mmg_remesh_defensive_tiny_ratio < 1.0)
-        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_defensive_tiny_ratio must be >= 1 "
+    if (!(p.mesh.mmg_remesh_defensive_tiny_ratio >= 1.0 &&
+          std::isfinite(p.mesh.mmg_remesh_defensive_tiny_ratio)))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_defensive_tiny_ratio must be finite and >= 1 "
             "(1 = MMG builds at the trigger; larger = a wider gap above it).");
 
     // MMG needs hmin < hmax: cap the ratio just under largest_size/smallest_size. 1e-9 clears the
@@ -1695,10 +1741,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         p.mesh.mmg_remesh_defensive_tiny_ratio = cap;
     }
 
-    if (p.mesh.mmg_remesh_defensive_quality_ratio < 1.0) {
+    if (!(p.mesh.mmg_remesh_defensive_quality_ratio >= 1.0 &&
+          std::isfinite(p.mesh.mmg_remesh_defensive_quality_ratio))) {
         // ratio < 1 can leave a below-trigger element frozen, re-triggering at every remesh.
         die_error(EXIT_CONFIG_VALUE,
-                  "mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).");
+                  "mesh.mmg_remesh_defensive_quality_ratio must be finite and >= 1 (1 = repair only below the trigger).");
     }
 
     // Quality <= 1, so near a product of 1 R1 frees almost every element at every remesh.
@@ -1712,14 +1759,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                      "(low-quality/tiny)' count gives their number, tiny elements included.\n";
     }
 
-    if (p.mesh.mmg_remesh_size_recovery_ratio != 0.0 && p.mesh.mmg_remesh_size_recovery_ratio <= 1.0) {
+    if (!(p.mesh.mmg_remesh_size_recovery_ratio == 0.0 ||
+          (p.mesh.mmg_remesh_size_recovery_ratio > 1.0 && std::isfinite(p.mesh.mmg_remesh_size_recovery_ratio)))) {
         // ratio <= 1 frees elements on the gradation envelope itself, at every remesh.
-        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.");
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite value > 1.");
     }
 
-    if (p.mesh.remesh_deborah_min <= 0 ||
-        p.mesh.remesh_deborah_min >= p.mesh.remesh_deborah_max) {
-        die(EXIT_CONFIG_VALUE, "mesh.remesh_deborah_min must be positive and less than mesh.remesh_deborah_max.");
+    if (!(p.mesh.remesh_deborah_min > 0 &&
+          p.mesh.remesh_deborah_min < p.mesh.remesh_deborah_max &&
+          std::isfinite(p.mesh.remesh_deborah_max))) {
+        die(EXIT_CONFIG_VALUE, "mesh.remesh_deborah_min must be positive and less than a finite mesh.remesh_deborah_max.");
     }
 
     //

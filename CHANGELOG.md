@@ -167,6 +167,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   from one before wherever an `n` boundary has rotated since the start, and
   one that has bent, as code 1 can at its corners, no longer stops the restart
   with "boundary 6 is curved". Older checkpoints restart as before ([#146]).
+- MMG skips the overlap search after remeshing when it has no frozen mesh
+  entities to release. The mesh quality check still runs ([#171]).
+- Reference-elevation transfer skips facet projections when a facet's distance bound
+  rules it out ([#171]).
 - **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
   routine deleted in 2023, which nothing has read since; delete it from existing
   inputs. `--help` no longer lists `surface_process_option = 2`, which was never
@@ -360,6 +364,29 @@ For a release, the full auto-generated list of merged pull requests is in its
   facet of an element on their boundary; an element with two, as remeshing can
   make where a boundary has bent, carried only one of them. A boundary with more
   facets than the mesh has elements no longer mixes up their loads ([#146]).
+- In 3D, stress and strain rotated against the material spin: the co-rotational
+  (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
+  a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
+  run with elasticity change wherever the velocity field has vorticity.
+- New boundary nodes outside the old mesh inherit the fallback point's horizontal
+  displacement, including where remeshing flattens a raised bottom ([#171]).
+- Remeshed surface nodes inherit their reference elevation from the closest point on the old
+  surface. An initially level surface keeps its datum through repeated remeshing. The reported
+  vertical displacement includes any reshaping of the surface by MMG ([#171]).
+- Mesh options with a NaN, an infinity or a value the meshers cannot meet are refused at
+  input (exit code 11) instead of hanging Triangle or TetGen, stopping MMG (exit 41) or
+  remeshing with a silently coarsened, refined or never-triggered mesh: `mesh.smallest_size`
+  (nonnegative; positive when MMG2D can run), `mesh.largest_size`, `mesh.min_quality`
+  (0 to 1), `mesh.min_angle` (2D, at most 34 degrees), `mesh.max_ratio` (3D, nonpositive
+  or at least 1.2), `mesh.mmg_hausd_factor`, `mesh.mmg_init_coarsening_factor` (at least 1),
+  `mesh.min_tet_angle` (3D, in [0, 45) degrees when the quality switch is on),
+  `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio`,
+  `mesh.mmg_remesh_defensive_quality_ratio`, `mesh.mmg_remesh_size_recovery_ratio`,
+  `mesh.mmg_aniso_wall_ratio` and the two `mesh.remesh_deborah_*` thresholds ([#169]).
+- A uniform initial mesh's area or volume cap below 5e-7 (mesh units) reached Triangle and
+  TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
+  six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
+  of 8.7e-5 ([#169]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -384,7 +411,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   stresses spread over about 1e-3 to 1e-1 of their mean, no longer stores a
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
-  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160]).
+  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,
@@ -770,3 +797,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
+[#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
+[#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
