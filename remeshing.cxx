@@ -5077,7 +5077,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                // Reest temperature of the bottom nodes to mantle temperature
+                // Reset the bottom nodes to the bottom's initial maximum (initial_temperature)
                 (*var.temperature)[n] = var.bottom_temperature;
             }
         }
