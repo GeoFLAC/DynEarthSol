@@ -392,6 +392,15 @@ static void declare_parameters(opt::Registry &cfg,
          "Keep interpolated boundary velocities. Requires dry explicit physical inertia. Multiple "
          "materials require mesh.conservative_material_remap.\n")
 
+        ("mesh.conservative_stress_remap", opt::value<bool>(&p.mesh.conservative_stress_remap)->default_value(false),
+         "Experimental correction of the overlap-weighted stress in a dry explicit run. "
+         "The force target is the interpolated old nodal acceleration times the new nodal mass. "
+         "On free velocity components the solver removes the force residual along allowed rigid "
+         "motions. Newton minimizes the volume-weighted stress change subject to the remaining "
+         "force target and, for plastic rheologies, the Mohr-Coulomb and tension yield limits. "
+         "Rate-and-state strength uses the transferred friction coefficient. Volume outside the "
+         "old mesh uses the default stress remap. The run stops if the solve fails to converge.\n")
+
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
          "(frozen) and rebuilds the rest. This key is the plastic-strain increment since the last "
@@ -2474,6 +2483,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             (p.control.is_quasi_static || p.control.has_PT || p.control.has_hydraulic_diffusion ||
              (p.mat.nmat > 1 && !p.mesh.conservative_material_remap)))
             die(EXIT_CONFIG_VALUE, "mesh.conservative_momentum_remap requires dry explicit physical inertia and conservative material remapping when there is more than one material.");
+
+        if (p.mesh.conservative_stress_remap && (p.control.has_PT || p.control.has_hydraulic_diffusion))
+            die(EXIT_CONFIG_VALUE, "mesh.conservative_stress_remap requires a dry run without PT.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);

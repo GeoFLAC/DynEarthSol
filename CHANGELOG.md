@@ -37,6 +37,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   so that remeshing keeps linear momentum in dry runs with physical inertia,
   including the inventories of cut and restored regions. Inflow density follows
   the inlet temperature.
+- Experimental `mesh.conservative_stress_remap` for dry explicit runs. The
+  correction starts from the overlap-weighted stress and uses the default
+  stress remap outside the old mesh. It matches the force target on free
+  velocity components after removing the force residual along allowed rigid
+  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
+  The run stops if the constrained solve fails to converge.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
