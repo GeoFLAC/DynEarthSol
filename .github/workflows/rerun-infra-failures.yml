@@ -53,5 +53,10 @@ jobs:
           newest=$(gh api -X GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
             -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
           [ "$newest" = "$RUN_ID" ] || { echo "Run $newest replaced run $RUN_ID: it is not rerun."; exit 0; }
+          # A newer attempt keeps the run's ID, so the check above misses it: a rerun
+          # then fails on a running attempt or repeats a finished one.
+          now=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.status) \(.run_attempt)"')
+          [ "$now" = "completed $ATTEMPT" ] \
+            || { echo "Run $RUN_ID has moved on from attempt $ATTEMPT (now: $now): it is not rerun."; exit 0; }
           echo "Every failed job of attempt $ATTEMPT failed on GitHub's side: rerunning run $RUN_ID."
           gh run rerun "$RUN_ID"
