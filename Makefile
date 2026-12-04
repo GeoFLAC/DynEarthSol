@@ -388,7 +388,8 @@ ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 	else ifeq ($(opt), 2)
 		CXXFLAGS += -O2
 	else ifeq ($(opt), 3)
-		CXXFLAGS += -march=native -O3 -ffast-math -funroll-loops
+		## -ffast-math assumes no NaN or infinity; -fno-finite-math-only keeps the NaN checks.
+		CXXFLAGS += -march=native -O3 -ffast-math -fno-finite-math-only -funroll-loops
 	else # debugging
 		CXXFLAGS += -O0
 		ifeq ($(opt), -1)
@@ -486,7 +487,8 @@ else ifneq (, $(findstring g++, $(CXX_BACKEND))) # if using any version of g++
 	else ifeq ($(opt), 2)
 		CXXFLAGS += -O2
 	else ifeq ($(opt), 3) # experimental, use at your own risk :)
-		CXXFLAGS += -march=native -O3 -ffast-math -funroll-loops
+		## -ffast-math assumes no NaN or infinity; -fno-finite-math-only keeps the NaN checks.
+		CXXFLAGS += -march=native -O3 -ffast-math -fno-finite-math-only -funroll-loops
 	else # debugging flags
 		CXXFLAGS += -O0 -fbounds-check -ftrapv
 		ifeq ($(opt), -1)

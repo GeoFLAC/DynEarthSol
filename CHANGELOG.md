@@ -310,6 +310,20 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Remeshed surface nodes inherit their reference elevation from the closest point on the old
   surface. An initially level surface keeps its datum through repeated remeshing. The reported
   vertical displacement includes any reshaping of the surface by MMG ([#171]).
+- Mesh options with a NaN, an infinity or a value the meshers cannot meet are refused at
+  input (exit code 11) instead of hanging Triangle or TetGen, stopping MMG (exit 41) or
+  remeshing with a silently coarsened, refined or never-triggered mesh: `mesh.smallest_size`
+  (nonnegative; positive when MMG2D can run), `mesh.largest_size`, `mesh.min_quality`
+  (0 to 1), `mesh.min_angle` (2D, at most 34 degrees), `mesh.max_ratio` (3D, nonpositive
+  or at least 1.2), `mesh.mmg_hausd_factor`, `mesh.mmg_init_coarsening_factor` (at least 1),
+  `mesh.min_tet_angle` (3D, in [0, 45) degrees when the quality switch is on),
+  `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio`,
+  `mesh.mmg_remesh_defensive_quality_ratio`, `mesh.mmg_remesh_size_recovery_ratio`,
+  `mesh.mmg_aniso_wall_ratio` and the two `mesh.remesh_deborah_*` thresholds ([#169]).
+- A uniform initial mesh's area or volume cap below 5e-7 (mesh units) reached Triangle and
+  TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
+  six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
+  of 8.7e-5 ([#169]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -720,4 +734,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
 [#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
+[#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
