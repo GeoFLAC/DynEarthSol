@@ -128,7 +128,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   `ic.Connectivity_filename` its elements (node numbers counted from 0, in
   either orientation) and `ic.Temp_filename` one temperature per line, in the
   order of the nodes; blank lines and lines starting with `#` are skipped.
-  A point outside the source mesh uses its nearest node. It
+  A point outside the source mesh uses its nearest node, and a warning gives the
+  number of such points and the largest distance to that node. It
   stops with exit 12, naming the line, node or element, when a line does not
   hold the numbers it needs, the temperature file does not hold one
   temperature per node, a file has no nodes or elements, a node number is out
