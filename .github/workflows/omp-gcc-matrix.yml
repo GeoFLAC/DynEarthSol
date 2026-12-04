@@ -33,9 +33,13 @@ jobs:
       matrix:
         gcc: [8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-latest
-    container: gcc:${{ matrix.gcc }}
+    # Docker Hub's official gcc images, from their mirror on Amazon ECR Public:
+    # Docker Hub refuses a pull now and then.
+    container: public.ecr.aws/docker/library/gcc:${{ matrix.gcc }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       # As in nvc-build; `|| true` tolerates act runs from a git worktree.
       - name: Fix git safe directory
@@ -57,6 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5

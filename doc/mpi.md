@@ -245,9 +245,10 @@ owned nodes (`mpi_node_end(var)`); the exchange fills the ghosts. Node assembly
 that can overlap communication uses `mpi_gather_passes()` and
 `mpi_gather_nodes()`, as `update_temperature()` does.
 
-**3. Scalars.** `Command` carries the step, time, `dt`, the velocity and
-timestep bounds, the surface velocity, the operation's argument and two
-switches; `Impl::command()` copies them into each rank's variables. A new scalar
+**3. Scalars.** `Command` carries the step, time, `dt`, the `dt` of the last
+mesh motion (`motion_dt`, zero without a pending increment), the velocity and timestep bounds, the surface
+velocity, the operation's argument and two switches; `Impl::command()` copies
+them into each rank's variables. A new scalar
 that the kernel reads goes into both. A global scalar result comes from a
 reduction (`minimum()`, `sum()`, `maximum()`). If rank 0's time loop reads it
 afterwards, copy it to `master` in the case (`if (rank == 0) master->... = ...`),

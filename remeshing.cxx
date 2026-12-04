@@ -2234,6 +2234,14 @@ int collect_bad_output(const Param &param, const MMGOutput &out,
     return nbad;
 }
 
+void warn_bad_output_without_frozen(int nbad)
+{
+    std::cout << "      [quality] WARNING: MMG output has " << nbad
+              << " below-min_quality/tiny element(s) and nothing frozen in reach; keeping this "
+                 "mesh (a tiny element where the free surface meets a wall can need a larger "
+                 "mmg_hausd_factor).\n";
+}
+
 // Post-output gate: around each MMG output element that collect_bad_output flags (MMG repaired
 // the trigger element, frozen neighbours blocked the fix, the badness moved next door), unfreeze
 // the still-required input entities with GRADED freedom:
@@ -2246,6 +2254,14 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
                              int attempt,
                              std::vector<char> &req_node, std::vector<char> &req_elem)
 {
+    const auto required = [](char flag) { return flag != 0; };
+    if (std::none_of(req_node.begin(), req_node.end(), required)
+        && std::none_of(req_elem.begin(), req_elem.end(), required)) {
+        const int nbad = collect_bad_output(param, out, nullptr, nullptr);
+        if (nbad) warn_bad_output_without_frozen(nbad);
+        return 0;
+    }
+
     std::vector<double> bad_c;    // bad output element centroids (NDIMS each)
     std::vector<double> bad_r;    // matching locality radii (longest edge)
     std::vector<double> bad_q, bad_v;   // their quality and volume / tiny_vol, for the retry line
@@ -2337,11 +2353,7 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
             if (!req_node[el[k]]) { req_elem[e] = 0; ++nfreed_hinge; break; }
     }
     const int nfreed = nfreed_core + nfreed_hinge;
-    if (!nfreed)
-        std::cout << "      [quality] WARNING: MMG output has " << nbad
-                  << " below-min_quality/tiny element(s) and nothing frozen in reach; keeping this "
-                     "mesh (a tiny element where the free surface meets a wall can need a larger "
-                     "mmg_hausd_factor).\n";
+    if (!nfreed) warn_bad_output_without_frozen(nbad);
     else {
         // each bad element: low quality and/or tiny volume, and where, so a spot that
         // fails at every remesh is recognisable
@@ -4373,7 +4385,7 @@ int nearest_patch_node(const Variables &var, int n, int nd, Use use)
 // at their position, the wall-normal coord0 from SideProfile::wall_shift and, in 3D, the
 // along-strike coord0 from a neighbour. The band's elements get zero strain and the profile
 // radiogenic source; stress and RSF keep their remap. Then, inflow or not, the coord0 that the
-// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated.
+// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated horizontally.
 // MUST run before the plstrain_remesh snapshot, so the zeroed plstrain seeds the freeze baseline.
 void restore_side_fields(const Param &param, Variables &var,
                          const SideInflowState &sis, const std::vector<char> &node_outside)
@@ -4494,10 +4506,9 @@ void restore_side_fields(const Param &param, Variables &var,
     // just outside the old one, so the fallback copied coord0 from the nearest old node, up to an
     // element away. Re-seat the horizontal components from the displacement of the nearest
     // connected node whose coord0 is no such copy: a top node for a top node, a node above the
-    // floor for a bottom one (remesh() does the same for the pure-bottom nodes). A top node takes
-    // the source's vertical reference itself: along the top it varies only with the initial
-    // topography, the vertical displacement also with surface processes. remesh() resets a bottom
-    // node's vertical reference. The error left is |grad u| x one spacing. Only coord0 needs this:
+    // floor for a bottom one (remesh() does the same for the pure-bottom nodes). The top's vertical
+    // reference comes from the surface trace; remesh() resets the bottom's vertical reference.
+    // The error left is |grad u| x one spacing. Only coord0 needs this:
     // a smooth field is off only by its change over that distance, and update_temperature
     // re-imposes the top temperature. The other outside nodes (mid-wall, interior) keep the copy,
     // with a warning.
@@ -4527,11 +4538,8 @@ void restore_side_fields(const Param &param, Variables &var,
         if (m < 0) continue;   // keeps the copy; the log below counts it
         for (int d = 0; d < NDIMS-1; ++d)
             (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        if (top) {
-            (*var.coord0)[n][NDIMS-1] = (*var.coord0)[m][NDIMS-1];
-            ++count_top;
-        } else
-            ++count_bot;
+        if (top) ++count_top;
+        else ++count_bot;
     }
 
     if (param.mesh.meshing_verbosity >= 0) {
@@ -4942,7 +4950,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                            rs, true);
 
             // interpolating fields defined on nodes
-            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, rs);
+            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.connectivity_surface, rs);
         }
 
         create_support(var);

@@ -46,11 +46,15 @@ COPY --from=sdk /opt/nvidia/hpc_sdk /opt/nvidia/hpc_sdk
 # not, and the build leans on more of it than just the compiler:
 #   gcc, g++       nvc++ has no standard library of its own (see the FROM note),
 #                  and the mmg build names them explicitly.
-#   git            the Makefile initialises the nanoflann, knn-bvh and mmg
-#                  submodules itself and aborts outright when git is missing;
-#                  the workflow also marks the checkout a safe.directory first.
+#   git            actions/checkout fetches the nanoflann, knn-bvh and mmg
+#                  submodules with it, and stops on `submodules:` without
+#                  it. The workflow also marks the checkout a safe.directory
+#                  first.
 #   ca-certificates  so those submodule fetches can reach github.com.
 #   cmake          configures the mmg submodule.
+#   python3        the Makefile maps each build feature to its objects with
+#                  utils/gen_feature_deps.py; without it every object
+#                  depends on every feature.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-install-recommends \
@@ -61,7 +65,8 @@ RUN apt-get update && \
     git \
     libhdf5-serial-dev \
     make \
-    pkg-config && \
+    pkg-config \
+    python3 && \
     rm -rf /var/lib/apt/lists/*
 
 # Fail here, while the image is still being built, rather than after it has been
@@ -70,7 +75,7 @@ RUN apt-get update && \
 # something they need cannot reach the tag.
 COPY docker/acc_check.cxx docker/nvcc_check.cu /tmp/
 RUN set -eux; \
-    for tool in cmake g++ gcc git make nvc++ nvcc pkg-config; do \
+    for tool in cmake g++ gcc git make nvc++ nvcc pkg-config python3; do \
         command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }; \
     done; \
     nvcc -std=c++14 -arch=sm_80 -dc /tmp/nvcc_check.cu -o /tmp/nvcc_check.o; \

@@ -35,6 +35,8 @@ oblique horizontal normals and imposed edge motion; pressure-only responses for
 elastic/Maxwell/viscous/EP/EVP at Biot coefficients 0, 0.6 and 1; plane-strain yy;
 repeated shear and yielded plastic trials; and frozen initial RSF properties.
 It does not qualify full-solve convergence, remeshing or physical RSF aging.
+`rotate_stress` is checked against dt·(Ω·σ − σ·Ω) under a rigid spin, for
+stress and strain, and a uniaxial stress is turned through 45 degrees.
 
 `../functional/pt_initial_checkpoint.py EXECUTABLE CONFIG OUTPUT_DIRECTORY`
 uses a supplied short PT case to check that frame-zero initialization

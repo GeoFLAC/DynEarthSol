@@ -358,6 +358,18 @@ def main():
         print(f"{case}: restart on two ranks from an MPI checkpoint: "
               f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
 
+    # Explicit global velocity scaling changes dt every step, and update_stress() strains the
+    # elements over the dt of the last mesh motion, which the ranks get with each command.
+    cfg = configure(2, True, 1000, steps=40, output_interval=10)
+    cfg["control"]["use_global_velocity_scaling"] = "yes"
+    reference, _ = run("gvs-parent", cfg, executables["serial"])
+    for ranks in (r for r in args.ranks if r > 1):
+        current, timing = run(f"gvs-mpi{ranks}", cfg, executables["mpi"], ranks)
+        exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
+        results["checks"].append(dict(case="gvs", ranks=ranks, bit_exact=exact, timing=timing))
+        print(f"gvs: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
+              flush=True)
+
     # Surface option 1 runs on the ranks between mesh checks, so the 3D checkpoints written
     # between them hold surface accumulators collected from the ranks.
     if args.serial3d:
@@ -543,7 +555,9 @@ def main():
         log, _ = execute(command + ["model.cfg"], directory, env, expected_failure=True)
         if log.count("[DES exit 54]") != 1 or log.count("no admissible Mohr-Coulomb return") != 1:
             raise RuntimeError(f"{label}: expected one rejected-return report and DES exit 54")
-        reports[label] = [line for line in log.splitlines()
+        # Open MPI 5's launcher ends some of its help messages with a NUL byte, so a report
+        # line that arrives after one starts with that NUL.
+        reports[label] = [line.lstrip("\0") for line in log.splitlines()
                           if "no admissible Mohr-Coulomb return" in line or "First element" in line]
     if reports["serial"] != reports[f"mpi{ranks}"]:
         raise RuntimeError(f"The rejected-return reports differ: {reports}")

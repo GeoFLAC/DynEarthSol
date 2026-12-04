@@ -77,22 +77,20 @@ static void principal_values3(T s, double p[3])
 /* Eigenvalues AND eigenvectors, p ascending, v holding eigenvectors as columns.
  * Vendored dsyevh3 gets the deviator: on the full tensor its Cardano
  * discriminant cancels terms of order mean^6, and a nearly isotropic stress
- * gets vectors that are not orthonormal.
+ * gets vectors that are not orthonormal. The deviator is formed in its own
+ * array before unflatten_stress3: nvc++ 25.7 miscompiles the device code that
+ * subtracts the mean from the unflattened matrix in place.
  */
 #pragma acc routine seq
 template <typename T>
 static void principal_stresses3(T s, double p[3], double v[3][3])
 {
     const double mean = trace(s) / 3;
+    const double deviator[6] = {s[0] - mean, s[1] - mean, s[2] - mean, s[3], s[4], s[5]};
     double a[3][3];
-    unflatten_stress3(s, a);
-    a[0][0] -= mean;
-    a[1][1] -= mean;
-    a[2][2] -= mean;
+    unflatten_stress3(deviator, a);
     dsyevh3(a, v, p);
-    p[0] += mean;
-    p[1] += mean;
-    p[2] += mean;
+    for (int i = 0; i < 3; ++i) p[i] += mean;
     sort_principal3(p, v);
 }
 
@@ -2092,6 +2090,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_maximum_shear;
     const bool start_angles = param.control.iterative_return_mapping_option == 0;
+    // An explicit GVS increment uses the interval that moved the mesh with the
+    // current velocity. A PT trial uses the interval of the step it solves.
+    // Isostasy advances explicitly even when the subsequent steps use PT.
+    const double strain_dt = (param.control.use_global_velocity_scaling &&
+                              !trial_reference_geometry && var.motion_dt > 0.0)
+        ? var.motion_dt : var.dt;
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;
@@ -2102,7 +2106,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, maxwell_material, initial_equilibrium, \
-                     needs_projected_velocity, start_angles) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
+                     needs_projected_velocity, start_angles, strain_dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
@@ -2164,7 +2168,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // Biot storage and Maxwell's bulk stress use the same step's dilatation.
         double maxwell_dv = 0;
         if (maxwell_material)
-            maxwell_dv = strain_volume ? trace(edot)*var.dt
+            maxwell_dv = strain_volume ? trace(edot)*strain_dt
                 : (*var.volume)[e] / (*var.volume_old)[e] - 1;
 
         double continuum_rate = 0.0;
@@ -2179,14 +2183,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // update strain with strain rate
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
-            es[i] += edot[i] * var.dt;
+            es[i] += edot[i] * strain_dt;
         }
 
         // modified strain increment
         double de[NSTR];
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
-            de[i] = edot[i] * var.dt;
+            de[i] = edot[i] * strain_dt;
         }
 
         // delta_plstrain is the plastic-strain increment of THIS step (output as
@@ -2233,7 +2237,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
-                maxwell(bulkm, shearm, viscosity[e], var.dt, maxwell_dv, de, s,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, s,
                         use_stressyy ? &syy : nullptr, dpp);
             }
             break;
@@ -2271,7 +2275,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, maxwell_dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, sv,
                         use_stressyy ? &svyy : nullptr, dpp);
                 double svII = use_stressyy ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
@@ -2361,7 +2365,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, maxwell_dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, sv,
                         use_stressyy ? &svyy : nullptr, dpp);
                 double svII = use_stressyy ? second_invariant2(sv, svyy) : second_invariant2(sv);
 

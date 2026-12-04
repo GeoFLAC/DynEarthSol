@@ -549,7 +549,7 @@ bool whole_surface_step(const Param& param, const Variables& var) {
 // Root broadcasts one command per operation; workers mirror its scalars.
 struct Command {
     int operation, steps;
-    double time, dt, max_vbc, max_vel, global_dt, surface_vel, argument;
+    double time, dt, motion_dt, max_vbc, max_vel, global_dt, surface_vel, argument;
     bool hydraulic, body_adjustment;
 };
 }
@@ -643,6 +643,7 @@ struct MpiSimulation::Impl {
         local.steps = received.steps;
         local.time = received.time;
         local.dt = received.dt;
+        local.motion_dt = received.motion_dt;
         local.max_vbc_val = received.max_vbc;
         local.max_global_vel_mag = received.max_vel;
         local.global_dt_min = received.global_dt;
@@ -1655,6 +1656,7 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
     command.steps = var.steps;
     command.time = var.time;
     command.dt = var.dt;
+    command.motion_dt = var.motion_dt;
     command.max_vbc = var.max_vbc_val;
     command.max_vel = var.max_global_vel_mag;
     command.global_dt = var.global_dt_min;
