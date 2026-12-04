@@ -2009,6 +2009,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_maximum_shear;
     const bool start_angles = param.control.iterative_return_mapping_option == 0;
+    // An explicit GVS increment uses the interval that moved the mesh with the
+    // current velocity. A PT trial uses the interval of the step it solves.
+    // Isostasy advances explicitly even when the subsequent steps use PT.
+    const double strain_dt = (param.control.use_global_velocity_scaling &&
+                              !trial_reference_geometry && var.motion_dt > 0.0)
+        ? var.motion_dt : var.dt;
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;
@@ -2019,7 +2025,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, initial_equilibrium, \
-                     needs_projected_velocity, start_angles) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
+                     needs_projected_velocity, start_angles, strain_dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) // TODO: ACC: CPU and GPU results are differet because of using 3x3 in elasto_plastic
@@ -2105,14 +2111,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // update strain with strain rate
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
-            es[i] += edot[i] * var.dt;
+            es[i] += edot[i] * strain_dt;
         }
 
         // modified strain increment
         double de[NSTR];
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
-            de[i] = edot[i] * var.dt;
+            de[i] = edot[i] * strain_dt;
         }
 
         // delta_plstrain is the plastic-strain increment of THIS step (output as
@@ -2167,7 +2173,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 viscosity[e] = var.mat->visc(e);
                 double dv = trial_reference_geometry ? trace(edot)*var.dt
                     : (*var.volume)[e] / (*var.volume_old)[e] - 1;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, s,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, dv, de, s,
                         trial_reference_geometry && var.mat->is_plane_strain ? &syy : nullptr,
                         trial_reference_geometry ? dpp : 0);
             }
@@ -2216,7 +2222,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
                 const bool plane_trial = trial_reference_geometry && var.mat->is_plane_strain;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, dv, de, sv,
                         plane_trial ? &svyy : nullptr, trial_reference_geometry ? dpp : 0);
                 double svII = plane_trial ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
@@ -2334,7 +2340,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
                 const bool plane_trial = trial_reference_geometry && var.mat->is_plane_strain;
-                maxwell(bulkm, shearm, viscosity[e], var.dt, dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, dv, de, sv,
                         plane_trial ? &svyy : nullptr, trial_reference_geometry ? dpp : 0);
                 double svII = plane_trial ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
