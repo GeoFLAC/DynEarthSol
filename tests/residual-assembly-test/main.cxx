@@ -813,6 +813,28 @@ static void test_material_trials() {
                     check("history restored",(*state)[e],10);
                 }
             }
+            if (model==MatProps::rh_maxwell && alpha==0) {
+                baseline->restore(m->var);
+                m->param.control.has_moving_mesh=true;
+                m->param.control.use_global_velocity_scaling=true;
+                m->var.motion_dt=0.2;
+                m->var.volume_old=&m->volume;
+                // Steady Maxwell shear: 2 * viscosity * strain rate.
+                for (int e=0;e<ne;++e) {
+                    m->stress[e][NDIMS]=4e7;
+                    m->strain_rate[e][NDIMS]=0.02;
+                }
+                update_stress(m->param,m->var,m->stress,*yy,*dp,*visc,*strain,*pls,*dpls,
+                              m->strain_rate,m->pressure,m->pressure_increment,m->vel,
+                              *friction,*state);
+                #pragma acc wait
+                for (int e=0;e<ne;++e) {
+                    check("GVS Maxwell steady shear",m->stress[e][NDIMS],4e7);
+                    check("GVS Maxwell motion strain",(*strain)[e][NDIMS],0.004);
+                }
+                m->param.control.use_global_velocity_scaling=false;
+                m->param.control.has_moving_mesh=false;
+            }
             if ((model==MatProps::rh_ep || model==MatProps::rh_evp) && alpha==0) {
                 double first_plastic=0, first_shear=0;
                 for(int trial=0;trial<5;++trial) {
