@@ -9,6 +9,7 @@ Usage: check_external_temperature.py --exe ../../dynearthsol2d [--exe3d ../../dy
 """
 import argparse
 import itertools
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -149,6 +150,32 @@ def check_2d(folder, exe):
     separated = external(folder, 'separated', covering, field(covering), [(0, 1, 2), (3, 4, 5)])
     expect_field('a nearer disconnected component does not hide the containing element',
                  folder, 'separated', run(folder, 'separated', exe, separated), field)
+
+    # A source mesh over part of the box: a node past its right side takes the
+    # temperature of its nearest source node, and the warning counts those nodes
+    # and gives the largest distance to that node.
+    right = .53 * LENGTH
+    part = np.array([[-1e3, 1e3], [right, 1e3], [right, -DEPTH - 1e3], [-1e3, -DEPTH - 1e3]])
+    r = run(folder, 'part', exe, external(folder, 'part', part, field(part), [(0, 1, 2), (0, 2, 3)]))
+    if r.returncode != 0:
+        expect('nodes outside a partial source mesh take their nearest node', False,
+               'exit %d' % r.returncode)
+    else:
+        x = Dynearthsol(str(folder / 'part')).read_field(0, 'coordinate')
+        t = Dynearthsol(str(folder / 'part')).read_field(0, 'temperature')
+        out = x[:, 0] > right
+        distance = np.linalg.norm(x[:, None, :] - part[None, :, :], axis=2)
+        expected = np.where(out, field(part)[np.argmin(distance, axis=1)], field(x))
+        error = np.abs(t - expected).max()
+        expect('nodes outside a partial source mesh take their nearest node', error < 1e-6,
+               'largest difference %.3g K' % error)
+        found = re.search(r'at (\d+) node\(s\) outside the source mesh, at most (\S+) m from it',
+                          r.stdout)
+        farthest = distance.min(axis=1)[out].max()
+        expect('the warning gives the number of outside nodes and their largest distance',
+               found is not None and int(found.group(1)) == out.sum()
+               and abs(float(found.group(2)) - farthest) <= 1e-5 * farthest,
+               found.group(0) if found else 'no warning')
 
     length = 4e-8
     square = length * np.array([[0, -1], [1, -1], [1, 0], [0, 0]])

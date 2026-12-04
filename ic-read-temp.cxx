@@ -98,7 +98,9 @@ static void interpolate_external_temperature(const Variables &var, const array_t
     PointCloud node_cloud(coord);
     NANOKDTree nodes(NDIMS, node_cloud);
     int outside = 0;
-    #pragma omp parallel default(none) shared(var, coord, conn, bary, source, target, groups, nodes) reduction(+:outside)
+    double farthest2 = 0.0;   // squared distance from an outside node to its nearest source node
+    #pragma omp parallel default(none) shared(var, coord, conn, bary, source, target, groups, nodes) \
+        reduction(+:outside) reduction(max:farthest2)
     {
         std::vector<nanoflann::ResultItem<NANOKDTree::IndexType, double>> candidates;
         #pragma omp for
@@ -135,6 +137,7 @@ static void interpolate_external_temperature(const Variables &var, const array_t
             if (donor < 0) {
                 target[n] = source[nearest];
                 ++outside;
+                farthest2 = std::max(farthest2, nearest_distance2);
                 continue;
             }
             double value = 0.0, sum = 0.0;
@@ -147,7 +150,8 @@ static void interpolate_external_temperature(const Variables &var, const array_t
     }
     if (outside)
         std::cerr << "Warning: external temperature uses the nearest source node at "
-                  << outside << " node(s) outside the source mesh.\n";
+                  << outside << " node(s) outside the source mesh, at most "
+                  << std::sqrt(farthest2) << " m from it.\n";
 }
 
 // ic.temperature_option = 91: interpolates to the nodes a temperature given at the nodes of
