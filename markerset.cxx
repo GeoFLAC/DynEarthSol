@@ -308,7 +308,7 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
                 mcoord[j] += coord_surf[k][j] * eta[k];
         }
 
-        double base = compute_area_facet(coord_surf);
+        double base = compute_area_facet(param, coord_surf);
 
         // height of marker
         double dv_apply = (*var.volume)[e] / nmarkers;
@@ -328,7 +328,13 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
         }
 
         edvacc[i] -= dv_apply;
-        mcoord[NDIMS-1] -= edh * marker_dh_applied_ratio;
+        if (param.mesh.geometry_option == 0)
+            mcoord[NDIMS-1] -= edh * marker_dh_applied_ratio;
+        else {  // below the surface along the radius
+            double up[NDIMS];
+            up_direction(param, mcoord, up);
+            for (int d=0; d<NDIMS; ++d) mcoord[d] -= edh * marker_dh_applied_ratio * up[d];
+        }
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
 
@@ -386,17 +392,25 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
             slope = 0.0;
             // aspect_deg = -1.0;
         } else {
-            // slope: normal vector and z-axis angle
-            slope = std::acos(nz / norm);
+            // slope: the angle between the normal and up
+            double nup = nz;
+            if (param.mesh.geometry_option != 0) {
+                double up[NDIMS];
+                up_direction(param, mcoord, up);
+                nup = nx * up[0] + ny * up[1] + nz * up[2];
+            }
+            slope = std::acos(nup / norm);
             // asmith: direction of maximum slope (relative to north, clockwise)
             // aspect_deg = std::atan2(ny, nx) * 180.0 / M_PI;
             // aspect_deg = 90.0 - aspect_deg;
             // if (aspect_deg < 0) aspect_deg += 360.0;
         }
 #else
-        double slope = ( coord_surf[0][NDIMS-1] - coord_surf[1][NDIMS-1] ) / ( coord_surf[0][0] - coord_surf[1][0] );
+        const double run = param.mesh.geometry_option == 0 ? coord_surf[0][0] - coord_surf[1][0]
+            : param.mesh.outer_radius * radial_edge_angle(coord_surf[1], coord_surf[0]);
+        double slope = (elevation(param, coord_surf[0]) - elevation(param, coord_surf[1])) / run;
 #endif
-        double water_depth = var.surfinfo.base_level - mcoord[NDIMS-1];
+        double water_depth = var.surfinfo.base_level - elevation(param, mcoord);
 
         // double distance = 0.;
         // if (mcoord[0] >= src_locs[0] && mcoord[0] <= src_locs[1]) {
@@ -700,7 +714,7 @@ int MarkerSet::layered_initial_mattype( const Param& param, const Variables &var
     int mt = param.ic.layer_mattypes[param.ic.layer_mattypes.size() - 1];
     const double_vec &layers = param.ic.mattype_layer_depths;
     for (std::size_t i=0; i<layers.size(); ++i) {
-        if (x[NDIMS-1] >= -param.mesh.zlength * layers[i]) {
+        if (elevation(param, x) >= -param.mesh.zlength * layers[i]) {
             mt = param.ic.layer_mattypes[i];
             break;
         }
@@ -910,17 +924,17 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
 
 
 void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const {
-        // Interpolate the vertical coordinate and temperature at the marker.
-        Z = T = 0;
-        ConstShapefnAccessor eta = (*_eta)[m];
-        ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
-        for (int i=0; i<NODES_PER_ELEM; ++i) {
-            Z += (*var.coord)[conn[i]][NDIMS-1] * eta[i];
-            T += (*var.temperature)[conn[i]] * eta[i];
-        }
+    // Interpolate the vertical coordinate and temperature at the marker.
+    Z = T = 0;
+    ConstShapefnAccessor eta = (*_eta)[m];
+    ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
+    for (int i=0; i<NODES_PER_ELEM; ++i) {
+        Z += (*var.coord)[conn[i]][NDIMS-1] * eta[i];
+        T += (*var.temperature)[conn[i]] * eta[i];
+    }
 
-        // Reference pressure at the marker's elevation relative to the datum.
-        P = ref_pressure(param, Z);    
+    // Reference pressure at the marker's elevation relative to the datum.
+    P = ref_pressure(param, Z);
 }
 
 
@@ -945,6 +959,9 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
             // current by the viscous and Maxwell updates.
             P = -trace((*var.stress)[(*_elem)[m]]) / NDIMS;
         for (int d=0; d<NDIMS-1; ++d) xzeff[d] = p[d];
+#ifndef THREED
+        xzeff[0] = along_surface(topo.radius, middle_angle(param), p);
+#endif
         xzeff[NDIMS-1] = Z;
 }
 
@@ -1509,13 +1526,13 @@ namespace {
 
     // The restored side wall (SIDEWALL_* order) whose profile replenishes element e: the last
     // profiled wall that e touches (the later wall wins, as in restore_side_fields), -1 if none.
-    int side_profile_wall(const Variables &var, int e)
+    int side_profile_wall(const Param &param, const Variables &var, int e)
     {
         ConstConnAccessor conn = (*var.connectivity)[e];
         for (int t = NSIDEWALL - 1; t >= 0; --t) {
             if (var.side_profile[t].empty()) continue;
             for (int k = 0; k < NODES_PER_ELEM; ++k)
-                if ((*var.bcflag)[conn[k]] & SIDEWALL_FLAG[t]) return t;
+                if ((*var.bcflag)[conn[k]] & side_wall_flag(param.mesh, t)) return t;
         }
         return -1;
     }
@@ -1523,14 +1540,14 @@ namespace {
     // Element e's centroid in side wall t's profile coordinates: along-strike position s and depth
     // rel below the column top ref_z. The side-profile replenishment and the inflow-band
     // correction both locate an element here, so they agree on its material.
-    void side_profile_elem_centroid(const Variables &var, int e, int t, double ref_z,
-                                    double &s, double &rel)
+    void side_profile_elem_centroid(const Param &param, const Variables &var, int e, int t,
+                                    double ref_z, double &s, double &rel)
     {
         ConstConnAccessor conn = (*var.connectivity)[e];
         double cs = 0., cz = 0.;
         for (int k = 0; k < NODES_PER_ELEM; ++k) {
-            cs += side_wall_strike((*var.coord)[conn[k]], t);
-            cz += (*var.coord)[conn[k]][NDIMS-1];
+            cs += side_wall_strike(param.mesh, (*var.coord)[conn[k]], t);
+            cz += elevation(param, (*var.coord)[conn[k]]);
         }
         s = cs / NODES_PER_ELEM;
         rel = ref_z - cz / NODES_PER_ELEM;
@@ -1549,17 +1566,17 @@ namespace {
         // column top of each side wall (SideProfile)
         double ref_z[NSIDEWALL];
         for (int t = 0; t < NSIDEWALL; ++t)
-            ref_z[t] = side_wall_top_z(var, t) - var.side_profile[t].top_rise;
+            ref_z[t] = side_wall_top_z(param, var, t) - var.side_profile[t].top_rise;
 
         for (const auto& pair : side_elems) {
             int e = pair.first;
             int num_marker_in_elem = pair.second;
-            const int t = side_profile_wall(var, e);
+            const int t = side_profile_wall(param, var, e);
             if (t < 0)
                 die(EXIT_INTERNAL_UNREACHABLE, "side-profile replenishment: no profiled wall");
             const SideProfile &prof = var.side_profile[t];
             double s, rel;
-            side_profile_elem_centroid(var, e, t, ref_z[t], s, rel);
+            side_profile_elem_centroid(param, var, e, t, ref_z[t], s, rel);
             const bool deposit = prof.in_deposit(rel);
             const int mt = deposit ? param.mat.mattype_sediment : side_profile_mattype_at(prof, s, rel);
             double ti = 0.;
@@ -1638,12 +1655,23 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
     int_vec delete_marker;
     int nchange = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,coord0s,dhacc)
+    #pragma omp parallel for default(none) shared(param,var,coord0s,dhacc)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0;i<var.ntop_elems;i++) {
         ConstConnAccessor tnodes = (*var.connectivity)[(*var.top_elems)[i]];
         ConstArrayIndirectAccessor coord = var.coord->view_const(tnodes);
+
+        if (param.mesh.geometry_option != 0) {  // the nodes moved along the radius
+            for (int k=0; k<NODES_PER_ELEM; ++k) {
+                double x[NDIMS], up[NDIMS];
+                for (int d=0; d<NDIMS; ++d) x[d] = coord[k][d];
+                up_direction(param, x, up);
+                ArrayAccessor c0 = coord0s[i*NODES_PER_ELEM+k];
+                for (int d=0; d<NDIMS; ++d) c0[d] = x[d] - dhacc[tnodes[k]] * up[d];
+            }
+            continue;
+        }
 
         ArrayAccessor c00 = coord0s[i*NODES_PER_ELEM];
         ArrayAccessor c01 = coord0s[i*NODES_PER_ELEM+1];
@@ -1942,7 +1970,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         if (!var.side_profile[t].empty()) have_side_profile = true;
     if (have_side_profile) {
         for (const auto& pr : unplenished_elems) {
-            if (side_profile_wall(var, pr.first) >= 0) side_elems.push_back(pr);
+            if (side_profile_wall(param, var, pr.first) >= 0) side_elems.push_back(pr);
             else filtered.push_back(pr);
         }
         replenish_markers_by_side_profile(param, var, side_elems, 1);
@@ -2013,7 +2041,7 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
         if (prof.empty()) continue;
 
         // column top (SideProfile)
-        const double top_z = side_wall_top_z(var, t);
+        const double top_z = side_wall_top_z(param, var, t);
         if (top_z == -std::numeric_limits<double>::max())   // option 13 rebuilds every wall
             die(EXIT_INTERNAL_ASSERT,
                 "correct_inflow_band_marker_mattype: receiving wall without nodes");
@@ -2021,7 +2049,7 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
 
         std::vector<char> bnode(var.nnode, 0), belem(var.nelem, 0);
         for (int n = 0; n < var.nnode; ++n)
-            if ((*var.bcflag)[n] & SIDEWALL_FLAG[t]) bnode[n] = 1;
+            if ((*var.bcflag)[n] & side_wall_flag(param.mesh, t)) bnode[n] = 1;
         for (int ring = 0; ring < 2; ++ring) {
             for (int e = 0; e < var.nelem; ++e) {
                 if (belem[e]) continue;
@@ -2043,12 +2071,12 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
             ConstConnAccessor conn = (*var.connectivity)[e];
             double zmin = std::numeric_limits<double>::max(), zmax = -zmin;
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                const double z = (*var.coord)[conn[i]][NDIMS-1];
+                const double z = elevation(param, (*var.coord)[conn[i]]);
                 zmin = std::min(zmin, z);
                 zmax = std::max(zmax, z);
             }
             double cs, rel;
-            side_profile_elem_centroid(var, e, t, ref_z, cs, rel);
+            side_profile_elem_centroid(param, var, e, t, ref_z, cs, rel);
             if (prof.in_deposit(rel)) continue;   // no recorded layering in the deposit
             const int expected = side_profile_mattype_at(prof, cs, rel);
             // Window 2h (h = this element's height): a marker that kept its own depth's material

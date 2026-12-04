@@ -17,6 +17,23 @@ namespace { // anonymous namespace
 
 using brc_t = Array2D<double,NODES_PER_ELEM>;
 
+// How far inside an element a point lies: its smallest barycentric coordinate r, the last being
+// 1 less the others (negative outside).
+double min_bary_coord(const double *r)
+{
+    double min_bary = r[0], last = 1.0;
+    for (int d = 0; d < NDIMS; d++) {
+        if (r[d] < min_bary) min_bary = r[d];
+        last -= r[d];
+    }
+    return (last < min_bary) ? last : min_bary;
+}
+
+// A point whose min_bary_coord is above -ON_FACE lies on a face of the element, to round-off; above
+// -ON_CURVED_FACE with mesh.geometry_option 1, whose remeshed oblique walls sit off the old facets
+// (a heuristic).
+constexpr double ON_FACE = 1e-10, ON_CURVED_FACE = 1e-8;
+
 
 void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connectivity,
                        const double_vec &source, double_vec &target, int ntarget)
@@ -89,8 +106,10 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 
 // The old element that encloses new node i at q, with q's barycentric coordinates in r: one
 // around q's nearest old node nn (at squared distance dd), then a capped search outward, else
-// the element of nn with nn's own coordinates, and i is marked in outside_nodes.
+// the element of nn with nn's own coordinates, and i is marked in outside_nodes. If curved
+// (mesh.geometry_option 1), q within ON_CURVED_FACE of a face takes that element.
 static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool interior,
+                                 bool curved,
                                  const Barycentric_transformation &bary,
                                  const array_t &old_coord, const conn_t &old_connectivity,
                                  const Support &old_support,
@@ -115,8 +134,11 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
         return e;
     }
 
-    // loop over (old) elements surrounding nn to find
-    // the element that is enclosing q
+    // loop over (old) elements surrounding nn to find the element that is enclosing q;
+    // if curved, track how far q is outside each (min bary coord) for the on-face test
+    // below, which these elements must enter as the BFS's do
+    int    best_e_patch    = (nn_nelem == 0) ? 0 : nn_elem[0];
+    double best_patch_bary = -1e30;
     for (int j=0; j<nn_nelem; j++) {
         e = nn_elem[j];
         bary.transform(q, e, r);
@@ -125,6 +147,12 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
         // print(std::cout, r, NDIMS);
         // std::cout << '\n';
             return e;
+        }
+        if (!curved) continue;
+        const double min_bary = min_bary_coord(r);
+        if (min_bary > best_patch_bary) {
+            best_patch_bary = min_bary;
+            best_e_patch = e;
         }
     }
 
@@ -153,8 +181,9 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
         int_vec frontier(nn_elem, nn_elem + nn_nelem);
         // Track the element where q is least outside (highest min bary coord).
         // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
-        int    best_e_bfs    = (nn_nelem == 0) ? 0 : nn_elem[0];
-        double best_min_bary = -1e30;
+        // If curved, the nearest node's elements are tested too (ON_CURVED_FACE).
+        int    best_e_bfs    = curved ? best_e_patch : ((nn_nelem == 0) ? 0 : nn_elem[0]);
+        double best_min_bary = curved ? best_patch_bary : -1e30;
 
         const int MAX_LAYERS = 3;
         for (int layer = 0; layer < MAX_LAYERS && !frontier.empty(); layer++) {
@@ -170,13 +199,7 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
                         int candidate = np_elem[jj];
                         if (!visited.insert(candidate).second) continue;
                         bary.transform(q, candidate, r);
-                        // min bary coord = how far inside (negative means outside)
-                        double min_bary = r[0];
-                        for (int d = 1; d < NDIMS; d++)
-                            if (r[d] < min_bary) min_bary = r[d];
-                        double last = 1.0;
-                        for (int d = 0; d < NDIMS; d++) last -= r[d];
-                        if (last < min_bary) min_bary = last;
+                        const double min_bary = min_bary_coord(r);
                         if (min_bary > best_min_bary) {
                             best_min_bary = min_bary;
                             best_e_bfs = candidate;
@@ -191,12 +214,13 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
             }
             frontier = std::move(next_frontier);
         }
-        // BFS exhausted without finding q.
-        // best_min_bary > -1e-10: q is numerically on a face (FP tolerance
-        //   missed it) — use best_e_bfs directly, no fallback needed.
-        if (best_min_bary > -1e-10) {
+        // BFS exhausted without finding q. On a face (ON_FACE, ON_CURVED_FACE), q takes
+        // best_e_bfs directly, no fallback needed.
+        if (best_min_bary > -(curved ? ON_CURVED_FACE : ON_FACE)) {
             e = best_e_bfs;
             bary.transform(q, e, r);
+            if (outside_nodes && best_min_bary <= -ON_FACE)
+                (*outside_nodes)[i] = 2;   // still outside for option 13's inflow restore
             return e;
         }
         // Otherwise the nearest-node fallback below is used. Warn only for an interior
@@ -228,7 +252,7 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
 }
 
 
-void prepare_interpolation(const Variables &var,
+void prepare_interpolation(const Param& param, const Variables &var,
                            const Barycentric_transformation &bary,
                            const array_t &old_coord,
                            const conn_t &old_connectivity,
@@ -300,9 +324,11 @@ void prepare_interpolation(const Variables &var,
 
         neighbor* neighbors = kdtree.search(block_queries, (end - start), max_el);
 
+        // enclosing_old_element's on-face test: wider with mesh.geometry_option 1
+        const bool curved = (param.mesh.geometry_option != 0);
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   affected_old_node, outside_nodes)
+                   affected_old_node, outside_nodes) firstprivate(curved)
         for (int i = start; i < end; i++) {
             
             int local_i = i - start;
@@ -313,9 +339,9 @@ void prepare_interpolation(const Variables &var,
             double dd = neighbors[local_i].dist2;
 
             double r[NDIMS];
-            const int e = enclosing_old_element(i, q, nn, dd, (*var.bcflag)[i] == 0, bary, old_coord,
-                                                old_connectivity, old_support, affected_old_node,
-                                                outside_nodes, r);
+            const int e = enclosing_old_element(i, q, nn, dd, (*var.bcflag)[i] == 0, curved, bary,
+                                                old_coord, old_connectivity, old_support,
+                                                affected_old_node, outside_nodes, r);
             el[i] = e;
             double sum = 0;
             for (int d=0; d<NDIMS; d++) {
@@ -497,7 +523,7 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
     int_vec el(n);
     brc_t brc(n);
     rs.node_outside.assign(n, 0);
-    prepare_interpolation(var, bary, old_coord, old_connectivity, var.support, brc, el,
+    prepare_interpolation(param, var, bary, old_coord, old_connectivity, var.support, brc, el,
                           &rs.affected_old_node, &rs.node_outside);
 
     double_vec *new_temperature = new double_vec(n);
@@ -552,17 +578,21 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
 
     #pragma acc wait
 
-    transfer_surface_height(var, old_coord, old_surface, *new_coord0);
-    if (param.mesh.remeshing_option != 13) {  // Option 13 restores horizontal displacement separately.
-        // A reconstructed boundary extends horizontal displacement from the fallback point.
-        for (int i = 0; i < n; ++i) {
-            if (!rs.node_outside[i] || (*var.bcflag)[i] == 0) continue;
-            ConstConnAccessor conn = old_connectivity[el[i]];
-            for (int d = 0; d < NDIMS - 1; ++d) {
-                double old_x = 0;
-                for (int j = 0; j < NODES_PER_ELEM; ++j)
-                    old_x += brc[i][j] * old_coord[conn[j]][d];
-                (*new_coord0)[i][d] += (*var.coord)[i][d] - old_x;
+    // The surface datum and the horizontal extension take +z as up, so they apply to a box
+    // (mesh.geometry_option 0); a spherical domain keeps the interpolated reference.
+    if (param.mesh.geometry_option == 0) {
+        transfer_surface_height(var, old_coord, old_surface, *new_coord0);
+        if (param.mesh.remeshing_option != 13) {  // Option 13 restores horizontal displacement separately.
+            // A reconstructed boundary extends horizontal displacement from the fallback point.
+            for (int i = 0; i < n; ++i) {
+                if (!rs.node_outside[i] || (*var.bcflag)[i] == 0) continue;
+                ConstConnAccessor conn = old_connectivity[el[i]];
+                for (int d = 0; d < NDIMS - 1; ++d) {
+                    double old_x = 0;
+                    for (int j = 0; j < NODES_PER_ELEM; ++j)
+                        old_x += brc[i][j] * old_coord[conn[j]][d];
+                    (*new_coord0)[i][d] += (*var.coord)[i][d] - old_x;
+                }
             }
         }
     }
@@ -579,7 +609,7 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
 }
 
 
-void barycentric_node_interpolation_forT(const Variables &var,
+void barycentric_node_interpolation_forT(const Param& param, const Variables &var,
                                          const Barycentric_transformation &bary,
                                          const array_t &input_coord,
                                          const conn_t &input_connectivity,
@@ -589,7 +619,7 @@ void barycentric_node_interpolation_forT(const Variables &var,
 {
     int_vec el(var.nnode);
     brc_t brc(var.nnode);
-    prepare_interpolation(var, bary, input_coord, input_connectivity, input_support, brc, el,
+    prepare_interpolation(param, var, bary, input_coord, input_connectivity, input_support, brc, el,
                           nullptr, nullptr);
 
     interpolate_field(brc, el, input_connectivity, inputtemperature, outputtemperature, var.nnode);

@@ -22,7 +22,11 @@ enum class MpiOp {
     State, Temperature, PorePressure, StrainRate, Stress, Force, Velocity,
     Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, Mass, TimeStep,
     OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceIdle, SurfaceTopography, SwapVolume,
-    Remesh, PhaseChange, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
+    Remesh, PhaseChange, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop,
+#ifndef THREED
+    SurfaceTimeStep,
+#endif
+    Count
 };
 
 // Root keeps the global management/output mesh. Each compute rank, including
@@ -61,6 +65,7 @@ public:
     void sum(double* data, int count);
     void maximum(double* data, int count);
     int sum(int value);
+    void sum(long long* data, int count);
     void maximum(int* data, int count);
     void report();
     // The manifest's [runtime.mpi] fields, gathered from every rank at start.

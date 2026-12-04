@@ -667,12 +667,24 @@ def field_name(key):
     return key.split('/')[-1].lstrip('@').replace('.layout', '')
 
 
+# Checkpoint fields that a later layout extends at the end, with the field giving their layout
+# version: the current build's values start with the parent's.
+EXTENDED_FIELDS = {'dt controls': 'dt controls version'}
+
+
 def same_fields(a, b, name, ignored=()):
     added = {k for k in b.keys() - a.keys() if field_name(k) in ADDED_FIELDS}
     if a.keys() != b.keys() - added:
         raise RuntimeError('{}: field sets differ: {}'.format(name, sorted(a.keys() ^ (b.keys() - added))))
     for key in a:
-        if field_name(key) not in ('walltime_sec', 'provenance') + ignored and a[key] != b[key]:
+        field = field_name(key)
+        if field in ('walltime_sec', 'provenance') + ignored:
+            continue
+        if field in EXTENDED_FIELDS or field in EXTENDED_FIELDS.values():
+            same = key.startswith('@') or field not in EXTENDED_FIELDS or b[key].startswith(a[key])
+        else:
+            same = a[key] == b[key]
+        if not same:
             raise RuntimeError('{}: {} differs'.format(name, key))
 
 
@@ -785,7 +797,7 @@ def edge_restart(exe, result):
         if not found:
             raise RuntimeError('the checkpoint has no record of the layout version')
         for key in found:
-            stream[key][...] = 2
+            stream[key][...] = stream[key][()] + 1  # a later layout than this build writes
     restart_from_1(exe, other, result, 'old')
     layout = same_outputs(bare, other, 'old')
     run = fields(folder/'bc.save.000001')

@@ -275,6 +275,21 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     bin.write_array(*var.coord0, "coord0", var.coord0->size());
 
+    if (param_.mesh.geometry_option != 0) {
+        // Up is along the radius: each node's height above mesh.outer_radius.
+        const double radius = top_radius(param_);
+        double_vec elev(var.nnode);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, elev) firstprivate(radius)
+#endif
+        for (int n=0; n<var.nnode; ++n) {
+            double x[NDIMS];
+            for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[n][d];
+            elev[n] = elevation(radius, x);
+        }
+        bin.write_array(elev, "elevation", elev.size());
+    }
+
     bin.write_array(*var.bcflag, "bcflag", var.bcflag->size());
 
     if (has_marker_output) {
@@ -447,6 +462,32 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
+    // The geometry the mesh and the fields are in, which a restart has to keep; a box writes
+    // none, which a restart reads as a box.
+    if (param.mesh.geometry_option != 0) {
+        bin.write_scalar(param.mesh.geometry_option, "geometry option");
+        bin.write_scalar(param.mesh.outer_radius, "outer radius");
+        bin.write_scalar(param.mesh.zlength, "shell thickness");
+#ifndef THREED
+        bin.write_scalar(param.mesh.angle_min, "angle min");
+        bin.write_scalar(param.mesh.angle_max, "angle max");
+#else
+        bin.write_scalar(param.mesh.chunk_option, "chunk option");
+        if (param.mesh.chunk_option == 1) {
+            bin.write_scalar(param.mesh.chunk_center_lon, "chunk center lon");
+            bin.write_scalar(param.mesh.chunk_center_lat, "chunk center lat");
+            bin.write_scalar(param.mesh.chunk_azimuth, "chunk azimuth");
+            bin.write_scalar(param.mesh.xlength, "chunk xlength");
+            bin.write_scalar(param.mesh.ylength, "chunk ylength");
+        }
+        else if (param.mesh.chunk_option == 0) {   // a full shell (2) has no bounds
+            bin.write_scalar(param.mesh.lon_min, "lon min");
+            bin.write_scalar(param.mesh.lon_max, "lon max");
+            bin.write_scalar(param.mesh.lat_min, "lat min");
+            bin.write_scalar(param.mesh.lat_max, "lat max");
+        }
+#endif
+    }
     {
         // The boundary normals of the starting mesh, which a restart keeps.
         double_vec normals(nbdrytypes * NDIMS);
@@ -462,7 +503,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         bin.write_aux_array(vbc, "boundary condition controls", vbc.size());
     }
     const double_vec controls = dt_controls(param);
-    bin.write_scalar(1, "dt controls version");
+    bin.write_scalar(2, "dt controls version");
     bin.write_aux_array(controls, "dt controls", controls.size());
     const MonitorCheckpoint monitor = monitor_checkpoint(param, var);
     if (!monitor.positions.empty()) {
@@ -504,9 +545,8 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_array(*var.init_elem_size_n, "init_elem_size_n", var.init_elem_size_n->size());
     bin.write_array(*var.refined_elem_size_n, "refined_elem_size_n",
                     var.refined_elem_size_n->size());
-    // The last surface-process dh: a PT-loop remesh in the first step after a restart reads it (R3,
-    // compute_metric_field) before surface_processes refreshes it. Per node: a restart re-sorts
-    // surfinfo.top_nodes by x.
+    // The last surface-process dh: a PT-loop remesh after a restart uses it before the next
+    // update. Store by mesh node so the restart can rebuild surfinfo.top_nodes.
     {
         double_vec dh_n(var.nnode, 0.0);
         for (int i = 0; i < var.surfinfo.ntop; ++i)

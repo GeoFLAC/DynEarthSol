@@ -160,18 +160,32 @@ static double triangle_area(ConstArrayAccessor a,
 #endif
 }
 
-double compute_area_facet(ConstArrayIndirectAccessor coord)
+// The horizontal extent of a top facet: its x length (2D) or x-y area in a box; with
+// geometry_option 1, its extent across up at its middle.
+double compute_area_facet(const Param &param, ConstArrayIndirectAccessor coord)
 {
     ConstArrayAccessor a = coord[0];
     ConstArrayAccessor b = coord[1];
 
 #ifndef THREED
-    return std::fabs(a[0]-b[0]);
+    if (param.mesh.geometry_option == 0)
+        return std::fabs(a[0]-b[0]);
 #else
     ConstArrayAccessor c = coord[2];
 
-    return triangle_area2d(a, b, c);
+    if (param.mesh.geometry_option == 0)
+        return triangle_area2d(a, b, c);
 #endif
+    double middle[NDIMS] = {}, up[NDIMS], normal[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) {
+        for (int i = 0; i < NODES_PER_FACET; ++i) middle[d] += coord[i][d];
+        middle[d] /= NODES_PER_FACET;
+    }
+    up_direction(param, middle, up);
+    facet_area_normal(coord, normal);
+    double area = 0.0;
+    for (int d = 0; d < NDIMS; ++d) area += normal[d] * up[d];
+    return std::fabs(area);
 }
 
 double compute_volume(ConstArrayIndirectAccessor coord)
@@ -712,6 +726,47 @@ static void spr_fused_fields(const Variables &var,
     }
 }
 
+#ifndef THREED
+// The periodic grid has an odd number of samples and stores no duplicate endpoint.
+static void attenuate_periodic_profile(const double_vec &samples, double period, double dmax,
+                                       int nd, double_vec &heff)
+{
+    const int n = samples.size(), nmodes = n / 2 + 1;
+    const double angle = 2 * M_PI / n, k0 = 2 * M_PI / period;
+    double_vec c_mode((size_t)nmodes * nd), s_mode((size_t)nmodes * nd);
+    #pragma omp parallel default(none) shared(samples, c_mode, s_mode, heff) \
+        firstprivate(n, nmodes, angle, k0, dmax, nd)
+    {
+        #pragma omp for
+        for (int m = 0; m < nmodes; ++m) {
+            double c = 0.0, s = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double phase = angle * m * i;
+                c += samples[i] * std::cos(phase);
+                s += samples[i] * std::sin(phase);
+            }
+            const double weight = (m == 0 ? 1.0 : 2.0) / n;
+            for (int j = 0; j < nd; ++j) {
+                const double u = double(j) / (nd - 1);
+                const double w = weight * std::exp(-k0 * m * (dmax * u * u));
+                c_mode[(size_t)m * nd + j] = w * c;
+                s_mode[(size_t)m * nd + j] = w * s;
+            }
+        }
+        #pragma omp for
+        for (int i = 0; i < n; ++i) {
+            double *row = &heff[(size_t)i * nd];
+            for (int m = 0; m < nmodes; ++m) {
+                const double phase = angle * m * i;
+                const double c = std::cos(phase), s = std::sin(phase);
+                for (int j = 0; j < nd; ++j)
+                    row[j] += c * c_mode[(size_t)m * nd + j] + s * s_mode[(size_t)m * nd + j];
+            }
+        }
+    }
+}
+#endif
+
 void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only)
 {
     on = false;
@@ -723,33 +778,91 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
 #ifdef THREED
     mgy = 0;
     gh.clear();
+    // A full shell's closed top has no flat frame to grid: its users take the fixed datum, the
+    // sphere at mesh.outer_radius (zeff measures the elevation from rchunk).
+    if (is_full_shell(param.mesh)) {
+        rchunk = top_radius(param);
+        return;
+    }
 #endif
 #ifndef THREED
-    // Source the top nodes from var.bnodes[iboundz1] (valid in the init, restart
-    // AND remesh flows -- surfinfo.top_nodes' x-sort is only refreshed at remesh).
-    // Sort a local copy by x: nodes move with the Lagrangian mesh between remeshes.
-    const int_vec& top = *var.bnodes[iboundz1];
+    radius = top_radius(param);
+    mid_angle = middle_angle(param);
+    const bool wrap = is_full_annulus(param.mesh);
+    periodic = wrap;
+    const bool open_sector = radius > 0 && !wrap;
+    const SurfaceInfo& surf = var.surfinfo;
+    const int_vec& top = open_sector ? *surf.top_nodes : *var.bnodes[iboundz1];
     const int ntop = top.size();
     if (ntop < 2) return;
-    int_vec order(top);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return (*var.coord)[a][0] < (*var.coord)[b][0];
-    });
     x.resize(ntop);
     z.resize(ntop);
-    for (int i = 0; i < ntop; ++i) {
-        x[i] = (*var.coord)[order[i]][0];
-        z[i] = (*var.coord)[order[i]][NDIMS-1];
+    if (open_sector) {
+        // Follow the top from end to end, reversing the oriented boundary facets
+        // for increasing angle. Put the chart's cut in the current gap.
+        const char *invalid = "A spherical sector's top profile needs a single arc of increasing angle.";
+        int_vec next(ntop, -1);
+        std::vector<bool> has_previous(ntop, false);
+        for (int i = 0; i < surf.etop; ++i) {
+            ConstSegmentAccessor edge = (*surf.elem_and_nodes)[i];
+            const int a = edge[1], b = edge[0];
+            if (next[a] >= 0 || has_previous[b]) die(EXIT_MESH_QUALITY, invalid);
+            next[a] = b;
+            has_previous[b] = true;
+        }
+        const int start = std::find(has_previous.begin(), has_previous.end(), false) - has_previous.begin();
+        const int end = std::find(next.begin(), next.end(), -1) - next.begin();
+        if (start == ntop || end == ntop) die(EXIT_MESH_QUALITY, invalid);
+        const array_t& coord = *var.coord;
+        ConstArrayAccessor a = coord[top[start]], b = coord[top[end]];
+        double span = radial_edge_angle(a, b);
+        if (span < 0) span += 2 * M_PI;
+        if (span == 0) die(EXIT_MESH_QUALITY, invalid);
+        mid_angle = std::atan2(a[0], a[1]) + 0.5 * span;
+        int n = start;
+        for (int i = 0; i < ntop; ++i) {
+            if (n < 0) die(EXIT_MESH_QUALITY, invalid);
+            ConstArrayAccessor q = coord[top[n]];
+            const double p[NDIMS] = {q[0], q[1]};
+            x[i] = along(p);
+            z[i] = elevation(radius, p);
+            if (i > 0 && x[i] <= x[i-1]) die(EXIT_MESH_QUALITY, invalid);
+            n = next[n];
+        }
+        if (n != -1) die(EXIT_MESH_QUALITY, invalid);
+    } else {
+        // Sort the box by x and the annulus by angle.
+        int_vec order(ntop);
+        for (int i = 0; i < ntop; ++i) {
+            order[i] = i;
+            x[i] = along_surface(param, (*var.coord)[top[i]]);
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return x[a] < x[b]; });
+        for (int i = 0; i < ntop; ++i) {
+            const int n = top[order[i]];
+            x[i] = along_surface(param, (*var.coord)[n]);
+            z[i] = elevation(param, (*var.coord)[n]);
+        }
+    }
+    // A full annulus has no ends: each end also gets the node one circumference beyond it, so
+    // the profile runs on across angle_min.
+    if (wrap) {
+        const double period = 2 * M_PI * radius;
+        x.insert(x.begin(), x.back() - period);
+        z.insert(z.begin(), z.back());
+        x.push_back(x[1] + period);
+        z.push_back(z[1]);
     }
     on = true;
 
     if (elev_only) return;
 
     // Attenuation table: resample z_surf onto a uniform grid (Nyquist for the
-    // surface nodes, capped), take its DCT-I cosine series, and tabulate
+    // surface nodes, capped). Open profiles take a DCT-I cosine series,
     //     h_eff(x_i, d_j) = sum_m w_m a_m e^{-k_m d_j} cos(k_m (x_i - x0))
     // (w halves the end modes -- the DCT-I inverse convention). Cost ~ mg^2*ndg
-    // multiply-adds once per build; queries are O(1) bilinear lookups.
+    // multiply-adds once per build; queries are O(1) bilinear lookups. A full
+    // annulus uses both sine and cosine modes at its circumference.
     //
     // Grid count M: the DCT-I is evaluated directly (no FFT), so M carries no
     // radix or power-of-two constraint -- it only trades surface resolution
@@ -777,18 +890,17 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     //     spr_node_to_elem subtracts the reference it recorded rather than
     //     re-evaluating it, so only remeshed elements see the difference.
     if (ntop < 3) return;                       // no meaningful profile: stay columnar
-    x0g = x.front();
-    Lg  = x.back() - x.front();
+    Lg = wrap ? 2 * M_PI * radius : x.back() - x.front();
+    x0g = wrap ? -0.5 * Lg : x.front();
     if (Lg <= 0.0) return;
     const int NG_MIN = 65;                      // ~0.3 Mflop with ND below
     const int NG_MAX = 257;                     // ~4.3 Mflop with ND below
     // Depth rows, sqrt-spaced so they crowd the surface where the high-k modes
     // die. Cost is only linear in ND, so this one is untuned -- cheap to raise.
     const int ND = 65;
-    int M = 2 * (ntop - 1) + 1;                 // >= Nyquist for the node spacing
-    const int M_nyquist = M;
-    if (M < NG_MIN) M = NG_MIN;
-    if (M > NG_MAX) M = NG_MAX;
+    const int intervals = wrap ? ntop : ntop - 1;
+    const bool antialias = intervals > (NG_MAX - 1) / 2;
+    const int M = antialias ? NG_MAX : std::max(NG_MIN, 2 * intervals + 1);
     double_vec s(M);
     double hmax = 0.0;
     // Cell-average only where the cap made the grid coarser than the nodes:
@@ -796,8 +908,9 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // the reference field of every such mesh unchanged. Where it does average,
     // hmax -- and so dmax, the table's depth extent -- follows the resampled
     // profile rather than the node maximum.
-    const bool antialias = (M_nyquist > M);
-    const double dxg = Lg / (M - 1);
+    const int cells = wrap ? M : M - 1;
+    const double dxg = Lg / cells;
+    if (wrap) x0g += 0.5 * dxg;  // periodic samples sit at full-cell centres
     // The members and member calls this loop needs, reached through locals instead of the
     // implicit this. nvc++ answers a class member inside default(none) by ignoring the
     // clause outright ("ignoring default(none): class member has been declared SHARED"),
@@ -806,18 +919,17 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     const double x0 = x0g, L = Lg;
     const SurfaceTopo& topo = *this;
     #pragma omp parallel for default(none) \
-        shared(s, M, topo) firstprivate(dxg, antialias, x0, L) reduction(max:hmax)
+        shared(s, M, topo) firstprivate(dxg, antialias, x0, L, cells, wrap) reduction(max:hmax)
     for (int i = 0; i < M; ++i) {
-        const double xi = x0 + L * i / (M - 1);
+        const double xi = x0 + L * i / cells;
         if (antialias) {
-            // The DCT-I samples include both endpoints, so the end cells are half
-            // as wide as the interior ones.
-            s[i] = topo.elev_avg(std::max(xi - 0.5 * dxg, x0),
-                                 std::min(xi + 0.5 * dxg, x0 + L));
+            const double a = xi - 0.5 * dxg, b = xi + 0.5 * dxg;
+            // Open profiles have half cells at the endpoints.
+            s[i] = wrap ? topo.elev_avg(a, b) :
+                          topo.elev_avg(std::max(a, x0), std::min(b, x0 + L));
         }
         else {
-            const double q[NDIMS] = {xi, 0.0};
-            s[i] = topo.elev(q);
+            s[i] = topo.elev_at(xi);
         }
         hmax = std::max(hmax, std::abs(s[i]));
     }
@@ -825,6 +937,11 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     mg = M;
     ndg = ND;
     heff.assign((size_t)M * ND, 0.0);
+    if (wrap) {
+        attenuate_periodic_profile(s, Lg, dmax, ndg, heff);
+        atten = true;
+        return;
+    }
     const double pn = M_PI / (M - 1);
     double_vec a(M);
     // cos(pi m i/(M-1)) for every (point, mode), stored point-major: the table below
@@ -886,6 +1003,12 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // lifecycle as 2-D: derived data, rebuilt from the current mesh on
     // every build.
     // ----------------------------------------------------------------
+    rchunk = top_radius(param);
+    lonlat = (rchunk > 0 && param.mesh.chunk_option == 0);
+    if (rchunk > 0) chunk_frame(param.mesh, cen, xax, yax);
+    lonc = 0.5 * (param.mesh.lon_min + param.mesh.lon_max) * DEG2RAD;
+    latc = 0.5 * (param.mesh.lat_min + param.mesh.lat_max) * DEG2RAD;
+    coslatc = std::cos(latc);
     const int_vec& top = *var.bnodes[iboundz1];
     if (top.size() < 3) return;
     const std::vector< std::pair<int,int> >& facets = *var.bfacets[iboundz1];
@@ -895,8 +1018,9 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     double xmin = std::numeric_limits<double>::max(), xmax = -xmin;
     double ymin = xmin, ymax = -xmin;
     for (std::size_t i = 0; i < top.size(); ++i) {
-        const double xi = (*var.coord)[top[i]][0];
-        const double yi = (*var.coord)[top[i]][1];
+        double q[NDIMS], xi, yi;
+        for (int d = 0; d < NDIMS; ++d) q[d] = (*var.coord)[top[i]][d];
+        uv(q, xi, yi);
         xmin = std::min(xmin, xi); xmax = std::max(xmax, xi);
         ymin = std::min(ymin, yi); ymax = std::max(ymax, yi);
     }
@@ -931,9 +1055,10 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         double px[NODES_PER_FACET], py[NODES_PER_FACET], pz[NODES_PER_FACET];
         for (int k = 0; k < NODES_PER_FACET; ++k) {
             const int n = (*var.connectivity)[e][NODE_OF_FACET[f][k]];
-            px[k] = (*var.coord)[n][0];
-            py[k] = (*var.coord)[n][1];
-            pz[k] = (*var.coord)[n][2];
+            double q[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) q[d] = (*var.coord)[n][d];
+            uv(q, px[k], py[k]);
+            pz[k] = elevation(rchunk, q);
         }
         const double det = (px[1]-px[0])*(py[2]-py[0]) - (px[2]-px[0])*(py[1]-py[0]);
         if (std::abs(det) < 1e-12 * dxg * dyg) continue;    // degenerate in xy projection
@@ -1008,8 +1133,14 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     double_vec cmi((size_t)M * M);
     double_vec T((size_t)M * M, 0.0), A((size_t)M * M, 0.0);
     heff.assign((size_t)M * M * ND, 0.0);
+    // the members the lon/lat rows read, as locals (see the 2-D branch on default(none))
+    const bool rows = lonlat;
+    const double y0 = y0g, Lx = Lg, Ly = Lyg, r = rchunk, lat0 = latc, cl = coslatc;
+    // lon/lat rows: the first inverse pass of every depth at once, UA[(l*M + m)*M + j]
+    double_vec UA(rows ? (size_t)ND * M * M : 0);
+    const double dm = dmax;
     #pragma omp parallel default(none) \
-        shared(cmi, T, A, M) firstprivate(ND, pn)
+        shared(cmi, T, A, UA, M) firstprivate(ND, pn, rows, y0, Lx, Ly, r, lat0, cl, dm)
     {
         #pragma omp for
         for (int m = 0; m < M; ++m) {
@@ -1038,6 +1169,32 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
                 A[(size_t)m * M + n] = 2.0 * s / (M - 1);
             }
         }
+        if (rows) {
+            // Row j of a lon/lat chunk has east-west wave numbers km / sj, sj = cos(lat_j) / cos(latc),
+            // so its first inverse pass is its own, done for every depth at once: at d_l = dmax
+            // (l/(ND-1))^2, e_{l+1} = e_l q_l, q_l = q_{l-1} rr^2, q_0 = rr = e^{-k dmax/(ND-1)^2}.
+            #pragma omp for
+            for (int j = 0; j < M; ++j) {
+                const double sj = std::cos(lat0 + (y0 + j * Ly / (M - 1)) / r) / cl;
+                for (int m = 0; m < M; ++m) {
+                    const double km = M_PI * m / Lx / sj;
+                    const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
+                    for (int n = 0; n < M; ++n) {
+                        const double kn = M_PI * n / Ly;
+                        const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
+                        const double c = wm * wn * A[(size_t)m * M + n] * cmi[(size_t)n * M + j];
+                        const double rr = std::exp(-std::sqrt(km*km + kn*kn) * dm
+                                                   / ((ND - 1.0) * (ND - 1.0)));
+                        double e = c, q = rr;
+                        for (int l = 0; l < ND && e != 0.0; ++l) {
+                            UA[((size_t)l * M + m) * M + j] += e;
+                            e *= q;
+                            q *= rr * rr;
+                        }
+                    }
+                }
+            }
+        }
         // The depths share nothing once A is built, so each is done start to finish
         // by one thread -- hence a B/U scratch pair per thread, declared here and
         // built once on entry. dynamic: the pass over n skips modes that have already
@@ -1047,27 +1204,32 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         for (int l = 0; l < ND; ++l) {
             const double u = double(l) / (ND - 1);
             const double d = dmax * u * u;
-            for (int m = 0; m < M; ++m) {
-                for (int n = 0; n < M; ++n) {
-                    const double km = M_PI * m / Lg, kn = M_PI * n / Lyg;
-                    const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
-                    const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
-                    B[(size_t)m * M + n] = wm * wn * A[(size_t)m * M + n]
-                                         * std::exp(-std::sqrt(km*km + kn*kn) * d);
-                }
-            }
             // inverse, pass over n: U[m][j] = sum_n B[m][n] cos(pn n j)
-            for (int m = 0; m < M; ++m) {
-                for (int j = 0; j < M; ++j) {
-                    double s = 0.0;
+            if (!rows) {
+                for (int m = 0; m < M; ++m) {
                     for (int n = 0; n < M; ++n) {
-                        const double b = B[(size_t)m * M + n];
-                        if (std::abs(b) < 1e-30) continue;   // mode fully decayed at this depth
-                        s += b * cmi[(size_t)n * M + j];
+                        const double km = M_PI * m / Lg, kn = M_PI * n / Lyg;
+                        const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
+                        const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
+                        B[(size_t)m * M + n] = wm * wn * A[(size_t)m * M + n]
+                                             * std::exp(-std::sqrt(km*km + kn*kn) * d);
                     }
-                    U[(size_t)m * M + j] = s;
+                }
+                for (int m = 0; m < M; ++m) {
+                    for (int j = 0; j < M; ++j) {
+                        double s = 0.0;
+                        for (int n = 0; n < M; ++n) {
+                            const double b = B[(size_t)m * M + n];
+                            if (std::abs(b) < 1e-30) continue;   // mode fully decayed at this depth
+                            s += b * cmi[(size_t)n * M + j];
+                        }
+                        U[(size_t)m * M + j] = s;
+                    }
                 }
             }
+            else
+                std::copy(UA.begin() + (size_t)l * M * M, UA.begin() + (size_t)(l + 1) * M * M,
+                          U.begin());   // the rows' pass, above
             // inverse, pass over m into the table
             for (int gi = 0; gi < M; ++gi) {
                 for (int gj = 0; gj < M; ++gj) {
@@ -1087,29 +1249,17 @@ double SurfaceTopo::elev(const double* p) const
 {
     if (!on) return 0.0;
 #ifndef THREED
-    const double xq = p[0];
-    if (xq <= x.front()) return z.front();
-    if (xq >= x.back())  return z.back();
-    // The first i with x[i] > xq, as std::upper_bound finds it; written out
-    // because device code calls this (iterator algorithms are not safe there).
-    std::size_t lo = 0, hi = x.size();
-    while (lo < hi) {
-        const std::size_t mid = lo + (hi - lo) / 2;
-        if (xq < x[mid]) hi = mid;
-        else lo = mid + 1;
-    }
-    const std::size_t i = lo;
-    const double dx = x[i] - x[i-1];
-    if (dx <= 0.0) return z[i];   // coincident nodes (degenerate surface): no interpolation
-    return z[i-1] + (z[i] - z[i-1]) * (xq - x[i-1]) / dx;
+    return elev_at(along(p));
 #else
-    double tx = (p[0] - x0g) / Lg * (mg - 1);
+    double u, v;
+    uv(p, u, v);
+    double tx = (u - x0g) / Lg * (mg - 1);
     if (tx < 0.0) tx = 0.0;
     if (tx > mg - 1) tx = mg - 1;
     int i = (int)tx;
     if (i > mg - 2) i = mg - 2;
     const double fx = tx - i;
-    double ty = (p[1] - y0g) / Lyg * (mgy - 1);
+    double ty = (v - y0g) / Lyg * (mgy - 1);
     if (ty < 0.0) ty = 0.0;
     if (ty > mgy - 1) ty = mgy - 1;
     int j = (int)ty;
@@ -1123,16 +1273,29 @@ double SurfaceTopo::elev(const double* p) const
 }
 
 #ifndef THREED
+double SurfaceTopo::elev_at(double xq) const
+{
+    if (xq <= x.front()) return z.front();
+    if (xq >= x.back())  return z.back();
+    // Device-callable upper_bound.
+    std::size_t lo = 0, hi = x.size();
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (xq < x[mid]) hi = mid;
+        else lo = mid + 1;
+    }
+    const std::size_t i = lo;
+    const double dx = x[i] - x[i-1];
+    if (dx <= 0.0) return z[i];
+    return z[i-1] + (z[i] - z[i-1]) * (xq - x[i-1]) / dx;
+}
+
 double SurfaceTopo::elev_avg(double xa, double xb) const
 {
-    if (!on) return 0.0;
     const double len = xb - xa;
-    if (len <= 0.0) {
-        const double q[NDIMS] = {xa, 0.0};
-        return elev(q);
-    }
+    if (len <= 0.0) return elev_at(xa);
     // Trapezoid over every profile segment clipped to [xa, xb]: exact, because
-    // elev() is linear between surface nodes and clamped constant outside them.
+    // elev_at() is linear between surface nodes and clamped constant outside them.
     double area = 0.0;
     if (xa < x.front()) area += z.front() * (std::min(xb, x.front()) - xa);
     if (xb > x.back())  area += z.back()  * (xb - std::max(xa, x.back()));
@@ -1155,11 +1318,20 @@ double SurfaceTopo::elev_avg(double xa, double xb) const
 double SurfaceTopo::heff_at(const double* p, double d) const
 {
     // 2-D: bilinear on (x, depth); 3-D: trilinear on (x, y, depth). Depth is sqrt-spaced.
-    double tx = (p[0] - x0g) / Lg * (mg - 1);
+#ifdef THREED
+    double u, v;
+    uv(p, u, v);
+    const int cells = mg - 1;
+    double tx = (u - x0g) / Lg * (mg - 1);
+#else
+    const int cells = periodic ? mg : mg - 1;
+    const double xfrac = (along(p) - x0g) / Lg;
+    double tx = (periodic ? xfrac - std::floor(xfrac) : xfrac) * cells;
+#endif
     if (tx < 0.0) tx = 0.0;
-    if (tx > mg - 1) tx = mg - 1;
+    if (tx > cells) tx = cells;
     int i = (int)tx;
-    if (i > mg - 2) i = mg - 2;
+    if (i > cells - 1) i = cells - 1;
     const double fx = tx - i;
     if (d < 0.0) d = 0.0;
     if (d > dmax) d = dmax;
@@ -1169,11 +1341,11 @@ double SurfaceTopo::heff_at(const double* p, double d) const
     const double fu = tu - l;
 #ifndef THREED
     const double* r0 = &heff[(size_t)i * ndg + l];
-    const double* r1 = r0 + ndg;
+    const double* r1 = i + 1 == mg ? &heff[l] : r0 + ndg;
     return (1.0 - fx) * ((1.0 - fu) * r0[0] + fu * r0[1])
          + fx         * ((1.0 - fu) * r1[0] + fu * r1[1]);
 #else
-    double ty = (p[1] - y0g) / Lyg * (mgy - 1);
+    double ty = (v - y0g) / Lyg * (mgy - 1);
     if (ty < 0.0) ty = 0.0;
     if (ty > mgy - 1) ty = mgy - 1;
     int j = (int)ty;
@@ -1194,7 +1366,11 @@ double SurfaceTopo::heff_at(const double* p, double d) const
 
 double SurfaceTopo::zeff(const double* p) const
 {
-    const double zq = p[NDIMS-1];
+#ifdef THREED
+    const double zq = elevation(rchunk, p);
+#else
+    const double zq = elevation(radius, p);
+#endif
     if (!on) return zq;                 // fixed-datum behavior, bit-exact
     const double h = elev(p);
     if (!atten) return zq - h;          // columnar (rigid-support end-member)
@@ -1370,6 +1546,36 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 
 }
 
+#pragma acc routine seq
+static void pin_surface_traction(TensorAccessor stress, const double normal[NDIMS],
+                                 double normal_stress)
+{
+    double traction[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) traction[d] = stress[d] * normal[d];
+    int shear = NDIMS;
+    for (int i = 0; i < NDIMS; ++i) {
+        for (int j = i + 1; j < NDIMS; ++j) {
+            traction[i] += stress[shear] * normal[j];
+            traction[j] += stress[shear] * normal[i];
+            ++shear;
+        }
+    }
+
+    // Keep the tangential block. With t = stress*n, subtract t*n^T and n*t^T
+    // and add (n.t + normal_stress)*n*n^T to set the prescribed traction.
+    double scale = normal_stress;
+    for (int d = 0; d < NDIMS; ++d) scale += normal[d] * traction[d];
+    shear = NDIMS;
+    for (int i = 0; i < NDIMS; ++i) {
+        stress[i] += normal[i] * (scale * normal[i] - 2 * traction[i]);
+        for (int j = i + 1; j < NDIMS; ++j) {
+            stress[shear] += (scale * normal[i] - traction[i]) * normal[j] -
+                             normal[i] * traction[j];
+            ++shear;
+        }
+    }
+}
+
 void spr_node_to_elem(const Param &param, const Variables &var,
                       const SurfaceTopo &topo, RemeshScratch &rs,
                       tensor_t *stress, double_vec *stressyy)
@@ -1379,9 +1585,8 @@ void spr_node_to_elem(const Param &param, const Variables &var,
 
     // Pin the top-boundary nodal stress before averaging back to elements: the SPR
     // patch fit is one-sided at surface nodes, its least reliable spot, while the
-    // traction there is known exactly -- sigma.n = -p_water n, mirroring the load
-    // apply_stress_bcs puts on this boundary. Centered that is p_ref - p_water,
-    // with p_ref exact because z_eff = 0 at a top node.
+    // traction there is sigma.n = -p_water n, mirroring apply_stress_bcs.
+    // The pressure-centred tensor has normal stress p_ref - p_water.
     const double sea_level = param.control.surf_base_level;
     const double rho_w_g = param.bc.has_water_loading
                          ? param.bc.sea_water_density * param.control.gravity : 0.0;
@@ -1395,17 +1600,43 @@ void spr_node_to_elem(const Param &param, const Variables &var,
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i = 0; i < var.surfinfo.ntop; ++i) {
-        int n = (*var.surfinfo.top_nodes)[i];
-        double z = (*var.coord)[n][NDIMS-1];
-        double p_water = (z < sea_level) ? rho_w_g * (sea_level - z) : 0.0;
+        const int n = (*var.surfinfo.top_nodes)[i];
+        ConstArrayAccessor x = (*var.coord)[n];
+        const double z = elevation(param, x);
+        const double p_water = (z < sea_level) ? rho_w_g * (sea_level - z) : 0.0;
+        const double normal_stress = ref_pressure(param, topo.zeff(x)) - p_water;
+        TensorAccessor stress = (*stress_n)[n];
 
-        double p_ref_node = ref_pressure(param, topo.zeff((*var.coord)[n]));
-
-        (*stress_n)[n][NDIMS-1] = p_ref_node - p_water;
-        (*stress_n)[n][(NDIMS-1)*2] = 0.0;
+        if (param.mesh.geometry_option == 0) {
+            stress[NDIMS-1] = normal_stress;
+            stress[(NDIMS-1)*2] = 0.0;
 #ifdef THREED
-        (*stress_n)[n][5] = 0.0;
+            stress[5] = 0.0;
 #endif
+            continue;
+        }
+
+        // At a node use the area-weighted normal of its incident top facets.
+        const Support &support = var.surfinfo.support_surf;
+        const int *patch = support.patch(i);
+        double normal[NDIMS] = {};
+        for (int k = 0; k < support.size(i); ++k) {
+            double face_normal[NDIMS];
+            facet_area_normal(var.coord->view_const((*var.connectivity_surface)[patch[k]]),
+                              face_normal);
+            for (int d = 0; d < NDIMS; ++d) normal[d] += face_normal[d];
+        }
+        double norm2 = 0.0;
+        for (int d = 0; d < NDIMS; ++d) norm2 += normal[d] * normal[d];
+        if (norm2 > 0.0) {
+            const double inv_norm = 1.0 / std::sqrt(norm2);
+            for (int d = 0; d < NDIMS; ++d) normal[d] *= inv_norm;
+        } else {
+            double point[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) point[d] = x[d];
+            up_direction(param, point, normal);
+        }
+        pin_surface_traction(stress, normal, normal_stress);
     }
 
     // Snapshot the NN-remapped stress before the SPR average overwrites it. On
@@ -1550,16 +1781,42 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 
 }
 
+void clear_unused_surface_dt_controls(double_vec& controls)
+{
+    const double option = controls[DT_CONTROLS_V1];
+    const bool diffuses = option == 1 || option == 102;
+    const int used = diffuses ? (NDIMS == 2 ? 3 : 1) : 0;
+    std::fill_n(controls.begin() + DT_CONTROLS_V1 + 1 + used, 3 - used, 0.0);
+}
+
 double_vec dt_controls(const Param& param)
 {
-    // Checkpoint order; changing it requires a new dt-controls version.
+    // Checkpoint order; changing it requires a new dt-controls version. Version 2 appends the
+    // surface diffusion controls to version 1's DT_CONTROLS_V1 entries.
     const Control& c = param.control;
-    return {static_cast<double>(c.has_PT), c.fixed_dt, c.dt_fraction,
-            static_cast<double>(c.is_quasi_static), c.inertial_scaling,
-            c.characteristic_speed, static_cast<double>(c.use_global_velocity_scaling),
-            static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
-            static_cast<double>(c.has_thermal_diffusion),
-            static_cast<double>(c.has_hydraulic_diffusion)};
+    double_vec controls{static_cast<double>(c.has_PT), c.fixed_dt, c.dt_fraction,
+                        static_cast<double>(c.is_quasi_static), c.inertial_scaling,
+                        c.characteristic_speed, static_cast<double>(c.use_global_velocity_scaling),
+                        static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
+                        static_cast<double>(c.has_thermal_diffusion),
+                        static_cast<double>(c.has_hydraulic_diffusion),
+                        static_cast<double>(c.surface_process_option), c.surface_diffusivity,
+                        c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine};
+    clear_unused_surface_dt_controls(controls);
+    return controls;
+}
+
+// The largest diffusivity surface_process_option 1 and 102 apply to the top, whose explicit
+// update compute_dt bounds; 0 without them. In 2D the terrigenous and marine ratios scale it.
+double surface_diffusivity_max(const Param& param)
+{
+    const Control& c = param.control;
+    if (c.surface_process_option != 1 && c.surface_process_option != 102) return 0;
+#ifdef THREED
+    return c.surface_diffusivity;
+#else
+    return c.surface_diffusivity * std::max({1.0, c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine});
+#endif
 }
 
 double compute_dt(const Param& param, Variables& var,
@@ -1728,12 +1985,22 @@ double compute_dt(const Param& param, Variables& var,
 
     #pragma acc wait
 
+#ifndef THREED
+    double radial_dt = radial_surface_dt_limit(param, var);
+#endif
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min};
+        double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min
+#ifndef THREED
+                           , radial_dt
+#endif
+        };
         var.mpi->minimum(limits, std::size(limits));
         minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
         dt_hydro_diffusion=limits[4]; global_dt_min=limits[5];
+#ifndef THREED
+        radial_dt = limits[6];
+#endif
         global_max_vem=var.mpi->maximum(global_max_vem);
         nan_elem_count=var.mpi->sum(nan_elem_count);
     }
@@ -1764,6 +2031,15 @@ double compute_dt(const Param& param, Variables& var,
     else
         max_vbc_val = param.control.characteristic_speed;
 
+    // surface_process_option 1 and 102 diffuse the top explicitly, as temperature is above
+    double dt_surface = std::numeric_limits<double>::max();
+    const double surface_diffusivity = surface_diffusivity_max(param);
+    if (surface_diffusivity > 0)
+        dt_surface = 0.5 * minl * minl / surface_diffusivity;
+#ifndef THREED
+    dt_surface = std::min(dt_surface, radial_dt);
+#endif
+
     double dt_advection = 0;
     double dt_elastic = 0;
     global_max_vem = std::max(global_max_vem, var.max_vbc_val);
@@ -1789,19 +2065,21 @@ double compute_dt(const Param& param, Variables& var,
 
     // Combine dt calculations and incorporate dt_hydro_diffusion
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_diffusion}) *
+                          dt_diffusion, dt_hydro_diffusion, dt_surface}) *
                 param.control.dt_fraction;
     // double dt = std::min({dt_elastic, dt_maxwell, dt_advection, dt_diffusion}) * param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << " sec\n";
+                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << " "
+                  << dt_surface << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << "\n";
+                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_surface << "\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
         die(EXIT_RUNTIME_NAN);
@@ -2043,6 +2321,29 @@ double worst_elem_quality(const array_t &coord, const conn_t &connectivity,
     return q;
 }
 
+// PT's damping length: a box's longest side; with geometry_option 1 the larger of the thickness
+// and the longest arc of the top (at most half a great circle), capped at three times the
+// thickness (a heuristic).
+static double domain_length(const Param &param)
+{
+    const Mesh &m = param.mesh;
+    if (m.geometry_option == 0) {
+        double length = std::max(m.xlength, m.zlength);
+#ifdef THREED
+        length = std::max(length, m.ylength);
+#endif
+        return length;
+    }
+#ifdef THREED
+    const double arc = m.chunk_option == 1 ? std::max(m.xlength, m.ylength)
+        : m.chunk_option == 2 ? M_PI * m.outer_radius
+        : m.outer_radius * std::max(m.lon_max - m.lon_min, m.lat_max - m.lat_min) * DEG2RAD;
+#else
+    const double arc = m.outer_radius * sector_span(m) * DEG2RAD;
+#endif
+    return std::min(std::max(std::min(arc, M_PI * m.outer_radius), m.zlength), 3 * m.zlength);
+}
+
 void compute_pt_factors(const Param& param, const Variables& var,
                         double_vec& stress_fraction, double_vec& mobility,
                         double_vec& height, double_vec& effective_viscosity)
@@ -2053,10 +2354,7 @@ void compute_pt_factors(const Param& param, const Variables& var,
     #pragma acc wait
     const int ee = mpi_element_end(var), nn = mpi_node_end(var);
     const bool adaptive = param.control.PT_option == 1;
-    double length = std::max(param.mesh.xlength, param.mesh.zlength);
-#ifdef THREED
-    length = std::max(length, param.mesh.ylength);
-#endif
+    double length = domain_length(param);
     if (!(length > 0 && var.dt > 0 && std::isfinite(var.dt)))
         die_together(EXIT_CONFIG_VALUE, "PT requires positive domain length and physical dt.");
     int bad = 0;

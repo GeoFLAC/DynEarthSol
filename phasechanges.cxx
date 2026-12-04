@@ -308,11 +308,11 @@ namespace {
     #pragma acc routine seq
     bool wet_crust_dominant_cell_below(const VirtualTopology& vt, int cell0,
                                        const double* p, int nsteps,
-                                       double margin)
+                                       double margin, double period)
     {
         int cell = vt.neighbor_cell(cell0, NDIMS-1, -1);   // one cell below, not cell0 itself
         for (int k = 0; cell >= 0 && k < nsteps; ++k) {
-            if (vt.is_dominant(cell) && vt.dominant_xext_ok(cell, p, margin))
+            if (vt.is_dominant(cell) && vt.dominant_xext_ok(cell, p, margin, period))
                 return true;
             cell = vt.neighbor_cell(cell, NDIMS-1, -1);
         }
@@ -468,11 +468,12 @@ namespace {
         vt->cells_with_dominant_below(nsteps, wet_crust_below);
 
         // Pass 2: mantle -> serpentinite.
+        const double period = 2 * M_PI * topo.radius;  // 2D spherical arc; zero otherwise
 #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(param, var, ms, vt, topo, nsteps, wet_crust_below) firstprivate(mpi_eb,mpi_ee)
+            shared(param, var, ms, vt, topo, nsteps, wet_crust_below) firstprivate(mpi_eb,mpi_ee,period)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,period)
         for (int e=mpi_eb; e<mpi_ee; e++) {
             int nmarkers = (*var.markers_in_elem)[e].size();
             #pragma acc loop seq
@@ -505,7 +506,7 @@ namespace {
 
                 if (param.mat.serpentinization_wet_crust_margin >= 0 &&
                         !wet_crust_dominant_cell_below(*vt, cell0, p, nsteps,
-                            param.mat.serpentinization_wet_crust_margin))
+                            param.mat.serpentinization_wet_crust_margin, period))
                     continue;
                 ms.set_mattype(m, param.mat.mattype_serpentinite);
                 --(*var.elemmarkers)[e][param.mat.mattype_mantle];
@@ -624,10 +625,24 @@ void build_serpentinization_grid(const Param& param, Variables& var)
     // nodes, so it moves with the mesh with no persistent state (SurfaceTopo doc).
     SurfaceTopo topo;
     topo.build(param, var, /*elev_only=*/true);
+#ifndef THREED
+    const double mid = middle_angle(param);
+    const double shift = topo.mid_angle - mid;
+#endif
     for (int i=0; i<n; i++) {
         double q[NDIMS];
         for (int d=0; d<NDIMS; d++) q[d] = points[i][d];
         points[i][NDIMS-1] = topo.zeff(q);   // read horizontal q first, then overwrite z
+#ifndef THREED
+        if (topo.radius > 0) {
+            // Keep the grid's origin fixed and place its cut in the gap at build time.
+            // Live margin queries can match an extent's image after the profile cut moves.
+            double angle = xz_angle_from(q[0], q[1], mid);
+            if (shift != 0)
+                angle -= 2 * M_PI * std::round((angle - shift) / (2 * M_PI));
+            points[i][0] = topo.radius * angle;
+        }
+#endif
     }
 
     // bounding box in the zeff-transformed space (must enclose every binned point)

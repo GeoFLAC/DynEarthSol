@@ -12,7 +12,6 @@ on:
       - '.zenodo.json'
       - 'CITATION.cff'
       - '*.md'
-      - '*.py'
   pull_request:
     branches: [ "master" ]
     paths-ignore:
@@ -21,7 +20,6 @@ on:
       - '.zenodo.json'
       - 'CITATION.cff'
       - '*.md'
-      - '*.py'
 
 jobs:
   build:
@@ -41,7 +39,7 @@ jobs:
         python-version: '3.10'
         
     - name: Install Python dependencies
-      run: python -m pip install --upgrade pip numpy h5py
+      run: python -m pip install --upgrade pip numpy h5py scipy
 
     - name: get hdf5
       run: |
@@ -100,6 +98,9 @@ jobs:
 
     - name: test that bad config files are rejected
       run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d --exe3d ../../dynearthsol3d
+
+    - name: test spherical sectors and chunks
+      run: python3 sph/check_sph.py --exe ../../dynearthsol2d --exe3d ../../dynearthsol3d
 
     - name: make 3d opt=-1
       working-directory: .

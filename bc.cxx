@@ -28,32 +28,10 @@ namespace {
 #pragma acc routine seq
 void normal_vector_of_facet(ConstArrayIndirectAccessor facet_coord, double *normal, double &zcenter)
 {
+    facet_area_normal(facet_coord, normal);
 #ifdef THREED
-    // vectors: n0-n1 and n0-n2
-    double v01[NDIMS], v02[NDIMS];
-    for (int i=0; i<NDIMS; ++i) {
-        v01[i] = facet_coord[1][i] - facet_coord[0][i];
-        v02[i] = facet_coord[2][i] - facet_coord[0][i];
-    }
-
-    // the outward normal vector is parallel to the cross product
-    // of v01 and v02, with magnitude = area of the triangle
-    normal[0] = (v01[1] * v02[2] - v01[2] * v02[1]) / 2;
-    normal[1] = (v01[2] * v02[0] - v01[0] * v02[2]) / 2;
-    normal[2] = (v01[0] * v02[1] - v01[1] * v02[0]) / 2;
-
     zcenter = (facet_coord[0][2] + facet_coord[1][2] + facet_coord[2][2]) / NODES_PER_FACET;
 #else
-    // the edge vector
-    double v01[NDIMS];
-    for (int i=0; i<NDIMS; ++i) {
-        v01[i] = facet_coord[1][i] - facet_coord[0][i];
-    }
-
-    // the normal vector to the edge, pointing outward
-    normal[0] = v01[1];
-    normal[1] = -v01[0];
-
     zcenter = (facet_coord[0][1] + facet_coord[1][1]) / NODES_PER_FACET;
 #endif
 }
@@ -79,6 +57,14 @@ bool normal_only(const SideBC &s)
     return s.type[0] == 'v' && held_component_count(s) == 1;
 }
 
+// A sphere of mesh.geometry_option 1 (z0, z1) that holds its normal velocity only: it holds it
+// along each node's radius, its tangents free (input.cxx refuses tractions there).
+bool radial_normal(const Param &param, int i)
+{
+    return param.mesh.geometry_option == 1 && (i == iboundz0 || i == iboundz1) &&
+           normal_only(param.bc.side[i]);
+}
+
 // Whether a side carries the support: where its normal is free ('f'), on z0 only with the
 // Winkler foundation and on z1 only with water loading.
 bool supported(const BC &bc, int i, bool free_normal)
@@ -87,6 +73,23 @@ bool supported(const BC &bc, int i, bool free_normal)
          : (i == iboundz1) ? free_normal && bc.has_water_loading : free_normal;
 }
 } // anonymous namespace
+
+
+// Boundaries with a prescribed zero radial velocity at this step.
+uint held_spheres(const Param &param, double time)
+{
+    if (param.mesh.geometry_option != 1) return 0;
+    uint spheres = 0;
+    const int side[2] = {iboundz0, iboundz1};
+    const uint flag[2] = {BOUNDZ0, BOUNDZ1};
+    for (int k=0; k<2; ++k) {
+        const SideBC &s = param.bc.side[side[k]];
+        if (s.type[0] == 'v' && s.value[0] == 0 && !s.normal_follows_period &&
+            time <= s.release_time)
+            spheres |= flag[k];
+    }
+    return spheres;
+}
 
 
 // Read the velocity and stress codes into one table per side, in the side's frame
@@ -123,7 +126,7 @@ void convert_bc_codes(Param &p)
             // Given by components: the values are already in the side's frame. A free normal
             // carries the support; a normal traction is the whole normal load, without it. Only
             // a held normal value follows the period table, and in 2D the depth profile and the
-            // bottom shear zone of x0.
+            // bottom shear zone of x0 (of n0 in a sector).
             for (int d=0; d<NDIMS; ++d) {
                 if (text[d] == 'f') continue;
                 s.type[d] = text[d];
@@ -136,13 +139,16 @@ void convert_bc_codes(Param &p)
                 s.normal_follows_period = held_normal;
                 s.taper = (NDIMS == 2 && i == iboundx0 && held_normal);
             }
+            if (i == iboundn0)
+                s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && held_normal);
             continue;
         }
 
         if (i >= iboundn0) {
             // n0 to n3 accept 1, 3, 11 and 13 only (input.cxx checks). The frame is the
-            // boundary's normal, or its horizontal part for 11 and 13.
+            // boundary's normal, or its horizontal part for 11 and 13; a sector's n0 tapers as x0.
             s.horizontal_normal = (code == 11 || code == 13);
+            s.taper = (NDIMS == 2 && p.mesh.geometry_option == 1 && i == iboundn0 && code == 3);
             const bool all = (code == 3 || code == 13);
             for (int d=0; d<NDIMS; ++d) {
                 if (d > 0 && !all) break;
@@ -287,7 +293,21 @@ void create_boundary_normals(const Param &param, const Variables &var, array_t &
         }
     }
 
+    use_radial_wall_normals(param, bnormals);
     create_boundary_edges(param, var, edge_vec, edge_slot);
+}
+
+
+// remeshing_option 13 puts a 2D sector's walls n0 and n1 back onto their radial lines at
+// angle_min and angle_max: they take those lines' normals, at the start and on a restart, so a
+// restart remeshes as the run does whatever an earlier run left (option 12 turns n0).
+void use_radial_wall_normals(const Param &param, array_t &bnormals)
+{
+#ifndef THREED
+    if (param.mesh.remeshing_option == 13 && sector_side_walls(param.mesh))
+        for (int t = 0; t < NSIDEWALL; ++t)
+            sector_wall_normal(param.mesh, t, bnormals[t == 0 ? iboundn0 : iboundn1]);
+#endif
 }
 
 
@@ -361,12 +381,59 @@ void create_boundary_edges(const Param &param, const Variables &var, double_vec&
 
 
 namespace {
+// Correct the component along a unit normal, or along its horizontal part for code 11.
+#pragma acc routine seq
+void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, double target, int components = NDIMS,
+                         double horizontal_scale = 1.0, double horizontal_length2 = 1.0)
+{
+    double vn = 0;
+    for (int d=0; d<components; ++d) vn += v[d] * n[d];
+    if (components == NDIMS) {
+        for (int d=0; d<NDIMS; ++d)
+            v[d] += (target - vn) * n[d];
+    }
+    else {
+        for (int d=0; d<NDIMS-1; ++d)
+            v[d] += (target * horizontal_scale - vn) * n[d] / horizontal_length2;
+    }
+}
+
+// The velocity at a node of boundaries ic and ib that keeps both their normal values. Chunk walls
+// meet at any angle: with a the earlier normal and b the unit part of n off a (add_to_basis),
+// v = (v.e) e + v_a a + (v_n - (n.a) v_a) / (n.b) b along the edge e = a x b; two walls that
+// count as one (SAME_WALL_SIN2) hold the later value.
 #pragma acc routine seq
 void project_boundary_intersection(const Variables& var, int ic, int ib,
                                    ConstArrayAccessor n, ArrayAccessor v, bool normalized,
                                    double prescribed_normal, bool horizontal_earlier,
-                                   bool horizontal_current)
+                                   bool horizontal_current, bool chunk_edge = false,
+                                   double earlier_normal = 0)
 {
+#ifdef THREED
+    if (chunk_edge && !horizontal_earlier && !horizontal_current) {
+        double basis[NDIMS][NDIMS], r[NDIMS];
+        int kept = 1;
+        for (int d=0; d<NDIMS; ++d) {
+            basis[0][d] = (*var.bnormals)[ic][d];
+            r[d] = n[d];
+        }
+        if (!add_to_basis(basis, kept, r, SAME_WALL_SIN2)) {
+            set_normal_velocity(n, v, prescribed_normal);
+            return;
+        }
+        const double *a = basis[0], *b = basis[1];
+        const double e[NDIMS] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+        double ve_unit = 0, nb = 0, k = 0;
+        for (int d=0; d<NDIMS; ++d) {
+            ve_unit += v[d]*e[d];
+            nb += n[d]*b[d];
+            k += n[d]*a[d];
+        }
+        const double beta = (prescribed_normal - k*earlier_normal) / nb;
+        for (int d=0; d<NDIMS; ++d) v[d] = ve_unit*e[d] + earlier_normal*a[d] + beta*b[d];
+        return;
+    }
+#endif
     if (normalized) {
         // Add the new affine normal constraint while preserving the normal
         // component fixed by the earlier boundary. This retains imposed motion
@@ -431,17 +498,31 @@ double side_wall_normal_vbc(const BC &bc, int t, double time_in_yr)
 }
 } // anonymous namespace
 
-// True if side_wall_normal_vbc points into the domain (lower wall: > 0; upper wall: < 0).
-bool side_wall_vbc_is_inflow(const BC &bc, int t, double time_in_yr)
+namespace {
+// The normal velocity a sector's or great-circle chunk's wall t (0 to 3: n0 to n3) holds, outward
+// positive; 0 if free.
+double sector_wall_normal_vbc(const BC &bc, int t)
 {
-    const double v = side_wall_normal_vbc(bc, t, time_in_yr);
+    const SideBC &s = bc.side[iboundn0 + t];
+    return s.type[0] == 'v' ? s.value[0] : 0.;
+}
+} // anonymous namespace
+
+// True if side_wall_normal_vbc points into the domain (lower wall: > 0; upper wall: < 0), or, in
+// a 2D sector or a great-circle chunk, if the n wall's held normal velocity does (< 0).
+bool side_wall_vbc_is_inflow(const Param &param, int t, double time_in_yr)
+{
+    if (sector_side_walls(param.mesh)) return sector_wall_normal_vbc(param.bc, t) < 0.;
+    const double v = side_wall_normal_vbc(param.bc, t, time_in_yr);
     return (t % 2 == 0) ? (v > 0.) : (v < 0.);
 }
 
-// True if side_wall_normal_vbc points out of the domain (lower wall: < 0; upper wall: > 0).
-bool side_wall_vbc_is_outflow(const BC &bc, int t, double time_in_yr)
+// True if side_wall_normal_vbc points out of the domain (lower wall: < 0; upper wall: > 0), or,
+// in a 2D sector or a great-circle chunk, if the n wall's held normal velocity does (> 0).
+bool side_wall_vbc_is_outflow(const Param &param, int t, double time_in_yr)
 {
-    const double v = side_wall_normal_vbc(bc, t, time_in_yr);
+    if (sector_side_walls(param.mesh)) return sector_wall_normal_vbc(param.bc, t) > 0.;
+    const double v = side_wall_normal_vbc(param.bc, t, time_in_yr);
     return (t % 2 == 0) ? (v < 0.) : (v > 0.);
 }
 
@@ -453,7 +534,6 @@ enum { FREE, CONSTANT, PROFILED };  // PROFILED: a 2D normal value times the dep
 struct WallBC {
     int mode[NDIMS];
     double value[NDIMS];
-    bool taper;
 };
 
 // The z sides of the node set the components they hold.
@@ -481,22 +561,7 @@ void normal_part(ConstArrayAccessor n, bool horizontal, double r[NDIMS])
     for (int d=0; d<NDIMS; ++d) r[d] = (horizontal && d == NDIMS-1) ? 0 : n[d];
 }
 
-// Correct the component along a unit normal, or along its horizontal part for code 11.
-#pragma acc routine seq
-void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, int components, double speed,
-                         double horizontal_scale, double horizontal_length2)
-{
-    double vn = 0;
-    for (int d=0; d<components; ++d) vn += v[d] * n[d];
-    if (components == NDIMS) {
-        for (int d=0; d<NDIMS; ++d)
-            v[d] += (speed - vn) * n[d];
-    }
-    else {
-        for (int d=0; d<NDIMS-1; ++d)
-            v[d] += (speed * horizontal_scale - vn) * n[d] / horizontal_length2;
-    }
-}
+} // anonymous namespace
 
 // Removes from r its parts along the first k vectors of the orthonormal basis, and puts r.r
 // in left; returns whether more than tiny of r's own r.r (rounding, by default) is left. Where
@@ -504,7 +569,7 @@ void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, int components, 
 // again (twice is enough; Daniel, Gragg, Kaufman and Stewart 1976).
 #pragma acc routine seq
 bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
-                  double tiny = 1e-12)
+                  double tiny)
 {
     double before = 0;
     for (int d=0; d<NDIMS; ++d) before += r[d] * r[d];
@@ -527,7 +592,7 @@ bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], doub
 // normalized, in basis[k] and counts it; false, leaving basis and k, where no more than tiny of r.r
 // is left. r may be basis[k].
 #pragma acc routine seq
-bool add_to_basis(double basis[NDIMS][NDIMS], int &k, double r[NDIMS], double tiny = 1e-12)
+bool add_to_basis(double basis[NDIMS][NDIMS], int &k, double r[NDIMS], double tiny)
 {
     double left;
     if (!remove_parts(basis, k, r, left, tiny)) return false;
@@ -536,9 +601,66 @@ bool add_to_basis(double basis[NDIMS][NDIMS], int &k, double r[NDIMS], double ti
     return true;
 }
 
-// Two wall normals count as one where what is left of one off the other (add_to_basis) is below
-// this part of its squared length: the squared sine of 1e-12 rad between them, a heuristic.
-constexpr double SAME_WALL_SIN2 = 1e-24;
+// Moves x onto the sphere of squared radius r2 along p, its unit radius less its parts along the
+// first k vectors of the orthonormal basis (what walls at x hold), by the root of |x + s p|^2 = r2
+// nearer zero; false, leaving x, where the walls hold the radius or no such step reaches it.
+#pragma acc routine seq
+bool slide_to_radius(double x[NDIMS], double r2, const double basis[NDIMS][NDIMS], int k)
+{
+    double x2 = 0, p[NDIMS], left;
+    for (int d=0; d<NDIMS; ++d) x2 += x[d] * x[d];
+    for (int d=0; d<NDIMS; ++d) p[d] = x[d] / std::sqrt(x2);
+    if (!remove_parts(basis, k, p, left)) return false;
+    // left s^2 + 2 xp s + x2 - r2 = 0
+    double xp = 0;
+    for (int d=0; d<NDIMS; ++d) xp += x[d] * p[d];
+    const double c0 = x2 - r2, disc = xp * xp - left * c0;
+    if (disc < 0) return false;
+    const double s = -c0 / (xp + std::copysign(std::sqrt(disc), xp));
+    for (int d=0; d<NDIMS; ++d) x[d] += s * p[d];
+    return true;
+}
+
+#ifndef THREED
+double lowest_elevation(const Param &param, const Variables &var)
+{
+    double zmin = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var) reduction(min:zmin)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:zmin) async
+    for (int k=0; k<var.nnode; ++k) {
+        const double z = elevation(param, (*var.coord)[k]);
+        if (z < zmin) zmin = z;
+    }
+    #pragma acc wait
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) var.mpi->minimum(&zmin, 1);
+#endif
+    return zmin;
+}
+#endif
+
+namespace {
+
+// An orthonormal basis (its first k vectors) of the normals that the walls at a node on a sphere
+// hold, as its radial velocity must keep them; false where a wall there holds more than its
+// normal, which then takes the node. Two walls count as one as at a chunk edge (SAME_WALL_SIN2).
+#pragma acc routine seq
+bool held_wall_basis(const Variables &var, uint flag, const int *meets, const bool *horizontal,
+                     double basis[NDIMS][NDIMS], int &k)
+{
+    k = 0;
+    for (int ic=iboundx0; ic<nbdrytypes; ++ic) {
+        if (ic == iboundz0 || ic == iboundz1 || !(flag & (1U << ic)) ||
+            meets[ic] == MEETS_FREE) continue;
+        if (meets[ic] == MEETS_HELD) return false;
+        double r[NDIMS];
+        normal_part((*var.bnormals)[ic], horizontal[ic], r);
+        add_to_basis(basis, k, r, SAME_WALL_SIN2);
+    }
+    return true;
+}
 
 // The unit vectors of the Cartesian components held at a node.
 #pragma acc routine seq
@@ -583,15 +705,16 @@ void set_normal_outside(const Variables &var, int ib, uint flag, int axes, const
         if (!(axes & (1 << d))) v[d] += (target - vn) * p[d] / left;
 }
 
-// What apply_vbcs applies on each side at a time, as a checkpoint records it (vbc_controls):
-// the global components of the side walls and z sides (walls) and whether a z side holds one
-// (any_z); for every side, how it meets an n boundary (meets) and the global axes it holds
-// (held_axes); for an n boundary, what it holds (held, horizontal, full, n_value); in 2D, the
-// depth profiles of x0 and x1 (division, ratio) and the bottom shear zone of a tapered one.
+// What apply_vbcs applies on each side at a time, as a checkpoint records it (vbc_controls): side
+// walls' and z sides' global components (walls; any_z: a z side holds one); per side, how it meets
+// an n boundary, the axes it holds and whether its normal value tapers near the bottom; for an n
+// boundary, what it holds; in 2D, the x0 and x1 depth profiles and the thickness of the bottom
+// shear zone a taper spans.
 struct SideConditions {
     WallBC walls[nbdrytypes_hydro];
     bool any_z;
     int meets[nbdrytypes], held_axes[nbdrytypes];
+    bool taper[nbdrytypes];
     bool held[nbdrytypes], horizontal[nbdrytypes], full[nbdrytypes];
     double n_value[nbdrytypes];
     double_vec division[2], ratio[2];
@@ -609,12 +732,11 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     for (int i=0; i<nbdrytypes_hydro; ++i) {
         const SideBC &s = bc.side[i];
         WallBC &w = c.walls[i];
-        w.taper = s.taper;
         for (int d=0; d<NDIMS; ++d) {
             w.mode[d] = FREE;
             w.value[d] = 0;
         }
-        if (var.time > s.release_time) continue;
+        if (var.time > s.release_time || radial_normal(param, i)) continue;
         for (int d=0; d<NDIMS; ++d) {
             if (s.type[d] != 'v') continue;
             const int axis = frame_axis(i, d);
@@ -636,18 +758,21 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     for (int i=0; i<nbdrytypes; ++i) {
         const SideBC &s = bc.side[i];
         const int held_count = held_component_count(s);
-        c.held[i] = (s.type[0] == 'v');
+        const bool released = var.time > s.release_time;
+        // A radial normal is at right angles to every wall, which passes through the centre.
+        const bool radial = radial_normal(param, i);
+        c.taper[i] = s.taper;
+        c.held[i] = (s.type[0] == 'v') && !(radial && released);
         c.horizontal[i] = s.horizontal_normal;
         c.full[i] = (held_count == NDIMS);
         c.n_value[i] = homogeneous ? 0.0 : s.value[0];
-        const bool released = var.time > s.release_time;
         const bool holds_normal_only = c.held[i] && held_count == 1;
-        c.meets[i] = (released || held_count == 0) ? MEETS_FREE : !holds_normal_only ? MEETS_HELD
+        c.meets[i] = (released || held_count == 0 || radial) ? MEETS_FREE : !holds_normal_only ? MEETS_HELD
                  : s.horizontal_normal ? MEETS_HORIZONTAL_NORMAL : MEETS_NORMAL;
         // The global axes a side wall or z side holds, and every axis for an n boundary that
         // holds every component; one holding its normal keeps that instead.
         c.held_axes[i] = (i >= iboundn0 && c.meets[i] == MEETS_HELD) ? (1 << NDIMS) - 1 : 0;
-        for (int d=0; d<NDIMS && i < iboundn0; ++d)
+        for (int d=0; d<NDIMS && i < iboundn0 && !radial; ++d)
             if (s.type[d] == 'v') c.held_axes[i] |= 1 << frame_axis(i, d);
     }
     c.division[0] = var.vbc_vertical_div_x0;
@@ -657,21 +782,24 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     c.thickness = bc.bottom_shear_zone_thickness;
 }
 
-// Every value of c, in the order of the record; put stores or reads it.
+// Layout 1 of the checkpoint record (short_record) stores taper flags with the axis-aligned
+// sides only.
 template <typename Put>
-void each_value(SideConditions &c, Put put)
+void each_value(SideConditions &c, bool short_record, Put put)
 {
-    for (WallBC &w : c.walls) {
+    for (int i=0; i<nbdrytypes_hydro; ++i) {
+        WallBC &w = c.walls[i];
         for (int d=0; d<NDIMS; ++d) {
             put(w.mode[d]);
             put(w.value[d]);
         }
-        put(w.taper);
+        if (short_record) put(c.taper[i]);
     }
     put(c.any_z);
     for (int i=0; i<nbdrytypes; ++i) {
         put(c.meets[i]);
         put(c.held_axes[i]);
+        if (!short_record) put(c.taper[i]);
         put(c.held[i]);
         put(c.horizontal[i]);
         put(c.full[i]);
@@ -685,7 +813,8 @@ void each_value(SideConditions &c, Put put)
 }
 
 // Sets the velocity vel of the boundary nodes as the conditions c hold it.
-void apply_conditions(const Variables &var, const SideConditions &c, array_t &vel, bool normalized)
+void apply_conditions(const Param &param, const Variables &var, const SideConditions &c, array_t &vel,
+                      bool normalized)
 {
     const WallBC *walls = c.walls;
     bool any_z = c.any_z;
@@ -704,15 +833,17 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
     double BOUNDX1_max = -big, BOUNDX1_min = big;
     double zmin = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) \
+    #pragma omp parallel for default(none) shared(param, var) \
         reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
     for (int i=0; i<var.nnode; ++i) {
-        const double z = (*var.coord)[i][1];
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double z = x[1];
         const uint flag = (*var.bcflag)[i];
-        if (z < zmin) zmin = z;
+        const double h = elevation(param, x);
+        if (h < zmin) zmin = h;
         if (flag & BOUNDX0) {
             if (z > BOUNDX0_max) BOUNDX0_max = z;
             if (z < BOUNDX0_min) BOUNDX0_min = z;
@@ -746,16 +877,26 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         vbc_vertical_divisions_x1[i] = - (BOUNDX1_max - c.division[1][i] * BOUNDX1_width);
     }
     double thickness = c.thickness;   // not const: named in shared(), gcc 8 rejects a const there
+    const bool *taper = c.taper;
 #endif
+    bool chunk_edges = param.mesh.geometry_option == 1;   // walls meet at edges through the centre
+    // the spheres that hold their normal alone, from held and full, which the record keeps
+    bool radial[nbdrytypes] = {};
+    bool any_radial = false;
+    for (int b=iboundz0; b<=iboundz1 && chunk_edges; ++b) {
+        radial[b] = held[b] && !full[b];
+        any_radial = any_radial || radial[b];
+    }
 #ifndef ACC
 #ifdef THREED
     #pragma omp parallel for default(none) \
         shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-               n_value, held_n_sides)
+               n_value, held_n_sides, chunk_edges, radial, any_radial)
 #else
     #pragma omp parallel for default(none) \
-        shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-        n_value, held_n_sides, zmin, thickness, \
+        shared(param, var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, n_value, held_n_sides, zmin, \
+        chunk_edges, radial, any_radial, \
+        thickness, taper, \
         vbc_vertical_divisions_x0, vbc_vertical_divisions_x1, \
         vbc_vertical_ratios_x0, vbc_vertical_ratios_x1)
 #endif
@@ -763,11 +904,13 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
 #ifdef THREED
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
-               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes])
+               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
+               radial[0:nbdrytypes])
 #else
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(zmin) \
         copyin(walls[0:nbdrytypes_hydro], meets[0:nbdrytypes], held_axes[0:nbdrytypes], \
-               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes])
+               held[0:nbdrytypes], horizontal[0:nbdrytypes], full[0:nbdrytypes], n_value[0:nbdrytypes], \
+               taper[0:nbdrytypes], radial[0:nbdrytypes])
 #endif
     for (int i=0; i<var.nnode; ++i) {
 
@@ -791,11 +934,8 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                     ConstArrayAccessor x = (*var.coord)[i];
                     v[d] = w.value[d] * interp1(b == iboundx0 ? vbc_vertical_divisions_x0 : vbc_vertical_divisions_x1,
                                                 b == iboundx0 ? vbc_vertical_ratios_x0 : vbc_vertical_ratios_x1, -x[1]);
-                    if (w.taper && thickness > 0.) {
-                        double dz = x[NDIMS-1] - zmin;
-                        if (dz < thickness)
-                            v[d] = v[d] * dz / thickness;
-                    }
+                    if (taper[b])
+                        v[d] = bottom_taper(v[d], elevation(param, x) - zmin, thickness);
                 }
 #endif
             }
@@ -808,7 +948,11 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
             if (!(flag & (1U << ib)) || !held[ib]) continue;
             ConstArrayAccessor n = (*var.bnormals)[ib];
             const bool horizontal_normal = horizontal[ib];
-            const double speed = n_value[ib];
+            double speed = n_value[ib];
+#ifndef THREED
+            if (taper[ib])
+                speed = bottom_taper(speed, elevation(param, (*var.coord)[i]) - zmin, thickness);
+#endif
             const double length2 = horizontal_normal ? 1 - n[NDIMS-1]*n[NDIMS-1] : 1.0;
             const double fac = horizontal_normal ? 1 / std::sqrt(length2) : 1.0;
             if (full[ib]) {
@@ -830,7 +974,7 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
             // A later n side with a free velocity adds no constraint at the node.
             const uint earlier_sides = (1U << ib) - 1;
             if ((flag & (earlier_sides | held_n_sides)) == (1U << ib)) {
-                set_normal_velocity(n, v, components, speed, scale, divisor);
+                set_normal_velocity(n, v, speed, components, scale, divisor);
                 continue;
             }
 
@@ -847,19 +991,53 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                 continue;
             }
 
+            bool earlier = false;
             for (int ic=iboundx0; ic<ib; ++ic) {
                 if (!(flag & (1U << ic))) continue;
+                earlier = true;
                 if (meets[ic] == MEETS_FREE)
-                    set_normal_velocity(n, v, components, speed, scale, divisor);
+                    set_normal_velocity(n, v, speed, components, scale, divisor);
                 else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL))
                     project_boundary_intersection(var, ic, ib, n, v, normalized, speed,
-                                                  horizontal[ic], horizontal_normal);
+                                                  horizontal[ic], horizontal_normal,
+                                                  chunk_edges && !horizontal_normal && ic >= iboundn0,
+                                                  ic >= iboundn0 ? n_value[ic] : 0.);
             }
+            // At a chunk edge the first wall sets its normal for the later wall to keep.
+            if (chunk_edges && !horizontal_normal && !earlier)
+                set_normal_velocity(n, v, speed);
         }
 
         //
         // Z, must be dealt last
         //
+
+        // a sphere holding its normal: the velocity along the node's outward radius, by the
+        // smallest change that keeps what its walls hold (held_wall_basis)
+        for (int b=iboundz0; b<=iboundz1 && any_radial; ++b) {
+            if (!(flag & (1U << b)) || !radial[b]) continue;
+            double basis[NDIMS][NDIMS], left;
+            int k;
+            if (!held_wall_basis(var, flag, meets, horizontal, basis, k)) continue;
+            ConstArrayAccessor x = (*var.coord)[i];
+            double r2 = 0, vx = 0;
+            for (int d=0; d<NDIMS; ++d) {
+                r2 += x[d] * x[d];
+                vx += v[d] * x[d];
+            }
+            const double out = (b == iboundz0) ? -1. : 1.;
+            if (k == 0) {
+                for (int d=0; d<NDIMS; ++d)
+                    v[d] += (n_value[b] * out * std::sqrt(r2) - vx) * x[d] / r2;
+                continue;
+            }
+            // p: the radius less its parts the walls hold; p.up = |p|^2 = left
+            double p[NDIMS];
+            for (int d=0; d<NDIMS; ++d) p[d] = out * x[d] / std::sqrt(r2);
+            if (!remove_parts(basis, k, p, left)) continue;   // the walls hold the radius
+            const double vn = out * vx / std::sqrt(r2);
+            for (int d=0; d<NDIMS; ++d) v[d] += (n_value[b] - vn) * p[d] / left;
+        }
 
         // fast path: vz is usually free in the models
         if (!any_z) continue;
@@ -878,7 +1056,7 @@ double_vec vbc_controls(const Param &param, const Variables &var)
     SideConditions c;
     side_conditions(param, var, false, c);
     double_vec record;
-    each_value(c, [&record](auto &x) { record.push_back(x); });
+    each_value(c, false, [&record](auto &x) { record.push_back(x); });
     return record;
 }
 
@@ -886,34 +1064,39 @@ double_vec vbc_controls(const Param &param, const Variables &var)
 // (saved by vbc_controls); a node where they are the same keeps its velocity vel, even where
 // applying them moves it. At each node the conditions map its velocity affinely, so two are
 // the same there if they give vel and vel plus each unit vector the same values. All of them
-// if saved does not read as a record.
+// if saved does not read as a record of layout version.
 void apply_changed_vbcs(const Param &param, const Variables &var, const double_vec &saved,
-                        array_t &vel)
+                        int version, array_t &vel)
 {
     SideConditions now;
     side_conditions(param, var, false, now);
+    const bool short_record = (version == 1);
+    std::size_t count = 0;
+    each_value(now, short_record, [&count](auto &) { ++count; });
+    if (saved.size() != count) {
+        apply_conditions(param, var, now, vel, false);
+        return;
+    }
+
     SideConditions then = now;
     std::size_t n = 0;
     bool same = true;
-    each_value(then, [&saved, &n, &same](auto &x) {
-        if (n < saved.size()) {
-            same &= (x == saved[n]);
-            x = static_cast<std::remove_reference_t<decltype(x)>>(saved[n]);
-        }
-        ++n;
-    });
-    if (n != saved.size()) {
-        apply_conditions(var, now, vel, false);
-        return;
+    for (int i=nbdrytypes_hydro; short_record && i<nbdrytypes; ++i) {
+        same &= !then.taper[i];
+        then.taper[i] = false;
     }
+    each_value(then, short_record, [&saved, &n, &same](auto &x) {
+        same &= (x == saved[n]);
+        x = static_cast<std::remove_reference_t<decltype(x)>>(saved[n++]);
+    });
     if (same) return;
     std::vector<bool> differ(var.nnode, false);
     for (int unit=0; unit<=NDIMS; ++unit) {  // vel plus each unit vector, then vel
         array_t before(vel);
         for (int i=0; i<var.nnode && unit<NDIMS; ++i) before[i][unit] += 1;
         array_t after(before);
-        apply_conditions(var, then, before, false);
-        apply_conditions(var, now, after, false);
+        apply_conditions(param, var, then, before, false);
+        apply_conditions(param, var, now, after, false);
         for (int i=0; i<var.nnode; ++i)
             for (int d=0; d<NDIMS; ++d)
                 if (before[i][d] != after[i][d]) differ[i] = true;
@@ -924,6 +1107,156 @@ void apply_changed_vbcs(const Param &param, const Variables &var, const double_v
     }
 }
 
+namespace {
+
+// A full annulus or shell whose spheres hold no tangential velocity (free, or code 1) can turn as
+// a whole.
+bool turns_freely(const Param &param, const Variables &var)
+{
+    if (!is_closed_domain(param.mesh)) return false;
+    for (int i=iboundz0; i<=iboundz1; ++i) {
+        const SideBC &s = param.bc.side[i];
+        for (int d=1; d<NDIMS; ++d)
+            if (s.type[d] == 'v' && var.time <= s.release_time) return false;
+    }
+    return true;
+}
+
+// Removes the velocity's rigid rotation about the centre, weighted by the nodal masses, from a
+// domain that turns freely: omega solves I omega = L, the angular momentum L = sum m x cross v
+// and the inertia I = sum m (|x|^2 - x x^T) over the owned nodes. The sums are 64-bit integers
+// on a common scale, so they are exact and the same for any number of threads or ranks.
+void remove_net_rotation(const Param &param, const Variables &var, array_t &vel)
+{
+    if (!turns_freely(param, var)) return;
+    const int ne = mpi_node_end(var);   // the owned nodes
+    // The inertia's diagonal bounds its other entries, so its largest one scales them all.
+    double lmax = 0, imax = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne) reduction(max:lmax, imax)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:lmax, imax) async
+    for (int i=0; i<ne; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double m = (*var.mass)[i];
+#ifdef THREED
+        const double l[NDIMS] = {x[1] * vel[i][2] - x[2] * vel[i][1],
+                                 x[2] * vel[i][0] - x[0] * vel[i][2],
+                                 x[0] * vel[i][1] - x[1] * vel[i][0]};
+        for (int d=0; d<NDIMS; ++d) {
+            lmax = std::max(lmax, std::fabs(m * l[d]));
+            imax = std::max(imax, m * (x[(d + 1) % NDIMS] * x[(d + 1) % NDIMS] +
+                                       x[(d + 2) % NDIMS] * x[(d + 2) % NDIMS]));
+        }
+#else
+        lmax = std::max(lmax, std::fabs(m * (x[0] * vel[i][1] - x[1] * vel[i][0])));
+        imax = std::max(imax, m * (x[0] * x[0] + x[1] * x[1]));
+#endif
+    }
+    #pragma acc wait
+    double global = var.nnode;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        double limits[] = {lmax, imax};
+        var.mpi->maximum(limits, 2);
+        lmax = limits[0];
+        imax = limits[1];
+        global = var.mpi->global_nodes();
+    }
+#endif
+    // each term within 2^62 / nodes, so each sum within 2^62. A rotation whose terms are too small
+    // for that scale to be finite (none at all, or some 1e-290 kg m^2/s and less) stays; the test
+    // compares before dividing, as -ffast-math (opt=3) may drop a test of the quotient.
+    const double smallest = std::ldexp(1.0, 62) / std::numeric_limits<double>::max();
+    if (!(lmax * global > smallest && imax * global > smallest)) return;
+    const double ls = std::ldexp(1.0, 62) / (lmax * global);
+    const double is = std::ldexp(1.0, 62) / (imax * global);
+#ifdef THREED
+    long long l0 = 0, l1 = 0, l2 = 0, i00 = 0, i11 = 0, i22 = 0, i01 = 0, i02 = 0, i12 = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne, ls, is) \
+        reduction(+:l0, l1, l2, i00, i11, i22, i01, i02, i12)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        reduction(+:l0, l1, l2, i00, i11, i22, i01, i02, i12)
+    for (int i=0; i<ne; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double m = (*var.mass)[i];
+        l0 += std::llround(m * (x[1] * vel[i][2] - x[2] * vel[i][1]) * ls);
+        l1 += std::llround(m * (x[2] * vel[i][0] - x[0] * vel[i][2]) * ls);
+        l2 += std::llround(m * (x[0] * vel[i][1] - x[1] * vel[i][0]) * ls);
+        i00 += std::llround(m * (x[1] * x[1] + x[2] * x[2]) * is);
+        i11 += std::llround(m * (x[0] * x[0] + x[2] * x[2]) * is);
+        i22 += std::llround(m * (x[0] * x[0] + x[1] * x[1]) * is);
+        i01 -= std::llround(m * x[0] * x[1] * is);
+        i02 -= std::llround(m * x[0] * x[2] * is);
+        i12 -= std::llround(m * x[1] * x[2] * is);
+    }
+    #pragma acc wait
+    long long sums[] = {l0, l1, l2, i00, i11, i22, i01, i02, i12};
+#else
+    long long l0 = 0, i00 = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(ne, ls, is) reduction(+:l0, i00)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:l0, i00) async
+    for (int i=0; i<ne; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+        const double m = (*var.mass)[i];
+        l0 += std::llround(m * (x[0] * vel[i][1] - x[1] * vel[i][0]) * ls);
+        i00 += std::llround(m * (x[0] * x[0] + x[1] * x[1]) * is);
+    }
+    #pragma acc wait
+    long long sums[] = {l0, i00};
+#endif
+#ifdef USEMPI
+    const int nsum = sizeof(sums) / sizeof(sums[0]);
+    if (var.mpi && var.mpi->in_kernel()) var.mpi->sum(sums, nsum);
+#endif
+    double omega[NDIMS * (NDIMS - 1) / 2];   // the rotation's components
+#ifdef THREED
+    // I omega = L by Cramer's rule (I symmetric, positive definite in a shell), solved on the
+    // integer sums, whose determinants stay in range at any radius, and scaled by is / ls
+    const double L[NDIMS] = {double(sums[0]), double(sums[1]), double(sums[2])};
+    const double I[NDIMS][NDIMS] = {{double(sums[3]), double(sums[6]), double(sums[7])},
+                                    {double(sums[6]), double(sums[4]), double(sums[8])},
+                                    {double(sums[7]), double(sums[8]), double(sums[5])}};
+    auto det = [](const double (*a)[NDIMS]) {
+        return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+               a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+               a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    };
+    const double di = det(I);
+    for (int c=0; c<NDIMS; ++c) {
+        double a[NDIMS][NDIMS];
+        for (int r=0; r<NDIMS; ++r)
+            for (int k=0; k<NDIMS; ++k) a[r][k] = (k == c) ? L[r] : I[r][k];
+        omega[c] = det(a) / di * (is / ls);
+    }
+#else
+    omega[0] = (sums[0] / ls) / (sums[1] / is);
+#endif
+    const int nn = var.nnode;   // ghosts too
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(nn, omega)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async copyin(omega)
+    for (int i=0; i<nn; ++i) {
+        ConstArrayAccessor x = (*var.coord)[i];
+#ifdef THREED
+        vel[i][0] -= omega[1] * x[2] - omega[2] * x[1];
+        vel[i][1] -= omega[2] * x[0] - omega[0] * x[2];
+        vel[i][2] -= omega[0] * x[1] - omega[1] * x[0];
+#else
+        vel[i][0] += omega[0] * x[1];
+        vel[i][1] -= omega[0] * x[0];
+#endif
+    }
+    #pragma acc wait
+}
+
+} // anonymous namespace
+
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool homogeneous, bool normalized)
 {
 #ifdef USEMPI
@@ -933,17 +1266,77 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     PROFILE_RANGE(__FUNCTION__);
     SideConditions c;
     side_conditions(param, var, homogeneous, c);
-    apply_conditions(var, c, vel, normalized);
+    apply_conditions(param, var, c, vel, normalized);
+    if (!homogeneous && !normalized) remove_net_rotation(param, var, vel);
 }
 
-// At a node with a held oblique normal, remove the reaction in every held direction together.
-// Componentwise damping (control.damping_option 1, 3 and 4) would otherwise turn part of it into a
-// force along the directions left free.
+
+// A node on a sphere held at zero radial velocity (held_spheres) steps along the sphere's tangent,
+// which carries it out by (v dt)^2 / 2r: put it back at the radius it had, by the smallest change
+// along its radius that keeps the normals its walls hold (held_wall_basis). Called on the
+// coordinates just stepped by vel and dt.
+void keep_held_radii(const Param &param, const Variables &var, array_t &coord)
+{
+    const uint spheres = held_spheres(param, var.time);
+    if (!spheres) return;
+    SideConditions c;
+    side_conditions(param, var, false, c);
+    const int *meets = c.meets;
+    const bool *horizontal = c.horizontal;
+    const double dt = var.dt;
+    const int mpi_ne = mpi_node_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, coord, meets, horizontal) \
+        firstprivate(spheres, dt, mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        copyin(meets[0:nbdrytypes], horizontal[0:nbdrytypes]) firstprivate(spheres, dt, mpi_ne)
+    for (int i=0; i<mpi_ne; ++i) {
+        const uint flag = (*var.bcflag)[i];
+        if (!(flag & spheres)) continue;
+        double basis[NDIMS][NDIMS];
+        int k;
+        if (!held_wall_basis(var, flag, meets, horizontal, basis, k)) continue;
+        ConstArrayAccessor v = (*var.vel)[i];
+        double x[NDIMS], r2 = 0;
+        for (int d=0; d<NDIMS; ++d) {
+            x[d] = coord[i][d];
+            const double before = x[d] - v[d] * dt;
+            r2 += before * before;
+        }
+        if (!slide_to_radius(x, r2, basis, k)) continue;
+        for (int d=0; d<NDIMS; ++d) coord[i][d] = x[d];
+    }
+    #pragma acc wait   // the loop copies meets and horizontal in from c, which ends here
+}
+
+
+// The flags of the walls holding more than their normal velocity now, not all of it zero (a value
+// held at 0 stays 0 under a period table): such a wall takes a node it shares with a sphere
+// (held_wall_basis), which then leaves the sphere.
+uint walls_moving_nodes(const Param &param, const Variables &var)
+{
+    SideConditions c;
+    side_conditions(param, var, false, c);
+    uint walls = 0;
+    for (int i=0; i<nbdrytypes; ++i) {
+        if (i == iboundz0 || i == iboundz1 || c.meets[i] != MEETS_HELD) continue;
+        const SideBC &s = param.bc.side[i];
+        bool moving = false;
+        for (int d=0; d<NDIMS; ++d) moving = moving || (s.type[d] == 'v' && s.value[d] != 0);
+        if (moving) walls |= 1U << i;
+    }
+    return walls;
+}
+
+// At a node with a held oblique or radial normal, remove the reaction in every held direction
+// together. Componentwise damping (control.damping_option 1, 3 and 4) would otherwise turn part of
+// it into a force along the directions left free.
 void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
 {
     const int option = param.control.damping_option;
     if (option == 0 || option == 2) return;
-    uint normals = 0, horizontal = 0, oblique = 0;
+    uint normals = 0, horizontal = 0, radial = 0, oblique = 0;
     uint axis_sides[NDIMS] = {};
     for (int ib=0; ib<nbdrytypes; ++ib) {
 #ifndef THREED
@@ -952,7 +1345,9 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
         const SideBC &s = param.bc.side[ib];
         if (var.time > s.release_time) continue;
         const uint side = 1U << ib;
-        if (ib < iboundn0) {
+        if (radial_normal(param, ib)) {
+            radial |= side;
+        } else if (ib < iboundn0) {
             for (int d=0; d<NDIMS; ++d)
                 if (s.type[d] == 'v') axis_sides[frame_axis(ib, d)] |= side;
         } else if (normal_only(s)) {
@@ -971,20 +1366,21 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
             for (int d=0; d<NDIMS; ++d) axis_sides[d] |= side;
         }
     }
+    oblique |= radial;
     if (!oblique) return;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, force, axis_sides) \
-        firstprivate(normals, horizontal, oblique)
+        firstprivate(normals, horizontal, radial, oblique)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-        firstprivate(normals, horizontal, oblique) copyin(axis_sides[0:NDIMS])
+        firstprivate(normals, horizontal, radial, oblique) copyin(axis_sides[0:NDIMS])
     for (int i=0; i<var.nnode; ++i) {
         const uint flag = (*var.bcflag)[i];
         if (!(flag & oblique)) continue;
         int axes = 0;
         for (int d=0; d<NDIMS; ++d)
             if (flag & axis_sides[d]) axes |= 1 << d;
-        const uint directions = flag & normals;
+        const uint directions = flag & (normals | radial);
         const bool intersection = axes || (directions & (directions - 1));
         double basis[NDIMS][NDIMS];
         int k = coordinate_basis(axes, basis);
@@ -999,11 +1395,25 @@ void remove_slant_wall_normal_force(const Param& param, const Variables& var, ar
                 normal_part(n, horizontal_normal, r);
                 add_to_basis(basis, k, r, SAME_WALL_SIN2);
             } else {
-                set_normal_velocity(n, f, NDIMS, 0.0, 1.0, 1.0);
+                set_normal_velocity(n, f, 0.0);
             }
         }
-        for (int j=0; j<k; ++j)
-            set_normal_velocity(ConstArrayAccessor(basis[j], 1), f, NDIMS, 0.0, 1.0, 1.0);
+        if ((flag & radial) && k<NDIMS) {
+            ConstArrayAccessor x = (*var.coord)[i];
+            if (intersection) {
+                double r[NDIMS];
+                for (int d=0; d<NDIMS; ++d) r[d] = x[d];
+                add_to_basis(basis, k, r);
+            } else {
+                double r2 = 0, fx = 0;
+                for (int d=0; d<NDIMS; ++d) {
+                    r2 += x[d] * x[d];
+                    fx += f[d] * x[d];
+                }
+                for (int d=0; d<NDIMS; ++d) f[d] -= fx * x[d] / r2;
+            }
+        }
+        for (int j=0; j<k; ++j) set_normal_velocity(ConstArrayAccessor(basis[j], 1), f, 0.0);
     }
     #pragma acc wait
 }
@@ -1028,8 +1438,10 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     #pragma acc wait
 
     for (int i=0; i<nbdrytypes; i++) {
-        // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading
-        if (!param.bc.side[i].support) continue;
+        // a free normal (side wall, z0 on Winkler, z1 under water), or a free-slip sphere until
+        // released, whose chord facets' support takes the lithostatic push off its tangents
+        if (!param.bc.side[i].support &&
+            !(radial_normal(param, i) && var.time <= param.bc.side[i].release_time)) continue;
 
         // Plain host reads of two vector sizes: an `acc kernels` block here becomes a serial device
         // kernel plus a synchronization per boundary per step (nvc++).
@@ -1069,7 +1481,15 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 // Incremental PT uses reference facets but evaluates the support
                 // pressure at the candidate height. Never move the actual mesh
                 // or advance surface processes while testing a mechanical trial.
-                if (displacement_dt != 0) {
+                if (param.mesh.geometry_option != 0) {  // the elevation of the facet's center
+                    double c[NDIMS] = {0};
+                    for (int j=0; j<NODES_PER_FACET; ++j)
+                        for (int d=0; d<NDIMS; ++d)
+                            c[d] += (facet_coord[j][d] + displacement_dt * (*var.vel)[idx[j]][d]) /
+                                    NODES_PER_FACET;
+                    zcenter = elevation(param, c);
+                }
+                else if (displacement_dt != 0) {
                     double vz = 0;
                     for (int j=0; j<NODES_PER_FACET; ++j)
                         vz += (*var.vel)[idx[j]][NDIMS-1];
@@ -1171,10 +1591,20 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     #pragma acc wait
 
     if (param.bc.has_elastic_foundation) {
-        /* A restoration force on the bottom nodes proportional to total vertical displacement */
+        /* A restoration force on the bottom nodes proportional to total vertical displacement:
+         * with mesh.geometry_option 1 the change of radius, along the radius, so a tangential
+         * move adds none */
         for (auto i=var.bnodes[iboundz0]->begin(); i<var.bnodes[iboundz0]->end(); ++i) {
             int n = *i;
-            force[n][NDIMS-1] -= param.bc.elastic_foundation_constant * ((*var.coord)[n][NDIMS-1] - (*var.coord0)[n][NDIMS-1]);
+            double x[NDIMS], x0[NDIMS], up[NDIMS];
+            for (int d=0; d<NDIMS; ++d) {
+                x[d] = (*var.coord)[n][d];
+                x0[d] = (*var.coord0)[n][d];
+            }
+            up_direction(param, x, up);
+            const double u = elevation(param, x) - elevation(param, x0);
+            for (int d=0; d<NDIMS; ++d)
+                force[n][d] -= param.bc.elastic_foundation_constant * u * up[d];
         }
     }
 }
@@ -1284,30 +1714,284 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 namespace {
 
-    void simple_diffusion(const Variables& var)
+#ifndef THREED
+    #pragma acc routine seq
+    double surface_transport(const SurfaceInfo& surf, double z, double conv)
+    {
+        if (z > surf.base_level && conv > 0) return surf.diff_ratio_terrig * conv;
+        if (z <= surf.base_level && conv < 0) return surf.diff_ratio_marine * conv;
+        return conv;
+    }
+
+    void radial_surface_terms(const Variables& var, bool flux)
+    {
+        const array_t& coord = *var.coord;
+        const auto& facets = *var.bfacets[iboundz1];
+
+        // One row segment per face, even when two top edges belong to one element.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, facets, coord) firstprivate(flux)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(flux)
+        for (int i = 0; i < var.surfinfo.etop; ++i) {
+            ConstConnAccessor edge = (*var.connectivity_surface)[i];
+            ConstArrayAccessor a = coord[edge[0]], b = coord[edge[1]];
+            const double ra = std::sqrt(a[0]*a[0] + a[1]*a[1]);
+            const double rb = std::sqrt(b[0]*b[0] + b[1]*b[1]);
+            const double arc = 0.5 * (ra + rb) * std::fabs(radial_edge_angle(a, b));
+            const int slot = 3 * facets[i].second;
+            ElemCacheAccessor row = (*var.tmp_result)[facets[i].first];
+            row[slot] = (a[0] - b[0])*b[1] - (a[1] - b[1])*b[0];
+            row[slot+1] = arc > 0 ? 1.0 / arc : 0;
+            if (flux)
+                row[slot+2] = arc > 0 ? (ra - rb) / arc : 0;
+        }
+    }
+
+    // Twice the radial derivative of the polygon area is the strip's projected width.
+    #pragma acc routine seq
+    double radial_surface_node(const Variables& var, int i, int n, bool flux,
+                               double &width, double &inv_arc, double &slope)
+    {
+        const Support& support = var.surfinfo.support_surf;
+        const int *patch = support.patch(i);
+        const auto &facets = *var.bfacets[iboundz1];
+        width = inv_arc = slope = 0.0;
+        for (int j = 0; j < support.size(i); ++j) {
+            const int k = patch[j], slot = 3 * facets[k].second;
+            ConstElemCacheAccessor row = (*var.tmp_result)[facets[k].first];
+            width += row[slot];
+            inv_arc += row[slot+1];
+            if (flux)
+                slope += (*var.connectivity_surface)[k][0] == n ? row[slot+2] : -row[slot+2];
+        }
+        ConstArrayAccessor x = (*var.coord)[n];
+        const double r = std::sqrt(x[0]*x[0] + x[1]*x[1]);
+        width = std::fabs(width) / r;
+        return r;
+    }
+
+    double radial_surface_bound(const Variables& var, double diffusivity, int owned, bool prepare_flux = false)
+    {
+        double limit = std::numeric_limits<double>::max();
+        // Each row is a convex combination when its central weight is nonnegative.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, diffusivity, prepare_flux) reduction(min:limit)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(owned, diffusivity, prepare_flux) reduction(min:limit)
+        for (int i = 0; i < var.surfinfo.ntop; ++i) {
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double width, inv_arc, slope;
+            const double r = radial_surface_node(var, i, n, prepare_flux, width, inv_arc, slope);
+            if (prepare_flux) {
+                (*var.surfinfo.total_dx)[n] = width;
+                (*var.surfinfo.total_slope)[n] = slope;
+                (*var.ntmp)[n] = r;
+            }
+            if (width > 0 && inv_arc > 0)
+                limit = std::min(limit, width / (diffusivity * inv_arc));
+        }
+        #pragma acc wait
+        return limit;
+    }
+
+    void diffuse_radial_surface(const Variables& var, double radius, double dt, int owned, bool prepared)
+    {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, radius, dt, prepared)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(owned, radius, dt, prepared)
+        for (int i = 0; i < var.surfinfo.ntop; ++i) {
+            (*var.surfinfo.dh)[i] = 0.0;
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double r, width, slope;
+            if (prepared) {
+                width = (*var.surfinfo.total_dx)[n];
+                slope = (*var.surfinfo.total_slope)[n];
+                r = (*var.ntmp)[n];
+            } else {
+                double inv_arc;
+                r = radial_surface_node(var, i, n, true, width, inv_arc, slope);
+            }
+            if (width > 0) {
+                const double conv = var.surfinfo.surf_diff * dt * slope / width;
+                (*var.surfinfo.dh)[i] -= surface_transport(var.surfinfo, r - radius, conv);
+            }
+        }
+    }
+#endif
+
+#ifdef THREED
+    void surface_diffusion_facets(const Param& param, const Variables& var, bool store_bound)
+    {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param, var) firstprivate(store_bound)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(store_bound)
+        for (int i=0; i<var.surfinfo.etop; ++i) {
+            const auto coord_f = var.coord->view_const((*var.connectivity_surface)[i]);
+
+            // p: the facet in a box; with geometry_option 1, in the plane normal to up at its
+            // centroid, with elevation() for height (0 all over an undisturbed sphere)
+            double p[NODES_PER_FACET][NDIMS];
+            if (param.mesh.geometry_option == 0) {
+                for (int j=0; j<NODES_PER_FACET; ++j)
+                    for (int d=0; d<NDIMS; ++d) p[j][d] = coord_f[j][d];
+            }
+            else {
+                double c[NDIMS] = {}, up[NDIMS], e1[NDIMS], e2[NDIMS];
+                for (int j=0; j<NODES_PER_FACET; ++j)
+                    for (int d=0; d<NDIMS; ++d) c[d] += coord_f[j][d] / NODES_PER_FACET;
+                up_direction(param, c, up);
+                int a = 0;   // the axis least along up, made normal to it: e1; e2 = up x e1
+                for (int d=1; d<NDIMS; ++d)
+                    if (std::fabs(up[d]) < std::fabs(up[a])) a = d;
+                const double s = 1 / std::sqrt(1 - up[a]*up[a]);
+                for (int d=0; d<NDIMS; ++d) e1[d] = ((d == a) - up[a]*up[d]) * s;
+                e2[0] = up[1]*e1[2] - up[2]*e1[1];
+                e2[1] = up[2]*e1[0] - up[0]*e1[2];
+                e2[2] = up[0]*e1[1] - up[1]*e1[0];
+                for (int j=0; j<NODES_PER_FACET; ++j) {
+                    double x[NDIMS];
+                    p[j][0] = p[j][1] = 0;
+                    for (int d=0; d<NDIMS; ++d) {
+                        x[d] = coord_f[j][d];
+                        p[j][0] += (x[d] - c[d]) * e1[d];
+                        p[j][1] += (x[d] - c[d]) * e2[d];
+                    }
+                    p[j][2] = elevation(param, x);
+                }
+            }
+
+            const double x01 = p[1][0] - p[0][0], y01 = p[1][1] - p[0][1];
+            const double x02 = p[2][0] - p[0][0], y02 = p[2][1] - p[0][1];
+            const double projected_area = 0.5 * (x01*y02 - y01*x02);
+            (*var.etmp)[i] = projected_area;
+            if (store_bound && !(projected_area > 0)) continue;
+
+            double shp2dx[NODES_PER_FACET], shp2dy[NODES_PER_FACET];
+            double iv = 1 / (2 * projected_area);
+            shp2dx[0] = iv * (p[1][1] - p[2][1]);
+            shp2dx[1] = iv * (p[2][1] - p[0][1]);
+            shp2dx[2] = iv * (p[0][1] - p[1][1]);
+            shp2dy[0] = iv * (p[2][0] - p[1][0]);
+            shp2dy[1] = iv * (p[0][0] - p[2][0]);
+            shp2dy[2] = iv * (p[1][0] - p[0][0]);
+
+            double D[NODES_PER_FACET][NODES_PER_FACET];
+            for (int j=0; j<NODES_PER_FACET; j++) {
+                for (int k=0; k<NODES_PER_FACET; k++) {
+                    D[j][k] = (shp2dx[j] * shp2dx[k] +
+                            shp2dy[j] * shp2dy[k]);
+                }
+            }
+
+            ElemCacheAccessor row = (*var.tmp_result)[i];
+            for (int j=0; j<NODES_PER_FACET; j++) {
+                double slope = 0;
+                for (int k=0; k<NODES_PER_FACET; k++)
+                    slope += D[j][k] * p[k][2];
+                row[j] = slope * projected_area;
+                if (store_bound)
+                    row[NODES_PER_FACET+j] = D[j][j] * projected_area;
+            }
+        }
+    }
+
+    #pragma acc routine seq
+    void surface_facet_node(const Variables& var, int i, int n, bool with_diagonal,
+                            double& area, double& slope, double& diagonal)
+    {
+        const Support& support = var.surfinfo.support_surf;
+        const int* patch = support.patch(i);
+        area = slope = diagonal = 0.0;
+        for (int j=0; j<support.size(i); ++j) {
+            const int k = patch[j];
+            const double face_area = (*var.etmp)[k];
+            if (with_diagonal && !(face_area > 0)) {
+                area = 0.0;
+                return;
+            }
+            area += face_area;
+            auto nodes = (*var.connectivity_surface)[k];
+            ConstElemCacheAccessor row = (*var.tmp_result)[k];
+            for (int m=0; m<NODES_PER_FACET; ++m) {
+                if (nodes[m] == n) {
+                    slope += row[m];
+                    if (with_diagonal) diagonal += row[NODES_PER_FACET+m];
+                    break;
+                }
+            }
+        }
+    }
+
+    double facet_surface_bound(const Variables& var, double diffusivity, int owned)
+    {
+        double upper = 0.0;
+        const double unlimited = std::numeric_limits<double>::max();
+        // For lumped mass M, lambda_max(M^-1 K) <= nodes per face * max_i K_ii / M_ii.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned, unlimited) reduction(max:upper)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(owned, unlimited) reduction(max:upper)
+        for (int i=0; i<var.surfinfo.ntop; ++i) {
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double area, slope, diagonal;
+            surface_facet_node(var, i, n, true, area, slope, diagonal);
+            (*var.surfinfo.total_dx)[n] = area;
+            (*var.surfinfo.total_slope)[n] = slope;
+            upper = std::max(upper, area > 0 ? diagonal / area : unlimited);
+        }
+        #pragma acc wait
+        if (upper == unlimited) return 0.0;
+        return upper > 0 ? 2.0 / (diffusivity * upper * NODES_PER_FACET) : unlimited;
+    }
+
+    void diffuse_surface_facets(const Variables& var, double dt, int owned, bool prepared = false)
+    {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(dt, owned, prepared)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(dt, owned, prepared)
+        for (int i=0; i<var.surfinfo.ntop; ++i) {
+            double& dh = (*var.surfinfo.dh)[i];
+            dh = 0.0;
+            const int n = (*var.surfinfo.top_nodes)[i];
+            if (n >= owned) continue;
+            double area, slope;
+            if (prepared) {
+                area = (*var.surfinfo.total_dx)[n];
+                slope = (*var.surfinfo.total_slope)[n];
+            } else {
+                double unused;
+                surface_facet_node(var, i, n, false, area, slope, unused);
+            }
+            dh -= var.surfinfo.surf_diff * dt * slope / area;
+        }
+    }
+#endif
+
+    void simple_diffusion(const Param& param, const Variables& var)
     {
         PROFILE_RANGE_DETAIL(__FUNCTION__);
-        /* Diffusing surface topography to simulate the effect of erosion and
-         * sedimentation.
-         */
-
+#ifdef THREED
+        surface_diffusion_facets(param, var, false);
+        diffuse_surface_facets(var, var.dt, mpi_node_end(var));
+#else
 #ifndef ACC
-        #pragma omp parallel default(none) shared(var,NODE_OF_FACET)
+        #pragma omp parallel default(none) shared(var)
 #endif
         {
             const array_t& coord = *var.coord;
             const int_vec& top_nodes = *var.surfinfo.top_nodes;
 
-            const auto& top = *(var.bfacets[iboundz1]);
-
             const int ntop = var.surfinfo.ntop;
-            // 3D diffuses over the top facets, 2D over the segments between consecutive top
-            // nodes: as many as the top facets on a whole mesh, not on an MPI rank's part.
-#ifdef THREED
-            const int nsurf = var.surfinfo.etop;
-#else
             const int nsurf = ntop - 1;
-#endif
 
             double_vec& total_dx = *var.surfinfo.total_dx;
             double_vec& total_slope = *var.surfinfo.total_slope;
@@ -1328,90 +2012,18 @@ namespace {
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<nsurf; ++i) {
-#ifdef THREED
-                // this facet belongs to element e
-                int e = top[i].first;
-                // this facet is the f-th facet of e
-                int f = top[i].second;
-
-                ConstConnAccessor conn = (*var.connectivity)[e];
-                int idx[NODES_PER_FACET];
-                for (int j=0; j<NODES_PER_FACET; ++j)
-                    idx[j] = conn[NODE_OF_FACET[f][j]];
-
-                ConstArrayIndirectAccessor coord_f = var.coord->view_const(idx);
-
-                double projected_area;
-                {
-                    // normal vector of this facet
-                    double normal[NDIMS];
-
-                    // two vectors n0-n1 and n0-n2
-                    // n is the cross product of these two vectors
-                    // the length of n is 2 * triangle area
-                    double x01, y01, z01, x02, y02, z02;
-                    x01 = coord_f[1][0] - coord_f[0][0];
-                    y01 = coord_f[1][1] - coord_f[0][1];
-                    z01 = coord_f[1][2] - coord_f[0][2];
-                    x02 = coord_f[2][0] - coord_f[0][0];
-                    y02 = coord_f[2][1] - coord_f[0][1];
-                    z02 = coord_f[2][2] - coord_f[0][2];
-
-                    normal[0] = y01*z02 - z01*y02;
-                    normal[1] = z01*x02 - x01*z02;
-                    normal[2] = x01*y02 - y01*x02;
-
-                    /* the area of this facet is:
-                    *   0.5 * std::sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2])
-                    *
-                    * theta is the angle between this facet and horizontal
-                    *   tan_theta = std::sqrt(normal[0]*normal[0] + normal[1]*normal[1]) / normal[2]
-                    *   cos_theta = normal[2] / (2 * area)
-                    *
-                    * the area projected on the horizontal plane is:
-                    *   projected_area = area * cos_theta = 0.5 * normal[2]
-                    */
-                    projected_area = 0.5 * normal[2];
-                }
-
-                (*var.etmp)[i] = projected_area;
-
-                double shp2dx[NODES_PER_FACET], shp2dy[NODES_PER_FACET];
-                double iv = 1 / (2 * projected_area);
-                shp2dx[0] = iv * (coord_f[1][1] - coord_f[2][1]);
-                shp2dx[1] = iv * (coord_f[2][1] - coord_f[0][1]);
-                shp2dx[2] = iv * (coord_f[0][1] - coord_f[1][1]);
-                shp2dy[0] = iv * (coord_f[2][0] - coord_f[1][0]);
-                shp2dy[1] = iv * (coord_f[0][0] - coord_f[2][0]);
-                shp2dy[2] = iv * (coord_f[1][0] - coord_f[0][0]);
-
-                double D[NODES_PER_FACET][NODES_PER_FACET];
-                for (int j=0; j<NODES_PER_FACET; j++) {
-                    for (int k=0; k<NODES_PER_FACET; k++) {
-                        D[j][k] = (shp2dx[j] * shp2dx[k] +
-                                shp2dy[j] * shp2dy[k]);
-                    }
-                }
-
-                for (int j=0; j<NODES_PER_FACET; j++) {
-                    double slope = 0;
-                    for (int k=0; k<NODES_PER_FACET; k++)
-                        slope += D[j][k] * coord_f[k][2];
-                    (*var.tmp_result)[i][j] = slope * projected_area;
-                }
-#else
                 /* The 1D diffusion operation is implemented ad hoc, not using FEM
                 * formulation (e.g. computing shape function derivation on the edges).
                 */
                 int n0 = top_nodes[i];
                 int n1 = top_nodes[i+1];
 
-                double dx = std::fabs(coord[n1][0] - coord[n0][0]);
+                const double dx = std::fabs(coord[n1][0] - coord[n0][0]);
                 (*var.etmp)[i] = dx;
 
-                (*var.tmp_result)[i][0] = -(coord[n1][1] - coord[n0][1]) / dx;
-                (*var.tmp_result)[i][1] = (coord[n1][1] - coord[n0][1]) / dx;
-#endif
+                const double dz = coord[n1][1] - coord[n0][1];
+                (*var.tmp_result)[i][0] = -dz / dx;
+                (*var.tmp_result)[i][1] = dz / dx;
             }
 
 #ifndef ACC
@@ -1420,34 +2032,6 @@ namespace {
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<ntop; ++i) {
                 int n = top_nodes[i];
-#ifdef THREED
-                const int nsurf_sup = var.surfinfo.support_surf.size(i);
-                const int* surf_sup = var.surfinfo.support_surf.patch(i);
-
-                for (int j=0; j<nsurf_sup; ++j) {
-                    int k = surf_sup[j];
-                    total_dx[n] += (*var.etmp)[k];
-
-                    // this facet belongs to element e
-                    int e = top[k].first;
-                    // this facet is the f-th facet of e
-                    int f = top[k].second;
-
-                    ConstConnAccessor conn = (*var.connectivity)[e];
-                    int n0 = conn[NODE_OF_FACET[f][0]];
-                    int n1 = conn[NODE_OF_FACET[f][1]];
-                    int n2 = conn[NODE_OF_FACET[f][2]];
-
-                    const int nn[NODES_PER_FACET] = {n0, n1, n2};
-
-                    for (int m=0; m<NODES_PER_FACET; ++m) {
-                        if (nn[m] == n) {
-                            total_slope[n] += (*var.tmp_result)[k][m];
-                            break;
-                        }
-                    }
-                }
-#else
                 if (i == 0) {
                     total_dx[n] = (*var.etmp)[i];
                     total_slope[n] = (*var.tmp_result)[i][0];
@@ -1458,7 +2042,6 @@ namespace {
                     total_dx[n] = (*var.etmp)[i-1] + (*var.etmp)[i];
                     total_slope[n] = (*var.tmp_result)[i-1][1] + (*var.tmp_result)[i][0];
                 }
-#endif
             }
 
 #ifndef ACC
@@ -1469,19 +2052,10 @@ namespace {
                 // we don't treat edge nodes specially, i.e. reflecting bc is used for erosion.
                 int n = top_nodes[i];
                 double conv =  var.surfinfo.surf_diff * var.dt * total_slope[n] / total_dx[n];
-    #ifdef THREED
-                dh[i] -= conv;
-    #else
-                if ( coord[n][1] >  var.surfinfo.base_level && conv > 0.) {
-                    dh[i] -= var.surfinfo.diff_ratio_terrig * conv;
-                } else if ( coord[n][1] <= var.surfinfo.base_level && conv < 0. ) {
-                    dh[i] -= var.surfinfo.diff_ratio_marine * conv;
-                } else {
-                    dh[i] -= conv;
-                }
-    #endif
+                dh[i] -= surface_transport(var.surfinfo, coord[n][1], conv);
             }
         }
+#endif
     }
 
 
@@ -2045,6 +2619,24 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
 
 }
 
+#ifndef THREED
+double radial_surface_dt_limit(const Param& param, const Variables& var)
+{
+    double limit = std::numeric_limits<double>::max();
+    if (param.mesh.geometry_option == 0 || !param.control.has_moving_mesh ||
+        param.control.surface_process_option != 1 || param.control.fixed_dt != 0)
+        return limit;
+    const double diffusivity = surface_diffusivity_max(param);
+    if (!(diffusivity > 0)) return limit;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::SurfaceTimeStep, var))
+        return var.mpi->result();
+#endif
+    radial_surface_terms(var, false);
+    return radial_surface_bound(var, diffusivity, mpi_node_end(var));
+}
+#endif
+
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
 {
 #ifndef ACC
@@ -2059,7 +2651,7 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         // no surface process
         break;
     case 1:
-        simple_diffusion(var);
+        simple_diffusion(param, var);
         break;
 #ifdef HAS_GOSPL_CPP_INTERFACE
     case 11:
@@ -2077,7 +2669,7 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
 #ifdef THREED
         die(EXIT_UNSUPPORTED_DIM, "3D deposition of sediment processes is not ready yet.");
 #else
-        simple_diffusion(var);
+        simple_diffusion(param, var);
         if (var.steps != 0) {
             terrigenous_deposition(param, var);
             if (param.control.hemipelagic_sedimentation_rate > 0. || param.control.pelagic_sedimentation_rate > 0.)
@@ -2091,24 +2683,52 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
     }
 }
 
-void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+#ifdef USEMPI
+void share_surface_dh(const Variables& var)
+{
+    // A ghost's incident surface facets may be incomplete. Use its owner's increment.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.surfinfo.ntop; ++i)
+        (*var.ntmp)[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
+    #pragma acc wait
+    mpi_sync(var, *var.ntmp, MpiEntity::Node);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.surfinfo.ntop; ++i)
+        (*var.surfinfo.dh)[i] = (*var.ntmp)[(*var.surfinfo.top_nodes)[i]];
+}
+#endif
+
+namespace {
+
+void apply_surface_increment(const Param& param, const Variables& var, array_t& coord, double* total)
 {
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var, coord)
+    #pragma omp parallel default(none) shared(param, var, coord) firstprivate(total)
 #endif
     {
-        // go through all surface nodes and abject all surface node by dh
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(total)
         for (int i=0; i<var.surfinfo.ntop; i++) {
-            // get global index of node
-            // update coordinate via dh
-            // update dhacc for marker correction
-            int nt = (*var.surfinfo.top_nodes)[i];
-            coord[nt][NDIMS-1] += (*var.surfinfo.dh)[i];
-            (*var.surfinfo.dhacc)[nt] += (*var.surfinfo.dh)[i];
+            const int nt = (*var.surfinfo.top_nodes)[i];
+            const double dh = (*var.surfinfo.dh)[i];
+            if (param.mesh.geometry_option == 0)
+                coord[nt][NDIMS-1] += dh;
+            else {  // dh is along the radius
+                double x[NDIMS], up[NDIMS];
+                for (int d=0; d<NDIMS; ++d) x[d] = coord[nt][d];
+                up_direction(param, x, up);
+                for (int d=0; d<NDIMS; ++d) coord[nt][d] += dh * up[d];
+            }
+            (*var.surfinfo.dhacc)[nt] += dh;
+            if (total) total[i] += dh;
         }
 
         // update edvacc_surf of connected elements
@@ -2123,13 +2743,15 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
                 dh_e += (*var.surfinfo.dh)[(*var.surfinfo.elem_and_nodes)[i][j]];
 
             ConstArrayIndirectAccessor coord_surf = var.coord->view_const((*var.connectivity_surface)[i]);
-            double base = compute_area_facet(coord_surf);
+            double base = compute_area_facet(param, coord_surf);
 
             (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
         }
     }
+}
 
-    // find max surface velocity
+void update_surface_speed(const Variables& var, SurfaceInfo& surfinfo)
+{
     double maxdh = 0.;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) reduction(max:maxdh)
@@ -2147,10 +2769,84 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
     surfinfo.max_surf_vel = maxdh / var.dt;
 }
 
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void advance_spherical_surface(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, bool distributed)
 {
+    const double diffusivity = param.control.fixed_dt == 0 ? surface_diffusivity_max(param) : 0;
+    const int owned = distributed ? mpi_node_end(var) : var.nnode;
+    bool subcycled = false;
+    double_vec total;
+    double remaining = var.dt;
+    do {
+#ifdef THREED
+        surface_diffusion_facets(param, var, diffusivity > 0);
+#else
+        radial_surface_terms(var, true);
+#endif
+        double dt = remaining;
+        if (diffusivity > 0) {
+            // The surface has moved. Choose a common stable interval on this geometry.
+#ifdef THREED
+            double limit = facet_surface_bound(var, diffusivity, owned);
+#else
+            double limit = radial_surface_bound(var, diffusivity, owned, true);
+#endif
+#ifdef USEMPI
+            if (distributed) var.mpi->minimum(&limit, 1);
+#endif
+            dt = std::min(remaining, limit);
+            if (!(dt > 0) || remaining - dt == remaining) {
+                const char* msg = "Spherical surface diffusion cannot advance on the current mesh.";
+                if (distributed) die_together(EXIT_MESH_QUALITY, msg);
+                die(EXIT_MESH_QUALITY, msg);
+            }
+        }
+        if (dt < remaining && !subcycled) {
+            total.resize(surfinfo.ntop, 0.0);
+            subcycled = true;
+        }
+#ifdef THREED
+        diffuse_surface_facets(var, dt, owned, diffusivity > 0);
+#else
+        diffuse_radial_surface(var, param.mesh.outer_radius, dt, owned, diffusivity > 0);
+#endif
+#ifdef USEMPI
+        if (distributed) share_surface_dh(var);
+#endif
+        apply_surface_increment(param, var, coord, subcycled ? total.data() : nullptr);
+        remaining -= dt;
+    } while (remaining > 0);
+
+    if (subcycled) {
+        // dh and the speed are the change over the full mechanical step.
+        const double* net = total.data();
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(net)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(net)
+        for (int i=0; i<var.surfinfo.ntop; ++i)
+            (*var.surfinfo.dh)[i] = net[i];
+    }
+    update_surface_speed(var, surfinfo);
+}
+
+} // namespace
+
+void apply_surface_dh(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+{
+    apply_surface_increment(param, var, coord, nullptr);
+    update_surface_speed(var, surfinfo);
+}
+
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                                SurfaceInfo& surfinfo, bool distributed)
+{
+    if (param.mesh.geometry_option != 0 && param.control.surface_process_option == 1) {
+        advance_spherical_surface(param, var, coord, surfinfo, distributed);
+        return;
+    }
     compute_surface_dh(param, var, coord);
-    apply_surface_dh(var, coord, surfinfo);
+    apply_surface_dh(param, var, coord, surfinfo);
 }
 
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \

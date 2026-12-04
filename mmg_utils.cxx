@@ -12,6 +12,7 @@
 #include "mmg_utils.hpp"
 
 #ifdef THREED
+#include "geometry.hpp"
 #include "mmg/mmg3d/libmmg3d.h"
 #else
 #include "mmg/mmg2d/libmmg2d.h"
@@ -129,14 +130,24 @@ int apply_required_edge_size(const MMGInput &in, int msize, std::vector<double> 
 
 } // anonymous namespace
 
+#ifdef THREED
+// MMG can stretch a target edge by mmg_edge_stretch(). Cap its target by the chord
+// that sags by sphere_sag_limit, or leave it unbounded when that sag reaches the radius.
+double sphere_edge_cap(const Mesh &mesh, double radius)
+{
+    const double sag = sphere_sag_limit(mesh);
+    if (sag >= radius) return HUGE_VAL;
+    return 2 * std::sqrt(2 * radius * sag - sag * sag) / mmg_edge_stretch();
+}
+#endif
+
 void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
 {
     // The size band of the contract (mmg_utils.hpp); validate_parameters caps the ratio so that
     // hmin < hmax.
     const double res   = mesh.resolution;
-    const double hmax  = std::pow(mesh.largest_size,  1.0 / NDIMS) * res;
-    const double hmin  = std::pow(mesh.smallest_size, 1.0 / NDIMS) * res
-                         * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+    const double hmax  = mmg_hmax(mesh);
+    const double hmin  = mmg_hmin(mesh);
     const double hausd = mesh.mmg_hausd_factor * res;
 
     // The contract: a required element's nodes are required.
@@ -183,10 +194,40 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     MMG3D_Init_mesh(MMG5_ARG_start, MMG5_ARG_ppMesh, &mmgMesh,
                     MMG5_ARG_ppMet, &mmgSol, MMG5_ARG_end);
 
-    MMG_OK(MMG3D_Set_meshSize(mmgMesh, in.nnode, in.nelem, 0, nseg_in, 0, 0));
+    std::vector<std::pair<std::array<int,2>, uint>> ridges;
+    if (sector_side_walls(mesh)) {
+        // Where two boundary faces meet, give MMG both normals. A great-circle chunk's
+        // adjacent walls can meet at a shallower angle than MMG's ridge detector uses.
+        const uint side = BOUNDN0 | BOUNDN1 | BOUNDN2 | BOUNDN3;
+        std::map<std::array<int,2>, uint> adjacent;
+        for (int s=0; s<nseg_in; ++s)
+            for (int k=0; k<NODES_PER_FACET; ++k) {
+                const int a = seg1[s*NODES_PER_FACET+k];
+                const int b = seg1[s*NODES_PER_FACET+(k+1)%NODES_PER_FACET];
+                adjacent[{{std::min(a,b), std::max(a,b)}}] |= segref[s];
+            }
+        for (const auto &e : adjacent)
+            if ((e.second & side) != 0 && (e.second & (e.second - 1)) != 0)
+                ridges.emplace_back(e.first, e.second);
+    }
+    MMG_OK(MMG3D_Set_meshSize(mmgMesh, in.nnode, in.nelem, 0, nseg_in, 0, ridges.size()));
     MMG_OK(MMG3D_Set_vertices(mmgMesh, const_cast<double*>(in.coord), nullptr));
     MMG_OK(MMG3D_Set_tetrahedra(mmgMesh, conn1.data(), nullptr));
     MMG_OK(MMG3D_Set_triangles(mmgMesh, seg1.data(), segref.data()));
+    if (in.required_boundary)
+        for (int s=0; s<nseg_in; ++s)
+            if (static_cast<uint>(segref[s]) & in.required_boundary)
+                MMG_OK(MMG3D_Set_requiredTriangle(mmgMesh, s+1));
+    for (std::size_t e=0; e<ridges.size(); ++e) {
+        const auto &[nodes, faces] = ridges[e];
+        MMG_OK(MMG3D_Set_edge(mmgMesh, nodes[0], nodes[1], 0, e+1));
+        MMG_OK(MMG3D_Set_ridge(mmgMesh, e+1));
+        // The free surface meets a side along the old, possibly deformed edge.
+        // Pin that curve when the surface is pinned, keeping spline reconstruction
+        // along the side from changing the height of the inflow column.
+        if (in.required_node && mesh.mmg_remesh_pin_surface && (faces & BOUNDZ1))
+            MMG_OK(MMG3D_Set_requiredEdge(mmgMesh, e+1));
+    }
 
     if (in.metric_aniso) {
         // metric_aniso's layout is MMG3D_Set_tensorSols' own: one call

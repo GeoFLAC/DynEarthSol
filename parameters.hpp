@@ -2,6 +2,7 @@
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -170,6 +171,14 @@ struct Mesh {
     int quality_check_step_interval;
 
     double xlength, ylength, zlength;
+    // Domain shape: 0 = box; 1 = spherical, centred at the origin (2D: annulus or annulus
+    // sector in the x-z plane). With 1, zlength is the shell thickness below outer_radius.
+    int geometry_option;
+    double outer_radius;
+    double angle_min, angle_max;  // 2D geometry_option 1: degrees from +z toward +x
+    double lon_min, lon_max, lat_min, lat_max;  // 3D geometry_option 1: degrees
+    int chunk_option;             // 3D geometry_option 1: 0 lon/lat, 1 great-circle, 2 full shell
+    double chunk_center_lon, chunk_center_lat, chunk_azimuth;  // chunk_option 1: degrees
     double resolution;
     double smallest_size;
     double largest_size;
@@ -190,6 +199,7 @@ struct Mesh {
     double mmg_remesh_defensive_tiny_ratio;
     double mmg_remesh_defensive_quality_ratio;
     double mmg_remesh_size_recovery_ratio;
+    bool mmg_remesh_pin_surface;
 
     // Deborah-number-weighted blend of NN-remapped vs SPR-recovered stress at remeshing
     double remesh_deborah_min;
@@ -275,8 +285,8 @@ struct SideBC {
     char type[NDIMS];            // 'v': velocity held at value; 't': traction; 'f': free
     double value[NDIMS];         // along the frame axis: m/s for 'v', Pa for 't' (outward positive)
     bool normal_follows_period;  // normal value times the period table (2D: and depth profile)
-    bool taper;                  // 2D x0, code 3 or a held normal in letters: the normal value
-                                 // tapers off over the bottom shear zone
+    bool taper;                  // 2D x0 (n0 in a sector), code 3 or a held normal in letters:
+                                 // the normal value tapers off over the bottom shear zone
     bool horizontal_normal;      // n boundaries 11, 13: n is the horizontal part of the normal
     bool support;                // a free normal ('f') carries the lithostatic, Winkler or water
                                  // load; a normal traction ('t') is the whole normal load
@@ -285,6 +295,14 @@ struct SideBC {
     int stress_axis;             // stress_bc_*: adds stress_value * normal[axis]; -1 for none
     double stress_value;         // Pa
 };
+
+// Whether side s holds every velocity component at 0 and has no stress boundary condition.
+inline bool at_rest(const SideBC &s)
+{
+    for (int d=0; d<NDIMS; ++d)
+        if (s.type[d] != 'v' || s.value[d] != 0) return false;
+    return s.stress_axis < 0;
+}
 
 // The frame of each side wall and z side as signed global axes: +-(axis + 1), so -1 is -x.
 // 2D global axes are x and z.
@@ -302,6 +320,7 @@ inline double frame_sign(int i, int d) { return side_frame[i][d] < 0 ? -1. : 1.;
 struct BC {
     double surface_temperature;
     double mantle_temperature;
+    bool has_bottom_temperature;
 
     double winkler_delta_rho;
     bool has_winkler_foundation;
@@ -695,7 +714,7 @@ struct Param {
 struct SideProfile {
     // wall nodes, sorted top -> bottom
     double_vec node_reldepth;      // depth below the side's top point (ascending)
-    double_vec node_coord0_z;      // recorded REFERENCE depth coordinate, var.coord0[NDIMS-1]
+    double_vec node_coord0_z;      // recorded REFERENCE vertical coordinate: elevation() of var.coord0
     double_vec node_temperature;   // nodal temperature when recorded
     double_vec node_init_elem_size; // var.init_elem_size_n (restore_side_fields re-pins it)
 #ifdef THREED
@@ -763,7 +782,9 @@ struct SideProfile {
 
 // Restored side walls of remeshing_option 13: x0, x1 in 2D; x0, x1, y0, y1 in 3D. Even entries are
 // the lower plane (coordinate 0), odd entries the upper plane (xlength / ylength) of their axis.
-// Variables::side_profile is indexed in this order.
+// Variables::side_profile is indexed in this order. In a 2D sector (mesh.geometry_option 1) the
+// walls are n0 and n1, the radial walls at angle_min and angle_max: use the side_wall_* functions
+// below, not the tables, for a wall's flag, name, coordinate and plane.
 #ifdef THREED
 const int NSIDEWALL = 4;
 const uint  SIDEWALL_FLAG[NSIDEWALL] = { BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1 };
@@ -776,10 +797,153 @@ const uint  SIDEWALL_FLAG[NSIDEWALL] = { BOUNDX0, BOUNDX1 };
 const int   SIDEWALL_AXIS[NSIDEWALL] = { 0, 0 };
 const char* const SIDEWALL_NAME[NSIDEWALL] = { "x0", "x1" };
 #endif
+#ifdef THREED
+// The frame of a 3D geometry_option 1 chunk at its centre: c, the unit vector to the centre, and
+// the unit vectors of its x and y axes there. A chunk_option 1 chunk is centred at
+// chunk_center_lon and chunk_center_lat with its y axis at chunk_azimuth (clockwise from north);
+// a lon/lat chunk at its middle longitude and latitude, with x east and y north.
+inline void chunk_frame(const Mesh &mesh, double c[3], double ax[3], double ay[3])
+{
+    const bool great = (mesh.chunk_option == 1);
+    const double lon = (great ? mesh.chunk_center_lon : 0.5 * (mesh.lon_min + mesh.lon_max)) * DEG2RAD;
+    const double lat = (great ? mesh.chunk_center_lat : 0.5 * (mesh.lat_min + mesh.lat_max)) * DEG2RAD;
+    const double az = (great ? mesh.chunk_azimuth : 0) * DEG2RAD;
+    const double east[3] = {-std::sin(lon), std::cos(lon), 0};
+    const double north[3] = {-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon),
+                             std::cos(lat)};
+    c[0] = std::cos(lat) * std::cos(lon);
+    c[1] = std::cos(lat) * std::sin(lon);
+    c[2] = std::sin(lat);
+    for (int d=0; d<3; ++d) {
+        ay[d] = std::cos(az) * north[d] + std::sin(az) * east[d];
+        ax[d] = std::cos(az) * east[d] - std::sin(az) * north[d];
+    }
+}
+#endif
+
+// Walls n0 and n1 of a 2D sector, n0 to n3 of a great-circle chunk (mesh.chunk_option 1): planes
+// through the sphere's centre. (A lon/lat chunk's latitude walls are cones: no restored walls.)
+inline bool sector_side_walls(const Mesh &mesh)
+{
+#ifdef THREED
+    return mesh.geometry_option == 1 && mesh.chunk_option == 1;
+#else
+    return mesh.geometry_option == 1;
+#endif
+}
+
+inline uint side_wall_flag(const Mesh &mesh, int t)
+{
+    if (sector_side_walls(mesh)) return BOUNDN0 << t;
+    return SIDEWALL_FLAG[t];
+}
+
+#ifdef THREED
+inline int side_wall_bdry(const Mesh &mesh, int t)   // the wall's var.bfacets index
+{
+    return sector_side_walls(mesh) ? iboundn0 + t : SIDEWALL_BDRY[t];
+}
+#endif
+
+inline const char* side_wall_name(const Mesh &mesh, int t)
+{
+    static const char* const n[4] = { "n0", "n1", "n2", "n3" };
+    if (sector_side_walls(mesh)) return n[t];
+    return SIDEWALL_NAME[t];
+}
+
 inline double side_wall_plane(const Mesh &mesh, int t)   // restored plane coordinate of wall t
 {
+    if (sector_side_walls(mesh)) return 0.0;
     if (t % 2 == 0) return 0.0;
     return SIDEWALL_AXIS[t] == 0 ? mesh.xlength : mesh.ylength;
+}
+
+// The degrees from a 2D sector's angle_min to its angle_max: 180 or 360 where the difference is
+// that to the rounding of the two angles (76.1 to 256.1 differs by 180.00000000000003).
+inline double sector_span(const Mesh &mesh)
+{
+    const double span = mesh.angle_max - mesh.angle_min;
+    const double rounding = 4 * std::numeric_limits<double>::epsilon() *
+                            std::fmax(std::fabs(mesh.angle_min), std::fabs(mesh.angle_max));
+    if (std::fabs(span - 180) <= rounding) return 180;
+    if (std::fabs(span - 360) <= rounding) return 360;
+    return span;
+}
+
+#ifndef THREED
+// The outward unit normal of a 2D sector's wall t (0 = n0 at angle_min, 1 = n1 at angle_max), the
+// radial line remeshing_option 13 restores it onto.
+template <class P>
+void sector_wall_normal(const Mesh &mesh, int t, P &&n)
+{
+    const double a = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
+    const double s = (t == 0) ? -1 : 1;
+    n[0] = s * std::cos(a);
+    n[1] = -s * std::sin(a);
+}
+#else
+// The frame of a great-circle chunk's wall t (0 to 3: n0 to n3, at -/+ xlength/2 and -/+ ylength/2
+// along its centre lines), the plane through the sphere's centre that remeshing_option 13 restores
+// it onto: its outward unit normal m and, in it, the unit vector e to where the chunk's centre line
+// crosses it and the unit strike vector g, so that e, g span the plane.
+inline void chunk_wall_frame(const Mesh &mesh, int t, double m[3], double e[3], double g[3])
+{
+    double c[3], ax[3], ay[3];
+    chunk_frame(mesh, c, ax, ay);
+    const double half = 0.5 * (t < 2 ? mesh.xlength : mesh.ylength) / mesh.outer_radius;
+    const double *u = (t < 2) ? ax : ay, *v = (t < 2) ? ay : ax;
+    const double s = (t % 2 == 0) ? -1 : 1;
+    for (int d=0; d<3; ++d) {
+        m[d] = s * std::cos(half) * u[d] - std::sin(half) * c[d];
+        e[d] = std::cos(half) * c[d] + s * std::sin(half) * u[d];
+        g[d] = v[d];
+    }
+}
+
+// The outward unit normal of a great-circle chunk's wall t (chunk_wall_frame).
+template <class P>
+void sector_wall_normal(const Mesh &mesh, int t, P &&n)
+{
+    double m[3], e[3], g[3];
+    chunk_wall_frame(mesh, t, m, e, g);
+    for (int d=0; d<3; ++d) n[d] = m[d];
+}
+#endif
+
+// The angle of the point (x, z) in the x-z plane from angle a, both in radians from +z toward +x,
+// in [-pi, pi].
+#pragma acc routine seq
+inline double xz_angle_from(double x, double z, double a)
+{
+    return std::remainder(std::atan2(x, z) - a, 2 * M_PI);
+}
+
+// Where x lies across wall t, in the coordinate whose restored plane is side_wall_plane(): the
+// wall's axis coordinate in a box. In a 2D sector, the distance from the wall's radial line,
+// inward positive at n0 and outward at n1, as at x0 and x1; past 90 degrees into the sector, the
+// distance from the origin, so nothing beyond it reads as near the wall. In a great-circle chunk,
+// the distance from the wall's plane, signed the same way.
+template <class P>
+double side_wall_coord(const Mesh &mesh, int t, const P &x)
+{
+    if (!sector_side_walls(mesh)) return x[SIDEWALL_AXIS[t]];
+#ifdef THREED
+    double m[3];
+    sector_wall_normal(mesh, t, m);
+    const double out = m[0]*x[0] + m[1]*x[1] + m[2]*x[2];
+    return t % 2 == 0 ? -out : out;
+#else
+    const double wall = (t == 0 ? mesh.angle_min : mesh.angle_max) * DEG2RAD;
+    const double gap = 2 * M_PI - sector_span(mesh) * DEG2RAD;
+    const double r = std::sqrt(x[0]*x[0] + x[NDIMS-1]*x[NDIMS-1]);
+    // the angle from the wall into the sector, cut in the middle of the gap
+    double a = xz_angle_from(x[0], x[NDIMS-1], wall);
+    if (t == 1) a = -a;
+    if (a < -gap / 2) a += 2 * M_PI;
+    const double inward = a < M_PI / 2 ? r * std::sin(a) : r;
+    return t == 0 ? inward : -inward;
+#endif
 }
 
 //
