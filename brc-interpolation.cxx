@@ -2,6 +2,7 @@
 #include "iostream"
 #include "unordered_set"
 #include <memory>
+#include <numeric>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -335,12 +336,159 @@ void prepare_interpolation(const Variables &var,
     // std::cout << '\n';
 }
 
+// Squared distance to the facet, and its linearly interpolated reference
+// elevation at the closest point. An exterior projection clamps to an edge.
+double closest_surface_height(ConstArrayAccessor q, const array_t &coord, ConstConnAccessor facet,
+                              const array_t &reference, double &height)
+{
+    constexpr int z = NDIMS - 1;
+    double offset[NODES_PER_FACET][NDIMS];
+    for (int i=0; i<NODES_PER_FACET; ++i)
+        for (int d=0; d<NDIMS; ++d)
+            offset[i][d] = coord[facet[i]][d] - q[d];
+
+#ifdef THREED
+    double a[NDIMS], b[NDIMS], normal[NDIMS], ap_cross_b[NDIMS], a_cross_ap[NDIMS];
+    for (int d=0; d<NDIMS; ++d) {
+        a[d] = coord[facet[1]][d] - coord[facet[0]][d];
+        b[d] = coord[facet[2]][d] - coord[facet[0]][d];
+    }
+    for (int d=0; d<NDIMS; ++d) {
+        const int i = (d+1) % NDIMS, j = (d+2) % NDIMS;
+        normal[d] = a[i]*b[j] - a[j]*b[i];
+        ap_cross_b[d] = offset[0][j]*b[i] - offset[0][i]*b[j];
+        a_cross_ap[d] = a[j]*offset[0][i] - a[i]*offset[0][j];
+    }
+    const double nn = std::inner_product(normal, normal+NDIMS, normal, 0.0);
+    if (nn > 0.0) {
+        const double u = std::inner_product(normal, normal+NDIMS, ap_cross_b, 0.0) / nn;
+        const double v = std::inner_product(normal, normal+NDIMS, a_cross_ap, 0.0) / nn;
+        if (u >= 0.0 && v >= 0.0 && u+v <= 1.0) {
+            height = (1.0-u-v)*reference[facet[0]][z] + u*reference[facet[1]][z] +
+                     v*reference[facet[2]][z];
+            const double dist = std::inner_product(normal, normal+NDIMS, offset[0], 0.0);
+            return dist*dist / nn;
+        }
+    }
+#endif
+
+    double closest = std::numeric_limits<double>::infinity();
+    height = reference[facet[0]][z];
+    for (int i=0; i<(NDIMS == 2 ? 1 : NODES_PER_FACET); ++i) {
+        const int j = (i+1) % NODES_PER_FACET;
+        double edge[NDIMS], projected[NDIMS];
+        for (int d=0; d<NDIMS; ++d)
+            edge[d] = coord[facet[j]][d] - coord[facet[i]][d];
+        const double length2 = std::inner_product(edge, edge+NDIMS, edge, 0.0);
+        const double t = length2 == 0.0 ? 0.0 : std::clamp(
+            -std::inner_product(edge, edge+NDIMS, offset[i], 0.0)/length2, 0.0, 1.0);
+        for (int d=0; d<NDIMS; ++d) projected[d] = offset[i][d]+t*edge[d];
+        const double distance = std::inner_product(projected, projected+NDIMS, projected, 0.0);
+        if (distance < closest) {
+            closest = distance;
+            height = (1.0-t)*reference[facet[i]][z] + t*reference[facet[j]][z];
+        }
+    }
+    return closest;
+}
+
+// The vertical reference is the old surface datum at the closest point,
+// including where remeshing places the new surface inside the old domain.
+// The reported vertical displacement includes changes to the surface shape from remeshing.
+void transfer_surface_height(const Variables &var, const array_t &old_coord,
+                             const conn_t &old_surface, array_t &target)
+{
+    if (old_surface.size() == 0) return;
+    constexpr int z = NDIMS - 1;
+    const array_t &reference = *var.coord0;
+    const double elevation = reference[old_surface[0][0]][z];
+    bool flat = true;
+    for (std::size_t f=0; f<old_surface.size() && flat; ++f)
+        for (int j=0; j<NODES_PER_FACET; ++j)
+            flat = flat && reference[old_surface[f][j]][z] == elevation;
+    if (flat) {
+        for (int n=0; n<var.nnode; ++n)
+            if ((*var.bcflag)[n] & BOUNDZ1) target[n][z] = elevation;
+        return;
+    }
+
+    array_t centroids(old_surface.size());
+    double_vec facet_radius(old_surface.size());
+    double max_radius2 = 0.0;
+    for (std::size_t f=0; f<old_surface.size(); ++f) {
+        ConstConnAccessor facet = old_surface[f];
+        for (int d=0; d<NDIMS; ++d) {
+            centroids[f][d] = 0.0;
+            for (int j=0; j<NODES_PER_FACET; ++j) centroids[f][d] += old_coord[facet[j]][d];
+            centroids[f][d] /= NODES_PER_FACET;
+        }
+        double facet_radius2 = 0.0;
+        for (int j=0; j<NODES_PER_FACET; ++j) {
+            double radius2 = 0.0;
+            for (int d=0; d<NDIMS; ++d) {
+                const double delta = centroids[f][d] - old_coord[facet[j]][d];
+                radius2 += delta*delta;
+            }
+            facet_radius2 = std::max(facet_radius2, radius2);
+        }
+        facet_radius[f] = std::sqrt(facet_radius2);
+        max_radius2 = std::max(max_radius2, facet_radius2);
+    }
+
+    const double max_radius = std::sqrt(max_radius2);
+    const PointCloud cloud(centroids);
+    NANOKDTree tree(NDIMS, cloud);
+    #pragma omp parallel default(none) shared(var, old_coord, old_surface, reference, target, tree, facet_radius) firstprivate(max_radius, z)
+    {
+        std::vector<nanoflann::ResultItem<NANOKDTree::IndexType, double>> nearby;
+        #pragma omp for
+        for (int n=0; n<var.nnode; ++n) {
+            if (!((*var.bcflag)[n] & BOUNDZ1)) continue;
+            ConstArrayAccessor q = (*var.coord)[n];
+            double point[NDIMS];
+            for (int d=0; d<NDIMS; ++d) point[d] = q[d];
+            NANOKDTree::IndexType best_facet;
+            double centroid_dist2;
+            if (tree.knnSearch(point, 1, &best_facet, &centroid_dist2) != 1)
+                die(EXIT_RUNTIME_LOOKUP, "No old surface facet for the reference elevation.");
+
+            double height;
+            double closest = closest_surface_height(q, old_coord, old_surface[best_facet], reference, height);
+            // A closer facet's centroid is at most its own radius farther away
+            // than its closest point, by the triangle inequality.
+            double closest_distance = std::sqrt(closest);
+            const double radius = closest_distance + max_radius;
+            tree.radiusSearch(point, std::nextafter(radius*radius, std::numeric_limits<double>::infinity()),
+                              nearby, nanoflann::SearchParameters(0.0f, false));
+            for (const auto &candidate : nearby) {
+                const auto f = candidate.first;
+                if (f == best_facet) continue;
+                // Screen by this facet's radius before evaluating its projection.
+                // Round the bound outwards to cover squared-distance arithmetic.
+                constexpr double rounding = 1.0 + 16.0 * std::numeric_limits<double>::epsilon();
+                const double bound = closest_distance + facet_radius[f];
+                if (candidate.second > bound * bound * rounding) continue;
+                double value;
+                const double distance = closest_surface_height(q, old_coord, old_surface[f], reference, value);
+                if (distance < closest || (distance == closest && f < best_facet)) {
+                    height = value;
+                    closest = distance;
+                    closest_distance = std::sqrt(distance);
+                    best_facet = f;
+                }
+            }
+            target[n][z] = height;
+        }
+    }
+}
+
 } // anonymous namespace
 
-void barycentric_node_interpolation(Variables &var,
+void barycentric_node_interpolation(const Param &param, Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
+                                    const conn_t &old_surface,
                                     RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -403,6 +551,21 @@ void barycentric_node_interpolation(Variables &var,
     var.refined_elem_size_n = new_refined_elem_size_n;
 
     #pragma acc wait
+
+    transfer_surface_height(var, old_coord, old_surface, *new_coord0);
+    if (param.mesh.remeshing_option != 13) {  // Option 13 restores horizontal displacement separately.
+        // A reconstructed boundary extends horizontal displacement from the fallback point.
+        for (int i = 0; i < n; ++i) {
+            if (!rs.node_outside[i] || (*var.bcflag)[i] == 0) continue;
+            ConstConnAccessor conn = old_connectivity[el[i]];
+            for (int d = 0; d < NDIMS - 1; ++d) {
+                double old_x = 0;
+                for (int j = 0; j < NODES_PER_ELEM; ++j)
+                    old_x += brc[i][j] * old_coord[conn[j]][d];
+                (*new_coord0)[i][d] += (*var.coord)[i][d] - old_x;
+            }
+        }
+    }
 
     delete var.vel;
     var.vel = new_vel;
