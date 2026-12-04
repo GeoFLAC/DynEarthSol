@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Check surface displacement and exact explicit/GVS continuation across remesh."""
+"""Check surface displacement and exact explicit/GVS continuation across remesh.
+
+GVS runs once with the fixture's fixed dt and once choosing dt itself, so the
+dt of the last mesh motion differs from the next step's and must survive the
+restart."""
 import argparse
 from itertools import combinations
 import json
@@ -12,7 +16,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
-from Dynearthsol import Dynearthsol, scan_frames
+from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from pt_initial_checkpoint import fields
 from des_test_utils import checkpoint_file, read_config, run_des
 
@@ -190,6 +194,82 @@ def check_continuation(exe, out, cfg):
     return matched
 
 
+def check_gvs_isostasy(exe, out):
+    # Isostasy uses the explicit integrator before the first physical step.
+    cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
+    cfg['sim']['modelname'] = 'iso'
+    cfg['control'].update(use_global_velocity_scaling='yes', damping_option='0',
+                          is_quasi_static='yes', inertial_scaling='10')
+    del cfg['control']['fixed_dt']
+    cfg['bc'].update(vbc_val_z1='-.01', vbc_val_x0='-.01')
+
+    run_des(exe, out/'seed', 'input', cfg)
+    filename = checkpoint_file(out/'seed/iso.chkpt.000000')
+    with h5py.File(filename, 'r') as checkpoint:
+        initial_dt = checkpoint['dt'][()].item()
+    cfg['ic']['isostasy_adjustment_time_in_yr'] = str(2.25 * initial_dt / YEAR2SEC)
+
+    for moving_mesh in ('yes', 'no'):
+        cfg['control']['has_moving_mesh'] = moving_mesh
+        states = []
+        for has_pt in ('no', 'yes'):
+            cfg['control']['has_PT'] = has_pt
+            folder = out/f'moving-{moving_mesh}-pt-{has_pt}'
+            result = run_des(exe, folder, 'input', cfg)
+            assert 'Adjusted isostasy for 2 steps.' in result.stdout
+            filename = checkpoint_file(folder/'iso.chkpt.000000')
+            with h5py.File(filename, 'r') as checkpoint:
+                motion, following = (checkpoint[key][()].item() for key in ('motion dt', 'dt'))
+            assert abs(motion - following) > 1e-6 * motion
+            model = Dynearthsol(str(folder/'iso'))
+            states.append([model.read_field(0, name) for name in ('coordinate', 'strain', 'stress')])
+        for explicit, pt in zip(*states):
+            np.testing.assert_array_equal(explicit, pt)
+
+
+def check_gvs_fixed_restart(exe, out):
+    cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
+    cfg['sim'].update(modelname='motion', has_marker_output='yes')
+    cfg['control'].update(is_quasi_static='yes', inertial_scaling='10',
+                          use_global_velocity_scaling='yes', damping_option='0')
+    del cfg['control']['fixed_dt']
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='.01', vbc_val_z0='0', vbc_val_z1='-.005')
+    run_des(exe, out/'seed', 'input', cfg)
+    model = Dynearthsol(str(out/'seed/motion'))
+    filename = checkpoint_file(out/'seed/motion.chkpt.000001')
+    with h5py.File(filename, 'r') as checkpoint:
+        previous, following = (checkpoint[key][()].item() for key in ('motion dt', 'dt'))
+
+    # The element trace uses the volume-weighted nodal projection of the P1 divergence.
+    coordinate = model.read_field(1, 'coordinate')
+    conn = model.read_field(1, 'connectivity')
+    velocity = model.read_field(1, 'velocity')[conn]
+    ndims = coordinate.shape[1]
+    vertices = coordinate[conn]
+    edges = vertices[:, 1:] - vertices[:, :1]
+    gradient = np.linalg.solve(edges, velocity[:, 1:] - velocity[:, :1])
+    divergence = np.trace(gradient, axis1=1, axis2=2)
+    volume = np.abs(np.linalg.det(edges))
+    indices = conn.ravel()
+    weight = np.bincount(indices, weights=np.repeat(volume, ndims + 1))
+    rate = np.bincount(indices, weights=np.repeat(volume * divergence, ndims + 1))
+    projected = (rate / weight)[conn].mean(axis=1)
+    assert np.max(np.abs((following - previous) * projected)) > 1e-8
+
+    cfg['sim'].update(modelname='continued', max_steps='2', is_restarting='yes',
+                      restarting_from_modelname=model.modelname, restarting_from_frame='1')
+    cfg['control']['has_moving_mesh'] = 'no'
+    run_des(exe, out/'resumed', 'input', cfg)
+    result = Dynearthsol(str(out/'resumed/continued'))
+    np.testing.assert_array_equal(result.read_field(2, 'coordinate'), coordinate)
+    initial = model.read_field(1, 'strain')[:, :ndims].sum(axis=1)
+    final = result.read_field(2, 'strain')[:, :ndims].sum(axis=1)
+    np.testing.assert_allclose(final - initial, previous * projected, rtol=0, atol=1e-12)
+    filename = checkpoint_file(out/'resumed/continued.chkpt.000002')
+    with h5py.File(filename, 'r') as checkpoint:
+        assert checkpoint['motion dt'][()].item() == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path); parser.add_argument('output', type=Path)
@@ -197,13 +277,17 @@ def main():
     args = parser.parse_args(); exe = args.exe.resolve(); out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     matched = 0
-    for method in ('explicit', 'gvs'):
+    for method in ('explicit', 'gvs', 'gvs-dynamic-dt'):
         cfg = configuration()
-        cfg['control']['use_global_velocity_scaling'] = str(method == 'gvs')
+        cfg['control']['use_global_velocity_scaling'] = str(method != 'explicit')
+        if method == 'gvs-dynamic-dt':
+            del cfg['control']['fixed_dt']
         matched += check_continuation(exe, out/f'restart-{method}', cfg)
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
+    check_gvs_isostasy(exe, out/'gvs-isostasy')
+    check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     check_flattened_bottom(exe, out/'flattened-bottom')
     check_curved_surface(exe, out/'curved-surface', ndims)
     (out/'summary.json').write_text(json.dumps(dict(passed=True,

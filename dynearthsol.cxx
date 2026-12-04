@@ -317,6 +317,19 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin_chkpt.read_scalar(var.compensation_pressure, "compensation_pressure");
         bin_chkpt.read_scalar(var.bottom_temperature, "bottom_temperature");
         bin_chkpt.read_scalar(var.dt, "dt");
+        var.motion_dt = param.control.has_moving_mesh ? var.dt : 0.0;
+        const bool has_motion_dt = bin_chkpt.has_array("motion dt");
+        if (has_motion_dt)
+            bin_chkpt.read_scalar(var.motion_dt, "motion dt");
+        if (bin_chkpt.has_array("motion dt version")) {
+            int version = 0;
+            bin_chkpt.read_scalar(version, "motion dt version");
+            if (version != 1 || !has_motion_dt)
+                die(EXIT_IO_RESTART, "Invalid mesh motion interval in checkpoint.");
+        } else if (!param.control.has_moving_mesh && var.steps > 0) {
+            // An unversioned checkpoint can carry the initial dt from a fixed mesh.
+            var.motion_dt = 0.0;
+        }
         bin_chkpt.read_scalar(var.max_global_vel_mag, "max_global_vel_mag");
         bin_chkpt.read_scalar(var.reference_frame_time, "reference_frame_time");
         bin_chkpt.read_scalar(var.last_remesh_time, "last_remesh_time");
@@ -736,6 +749,7 @@ void update_mesh(const Param& param, Variables& var)
 {
     PROFILE_RANGE(__FUNCTION__);
 
+    var.motion_dt = var.dt;
     update_coordinate(var, *var.coord);
 
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
@@ -1209,6 +1223,7 @@ int main(int argc, const char* argv[])
         // if the update below selects var.dt for the next step.
         const double rotation_dt = var.dt;
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+        if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         if (param.control.has_moving_mesh)
             update_mesh(param, var);
         else if (param.control.rsf_dtheta_max > 0.0 ||
