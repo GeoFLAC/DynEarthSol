@@ -524,6 +524,18 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Remeshed surface nodes inherit their reference elevation from the closest point on the old
   surface. An initially level surface keeps its datum through repeated remeshing. The reported
   vertical displacement includes any reshaping of the surface by MMG ([#171]).
+- Remeshing options 1 and 13 reset the rebuilt bottom to the bottom's own highest initial
+  temperature. They used the highest initial temperature anywhere, so a hot anomaly away from
+  the bottom (a plume, a weak zone, a GWB slab, a temperature file) heated the bottom at every
+  remesh. A restart from an older checkpoint keeps the old value.
+- A remeshed element that covers more than 32 old elements no longer counts part of itself as
+  outside the old mesh, which blended its plastic strain and strain toward 0. Only coarsening
+  by more than 32 times reaches this.
+- Remeshing with `mesh.meshing_elem_shape = 2` interpolates a side wall along its whole length
+  instead of extrapolating from its end segments, which bent a straight wall by round-off at the
+  first remesh and more at each remesh after it. The top and the bottom are also correct when
+  the new mesh has fewer nodes across than the old one, and a node past the end of the old
+  boundary no longer reads beyond it.
 - Mesh options with a NaN, an infinity or a value the meshers cannot meet are refused at
   input (exit code 11) instead of hanging Triangle or TetGen, stopping MMG (exit 41) or
   remeshing with a silently coarsened, refined or never-triggered mesh: `mesh.smallest_size`
