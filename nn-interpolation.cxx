@@ -223,6 +223,9 @@ namespace {
                 int elem_count_buf[32] = {0};
                 int elem_keys[32] = {0};
                 int elem_size = 0;
+                // Samples inside the old mesh. It includes the samples in an old element past
+                // the 32 slots of elems_vec, which are not stored but are not outside either.
+                int ninside = 0;
                 /* Procedure:
                 *   1. Create a bunch of temporary points, uniformly distributed in the element.
                 *   2. Locate these points on old elements.
@@ -240,6 +243,7 @@ namespace {
 
                         bary.transform(queries[query_start + j], old_e, r);
                         if (bary.is_inside(r)) {
+                            ++ninside;
                             bool found = false;
                             for (int ei = 0; ei < elem_size; ++ei) {
                                 if (elem_keys[ei] == old_e) {
@@ -270,7 +274,7 @@ namespace {
                 // std::cout << "  has " << total_count << " points\n";
 
                 // count ratio of new element volume outside the old boundary
-                empty_vec[i] = double(nsample - total_count) / nsample;
+                empty_vec[i] = double(nsample - ninside) / nsample;
 
                 if (total_count == 0) {
                     // This happens when new material is added during remeshing,
