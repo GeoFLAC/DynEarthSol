@@ -276,6 +276,27 @@ def check_info_keeps_destination(output):
     assert not list((output / 'pair-converted').glob('*.tmp')), 'The converter left its .tmp file'
 
 
+def check_mixed_pair_refused(output):
+    '''The pair of check_info_keeps_destination with a checkpoint file of another revision,
+    ndims or time, as an earlier run under the same name leaves: the converter stops on each.'''
+    import h5py
+    chkpt = output / 'pair' / 'pair.chkpt.000001.vtkhdf'
+    with h5py.File(output / 'pair' / 'pair.save.000001.vtkhdf', 'r') as stream:
+        ndims, time = int(stream.attrs['ndims']), float(stream['time_sec'][0])
+    edits = {'revision': lambda stream: stream.attrs.__setitem__('revision', 3),
+             'ndims': lambda stream: stream.attrs.__setitem__('ndims', 5 - ndims),
+             'time': lambda stream: stream.create_dataset('time', data=[2 * time + 1])}
+    messages = {'revision': 'this tool reads a pair of revision', 'ndims': 'they are not one pair',
+                'time': 'they are not one pair'}
+    for name, edit in edits.items():
+        with h5py.File(chkpt, 'w') as stream:
+            stream.attrs['revision'] = 4
+            stream.attrs['ndims'] = ndims
+            edit(stream)
+        converted = convert(output, 'pair/pair', 1, 'pair-mixed')
+        assert converted.returncode != 0 and messages[name] in converted.stderr, (name, converted)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -359,6 +380,7 @@ def main():
     result.update(differences(output, 'split', 'fromconverted', later))
     check_frame_id(executable, cfg, output, args.timeout)
     check_info_keeps_destination(output)
+    check_mixed_pair_refused(output)
 
     # 3. No marker output: no frame holds the markers.
     assert run(executable, cfg, output, 'nomarkers', args.timeout, is_restarting='no',

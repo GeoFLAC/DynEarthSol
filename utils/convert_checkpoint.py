@@ -124,6 +124,17 @@ def read_binary(path):
     return ndims, arrays
 
 
+def check_pair(save, chkpt, ndims, times):
+    '''Stop unless the two files of a pair have one ndims and, where both hold it, one time:
+    a stale checkpoint of an earlier run under the same name would else join the frame.'''
+    if ndims[0] != ndims[1]:
+        die('%s has ndims %d and %s has ndims %d: they are not one pair'
+            % (save, ndims[0], chkpt, ndims[1]))
+    if None not in times and times[0] != times[1]:
+        die('%s has time %r s and %s has time %r s: they are not one pair'
+            % (save, times[0], chkpt, times[1]))
+
+
 def write_hdf5(path, ndims, arrays):
     '''Write each array under its name at the file root, as HDF5Input in binaryio.cxx
     reads it, and assert that every array reads back unchanged.'''
@@ -192,7 +203,7 @@ def add_frame_sizes(path, source, model, frame):
             die('%s holds no step and mesh sizes, and %s.info is missing or has no row of '
                 'frame %d' % (source, model, frame))
         # A .info of another run under this name has a row of this frame too; its time has 7
-        # digits (%12.6e in Output::write_info()).
+        # digits (%12.6e in Output::write_info()). check_pair() also allows a pair without times.
         time = next((float(f[k][0]) for k in ('time_sec', 'time') if k in f), None)
         if time is not None and abs(float(row[2]) - time) > 1e-6 * abs(time):
             die('%s.info gives time %s s for frame %d, but %s is at %.6e s: the .info is of '
@@ -251,7 +262,15 @@ def main():
             if 'markerset.nmarkers' not in save:
                 die('%s.vtkhdf holds no markers (sim.has_marker_output = no), and the checkpoint '
                     'of a pair holds only their ids: this checkpoint cannot restart' % src['save'])
-        with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt:
+        with h5py.File(src['save'] + '.vtkhdf', 'r') as save, \
+                h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt:
+            if int(chkpt.attrs['revision']) != PAIR_REVISION:
+                die('%s.vtkhdf has layout revision %s; this tool reads a pair of revision %d'
+                    % (src['chkpt'], chkpt.attrs['revision'], PAIR_REVISION))
+            check_pair(src['save'] + '.vtkhdf', src['chkpt'] + '.vtkhdf',
+                       (int(save.attrs['ndims']), int(chkpt.attrs['ndims'])),
+                       tuple(float(f[k][0]) if k in f else None
+                             for f, k in ((save, 'time_sec'), (chkpt, 'time'))))
             if 'init_elem_size_n' not in chkpt and 'side_prof_sizes' in chkpt:
                 die('%s.vtkhdf holds side-wall profiles (remeshing_option = 13) without MMG, '
                     'which this tool does not convert' % src['chkpt'])
@@ -318,7 +337,9 @@ def build_frame(kind, src, out, model, frame):
     elif kind == 'des-binary pair':
         ndims, arrays = read_binary(src['save'])
         ndims_c, chkpt = read_binary(src['chkpt'])
-        assert ndims_c == ndims, (ndims, ndims_c)
+        check_pair(src['save'], src['chkpt'], (ndims, ndims_c),
+                   tuple(float(a[k][0]) if k in a else None
+                         for a, k in ((arrays, 'time_sec'), (chkpt, 'time'))))
         for name, a in chkpt.items():
             arrays.setdefault(name, a)
         # The checkpoint's marker count makes a frame without markers look complete.
