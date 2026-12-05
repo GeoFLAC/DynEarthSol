@@ -1194,9 +1194,18 @@ static void declare_parameters(opt::Registry &cfg,
          "fluid row's Dirichlet constraint and the solid row relaxes toward P_y0 = max(0, "
          "(1-phi)(ref_pressure_e - pf_pin)), which is 0 for fluid_rho0 > rho0, so the band creeps. "
          "With has_bulk_yield keep Lambda_Y >= 1 or pore_collapse_yield "
-         "= 0. Requires rheology_type = maxwell or elasto-visco-plastic, compaction_pt_sweeps >= 2 (a "
+         "= 0. Requires rheology_type = maxwell, viscous or elasto-visco-plastic, compaction_pt_sweeps >= 2 (a "
          "defaulted value becomes 3), an explicit porosity_min and porosity_max < min(1, "
          "mat.biot_coeff); excludes compaction_fixed_stress and compaction_undrained. Default false.\n")
+        ("control.compaction_viscous_as_maxwell", opt::value<bool>(&p.control.compaction_viscous_as_maxwell)->default_value(false),
+         "Under compaction flow, run rheology_type = viscous as the 'maxwell' update, for speed: the "
+         "deviatoric stress relaxes to 2*eta*edot over tau = eta/shear_modulus (at least "
+         "mat.visc_cut/shear_modulus when mat.visc_cut is set), so the flow is viscous only where tau is "
+         "short against the flow time (sII/(2*eta*edot) = 0.99 at tau = 10.6 yr on test-cf-visco-tiny), and "
+         "the step is free of the explicit update's dt_viscous limit (which bound 4.3x below "
+         "dt_maxwell on blob-solitary-viscous-2d). A larger shear_modulus shortens tau and dt_maxwell "
+         "alike. Off (default): 'viscous' is the explicit 2*eta*edot update, as without compaction flow. "
+         "Needs rheology_type = viscous; with control.compaction_yp_pair a viscous run needs it on.")
         ("control.compaction_pressure_jump_rate", opt::value<double>(&p.control.compaction_pressure_jump_rate)->default_value(0.0),
          "Pressure-jump stabilization of the pair's mixture pressure, rate form (M; 0 = off). It "
          "damps the element-scale modes of the element-constant mixture pressure where the matrix "
@@ -1940,14 +1949,20 @@ static void declare_parameters(opt::Registry &cfg,
 
     cfg.add_options()
         ("mat.rheology_type", opt::value<std::string>()->required(),
-         "Type of rheology, either 'elastic', 'viscous' (experimental), 'maxwell', "
+         "Type of rheology, either 'elastic', 'viscous', 'maxwell', "
          "'elasto-plastic', 'elasto-visco-plastic', "
          "'elasto-plastic-rate-state-friction', or 'elasto-visco-plastic-rate-state-friction' "
          "(short '-rsf' aliases are also accepted). The Duvaut-Lions types 'elasto-duvautlions', "
          "'elasto-visco-duvautlions', 'elasto-duvautlions-rate-state-friction' and "
          "'elasto-visco-duvautlions-rate-state-friction' (also '-rsf') relax the plastic return of "
          "the matching plastic type over mat.duvaut_lions_time, a numerical regularization of "
-         "the shear-band width.")
+         "the shear-band width. "
+         "'viscous' is the explicit 2*eta*edot update; under "
+         "compaction flow (control.porosity_evolution_option = 3) control.compaction_viscous_as_maxwell "
+         "runs it as the 'maxwell' update for speed. 'viscous' is the one rheology that may run compaction "
+         "flow without control.compaction_yp_pair (the relaxation path).\n"
+         "Migration (DEV, 2026-12-22): from 2026-12-05 'viscous' under compaction flow always ran the "
+         "maxwell update; set control.compaction_viscous_as_maxwell = yes to keep that.")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
          "Use plane-strain constitutive updates in 2D: every rheology carries the out-of-plane "
          "stress (zero out-of-plane strain). The EVP J2, the activation-volume pressure and the "
@@ -4474,6 +4489,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_pair_fs_form is a form of the PAIR's fluid row and "
                           "requires control.compaction_yp_pair.");
             }
+            if ( p.control.compaction_viscous_as_maxwell && vm.str("mat.rheology_type") != "viscous" ) {
+                die_error(EXIT_CONFIG_VALUE, "control.compaction_viscous_as_maxwell applies to rheology_type = "
+                          "viscous only; got ", vm.str("mat.rheology_type"), ".");
+            }
             if ( p.control.compaction_yp_pair ) {
                 // The pair storage S_pair = phi*beta_f is unfloored by design and sits in three
                 // denominators of the pair kernel, so porosity_min = 0 permits S_pair -> 0, a hard
@@ -4510,10 +4529,17 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 // NOTE: p.mat.rheol_type is parsed from the string AFTER validate_parameters
                 // runs -- check the raw option here.
                 const std::string rheol_str = vm.str("mat.rheology_type");
-                if ( rheol_str != "maxwell" && rheol_str != "elasto-visco-plastic" ) {
-                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair supports rheology_type = maxwell or "
-                              "elasto-visco-plastic (the pair owns the visco-elastic volumetric law; "
+                if ( rheol_str != "maxwell" && rheol_str != "viscous"
+                     && rheol_str != "elasto-visco-plastic" ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair supports rheology_type = maxwell, "
+                              "viscous or elasto-visco-plastic (the pair owns the visco-elastic volumetric law; "
                               "plasticity keeps its own volumetric physics on top).");
+                }
+                if ( rheol_str == "viscous" && !p.control.compaction_viscous_as_maxwell ) {
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair with rheology_type = viscous needs "
+                              "control.compaction_viscous_as_maxwell = yes: the pair owns the volumetric law of an "
+                              "elastic matrix, and the explicit viscous update rebuilds the mean stress from the "
+                              "strain in every step.");
                 }
                 if ( p.control.compaction_fixed_stress > 0.0 || p.control.compaction_undrained ) {
                     die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair is mutually exclusive with "
@@ -4826,7 +4852,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref
                  && p.control.compaction_fixed_stress == 0.0 && !p.control.compaction_undrained ) {
                 const std::string rt = vm.str("mat.rheology_type");
-                if ( rt == "maxwell" || rt == "elasto-visco-plastic" || rt == "elasto-plastic" )
+                if ( rt == "maxwell" || rt == "viscous" || rt == "elasto-visco-plastic"
+                     || rt == "elasto-plastic" )
                     std::cout << "Note: compaction-flow attractor mode on an incremental rheology -- "
                               << "the pore fluid is blind to DYNAMIC mean stress ("
                               << "topographic loading); fine for quasi-steady flow. For dynamic "
@@ -4984,6 +5011,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // nothing. Stop either way.
             const char* orphan = nullptr;
             if      ( p.control.compaction_yp_pair )               orphan = "control.compaction_yp_pair";
+            else if ( p.control.compaction_viscous_as_maxwell ) orphan = "control.compaction_viscous_as_maxwell";
             else if ( p.mat.has_bulk_yield )            orphan = "mat.has_bulk_yield";
             else if ( p.mat.decompaction_weakening != 1.0 ) orphan = "mat.decompaction_weakening";
             else if ( p.mat.cavitation )            orphan = "mat.cavitation";
@@ -5147,8 +5175,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         std::string str = vm.str("mat.rheology_type");
         if (str == std::string("elastic"))
             p.mat.rheol_type = MatProps::rh_elastic;
-        else if (str == std::string("viscous"))
-            p.mat.rheol_type = MatProps::rh_viscous;
+        // viscous: the explicit 2*eta*edot update; under compaction flow with
+        // control.compaction_viscous_as_maxwell, the Maxwell update in its viscous limit.
+        else if (str == std::string("viscous")) {
+            const bool as_maxwell = p.control.is_compaction_flow() && p.control.compaction_viscous_as_maxwell;
+            p.mat.rheol_type = as_maxwell ? MatProps::rh_maxwell : MatProps::rh_viscous;
+            if (as_maxwell)
+                std::cout << "Note: control.compaction_viscous_as_maxwell runs rheology_type = viscous as the "
+                          << "maxwell update; the stress relaxes to 2*eta*edot over eta/shear_modulus.\n";
+        }
         else if (str == std::string("maxwell"))
             p.mat.rheol_type = MatProps::rh_maxwell;
         else if (str == std::string("elasto-plastic"))

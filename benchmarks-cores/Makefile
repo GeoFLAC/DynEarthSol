@@ -223,7 +223,8 @@ restart-cmp:
 
 # Compaction flow T0 regression gate (run before every commit touching compaction_flow/rheology/fields):
 #   1. flag-off bit-identity      (non-compaction-flow cfg must be untouched by compaction flow-gated code)
-#   2. Compaction-flow snapshot regression    (validated viscous solitary-wave family, tiny)
+#   2. Compaction-flow snapshot regression    (solitary-wave family, viscous rheology, tiny; viscous as
+#      maxwell, plus a run to the end of the explicit viscous update, the switch's default)
 #   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits (legacy; ~4.4 digits at the compaction_solid_vel_state default))
 #   4. restart determinism        (the case run -> checkpoint -> restart -> bit-identical)
 #   5. coverage pins (run-3 Stage 0): fixed-stress, undrained, and the pair kitchen sink
@@ -392,6 +393,12 @@ cf-t0-run:
 	cd .. && DES_MODEL_PATH=benchmarks-cores/linear-geotherm-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/linear_geotherm_check.py
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-visco-tiny.cfg
+	sed -e 's|^compaction_viscous_as_maxwell = yes|compaction_viscous_as_maxwell = no|' \
+	    -e 's|^modelname = cf-visco-test|modelname = cf-visco-explicit-test|' \
+	    compaction-flow-tests/test-cf-visco-tiny.cfg > compaction-flow-tests/test-cf-visco-explicit-tiny.cfg
+	grep -q '^compaction_viscous_as_maxwell = no' compaction-flow-tests/test-cf-visco-explicit-tiny.cfg
+	${MAKE} test CASE=compaction-flow-tests/test-cf-visco-explicit-tiny.cfg
+	rm -f compaction-flow-tests/test-cf-visco-explicit-tiny.cfg
 	${MAKE} test CASE=compaction-flow-tests/test-viscous-limit-tiny.cfg
 	${MAKE} test CASE=compaction-flow-tests/test-viscous-limit-capped-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-noflow.cfg FRAME=2

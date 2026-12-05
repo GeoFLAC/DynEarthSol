@@ -392,6 +392,8 @@ struct Control {
                                     // 120:4146; Rass et al. 2019, GJI 218:1591): the per-element
                                     // backward-Euler pair of evolve_pore_pressure writes pf and the stress
                                     // trace; it owns the free-surface band too
+    bool   compaction_viscous_as_maxwell = false; // rheology_type = viscous runs the maxwell update under
+                                    // compaction flow (dt_maxwell, not dt_viscous); off = the explicit update
     double compaction_pressure_jump_rate; // M of the pair's rate-form pressure-jump stabilization;
                                           // 0 = off (doc/dev/compaction-flow-cavitation.md)
     double compaction_dphi_frac;    // porosity-rate cap dt_cf <= frac*phi0/|div q| (YPW-code

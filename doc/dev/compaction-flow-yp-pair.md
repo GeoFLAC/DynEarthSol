@@ -8,9 +8,11 @@ the stress trace: it reads the mean stress, drains it, and writes it back.
 ## 1. Coupling modes and when each runs
 
 `maxwell` and `elasto-visco-plastic` require the pair; without it the
-input check stops the run. `viscous` runs either mode: it is the `maxwell` update
-(deviatoric relaxation time `max(eta, 1e15 Pa s)/G`), so the pair accepts it with the same
-incremental trace. Other rheologies have no compaction-flow path.
+input check stops the run. `viscous` runs the relaxation path; with
+`control.compaction_viscous_as_maxwell = yes` it is the `maxwell` update (deviatoric relaxation time
+`eta/G`, at least `mat.visc_cut/G`), and then the pair accepts it with the same incremental trace. The
+explicit viscous update rebuilds the mean stress from the strain in every step, so the pair refuses it.
+Other rheologies have no compaction-flow path.
 
 **Relaxation path** (off the pair). The solid keeps an elastic volumetric law. The melt
 volume enters the solid as an eigenstrain `dv_fluid = -div(q)*dt`, clamped at

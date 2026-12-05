@@ -214,7 +214,7 @@ Default flips and renames (the `Migration (DEV, ...)` lines; each becomes a CHAN
 | `control.nmd_stab_modulus` | default 0 -> 0.01; 0 reproduces earlier runs | `--help` |
 | `control.dt_collapse_factor` | default 1e10 -> 1e25 | `--help`, defaults.cfg |
 | `control.compaction_cavitation_nmd_exclude` | dry tension-cutoff elements now leave the NMD average too | defaults.cfg |
-| `mat.rheology_type = viscous` | was the explicit `2*eta*edot` update; now Maxwell with `tau = max(eta, 1e15)/G` | `--help`, defaults.cfg |
+| `mat.rheology_type = viscous` | under compaction flow the Maxwell update from 2026-12-05; the explicit `2*eta*edot` update again from 2026-12-22, Maxwell with `control.compaction_viscous_as_maxwell = yes` | `--help`, defaults.cfg |
 | `mat.visc_cut` | the branch applied 1e15 in every run; default now 0 | `--help`, defaults.cfg |
 | `ic.temperature_option = 104` | was option 4 | `--help` |
 | `bc.has_bottom_temperature_bc` | remeshing options 1/13 reset a zero-flux base to the bottom temperature (master's rule) | `--help`, defaults.cfg |
