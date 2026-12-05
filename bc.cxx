@@ -10,6 +10,7 @@
 #include "parameters.hpp"
 #include "mpi_simulation.hpp"
 #include "matprops.hpp"
+#include "hydraulics.hpp"
 #include "markerset.hpp"
 #include "barycentric-fn.hpp"
 #include "geometry.hpp"
@@ -268,7 +269,7 @@ void project_boundary_intersection(const Variables& var, int ic, int ib,
                 : delta*current[d]; // parallel normals: later boundary wins
         return;
     }
-    // Preserve the original edge map exactly for non-PT callers.
+    // Otherwise keep only the velocity component along the precomputed edge.
     const int slot = var.edge_slot[ic*nbdrytypes + ib];
     if (slot < 0) return;
     const double* edge = &var.edge_vec[slot*NDIMS];
@@ -297,7 +298,12 @@ double side_wall_normal_vbc(const BC &bc, int t, double time_in_yr)
                                : (lo ? bc.vbc_period_x0_time_in_yr : bc.vbc_period_x1_time_in_yr);
     const double_vec &ratio = y ? (lo ? bc.vbc_period_y0_ratio : bc.vbc_period_y1_ratio)
                                 : (lo ? bc.vbc_period_x0_ratio : bc.vbc_period_x1_ratio);
-    return v * interp1(time, ratio, time_in_yr);
+    return v * period_value<true>(time, ratio, time_in_yr);
+}
+
+int active_top_vbc(const BC &bc, const Variables &var)
+{
+    return var.time > var.vbc_val_z1_loading_period ? 0 : bc.vbc_z1;
 }
 } // anonymous namespace
 
@@ -313,6 +319,28 @@ bool side_wall_vbc_is_outflow(const BC &bc, int t, double time_in_yr)
 {
     const double v = side_wall_normal_vbc(bc, t, time_in_yr);
     return (t % 2 == 0) ? (v < 0.) : (v > 0.);
+}
+
+double_vec velocity_boundary_controls(const Param &param, const Variables &var)
+{
+    const BC &bc = param.bc;
+    // Checkpoint order. Evaluate periods at the checkpoint's physical time.
+    double_vec controls = {static_cast<double>(active_top_vbc(bc, var)),
+                           bc.vbc_val_x0_l, bc.vbc_val_x1_l};
+    controls.insert(controls.end(), var.vbc_types, var.vbc_types + nbdrytypes);
+    controls.insert(controls.end(), var.vbc_values, var.vbc_values + nbdrytypes);
+    for (int t = 0; t < NSIDEWALL; ++t)
+        controls.push_back(side_wall_normal_vbc(bc, t, var.time / YEAR2SEC));
+#ifdef THREED
+    controls.push_back(bc.vbc_val_y0_l);
+    controls.push_back(bc.vbc_val_y1_l);
+#else
+    controls.push_back(bc.bottom_shear_zone_thickness);
+    for (const double_vec *profile : {&var.vbc_vertical_div_x0, &var.vbc_vertical_div_x1,
+                                     &var.vbc_vertical_ratio_x0, &var.vbc_vertical_ratio_x1})
+        controls.insert(controls.end(), profile->begin(), profile->end());
+#endif
+    return controls;
 }
 
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool homogeneous, bool normalized)
@@ -399,7 +427,7 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     int bc_y0 = bc.vbc_y0;
     int bc_y1 = bc.vbc_y1;
     int bc_z0 = bc.vbc_z0;
-    int bc_z1 = bc.vbc_z1;
+    int bc_z1 = active_top_vbc(bc, var);
 
     double bc_vx0 = bc.vbc_val_x0;
     double bc_vx1 = bc.vbc_val_x1;
@@ -428,8 +456,6 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
         vbc_applied_x0 = 0.0;
         vbc_applied_x1 = 0.0;
     }
-
-    if (var.time > var.vbc_val_z1_loading_period) {bc_z1 = 0;}
 
     double bc_vx0min = bc.vbc_val_division_x0_min;
     double bc_vx0max = bc.vbc_val_division_x0_max;
@@ -807,23 +833,10 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
                 double p;
                 if (i==iboundz0 && param.bc.has_winkler_foundation) {
-                    double rho_effective = var.mat->rho(e);
-
-                    // Use the density of the saturated mixture in the hydraulic branch.
-                    if (param.control.has_hydraulic_diffusion) {
-                        rho_effective = (var.mat->rho(e) * (1 - var.mat->phi(e)) + 1000.0 * var.mat->phi(e));
-                        // 1000.0 is the fluid density (e.g., water, in kg/m³)
-                        // Winkler foundation for the bottom boundary with adjusted effective density
-                        p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *
-                            param.control.gravity * (zcenter + param.mesh.zlength);
-                    }
-                    else
-                    {
-                        p = var.compensation_pressure - 
-                            (rho_effective + param.bc.winkler_delta_rho) *
-                            param.control.gravity * (zcenter + param.mesh.zlength);
-                    }
+                    const double density = param.control.has_hydraulic_diffusion
+                        ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+                    p = var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
+                        param.control.gravity * (zcenter + param.mesh.zlength);
                 }
                 else if (i==iboundz1 && param.bc.has_water_loading) {
                     // hydrostatic water loading for the surface boundary
@@ -899,6 +912,59 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     }
 }
 
+static double platen_average(const Variables& var, const array_t& field, bool weighted)
+{
+    // The preceding force/velocity update can still be on an async queue.
+    #pragma acc wait
+    double t = 0, m = 0;
+    double low = std::numeric_limits<double>::max(), high = -low;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, field) firstprivate(weighted) \
+        reduction(+:t,m) reduction(min:low) reduction(max:high)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:t,m) reduction(min:low) reduction(max:high)
+    for (int n=0; n<var.nnode; ++n) {
+        if (!((*var.bcflag)[n] & BOUNDZ1)) continue;
+        const double mn = (*var.mass)[n];
+        const double value = field[n][NDIMS-1];
+        t += (weighted ? mn : 1.0) * value;
+        m += mn;
+        if (weighted) {
+            low = std::min(low, value);
+            high = std::max(high, value);
+        }
+    }
+    if (!(m > 0 && std::isfinite(m)))
+        die(EXIT_CONFIG_VALUE, "A rigid top platen requires top nodes with positive finite mass.");
+    // A uniform velocity is already admissible. Preserve its exact value,
+    // including when initialization reapplies the constraint after restart.
+    return weighted && low == high ? low : t/m;
+}
+
+void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel)
+{
+    if (param.bc.vbc_z1 != 8) return;
+    const double v = platen_average(var, vel, true);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(v)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+    for (int n=0; n<var.nnode; ++n)
+        if ((*var.bcflag)[n] & BOUNDZ1) vel[n][NDIMS-1] = v;
+}
+
+void apply_platen_force(const Param& param, const Variables& var, array_t& force)
+{
+    if (param.bc.vbc_z1 != 8) return;
+    const double a = platen_average(var, force, false);  // platen acceleration
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, force) firstprivate(a)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+    for (int n=0; n<var.nnode; ++n)
+        if ((*var.bcflag)[n] & BOUNDZ1) force[n][NDIMS-1] = (*var.mass)[n] * a;
+}
+
 void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t& force)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -907,13 +973,11 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
     // Apply general stress (Neumann) boundary conditions
     for (int i = 0; i < 6; ++i) {
-    // Check if there is a stress BC applied on this boundary
     if (var.stress_bc_types[i] == 0) continue;
 
     const auto& bdry = *(var.bfacets[i]);
     const int bound = static_cast<int>(bdry.size());
 
-    // Loop over all boundary facets
     for (int n = 0; n < bound; ++n) {
         int e = bdry[n].first;      // This facet belongs to element e
         int f = bdry[n].second;     // This facet is the f-th facet of element e
@@ -938,37 +1002,43 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
         // 3D case: Apply stress based on boundary type (x0, x1, y0, y1, z0, z1)
         switch (var.stress_bc_types[i]) {
             case 1: // Traction in the x-direction
-                traction[0] = var.stress_bc_values[i]; // Set x-direction traction value
+                traction[0] = var.stress_bc_values[i];
                 break;
             case 2: // Traction in the y-direction
-                traction[1] = var.stress_bc_values[i]; // Set y-direction traction value
+                traction[1] = var.stress_bc_values[i];
                 break;
             case 3: // Traction in the z-direction
-                traction[2] = var.stress_bc_values[i]; // Set z-direction traction value
+                traction[2] = var.stress_bc_values[i];
+                break;
+            case 4: // Normal stress on a facet of any orientation, e.g. a curved surface
+                for (int d = 0; d < NDIMS; ++d) traction[d] = var.stress_bc_values[i];
                 break;
             default:
-                continue; // Skip if no valid stress BC type
+                continue;
         }
 #else
         // Traction components in 2D are ordered (x, z).
         switch (var.stress_bc_types[i]) {
             case 1: // Traction in the x-direction
-                traction[0] = var.stress_bc_values[i]; // Set x-direction traction value
+                traction[0] = var.stress_bc_values[i];
                 break;
             case 3: // Traction in the z-direction
                 traction[1] = var.stress_bc_values[i];
                 break;
+            case 4: // Normal stress on a facet of any orientation, e.g. a curved surface
+                for (int d = 0; d < NDIMS; ++d) traction[d] = var.stress_bc_values[i];
+                break;
             default:
-                continue; // Skip if no valid stress BC type
+                continue;
         }
 #endif
 
         // Apply the traction to the boundary facet nodes
         for (int j = 0; j < NODES_PER_FACET; ++j) {
-            int nn = conn[NODE_OF_FACET[f][j]];  // Get global node index for this facet
+            int nn = conn[NODE_OF_FACET[f][j]];
             ArrayAccessor force_node = force[nn];      // Pointer to the force array for this node
 
-            // Distribute the traction (stress) to the nodes on the facet
+            // Each facet node takes an equal share of the facet force.
             for (int d = 0; d < NDIMS; ++d) {
                 force_node[d] += traction[d] * normal[d] / NODES_PER_FACET; 
             }
@@ -1711,15 +1781,35 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
     }
 }
 
-void correct_surface_element(const Variables& var, double_vec& volume, \
+void save_surface_element_volumes(const Variables& var, double_vec& volume)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, volume)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i = 0; i < var.ntop_elems; ++i) {
+        const int e = (*var.top_elems)[i];
+        volume[e] = compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    }
+}
+
+void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    const bool plane_strain = hydraulic && param.mat.is_plane_strain;
+    const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
+    const bool lagged = !hydraulic_strain_form(param);
+    const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
+    const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
 #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain)
+        shared(var, volume, stress, strain, strain_rate, plstrain) \
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
@@ -1727,15 +1817,35 @@ void correct_surface_element(const Variables& var, double_vec& volume, \
         double new_volumes = compute_volume(coord1);
         double rdv =  new_volumes / volume[e];
         volume[e] = new_volumes;
-        if (rdv < 1.0) continue;
+        // Only volume added by the surface process contributes new pores.
+        double added = 0;
+        if (mix_porosity) {
+            const double growth = hydraulic ? rdv : new_volumes / (*var.etmp)[e];
+            if (growth > 1) {
+                added = (growth - 1) / growth;
+                double& phi = (*var.porosity)[e];
+                if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+            }
+        }
+        if (rdv <= 1.0) continue;
 
-        // correct stress and strain
+        // Dilute the element history when sedimentation adds volume.
+        const bool porous = hydraulic && hydraulic_element(*var.mat, e);
+        if (plane_strain && porous) (*var.stressyy)[e] /= rdv;
         plstrain[e] /= rdv;
-        // correct the plastic strain overestimation of surface element caused by sedimentation.
         for (int j=0;j<NSTR;j++) {
             stress[e][j] /= rdv;
             strain[e][j] /= rdv;
             strain_rate[e][j] /= rdv;
+        }
+        if (viscous && porous) {
+            // Viscous skeleton stress dilutes with strain and strain rate.
+            // The pore load uses the retained pressure at the mechanical time.
+            const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
+                                                   lagged, true);
+            const double shift = var.mat->alpha_biot(e) * (p.mean + p.increment) * added;
+            for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
+            if (plane_strain) (*var.stressyy)[e] -= shift;
         }
     }
 
@@ -1793,7 +1903,6 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
     #pragma omp parallel default(none) shared(var, coord)
 #endif
     {
-        // go through all surface nodes and abject all surface node by dh
 #ifndef ACC
         #pragma omp for
 #endif
@@ -1843,9 +1952,16 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
     surfinfo.max_surf_vel = maxdh / var.dt;
 }
 
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, double_vec* volume_before)
 {
     compute_surface_dh(param, var, coord);
+    if (param.control.surface_process_option == 0) {
+        #pragma acc wait
+        surfinfo.max_surf_vel = 0;
+        return;
+    }
+    if (volume_before) save_surface_element_volumes(var, *volume_before);
     apply_surface_dh(var, coord, surfinfo);
 }
 
@@ -1860,15 +1976,39 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
-    update_surface_topography(param, var, coord, surfinfo);
+    const bool topography_active = param.control.surface_process_option != 0;
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    // Measure pore-volume mixing from the geometry just before deposition.
+    // Biot storage already accounts for material dilatation.
+    double_vec* volume_before = hydraulic ? &volume : (var.porosity ? var.etmp : nullptr);
+    update_surface_topography(param, var, coord, surfinfo, volume_before);
 
-    correct_surface_element(var, volume, stress, strain, strain_rate, plstrain);
+    if (!hydraulic || topography_active)
+        correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);
 
-    if (var.steps != 0) {
-        // The main loop rebuilds the serpentinization grid under this same step
-        // test, because it must index every marker; change the two together.
-        if ( var.steps % param.mesh.quality_check_step_interval == 0) {
-            markersets[0]->correct_surface_marker(param, var, *var.surfinfo.dhacc, elemmarkers, markers_in_elem);
+    // The main loop rebuilds the serpentinization grid on marker maintenance steps.
+    if (var.steps != 0 && var.steps % param.mesh.quality_check_step_interval == 0) {
+        const bool need_current_volume = hydraulic && !topography_active;
+        double_vec& dhacc = *surfinfo.dhacc;
+        double_vec& edvacc = *surfinfo.edvacc_surf;
+        // Material motion preserves marker weights. A restart can carry pending
+        // surface displacement and deposition even with surface processes off.
+        const bool move_markers = !need_current_volume ||
+            std::any_of(surfinfo.top_nodes->begin(), surfinfo.top_nodes->end(),
+                        [&dhacc](int n) { return dhacc[n] != 0.; });
+        const bool deposit_markers = !need_current_volume ||
+            std::any_of(edvacc.begin(), edvacc.end(), [](double dv) { return dv != 0.; });
+        if (need_current_volume && (move_markers || deposit_markers)) {
+            save_surface_element_volumes(var, *var.etmp);
+            if (!move_markers) {
+                // Deposition reads the new volumes on the host.
+                #pragma acc wait
+            }
+        }
+        const double_vec& marker_volume = need_current_volume ? *var.etmp : volume;
+        if (move_markers) {
+            markersets[0]->correct_surface_marker(param, var, marker_volume, dhacc,
+                                                  elemmarkers, markers_in_elem);
 
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var)
@@ -1876,15 +2016,13 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i=0;i<var.surfinfo.ntop;i++)
                 (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
-
-            // set marker of sediment.
-            markersets[0]->set_surface_marker(param, var, param.mesh.smallest_size, param.mat.mattype_sediment, *var.surfinfo.edvacc_surf, elemmarkers, markers_in_elem);
         }
+        if (deposit_markers)
+            markersets[0]->set_surface_marker(param, var, marker_volume, param.mat.mattype_sediment,
+                                             edvacc, elemmarkers, markers_in_elem);
     }
 
-#ifdef THREED
-    // todo
-#else
+#ifndef THREED
     if (!(var.steps % param.mesh.quality_check_step_interval &&  var.steps != 0))
         // correct the plastic strain of urface element for preventing surface landslide.
         surface_plstrain_diffusion(var,plstrain);
@@ -1894,7 +2032,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
         for (int i=0;i<var.surfinfo.ntop;i++) {
             max_dh = std::max(max_dh, (*var.surfinfo.dh)[i]);
             min_dh = std::min(min_dh, (*var.surfinfo.dh)[i]);
-            // std::cout << n << "  dh:  " << dh << '\n';
         }
 
         std::cout << "\tMax erosion / sedimentation rate (mm/yr):  "
@@ -1908,10 +2045,32 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
 }
 
+static constexpr const char *platen_constraint_error =
+    "A rigid top platen requires free vertical motion at every top node.";
+
+void validate_platen_constraints(const Param& param, const Variables& var)
+{
+    for (int side = iboundn0; side <= iboundn3; ++side) {
+        if (var.vbc_types[side] == 0) continue;
+        VelocityConstraints constraints(var.nnode);
+        build_velocity_constraints(param, var, constraints);
+        return;
+    }
+    // An axis-aligned velocity BC fixes a component or leaves it free.
+    // Only the vertical basis at the top is needed for the platen.
+    array_t basis(var.nnode, 0.0);
+    for (int n : *var.bnodes[iboundz1]) basis[n][NDIMS-1] = 1;
+    apply_vbcs(param, var, basis, true, true);
+    #pragma acc wait
+    int constrained = 0;
+    for (int n : *var.bnodes[iboundz1]) constrained |= basis[n][NDIMS-1] != 1;
+    if (mpi_any(var, constrained)) die_together(EXIT_CONFIG_VALUE, platen_constraint_error);
+}
+
 void build_velocity_constraints(const Param& param, const Variables& var,
                                 VelocityConstraints& constraints, bool homogeneous)
 {
-    // F(v)=Jv+b is the existing ordered BC map. Its admissible velocities solve
+    // F(v)=Jv+b is the ordered BC map of apply_vbcs. Its admissible velocities solve
     // (I-J)v=b. Homogeneous calls give J without subtracting prescribed velocities,
     // avoiding cancellation when a load is large relative to a perturbation.
     #pragma acc wait
@@ -1937,9 +2096,9 @@ void build_velocity_constraints(const Param& param, const Variables& var,
         }
     }
     if (mpi_any(var, bad_normal))
-        die_together(EXIT_CONFIG_VALUE, "PT oblique boundary requires a finite unit normal.");
+        die_together(EXIT_CONFIG_VALUE, "An oblique velocity boundary requires a finite unit normal.");
     if (mpi_any(var, bad_horizontal))
-        die_together(EXIT_CONFIG_VALUE, "PT horizontal oblique BC requires a nonzero horizontal normal.");
+        die_together(EXIT_CONFIG_VALUE, "A horizontal oblique velocity boundary requires a nonzero horizontal normal.");
     for (int n=0; n<nn; ++n)
         for (int d=0; d<NDIMS; ++d) offset[n][d] = 0;
     apply_vbcs(param, var, offset, homogeneous, true);
@@ -1989,9 +2148,16 @@ void build_velocity_constraints(const Param& param, const Variables& var,
                 for (int k=0; k<rank; ++k) p[n][d*NDIMS+j] -= q[k][d]*q[k][j];
             }
         }
+        // The platen supplies one shared vertical degree of freedom. A local
+        // support that fixes a top corner would otherwise be overwritten by
+        // the uniform-velocity projection.
+        if (param.bc.vbc_z1 == 8 && ((*var.bcflag)[n] & BOUNDZ1))
+            for (int d=0; d<NDIMS; ++d)
+                if (std::abs(p[n][d*NDIMS+NDIMS-1] - (d == NDIMS-1)) > 1e-12)
+                    die(EXIT_CONFIG_VALUE, platen_constraint_error);
     }
     if (mpi_any(var, inconsistent))
-        die_together(EXIT_CONFIG_VALUE, "PT velocity boundary constraints have no consistent fixed point.");
+        die_together(EXIT_CONFIG_VALUE, "The velocity boundary constraints have no consistent fixed point.");
 }
 
 void project_free_vectors(const Variables& var, const VelocityConstraints& constraints,

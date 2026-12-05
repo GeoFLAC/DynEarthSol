@@ -535,10 +535,8 @@ namespace {
             tensor_t *new_strain = new tensor_t(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.strain, *new_strain, e);
 
-            // Zero out plastic strain and accumulated strain for elements that lie
-            // fully or partially outside the old mesh (empty_vec > 0).  This prevents
-            // spurious non-zero plastic strain on freshly created elements, e.g. the
-            // gap elements introduced by remeshing_option=1 (restore_bottom).
+            // Blend interpolated strain with zero strain on the part of the cell
+            // outside the old mesh.
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_plstrain, e);
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_delta_pls, e);
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_strain, e);

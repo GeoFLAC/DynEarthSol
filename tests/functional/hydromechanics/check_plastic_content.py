@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""Biot water budget through viscous relaxation, yielding and subcycling.
+
+An imposed top velocity compresses a laterally confined unit column. A
+mesh-volume integral of strain and pressure, plus the PT pending increment,
+must stay zero. The same integral also supplies an independent mean-pressure
+recurrence.
+"""
+
+import argparse
+import configparser
+import copy
+import json
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(ROOT), str(ROOT/'benchmarks/poromechanics'), str(ROOT/'tests/functional')]
+from Dynearthsol import Dynearthsol, scan_frames
+import fluid_content as water
+
+SPEED, DURATION, DT = .001, 1., .01
+BULK, SHEAR, ALPHA, PHI, FLUID = 2e7, 1e7, 1., .25, 1e6
+STORAGE = PHI/FLUID
+
+
+from des_case import digest, file_hashes, hydraulic_substeps, mean_stress_modulus, reset_boundaries, run_model, write_json
+from des_test_utils import (checkpoint_arrays, compare_continuation, edit_checkpoint,
+                            lumped_volumes, simplex_gradients, simplex_volumes)
+
+def configuration(method, psi, elastic=False, flowing=False):
+    cfg = water.configuration(.5, DT, DURATION, method, 1e5, inflow=0.)
+    del cfg['mat']['bulk_modulus_s']
+    cfg['sim'].update(max_steps='100', max_time_in_yr='1e9')
+    cfg['control']['fixed_dt'] = repr(DT)
+    reset_boundaries(cfg['bc'], vbc='1', hbc='0')
+    cfg['bc'].update(vbc_val_z1=repr(-SPEED), stress_bc_z1='0')
+    cfg['mat'].update(rheology_type='elastic' if elastic else 'elasto-plastic', is_plane_strain='true',
+                      biot_coeff=f'[{ALPHA}]', porosity=f'[{PHI}]', bulk_modulus=f'[{BULK}]',
+                      shear_modulus=f'[{SHEAR}]', fluid_bulk_modulus=f'[{FLUID}]',
+                      hydraulic_perm='[1e-8]' if flowing else '[0]', cohesion0='[100]', cohesion1='[100]',
+                      friction_angle0='[20]', friction_angle1='[20]', dilation_angle0=f'[{psi}]',
+                      dilation_angle1=f'[{psi}]', max_tension='1e9')
+    return cfg
+
+
+def analyze(folder, method, continuation=None, open_boundary=False):
+    model = Dynearthsol(str(folder/'column'))
+    dim = int(model.ndims)
+    records = [(model, row) for row in scan_frames(str(folder/'column'))]
+    if continuation:
+        resumed, start = continuation
+        records = records[:start+1] + [(resumed, row) for row in scan_frames(resumed.modelname)[1:]]
+    x, conn = (model.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    volume = simplex_volumes(x, conn)
+    lag = ALPHA**2/mean_stress_modulus(dim, BULK, SHEAR) if method == 'pt' else 0.
+    cfg = configparser.ConfigParser(); cfg.read(folder/'column.cfg')
+    mobility = json.loads(cfg['mat']['hydraulic_perm'])[0]/json.loads(cfg['mat']['fluid_visc'])[0]
+    substeps = 1
+    if mobility:
+        substeps = hydraulic_substeps(x, conn, STORAGE+lag, mobility, DT)
+        assert substeps > 1, 'the flowing control must exercise hydraulic substeps'
+    scale = SPEED*DURATION*volume.sum()
+    pressure_scale = ALPHA*SPEED*DURATION/STORAGE
+    history, expected_pressure = [], 0.
+    cumulative_boundary, largest_step_residual = 0., 0.
+    for current, row in records:
+        frame, time = row['frame'], row['time']
+        np.testing.assert_array_equal(current.read_field(frame, 'coordinate'), x)
+        p = current.read_field(frame, 'pore pressure')
+        strain = current.read_field(frame, 'strain')[:, :dim].sum(axis=1)
+        dp = water.checkpoint_field(current, frame, 'pending pore pressure increment')
+        strain_volume = float(volume @ strain)
+        pressure_volume = float(volume @ p[conn].mean(axis=1))
+        content = STORAGE*pressure_volume+ALPHA*strain_volume
+        pending = -lag*float(volume @ dp[conn].mean(axis=1))
+        balance = current.read_field(frame, 'fluid balance')
+        cumulative_boundary += balance[3]
+        largest_step_residual = max(largest_step_residual, abs(balance[4])/scale)
+        if frame:
+            expected_pressure = (cumulative_boundary/volume.sum()+ALPHA*SPEED*time+
+                                 lag*expected_pressure)/(STORAGE+lag)
+        else:
+            expected_pressure = 0.
+        plastic = float(np.max(current.read_field(frame, 'plastic strain')))
+        history.append([time, content, pending, content+pending-cumulative_boundary,
+                        pressure_volume/volume.sum(), expected_pressure, strain_volume, plastic,
+                        cumulative_boundary])
+    values = np.asarray(history)
+    budget = float(np.max(np.abs(values[:, 3]))/scale)
+    mean_pressure_error = float(np.max(np.abs(values[:, 4]-values[:, 5]))/pressure_scale)
+    strain_error = float(np.max(np.abs(values[:, 6]+SPEED*values[:, 0]*volume.sum()))/scale)
+    assert budget < 1e-9, ('physical content + pending reservoir', budget)
+    assert mean_pressure_error < 1e-9, ('independent mean-pressure recurrence', mean_pressure_error)
+    assert strain_error < 1e-9, ('imposed boundary-volume change', strain_error)
+    assert largest_step_residual < 1e-10, largest_step_residual
+    if open_boundary:
+        assert cumulative_boundary < 0, 'compression must discharge water through the drain'
+        top = np.isclose(x[:, -1], 0)
+        np.testing.assert_array_equal(p[top], 0)
+    else:
+        assert cumulative_boundary == 0, cumulative_boundary
+    if 'plastic' in cfg['mat']['rheology_type']:
+        assert values[:, 7].max() > 1e-5, 'the budget must be checked after a plastic return'
+    else:
+        np.testing.assert_array_equal(values[:, 7], 0)
+    destination = folder/('changed-step.csv' if continuation else 'history.csv')
+    np.savetxt(destination, values, delimiter=',', comments='',
+               header='time_s,physical_content_m3,pending_split_m3,budget_m3,mean_pressure_Pa,reference_mean_Pa,strain_volume_m3,max_plastic_strain,boundary_in_m3')
+    return dict(dimension=dim, frames=len(records), max_budget_error_over_imposed_volume=budget,
+                max_pressure_error_over_reference_scale=mean_pressure_error,
+                max_imposed_volume_error=strain_error, largest_step_residual=largest_step_residual,
+                max_plastic_strain=float(values[:, 7].max()), hydraulic_substeps=substeps,
+                changed_step=continuation is not None, cumulative_boundary_in_m3=float(cumulative_boundary),
+                pressure_reference='boundary-reaction budget' if open_boundary else 'closed-column recurrence')
+
+
+def exact_continuation(exe, folder, cfg, source):
+    cfg = copy.deepcopy(cfg)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname=str(source),
+                      restarting_from_frame='20', max_steps='24')
+    resumed = run_model(exe, folder, cfg, 'resumed')
+    return compare_continuation(folder, str(source), resumed)
+
+
+def edge_return(axial, lateral, nphi, npsi):
+    """Sum of two equal lateral flow multipliers at the compression edge."""
+    lame = BULK-2*SHEAR/3
+    failure = axial-nphi*lateral+200*np.sqrt(nphi)
+    denominator = SHEAR*(2+nphi*npsi)+lame*(nphi-1)*(npsi-1)
+    multiplier = np.maximum(-failure/denominator, 0.)
+    return (axial+(2*SHEAR-lame*(npsi-1))*multiplier,
+            lateral-(SHEAR*npsi+lame*(npsi-1))*multiplier)
+
+
+def rsf_check(exe, folder, ndims, replay=False):
+    """Evolving pressure and RSF state against an independent MC edge return."""
+    cfg = configuration('pt', 0)
+    cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
+    cfg['control']['rsf_slip_rate_projection_option'] = '1'
+    a, b, dc, speed0 = .01, .015, .01, .0003
+    cfg['mat'].update(rheology_type='elasto-plastic-rate-state-friction', direct_a=f'[{a}]',
+                      evolution_b=f'[{b}]', characteristic_distance=f'[{dc}]',
+                      characteristic_velocity=f'[{speed0}]', state_var_model='1')
+    model = Dynearthsol(str(folder/'column')) if replay else run_model(exe, folder, cfg, 'column')
+    assert int(model.ndims) == ndims and len(model.read_field(0, 'coordinate')) == 2**ndims
+    report = analyze(folder, 'pt')
+    x, conn = (model.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    gradient = simplex_gradients(x, conn)
+    width = 1/np.linalg.norm(gradient, axis=2).max(axis=1)
+    velocity = width*SPEED if ndims == 2 else 2*width*SPEED/math.sqrt(3)
+    theta = np.full(len(conn), dc/speed0)
+    axial, lateral = np.zeros(len(conn)), np.zeros(len(conn))
+    lame = BULK-2*SHEAR/3
+    previous_pressure, reference_pressure = 0., 0.
+    lag = ALPHA**2/mean_stress_modulus(ndims, BULK, SHEAR)
+    worst_state, worst_mu, worst_stress = 0., 0., 0.
+    history = []
+    for row in scan_frames(str(folder/'column'))[1:]:
+        frame, time = row['frame'], row['time']
+        theta += (1-velocity*theta/dc)*DT
+        mu = math.tan(math.radians(20))+a*np.log(velocity/speed0)+b*np.log(speed0*theta/dc)
+        angle = np.arctan(mu)
+        nphi = (1+np.sin(angle))/(1-np.sin(angle))
+        axial -= (lame+2*SHEAR)*SPEED*DT
+        lateral -= lame*SPEED*DT
+        axial, lateral = edge_return(axial, lateral, nphi, 1.)
+        expected = np.zeros((len(conn), ndims*(ndims+1)//2))
+        expected[:, :ndims] = (lateral-ALPHA*previous_pressure)[:, None]
+        expected[:, ndims-1] = axial-ALPHA*previous_pressure
+        actual = model.read_field(frame, 'stress')
+        worst_stress = max(worst_stress, float(np.max(abs(actual-expected)))/(BULK*SPEED*DURATION))
+        if ndims == 2:
+            yy = water.checkpoint_field(model, frame, 'stressyy')
+            worst_stress = max(worst_stress, float(np.max(abs(yy-lateral+ALPHA*previous_pressure)))/(BULK*SPEED*DURATION))
+        actual_theta = model.read_field(frame, 'friction state variable')
+        actual_mu = model.read_field(frame, 'dynamic friction coefficient')
+        worst_state = max(worst_state, float(np.max(abs(actual_theta/theta-1))))
+        worst_mu = max(worst_mu, float(np.max(abs(actual_mu-mu))))
+        reference_pressure = (ALPHA*SPEED*time+lag*previous_pressure)/(STORAGE+lag)
+        history.append([time, reference_pressure, float(mu.mean()), float(theta.mean()),
+                        float(axial.mean()), float(lateral.mean())])
+        previous_pressure = reference_pressure
+    assert max(worst_state, worst_mu, worst_stress) < 1e-9, (worst_state, worst_mu, worst_stress)
+    np.savetxt(folder/'rsf-reference.csv', history, delimiter=',', comments='',
+               header='time_s,pressure_reference_Pa,friction_reference,state_reference_s,effective_axial_Pa,effective_lateral_Pa')
+    report.update(case='pt-rsf', rsf_state_error=worst_state, rsf_friction_error=worst_mu,
+                  effective_stress_reference_error=worst_stress,
+                  scope='Strain-controlled sealed material cell with evolving pressure, one aging update per step and an independent two-face stress reference.')
+    return report
+
+
+def moving_surface_configuration(method, surface_process):
+    cfg = configuration(method, 0, elastic=True)
+    cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1',
+                       quality_check_step_interval='2')
+    cfg['control'].update(has_moving_mesh='true', is_using_mixed_stress='false',
+                          surface_process_option=str(surface_process))
+    cfg['bc']['vbc_val_z1'] = '.125'
+    return cfg
+
+
+def moving_surface(exe, folder, dim, method, surface_process, replay=False):
+    """Check the sealed Biot state after material motion of a flat surface."""
+    cfg = moving_surface_configuration(method, surface_process)
+    cfg['sim']['max_steps'] = '3'
+    speed = float(cfg['bc']['vbc_val_z1'])
+    model = Dynearthsol(str(folder/'column')) if replay else run_model(exe, folder, cfg, 'column')
+    assert model.ndims == dim
+    rows = scan_frames(model.modelname)
+    assert [row['steps'] for row in rows] == list(range(4)), rows
+    x0, conn = (model.read_field(0, name) for name in ('coordinate', 'connectivity'))
+    lag = ALPHA**2/mean_stress_modulus(dim, BULK, SHEAR) if method == 'pt' else 0.
+    lame = BULK-2*SHEAR/3
+    eps, p_prev = 0., 0.
+    worst = dict(strain=0., strain_rate=0., stress_pa=0., pressure_pa=0., content=0.)
+    pending = 'pending pore pressure increment'
+    marker_fields = ('markerset.id', 'markerset.elem', 'markerset.eta')
+    if not surface_process:
+        initial_markers = checkpoint_arrays(folder/'column.save.000000', marker_fields)
+        worst['marker_eta'] = 0.
+    for row in rows[1:]:
+        step, frame = row['steps'], row['frame']
+        displacement = speed*step*DT
+        # The P1 strain rate uses the height at the start of the step.
+        rate = speed/(1+(step-1)*speed*DT)
+        eps += rate*DT
+        p = (lag*p_prev-ALPHA*eps)/(STORAGE+lag)
+        p_mech = p_prev if method == 'pt' else p
+        stress = np.full(model.nstr, 0.)
+        stress[:dim] = lame*eps-ALPHA*p_mech
+        stress[dim-1] += 2*SHEAR*eps
+
+        np.testing.assert_array_equal(model.read_field(frame, 'connectivity'), conn)
+        x, strain, strain_rate, total, pressure = (model.read_field(frame, name) for name in
+            ('coordinate', 'strain', 'strain-rate', 'stress', 'pore pressure'))
+        np.testing.assert_allclose(x[:, :-1], x0[:, :-1], rtol=0, atol=1e-13)
+        np.testing.assert_allclose(x[:, -1], x0[:, -1]+displacement*(x0[:, -1]+1),
+                                   rtol=0, atol=1e-13)
+        names = (pending, 'stressyy') if dim == 2 else (pending,)
+        state = checkpoint_arrays(folder/f'column.chkpt.{frame:06d}', names)
+        np.testing.assert_allclose(state[pending], p_prev-p, rtol=0, atol=1e-6)
+        if dim == 2:
+            np.testing.assert_allclose(state['stressyy'], stress[0], rtol=0, atol=1e-6)
+        content = ALPHA*strain[:, :dim].sum(axis=1)
+        content += (STORAGE*pressure[conn]-lag*state[pending][conn]).mean(axis=1)
+        expected = np.zeros_like(stress)
+        expected[dim-1] = eps
+        errors = dict(strain=np.max(abs(strain-expected)), stress_pa=np.max(abs(total-stress)),
+                      pressure_pa=np.max(abs(pressure-p)), content=abs(simplex_volumes(x, conn)@content))
+        expected[dim-1] = rate
+        errors['strain_rate'] = np.max(abs(strain_rate-expected))
+        if not surface_process:
+            markers = checkpoint_arrays(folder/f'column.save.{frame:06d}', marker_fields)
+            for field in marker_fields[:2]:
+                assert np.array_equal(markers[field], initial_markers[field]), ('Material-motion marker', field, frame)
+            errors['marker_eta'] = np.max(abs(markers['markerset.eta']-initial_markers['markerset.eta']))
+        for field, error in errors.items():
+            assert np.isfinite(error), (field, error)
+            worst[field] = max(worst[field], float(error))
+        p_prev = p
+    assert max(worst['strain'], worst['strain_rate'], worst['content']) < 1e-13, (
+        'Material expansion diluted the accepted strain or Biot content', worst)
+    assert max(worst['stress_pa'], worst['pressure_pa']) < 1e-6, worst
+    assert worst.get('marker_eta', 0.) == 0., ('Material-motion marker', worst)
+    return dict(case=folder.name, dimension=dim, surface_process=surface_process, errors=worst)
+
+
+def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, replay=False):
+    """Check stress through erosion and deposition on a sloping surface."""
+    cfg = moving_surface_configuration(method, 0)
+    cfg['sim']['max_steps'] = '1'
+    cfg['mesh']['quality_check_step_interval'] = '1' if mesh_check else '2'
+    cfg['control']['surface_diffusivity'] = '.03'
+    eta = 1e5
+    if viscous:
+        cfg['ic']['pore_pressure_value'] = '50000'
+        cfg['mat'].update(rheology_type='viscous', min_viscosity=str(eta), max_viscosity=str(eta))
+    if not replay:
+        seed = run_model(exe, folder, cfg, 'seed')
+        assert seed.ndims == dim
+
+        def incline(x):
+            x[:, -1] += .05*x[:, 0]*(x[:, -1]+1)
+            return x
+
+        edit_checkpoint(folder/'seed.save.000000', replace={'coordinate': incline})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    pending = 'pending pore pressure increment'
+    checkpoint_fields = ('stressyy',) if dim == 2 else ()
+    if viscous:
+        checkpoint_fields += (pending,)
+    data = []
+    for name, option in (('material', '0'), ('sediment', '1')):
+        cfg['control']['surface_process_option'] = option
+        model = Dynearthsol(str(folder/name)) if replay else run_model(exe, folder, cfg, name)
+        assert model.ndims == dim
+        assert [row['steps'] for row in scan_frames(model.modelname)] == [0, 1]
+        fields = ('coordinate', 'connectivity', 'stress')
+        if viscous:
+            fields += ('strain', 'strain-rate', 'pore pressure')
+        state = {field: model.read_field(1, field) for field in fields}
+        state.update(checkpoint_arrays(folder/f'{name}.chkpt.000001', checkpoint_fields))
+        nelem = len(state['connectivity'])
+        assert state['stress'].shape == (nelem, dim*(dim+1)//2)
+        if dim == 2:
+            assert state['stressyy'].shape == (nelem,)
+        assert all(np.isfinite(value).all() for value in state.values())
+        data.append(state)
+    material, sediment = data
+    cells = material['connectivity']
+    np.testing.assert_array_equal(sediment['connectivity'], cells)
+    ratio = simplex_volumes(sediment['coordinate'], cells)/simplex_volumes(material['coordinate'], cells)
+    eroded, deposited = ratio < 1-1e-6, ratio > 1+1e-6
+    assert eroded.any() and deposited.any()
+    if viscous:
+        p, dp = material['pore pressure'], material[pending]
+        np.testing.assert_array_equal(sediment['pore pressure'], p)
+        np.testing.assert_array_equal(sediment[pending], dp)
+        p_mech = p+dp if method == 'pt' else p
+        assert np.min(p_mech) > 1e4 and np.max(np.abs(dp)) > 1
+        pore_load = ALPHA*p_mech[cells].mean(axis=1)
+        errors = {}
+        for label, state in zip(('material', 'sediment'), data):
+            edot = state['strain-rate']
+            # Axis-normal deviatoric rates subtract one third of the 3D trace.
+            # The out-of-plane strain rate is zero in 2D plane strain.
+            mean_rate = edot[:, :dim].sum(axis=1)/3
+            bulk_stress = BULK*state['strain'][:, :dim].sum(axis=1)-pore_load
+            expected = 2*eta*edot
+            expected[:, :dim] += (bulk_stress-2*eta*mean_rate)[:, None]
+            errors[f'{label}_pa'] = float(np.max(np.abs(state['stress']-expected)))
+            if dim == 2:
+                expected_yy = bulk_stress-2*eta*mean_rate
+                errors[f'{label}_yy_pa'] = float(np.max(np.abs(state['stressyy']-expected_yy)))
+        assert max(errors.values()) < 1e-6, ('Viscous sediment constitutive stress', errors)
+        return dict(case=folder.name, dimension=dim, sediment_mesh_check=mesh_check, viscous=True, errors=errors)
+
+    assert np.all(np.abs(material['stressyy'][deposited]) > 1e3)
+    retained = 1/np.maximum(1, ratio)
+    trace = material['stress'][:, :dim].sum(axis=1)
+    errors = dict(in_plane_pa=float(np.max(np.abs(sediment['stress'][:, :dim].sum(axis=1)-trace*retained))),
+                  out_of_plane_pa=float(np.max(np.abs(sediment['stressyy']-material['stressyy']*retained))))
+    assert max(errors.values()) < 1e-6, ('Sediment stress dilution', errors)
+    return dict(case=folder.name, dimension=dim, sediment_mesh_check=mesh_check, errors=errors)
+
+
+def sediment_porosity(exe, folder, method, dim, replay=False, hydraulic=True):
+    """Track pore volume through sediment marker addition and storage when flow is on."""
+    cfg = moving_surface_configuration(method, 0)
+    dt, deposited_phi = .001, .55
+    cfg['sim']['max_steps'] = '3'
+    cfg['mesh'].update(resolution='.5', largest_size='.5', smallest_size='.5')
+    cfg['control'].update(fixed_dt=repr(dt), gravity='10', surface_diffusivity='8',
+                          is_quasi_static=str(method == 'pt').lower(),
+                          has_hydraulic_diffusion=str(hydraulic).lower(),
+                          has_poroelastic_pressure_feedback='false')
+    cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='.5')
+    cfg['mat'].update(num_materials='2', mattype_sediment='1', porosity=f'[{PHI}, {deposited_phi}]')
+    cfg['markers'] = {'markers_per_element': '1024'}
+    if hydraulic:
+        cfg['bc'].update(hbc_z1='3', hbc_val_z1='-.001')
+    if not replay:
+        run_model(exe, folder, cfg, 'seed')
+
+        def incline(x):
+            x[:, -1] += .15*x[:, 0]*(x[:, -1]+1)
+            return x
+
+        edit_checkpoint(folder/'seed.save.000000', replace={'coordinate': incline})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    cfg['control']['surface_process_option'] = '1'
+    model = Dynearthsol(str(folder/'sediment')) if replay else run_model(exe, folder, cfg, 'sediment')
+    assert model.ndims == dim
+    assert [row['steps'] for row in scan_frames(model.modelname)] == [0, 1, 2, 3]
+
+    x = model.read_field(0, 'coordinate')
+    conn = model.read_field(0, 'connectivity')
+    phi = model.read_field(0, 'porosity')
+    np.testing.assert_array_equal(phi, PHI)
+    if hydraulic:
+        p = model.read_field(0, 'pore pressure')
+        assert np.ptp(p) > 1000
+        lag = ALPHA**2/mean_stress_modulus(dim, BULK, SHEAR)
+    expected_phi = phi.copy()
+    sediment_counts = []
+    worst_phi = worst_storage = 0.
+    for frame in range(4):
+        markers = checkpoint_arrays(folder/f'sediment.save.{frame:06d}',
+                                    ('markerset.elem', 'markerset.mattype'))
+        elem, material = (markers['markerset.'+name] for name in ('elem', 'mattype'))
+        assert len(elem) == len(material) and np.all((elem >= 0) & (elem < len(conn)))
+        assert np.all((material == 0) | (material == 1))
+        count = np.bincount(elem, minlength=len(conn))
+        added = np.bincount(elem[material == 1], minlength=len(conn))
+        sediment_counts.append(int(added.sum()))
+        if frame:
+            np.testing.assert_array_equal(model.read_field(frame, 'connectivity'), conn)
+            v = model.read_field(frame, 'velocity')
+            new_x = model.read_field(frame, 'coordinate')
+            before = simplex_volumes(x + dt*v, conn)
+            after = simplex_volumes(new_x, conn)
+            change = after - before
+            assert change.min() < -1e-5 and change.max() > 1e-5
+            expected_phi += (deposited_phi-expected_phi)*np.maximum(change, 0)/after
+            observed = model.read_field(frame, 'porosity')
+            worst_phi = max(worst_phi, float(np.max(abs(observed-expected_phi))))
+
+            if hydraulic:
+                new_p = model.read_field(frame, 'pore pressure')
+                expected_storage = (simplex_volumes(x, conn)*(storage+lag)) @ (new_p-p)[conn].mean(axis=1)
+                balance = model.read_field(frame, 'fluid balance')
+                assert balance[3] > 1e-7
+                worst_storage = max(worst_storage, abs(balance[0]-expected_storage))
+                p = new_p
+            x = new_x
+        if hydraulic:
+            phi0 = PHI + (deposited_phi-PHI)*added/count
+            storage = phi0/FLUID
+    assert sediment_counts[0] == sediment_counts[1] == 0 and sediment_counts[2] > 0, sediment_counts
+    assert worst_storage < 1e-13, ('Sediment Biot storage', worst_storage)
+    assert worst_phi < 1e-13, ('Sediment pore volume', worst_phi)
+    return dict(case=folder.name, dimension=dim, sediment_markers=sediment_counts,
+                max_porosity_error=worst_phi, max_storage_error=worst_storage)
+
+
+def pt_mixed_stress_content(exe, folder, dim, mixed, replay=False):
+    """Check the local fixed-stress update after a pulse in a sealed box."""
+    cfg = configuration('pt', 0, elastic=True)
+    cfg['sim']['max_steps'] = '4'
+    cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
+    cfg['control']['is_using_mixed_stress'] = str(mixed).lower()
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0', stress_bc='0')
+    cfg['ic'].update(mattype_option='1', layer_mattypes='[0, 1]', mattype_layer_depths='[0.5]')
+    bulk = np.array([BULK/2, 3*BULK])
+    cfg['mat'].update(num_materials='2', bulk_modulus=json.dumps(bulk.tolist()))
+    cfg['markers'] = {'markers_per_element': '128'}
+    cfg['fluid_source'] = dict(num_points='1', point_x='[0.37]', point_y='[0.42]', point_z='[-0.41]',
+                               point_rate='[0.005]', point_end_time_in_yr=f'[{DT/water.YEAR2SEC}]')
+    model = Dynearthsol(str(folder/'column')) if replay else run_model(exe, folder, cfg, 'column')
+    assert model.ndims == dim and model.frames == list(range(5))
+    x, cells = (model.read_field(1, field) for field in ('coordinate', 'connectivity'))
+    assert len(x) == 2**dim
+    volume = simplex_volumes(x, cells)
+    markers = checkpoint_arrays(folder/'column.save.000001', ('markerset.elem', 'markerset.mattype'))
+    element, material = (markers['markerset.'+name] for name in ('elem', 'mattype'))
+    counts = np.bincount(element, minlength=len(cells))
+    compliance = np.bincount(element, weights=1/bulk[material], minlength=len(cells))/counts
+    lag = ALPHA**2/(1/compliance + (SHEAR/3 if dim == 2 else 0))
+    assert np.ptp(lag) > .1*lag.mean()
+    storage_mass = lumped_volumes(x, cells, STORAGE*volume)
+    lag_mass = lumped_volumes(x, cells, lag*volume)
+    p0 = model.read_field(1, 'pore pressure')
+    pending = 'pending pore pressure increment'
+    dp0 = checkpoint_arrays(folder/'column.chkpt.000001', (pending,))[pending]
+    assert np.ptp(dp0) > 1.
+    p, dp = p0, dp0
+    max_pressure = max_content = 0.
+    for frame in model.frames[2:]:
+        np.testing.assert_array_equal(model.read_field(frame, 'coordinate'), x)
+        np.testing.assert_array_equal(model.read_field(frame, 'connectivity'), cells)
+        np.testing.assert_array_equal(model.read_field(frame, 'strain'), 0.)
+        np.testing.assert_array_equal(model.read_field(frame, 'velocity'), 0.)
+        np.testing.assert_allclose(model.read_field(frame, 'fluid balance')[2:4], 0., rtol=0, atol=1e-18)
+        new_p = model.read_field(frame, 'pore pressure')
+        change = new_p - p
+        p = new_p
+        expected = -lumped_volumes(x, cells, volume*lag*dp[cells].mean(axis=1))/(storage_mass+lag_mass)
+        dp = checkpoint_arrays(folder/f'column.chkpt.{frame:06d}', (pending,))[pending]
+        max_pressure = max(max_pressure, float(np.max(abs(change-expected))), float(np.max(abs(dp+expected))))
+        max_content = max(max_content, abs(float(storage_mass @ (p-p0)-lag_mass @ (dp-dp0))))
+    assert max_pressure < 1e-8 and max_content < 1e-14, ('Mixed-stress Biot update', max_pressure, max_content)
+    return dict(case=folder.name, dimension=dim, mixed_stress=mixed,
+                max_pressure_error_pa=max_pressure, max_content_error=max_content)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('executable', type=Path); parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3), default=2)
+    parser.add_argument('--replay', action='store_true', help='Verify all hashes and reconstruct references without running DES')
+    args = parser.parse_args()
+    exe, output = args.executable.resolve(), args.output.resolve()
+    if args.replay:
+        report = json.loads((output/'summary.json').read_text())
+        assert report['passed']
+        for name, sha in report['artifacts_sha256'].items():
+            assert digest(output/name) == sha, name
+        for index, previous in enumerate(report['cases']):
+            name = previous['case']; folder = output/name
+            dim = previous['dimension']
+            if 'mixed_stress' in previous:
+                current = pt_mixed_stress_content(exe, folder, dim, previous['mixed_stress'], replay=True)
+            elif 'sediment_markers' in previous:
+                current = sediment_porosity(exe, folder, name.split('-', 1)[0], dim, replay=True,
+                                            hydraulic='-dry-' not in name)
+            elif 'sediment_mesh_check' in previous:
+                method = name.split('-', 1)[0]
+                current = sediment_stress(exe, folder, method, previous['sediment_mesh_check'],
+                                          dim=dim, viscous=previous.get('viscous', False), replay=True)
+            elif 'surface_process' in previous:
+                method = name.split('-', 1)[0]
+                current = moving_surface(exe, folder, dim, method, previous['surface_process'], replay=True)
+            elif name == 'pt-rsf':
+                current = rsf_check(exe, folder, dim, replay=True)
+            else:
+                method = 'pt' if name.startswith('pt-') else 'explicit'
+                current = dict(case=name, **analyze(folder, method,
+                                                   open_boundary=name.endswith('-drained')))
+                if isinstance(previous['changed_step'], dict):
+                    resumed = Dynearthsol(str(folder/'changed/column'))
+                    current['changed_step'] = analyze(folder, method, (resumed, 20))
+                    same = Dynearthsol(str(folder/'restart/resumed'))
+                    current['exact_restart_payloads'] = compare_continuation(folder/'restart', str(folder/'column'), same)
+            assert current == previous, (name, current, previous)
+            report['cases'][index] = current
+        for name, sha in report['artifacts_sha256'].items():
+            assert digest(output/name) == sha, ('replay changed an artifact', name)
+        report['analyzer_sha256'] = digest(__file__)
+        write_json(output/'summary.json', report)
+        print('PASS: all hashes, content references and restart payloads replayed')
+        return
+    output.mkdir(parents=True, exist_ok=False)
+    report = dict(executable=str(exe), executable_sha256=digest(exe), runner_sha256=digest(__file__), cases=[])
+    cases = [('pt', 0, 'elastic', False, True), ('pt', 0, 'elasto-plastic', False, True),
+             ('pt', 10, 'elasto-plastic', False, True), ('pt', -10, 'elasto-plastic', False, True),
+             ('explicit', 10, 'elasto-plastic', False, True), ('pt', 10, 'elasto-plastic', True, True),
+             ('explicit', 10, 'elasto-plastic', True, True)]
+    plane_strains = (False, True) if args.ndims == 2 else (False,)
+    cases.extend(('pt', 0, rheology, False, plane_strain)
+                 for rheology in ('maxwell', 'viscous') for plane_strain in plane_strains)
+    for method, psi, rheology, flowing, plane_strain in cases:
+        elastic = rheology == 'elastic'
+        cfg = configuration(method, psi, elastic, flowing)
+        if rheology in ('maxwell', 'viscous'):
+            name = f'{method}-{rheology}' + ('-plane-strain' if plane_strain else '')
+            cfg['mat'].update(rheology_type=rheology, is_plane_strain=str(plane_strain).lower(),
+                              min_viscosity='1e5', max_viscosity='1e5')
+        else:
+            name = f'{method}-psi{psi}'+('-elastic' if elastic else '')+('-flow' if flowing else '')
+        folder = output/name; folder.mkdir()
+        model = run_model(exe, folder, cfg, 'column')
+        assert int(model.ndims) == args.ndims
+        item = dict(case=name, **analyze(folder, method))
+        if method == 'pt' and psi == 10 and not flowing:
+            same = folder/'restart'; same.mkdir()
+            item['exact_restart_payloads'] = exact_continuation(exe, same, cfg, folder/'column')
+            changed = folder/'changed'; changed.mkdir()
+            switched = copy.deepcopy(cfg)
+            switched['control']['fixed_dt'] = '.02'
+            switched['sim'].update(is_restarting='true', restarting_from_modelname=str(folder/'column'),
+                                    restarting_from_frame='20', max_steps='60')
+            resumed = run_model(exe, changed, switched, 'column')
+            item['changed_step'] = analyze(folder, method, (resumed, 20))
+        report['cases'].append(item)
+        write_json(output/'summary.json', report)
+        print(json.dumps(item), flush=True)
+    rsf = output/'pt-rsf'; rsf.mkdir()
+    report['cases'].append(rsf_check(exe, rsf, args.ndims))
+    print(json.dumps(report['cases'][-1]), flush=True)
+    for mixed in (False, True):
+        folder = output/f'pt-mixed-stress-content-{int(mixed)}'
+        report['cases'].append(pt_mixed_stress_content(exe, folder, args.ndims, mixed))
+        print(json.dumps(report['cases'][-1]), flush=True)
+    for method in ('pt', 'explicit'):
+        drained = output/f'{method}-drained'; drained.mkdir()
+        cfg = configuration(method, 10, flowing=True)
+        cfg['bc']['hbc_z1'] = '2'
+        run_model(exe, drained, cfg, 'column')
+        report['cases'].append(dict(case=drained.name, **analyze(drained, method, open_boundary=True)))
+        print(json.dumps(report['cases'][-1]), flush=True)
+        for surface_process in (0, 1):
+            folder = output/f'{method}-moving-surface-{surface_process}'
+            report['cases'].append(moving_surface(exe, folder, args.ndims, method, surface_process))
+            print(json.dumps(report['cases'][-1]), flush=True)
+        for viscous in ((False, True) if args.ndims == 2 else (True,)):
+            for mesh_check in (False, True):
+                rheology = '-viscous' if viscous else ''
+                folder = output/f'{method}{rheology}-sediment-{int(mesh_check)}'
+                report['cases'].append(sediment_stress(exe, folder, method, mesh_check,
+                                                        dim=args.ndims, viscous=viscous))
+                print(json.dumps(report['cases'][-1]), flush=True)
+        folder = output/f'{method}-sediment-porosity'
+        report['cases'].append(sediment_porosity(exe, folder, method, args.ndims))
+        print(json.dumps(report['cases'][-1]), flush=True)
+    folder = output/'explicit-dry-sediment-porosity'
+    report['cases'].append(sediment_porosity(exe, folder, 'explicit', args.ndims, hydraulic=False))
+    print(json.dumps(report['cases'][-1]), flush=True)
+    assert digest(exe) == report['executable_sha256']
+    report['artifacts_sha256'] = file_hashes((p for p in output.rglob('*') if p.name != 'summary.json'), output)
+    report['passed'] = True
+    write_json(output/'summary.json', report)
+
+
+if __name__ == '__main__':
+    main()

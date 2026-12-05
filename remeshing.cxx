@@ -19,6 +19,8 @@
 #include "brc-interpolation.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
+#include "hydraulics.hpp"
+#include "point_sources.hpp"
 #include "matprops.hpp"
 #include "mesh.hpp"
 #include "mmg_utils.hpp"
@@ -1558,19 +1560,14 @@ void rule_side_strip(const Param &param, const Variables &var, const conn_t &con
             continue;
         }
 
-        // Find the most abundant marker mattype in this element
-        int_vec &a = (*var.elemmarkers)[e];
-        int mattype = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
+        const int mattype = dominant_material((*var.elemmarkers)[e]);
 
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const int npatch = var.support.size(conn[i]);
             const int* patch = var.support.patch(conn[i]);
             bool is_iface = false;
             for (int j = 0; j < npatch; ++j) {
-                int e_sup = patch[j];
-                int_vec &b = (*var.elemmarkers)[e_sup];
-                int mat_sup = std::distance(b.begin(), std::max_element(b.begin(), b.end()));
-                if (mat_sup != mattype) {
+                if (dominant_material((*var.elemmarkers)[patch[j]]) != mattype) {
                     is_iface = true;  // mark as interface node
                     break;
                 }
@@ -1614,17 +1611,13 @@ std::vector<int> build_interface_req_edges(const Variables &var, const conn_t &c
         if ((*var.bcflag)[n] & inflow_side_bits) band_node[n] = 1;
     free_wall_band(nnode, nelem, connectivity, 1, band_node, band_elem);
 
-    auto dominant = [&](int e) -> int {
-        const int_vec &a = (*var.elemmarkers)[e];
-        return (int)std::distance(a.begin(), std::max_element(a.begin(), a.end()));
-    };
     // An interior edge is shared by exactly two triangles; emit it once, on the second share,
     // when the two dominant mattypes differ.
     std::map<std::pair<int,int>, int> first_mat;      // edge -> dominant mattype of its first elem
     std::vector<int> out;
     for (int e = 0; e < nelem; ++e) {
         if (!band_elem[e]) continue;
-        const int mt = dominant(e);
+        const int mt = dominant_material((*var.elemmarkers)[e]);
         ConstConnAccessor el = connectivity[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             for (int j = i + 1; j < NODES_PER_ELEM; ++j) {
@@ -4746,28 +4739,33 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #endif
 
     PROFILE_RANGE(__FUNCTION__);
+    // Where the sources sit in the material, to place them again on the new mesh.
+    const SourcePositions sources = source_positions(var);
+
+    ContentRemap fluid_remap(param,var);
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
+    SideInflowState side_inflow;
     // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
     // wall neither receives (side_inflow_state) nor has an inflow vbc; LATE-DETECT a wall with no
     // profile once it receives, whatever its vbc (a time-varying vbc, or a vbc or remeshing_option
     // changed at restart).
     if (param.mesh.remeshing_option == 13) {
         const double t_now = var.time / YEAR2SEC;
-        SideInflowState pre = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
+        side_inflow = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
         uint late = 0;
         for (int t = 0; t < NSIDEWALL; ++t) {
             // Use prescribed inflow even if the accepted velocity is stationary.
             const bool inflow_bc = side_wall_vbc_is_inflow(param.bc, t, t_now);
             SideProfile &prof = var.side_profile[t];
-            if (!pre.in[t] && !inflow_bc && !prof.empty()) {
+            if (!side_inflow.in[t] && !inflow_bc && !prof.empty()) {
                 prof.clear_column();
                 std::cout << "  Erased the side profile at " << SIDEWALL_NAME[t]
                           << " (no longer receiving material).\n";
             }
-            if (pre.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
+            if (side_inflow.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
         }
         if (late)
             detect_side_profile(param, var, late);
@@ -4842,10 +4840,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             spr_elem_to_node(param, var, rs.stress_n.get(), rs.stressyy_n.get());
     }
 
-    // The old mesh's SideInflowState (option 13), read after the meshing by
-    // relocate_wall_division_nodes, correct_inflow_band_marker_mattype and restore_side_fields.
-    SideInflowState side_inflow;
-
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
     // recreated (remap_markers, reallocate_variables). reallocate_variables rebuilds it once they
@@ -4864,11 +4858,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
-
-        // while var.bcflag still describes the old mesh
-        if (param.mesh.remeshing_option == 13)
-            side_inflow = side_inflow_state(param, var.time / YEAR2SEC, old_nnode, old.coord,
-                                            *var.bcflag);
 
 #ifdef THREED
         if (param.mesh.meshing_elem_shape == 0) {
@@ -4975,6 +4964,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // reset stray marker mattypes in the inflow band before they advect inland
         correct_inflow_band_marker_mattype(param, var, side_inflow.in);
+
+        #pragma acc wait
+        restore_side_fields(param, var, side_inflow, rs.node_outside);
+        var.volume->resize(var.nelem);
+        compute_volume(*var.coord, *var.connectivity, *var.volume);
+        fluid_remap.transfer(param, var, old.coord, old.connectivity);
   
         // old is destroyed before exiting this block
     }
@@ -5007,13 +5002,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     {
         SurfaceTopo topo_new;
         topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
-        if (spr_stress)
-            spr_node_to_elem(param, var, topo_new, rs, var.stress, var.stressyy);
         restore_stress_from_ref(param, var, topo_new, rs, var.stress, var.stressyy);
     }
-
-    // before the plstrain_remesh snapshot below (see restore_side_fields)
-    restore_side_fields(param, var, side_inflow, rs.node_outside);
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
@@ -5021,7 +5011,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
     renew(var.plstrain_remesh, *var.plstrain);
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    validate_hydraulic_boundaries(param, var);
+    place_sources(param, var, &sources);
 
     double_vec surface_area(var.surfinfo.etop);
 
@@ -5051,14 +5042,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     for (int e=0; e<var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
 
-    // Refresh dt on the NEW mesh unconditionally. dt is otherwise only recomputed every
-    // slow_updates_interval (10) steps in the main loop, so a remesh that refines the mesh
-    // (smaller minl -> smaller stable dt) would run up to 10 steps on the stale, too-large
-    // dt -- enough for an explicit CFL runaway to invert elements (then the step-10
-    // compute_dt hits negative volumes and dies with "dt <= 0"). compute_mass below
-    // consumes var.dt, so the refresh must come first.
+    // The new mesh supplies the geometric and material timestep bounds
+    // before mass assembly uses its velocity scale.
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    fluid_remap.restore(param, var, *var.ntmp);
 
 
     #pragma acc wait
