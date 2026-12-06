@@ -42,12 +42,12 @@ private:
     hsize_t group_length(Group group, std::size_t size, const char *name) const;
     static std::string group_path(Group group, hsize_t len);
     std::string dataset_path(Group group, hsize_t len, const std::string& name) const;
+    std::string root_name(const char *name) const;
 
     template <typename T>
     void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);
     template <typename T, int N>
-    void write_dataset(const Array2D<T,N>& A, const char *name, hsize_t len, Group group,
-                       int dest_N = -1);
+    void write_dataset(const Array2D<T,N>& A, const char *name, hsize_t len, Group group);
     void write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *name, hsize_t len,
                             Group group);
 
@@ -116,7 +116,7 @@ public:
 
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& src_space_id, hid_t& dtype_id);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len);
-    void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N, int dest_N = -1);
+    void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N);
 
     void add_soft_link(const std::string& assemblyNodePath, const std::string& linkName,
                         const std::string& targetAbsPath);

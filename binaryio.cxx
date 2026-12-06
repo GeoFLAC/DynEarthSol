@@ -439,6 +439,13 @@ hsize_t HDF5Output::group_length(Group group, std::size_t size, const char *name
     return n;
 }
 
+// The root name of an array of the current block, which the restart and the Python readers use.
+std::string HDF5Output::root_name(const char *name) const
+{
+    if (std::string(name) != "Points") return name;
+    return kind == "grid" ? "coordinate" : block_base + ".coord";
+}
+
 HDF5Output::CheckpointScope::CheckpointScope(HDF5Output &o) : out(o)
 {
     if (H5Lexists(out.file_id, "/Checkpoint", H5P_DEFAULT) <= 0)
@@ -530,8 +537,7 @@ void HDF5Output::write_column_alias(const char *src, int ncols, int column, cons
 
 // 2D array
 template<typename T, int N>
-void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group,
-                               int dest_N)
+void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group)
 {
     std::string full_name = dataset_path(group, len, name);
 
@@ -558,16 +564,7 @@ void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t
 
     H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 
-    std::string vis_name = name;
-    if (std::string(name) == "Points") {
-        if (kind == "grid") {
-            vis_name = "coordinate";
-        } else {
-            vis_name = block_base + ".coord";
-        }
-    }
-
-    create_virtual_dataset(full_name, vis_name, space_id, dtype_id, len, N, dest_N);
+    create_virtual_dataset(full_name, root_name(name), space_id, dtype_id, len, N);
 
     H5Dclose(dset_id);
     H5Pclose(dcpl_id);
@@ -584,21 +581,21 @@ void HDF5Output::write_dataset<uint>(const std::vector<uint>& A, const char *nam
 template
 void HDF5Output::write_dataset<unsigned char>(const std::vector<unsigned char>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_dataset<double,NDIMS>(const Array2D<double,NDIMS>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<double,NDIMS>(const Array2D<double,NDIMS>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_dataset<double,NSTR>(const Array2D<double,NSTR>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<double,NSTR>(const Array2D<double,NSTR>& A, const char *name, hsize_t, Group);
 #ifdef THREED // when 2d, NSTR == NODES_PER_ELEM == 3
 template
-void HDF5Output::write_dataset<double,NODES_PER_ELEM>(const Array2D<double,NODES_PER_ELEM>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<double,NODES_PER_ELEM>(const Array2D<double,NODES_PER_ELEM>& A, const char *name, hsize_t, Group);
 #endif
 template
-void HDF5Output::write_dataset<double,1>(const Array2D<double,1>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<double,1>(const Array2D<double,1>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_dataset<int,NODES_PER_ELEM>(const Array2D<int,NODES_PER_ELEM>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<int,NODES_PER_ELEM>(const Array2D<int,NODES_PER_ELEM>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_dataset<int,NDIMS>(const Array2D<int,NDIMS>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<int,NDIMS>(const Array2D<int,NDIMS>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_dataset<int,1>(const Array2D<int,1>& A, const char *name, hsize_t, Group, int);
+void HDF5Output::write_dataset<int,1>(const Array2D<int,1>& A, const char *name, hsize_t, Group);
 
 void HDF5Output::write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *name, hsize_t len,
                                     Group group)
@@ -606,17 +603,46 @@ void HDF5Output::write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *
 #ifdef THREED
     write_dataset(A, name, len, group);
 #else
-    // Store as 3-component in PointData for ParaView glyph arrows,
-    // but keep the root virtual dataset at NDIMS components so legacy
-    // readers (Dynearthsol.py / 2vtk.py) continue to read the correct shape.
-    Array2D<double, 3> A3d(len);
-    #pragma omp parallel for default(none) shared(len, A3d, A)
-    for (hsize_t i=0; i<len; ++i) {
-        A3d[i][0] = A[i][0];
-        A3d[i][1] = A[i][1];
-        A3d[i][2] = 0.0;
+    // ParaView draws only 3-component vectors: the block's array is a 3-column virtual dataset of
+    // the readers' 2-column root array; the unmapped third column reads 0 and takes no space.
+    const std::string full_name = dataset_path(group, len, name);
+    const std::string root = root_name(name);
+
+    hsize_t dims[2] = {len, NDIMS};
+    hid_t space_id = H5Screate_simple(2, dims, nullptr);
+    hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
+    if (len > 0) {   // an empty dataset cannot be chunked
+        hsize_t chunk_dims[2] = {len < 128 ? len : 128, NDIMS};
+        H5Pset_chunk(dcpl_id, 2, chunk_dims);
+        H5Pset_shuffle(dcpl_id);
+        H5Pset_deflate(dcpl_id, compression_level);
     }
-    write_dataset(A3d, name, len, group, NDIMS);
+    hid_t dset_id = H5Dcreate2(file_id, root.c_str(), H5T_NATIVE_DOUBLE, space_id,
+                               H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
+    if (dset_id < 0) die_error(EXIT_IO_RW, "H5Dcreate2 failed for '", root, "'");
+    std::vector<double> buffer;
+    A.pack_to(buffer, len);
+    if (H5Dwrite(dset_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data()) < 0)
+        die_error(EXIT_IO_RW, "H5Dwrite failed for '", root, "'");
+    H5Dclose(dset_id);
+    H5Pclose(dcpl_id);
+
+    hsize_t vds_dims[2] = {len, VTK_VECTOR_SIZE};
+    hid_t vds_space = H5Screate_simple(2, vds_dims, nullptr);
+    hsize_t start[2] = {0, 0};
+    H5Sselect_hyperslab(vds_space, H5S_SELECT_SET, start, nullptr, dims, nullptr);
+    hid_t vds_dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    const double zero = 0;
+    H5Pset_fill_value(vds_dcpl, H5T_NATIVE_DOUBLE, &zero);
+    if (H5Pset_virtual(vds_dcpl, vds_space, ".", ("/" + root).c_str(), space_id) < 0)
+        die_error(EXIT_IO_RW, "H5Pset_virtual failed for '", full_name, "' on '", root, "'");
+    hid_t vds_id = H5Dcreate2(file_id, full_name.c_str(), H5T_NATIVE_DOUBLE, vds_space,
+                              H5P_DEFAULT, vds_dcpl, H5P_DEFAULT);
+    if (vds_id < 0) die_error(EXIT_IO_RW, "H5Dcreate2 failed for virtual dataset '", full_name, "'");
+    H5Dclose(vds_id);
+    H5Pclose(vds_dcpl);
+    H5Sclose(vds_space);
+    H5Sclose(space_id);
 #endif
 }
 
@@ -657,33 +683,13 @@ void HDF5Output::create_virtual_dataset(const std::string& src_name, const std::
 }
 
 // 2D array
-void HDF5Output::create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N, int dest_N)
+void HDF5Output::create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N)
 {
-    if (dest_N == -1) dest_N = N;
-
-    hsize_t vds_dims[2] = { len, static_cast<hsize_t>(dest_N) };
+    hsize_t vds_dims[2] = { len, static_cast<hsize_t>(N) };
     hid_t vds_space_id = H5Screate_simple(2, vds_dims, nullptr);
 
     hid_t vds_dcpl = H5Pcreate(H5P_DATASET_CREATE);
     hid_t src_space_id = H5Scopy(space_id);
-
-    // If source and dest dimensions differ (e.g. 3D source -> 2D virtual), select hyperslab
-    if (N != dest_N) {
-        hsize_t start[2] = {0, 0};
-        hsize_t count[2] = {len, static_cast<hsize_t>(dest_N)};
-
-        // Select first dest_N columns from source
-        herr_t status = H5Sselect_hyperslab(src_space_id, H5S_SELECT_SET, start, nullptr, count, nullptr);
-        if (status < 0) {
-           std::cerr << "Error selecting source hyperslab for VDS " << dest_name << "\n";
-        }
-
-        // Select all of virtual dataset (which is dest_N wide)
-        status = H5Sselect_hyperslab(vds_space_id, H5S_SELECT_SET, start, nullptr, count, nullptr);
-        if (status < 0) {
-           std::cerr << "Error selecting virtual hyperslab for VDS " << dest_name << "\n";
-        }
-    }
 
     herr_t status = H5Pset_virtual(vds_dcpl, vds_space_id, ".", src_name.c_str(), src_space_id);
     if (status < 0) {

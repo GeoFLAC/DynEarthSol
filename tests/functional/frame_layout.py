@@ -10,6 +10,9 @@ HDF5 virtual datasets of a column of coord0 or of a tensor, which hold no data o
 2. 2vtk.py -u adds them so to the frames of a run without derived fields.
 3. 2vtk.py -u -o leaves DES's virtual datasets and their source arrays as they were.
 4. 2vtk.py writes them into a .vtu.
+In 2D the 3-component points and vectors are virtual datasets of the 2 columns at the root,
+as ParaView draws only a 3-component array as vectors: in DES's frames (1) and after
+2vtk.py -u -o (3).
 5. An array goes into PointData or CellData by what it is, not by its length. A 2 km x 1 km
    box at 0.5 km resolution has as many nodes as elements (8); at 1 km every node is on the
    boundary, so the boundary segments are as many as the nodes (6); at 0.4 km neither holds
@@ -106,6 +109,28 @@ def check_aliases(path, label):
         return averaged > 0
 
 
+def check_vectors(path, label):
+    """2D: the 3-component points and vectors are virtual datasets of their root arrays, which
+    hold the 2 columns; their third column is unmapped and reads 0."""
+    with h5py.File(path, 'r') as f:
+        if f['VTKHDF/grid/PointData/coord0'].shape[1] != 2:
+            return
+        pairs = [('VTKHDF/grid/Points', 'coordinate')]
+        if 'VTKHDF/markerset/Points' in f:
+            pairs.append(('VTKHDF/markerset/Points', 'markerset.coord'))
+        pairs += [('VTKHDF/grid/PointData/' + n, n)
+                  for n in ('velocity', 'velocity averaged', 'displacement', 'force', 'PT residual force')
+                  if 'VTKHDF/grid/PointData/' + n in f]
+        for vector, root in pairs:
+            v, r = f[vector], f[root]
+            if not v.is_virtual or r.is_virtual or v.shape != (r.shape[0], 3) or r.shape[1] != 2:
+                sys.exit(f'FAIL {label}: {path}: {vector} is not a 3-column virtual dataset '
+                         f'of the stored 2-column {root}')
+            a = v[()]
+            if not (np.array_equal(a[:, :2], r[()]) and not a[:, 2].any()):
+                sys.exit(f'FAIL {label}: {path}: {vector} is not {root} with a zero column')
+
+
 def update(frames, output, name, options):
     """Run 2vtk.py with options on copies of the frames, in their own directory."""
     work = output / name
@@ -137,6 +162,8 @@ def main():
     derived = run(executable, config, output, 'derived', args.timeout, has_derived_fields='yes',
                   derived_fields='[initial-position, invariants, tensor-components]')
     kinds = [check_aliases(path, 'DES') for path in derived]
+    for path in derived:
+        check_vectors(path, 'DES')
     if not (any(kinds) and not all(kinds)):
         sys.exit(f'FAIL: the run must hold frames with and without averaged tensors: {kinds}')
 
@@ -151,6 +178,7 @@ def main():
     for before in derived:
         after = work / Path(before).name
         check_aliases(after, '2vtk.py -u -o')
+        check_vectors(after, '2vtk.py -u -o')
         with h5py.File(before, 'r') as a, h5py.File(after, 'r') as b:
             for group, src, _ in set(column_fields(a).values()):
                 path = 'VTKHDF/grid/' + group + '/' + src
@@ -183,10 +211,11 @@ def main():
                          f'{sorted(tie[group] - apart[group])}, missing {sorted(apart[group] - tie[group])}')
     print(f'PASS: the column fields are virtual datasets of their columns in {len(derived)} '
           'DES frames; 2vtk.py -u adds them so, -u -o keeps them, and the .vtu holds them; '
-          f'where nnode == nelem ({tn}) and where nnode == nseg ({bn}), the '
-          f'{len(apart["PointData"])} nodal and {len(apart["CellData"])} element arrays are in '
-          'the groups of a mesh with neither; '
+          'in 2D the vectors are virtual datasets of their 2 columns; where nnode == nelem '
+          f'({tn}) and where nnode == nseg ({bn}), the {len(apart["PointData"])} nodal and '
+          f'{len(apart["CellData"])} element arrays are in the groups of a mesh with neither; '
           'the restart state is in /Checkpoint only, with its root names')
+
 
 if __name__ == '__main__':
     main()
