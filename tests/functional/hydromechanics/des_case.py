@@ -13,11 +13,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tests/functional'))
 from des_test_utils import (digest, lumped_volumes, read_config as _read_config,  # noqa: E402
-                            run_des, simplex_gradients, simplex_volumes, write_config)
+                            reset_boundaries, run_des, simplex_gradients, simplex_volumes, write_config)
 
 read_config = _read_config
 
-SIDES = ('x0', 'x1', 'y0', 'y1', 'z0', 'z1')
 # [mat] option of each poroelastic property, named as in the reference modules' constructors.
 MATERIAL_KEYS = dict(bulk='bulk_modulus', shear='shear_modulus', porosity='porosity', biot='biot_coeff',
                      fluid_bulk='fluid_bulk_modulus', grain_bulk='bulk_modulus_s',
@@ -92,12 +91,6 @@ def write_poly(path, points, edges, regions):
         stream.write(f'0\n{len(regions)}\n')
         for i, (x, z, attribute, area) in enumerate(regions):
             stream.write(f'{i} {x} {z} {attribute} {area}\n')
-
-
-def reset_boundaries(bc, **values):
-    for side in SIDES:
-        for name, value in values.items():
-            bc[f'{name}_{side}'] = value
 
 
 def source_revision(root=ROOT):

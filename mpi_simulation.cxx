@@ -234,14 +234,11 @@ void metadata(MpiState& state, Variables& var) {
     ARCHIVE(PT_skip_scale_update);
     ARCHIVE(PT_force_residual_valid);
     ARCHIVE(info_display_next_step);
-    // The velocity and stress BCs are param.bc.side, which every rank reads from the input.
+    // Every rank reads the mechanical and hydraulic BCs into param.bc.
     for (int i=0; i<nbdrytypes; ++i) {
         state.value(var.bnodes[i]);
         state.value(var.bfacets[i]);
     }
-    // init_var() sets the hydraulic BCs of the six walls only.
-    for (int i=0; i<nbdrytypes_hydro; ++i)
-        state.value(var.hbc_types[i]);
     for (int i=0; i<nbdrytypes*nbdrytypes; ++i) state.value(var.edge_slot[i]);
     ARCHIVE(bnormals);
     ARCHIVE(bcflag);
@@ -428,8 +425,6 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
         delete var.fluid_balance;
         var.fluid_balance = nullptr;
     }
-    for (int i=0; i<nbdrytypes_hydro; ++i)
-        var.hbc_types[i] = global.hbc_types[i];
     std::copy(global.edge_slot, global.edge_slot + nbdrytypes*nbdrytypes, var.edge_slot);
     // Copy each support in GLOBAL element order, including full stars of owned nodes.
     var.support.idx_data.assign(var.nnode+1, 0);

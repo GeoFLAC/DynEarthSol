@@ -22,7 +22,7 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 from des_case import (digest, material_properties, mean_stress_modulus,
                       read_config, reset_boundaries, run_model, write_json)
-from des_test_utils import (checkpoint_arrays, compare_continuation, fields,
+from des_test_utils import (SIDES, checkpoint_arrays, compare_continuation, fields,
                             lumped_volumes, mesh_measures, run_des, simplex_volumes)
 
 
@@ -41,7 +41,7 @@ def stress_coupling(executable, output, dim, method, rheology):
                      pore_pressure_option='2', pore_pressure_value='0')
     reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', stress_bc='0', hbc='2', hbc_val=repr(pressure))
     times = json.dumps([0., 2*dt/YEAR2SEC])
-    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+    for side in SIDES:
         cfg['bc'].update({f'num_hbc_period_{side}': '2', f'hbc_period_{side}_time_in_yr': times,
                           f'hbc_period_{side}_ratio': '[0,1]'})
     cfg['mat'].update(rheology_type=rheology, is_plane_strain=str(dim == 2),

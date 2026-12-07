@@ -301,6 +301,13 @@ const int side_frame[nbdrytypes_hydro][NDIMS] = {{-1, 2}, {1, 2}, {0, 0}, {0, 0}
 inline int frame_axis(int i, int d) { return std::abs(side_frame[i][d]) - 1; }
 inline double frame_sign(int i, int d) { return side_frame[i][d] < 0 ? -1. : 1.; }
 
+enum HydraulicBoundaryType {
+    hbc_no_flow = 0,
+    hbc_hold_initial_pressure = 1,
+    hbc_prescribed_pressure = 2,
+    hbc_outward_flux = 3
+};
+
 struct BC {
     double surface_temperature;
     double mantle_temperature;
@@ -381,14 +388,8 @@ struct BC {
     int stress_bc_z0;
     int stress_bc_z1;
 
-    // hydraulic boundary conditions
-    int hbc_x0;
-    int hbc_x1;
-    int hbc_y0;
-    int hbc_y1;
-    int hbc_z0;
-    int hbc_z1;
-
+    // Hydraulic boundary conditions in side_name order.
+    int hbc_type[nbdrytypes_hydro] = {};
     double hbc_val[nbdrytypes_hydro] = {};
     int num_hbc_period[nbdrytypes_hydro];
     double_vec hbc_period_time[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro]; // seconds
@@ -979,7 +980,6 @@ struct Variables {
 
     // the recorded column of each restored side wall, SIDEWALL_* order (SideProfile)
     SideProfile side_profile[NSIDEWALL];
-    int hbc_types[nbdrytypes_hydro];
 
     // Unit vector along the edge where two boundaries meet, NDIMS doubles per pair in
     // edge_vec. edge_slot[i*nbdrytypes + j] with i < j indexes it, and is -1 when that

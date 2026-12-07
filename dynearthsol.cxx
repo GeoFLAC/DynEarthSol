@@ -97,13 +97,6 @@ void init_var(const Param& param, Variables& var)
     var.vbc_vertical_ratio_x1[2] = param.bc.vbc_val_x1_ratio2;
     var.vbc_vertical_ratio_x1[3] = param.bc.vbc_val_x1_ratio3;
 
-    var.hbc_types[0] = param.bc.hbc_x0;
-    var.hbc_types[1] = param.bc.hbc_x1;
-    var.hbc_types[2] = param.bc.hbc_y0;
-    var.hbc_types[3] = param.bc.hbc_y1;
-    var.hbc_types[4] = param.bc.hbc_z0;
-    var.hbc_types[5] = param.bc.hbc_z1;
-
     // for regular mesh
     var.nx = std::round(param.mesh.xlength/param.mesh.resolution) + 1;
     var.nz = std::round(param.mesh.zlength/param.mesh.resolution) + 1;

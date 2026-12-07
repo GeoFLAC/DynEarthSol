@@ -708,12 +708,10 @@ static void declare_parameters(opt::Registry &cfg,
     const char *hydraulic_boundary_help = "Hydraulic boundary type. 0: no normal flow; "
          "1: hold the initial nodal pressure; 2: prescribed pressure; 3: prescribed Darcy flux. "
          "Types 2 and 3 use the face's value and period table. Y faces apply only in 3D.";
-    int *const hbc[6] = {&p.bc.hbc_x0, &p.bc.hbc_x1, &p.bc.hbc_y0,
-                         &p.bc.hbc_y1, &p.bc.hbc_z0, &p.bc.hbc_z1};
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
         const std::string side = side_name[i];
         cfg.add_options()
-            (("bc.hbc_" + side).c_str(), opt::value<int>(hbc[i])->default_value(0),
+            (("bc.hbc_" + side).c_str(), opt::value<int>(&p.bc.hbc_type[i])->default_value(hbc_no_flow),
              hydraulic_boundary_help)
             (("bc.hbc_val_" + side).c_str(), opt::value<double>(&p.bc.hbc_val[i])->default_value(0),
              "Face value at ratio 1: pressure in Pa for type 2 or outward Darcy flux in m/s for type 3.")
@@ -2553,12 +2551,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
                 die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
             if (p.ic.pore_pressure_option == 1 &&
-                !(p.bc.hbc_x0 == 2 && p.bc.hbc_x1 == 2 && p.mesh.xlength > 0))
+                (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
+                 p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))
                 die(EXIT_CONFIG_VALUE, "Linear initial pressure needs prescribed pressures on x0 and x1.");
         }
-        const int hbc[] = {p.bc.hbc_x0,p.bc.hbc_x1,p.bc.hbc_y0,p.bc.hbc_y1,p.bc.hbc_z0,p.bc.hbc_z1};
         for (int i = 0; i < nbdrytypes_hydro; ++i) {
-            if (hbc[i] < 0 || hbc[i] > 3)
+            if (p.bc.hbc_type[i] < hbc_no_flow || p.bc.hbc_type[i] > hbc_outward_flux)
                 die(EXIT_CONFIG_VALUE, "Hydraulic boundary types must be 0, 1, 2 or 3.");
             const std::string side = side_name[i];
             parse_period(vm, p.bc.num_hbc_period[i], "bc.num_hbc_period_" + side,

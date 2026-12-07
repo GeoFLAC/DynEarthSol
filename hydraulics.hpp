@@ -17,9 +17,7 @@ inline double pore_weighted(double phi, double alpha, double fluid, double solid
 #pragma acc routine seq
 inline double hydraulic_mean_stress_compliance(const MatProps &mat, int e)
 {
-    double bulk_comp = 1.0 / mat.bulkm(e);
-    if (NDIMS == 2) bulk_comp = 1.0 / (mat.bulkm(e) + mat.shearm(e) / 3.0);
-    return bulk_comp;
+    return NDIMS == 2 ? 1.0 / (mat.bulkm(e) + mat.shearm(e) / 3.0) : 1.0 / mat.bulkm(e);
 }
 
 #pragma acc routine seq
@@ -67,12 +65,6 @@ inline double hydraulic_fixed_stress_lag(const MatProps &mat, int e)
 {
     const double alpha = mat.alpha_biot(e);
     return alpha * alpha * hydraulic_mean_stress_compliance(mat, e);
-}
-
-#pragma acc routine seq
-inline double hydraulic_storage(const MatProps &mat, int e)
-{
-    return hydraulic_inverse_biot_modulus(mat, e) + hydraulic_fixed_stress_lag(mat, e);
 }
 
 // Advance pressure before stress in physical-inertia or coupled explicit steps.

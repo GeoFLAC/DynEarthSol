@@ -1957,7 +1957,6 @@ static void test_darcy_gravity_limit() {
     auto* old_mean=new double_vec(ne,0.0);
     auto* flags=new uint_vec(nn,0);
     m->var.hmass=mass; m->var.bcflag=flags; m->var.dt=1;
-    for(int i=0;i<nbdrytypes_hydro;++i) m->var.hbc_types[i]=0;
     auto& p=m->param.mat;
     p.nmat=1; p.rheol_type=MatProps::rh_elastic;
     p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
@@ -2006,7 +2005,7 @@ static void test_darcy_gravity_limit() {
         std::fill(mass->begin(),mass->end(),0);
         for(int e=0;e<ne;++e) {
             for(int i=0;i<NODES_PER_ELEM;++i)
-                (*mass)[m->connectivity[e][i]]+=hydraulic_storage(*m->var.mat,e)*m->volume[e]/NODES_PER_ELEM;
+                (*mass)[m->connectivity[e][i]]+=hydraulic_storage(m->param,*m->var.mat,e)*m->volume[e]/NODES_PER_ELEM;
             for(int s=0;s<NSTR;++s) m->stress[e][s]=(s<NDIMS ? mean_stress : 0);
         }
         for(double dt : {0.1,1.0}) {
@@ -2065,14 +2064,14 @@ static void test_darcy_gravity_limit() {
         fixed.transfer(m->param,m->var,m->coord,m->connectivity);
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
-        std::fill(flags->begin(),flags->end(),BOUNDZ1); m->var.hbc_types[iboundz1]=1;
+        std::fill(flags->begin(),flags->end(),BOUNDZ1); m->param.bc.hbc_type[iboundz1] = hbc_hold_initial_pressure;
         fixed.restore(m->param,m->var,*rate);
         for(int n=0;n<nn;++n)
             check("all-Dirichlet remap preserves held pressure",m->pressure[n],fixed_pressure);
 
         std::fill(flags->begin(),flags->end(),0);
         (*flags)[0] = BOUNDZ1;
-        m->var.hbc_types[iboundz1] = 2;
+        m->param.bc.hbc_type[iboundz1] = hbc_prescribed_pressure;
         m->param.bc.hbc_val[iboundz1] = 2e5;
         m->pressure.assign(nn,1e5);
         m->pressure_increment.assign(nn,0);
@@ -2102,7 +2101,7 @@ static void test_darcy_gravity_limit() {
             check("prescribed pressure survives a large drop",m->pressure[n] == 1e-9,1);
 
         std::fill(flags->begin(),flags->end(),0);
-        m->var.hbc_types[iboundz1] = 0;
+        m->param.bc.hbc_type[iboundz1] = hbc_no_flow;
         m->var.strain=nullptr;
         m->param.control.has_poroelastic_pressure_feedback=feedback;
     }

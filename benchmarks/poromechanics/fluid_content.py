@@ -33,8 +33,8 @@ PRESSURE = INFLOW*PROPS['height']/MOBILITY
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tests/functional/hydromechanics'))
 from des_case import (check_hashes, digest, file_hashes, material_options, mean_stress_modulus,
-                      read_config, run_des, source_revision, write_json)
-from des_test_utils import facet_areas, simplex_gradients, simplex_volumes
+                      read_config, reset_boundaries, run_des, source_revision, write_json)
+from des_test_utils import checkpoint_array, facet_areas, simplex_gradients, simplex_volumes
 
 
 def reference(depth, time, terms=512, inflow=INFLOW):
@@ -95,10 +95,8 @@ def configuration(h, dt, duration, method, scaling, inflow):
                           inertial_scaling=repr(scaling), characteristic_speed='1e-5', dt_fraction='.2',
                           use_global_velocity_scaling=str(method.startswith('gvs')).lower(),
                           mass_scaling_reference_speed='bulk' if method == 'gvs-bulk' else 'shear')
-    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
-        cfg['bc'].update({f'vbc_{side}': '0' if side == 'z1' else '1',
-                          f'vbc_val_{side}': '0', f'hbc_{side}': '0'})
-    cfg['bc'].update(hbc_z1='2', hbc_z0='3', hbc_val_z0=repr(-inflow), stress_val_z1='0')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0')
+    cfg['bc'].update(vbc_z1='0', hbc_z1='2', hbc_z0='3', hbc_val_z0=repr(-inflow), stress_val_z1='0')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
                      pore_pressure_option='2', pore_pressure_value='0')
     cfg['mat'].update(material_options(PROPS), rho0='[2650]', fluid_rho0='[1000]', fluid_alpha='[0]', alpha='[0]')
@@ -106,10 +104,7 @@ def configuration(h, dt, duration, method, scaling, inflow):
 
 
 def checkpoint_field(model, frame, name):
-    """The array name of model's checkpoint of frame."""
-    import h5py
-    with h5py.File(f'{model.modelname}.chkpt.{frame:06d}.vtkhdf') as stream:
-        return stream[name][:]
+    return checkpoint_array(f'{model.modelname}.chkpt.{frame:06d}', name)
 
 
 def analyze(folder, method, inflow):

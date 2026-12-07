@@ -11,6 +11,15 @@ import subprocess
 RUNTIME_RECORDS = ('walltime_sec', 'provenance')
 
 
+SIDES = ('x0', 'x1', 'y0', 'y1', 'z0', 'z1')
+
+
+def reset_boundaries(bc, **values):
+    for side in SIDES:
+        for name, value in values.items():
+            bc[f'{name}_{side}'] = value
+
+
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
