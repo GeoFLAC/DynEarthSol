@@ -12,6 +12,7 @@
 #include "matprops.hpp"
 #include "phasechanges.hpp"
 #include "utils.hpp"
+#include "bc.hpp"
 
 
 static void declare_parameters(opt::Registry &cfg,
@@ -1758,6 +1759,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.bc.vbc_n3 != 1 && p.bc.vbc_n3 != 3 && p.bc.vbc_n3 != 11 && p.bc.vbc_n3 != 13 ) {
             die(EXIT_CONFIG_VALUE, "bc.vbc_n3 is not 1, 3, 11, or 13.");
         }
+        convert_bc_codes(p);
     }
 
     //
