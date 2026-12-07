@@ -74,11 +74,10 @@ bool hydraulic_node(int n, const Variables &var)
 #pragma acc routine seq
 inline int pressure_boundary(const int n, const Variables &var)
 {
-    const int types[nbdrytypes_hydro] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
     const uint tags = hydraulic_boundary_tags(n, var);
     int fixed = -1;
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
-        if (!(tags & types[i])) continue;
+        if (!(tags & (1U << i))) continue;
         if (var.hbc_types[i] == 2) return i;
         if (var.hbc_types[i] == 1) fixed = i;
     }
@@ -460,18 +459,16 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var)
     if (!param.control.has_hydraulic_diffusion) return;
     // Imported boundary tags need not be box faces. Only actual shared nodes
     // constrain two prescribed values; type 2 takes precedence over type 1.
-    const uint tags[nbdrytypes_hydro] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
-    const char *const names[nbdrytypes_hydro] = {"x0", "x1", "y0", "y1", "z0", "z1"};
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
         if (var.hbc_types[i] != 2) continue;
         for (int j = 0; j < i; ++j) {
             if (var.hbc_types[j] != 2 || same_prescribed_pressure(param.bc, i, j)) continue;
-            const uint both = tags[i] | tags[j];
+            const uint both = (1U << i) | (1U << j);
             for (int n = 0; n < var.nnode; ++n) {
                 if (((*var.bcflag)[n] & both) != both || (hydraulic_boundary_tags(n,var) & both) != both)
                     continue;
-                std::cerr << "Node " << n << ": prescribed pressures on " << names[j]
-                          << " and " << names[i] << " disagree over their period tables.\n";
+                std::cerr << "Node " << n << ": prescribed pressures on " << side_name[j]
+                          << " and " << side_name[i] << " disagree over their period tables.\n";
                 die(EXIT_CONFIG_VALUE, "Intersecting prescribed-pressure tags must agree at their shared nodes.");
             }
         }
