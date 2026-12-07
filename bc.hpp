@@ -8,6 +8,12 @@ void create_boundary_normals(const Param &param, const Variables &var, array_t &
                              double_vec& edge_vec, int* edge_slot);
 void create_boundary_edges(const Param &param, const Variables &var, double_vec& edge_vec,
                            int* edge_slot);
+// The layout of the vbc_controls() record. A checkpoint without it, or with another layout,
+// restarts by applying the conditions at every node.
+constexpr int vbc_controls_version = 1;
+double_vec vbc_controls(const Param &param, const Variables &var);
+void apply_changed_vbcs(const Param &param, const Variables &var, const double_vec &saved,
+                        array_t &vel);
 // Homogeneous/normalized modes are used to construct the corrected PT subspace.
 // Default calls retain the legacy boundary map.
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel,

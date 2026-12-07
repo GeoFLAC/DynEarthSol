@@ -553,7 +553,7 @@ void set_normal_outside(const Variables &var, int ib, uint flag, int axes, const
         if (!(axes & (1 << d))) v[d] += (target - vn) * p[d] / left;
 }
 
-// The velocity constraints in force on each side:
+// What apply_vbcs applies on each side at a time, as a checkpoint records it (vbc_controls):
 // the global components of the side walls and z sides (walls) and whether a z side holds one
 // (any_z); for every side, how it meets an n boundary (meets) and the global axes it holds
 // (held_axes); for an n boundary, what it holds (held, horizontal, full, n_value); in 2D, the
@@ -625,6 +625,33 @@ void side_conditions(const Param &param, const Variables &var, bool homogeneous,
     c.ratio[0] = var.vbc_vertical_ratio_x0;
     c.ratio[1] = var.vbc_vertical_ratio_x1;
     c.thickness = bc.bottom_shear_zone_thickness;
+}
+
+// Every value of c, in the order of the record; put stores or reads it.
+template <typename Put>
+void each_value(SideConditions &c, Put put)
+{
+    for (WallBC &w : c.walls) {
+        for (int d=0; d<NDIMS; ++d) {
+            put(w.mode[d]);
+            put(w.value[d]);
+        }
+        put(w.taper);
+    }
+    put(c.any_z);
+    for (int i=0; i<nbdrytypes; ++i) {
+        put(c.meets[i]);
+        put(c.held_axes[i]);
+        put(c.held[i]);
+        put(c.horizontal[i]);
+        put(c.full[i]);
+        put(c.n_value[i]);
+    }
+    for (int k=0; k<2; ++k) {
+        for (double &x : c.division[k]) put(x);
+        for (double &x : c.ratio[k]) put(x);
+    }
+    put(c.thickness);
 }
 
 // Sets the velocity vel of the boundary nodes as the conditions c hold it.
@@ -813,6 +840,59 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
 }
 } // anonymous namespace
 
+
+// The conditions apply_vbcs gives at the current time, value by value (each_value), which a
+// checkpoint keeps for its restart.
+double_vec vbc_controls(const Param &param, const Variables &var)
+{
+    SideConditions c;
+    side_conditions(param, var, false, c);
+    double_vec record;
+    each_value(c, [&record](auto &x) { record.push_back(x); });
+    return record;
+}
+
+// On restart, the run's conditions at the nodes where they differ from those of the checkpoint
+// (saved by vbc_controls); a node where they are the same keeps its velocity vel, even where
+// applying them moves it. At each node the conditions map its velocity affinely, so two are
+// the same there if they give vel and vel plus each unit vector the same values. All of them
+// if saved does not read as a record.
+void apply_changed_vbcs(const Param &param, const Variables &var, const double_vec &saved,
+                        array_t &vel)
+{
+    SideConditions now;
+    side_conditions(param, var, false, now);
+    SideConditions then = now;
+    std::size_t n = 0;
+    bool same = true;
+    each_value(then, [&saved, &n, &same](auto &x) {
+        if (n < saved.size()) {
+            same &= (x == saved[n]);
+            x = static_cast<std::remove_reference_t<decltype(x)>>(saved[n]);
+        }
+        ++n;
+    });
+    if (n != saved.size()) {
+        apply_conditions(var, now, vel, false);
+        return;
+    }
+    if (same) return;
+    std::vector<bool> differ(var.nnode, false);
+    for (int unit=0; unit<=NDIMS; ++unit) {  // vel plus each unit vector, then vel
+        array_t before(vel);
+        for (int i=0; i<var.nnode && unit<NDIMS; ++i) before[i][unit] += 1;
+        array_t after(before);
+        apply_conditions(var, then, before, false);
+        apply_conditions(var, now, after, false);
+        for (int i=0; i<var.nnode; ++i)
+            for (int d=0; d<NDIMS; ++d)
+                if (before[i][d] != after[i][d]) differ[i] = true;
+        if (unit < NDIMS) continue;
+        for (int i=0; i<var.nnode; ++i)
+            if (differ[i])
+                for (int d=0; d<NDIMS; ++d) vel[i][d] = after[i][d];
+    }
+}
 
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool homogeneous, bool normalized)
 {
