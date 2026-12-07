@@ -186,10 +186,11 @@ struct CellOverlap;
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
-    using CellTransfer = std::function<void(
+    using CellTransfer = std::function<std::optional<double>(
         int cell, const std::vector<CellOverlap> &overlaps, double covered_volume,
-        double uncovered_volume)>;
+        double uncovered_volume, const double_vec &old_porosity)>;
     // Other transfers can share the overlap pass, including the shape products if needed.
+    // The callback can supply porosity when pore and solid volumes are transferred together.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity, bool integrate_first_moments,
                   const CellTransfer &transfer_cells);

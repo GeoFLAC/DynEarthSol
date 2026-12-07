@@ -252,6 +252,15 @@ void Output::_write(const Variables& var, bool disable_averaging)
     }
     bin.write_cell_array(tmp, "density", tmp.size());
 
+    if (var.material_fractions) {
+        const std::size_t nmat = param_.mat.nmat;
+        double_vec fractions(std::size_t(var.nelem) * nmat);
+        for (int e = 0; e < var.nelem; ++e)
+            std::copy((*var.material_fractions)[e].begin(), (*var.material_fractions)[e].end(),
+                      fractions.begin() + std::size_t(e) * nmat);
+        bin.write_aux_array(fractions, "material volume fractions", fractions.size());
+    }
+
     #pragma omp parallel for default(none) shared(var, tmp)
     for (int e=0; e<var.nelem; ++e) {
         tmp[e] = elem_quality(*var.coord, *var.connectivity, *var.volume, e);
@@ -271,7 +280,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     #pragma omp parallel for default(none) shared(var, tmp)
     for (int e=0; e<var.nelem; ++e)
-        tmp[e] = dominant_material((*var.elemmarkers)[e]);
+        tmp[e] = dominant_material(var, e);
     bin.write_cell_array(tmp, "material", tmp.size());
 
     bin.write_nodal_vec_array(*var.force, "force", var.force->size());

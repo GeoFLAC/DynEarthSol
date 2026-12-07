@@ -39,6 +39,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   starts with zero plastic strain and the prescribed or interpolated heating and
   temperature. With thermal expansion, the sensible heat uses the cell density at
   the corrected temperature.
+- Experimental `mesh.conservative_material_remap` keeps the solid volume of each
+  material and the pore volume through remeshing, and checkpoints save the
+  `material volume fractions`. Each cell that holds more than one material is
+  cut by planes into one region per material, with normals fitted to the
+  neighbor fractions (LVIRA), so that a contact stays about one cell wide
+  through repeated remeshing. `mesh.remesh_bottom_material` sets the material
+  added beneath a restored bottom. A phase change moves each converted marker's
+  share of its material's volume in its cell, and surface deposition adds
+  `mattype_sediment` to the cell it enlarges.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

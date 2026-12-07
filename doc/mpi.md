@@ -180,7 +180,8 @@ changes or frequent remeshing usually run faster with fewer ranks per node and
 several threads each than with one single-threaded rank per core.
 A global state is collected only when needed by these operations, checkpoints,
 output or optional earthquake moment accumulation. Phase changes collect
-coordinates, temperature and stress, and send back only material counts.
+coordinates, temperature and stress, and send back the material counts and any
+material volume fractions.
 Between mesh checks and requested surface reports, each rank runs surface
 option 1 on its own top nodes: ghost top nodes take their owners' change through
 the node halo, and the surface accumulators that the mesh-check marker update

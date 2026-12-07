@@ -278,10 +278,17 @@ static inline int binary_search_index(const int* arr, int size, int target) {
 
 // The material with the most markers in an element (one entry of elemmarkers); the lowest
 // index on a tie.
-static inline int dominant_material(const int_vec& markers)
+template<class Weight>
+static inline int dominant_material(const std::vector<Weight>& markers)
 {
     return static_cast<int>(std::distance(markers.begin(),
                                           std::max_element(markers.begin(), markers.end())));
+}
+
+static inline int dominant_material(const Variables &var, int e)
+{
+    return var.material_fractions ? dominant_material((*var.material_fractions)[e])
+                                  : dominant_material((*var.elemmarkers)[e]);
 }
 
 

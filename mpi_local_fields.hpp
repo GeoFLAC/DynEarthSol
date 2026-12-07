@@ -11,5 +11,8 @@
  F(delta_plstrain) F(plstrain_remesh) F(stressyy) F(dpressure) F(viscosity) \
  F(old_mean_stress) F(radiogenic_source) F(dyn_fric_coeff) F(state_variable) F(porosity)
 #define MPI_ELEMENT_ARRAYS(F) F(stress) F(strain) F(strain_rate)
+// Copied at partitioning; kernels leave these tables unchanged, and root sends the rows
+// again when its phase changes or surface deposition change them.
+#define MPI_IMMUTABLE_ELEMENT_TABLES(F) F(material_fractions)
 #endif
 #endif

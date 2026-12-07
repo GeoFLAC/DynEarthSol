@@ -2219,8 +2219,8 @@ constexpr int N = NDIMS + 1;
 #ifdef THREED
 constexpr int MAX_VERTEX = 32;
 #endif
-// The target simplex's faces.
-constexpr int MAX_PLANE = N;
+// The new simplex's faces and the half-spaces of clipped_simplex_volume().
+constexpr int MAX_PLANE = N + MAX_OVERLAP_HALF_SPACES;
 using Point = std::array<Real, NDIMS>;
 using Simplex = std::array<Point, N>;
 // The affine function c[0] + c[1..NDIMS]·x, not negative on the kept side.
@@ -2321,6 +2321,18 @@ static Real evaluate(const Plane &plane, const Point &x)
 }
 
 // A half-space in the frame x' = (x - origin)/scale, with a unit normal.
+static Plane scaled_plane(const HalfSpace &half_space, ConstArrayIndirectAccessor origin, Real scale)
+{
+    Plane plane;
+    Real value = half_space.offset;
+    for (int d = 0; d < NDIMS; ++d) {
+        value += half_space.normal[d]*(Real(origin[0][d])-half_space.origin[d]);
+        plane[d+1] = half_space.normal[d];
+    }
+    plane[0] = value/scale;
+    return plane;
+}
+
 static Real volume(const Simplex &x)
 {
     Point a, b;
@@ -2493,9 +2505,11 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
 }
 #endif
 
-// The overlap in the frame of the source simplex.
+// The overlap of the source simplex with the target simplex and the half-spaces, in the
+// frame of the source simplex.
 static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayIndirectAccessor target,
                                 const Bounds &source_bounds, const Bounds &target_bounds,
+                                const HalfSpace *half_spaces, int half_space_count,
                                 bool integrate_shape_products, bool integrate_first_moments)
 {
     SimplexOverlap result;
@@ -2531,6 +2545,8 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     int plane_count = 0;
     for (int p = 0; p < N; ++p, ++plane_count)
         std::copy_n(current_shape.coefficient[p], N, planes[plane_count].begin());
+    for (int h = 0; h < half_space_count; ++h, ++plane_count)
+        planes[plane_count] = scaled_plane(half_spaces[h], source, scale);
     for (int p = 0; p < plane_count; ++p) {
         tolerance[p] = eps;
         for (int d = 0; d < NDIMS; ++d)
@@ -2545,9 +2561,12 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     Point vertices[2][N + MAX_PLANE];
     std::copy(old.begin(), old.end(), vertices[0]);
     int count = N, active = 0;
-    for (int p = 0; p < N; ++p) {
+    for (int p = 0; p < N + half_space_count; ++p) {
         Plane plane;
-        std::copy_n(current_shape.coefficient[p], N, plane.begin());
+        if (p < N)
+            std::copy_n(current_shape.coefficient[p], N, plane.begin());
+        else
+            plane = scaled_plane(half_spaces[p - N], source, scale);
         const Point *in = vertices[active];
         Point *out = vertices[1 - active];
         int kept = 0;
@@ -2592,8 +2611,24 @@ SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
     const auto old_bounds = overlap::simplex_bounds(old_coordinate);
     const auto new_bounds = overlap::simplex_bounds(new_coordinate);
     if (overlap::disjoint(old_bounds, new_bounds)) return {};
-    return overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds,
+    return overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, nullptr, 0,
                               integrate_shape_products, integrate_first_moments);
+}
+
+double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
+                              ConstArrayIndirectAccessor new_coordinate,
+                              const HalfSpace *half_spaces, int count, double *donor_moment)
+{
+    if (count > MAX_OVERLAP_HALF_SPACES)
+        die(EXIT_INTERNAL_ASSERT, "Too many half-spaces for a simplex overlap.");
+    const auto old_bounds = overlap::simplex_bounds(old_coordinate);
+    const auto new_bounds = overlap::simplex_bounds(new_coordinate);
+    const SimplexOverlap result = overlap::disjoint(old_bounds, new_bounds) ? SimplexOverlap{} :
+        overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, half_spaces, count,
+                           false, donor_moment != nullptr);
+    if (donor_moment)
+        std::copy_n(result.donor_moment, NODES_PER_ELEM, donor_moment);
+    return result.volume;
 }
 
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
@@ -2678,7 +2713,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
         for (const auto &candidate : candidates) {
             const int old = candidate.first;
             const auto intersection = overlap::intersect(old_coordinate.view_const(old_connectivity[old]),
-                                                         coordinate, bounds[old], target_bounds,
+                                                         coordinate, bounds[old], target_bounds, nullptr, 0,
                                                          integrate_shape_products, integrate_first_moments);
             if (intersection.volume > 0) {
                 overlaps.push_back({old, intersection});
