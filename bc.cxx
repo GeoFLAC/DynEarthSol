@@ -208,27 +208,8 @@ void convert_bc_codes(Param &p)
 double find_max_vbc(const BC &bc)
 {
     double max_vbc_val = 1e-12; // equal to 0.03 mm/yr
-    if (bc.vbc_x0 % 2 == 1 || bc.vbc_x0 == 4)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_x0));
-    if (bc.vbc_x1 % 2 == 1 || bc.vbc_x1 == 4)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_x1));
-    if (bc.vbc_y0 % 2 == 1 || bc.vbc_y0 == 4)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_y0));
-    if (bc.vbc_y1 % 2 == 1 || bc.vbc_y1 == 4)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_y1));
-    if (bc.vbc_z0 % 2 == 1 || bc.vbc_z0 == 4)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_z0));
-    if (bc.vbc_z1 % 2 == 1 || bc.vbc_z1 == 4)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_z1));
-    if (bc.vbc_n0 % 2 == 1)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_n0));
-    if (bc.vbc_n1 % 2 == 1)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_n1));
-    if (bc.vbc_n2 % 2 == 1)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_n2));
-    if (bc.vbc_n3 % 2 == 1)
-        max_vbc_val = std::max(max_vbc_val, std::fabs(bc.vbc_val_n3));
-
+    for (int i=0; i<nbdrytypes; ++i)
+        max_vbc_val = std::max(max_vbc_val, bc.side[i].max_speed);
     return max_vbc_val;
 }
 
