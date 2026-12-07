@@ -48,6 +48,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   added beneath a restored bottom. A phase change moves each converted marker's
   share of its material's volume in its cell, and surface deposition adds
   `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_momentum_remap` corrects interior velocities
+  so that remeshing keeps linear momentum in dry runs with physical inertia,
+  including the inventories of cut and restored regions. Inflow density follows
+  the inlet temperature.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

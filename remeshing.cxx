@@ -4789,6 +4789,20 @@ double material_density(const Param &param, int material, double temperature)
     return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - sensible_heat_reference));
 }
 
+double density_temperature_slope(const Param &param, int material)
+{
+    return -param.mat.rho0[material] * param.mat.alpha[material];
+}
+
+double mean_cell_temperature(const Variables &var, int e)
+{
+    const auto conn = (*var.connectivity)[e];
+    double temperature = 0.;
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        temperature += (*var.temperature)[conn[i]];
+    return temperature / NODES_PER_ELEM;
+}
+
 PrescribedInlet prescribed_inlet(const Param &param, InletPlane plane, int material, double temperature,
                                  bool uniform_temperature, std::optional<double> specific_heating)
 {
@@ -5457,15 +5471,23 @@ FractionInterfaces fraction_interfaces(const array_t &coord, const conn_t &conne
     return interfaces;
 }
 
-// Add the solid and pore volumes carried by the overlaps and the inlets.
+// Adds the material volumes that the overlaps bring to cell e. The optional density
+// moments integrate each donor shape function against the density change from the
+// reconstructed fractions, at the receiving cell's temperature. When heat is
+// corrected after this pass, also integrate the density slope with temperature.
 std::optional<double> transfer_material_fractions(
     const Param &param, const Variables &var, int e, const double_vec2D &donors,
     const FractionInterfaces &interfaces, const std::vector<CellOverlap> &overlaps,
     const double_vec &old_porosity, double uncovered,
-    const PrescribedInlet &side, const PrescribedInlet &bottom)
+    const PrescribedInlet &side, const PrescribedInlet &bottom,
+    SimplexValues *side_moments, SimplexValues *bottom_moments,
+    double cell_temperature, std::vector<SimplexValues> *density_moments,
+    std::vector<SimplexValues> *density_slope_moments)
 {
     auto &fractions = (*var.material_fractions)[e];
     const int nmat = fractions.size();
+    if (density_moments) density_moments->assign(overlaps.size(), SimplexValues{});
+    if (density_slope_moments) density_slope_moments->assign(overlaps.size(), SimplexValues{});
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     double pore_volume = 0.;
     const auto target = var.coord->view_const((*var.connectivity)[e]);
@@ -5486,15 +5508,29 @@ std::optional<double> transfer_material_fractions(
         // overlap, and the last material gives up what that adds to the constant transfer above.
         const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
         const int last = interfaces.region[end - 1].material;
+        const double last_density = density_moments ? material_density(param, last, cell_temperature) : 0.;
         double moved = 0;
         for (int k = 0; k + 1 < end - begin; ++k) {
             const auto &region = interfaces.region[begin + k];
             half_spaces[k] = region.plane;
-            const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
+            SimplexValues region_moment;
+            const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1,
+                                                         density_moments ? region_moment.data() : nullptr);
             const double donor_share = donors[old][region.material];
             const double change = (1. - phi) * (region.scale * inside - volume * donor_share);
             fractions[region.material] += change;
             moved += change;
+            if (density_moments) {
+                const double contrast = material_density(param, region.material, cell_temperature) - last_density;
+                const double slope_contrast = density_slope_moments ?
+                    density_temperature_slope(param, region.material) - density_temperature_slope(param, last) : 0.;
+                for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                    const double moment = (1. - phi) *
+                        (region.scale * region_moment[i] - donor_share * intersection.donor_moment[i]);
+                    (*density_moments)[o][i] += contrast * moment;
+                    if (density_slope_moments) (*density_slope_moments)[o][i] += slope_contrast * moment;
+                }
+            }
             half_spaces[k] = complement(region.plane);
         }
         fractions[last] -= moved;
@@ -5507,7 +5543,8 @@ std::optional<double> transfer_material_fractions(
     const auto *bottom_plane = bottom.material >= 0 ? &bottom.plane : nullptr;
     if (side_plane || bottom_plane) {
         const auto [side_fraction, bottom_fraction] =
-            inlet_fractions(var, (*var.connectivity)[e], side_plane, bottom_plane);
+            inlet_fractions(var, (*var.connectivity)[e], side_plane, bottom_plane,
+                            side_moments, bottom_moments);
         const auto add_inlet = [&](double fraction, int material) {
             if (fraction <= 0.) return;
             const double phi = hydraulic ? param.ic.porosity[material] : 0.;
@@ -5757,6 +5794,232 @@ void restore_sensible_heat(const Param &param, Variables &var, const shapefn &ex
     }
 }
 
+struct LinearMomentum {
+    long double mass = 0.;
+    long double interior_mass = 0.;
+    long double magnitude = 0.;
+    std::array<long double, NDIMS> components{};
+};
+
+struct MomentumTemperatureCorrection {
+    double temperature;
+    LinearMomentum slope;
+};
+
+void add_nodal_momentum(LinearMomentum &total, const array_t &velocity, int node, long double mass)
+{
+    total.mass += mass;
+    for (int d = 0; d < NDIMS; ++d) {
+        const long double p = mass * velocity[node][d];
+        total.components[d] += p;
+        total.magnitude += std::abs(p);
+    }
+}
+
+LinearMomentum donor_linear_momentum(const Variables &var, double_vec &density)
+{
+    LinearMomentum total;
+    density.resize(var.nelem);
+    for (int e = 0; e < var.nelem; ++e) {
+        density[e] = var.mat->rho(e);
+        const long double mass = static_cast<long double>(density[e]) * (*var.volume)[e];
+        const auto conn = (*var.connectivity)[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            add_nodal_momentum(total, *var.vel, conn[i], mass / NODES_PER_ELEM);
+    }
+    return total;
+}
+
+// A donor cell's density as a function of temperature with thermal expansion,
+// rho(T) = at_273 - expansion (T - 273 K), from its material weights.
+struct DonorDensity {
+    double_vec at_273, expansion;
+};
+
+DonorDensity donor_density(const Param &param, const Variables &var)
+{
+    DonorDensity donor{double_vec(var.nelem), double_vec(var.nelem)};
+    for (int e = 0; e < var.nelem; ++e) {
+        double weights = 0., density = 0., expansion = 0.;
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            const double w = var.mat->material_weight(e, m);
+            weights += w;
+            density += w * param.mat.rho0[m];
+            expansion += w * param.mat.rho0[m] * param.mat.alpha[m];
+        }
+        donor.at_273[e] = density / weights;
+        donor.expansion[e] = expansion / weights;
+    }
+    return donor;
+}
+
+// Reconstruct momentum density with its original cell mean. Replacing the
+// mean density by the material regions changes its correlation with the P1
+// velocity, so subtract that change per unit volume at the donor temperature.
+array_t donor_momentum_offsets(const Param &param, const FractionInterfaces &interfaces,
+                               const array_t &velocity, const double_vec &temperature)
+{
+    if (interfaces.region.empty()) return array_t(0);
+    array_t offsets(interfaces.connectivity->size(), 0.);
+    for (std::size_t e = 0; e < offsets.size(); ++e) {
+        const int begin = interfaces.first[e], end = interfaces.first[e + 1];
+        if (end - begin < 2) continue;
+        const auto conn = (*interfaces.connectivity)[e];
+        const auto cell = interfaces.coord->view_const(conn);
+        const double volume = clipped_simplex_volume(cell, cell, nullptr, 0);
+        const double t = temperature.empty() ? sensible_heat_reference : temperature[e];
+        const double last_density = material_density(param, interfaces.region[end - 1].material, t);
+        HalfSpace planes[MAX_OVERLAP_HALF_SPACES];
+        for (int k = 0; k + 1 < end - begin; ++k) {
+            const auto &region = interfaces.region[begin + k];
+            planes[k] = region.plane;
+            SimplexValues moments;
+            const double region_volume = clipped_simplex_volume(cell, cell, planes, k + 1, moments.data());
+            const double contrast = material_density(param, region.material, t) - last_density;
+            for (int i = 1; i < NODES_PER_ELEM; ++i) {
+                const double weight = region.scale * (moments[i] - region_volume / NODES_PER_ELEM) / volume;
+                for (int d = 0; d < NDIMS; ++d)
+                    offsets[e][d] += (velocity[conn[i]][d] - velocity[conn[0]][d]) * weight * contrast;
+            }
+            planes[k] = complement(region.plane);
+        }
+    }
+    return offsets;
+}
+
+// Retained material carries the donor velocity. With thermal expansion its
+// density is the donor composition's at the receiving cell's temperature, so a
+// remapped temperature changes the mass at constant velocity, as a time step
+// does. The density moments and the donor offset together integrate the
+// conservative momentum density over the retained part. Inflow carries the
+// interpolated target velocity.
+void accumulate_remapped_momentum(
+    LinearMomentum &budget, const Param &param, const Variables &var, int e,
+    const conn_t &old_connectivity, const array_t &old_velocity, const double_vec &old_density,
+    const DonorDensity *expanding, const std::vector<CellOverlap> &overlaps,
+    double cell_temperature, const std::vector<SimplexValues> &density_moments,
+    const std::vector<SimplexValues> &density_slope_moments, LinearMomentum *temperature_slope, double uncovered,
+    const array_t &momentum_offsets,
+    const PrescribedInlet &side, const PrescribedInlet &bottom,
+    const SimplexValues &side_moments, const SimplexValues &bottom_moments)
+{
+    const double volume = (*var.volume)[e];
+    const auto conn = (*var.connectivity)[e];
+    SimplexValues exterior;
+    exterior.fill(volume / NODES_PER_ELEM);
+    for (std::size_t o = 0; o < overlaps.size(); ++o) {
+        const auto &[old, intersection] = overlaps[o];
+        const auto old_conn = old_connectivity[old];
+        const double density = expanding ?
+            expanding->at_273[old] - expanding->expansion[old] * (cell_temperature - sensible_heat_reference) :
+            old_density[old];
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            double mass = density * intersection.donor_moment[i];
+            if (!density_moments.empty()) mass += density_moments[o][i];
+            add_nodal_momentum(budget, old_velocity, old_conn[i], mass);
+            if (temperature_slope) {
+                double slope = -expanding->expansion[old] * intersection.donor_moment[i];
+                if (!density_slope_moments.empty()) slope += density_slope_moments[o][i];
+                add_nodal_momentum(*temperature_slope, old_velocity, old_conn[i], slope);
+            }
+            exterior[i] -= intersection.target_moment[i];
+        }
+        if (momentum_offsets.size())
+            for (int d = 0; d < NDIMS; ++d) {
+                const double offset = intersection.volume * momentum_offsets[old][d];
+                budget.components[d] -= offset;
+                budget.magnitude += std::abs(offset);
+            }
+    }
+    // Inflow density at the inlet temperature, or at the receiving cell's
+    // temperature where the inlet temperature varies.
+    const auto inflow_density = [&](const PrescribedInlet &inlet) {
+        if (inlet.material < 0) return 0.;
+        return inlet.density ? *inlet.density : material_density(param, inlet.material, cell_temperature);
+    };
+    const double side_density = inflow_density(side);
+    const double bottom_density = inflow_density(bottom);
+    const auto inflow_slope = [&](const PrescribedInlet &inlet) {
+        return temperature_slope && inlet.material >= 0 && !inlet.density ?
+            density_temperature_slope(param, inlet.material) : 0.;
+    };
+    const double side_slope = inflow_slope(side), bottom_slope = inflow_slope(bottom);
+    const double inlet_fraction = std::accumulate(side_moments.begin(), side_moments.end(), 0.) +
+                                  std::accumulate(bottom_moments.begin(), bottom_moments.end(), 0.);
+    double other_density = 0., other_slope = 0.;
+    if (uncovered - volume * inlet_fraction >= 1e-12 * volume) {
+        const auto &markers = (*var.elemmarkers)[e];
+        const int count = std::accumulate(markers.begin(), markers.end(), 0);
+        if (count <= 0)
+            die(EXIT_INTERNAL_ASSERT, "No markers to determine the momentum inflow density.");
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            other_density += markers[m] * material_density(param, m, cell_temperature);
+            if (temperature_slope) other_slope += markers[m] * density_temperature_slope(param, m);
+        }
+        other_density /= count;
+        other_slope /= count;
+    }
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const double side_volume = volume * side_moments[i];
+        const double bottom_volume = volume * bottom_moments[i];
+        const double other = exterior[i] - side_volume - bottom_volume;
+        if (other < -1e-9 * volume)
+            die(EXIT_MESH_QUALITY, "Momentum inlet weights exceed the uncovered shape weights.");
+        const double mass = side_density * side_volume + bottom_density * bottom_volume +
+                            other_density * std::max(0., other);
+        add_nodal_momentum(budget, *var.vel, conn[i], mass);
+        if (temperature_slope) {
+            const double slope = side_slope * side_volume + bottom_slope * bottom_volume +
+                                 other_slope * std::max(0., other);
+            add_nodal_momentum(*temperature_slope, *var.vel, conn[i], slope);
+        }
+    }
+}
+
+LinearMomentum assembled_linear_momentum(const Variables &var)
+{
+    LinearMomentum total;
+    for (int n = 0; n < var.nnode; ++n) {
+        const long double mass = (*var.mass)[n];
+        if (!((*var.bcflag)[n] & BOUND_ANY)) total.interior_mass += mass;
+        add_nodal_momentum(total, *var.vel, n, mass);
+    }
+    return total;
+}
+
+// The relative mass tolerance is 1e-9 plus the change thermal expansion allows
+// when the remap moves the temperature: density_change bounds |alpha (T' - T)|.
+void restore_linear_momentum(Variables &var, const LinearMomentum &target, double density_change)
+{
+    const LinearMomentum current = assembled_linear_momentum(var);
+    if (!(target.mass > 0.) || !std::isfinite(current.mass) ||
+        std::abs(current.mass - target.mass) > (1e-9L + density_change) * target.mass) {
+        std::fprintf(stderr, "Momentum remap target and assembled physical mass: %.17Lg, %.17Lg\n",
+                     target.mass, current.mass);
+        die(EXIT_MESH_QUALITY, "Momentum remapping requires the physical mass budget to close.");
+    }
+    const long double tolerance = 128 * std::numeric_limits<double>::epsilon() *
+        std::max(target.magnitude + current.magnitude, 1e-30L);
+    std::array<double, NDIMS> correction{};
+    for (int d = 0; d < NDIMS; ++d) {
+        const long double difference = target.components[d] - current.components[d];
+        if (!std::isfinite(difference))
+            die(EXIT_RUNTIME_NAN, "Invalid momentum in velocity remapping.");
+        if (std::abs(difference) <= tolerance) continue;
+        if (!(current.interior_mass > 0.))
+            die(EXIT_MESH_QUALITY, "Momentum remapping requires interior nodal mass for its velocity correction.");
+        correction[d] = difference / current.interior_mass;
+        if (!std::isfinite(correction[d]))
+            die(EXIT_RUNTIME_NAN, "Invalid velocity correction in momentum remapping.");
+    }
+    // A common shift minimizes the mass-weighted squared velocity change with
+    // the mass and boundary nodal velocities held fixed.
+    if (std::all_of(correction.begin(), correction.end(), [](double v) { return v == 0.; })) return;
+    for (int n = 0; n < var.nnode; ++n)
+        if (!((*var.bcflag)[n] & BOUND_ANY))
+            for (int d = 0; d < NDIMS; ++d) (*var.vel)[n][d] += correction[d];
+}
+
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
 struct OldMesh {
     array_t coord;
@@ -5894,8 +6157,18 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     PrescribedInlet side_inlet, bottom_inlet;
     const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
+    const bool remap_momentum = param.mesh.conservative_momentum_remap;
+    rs.conservative_momentum_remap = remap_momentum;
+    LinearMomentum old_momentum, remapped_momentum;
+    std::pair<double, double> temperature_span{0., 0.};  // donor temperature range, K
+    std::unique_ptr<DonorDensity> expanding_donor;  // set with thermal expansion
+    const long double old_domain_volume = remap_momentum ?
+        std::accumulate(var.volume->begin(), var.volume->end(), 0.L) : 0.L;
+    long double added_volume = 0.;
+
     double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
     const bool remap_temperature = param.mesh.conservative_temperature_remap;
+    std::vector<MomentumTemperatureCorrection> momentum_temperature;
     shapefn temperature_exterior;
     double_vec temperature_lower_bound, temperature_upper_bound;
     long double retained_heat = 0;
@@ -5907,9 +6180,21 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
     {
-        // Heat and radiogenic power use the same donor density.
-        double_vec old_density;
-        if (param.mesh.conservative_radiogenic_remap || remap_temperature) {
+        // The donor density is evaluated once for the momentum, power and heat inventories.
+        double_vec old_density, old_cell_temperature;
+        if (remap_momentum) {
+            old_momentum = donor_linear_momentum(var, old_density);
+            const auto range = std::minmax_element(var.temperature->begin(), var.temperature->end());
+            temperature_span = {*range.first, *range.second};
+            if (std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(), [](double a) { return a != 0; })) {
+                expanding_donor = std::make_unique<DonorDensity>(donor_density(param, var));
+                if (remap_material) {
+                    old_cell_temperature.resize(var.nelem);
+                    for (int e = 0; e < var.nelem; ++e)
+                        old_cell_temperature[e] = mean_cell_temperature(var, e);
+                }
+            }
+        } else if (param.mesh.conservative_radiogenic_remap || remap_temperature) {
             old_density.resize(var.nelem);
             for (int e = 0; e < var.nelem; ++e)
                 old_density[e] = var.mat->rho(e);
@@ -5952,7 +6237,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        if (remap_material || remap_temperature || !old_radiogenic_power.empty()) {
+        if (remap_material || remap_temperature || remap_momentum || !old_radiogenic_power.empty()) {
             side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
             bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
         }
@@ -6065,6 +6350,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         #pragma acc wait
         restore_side_fields(param, var, side_inflow, rs.node_outside);
+        if (remap_momentum && (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13)) {
+            // The momentum inflow density and nodal masses use the restored bottom
+            // temperature, which the bottom reset after remeshing applies again.
+            #pragma acc wait
+            for (int n = 0; n < var.nnode; ++n)
+                if ((*var.bcflag)[n] & BOUNDZ0)
+                    (*var.temperature)[n] = var.bottom_temperature;
+        }
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
         if (!old_radiogenic_power.empty()) {
@@ -6075,6 +6368,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             temperature_exterior.resize(var.nelem);
             temperature_lower_bound.assign(var.nnode, std::numeric_limits<double>::infinity());
             temperature_upper_bound.assign(var.nnode, -std::numeric_limits<double>::infinity());
+            if (expanding_donor) momentum_temperature.resize(var.nelem);
         }
         std::unique_ptr<double_vec2D> old_fractions;
         if (remap_material) {
@@ -6086,18 +6380,50 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             fraction_interfaces(old.coord, old.connectivity, donors,
                                 repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity)) :
             FractionInterfaces{};
+        const array_t momentum_offsets = remap_momentum && remap_material ?
+            donor_momentum_offsets(param, interfaces, *rs.old_velocity, old_cell_temperature) : array_t(0);
         ContentRemap::CellTransfer transfer_cells;
-        if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() || remap_temperature) {
+        std::vector<SimplexValues> density_moments, density_slope_moments;
+        if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() || remap_temperature ||
+            remap_momentum) {
             const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
                                  double covered, double uncovered, const double_vec &old_porosity) {
                 std::optional<double> porosity;
-                if (remap_material)
-                    porosity = transfer_material_fractions(
-                        param, var, e, donors, interfaces, overlaps, old_porosity,
-                        uncovered, side_inlet, bottom_inlet);
+                if (remap_material || remap_momentum) {
+                    SimplexValues side_moments{}, bottom_moments{};
+                    const double cell_temperature = remap_momentum ? mean_cell_temperature(var, e) : 0.;
+                    LinearMomentum *temperature_slope = nullptr;
+                    if (!momentum_temperature.empty()) {
+                        momentum_temperature[e].temperature = cell_temperature;
+                        temperature_slope = &momentum_temperature[e].slope;
+                    }
+                    if (remap_material) {
+                        porosity = transfer_material_fractions(
+                            param, var, e, donors, interfaces, overlaps, old_porosity,
+                            uncovered, side_inlet, bottom_inlet,
+                            remap_momentum ? &side_moments : nullptr, remap_momentum ? &bottom_moments : nullptr,
+                            cell_temperature, remap_momentum ? &density_moments : nullptr,
+                            temperature_slope ? &density_slope_moments : nullptr);
+                    } else if (uncovered > 0. && (side_inlet.material >= 0 || bottom_inlet.material >= 0)) {
+                        // Without the material transfer, locate the inlet slabs for the inflow density.
+                        inlet_fractions(var, (*var.connectivity)[e],
+                                        side_inlet.material >= 0 ? &side_inlet.plane : nullptr,
+                                        bottom_inlet.material >= 0 ? &bottom_inlet.plane : nullptr,
+                                        &side_moments, &bottom_moments);
+                    }
+                    if (remap_momentum) {
+                        added_volume += uncovered;
+                        accumulate_remapped_momentum(
+                            remapped_momentum, param, var, e, old.connectivity, *rs.old_velocity, old_density,
+                            expanding_donor.get(), overlaps, cell_temperature, density_moments,
+                            density_slope_moments, temperature_slope, uncovered,
+                            momentum_offsets, side_inlet, bottom_inlet,
+                            side_moments, bottom_moments);
+                    }
+                }
                 if (rs.old_plstrain)
                     (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
                 if (!old_radiogenic_power.empty()) {
@@ -6140,8 +6466,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             };
         }
         fluid_remap.transfer(param, var, old.coord, old.connectivity,
-                             remap_temperature, transfer_cells);
+                             remap_temperature || remap_momentum, transfer_cells);
         rs.old_plstrain.reset();
+        rs.old_velocity.reset();
   
         // old is destroyed before exiting this block
     }
@@ -6182,6 +6509,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_sensible_heat(param, var, temperature_exterior, side_inlet, bottom_inlet, retained_heat,
                               temperature_lower, temperature_upper,
                               temperature_lower_bound, temperature_upper_bound);
+        // Density is affine in temperature. Apply the heat correction to the
+        // momentum budget without computing the overlaps again.
+        for (std::size_t e = 0; e < momentum_temperature.size(); ++e) {
+            const auto &[initial, slope] = momentum_temperature[e];
+            const double change = mean_cell_temperature(var, e) - initial;
+            remapped_momentum.mass += change * slope.mass;
+            remapped_momentum.magnitude += std::abs(change) * slope.magnitude;
+            for (int d = 0; d < NDIMS; ++d)
+                remapped_momentum.components[d] += change * slope.components[d];
+        }
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
@@ -6223,8 +6560,27 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // The new mesh supplies the geometric and material timestep bounds
     // before mass assembly uses its velocity scale.
-    var.dt = compute_dt(param, var);
+    if (!remap_momentum) var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    if (remap_momentum) {
+        #pragma acc wait
+        const long double new_domain_volume = std::accumulate(var.volume->begin(), var.volume->end(), 0.L);
+        const long double removed_volume = old_domain_volume - new_domain_volume + added_volume;
+        const long double tolerance = 1e-11L * std::max(old_domain_volume, new_domain_volume);
+        const bool same_domain = added_volume <= tolerance && std::abs(removed_volume) <= tolerance;
+        // Cell densities follow the remapped temperature, which stays within
+        // the donor and restored temperatures.
+        const auto range = std::minmax_element(var.temperature->begin(), var.temperature->end());
+        const double span = std::max(temperature_span.second, *range.second) -
+                            std::min(temperature_span.first, *range.first);
+        double alpha = 0.;
+        for (double a : param.mat.alpha) alpha = std::max(alpha, std::abs(a));
+        // With thermal expansion even an unchanged domain uses the overlap budget,
+        // which weights the donor composition at the remapped temperature.
+        const bool donor_total = same_domain && !expanding_donor;
+        restore_linear_momentum(var, donor_total ? old_momentum : remapped_momentum, alpha * span);
+        var.dt = compute_dt(param, var);
+    }
     fluid_remap.restore(param, var, *var.ntmp);
 
 

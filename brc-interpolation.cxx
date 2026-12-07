@@ -574,7 +574,10 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         }
     }
 
-    delete var.vel;
+    if (rs.conservative_momentum_remap)
+        rs.old_velocity.reset(var.vel);
+    else
+        delete var.vel;
     var.vel = new_vel;
 
     delete var.coord0;

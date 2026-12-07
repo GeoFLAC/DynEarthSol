@@ -364,7 +364,7 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
-         "and 13. Applies to the enabled conservative temperature, radiogenic and material remaps, using the "
+         "and 13. Applies to the enabled conservative temperature, radiogenic, material and momentum remaps, using the "
          "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
          "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
          "existing transfer and replenishment rules.\n")
@@ -381,6 +381,14 @@ static void declare_parameters(opt::Registry &cfg,
          "mat.mattype_sediment to the solid of the cell it enlarges, and erosion removes a cell's "
          "volume at its composition. Under MPI with surface_process_option 1, root then processes "
          "the surface at every step.\n")
+
+        ("mesh.conservative_momentum_remap", opt::value<bool>(&p.mesh.conservative_momentum_remap)->default_value(false),
+         "Experimental correction of interior velocity to balance physical linear momentum at remesh. "
+         "Subtract momentum in cut regions and add momentum using the material inflow density and "
+         "the interpolated velocity on the added region. The inflow density uses the inlet "
+         "temperature, or the receiving cell's interpolated temperature where the inlet has none. "
+         "Keep interpolated boundary velocities. Requires dry explicit physical inertia. Multiple "
+         "materials require mesh.conservative_material_remap.\n")
 
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
@@ -2653,6 +2661,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
         if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
             die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
+        if (p.mesh.conservative_momentum_remap &&
+            (p.control.is_quasi_static || p.control.has_PT || p.control.has_hydraulic_diffusion ||
+             (p.mat.nmat > 1 && !p.mesh.conservative_material_remap)))
+            die(EXIT_CONFIG_VALUE, "mesh.conservative_momentum_remap requires dry explicit physical inertia and conservative material remapping when there is more than one material.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);
