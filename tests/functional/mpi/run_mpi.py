@@ -227,25 +227,13 @@ def main():
             print(f"{name}: ranks={ranks} OMP={threads}: bit-exact ({len(frames)} frames)",flush=True)
 
     # Exercise optional kernels that the stock examples leave disabled.
-    optional = [(name,ndims) for name in ("hydraulic","hydraulic-sources","pt-hydraulic","thermal-off",
-                                          "material-fractions")
+    optional = [(name,ndims) for name in ("hydraulic","hydraulic-sources","pt-hydraulic","thermal-off")
                 for ndims in ((2,3) if args.serial3d else (2,))]
     for name,ndims in optional:
-        if name=="material-fractions":
-            # Two layers of unequal density and strength on a moving mesh. The first
-            # remesh creates their volume fractions, which then set the properties
-            # that every rank's kernels read.
-            cfg=configure(ndims,True,1000,steps=40,output_interval=10)
-            cfg["mesh"]["conservative_material_remap"]="yes"
-            cfg["ic"].update(mattype_option="1",num_mattype_layers="2",layer_mattypes="[0, 1]",
-                             mattype_layer_depths=f"[{.45*float(cfg['mesh']['zlength'])}]")
-            cfg["mat"].update(num_materials="2",rho0="[2700, 3300]",cohesion0="[4.4e7, 1e7]",
-                              cohesion1="[4e6, 1e6]")
-        else:
-            cfg=configure(ndims,False,1000,steps=8,output_interval=2)
+        cfg=configure(ndims,False,1000,steps=8,output_interval=2)
         if name=="thermal-off":
             cfg["control"]["has_thermal_diffusion"]="no"
-        elif name!="material-fractions":
+        else:
             cfg["control"]["has_hydraulic_diffusion"]="yes"
             cfg["mat"]["porosity"]="[0.01]"
             cfg["mat"]["hydraulic_perm"]="[1e-20]"
@@ -280,10 +268,6 @@ def main():
         label=f"optional-{name}-{ndims}d"
         reference,_=run(label+"-parent",cfg,executables["serial" if ndims==2 else "serial3d"])
         current,timing=run(label+"-mpi2",cfg,executables["mpi" if ndims==2 else "mpi3d"],2)
-        if name=="material-fractions":
-            log=(reference/"run.log").read_text()
-            if "Remeshing finished" not in log:
-                raise RuntimeError(f"{label}: no remesh created the fractions")
         exact=all([compare(reference,current,frame,env) for frame in range(1,5)])
         results["checks"].append(dict(case=label,ranks=2,bit_exact=exact,timing=timing))
         print(f"{label}: {'bit-exact' if exact else 'within rounding of the node sums'}",flush=True)

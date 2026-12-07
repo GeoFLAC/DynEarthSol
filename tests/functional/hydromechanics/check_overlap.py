@@ -180,15 +180,6 @@ def main():
                 v, _ = calculate(exe, [(unit*scale+shift, unit*.5*scale+shift)])
                 np.testing.assert_allclose(v, scale**dimension/2**dimension/math.factorial(dimension),
                                           rtol=2e-6 if shift.any() else 1e-12)
-        # The cap x >= 1/2 is a simplex scaled by 1/2 toward the x vertex.
-        clipped = overlap_output(exe, [(unit, unit), (unit, unit+[2.]*dimension)],
-                                 '--clipped-donor-moments')
-        cap = .5**dimension/math.factorial(dimension)
-        moments = np.full(n, cap/(2*n))
-        x_vertex = np.argmax(unit[:, 0])
-        moments[x_vertex] += .5*cap
-        np.testing.assert_allclose(clipped[0], np.r_[cap, moments], rtol=1e-12, atol=1e-14)
-        np.testing.assert_array_equal(clipped[1], np.zeros(n+1))
         records.append(dict(dimension=dimension, pairs=len(pairs),
                             max_volume_error=float(np.max(np.abs(volume-expected))),
                             executable_sha256=digest(exe)))

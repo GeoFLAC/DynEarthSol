@@ -756,47 +756,6 @@ static void change_phases(const Param& param, Variables& var)
 }
 
 
-// With conservative material fractions, each converted marker moves its share
-// of its old material's volume fraction in its cell to its new material. Every
-// marker of a material in a cell carries an equal share, counted before the
-// conversions, so the cell's fractions keep their sum and each material's
-// volume changes only by the converted shares. Volume of a material with no
-// markers in a cell does not convert.
-static void convert_material_fractions(const Param& param, Variables& var, const int_vec& old_mattype)
-{
-    const MarkerSet& ms = *(var.markersets[0]);
-    const int nmat = param.mat.nmat;
-    #pragma omp parallel default(none) shared(var, ms, old_mattype) firstprivate(nmat)
-    {
-        int_vec count(nmat);
-        double_vec share(nmat);
-        #pragma omp for
-        for (int e=0; e<var.nelem; ++e) {
-            const auto& markers = (*var.markers_in_elem)[e];
-            if (std::none_of(markers.begin(), markers.end(),
-                             [&](int m) { return ms.get_mattype(m) != old_mattype[m]; }))
-                continue;
-            std::fill(count.begin(), count.end(), 0);
-            for (int m : markers) ++count[old_mattype[m]];
-            auto& fractions = (*var.material_fractions)[e];
-            for (int mt=0; mt<nmat; ++mt)
-                share[mt] = count[mt] ? fractions[mt] / count[mt] : 0.;
-            for (int m : markers) {
-                const int from = old_mattype[m], to = ms.get_mattype(m);
-                if (from == to) continue;
-                fractions[from] -= share[from];
-                fractions[to] += share[from];
-            }
-            // A material whose markers all converted keeps only roundoff, and one
-            // that took a whole cell can round just above one: the fractions stay
-            // in [0, 1], so a checkpoint written now restarts with the same values.
-            for (int mt=0; mt<nmat; ++mt)
-                fractions[mt] = std::clamp(fractions[mt], 0., 1.);
-        }
-    }
-}
-
-
 void phase_changes(const Param& param, Variables& var)
 {
     if (param.mat.nmat == 1 || param.mat.phase_change_option == 0) return;
@@ -811,15 +770,6 @@ void phase_changes(const Param& param, Variables& var)
         return;
     }
 #endif
-    int_vec old_mattype;
-    if (var.material_fractions) {
-        const MarkerSet& ms = *(var.markersets[0]);
-        old_mattype.resize(ms.get_nmarkers());
-        for (int m=0; m<ms.get_nmarkers(); ++m)
-            old_mattype[m] = ms.get_mattype(m);
-    }
     change_phases(param, var);
-    if (var.material_fractions)
-        convert_material_fractions(param, var, old_mattype);
     ++var.nphasechange;
 }

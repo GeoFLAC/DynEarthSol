@@ -231,3 +231,62 @@ def run_des(exe, folder, name, cfg, timeout=120, *, threads=1, check=True):
     if check:
         result.check_returncode()
     return result
+
+
+def clip_plane(vertices, axis, limit, sign):
+    import numpy as np
+    from scipy.spatial import ConvexHull
+
+    distance = sign * (vertices[:, axis] - limit)
+    if np.all(distance >= 0.):
+        return vertices
+    if not np.any(distance > 0.):
+        return vertices[:0]
+    kept = list(vertices[distance >= 0.])
+    for i, j in itertools.combinations(range(len(vertices)), 2):
+        if min(distance[i], distance[j]) < 0. < max(distance[i], distance[j]):
+            weight = distance[i] / (distance[i] - distance[j])
+            crossing = vertices[i] + weight*(vertices[j] - vertices[i])
+            crossing[axis] = limit
+            kept.append(crossing)
+    vertices = np.unique(kept, axis=0)
+    return vertices[ConvexHull(vertices).vertices]
+
+
+def region_budget(record, planes, inlet_density=None):
+    """Independently integrate a P1 nodal field with cell weights over plane cuts."""
+    import numpy as np
+    from scipy.spatial import ConvexHull
+
+    x, cells, density, velocity = record
+    density = density if inlet_density is None else np.broadcast_to(inlet_density, density.shape)
+    total_mass = 0.
+    total_volume = 0.
+    momentum = np.zeros(x.shape[1])
+    for cell, rho in zip(cells, density):
+        points = x[cell]
+        vertices = points
+        for plane in planes:
+            vertices = clip_plane(vertices, *plane)
+            if not len(vertices):
+                break
+        if not len(vertices):
+            continue
+        if vertices is points:
+            volume = float(simplex_volumes(x, cell[None, :])[0])
+            integral = volume*velocity[cell].mean(axis=0)
+        else:
+            hull = ConvexHull(vertices)
+            center = vertices[hull.vertices].mean(axis=0)
+            gradient = np.linalg.solve(points[1:] - points[0], velocity[cell[1:]] - velocity[cell[0]])
+            volume = 0.
+            integral = np.zeros(x.shape[1])
+            for facet in hull.simplices:
+                simplex = np.vstack((vertices[facet], center))
+                part = float(simplex_volumes(simplex, np.arange(len(cell))[None, :])[0])
+                volume += part
+                integral += part*(velocity[cell[0]] + (simplex.mean(axis=0) - points[0]) @ gradient)
+        total_volume += volume
+        total_mass += rho*volume
+        momentum += rho*integral
+    return total_volume, total_mass, momentum

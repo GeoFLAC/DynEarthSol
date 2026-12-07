@@ -70,7 +70,7 @@ std::vector<double> compute_seismic_moment_increment_by_material(const Variables
     for (int e = 0; e < var.nelem; ++e) {
         const double depls = (*var.delta_plstrain)[e];
         if (depls <= 0) continue;
-        const int mat = dominant_material(var, e);
+        const int mat = dominant_material((*var.elemmarkers)[e]);
         moment_by_mat[mat] += 2 * var.mat->shearm(e) * (*var.volume)[e] * depls;
     }
 

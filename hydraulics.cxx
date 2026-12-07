@@ -957,11 +957,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
                                                     : "Overlapping donor cells in field remapping.");
         const double uncovered = std::max(volume - covered_volume, 0.0);
-        const auto porosity = transfer_cells ?
-            transfer_cells(e, overlaps, covered_volume, uncovered, old_porosity) : std::nullopt;
-        if (porosity) {
-            (*var.porosity)[e] = *porosity;
-        } else if (transfer_porosity) {
+        if (transfer_cells) transfer_cells(e, overlaps, covered_volume, uncovered);
+        if (transfer_porosity) {
             const double exterior = uncovered > 0 ? initial_porosity(param.ic, (*var.elemmarkers)[e]) : 0;
             (*var.porosity)[e] = project_cell_average(overlaps, old_porosity, covered_volume, uncovered, exterior);
         }
@@ -969,9 +966,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
 
         for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
         const bool transfer_element_strain = transfer_strain &&
-            (!mixed || (var.material_fractions ?
-                initial_porosity(param.ic, (*var.material_fractions)[e]) :
-                initial_porosity(param.ic, (*var.elemmarkers)[e])) > 0);
+            (!mixed || initial_porosity(param.ic, (*var.elemmarkers)[e]) > 0);
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
         double strain_adjustment = 0;
         for (const auto &[old, overlap] : overlaps) {

@@ -35,7 +35,7 @@ OUTSIDE = {
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"
-                        r"(?:double_vec|double_vec2D|array_t|tensor_t|int_vec|uint_vec|int_vec2D|conn_t|"
+                        r"(?:double_vec|array_t|tensor_t|int_vec|uint_vec|int_vec2D|conn_t|"
                         r"segment_t|segflag_t|regattr_t|elem_cache)\b")
 
 

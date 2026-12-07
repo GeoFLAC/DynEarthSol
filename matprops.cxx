@@ -129,14 +129,12 @@ namespace {
 
 
     #pragma acc routine seq
-    template<class Weight>
-    double arithmetic_mean(const double_vec &s, const std::vector<Weight> &n,
-                           const double_vec *porosity = nullptr)
+    double arithmetic_mean(const double_vec &s, const int_vec &n, const double_vec *porosity = nullptr)
     {
         if (s.size() == 1) return s[0];
 
         double result = 0;
-        Weight m = 0;
+        int m = 0;
         #pragma acc loop seq
         for (std::size_t i=0; i<s.size(); i++) {
             // Absent materials add 0*s[i] == 0 and 0 to m, so skipping is exact.
@@ -149,14 +147,12 @@ namespace {
 
 
     #pragma acc routine seq
-    template<class Weight>
-    double harmonic_mean(const double_vec &s, const std::vector<Weight> &n,
-                         const double_vec *porosity = nullptr)
+    double harmonic_mean(const double_vec &s, const int_vec &n, const double_vec *porosity = nullptr)
     {
         if (s.size() == 1) return s[0];
 
         double result = 0;
-        Weight m = 0;
+        int m = 0;
         #pragma acc loop seq
         for (std::size_t i=0; i<s.size(); i++) {
             // Absent materials add 0/s[i] == 0 and 0 to m, so skipping is exact --
@@ -173,11 +169,6 @@ namespace {
 double initial_porosity(const IC &ic, const int_vec &marker_counts)
 {
     return arithmetic_mean(ic.porosity, marker_counts);
-}
-
-double initial_porosity(const IC &ic, const double_vec &fractions)
-{
-    return arithmetic_mean(ic.porosity, fractions);
 }
 
 
@@ -246,7 +237,6 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   stress(*var.stress),
   strain_rate(*var.strain_rate),
   elemmarkers(*var.elemmarkers),
-  material_fractions(var.material_fractions),
   log_table(table_or_empty(var.log_table)),
   tan_table(table_or_empty(var.tan_table)),
   sin_table(table_or_empty(var.sin_table)),
@@ -321,79 +311,56 @@ MatProps::MatProps(const Param& p, const Variables& var) :
 }
 
 
-double MatProps::material_weight(int e, int material) const
-{
-    return material_fractions ? (*material_fractions)[e][material] : elemmarkers[e][material];
-}
-
-double MatProps::arithmetic_property(const double_vec &values, int e,
-                                     const double_vec *porosity) const
-{
-    return material_fractions ? arithmetic_mean(values, (*material_fractions)[e], porosity)
-                              : arithmetic_mean(values, elemmarkers[e], porosity);
-}
-
-double MatProps::harmonic_property(const double_vec &values, int e,
-                                   const double_vec *porosity) const
-{
-    return material_fractions ? harmonic_mean(values, (*material_fractions)[e], porosity)
-                              : harmonic_mean(values, elemmarkers[e], porosity);
-}
-
-/* Compare the marker counts, or the material volume fractions, to rebuild the
- * means of only the elements whose weights moved. */
-bool MatProps::refresh_elem_cache(const int_vec *elements)
+/* Rebuild the per-element property means only if elemmarkers moved; they are a pure
+ * function of it. Every call site sits right after something that moves elemmarkers;
+ * a missed one is silent staleness. */
+bool MatProps::refresh_elem_cache()
 {
     const int nelem = elemmarkers.size();
 
     // A size change means a new mesh: nothing about the old contents survives it.
-    if (int(cache_props.size()) != nelem * MP_STRIDE) {
-        elements = nullptr;
+    const bool resized = int(cache_props.size()) != nelem * MP_STRIDE;
+    if (resized) {
         cache_props.resize(std::size_t(nelem) * MP_STRIDE);
-        if (material_fractions)
-            cache_fractions.assign(std::size_t(nelem) * nmat, -1.);
-        else
-            cache_markers.assign(std::size_t(nelem) * nmat, -1);
+        cache_markers.assign(std::size_t(nelem) * nmat, -1);
     }
 
-    // Compare while copying. On most steps no weight moves and nothing is rebuilt.
-    const double_vec2D *fractions = material_fractions;
-    const int count = elements ? elements->size() : nelem;
-    const int *ids = elements ? elements->data() : nullptr;
-    int changed = 0;
+    // Compare while copying. `changed` tracks whether the CONTENT moved: on most steps
+    // no marker moves and the whole rebuild below is skipped.
+    int changed = resized ? 1 : 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) firstprivate(count, ids, fractions) reduction(|:changed)
+    #pragma omp parallel for default(none) firstprivate(nelem) reduction(|:changed)
 #endif
-    // Synchronous: the caller reads the means and the result on the host.
+    // NO `async`: the host reads `changed` immediately below, and appending async would
+    // read the reduction before it lands and silently freeze the means.
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:changed)
-    for (int k = 0; k < count; ++k) {
-        const int e = ids ? ids[k] : k;
-        int moved = 0;
+    for (int e = 0; e < nelem; ++e) {
         for (int m = 0; m < nmat; ++m) {
             const std::size_t i = std::size_t(e) * nmat + m;
-            if (fractions) {
-                const double v = (*fractions)[e][m];
-                if (cache_fractions[i] != v) { cache_fractions[i] = v; moved = 1; }
-            } else {
-                const int v = elemmarkers[e][m];
-                if (cache_markers[i] != v) { cache_markers[i] = v; moved = 1; }
-            }
+            const int v = elemmarkers[e][m];
+            if (cache_markers[i] != v) { cache_markers[i] = v; changed = 1; }
         }
-        if (!moved) continue;
-        changed = 1;
+    }
+    if (!changed) return false;
+
+#ifndef ACC
+    #pragma omp parallel for default(none) firstprivate(nelem)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+    for (int e = 0; e < nelem; ++e) {
         double* c = &cache_props[std::size_t(e) * MP_STRIDE];
-        c[MPC_BULKM]      = harmonic_property(bulk_modulus, e);
-        c[MPC_SHEARM]     = harmonic_property(shear_modulus, e);
-        c[MPC_PHI0]      = arithmetic_property(porosity0, e);
-        c[MPC_ALPHA_BIOT] = arithmetic_property(biot_coeff, e);
-        c[MPC_FAILURE_PRESSURE] = arithmetic_property(failure_pressure_coefficients, e);
-        c[MPC_CP]         = arithmetic_property(heat_capacity, e);
-        c[MPC_K]          = arithmetic_property(therm_cond, e);
+        c[MPC_BULKM]      = harmonic_mean(bulk_modulus, elemmarkers[e]);
+        c[MPC_SHEARM]     = harmonic_mean(shear_modulus, elemmarkers[e]);
+        c[MPC_PHI0]      = arithmetic_mean(porosity0, elemmarkers[e]);
+        c[MPC_ALPHA_BIOT] = arithmetic_mean(biot_coeff, elemmarkers[e]);
+        c[MPC_FAILURE_PRESSURE] = arithmetic_mean(failure_pressure_coefficients, elemmarkers[e]);
+        c[MPC_CP]         = arithmetic_mean(heat_capacity, elemmarkers[e]);
+        c[MPC_K]          = arithmetic_mean(therm_cond, elemmarkers[e]);
         // Stored as the compressibility, so beta_fluid() is a plain load like the others.
-        c[MPC_BETA_FLUID] = 1.0 / harmonic_property(fluid_bulk_modulus, e,
+        c[MPC_BETA_FLUID] = 1.0 / harmonic_mean(fluid_bulk_modulus, elemmarkers[e],
             has_nonporous_material ? &porosity0 : nullptr);
     }
-    return changed;
+    return true;
 }
 
 
@@ -446,19 +413,19 @@ double MatProps::visc(int e) const
 
     // viscosity law from Chen and Morgan, JGR, 1990
     double result = 0;
-    double n = 0.;
+    int n = 0;
 
     for (int m=0; m<nmat; m++) {
         // Absent materials add 0/visc0 == 0, so the skip is exact, and it keeps
         // visc0 == 0 from contributing a NaN.
-        const double weight = material_weight(e, m);
-        if (weight == 0) continue;
+        const int marker_count = elemmarkers[e][m];
+        if (marker_count == 0) continue;
 
         double visc0 = 0.25 * pow_safe(log_table,edot, visc_pow_edot[m]) * visc_coef_term[m]
             * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * pressure)
             / (visc_nR[m] * T)) * 1e6;
-        result += weight / visc0;
-        n += weight;
+        result += marker_count / visc0;
+        n += marker_count;
     }
 
     double visc = n / result;
@@ -484,9 +451,9 @@ MatProps::Weakening MatProps::weakening_means(int e, double pls) const
 {
     double c, f, d, h;
     c = f = d = h = 0;
-    double n = 0.;
+    int n = 0;
     for (int m=0; m<nmat; m++) {
-        const double k = material_weight(e, m);
+        const int k = elemmarkers[e][m];
         if (k == 0) continue;
         n += k;
         if (pls < pls0[m]) {
@@ -520,9 +487,9 @@ void MatProps::complete_piece(int e, StrengthPiece& piece) const
     if (piece.has_slopes) return;
     const double pls = piece.pls;
     double df = 0, dd = 0, end = std::numeric_limits<double>::max();
-    double n = 0.;
+    int n = 0;
     for (int m=0; m<nmat; m++) {
-        const double k = material_weight(e, m);
+        const int k = elemmarkers[e][m];
         if (k == 0) continue;
         n += k;
         if (pls < pls0[m])
@@ -587,9 +554,9 @@ void MatProps::rsf_terms(int e, double slip_rate, double state_variable, int sta
     double e_b_avg = 0.0;
     double c_v_avg = 0.0;
     double d_c_avg = 0.0;
-    double n = 0.;
+    int n = 0;
     for (int m = 0; m < nmat; ++m) {
-        const double k = material_weight(e, m);
+        const int k = elemmarkers[e][m];
         if (k == 0) continue;
         n += k;
         d_a_avg += param_at(direct_a, m) * k;
@@ -623,7 +590,7 @@ MatProps::Weakening MatProps::plastic_weakening_rsf(int e, double pls, double sl
                                                     int state_model, bool frozen_history) const
 {
     Weakening w = weakening_means(e, pls);
-    if (w.weight == 0) {
+    if (w.n == 0) {
         w.friction = 0.0;
         dyn_fric_coeff = 0.0;
         return w;
@@ -757,9 +724,9 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
     case 1:
         {
             double d = 0.0;
-            double n = 0.;
+            int n = 0;
             for (int m = 0; m < nmat; ++m) {
-                const double k = material_weight(e, m);
+                const int k = elemmarkers[e][m];
                 if (k == 0) continue;
                 d += param_at(characteristic_distance, m) * k;
                 n += k;
@@ -780,9 +747,9 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
     case 2:
         {
             double d = 0.0;
-            double n = 0.;
+            int n = 0;
             for (int m = 0; m < nmat; ++m) {
-                const double k = material_weight(e, m);
+                const int k = elemmarkers[e][m];
                 if (k == 0) continue;
                 d += param_at(characteristic_distance, m) * k;
                 n += k;
@@ -882,12 +849,11 @@ double MatProps::rho(int e) const
 
     double TinCelsius = T - celsius0;
     double result = 0;
-    double n = 0.;
+    int n = 0;
     for (int m=0; m<nmat; m++) {
         // TODO: compressibility
-        const double weight = material_weight(e, m);
-        result += rho0[m] * (1 - alpha[m] * TinCelsius) * weight;
-        n += weight;
+        result += rho0[m] * (1 - alpha[m] * TinCelsius) * elemmarkers[e][m];
+        n += elemmarkers[e][m];
     }
     double rho = result / n;
     return rho;
@@ -918,12 +884,12 @@ double MatProps::phi0(int e) const
 
 double MatProps::perm(int e) const
 {
-    return harmonic_property(hydraulic_perm, e);
+    return harmonic_mean(hydraulic_perm, elemmarkers[e]);
 }
 
 double MatProps::alpha_fluid(int e) const
 {
-    return arithmetic_property(fluid_alpha, e);
+    return arithmetic_mean(fluid_alpha, elemmarkers[e]);
 }
 
 double MatProps::beta_fluid(int e) const
@@ -934,7 +900,7 @@ double MatProps::beta_fluid(int e) const
 
 double MatProps::rho_fluid_reference(int e) const
 {
-    return arithmetic_property(fluid_rho0, e, has_nonporous_material ? &porosity0 : nullptr);
+    return rho_fluid_reference(fluid_rho0, elemmarkers[e], has_nonporous_material ? &porosity0 : nullptr);
 }
 
 double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
@@ -945,7 +911,7 @@ double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &m
 
 double MatProps::mu_fluid(int e) const
 {
-    return arithmetic_property(fluid_visc, e, has_nonporous_material ? &porosity0 : nullptr);
+    return arithmetic_mean(fluid_visc, elemmarkers[e], has_nonporous_material ? &porosity0 : nullptr);
 }
 
 double MatProps::alpha_biot(int e) const
@@ -960,26 +926,26 @@ double MatProps::failure_pressure_coeff(int e) const
 
 double MatProps::beta_mineral(int e) const
 {
-    return arithmetic_property(grain_compressibility, e, has_nonporous_material ? &porosity0 : nullptr);
+    return arithmetic_mean(grain_compressibility, elemmarkers[e], has_nonporous_material ? &porosity0 : nullptr);
 }
 
 // Rate-and-state friction parameters
 double MatProps::d_a(int e) const
 {
-    return arithmetic_property(direct_a, e);
+    return arithmetic_mean(direct_a, elemmarkers[e]);
 }
 
 double MatProps::e_b(int e) const
 {
-    return arithmetic_property(evolution_b, e);
+    return arithmetic_mean(evolution_b, elemmarkers[e]);
 }
 
 double MatProps::c_v(int e) const
 {
-    return arithmetic_property(characteristic_velocity, e);
+    return arithmetic_mean(characteristic_velocity, elemmarkers[e]);
 }
 
 double MatProps::d_c(int e) const
 {
-    return arithmetic_property(characteristic_distance, e);
+    return arithmetic_mean(characteristic_distance, elemmarkers[e]);
 }

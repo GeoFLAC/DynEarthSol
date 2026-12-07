@@ -35,8 +35,6 @@ struct RemeshScratch {
     // Keep the old field through NN interpolation when the overlap pass supplies plastic strain.
     bool conservative_plstrain_remap = false;
     std::unique_ptr<double_vec> old_plstrain;
-    bool conservative_momentum_remap = false;
-    std::unique_ptr<array_t> old_velocity;
 
     // Per OLD node: 1 if this remesh moved (flatten_*), deleted or collapsed it
     // (detect_flatten_broken); read by barycentric_node_interpolation's "interior node not

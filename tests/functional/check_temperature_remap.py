@@ -12,8 +12,7 @@ from scipy.spatial import ConvexHull
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
-from check_momentum_remap import region_budget
-from des_test_utils import edit_checkpoint, read_config, run_des, simplex_volumes
+from des_test_utils import edit_checkpoint, read_config, region_budget, run_des, simplex_volumes
 
 
 def heat_below_floor(x, cells, density, temperature, floor):

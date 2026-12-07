@@ -25,18 +25,6 @@ int main(int argc, char **argv)
                 if (std::scanf("%lf",&first) != 1) return 1;
                 current[j][d] = first;
             }
-        if (mode == "--clipped-donor-moments") {
-            HalfSpace cut{};
-            cut.normal[0] = 1.;
-            cut.offset = -.5;
-            double moments[NODES_PER_ELEM];
-            const double volume = clipped_simplex_volume(old.view_const(nodes), current.view_const(nodes),
-                                                         &cut, 1, moments);
-            std::printf("%.17g", volume);
-            for (double value : moments) std::printf(" %.17g", value);
-            std::puts("");
-            continue;
-        }
         const SimplexOverlap result = simplex_overlap(old.view_const(nodes), current.view_const(nodes),
                                                       products, first_moments);
         std::printf("%.17g",result.volume);
