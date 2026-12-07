@@ -80,28 +80,6 @@ void init_var(const Param& param, Variables& var)
 
     // XXX: Hard coded boundary flag. If the order of ibound?? is changed
     //      in the future, the following lines have to be updated as well.
-    var.vbc_types[0] = param.bc.vbc_x0;
-    var.vbc_types[1] = param.bc.vbc_x1;
-    var.vbc_types[2] = param.bc.vbc_y0;
-    var.vbc_types[3] = param.bc.vbc_y1;
-    var.vbc_types[4] = param.bc.vbc_z0;
-    var.vbc_types[5] = param.bc.vbc_z1;
-    var.vbc_types[6] = param.bc.vbc_n0;
-    var.vbc_types[7] = param.bc.vbc_n1;
-    var.vbc_types[8] = param.bc.vbc_n2;
-    var.vbc_types[9] = param.bc.vbc_n3;
-
-    var.vbc_values[0] = param.bc.vbc_val_x0;
-    var.vbc_values[1] = param.bc.vbc_val_x1;
-    var.vbc_values[2] = param.bc.vbc_val_y0;
-    var.vbc_values[3] = param.bc.vbc_val_y1;
-    var.vbc_values[4] = param.bc.vbc_val_z0;
-    var.vbc_values[5] = param.bc.vbc_val_z1;
-    var.vbc_values[6] = param.bc.vbc_val_n0;
-    var.vbc_values[7] = param.bc.vbc_val_n1;
-    var.vbc_values[8] = param.bc.vbc_val_n2;
-    var.vbc_values[9] = param.bc.vbc_val_n3;
-
     var.vbc_vertical_div_x0[0] = 0.;
     var.vbc_vertical_div_x0[1] = param.bc.vbc_val_division_x0_min;
     var.vbc_vertical_div_x0[2] = param.bc.vbc_val_division_x0_max;
@@ -119,29 +97,6 @@ void init_var(const Param& param, Variables& var)
     var.vbc_vertical_ratio_x1[1] = param.bc.vbc_val_x1_ratio1;
     var.vbc_vertical_ratio_x1[2] = param.bc.vbc_val_x1_ratio2;
     var.vbc_vertical_ratio_x1[3] = param.bc.vbc_val_x1_ratio3;
-
-    var.hbc_types[0] = param.bc.hbc_x0;
-    var.hbc_types[1] = param.bc.hbc_x1;
-    var.hbc_types[2] = param.bc.hbc_y0;
-    var.hbc_types[3] = param.bc.hbc_y1;
-    var.hbc_types[4] = param.bc.hbc_z0;
-    var.hbc_types[5] = param.bc.hbc_z1;
-
-    var.stress_bc_types[0] = param.bc.stress_bc_x0;
-    var.stress_bc_types[1] = param.bc.stress_bc_x1;
-    var.stress_bc_types[2] = param.bc.stress_bc_y0;
-    var.stress_bc_types[3] = param.bc.stress_bc_y1;
-    var.stress_bc_types[4] = param.bc.stress_bc_z0;
-    var.stress_bc_types[5] = param.bc.stress_bc_z1;
-
-    var.stress_bc_values[0] = param.bc.stress_val_x0;
-    var.stress_bc_values[1] = param.bc.stress_val_x1;
-    var.stress_bc_values[2] = param.bc.stress_val_y0;
-    var.stress_bc_values[3] = param.bc.stress_val_y1;
-    var.stress_bc_values[4] = param.bc.stress_val_z0;
-    var.stress_bc_values[5] = param.bc.stress_val_z1;
-
-    var.vbc_val_z1_loading_period = param.bc.vbc_val_z1_loading_period;
 
     // for regular mesh
     var.nx = std::round(param.mesh.xlength/param.mesh.resolution) + 1;
@@ -207,7 +162,7 @@ void init(const Param& param, Variables& var)
     *var.volume_old = *var.volume;
     // Must precede apply_vbcs: it is the only writer of edge_vec/edge_slot, which
     // apply_vbcs reads for any node on two boundaries at once.
-    create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
+    create_boundary_normals(param, var, *var.bnormals, var.edge_vec, var.edge_slot);
     apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
@@ -776,22 +731,54 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     validate_hydraulic_boundaries(param, var);
     restore_sources(param, var, bin_chkpt);
 
-    create_boundary_normals(var, *var.bnormals, var.edge_vec, var.edge_slot);
+    if (bin_chkpt.has_array("boundary normals")) {
+        // The run keeps the normals of its starting mesh, even where a boundary bends; so
+        // does its restart. Checkpoints without them recompute them from the mesh.
+        double_vec normals(nbdrytypes * NDIMS);
+        bin_chkpt.read_array(normals, "boundary normals");
+        for (int i=0; i<nbdrytypes; ++i)
+            for (int d=0; d<NDIMS; ++d) (*var.bnormals)[i][d] = normals[i*NDIMS + d];
+        create_boundary_edges(param, var, var.edge_vec, var.edge_slot);
+    }
+    else
+        create_boundary_normals(param, var, *var.bnormals, var.edge_vec, var.edge_slot);
 
+    // Checkpoints carry the velocity the run's boundary conditions left, and those conditions
+    // as in force at their time. Applying the same conditions again would move the edge nodes
+    // of an n boundary once more, since its edge map is not a projection, so the restart
+    // applies its own only at the nodes where they give that velocity another value than the
+    // checkpoint's do; the first step then moves the mesh with them and strains it.
+    // Checkpoints without that record, or with another layout of it (vbc_controls_version),
+    // apply them everywhere. PT checkpoints carry the accepted velocity.
     bool velocity_boundary_changed = false;
     if (!param.control.has_PT) {
-        const bool has_controls = bin_chkpt.has_array("velocity boundary controls");
-        if (has_controls) {
-            const double_vec current = velocity_boundary_controls(param, var);
+        int version = 0;
+        if (bin_chkpt.has_array("boundary condition controls version"))
+            bin_chkpt.read_scalar(version, "boundary condition controls version");
+        if (version == vbc_controls_version) {
+            int count = 0;
+            bin_chkpt.read_scalar(count, "boundary condition control count");
+            if (count <= 0) die(EXIT_IO_RESTART, "Invalid boundary condition control count in checkpoint.");
+            double_vec saved(count);
+            bin_chkpt.read_array(saved, "boundary condition controls");
+            if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
+                die(EXIT_IO_RESTART, "Invalid boundary condition controls in checkpoint.");
+            velocity_boundary_changed = apply_changed_vbcs(param, var, saved, *var.vel);
+            velocity_boundary_changed |= bin_chkpt.has_array("rigid top platen") != (param.bc.vbc_z1 == 8);
+        }
+        else if (version == 0 && bin_chkpt.has_array("velocity boundary controls") &&
+                 std::all_of(std::begin(param.bc.vbc_text), std::end(param.bc.vbc_text),
+                             [](const std::string &text) { return text.empty(); })) {
+            const double_vec current = legacy_vbc_controls(param, var);
             double_vec saved(current.size());
             bin_chkpt.read_array(saved, "velocity boundary controls");
             if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
                 die(EXIT_IO_RESTART, "Invalid velocity boundary controls in checkpoint.");
             velocity_boundary_changed = saved != current;
+            if (velocity_boundary_changed) apply_vbcs(param, var, *var.vel);
         }
-        // The saved velocity belongs to the accepted step. A projection on
-        // the moved mesh can change it even at the same physical time.
-        if (!has_controls || velocity_boundary_changed) apply_vbcs(param, var, *var.vel);
+        else
+            apply_vbcs(param, var, *var.vel);
     }
 
     if (param.ic.is_restarting_weakzone) {
@@ -850,6 +837,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
 
+    const bool has_saved_speed = bin_chkpt.has_array("max_vbc_val");
+    if (has_saved_speed) {
+        double saved_speed = 0;
+        bin_chkpt.read_scalar(saved_speed, "max_vbc_val");
+        if (!std::isfinite(saved_speed))
+            die(EXIT_IO_RESTART, "Invalid boundary speed in checkpoint.");
+        dt_controls_changed |= saved_speed != var.max_vbc_val;
+    }
+
     // Absence of the marker selects the undrained rule for restart comparison.
     const bool saved_drained_limit = bin_chkpt.has_array("drained hydraulic timestep");
     if (saved_drained_limit) {
@@ -859,12 +855,17 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
     const bool wave_limit_changed = saved_drained_limit != hydraulic_uses_drained_wave_limit(param);
 
-    // Unchanged controls retain the saved next interval and velocity scale.
-    // Changed controls must use the same timestep/mass pair as a fresh stage.
+    // Build the mass with the same velocity scale used to select the next interval.
     if (dt_controls_changed || velocity_boundary_changed || hydraulic_order_changed || wave_limit_changed ||
-        (param.control.use_global_velocity_scaling && !param.control.has_PT))
+        (param.control.use_global_velocity_scaling && !param.control.has_PT)) {
         var.dt = compute_dt(param, var);
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    }
+    else if (!has_saved_speed && param.control.fixed_dt == 0) {
+        // The saved interval may have been selected with a different velocity scale.
+        var.dt = std::min(var.dt, compute_dt(param, var));
+    }
+    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
+                 *var.hmass, *var.ymass, *var.tmp_result);
     clear_inactive_pressure_nodes(var);
 
     if (param.monitor.enabled) {
