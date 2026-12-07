@@ -172,6 +172,14 @@ if npmajor < 1 or (npmajor == 1 and npminor < 8):
     eigh_vectorized = False
 
 
+def averaged_name(des, frame, name):
+    '''"<name> averaged" where the frame holds it with rows, else name. Frames of earlier builds
+    hold empty ones after a restart that had opened no averaging window yet.'''
+    with h5py.File(des.get_fn(frame), 'r') as f:
+        averaged = name + ' averaged'
+        return averaged if averaged in f and f[averaged].shape[0] > 0 else name
+
+
 def calculate_derived_data(des, frame):
     point_data = {}
     cell_data = {}
@@ -222,10 +230,7 @@ def calculate_derived_data(des, frame):
             cell_data['strain ' + des.component_names[d]] = (strain[:,d], 1)
 
     # Stress
-    try:
-        stress = des.read_field(frame, 'stress averaged')
-    except KeyError:
-        stress = des.read_field(frame, 'stress')
+    stress = des.read_field(frame, averaged_name(des, frame, 'stress'))
     tI = first_invariant(stress)
     tII = second_invariant(stress)
     cell_data['stress I'] = (tI, 1)
@@ -309,10 +314,7 @@ def process_single_frame(args):
         fvtu.write('  <PointData>\n')
 
         # averaged velocity is more stable and is preferred
-        try:
-            convert_field(des, frame, 'velocity averaged', fvtu)
-        except KeyError:
-            convert_field(des, frame, 'velocity', fvtu)
+        convert_field(des, frame, averaged_name(des, frame, 'velocity'), fvtu)
 
         convert_field(des, frame, 'force', fvtu)
         try:

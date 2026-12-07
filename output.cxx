@@ -50,11 +50,6 @@ Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
     manifest(manifest),
     peak_rss_gib(0),
     start_time(start_time),
-    // A one-step window IS the instantaneous field, and average_fields() opens a
-    // window on steps % interval == 1, which never happens for an interval of 1:
-    // the averaged buffers would stay empty and be written as zero-length arrays.
-    is_averaged(param.sim.is_outputting_averaged_fields &&
-                param.mesh.quality_check_step_interval > 1),
     average_interval(param.mesh.quality_check_step_interval),
     has_marker_output(param.sim.has_marker_output),
     hdf5_compression_level(param.sim.hdf5_compression_level),
@@ -64,6 +59,7 @@ Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
            == model_location(param.sim.restarting_from_modelname)),
     start_frame_(start_frame),
     frame(start_frame),
+    window_opened_(false),
     time0(0)
 {}
 
@@ -137,15 +133,16 @@ void Output::write_info(const Variables& var, double dt)
 
 void Output::_write(const Variables& var, bool disable_averaging)
 {
+    const bool averaged = !disable_averaging && window_opened_;
 #ifdef USEMPI
-    if (var.mpi) var.mpi->collect(var, is_averaged && !disable_averaging);
+    if (var.mpi) var.mpi->collect(var, averaged);
 #endif
     PROFILE_RANGE(__FUNCTION__);
     run_time_ns = get_nanoseconds() - start_time;
 
     double dt = var.dt;
-    double inv_dt = 0; // only used when is_averaged
-    if (!disable_averaging && is_averaged) {
+    double inv_dt = 0; // only used when averaged
+    if (averaged) {
         // time0 is the time after the window's first step: the span holds the
         // average_interval - 1 steps after it.
         dt = (var.time - time0) / (average_interval - 1);
@@ -169,7 +166,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
     bin.write_scalar(var.nseg, "nseg");
 
     bin.write_nodal_vec_array(*var.vel, "velocity", var.vel->size());
-    if (!disable_averaging && is_averaged) {
+    if (averaged) {
         // average_velocity = displacement / delta_t
         double *c0 = coord0.data();
         const double *c = var.coord->data();
@@ -188,7 +185,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
     // Strain rate and plastic strain rate do not need to be checkpointed,
     // so we don't have to distinguish averged/non-averaged variants.
     double_vec *delta_plstrain = var.delta_plstrain;
-    if (!disable_averaging && is_averaged) {
+    if (averaged) {
         // average_strain_rate = delta_strain / delta_t
         delta_plstrain = &delta_plstrain_avg;
     }
@@ -199,7 +196,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
     bin.write_array(*delta_plstrain, "plastic strain-rate", delta_plstrain->size());
 
     tensor_t *strain_rate = var.strain_rate;
-    if (!disable_averaging && is_averaged) {
+    if (averaged) {
         // average_strain_rate = delta_strain / delta_t
         strain_rate = &strain0;
         double *s0 = strain0.data();
@@ -216,7 +213,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
 
     bin.write_array(*var.viscosity, "viscosity", var.viscosity->size());
 
-    if (!disable_averaging && is_averaged) {
+    if (averaged) {
         double *s = stress_avg.data();
         double tmp = 1.0 / average_interval;   // one sample per step of the window
         #pragma omp parallel for default(none) shared(var, stress_avg, tmp, s)
@@ -343,6 +340,8 @@ void Output::write_exact_error(const Variables& var)
 
 void Output::average_fields(Variables& var)
 {
+    // The step on which the average_fields() below opens a window, here or on the compute ranks.
+    if (var.steps % average_interval == 1) window_opened_ = true;
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Average, var)) return;
 #endif

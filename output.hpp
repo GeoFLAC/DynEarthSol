@@ -24,7 +24,6 @@ private:
     // the legs chain through restart_from.
     double peak_rss_gib;
     const int64_t start_time;
-    const bool is_averaged;
     const int average_interval;
     const bool has_marker_output;
     const int hdf5_compression_level;
@@ -34,6 +33,10 @@ private:
     int64_t run_time_ns;
 
     // stuffs for averging fields
+    // Whether this run has opened an averaging window, on a step with steps % interval == 1.
+    // A restart between mesh checks opens none until the next one: its frames before then hold
+    // no averaged fields. Never for an interval of 1: a one-step window is the step's own field.
+    bool window_opened_;
     double time0;
     array_t coord0;
     tensor_t strain0;
