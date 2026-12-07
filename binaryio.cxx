@@ -86,8 +86,8 @@ void rename_to_old_backup(const char *filename) {
 
 
 HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
-                       const bool is_chkpt, const bool rename_if_exists)
-    : compression_level(hdf5_compression_level), is_checkpoint(is_chkpt)
+                       const bool rename_if_exists)
+    : compression_level(hdf5_compression_level)
 {
     if (rename_if_exists) rename_to_old_backup(filename);
 
@@ -231,15 +231,13 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
         nnode = var.nnode;
         nelem = var.nelem;
 
-        if (!is_checkpoint) {
-            write_vec3_dataset(*var.coord, "Points", nnode, Group::block);
+        write_vec3_dataset(*var.coord, "Points", nnode, Group::block);
 
-            int_vec buffer;
-            var.connectivity->pack_to(buffer);
-            int* conn_ptr = buffer.data();
-            int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
-            write_dataset(int_tmp, "Connectivity", nelem*nnode_cell, Group::block);
-        }
+        int_vec buffer;
+        var.connectivity->pack_to(buffer);
+        int* conn_ptr = buffer.data();
+        int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
+        write_dataset(int_tmp, "Connectivity", nelem*nnode_cell, Group::block);
     } else {
         kind = "marker";
         // The blocks are numbered in file order, after the grid block.
@@ -251,29 +249,25 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
         nnode = ms->get_nmarkers();
         nelem = nnode;
 
-        if (!is_checkpoint) {
-            array_t mcoord(nnode);
-            ms->calculate_marker_coord(var, mcoord); // coordinate of markers
-            write_vec3_dataset(mcoord, "Points", nnode, Group::block);
+        array_t mcoord(nnode);
+        ms->calculate_marker_coord(var, mcoord); // coordinate of markers
+        write_vec3_dataset(mcoord, "Points", nnode, Group::block);
 
-            int_vec int_tmp(nelem);
-            for (int i=0; i<nelem; i++) int_tmp[i] = i;
-            write_dataset(int_tmp, "Connectivity", nelem, Group::block);
-        }
+        int_vec int_tmp(nelem);
+        for (int i=0; i<nelem; i++) int_tmp[i] = i;
+        write_dataset(int_tmp, "Connectivity", nelem, Group::block);
     }
 
-    if (!is_checkpoint) {
-        int_vec offset(nelem+1);
-        for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
-        write_dataset(offset, "Offsets", nelem+1, Group::block);
+    int_vec offset(nelem+1);
+    for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
+    write_dataset(offset, "Offsets", nelem+1, Group::block);
 
-        uchar_vec types(nelem, cell_type);
-        write_dataset(types, "Types", nelem, Group::block);
+    uchar_vec types(nelem, cell_type);
+    write_dataset(types, "Types", nelem, Group::block);
 
-        write_scalar(nnode, "NumberOfPoints");
-        write_scalar(nelem, "NumberOfCells");
-        write_scalar(nelem * nnode_cell, "NumberOfConnectivityIds");
-    }
+    write_scalar(nnode, "NumberOfPoints");
+    write_scalar(nelem, "NumberOfCells");
+    write_scalar(nelem * nnode_cell, "NumberOfConnectivityIds");
     write_attribute(link_idx, "Index", gid_block);
     H5Gclose(gid_block);
     has_metadata = true;
@@ -370,7 +364,7 @@ template void HDF5Output::write_attribute<int>(const int_vec& A, const std::stri
 template<typename T>
 void HDF5Output::write_scalar(const T &A, const std::string& name)
 {
-    std::string full_name = "/VTKHDF/" + block_base + "/" + name;
+    std::string full_name = dataset_path(Group::block, 0, name);
     hid_t dtype_id = H5Native<T>::id();
 
     hsize_t one = 1;
@@ -433,6 +427,20 @@ hsize_t HDF5Output::group_length(Group group, std::size_t size, const char *name
     return n;
 }
 
+HDF5Output::CheckpointScope::CheckpointScope(HDF5Output &o) : out(o)
+{
+    if (H5Lexists(out.file_id, "/Checkpoint", H5P_DEFAULT) <= 0)
+        H5Gclose(out.create_group_with_order("/Checkpoint"));
+    out.in_checkpoint = true;
+}
+
+// The path of an array: in /Checkpoint inside a CheckpointScope, else in the current block.
+std::string HDF5Output::dataset_path(Group group, hsize_t len, const std::string& name) const
+{
+    if (in_checkpoint) return "/Checkpoint/" + name;
+    return "/VTKHDF/" + block_base + "/" + group_path(group, len) + name;
+}
+
 // The group of the current block that an array of len rows goes into.
 std::string HDF5Output::group_path(Group group, hsize_t len)
 {
@@ -445,7 +453,7 @@ std::string HDF5Output::group_path(Group group, hsize_t len)
 template<typename T>
 void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_t len, Group group)
 {
-    std::string full_name = "/VTKHDF/" + block_base + "/" + group_path(group, len) + name;
+    std::string full_name = dataset_path(group, len, name);
 
     hid_t space_id = H5Screate_simple(1, &len, nullptr);
 
@@ -484,7 +492,7 @@ template<typename T, int N>
 void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group,
                                int dest_N)
 {
-    std::string full_name = "/VTKHDF/" + block_base + "/" + group_path(group, len) + name;
+    std::string full_name = dataset_path(group, len, name);
 
     hsize_t dims[2] = { len, (hsize_t)N };
     hid_t space_id = H5Screate_simple(2, dims, nullptr);

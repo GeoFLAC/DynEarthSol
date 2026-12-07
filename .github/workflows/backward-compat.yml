@@ -116,12 +116,21 @@ jobs:
       - name: run compat-2d.cfg with each build
         env:
           OMP_NUM_THREADS: 2
+        # a build that has sim.checkpoint_frame_interval checkpoints only every 10th frame by
+        # default, so it gets 1; a later build checkpoints every frame and rejects the key
         run: |
           set -eu
+          if grep -q '"sim.checkpoint_frame_interval"' old/input.cxx; then
+            sed 's/^\[sim\]$/[sim]\ncheckpoint_frame_interval = 1/' \
+              tests/backward-compat/compat-2d.cfg > compat-old.cfg
+            grep -q '^checkpoint_frame_interval = 1$' compat-old.cfg
+          else
+            cp tests/backward-compat/compat-2d.cfg compat-old.cfg
+          fi
           for b in ${{ matrix.builds }}; do
             d=out/${{ matrix.name }}-$b
             mkdir -p $d
-            (cd $d && ../../exe/dynearthsol2d.$b ../../tests/backward-compat/compat-2d.cfg)
+            (cd $d && ../../exe/dynearthsol2d.$b ../../compat-old.cfg)
           done
 
       - uses: actions/upload-artifact@v4

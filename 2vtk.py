@@ -74,7 +74,7 @@ Where each frame goes, W being the work directory (the current one with -c):
 With -u -g, this model's own frames are linked into W as well when W is not
 their directory, and a real frame already at a link's name is kept. A parent
 with no frame on disk before the restart frame, as when only the restart
-frame's .save and .chkpt files were copied for the restart, ends the series
+frame's .save file was copied for the restart, ends the series
 there, with a warning. Caution: a -u -g link has a .save name, and a DES run
 writing that frame in W (a fresh run of this model there) truncates the
 linked frame through it.

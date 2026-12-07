@@ -10,9 +10,9 @@
 #include "H5Spublic.h"
 #include "array2d.hpp"
 
-// Layout revision of the frame and checkpoint files: each file's "revision" attribute, which
-// a restart checks. Bump it whenever the layout changes.
-#define FILE_REVISION 4
+// Layout revision of the frame files: each file's "revision" attribute, which a restart
+// checks. Bump it whenever the layout changes.
+#define FILE_REVISION 5
 
 struct BuildInfo;
 struct CpuInfo;
@@ -29,16 +29,17 @@ private:
     long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
     int nmarker_blocks = 0;  // marker blocks written so far
-    const bool is_checkpoint;
     std::string kind, block_base;
+    bool in_checkpoint = false;  // a CheckpointScope is open
 
-    // Where a block's array goes: into the block itself (its structure, and the checkpoint arrays
-    // that are not one value per node or element), its PointData or its CellData.
+    // Where a block's array goes: into the block itself (its structure and its scalars), its
+    // PointData or its CellData. Inside a CheckpointScope, every array goes to /Checkpoint.
     enum class Group { block, point, cell };
 
     void write_header();
     hsize_t group_length(Group group, std::size_t size, const char *name) const;
     static std::string group_path(Group group, hsize_t len);
+    std::string dataset_path(Group group, hsize_t len, const std::string& name) const;
 
     template <typename T>
     void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);
@@ -50,8 +51,19 @@ private:
 
 public:
     HDF5Output(const char *filename, const int hdf5_compression_level,
-               const bool is_chkpt=false, const bool rename_if_exists=false);
+               const bool rename_if_exists=false);
     ~HDF5Output();
+
+    // While one lives, the arrays written go to the file's /Checkpoint group, outside /VTKHDF,
+    // so ParaView does not list the restart state; each keeps its root name for the readers. A
+    // point or cell array is still checked against the block's rows.
+    class CheckpointScope
+    {
+        HDF5Output &out;
+    public:
+        explicit CheckpointScope(HDF5Output &o);
+        ~CheckpointScope() { out.in_checkpoint = false; }
+    };
 
     template<typename T>
     void write_fieldData(const T& A, const std::string& name);
@@ -73,7 +85,7 @@ public:
     { write_dataset(A, name, group_length(Group::cell, A.size(), name), Group::cell); }
 
     // A checkpoint array of any other length (per segment, per top facet, the side profiles),
-    // whole, into the block itself, where ParaView does not show it.
+    // whole; written only inside a CheckpointScope, so it goes to /Checkpoint.
     template <typename Array>
     void write_aux_array(const Array& A, const char *name)
     { write_dataset(A, name, A.size(), Group::block); }

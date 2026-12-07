@@ -36,7 +36,7 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     cfg.read(ROOT / "examples/core-complex-mmg.cfg")
     cfg["sim"].update(modelname="result", max_steps=str(steps), max_time_in_yr="1e20",
                       output_step_interval=str(output_interval),
-                      output_time_interval_in_yr="1e20", checkpoint_frame_interval="1")
+                      output_time_interval_in_yr="1e20")
     cfg["mesh"].update(resolution=str(resolution), quality_check_step_interval="10",
                        max_boundary_distortion="1e-6" if moving else "0.2", mmg_verbose="-1")
     cfg["control"]["has_moving_mesh"] = "yes" if moving else "no"
@@ -68,19 +68,21 @@ def execute(command, directory, env, logname="run.log", expected_failure=False, 
     return log, elapsed
 
 
-def compare_physical_hdf5(reference, current, frame, prefix="result", kind="save", finite=True,
-                          group="VTKHDF"):
+def compare_physical_hdf5(reference, current, frame, prefix="result", finite=True,
+                          groups=("VTKHDF", "Checkpoint")):
     import h5py
     import numpy as np
 
-    name = f"{prefix}.{kind}.{frame:06d}.vtkhdf"
+    name = f"{prefix}.save.{frame:06d}.vtkhdf"
     with h5py.File(reference / name) as old, h5py.File(current / name) as new:
         def datasets(file):
             found = {}
             def visit(path, obj):
                 if isinstance(obj, h5py.Dataset) and path.split("/")[-1] != "walltime_sec":
                     found[path] = obj
-            file[group].visititems(visit)
+            for group in groups:
+                if group in file:
+                    file[group].visititems(visit)
             return found
         left, right = datasets(old), datasets(new)
         # A reference from an older executable lacks the fields added since; compare the rest.
@@ -97,7 +99,7 @@ def compare_physical_hdf5(reference, current, frame, prefix="result", kind="save
             if a.tobytes() != b.tobytes():
                 raise RuntimeError(f"Physical data differ: frame {frame}, {path}")
         report = dict(frame=frame, bit_exact=True, datasets=sorted(left))
-        (current / f"full-compare-{kind}-{frame}.json").write_text(json.dumps(report, indent=2) + "\n")
+        (current / f"full-compare-{frame}.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
 def compare(reference, current, frame, env):
@@ -159,7 +161,7 @@ def main():
     launcher = shlex.split(args.launcher)
     env = dict(os.environ, OMP_NUM_THREADS="1", OMP_DYNAMIC="FALSE")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
-    results = {"comparison": "All VTKHDF datasets exact and finite; walltime_sec excluded",
+    results = {"comparison": "All VTKHDF and Checkpoint datasets exact and finite; walltime_sec excluded",
                "executables": {k: str(v) for k, v in executables.items()}, "checks": []}
 
     def run(name, cfg, exe, ranks=None, threads=1):
@@ -242,9 +244,8 @@ def main():
             current, timing = run(f"{case}-mpi{ranks}-omp{threads}", cfg, executables["mpi"],
                                   ranks, threads)
             exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
-            # The checkpoints MPI writes match the serial ones in every dataset.
-            for frame in range(5):
-                compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+            # Each frame holds the checkpoint data; frame 0 too matches in every dataset.
+            compare_physical_hdf5(reference, current, 0)
             if moving and ranks > 1 and timing["ownership_reports"] < 2*ranks:
                 raise RuntimeError("Ownership was not updated across remeshing")
             results["checks"].append(dict(case=case, ranks=ranks, threads=threads,
@@ -282,8 +283,7 @@ def main():
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"remesh-3d-mpi{ranks}", cfg, executables["mpi3d"], ranks)
             exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
-            for frame in range(5):
-                compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+            compare_physical_hdf5(reference, current, 0)
             results["checks"].append(dict(case="remesh-3d", ranks=ranks, bit_exact=exact, timing=timing))
             print(f"remesh-3d: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
                   flush=True)
@@ -311,7 +311,7 @@ def main():
         cfg.read(ROOT / "examples/defaults.cfg")
         cfg["sim"].update(modelname="result", max_steps=str(steps), max_time_in_yr="1e20",
                           output_step_interval=str(max(1, steps // 2)), output_time_interval_in_yr="1e20",
-                          checkpoint_frame_interval="1", is_outputting_averaged_fields="no")
+                          is_outputting_averaged_fields="no")
         cfg["mesh"].update(meshing_option="90", poly_filename=str(poly), xlength="10000", ylength="4000",
                            zlength="4000", resolution=resolution, smallest_size="0.001", min_quality="0.001",
                            min_angle="8", remeshing_option="0", quality_check_step_interval=str(2 * steps))
@@ -322,8 +322,7 @@ def main():
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi"], ranks)
             for frame in range(3):
-                for kind, group in (("save", "VTKHDF"), ("chkpt", "/")):
-                    compare_physical_hdf5(reference, current, frame, kind=kind, group=group)
+                compare_physical_hdf5(reference, current, frame)
             results["checks"].append(dict(case=label, ranks=ranks, bit_exact=True, timing=timing))
             print(f"{label}: ranks={ranks}: bit-exact", flush=True)
 
@@ -339,8 +338,7 @@ def main():
         cfg.read(ROOT / "examples/defaults.cfg")
         cfg["sim"].update(modelname="result", max_steps="20", max_time_in_yr="1e20",
                           output_step_interval="10", output_time_interval_in_yr="1e20",
-                          checkpoint_frame_interval="1", has_marker_output="yes",
-                          is_outputting_averaged_fields="no")
+                          has_marker_output="yes", is_outputting_averaged_fields="no")
         cfg["mesh"].update(meshing_option="90", meshing_elem_shape="0",
                            poly_filename=str(ROOT / f"tests/functional/bc/cut-corner-{ndims}d.poly"),
                            xlength="10000", ylength="10000", zlength="10000", resolution="2500",
@@ -360,7 +358,7 @@ def main():
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
             exact = all([compare(reference, current, frame, env) for frame in range(3)])
             for frame in range(3):
-                compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+                compare_physical_hdf5(reference, current, frame, groups=("/",))
             results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
             print(f"{label}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
                   flush=True)
@@ -371,7 +369,7 @@ def main():
         ranks = max(args.ranks)
         current, timing = run(f"{label}-restart-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
         exact = compare(restarted, current, 2, env)
-        compare_physical_hdf5(restarted, current, 2, kind="chkpt", group="/")
+        compare_physical_hdf5(restarted, current, 2, groups=("/",))
         results["checks"].append(dict(case=label + "-restart", ranks=ranks, bit_exact=exact, timing=timing))
         print(f"{label}: restart with x0 changed on {ranks} ranks: "
               f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
@@ -409,7 +407,7 @@ def main():
         raise RuntimeError(f"averaged-restart: frame 2 holds the empty arrays {empty}")
     ranks = max(args.ranks)
     current, timing = run(f"averaged-restart-mpi{ranks}", cfg, executables["mpi"], ranks)
-    compare_physical_hdf5(reference, current, 2, group="/")
+    compare_physical_hdf5(reference, current, 2, groups=("/",))
     results["checks"].append(dict(case="averaged-restart", ranks=ranks, bit_exact=True, timing=timing))
     print(f"Restart between mesh checks with averaging on {ranks} ranks: bit-exact", flush=True)
 

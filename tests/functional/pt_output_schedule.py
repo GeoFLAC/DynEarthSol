@@ -44,8 +44,8 @@ def main():
     # Use the solver YEAR2SEC constant, not a calendar-year approximation.
     year_seconds = 365.2422 * 86400
     interval = (0.2 if args.schedule == 'catchup' else 2.5) * dt / year_seconds
-    cfg['sim'].update(max_steps='64' if args.schedule == 'overflow' else '18', max_time_in_yr='1', has_initial_checkpoint='yes',
-                      checkpoint_frame_interval='1', is_outputting_averaged_fields='no',
+    cfg['sim'].update(max_steps='64' if args.schedule == 'overflow' else '18', max_time_in_yr='1',
+                      is_outputting_averaged_fields='no',
                       has_output_during_remeshing='no',
                       output_step_interval='3' if args.schedule in ('step', 'step-default') else
                       ('4' if args.schedule == 'mixed' else '100000000' if args.schedule == 'overflow' else '2147483647'),
@@ -78,10 +78,7 @@ def main():
             if frame < 1:
                 continue
             data = fields(output / f'{phase}.save.{frame:06d}')
-            # The resumed run rewrites its initial save, not its source checkpoint.
-            if phase == 'fresh' or frame != 1:
-                checkpoint = fields(output / f'{phase}.chkpt.{frame:06d}')
-                assert math.isfinite(struct.unpack('d', checkpoint['reference_frame_time'])[0]), 'Nonfinite output clock'
+            assert math.isfinite(struct.unpack('d', data['reference_frame_time'])[0]), 'Nonfinite output clock'
             rows.append((frame, struct.unpack('i', data['steps'])[0],
                          struct.unpack('d', data['time_sec'])[0]))
         histories[phase] = rows
@@ -116,12 +113,11 @@ def main():
         for frame, step, time in histories['resumed'][1:]:
             other, expected_time = reference[step]
             assert time == expected_time
-            for suffix in ('save', 'chkpt'):
-                a = fields(output/f'reference.{suffix}.{other:06d}')
-                b = fields(output/f'resumed.{suffix}.{frame:06d}')
-                differences[f'{suffix}.{frame}'] = [key for key in a.keys() | b.keys()
-                    if key.split('/')[-1] not in clock | {'walltime_sec', 'provenance'}
-                    and a.get(key) != b.get(key)]
+            a = fields(output/f'reference.save.{other:06d}')
+            b = fields(output/f'resumed.save.{frame:06d}')
+            differences[f'save.{frame}'] = [key for key in a.keys() | b.keys()
+                if key.split('/')[-1] not in clock | {'walltime_sec', 'provenance'}
+                and a.get(key) != b.get(key)]
         result = dict(method=args.method, schedule=args.schedule, step_after_restart=args.step_after_restart,
                       time_after_restart=args.time_after_restart,
                       histories=histories, differences=differences)
@@ -131,17 +127,16 @@ def main():
         return
     if histories['fresh'] == histories['resumed']:
         for frame, _, _ in histories['fresh'][1:]:
-            for suffix in ('save', 'chkpt'):
-                a = fields(output / f'fresh.{suffix}.{frame:06d}')
-                b = fields(output / f'resumed.{suffix}.{frame:06d}')
-                differences[f'{suffix}.{frame}'] = [key for key in a.keys() | b.keys()
-                    if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a.get(key) != b.get(key)]
+            a = fields(output / f'fresh.save.{frame:06d}')
+            b = fields(output / f'resumed.save.{frame:06d}')
+            differences[f'save.{frame}'] = [key for key in a.keys() | b.keys()
+                if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a.get(key) != b.get(key)]
     result = {'method': args.method, 'schedule': args.schedule, 'histories': histories, 'differences': differences}
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert histories['fresh'] == histories['resumed'], result
     assert len(histories['fresh']) > 1, 'No post-restart output compared'
     assert not any(differences.values()), result
-    print(f'PASS: {args.schedule} schedule and all subsequent save/checkpoint payloads exact')
+    print(f'PASS: {args.schedule} schedule and all subsequent frame payloads exact')
 
 
 if __name__ == '__main__':

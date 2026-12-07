@@ -201,25 +201,26 @@ class Dynearthsol:
 
 
 class DynearthsolCheckpoint(Dynearthsol):
-    '''Read chkpt file of 2D/3D DynEarthSol'''
+    '''Read the checkpoint data of 2D/3D DynEarthSol. Every frame file holds it, except the frame
+    written at a fatal error, in its /Checkpoint group with root names; that frame's
+    /Checkpoint holds at most the marker ids. read_field() and read_markers() return it like any
+    other frame data.'''
 
     def __init__(self, modelname, frame):
-        self.suffix = 'chkpt'
+        self.suffix = 'save'
         self.modelname = modelname
         self.read_info()
         self.read_header(frame)
+        if self.revision < 5:
+            raise IOError('{0} has layout revision {1}: its checkpoint is in a separate file. '
+                          'Convert the pair with utils/convert_checkpoint.py'.format(
+                              self.get_fn(frame), self.revision))
         return
 
 
     def read_markers(self, frame, markername):
-        '''Read and return the marker data a checkpoint holds: last_id, reserved_space and
-        genesis. Positions, element, mattype and time are in the save frame
-        (Dynearthsol.read_markers).'''
-        if frame != self._header_frame: self.read_header(frame)
-        import h5py
-        with h5py.File(self.get_fn(frame), 'r') as f:
-            last_id = f[markername+'.last_id'][0]
-            reserved_space = f[markername+'.reserved_space'][0]
-            genesis = f[markername+'.genesis'][:]
-        return {'size': len(genesis), markername+'.last_id': int(last_id),
-                markername+'.reserved_space': int(reserved_space), markername+'.genesis': genesis}
+        'Read and return marker data; last_id and reserved_space as int.'
+        marker_data = super().read_markers(frame, markername)
+        for key in ('last_id', 'reserved_space'):
+            marker_data[markername+'.'+key] = int(marker_data[markername+'.'+key][0])
+        return marker_data

@@ -41,7 +41,7 @@ The viscosity's activation-volume factor is checked against exp(P·V/(nRT)).
 
 `../functional/pt_initial_checkpoint.py EXECUTABLE CONFIG OUTPUT_DIRECTORY`
 uses a supplied short PT case to check that frame-zero initialization
-is complete, then compares all physical save/checkpoint fields after a frame-zero
+is complete, then compares all physical frame fields after a frame-zero
 restart. Only wall-clock metadata is excluded from byte comparisons.
 
 The initial fixture was authored by Qwen3.8-27B-FP8 under supervision. Codex added

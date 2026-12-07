@@ -7,6 +7,9 @@ Usage: frame_layout.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
    boundary, so the boundary segments are as many as the nodes (6); at 0.4 km neither holds
    (17 nodes, 19 elements, 13 segments). Frame 0 of each must hold the same names in
    PointData and in CellData.
+Each box also needs its restart state in the /Checkpoint group, outside VTKHDF, where ParaView
+does not list it: none of its names is in PointData, CellData or the grid block, and each has
+its root name.
 The output directory keeps the configs, logs and frames.
 """
 import argparse
@@ -30,6 +33,12 @@ def run_box(executable, source, output, name, resolution, timeout):
     with h5py.File(output / (name + '.save.000000.vtkhdf'), 'r') as f:
         sizes = int(f['nnode'][0]), int(f['nelem'][0]), int(f['nseg'][0])
         groups = {g: set(f['VTKHDF/grid/' + g]) for g in ('PointData', 'CellData')}
+        checkpoint = set(f['Checkpoint'])
+        shown = groups['PointData'] | groups['CellData'] | set(f['VTKHDF/grid'])
+        if not checkpoint or checkpoint & shown or any(n not in f for n in checkpoint):
+            sys.exit(f'FAIL {name}: /Checkpoint holds {sorted(checkpoint)}; in VTKHDF too: '
+                     f'{sorted(checkpoint & shown)}; without a root name: '
+                     f'{sorted(n for n in checkpoint if n not in f)}')
     return sizes, groups
 
 
@@ -58,7 +67,8 @@ def main():
                 sys.exit(f'FAIL: {group} differs where {name}: only there '
                          f'{sorted(tie[group] - apart[group])}, missing {sorted(apart[group] - tie[group])}')
     print(f'PASS: {len(apart["PointData"])} nodal and {len(apart["CellData"])} element arrays are '
-          'in the groups of a mesh with neither')
+          'in the groups of a mesh with neither; '
+          'the restart state is in /Checkpoint only, with its root names')
 
 
 if __name__ == '__main__':
