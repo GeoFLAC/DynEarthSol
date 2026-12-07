@@ -79,11 +79,15 @@ jobs:
       working-directory: ./tests/earthquake-moment-test
       run: make ndims=2 check && make ndims=3 check
 
-    # One run of 2d-ep-irregular.cfg, with remeshing, restarted from each frame, also those
-    # before and after a remesh; it also checks the Python readers. The geotherm and thermal
-    # expansion make the remesh's bottom-temperature reset change the masses, so the restart
-    # from the frame after a remesh fails if remesh() builds them before that reset.
-    - name: test 2d restart from every frame, with remesh frames, averaged output, monitor points and a geotherm
+    # One run of 2d-ep-irregular.cfg, restarted from each frame, also those before and after a
+    # remesh; it also checks the Python readers. The geotherm and thermal expansion make the
+    # remesh's bottom-temperature reset change the masses, so the restart from the frame after a
+    # remesh fails if remesh() builds them before that reset. min_quality = 0.99 remeshes at every
+    # quality check; a check interval equal to output_step_interval puts one remesh at each averaged
+    # frame and keeps the restarts few. The viscous law gives about 1e20-1e22 Pa s, inside
+    # the limits, so the resumed remesh's viscosity reads the step's strain rate; it then fails if
+    # the frame holds only the averaged one.
+    - name: test 2d restart from every frame, with remesh frames, averaged output, viscosity, monitor points and a geotherm
       run: >-
         OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
         "$RUNNER_TEMP/restart-every-frame" --set sim.has_output_during_remeshing=yes
@@ -92,6 +96,9 @@ jobs:
         --set 'monitor.points_z=[-2e3, -5e3]' --set monitor.remesh_output=both
         --set monitor.step_interval=500 --set monitor.output_stress=yes
         --set bc.mantle_temperature=1273 --set 'mat.alpha=[3e-5]'
+        --set mat.rheology_type=elasto-visco-plastic --set mat.min_viscosity=1e18
+        --set 'mat.visc_coefficient=[6e-20]' --set 'mat.visc_activation_energy=[0]'
+        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
 
     - name: test 2d frame layout, the array groups
       run: >-

@@ -206,31 +206,35 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     bin.write_cell_array(*var.plstrain, "plastic strain");
 
-    // Strain rate and plastic strain rate do not need to be checkpointed,
-    // so we don't have to distinguish averged/non-averaged variants.
-    double_vec *delta_plstrain = var.delta_plstrain;
-    if (averaged) {
-        // average_strain_rate = delta_strain / delta_t
-        delta_plstrain = &delta_plstrain_avg;
+    // The step's own values and the window's averages; a restart reads the increment, not this
+    // rate. A fatal-error frame of init() may come before the step's dt; its rate is not finite.
+    if (is_checkpoint && var.last_step_dt == 0)
+        die(EXIT_INTERNAL_ASSERT, "Output: the plastic strain rate needs the step's dt, which is 0.");
+    {
+        double_vec rate(var.delta_plstrain->size());
+        #pragma omp parallel for default(none) shared(var, rate)
+        for (std::size_t e = 0; e < rate.size(); ++e)
+            rate[e] = (*var.delta_plstrain)[e] / var.last_step_dt;
+        bin.write_cell_array(rate, "plastic strain-rate");
     }
     #pragma omp parallel for default(none) shared(var, delta_plstrain_avg, inv_dt)
     for (std::size_t i=0; i<delta_plstrain_avg.size(); ++i) {
         delta_plstrain_avg[i] *= inv_dt;
     }
-    bin.write_cell_array(*delta_plstrain, "plastic strain-rate");
+    if (averaged)
+        bin.write_cell_array(delta_plstrain_avg, "plastic strain-rate averaged");
 
-    tensor_t *strain_rate = var.strain_rate;
+    bin.write_cell_array(*var.strain_rate, "strain-rate");
     if (averaged) {
         // average_strain_rate = delta_strain / delta_t
-        strain_rate = &strain0;
         double *s0 = strain0.data();
         const double *s = var.strain->data();
         #pragma omp parallel for default(none) shared(var, strain0, inv_dt, s, s0)
         for (int i=0; i<strain0.num_elements(); ++i) {
             s0[i] = (s[i] - s0[i]) * inv_dt;
         }
+        bin.write_cell_array(strain0, "strain-rate averaged");
     }
-    bin.write_cell_array(*strain_rate, "strain-rate");
 
     bin.write_cell_array(*var.strain, "strain");
     bin.write_cell_array(*var.stress, "stress");
@@ -471,6 +475,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     bin.write_scalar(var.motion_dt, "motion dt");
     bin.write_scalar(1, "motion dt version");
+    bin.write_scalar(var.last_step_dt, "last step dt");
+    bin.write_cell_array(*var.delta_plstrain, "plastic strain increment");
     bin.write_scalar(var.max_global_vel_mag, "max_global_vel_mag");
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 

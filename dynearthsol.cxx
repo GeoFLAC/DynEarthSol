@@ -175,6 +175,7 @@ void init(const Param& param, Variables& var)
     // The RSF state variable is initialized below; skip its bound for this
     // bootstrap call. main() recomputes dt after state initialization.
     var.dt = compute_dt(param, var, false);
+    var.last_step_dt = var.dt;
 
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
@@ -332,6 +333,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             // An unversioned checkpoint can carry the initial dt from a fixed mesh.
             var.motion_dt = 0.0;
         }
+        bin.read_scalar(var.last_step_dt, "last step dt");
         bin.read_scalar(var.max_global_vel_mag, "max_global_vel_mag");
         bin.read_scalar(var.reference_frame_time, "reference_frame_time");
         bin.read_scalar(var.last_remesh_time, "last_remesh_time");
@@ -595,16 +597,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         std::cout << ".\n";
     }
 
-    // the following fields are not required for restarting, yet
-    {
-        // for shear heating
-        bin.read_array(*var.strain_rate, "strain-rate");
-        // for tidal heating
-        bin.read_array(*var.viscosity, "viscosity");
-        bin.read_array(*var.force, "force");
-        // delta_plstrain carries per-element state across steps:
-        bin.read_array(*var.delta_plstrain, "plastic strain-rate");
-    }
+    // The restarted run's first frame (unaveraged, write_exact()) and a resumed remesh read these
+    // values; an averaged frame holds this step's values under these names too (Output::_write).
+    bin.read_array(*var.strain_rate, "strain-rate");
+    bin.read_array(*var.viscosity, "viscosity");
+    bin.read_array(*var.force, "force");
+    bin.read_array(*var.delta_plstrain, "plastic strain increment");
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 
@@ -842,6 +840,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
             *var.strain_rate,
             *var.ppressure, *var.dppressure, *var.vel,
             *var.dyn_fric_coeff, *var.state_variable);
+        var.last_step_dt = var.dt;
 
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
         update_velocity(var, *var.vel);
@@ -1122,8 +1121,10 @@ int main(int argc, const char* argv[])
     // Publish and monitor the accepted initial state, not the pre-equilibrium
     // candidate. The first checkpoint therefore records initialization as done.
     if (param.ic.has_body_force_adjustment && !var.initial_equilibrium_done) {
-        if (param.control.has_PT)
+        if (param.control.has_PT) {
             require_pt_convergence(param, var, run_initial_equilibrium_pt(param, var));
+            var.last_step_dt = var.dt;
+        }
     }
     var.initial_equilibrium_done = true;
     param.ic.has_body_force_adjustment = false;
@@ -1234,6 +1235,7 @@ int main(int argc, const char* argv[])
         // Objective rotation still belongs to the current physical step, even
         // if the update below selects var.dt for the next step.
         const double rotation_dt = var.dt;
+        var.last_step_dt = var.dt;   // the frame's plastic strain rate divides by it
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         if (param.control.has_moving_mesh)

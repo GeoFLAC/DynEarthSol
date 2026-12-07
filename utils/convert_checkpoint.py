@@ -181,6 +181,27 @@ def add_element_sizes(path):
     return 'without MMG, element-size records added'
 
 
+def add_plastic_strain_increment(path):
+    '''Add the step's plastic-strain increment and the dt of its step, which DES reads from the
+    checkpoint data, to a converted pair that lacks them. A pair held the increment as
+    'plastic strain-rate', and its 'dt' is the next step's. A pair with averaged output (it holds
+    'stress averaged') held the window's rate there instead: its increment is that rate times
+    'dt', so that the restarted run's first frame, which writes the increment over its dt, shows
+    the pair's rate. Returns a note.'''
+    added = []
+    with h5py.File(path, 'r+') as f:
+        if 'plastic strain increment' not in f:
+            increment = f['plastic strain-rate'][()]
+            if 'stress averaged' in f:
+                increment = increment * f['dt'][0]
+            f.create_dataset('plastic strain increment', data=increment)
+            added.append('plastic strain increment')
+        if 'last step dt' not in f:
+            f.create_dataset('last step dt', data=f['dt'][()])
+            added.append('last step dt')
+    return ', added %s' % ' and '.join(added) if added else ''
+
+
 def add_frame_sizes(path, source, model, frame):
     """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
     PATH, converted from SOURCE, if it holds none of them; say which."""
@@ -350,7 +371,8 @@ def build_frame(kind, src, out, model, frame):
     else:
         shutil.copyfile(src['save'] + '.vtkhdf', out)
     is_pair = kind != 'checkpoint frame'
-    sizes = add_frame_sizes(out, src['save'], model, frame) if is_pair else ''
+    sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
+             if is_pair else '')
     return add_element_sizes(out) + sizes
 
 

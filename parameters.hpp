@@ -886,6 +886,7 @@ struct Variables {
     double last_remesh_time; // Deborah-number timescale for the remesh stress blend
     double dt;
     double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
+    double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;

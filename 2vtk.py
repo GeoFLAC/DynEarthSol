@@ -213,8 +213,8 @@ def calculate_derived_data(des, frame):
         point_data['location_y'] = (map1, 1)
     
     # Element-based
-    # Strain Rate
-    strain_rate = des.read_field(frame, 'strain-rate')
+    # Strain Rate: the averaged one, as for the stress below
+    strain_rate = des.read_field(frame, averaged_name(des, frame, 'strain-rate'))
     srII = second_invariant(strain_rate)
     cell_data['strain-rate II log10'] = (np.log10(srII+1e-45), 1)
     
@@ -387,7 +387,7 @@ def process_single_frame(args):
 
         convert_field(des, frame, 'mesh quality', fvtu)
         convert_field(des, frame, 'plastic strain', fvtu)
-        convert_field(des, frame, 'plastic strain-rate', fvtu)
+        convert_field(des, frame, averaged_name(des, frame, 'plastic strain-rate'), fvtu)
         try:
             convert_field(des, frame, 'radiogenic source', fvtu)
         except KeyError:
@@ -878,6 +878,7 @@ def convert_field(des, frame, name, fvtu):
 
         vtk_dataarray(fvtu, tmp, name, 3)
     else:
+        if name == 'plastic strain-rate averaged': name = 'plastic strain-rate'
         vtk_dataarray(fvtu, field, name)
     return
 

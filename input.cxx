@@ -74,9 +74,11 @@ static void declare_parameters(opt::Registry &cfg,
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
          "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
-         "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, and stress.\n"
-         "no: output instantaneous fields. The velocity and strain-rate might oscillate temporally.\n"
-         "yes: output field variables averaged over mesh.quality_check_step_interval time steps.\n")
+         "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, "
+         "plastic strain rate and stress.\n"
+         "no: output instantaneous fields only. The velocity and strain-rate might oscillate temporally.\n"
+         "yes: also output them averaged over mesh.quality_check_step_interval time steps, as \"velocity "
+         "averaged\", \"strain-rate averaged\", \"plastic strain-rate averaged\" and \"stress averaged\".\n")
         // For rate-and-state + earthquake output control
         ("sim.earthquake_output_step_interval", opt::value<int>(&p.sim.earthquake_output_step_interval)->default_value(50),
          "Output step interval while earthquake mode is active.")

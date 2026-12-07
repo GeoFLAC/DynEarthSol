@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 '''Check that the current tools and DES still use the output of an earlier build.
 
-usage: python tests/backward-compat/check_backward_compat.py OLD_DIR EXE [-w WORK]
+usage: python tests/backward-compat/check_backward_compat.py OLD_DIR EXE [-w WORK] [-y]
 
 OLD_DIR holds the output of compat-2d.cfg (model "compat") from an earlier build, in
 either format; EXE is the current dynearthsol2d. The check
@@ -10,7 +10,9 @@ either format; EXE is the current dynearthsol2d. The check
   2. converts the last checkpoint with utils/convert_checkpoint.py: the last .chkpt
      file, or for a build without them the last frame that holds the checkpoint,
      with its marker file if the build wrote the markers apart;
-  3. restarts EXE from it for one more frame, whose datasets must be finite;
+  3. restarts EXE from it for one more frame, whose datasets must be finite; the run's first
+     frame, which repeats the checkpoint's step, must hold the checkpoint's strain rate,
+     viscosity, stress, plastic strain and plastic strain rate (with -y, a non-zero one);
   4. converts that frame with 2vtk.py.
 It stops at the first step that fails. WORK (default: a new temporary directory)
 receives the converted files and the restarted run.
@@ -31,6 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 MODEL = 'compat'
 CFG = os.path.join(HERE, 'compat-2d.cfg')
 TIMEOUT = 900       # seconds per command; the case runs in seconds
+REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
 
 
 def fail(msg):
@@ -86,11 +89,48 @@ def convert(tool, model, outdir, numbers):
                 fail('%s wrote no %s' % (tool, out))
 
 
+def check_first_frame(old, work, last, is_vtkhdf, yielding):
+    '''The restarted run's first frame repeats the checkpoint's step from the values the restart
+    read, which frame last + 1 does not show. It must hold the checkpoint's strain rate,
+    viscosity, stress and plastic strain, and its plastic strain rate: the frame's own, where the
+    frame holds the checkpoint; for a pair, the window's rate of an averaged frame and the
+    increment over the step's dt otherwise. With YIELDING, that rate must be non-zero somewhere,
+    or this check covers nothing. Returns a note.'''
+    converted = os.path.join(work, 'restart', '%s.save.%06d.vtkhdf' % (MODEL, last))
+    first = os.path.join(work, 'run', 'rst.save.%06d.vtkhdf' % last)
+    if not os.path.isfile(first):
+        fail('the restart wrote no %s' % first)
+    pair = True
+    if is_vtkhdf:
+        with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
+            pair = int(h.attrs['revision']) != REVISION
+    with h5py.File(converted, 'r') as c, h5py.File(first, 'r') as r:
+        for name in ('strain-rate', 'viscosity', 'stress', 'plastic strain'):
+            if not np.array_equal(c[name][()].reshape(-1), r[name][()].reshape(-1)):
+                fail('%s: %s differs from the checkpoint\'s' % (first, name))
+        rate = c['plastic strain-rate'][()]
+        if yielding and not np.any(rate):
+            fail('frame %d of %s holds no plastic strain rate, and -y asks for one' % (last, old))
+        averaged = 'stress averaged' in c
+        if pair and not averaged:
+            rate = rate / c['dt'][0]
+        # An averaged pair's rate went through * dt in the converter and / dt in DES: a few
+        # roundings, far below 1e-12.
+        if not np.allclose(r['plastic strain-rate'][()], rate, rtol=1e-12, atol=0):
+            fail('%s: plastic strain-rate is not the checkpoint\'s %s' % (
+                first, 'rate' if averaged or not pair else 'increment over its dt'))
+    return ('the first restarted frame holds the checkpoint\'s fields and its plastic strain rate '
+            '(%s, max %.3e)' % ('a frame' if not pair else 'an averaged pair' if averaged else 'a pair',
+                               np.abs(rate).max()))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('old', help='directory with the earlier build\'s output of compat-2d.cfg')
     p.add_argument('exe', help='the current dynearthsol2d')
     p.add_argument('-w', dest='work', help='work directory (default: a new temporary one)')
+    p.add_argument('-y', dest='yielding', action='store_true',
+                   help='the checkpoint\'s step yields: its plastic strain rate must be non-zero')
     args = p.parse_args()
     old = os.path.abspath(args.old)
     exe = os.path.abspath(args.exe)
@@ -116,11 +156,14 @@ def main():
     print('2. ' + msg.splitlines()[0])
 
     # 3. the current DES restarts from it and writes one more finite frame
-    # The step as the restart takes it, from the converted frame.
+    # The step as the restart takes it, from the converted frame. The restart averages as its run
+    # did: an averaged run writes frames only on quality-check steps, which step + 100 may miss.
     with h5py.File(os.path.join(work, 'restart', '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
         step = int(h['steps'][0])
+        averaged = 'stress averaged' in h
     keys = ('[sim]\nis_restarting = yes\nrestarting_from_modelname = %s\nrestarting_from_frame = %d\n'
-            % (os.path.join(work, 'restart', MODEL), last))
+            'is_outputting_averaged_fields = %s\n'
+            % (os.path.join(work, 'restart', MODEL), last, 'yes' if averaged else 'no'))
     cfg = open(CFG).read()
     cfg = re.sub(r'^max_steps = .*$', 'max_steps = %d' % (step + 100), cfg, flags=re.M)
     cfg = re.sub(r'^modelname = .*$', 'modelname = rst', cfg, flags=re.M)
@@ -152,6 +195,7 @@ def main():
         fail('%s has non-finite values in %s' % (new, ', '.join(bad)))
     print('3. %s restarted from frame %d (step %d) and wrote frame %d, all fields finite'
           % (os.path.basename(exe), last, step, last + 1))
+    print('   ' + check_first_frame(old, work, last, is_vtkhdf, args.yielding))
 
     # 4. the current 2vtk.py converts the restarted run's new frame
     convert('2vtk.py', os.path.join(work, 'run', 'rst'), os.path.join(work, 'vtk-rst'), [last + 1])
