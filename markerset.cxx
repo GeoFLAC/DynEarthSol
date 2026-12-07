@@ -858,7 +858,7 @@ void MarkerSet::write_chkpt_file(T &bin) const
 {
     bin.write_scalar(_last_id, _name + ".last_id");
     bin.write_scalar(_reserved_space, _name + ".reserved_space");
-    bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
+    bin.write_point_array(*_genesis, (_name + ".genesis").c_str());
 }
 
 template
@@ -894,17 +894,16 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
 {
     PROFILE_RANGE_DETAIL("write markersets");
 
-    bin.write_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
-    bin.write_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
-    bin.write_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
-    bin.write_array(*_id, (_name + ".id").c_str(), _nmarkers);
-    bin.write_array(*_time, (_name + ".time").c_str(), _nmarkers);
-    bin.write_array(*_z, (_name + ".z").c_str(), _nmarkers);
-    bin.write_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
-    bin.write_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
+    bin.write_point_array(*_eta, (_name + ".eta").c_str());
+    bin.write_point_array(*_elem, (_name + ".elem").c_str());
+    bin.write_point_array(*_mattype, (_name + ".mattype").c_str());
+    bin.write_point_array(*_id, (_name + ".id").c_str());
+    bin.write_point_array(*_time, (_name + ".time").c_str());
+    bin.write_point_array(*_z, (_name + ".z").c_str());
+    bin.write_point_array(*_distance, (_name + ".distance").c_str());
+    bin.write_point_array(*_slope, (_name + ".slope").c_str());
 
-    // temporary show results
-    bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
+    bin.write_point_array(*_genesis, (_name + ".genesis").c_str());
 
 }
 

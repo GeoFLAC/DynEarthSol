@@ -26,13 +26,27 @@ class HDF5Output
 private:
     hid_t file_id = -1;
     const int compression_level;
-    long nnode = 0, nelem = 0, nseg = 0, etop = 0, nnode_cell = 0;
+    long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
     int nmarker_blocks = 0;  // marker blocks written so far
     const bool is_checkpoint;
     std::string kind, block_base;
 
+    // Where a block's array goes: into the block itself (its structure, and the checkpoint arrays
+    // that are not one value per node or element), its PointData or its CellData.
+    enum class Group { block, point, cell };
+
     void write_header();
+    hsize_t group_length(Group group, std::size_t size, const char *name) const;
+    static std::string group_path(Group group, hsize_t len);
+
+    template <typename T>
+    void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);
+    template <typename T, int N>
+    void write_dataset(const Array2D<T,N>& A, const char *name, hsize_t len, Group group,
+                       int dest_N = -1);
+    void write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *name, hsize_t len,
+                            Group group);
 
 public:
     HDF5Output(const char *filename, const int hdf5_compression_level,
@@ -45,16 +59,28 @@ public:
     template <typename T>
     void write_scalar(const T& A, const std::string& name);
 
-    template <typename T>
-    void write_array(const std::vector<T>& A, const char *name, hsize_t len);
+    // The group sets the length: the block's points or cells. A marker array may hold more rows
+    // than markers (its reserved space); the rows past the markers are not written.
 
-    template <typename T>
-    void write_aux_array(const std::vector<T>& A, const char *name, hsize_t len);
+    // One value per node (or per marker, in a marker block), into PointData.
+    template <typename Array>
+    void write_point_array(const Array& A, const char *name)
+    { write_dataset(A, name, group_length(Group::point, A.size(), name), Group::point); }
 
-    template <typename T, int N>
-    void write_array(const Array2D<T,N>& A, const char *name, hsize_t len, int dest_N = -1);
+    // One value per element, into CellData.
+    template <typename Array>
+    void write_cell_array(const Array& A, const char *name)
+    { write_dataset(A, name, group_length(Group::cell, A.size(), name), Group::cell); }
 
-    void write_nodal_vec_array(const Array2D<double,NDIMS>& A, const char *name, hsize_t len);
+    // A checkpoint array of any other length (per segment, per top facet, the side profiles),
+    // whole, into the block itself, where ParaView does not show it.
+    template <typename Array>
+    void write_aux_array(const Array& A, const char *name)
+    { write_dataset(A, name, A.size(), Group::block); }
+
+    // A nodal vector, into PointData; in 2D with a zero third component, for ParaView's glyphs.
+    void write_point_vec_array(const Array2D<double,NDIMS>& A, const char *name)
+    { write_vec3_dataset(A, name, group_length(Group::point, A.size(), name), Group::point); }
 
     void write_attribute(const std::string& A, const std::string& name, hid_t& vtkgrpBlock_id);
     template <typename T>

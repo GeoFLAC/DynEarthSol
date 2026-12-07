@@ -232,16 +232,13 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
         nelem = var.nelem;
 
         if (!is_checkpoint) {
-            write_nodal_vec_array(*var.coord, "Points", nnode);
+            write_vec3_dataset(*var.coord, "Points", nnode, Group::block);
 
             int_vec buffer;
             var.connectivity->pack_to(buffer);
             int* conn_ptr = buffer.data();
             int_vec int_tmp(conn_ptr, conn_ptr + nelem*nnode_cell);
-            write_array(int_tmp, "Connectivity",  nelem*nnode_cell);
-        } else {
-            nseg = var.segment->size();
-            etop = var.surfinfo.etop;
+            write_dataset(int_tmp, "Connectivity", nelem*nnode_cell, Group::block);
         }
     } else {
         kind = "marker";
@@ -257,24 +254,21 @@ void HDF5Output::write_block_metadata(const Variables& var, const std::string& b
         if (!is_checkpoint) {
             array_t mcoord(nnode);
             ms->calculate_marker_coord(var, mcoord); // coordinate of markers
-            write_nodal_vec_array(mcoord, "Points", nnode);
+            write_vec3_dataset(mcoord, "Points", nnode, Group::block);
 
             int_vec int_tmp(nelem);
             for (int i=0; i<nelem; i++) int_tmp[i] = i;
-            write_array(int_tmp, "Connectivity",  nelem);
-        } else {
-            nseg = 0;
-            etop = 0;
+            write_dataset(int_tmp, "Connectivity", nelem, Group::block);
         }
     }
 
     if (!is_checkpoint) {
         int_vec offset(nelem+1);
         for (int i=0; i<nelem+1; ++i) offset[i] = nnode_cell*i;
-        write_array(offset, "Offsets",  nelem+1);
+        write_dataset(offset, "Offsets", nelem+1, Group::block);
 
         uchar_vec types(nelem, cell_type);
-        write_array(types, "Types",  nelem);
+        write_dataset(types, "Types", nelem, Group::block);
 
         write_scalar(nnode, "NumberOfPoints");
         write_scalar(nelem, "NumberOfCells");
@@ -424,23 +418,34 @@ void HDF5Output::write_scalar<int>(const int& A, const std::string& name);
 template
 void HDF5Output::write_scalar<double>(const double& A, const std::string& name);
 
+// The rows to write of a point or cell array that holds size rows: the current block's points
+// or cells, checked against size.
+hsize_t HDF5Output::group_length(Group group, std::size_t size, const char *name) const
+{
+    if (!has_metadata)
+        die_error(EXIT_INTERNAL_ASSERT, "Output: ", name, " is written before its block's metadata.");
+    const bool is_point = (group == Group::point);
+    const std::size_t n = is_point ? nnode : nelem;
+    // A marker array holds its reserved space; a mesh array, exactly its rows.
+    if (kind == "marker" ? size < n : size != n)
+        die_error(EXIT_INTERNAL_ASSERT, "Output: ", name, " has ", size, " values for ", n,
+                  is_point ? " points." : " cells.");
+    return n;
+}
+
+// The group of the current block that an array of len rows goes into.
+std::string HDF5Output::group_path(Group group, hsize_t len)
+{
+    // An empty array goes into the block, as ParaView refuses a group array of the wrong length.
+    if (group == Group::block || len == 0) return "";
+    return group == Group::point ? "PointData/" : "CellData/";
+}
+
 // 1D array
 template<typename T>
-void HDF5Output::write_array(const std::vector<T> &A, const char *name, hsize_t len)
+void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_t len, Group group)
 {
-    std::string mid;
-    if (has_metadata) {
-        if (len == nnode) {
-            mid = "PointData/";
-        } else if (len == nelem) {
-            mid = "CellData/";
-        } else if (len == nseg || len == etop) {
-        } else {
-            printf("name = %s\n", name);
-            die(EXIT_INTERNAL_ASSERT);
-        }
-    }
-    std::string full_name = "/VTKHDF/" + block_base + "/" + mid + name;
+    std::string full_name = "/VTKHDF/" + block_base + "/" + group_path(group, len) + name;
 
     hid_t space_id = H5Screate_simple(1, &len, nullptr);
 
@@ -474,59 +479,12 @@ void HDF5Output::write_array(const std::vector<T> &A, const char *name, hsize_t 
     H5Sclose(space_id);
 }
 
-// A checkpoint array that is not mesh-sized (e.g. the side profiles): write_array classifies by
-// length and rejects it. Stored under the block base without visualization metadata, plus the
-// root-level alias that HDF5Input::read_array / has_array resolve.
-template<typename T>
-void HDF5Output::write_aux_array(const std::vector<T> &A, const char *name, hsize_t len)
-{
-    std::string full_name = "/VTKHDF/" + block_base + "/" + name;
-
-    hid_t space_id = H5Screate_simple(1, &len, nullptr);
-    hid_t dtype_id = H5Native<T>::id();
-
-    hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
-    if (len > 0) {   // an empty dataset cannot be chunked
-        hsize_t chunk_dim = (len < 1024 ? len : 1024);
-        H5Pset_chunk(dcpl_id, 1, &chunk_dim);
-        H5Pset_shuffle(dcpl_id);
-        H5Pset_deflate(dcpl_id, compression_level);
-    }
-
-    hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id,
-                        H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, A.data());
-
-    create_virtual_dataset(full_name, name, space_id, dtype_id, len);
-
-    H5Dclose(dset_id);
-    H5Pclose(dcpl_id);
-    H5Sclose(space_id);
-}
-
-template
-void HDF5Output::write_aux_array<int>(const int_vec& A, const char *name, hsize_t);
-template
-void HDF5Output::write_aux_array<double>(const double_vec& A, const char *name, hsize_t);
-
 // 2D array
 template<typename T, int N>
-void HDF5Output::write_array(const Array2D<T, N>& A, const char *name, hsize_t len, int dest_N)
+void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group,
+                               int dest_N)
 {
-    std::string mid;
-    if (has_metadata) {
-        if (len == nnode) {
-            mid = "PointData/";
-        } else if (len == nelem) {
-            mid = "CellData/";
-        } else if (len == nseg || len == etop) {
-        } else {
-            printf("name = %s\n", name);
-            die(EXIT_INTERNAL_ASSERT);
-        }
-    }
-
-    std::string full_name = "/VTKHDF/" + block_base + "/" + mid + name;
+    std::string full_name = "/VTKHDF/" + block_base + "/" + group_path(group, len) + name;
 
     hsize_t dims[2] = { len, (hsize_t)N };
     hid_t space_id = H5Screate_simple(2, dims, nullptr);
@@ -569,34 +527,35 @@ void HDF5Output::write_array(const Array2D<T, N>& A, const char *name, hsize_t l
 
 // explicit instantiation
 template
-void HDF5Output::write_array<int>(const int_vec& A, const char *name, hsize_t);
+void HDF5Output::write_dataset<int>(const int_vec& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_array<double>(const double_vec& A, const char *name, hsize_t);
+void HDF5Output::write_dataset<double>(const double_vec& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_array<uint>(const std::vector<uint>& A, const char *name, hsize_t);
+void HDF5Output::write_dataset<uint>(const std::vector<uint>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_array<unsigned char>(const std::vector<unsigned char>& A, const char *name, hsize_t);
+void HDF5Output::write_dataset<unsigned char>(const std::vector<unsigned char>& A, const char *name, hsize_t, Group);
 template
-void HDF5Output::write_array<double,NDIMS>(const Array2D<double,NDIMS>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<double,NDIMS>(const Array2D<double,NDIMS>& A, const char *name, hsize_t, Group, int);
 template
-void HDF5Output::write_array<double,NSTR>(const Array2D<double,NSTR>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<double,NSTR>(const Array2D<double,NSTR>& A, const char *name, hsize_t, Group, int);
 #ifdef THREED // when 2d, NSTR == NODES_PER_ELEM == 3
 template
-void HDF5Output::write_array<double,NODES_PER_ELEM>(const Array2D<double,NODES_PER_ELEM>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<double,NODES_PER_ELEM>(const Array2D<double,NODES_PER_ELEM>& A, const char *name, hsize_t, Group, int);
 #endif
 template
-void HDF5Output::write_array<double,1>(const Array2D<double,1>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<double,1>(const Array2D<double,1>& A, const char *name, hsize_t, Group, int);
 template
-void HDF5Output::write_array<int,NODES_PER_ELEM>(const Array2D<int,NODES_PER_ELEM>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<int,NODES_PER_ELEM>(const Array2D<int,NODES_PER_ELEM>& A, const char *name, hsize_t, Group, int);
 template
-void HDF5Output::write_array<int,NDIMS>(const Array2D<int,NDIMS>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<int,NDIMS>(const Array2D<int,NDIMS>& A, const char *name, hsize_t, Group, int);
 template
-void HDF5Output::write_array<int,1>(const Array2D<int,1>& A, const char *name, hsize_t, int);
+void HDF5Output::write_dataset<int,1>(const Array2D<int,1>& A, const char *name, hsize_t, Group, int);
 
-void HDF5Output::write_nodal_vec_array(const Array2D<double,NDIMS>& A, const char *name, hsize_t len)
+void HDF5Output::write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *name, hsize_t len,
+                                    Group group)
 {
 #ifdef THREED
-    write_array(A, name, len);
+    write_dataset(A, name, len, group);
 #else
     // Store as 3-component in PointData for ParaView glyph arrows,
     // but keep the root virtual dataset at NDIMS components so legacy
@@ -608,7 +567,7 @@ void HDF5Output::write_nodal_vec_array(const Array2D<double,NDIMS>& A, const cha
         A3d[i][1] = A[i][1];
         A3d[i][2] = 0.0;
     }
-    write_array(A3d, name, len, NDIMS);
+    write_dataset(A3d, name, len, group, NDIMS);
 #endif
 }
 

@@ -165,7 +165,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
     bin.write_scalar(dt, "dt_sec");
     bin.write_scalar(var.nseg, "nseg");
 
-    bin.write_nodal_vec_array(*var.vel, "velocity", var.vel->size());
+    bin.write_point_vec_array(*var.vel, "velocity");
     if (averaged) {
         // average_velocity = displacement / delta_t
         double *c0 = coord0.data();
@@ -173,14 +173,14 @@ void Output::_write(const Variables& var, bool disable_averaging)
         for (int i=0; i<coord0.num_elements(); ++i) {
             c0[i] = (c[i] - c0[i]) * inv_dt;
         }
-        bin.write_nodal_vec_array(coord0, "velocity averaged", coord0.size());
+        bin.write_point_vec_array(coord0, "velocity averaged");
     }
     
-    bin.write_array(*var.temperature, "temperature", var.temperature->size());
-    bin.write_array(*var.ppressure, "pore pressure", var.ppressure->size());
-    bin.write_array(*var.radiogenic_source, "radiogenic source", var.radiogenic_source->size());
+    bin.write_point_array(*var.temperature, "temperature");
+    bin.write_point_array(*var.ppressure, "pore pressure");
+    bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
 
-    bin.write_array(*var.plstrain, "plastic strain", var.plstrain->size());
+    bin.write_cell_array(*var.plstrain, "plastic strain");
 
     // Strain rate and plastic strain rate do not need to be checkpointed,
     // so we don't have to distinguish averged/non-averaged variants.
@@ -193,7 +193,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
     for (std::size_t i=0; i<delta_plstrain_avg.size(); ++i) {
         delta_plstrain_avg[i] *= inv_dt;
     }
-    bin.write_array(*delta_plstrain, "plastic strain-rate", delta_plstrain->size());
+    bin.write_cell_array(*delta_plstrain, "plastic strain-rate");
 
     tensor_t *strain_rate = var.strain_rate;
     if (averaged) {
@@ -206,12 +206,12 @@ void Output::_write(const Variables& var, bool disable_averaging)
             s0[i] = (s[i] - s0[i]) * inv_dt;
         }
     }
-    bin.write_array(*strain_rate, "strain-rate", strain_rate->size());
+    bin.write_cell_array(*strain_rate, "strain-rate");
 
-    bin.write_array(*var.strain, "strain", var.strain->size());
-    bin.write_array(*var.stress, "stress", var.stress->size());
+    bin.write_cell_array(*var.strain, "strain");
+    bin.write_cell_array(*var.stress, "stress");
 
-    bin.write_array(*var.viscosity, "viscosity", var.viscosity->size());
+    bin.write_cell_array(*var.viscosity, "viscosity");
 
     if (averaged) {
         double *s = stress_avg.data();
@@ -220,7 +220,7 @@ void Output::_write(const Variables& var, bool disable_averaging)
         for (int i=0; i<stress_avg.num_elements(); ++i) {
             s[i] *= tmp;
         }
-        bin.write_array(stress_avg, "stress averaged", stress_avg.size());
+        bin.write_cell_array(stress_avg, "stress averaged");
     }
 
     double_vec tmp(var.nelem);
@@ -228,24 +228,18 @@ void Output::_write(const Variables& var, bool disable_averaging)
     for (int e=0; e<var.nelem; ++e) {
         tmp[e] = var.mat->rho(e);
     }
-    bin.write_array(tmp, "density", tmp.size());
+    bin.write_cell_array(tmp, "density");
 
     #pragma omp parallel for default(none) shared(var, tmp)
     for (int e=0; e<var.nelem; ++e) {
         tmp[e] = elem_quality(*var.coord, *var.connectivity, *var.volume, e);
     }
-    bin.write_array(tmp, "mesh quality", tmp.size());
+    bin.write_cell_array(tmp, "mesh quality");
 
     if (var.mat->rheol_type & MatProps::rh_rsf) {
-        bin.write_array(*var.dyn_fric_coeff, "dynamic friction coefficient", var.dyn_fric_coeff->size());
-        bin.write_array(*var.state_variable, "friction state variable", var.state_variable->size());
+        bin.write_cell_array(*var.dyn_fric_coeff, "dynamic friction coefficient");
+        bin.write_cell_array(*var.state_variable, "friction state variable");
     }
-
-    // bin.write_array(*var.mass, "mass", var.mass->size());
-    // bin.write_array(*var.tmass, "tmass", var.tmass->size());
-    // bin.write_array(*var.volume_n, "volume_n", var.volume_n->size());
-    // bin.write_array(*var.volume, "volume", var.volume->size());
-    // bin.write_array(*var.edvoldt, "edvoldt", var.edvoldt->size());
 
     #pragma omp parallel for default(none) shared(var, tmp)
     for (int e=0; e<var.nelem; ++e) {
@@ -253,11 +247,11 @@ void Output::_write(const Variables& var, bool disable_averaging)
         int_vec &a = (*var.elemmarkers)[e];
         tmp[e] = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
     }
-    bin.write_array(tmp, "material", tmp.size());
+    bin.write_cell_array(tmp, "material");
 
-    bin.write_nodal_vec_array(*var.force, "force", var.force->size());
+    bin.write_point_vec_array(*var.force, "force");
     if (param_.control.has_PT && var.PT_force_residual_valid)
-        bin.write_nodal_vec_array(*var.force_residual, "PT residual force", var.force_residual->size());
+        bin.write_point_vec_array(*var.force_residual, "PT residual force");
 
     array_t displacement(var.nnode);
 #ifndef ACC
@@ -268,11 +262,11 @@ void Output::_write(const Variables& var, bool disable_averaging)
         for (int d = 0; d < NDIMS; ++d)
             displacement[n][d] = (*var.coord)[n][d] - (*var.coord0)[n][d];
     #pragma acc wait
-    bin.write_nodal_vec_array(displacement, "displacement", displacement.size());
+    bin.write_point_vec_array(displacement, "displacement");
 
-    bin.write_array(*var.coord0, "coord0", var.coord0->size());
+    bin.write_point_array(*var.coord0, "coord0");
 
-    bin.write_array(*var.bcflag, "bcflag", var.bcflag->size());
+    bin.write_point_array(*var.bcflag, "bcflag");
 
     if (has_marker_output) {
         for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
@@ -451,27 +445,27 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         double_vec normals(nbdrytypes * NDIMS);
         for (int i=0; i<nbdrytypes; ++i)
             for (int d=0; d<NDIMS; ++d) normals[i*NDIMS + d] = (*var.bnormals)[i][d];
-        bin.write_aux_array(normals, "boundary normals", normals.size());
+        bin.write_aux_array(normals, "boundary normals");
     }
     if (!param.control.has_PT) {
         // The run's velocity boundary conditions in force now, which a restart compares.
         const double_vec vbc = vbc_controls(param, var);
         bin.write_scalar(vbc_controls_version, "boundary condition controls version");
         bin.write_scalar(static_cast<int>(vbc.size()), "boundary condition control count");
-        bin.write_aux_array(vbc, "boundary condition controls", vbc.size());
+        bin.write_aux_array(vbc, "boundary condition controls");
     }
     const double_vec controls = dt_controls(param);
     bin.write_scalar(1, "dt controls version");
-    bin.write_aux_array(controls, "dt controls", controls.size());
+    bin.write_aux_array(controls, "dt controls");
     const MonitorCheckpoint monitor = monitor_checkpoint(param, var);
     if (!monitor.positions.empty()) {
         bin.write_scalar(param.monitor.num_points, "monitor point count");
-        bin.write_aux_array(monitor.positions, "monitor point positions", monitor.positions.size());
-        bin.write_aux_array(monitor.elements, "monitor point elements", monitor.elements.size());
-        bin.write_aux_array(monitor.weights, "monitor point weights", monitor.weights.size());
+        bin.write_aux_array(monitor.positions, "monitor point positions");
+        bin.write_aux_array(monitor.elements, "monitor point elements");
+        bin.write_aux_array(monitor.weights, "monitor point weights");
     }
     if (param.control.has_hydraulic_diffusion)
-        bin.write_array(*var.dppressure, "pending pore pressure increment", var.dppressure->size());
+        bin.write_point_array(*var.dppressure, "pending pore pressure increment");
     if (param.control.has_PT) {
         if (param.control.PT_use_running_scale) {
             bin.write_scalar(var.PT_initial_residual_max, "PT initial residual maximum");
@@ -486,23 +480,21 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(param.sim.output_time_interval_in_yr, "output time interval");
     bin.write_scalar(var.nremesh_prior + var.nremesh, "nremesh");
 
-    bin.write_array(*var.segment, "segment", var.segment->size());
-    bin.write_array(*var.segflag, "segflag", var.segflag->size());
-    // Note: regattr is not needed for restarting
-    // bin.write_array(*var.regattr, "regattr", var.regattr->size());
+    bin.write_aux_array(*var.segment, "segment");
+    bin.write_aux_array(*var.segflag, "segflag");
+    // regattr is not written: a restart does not need it.
 
-    bin.write_array(*var.surfinfo.edvacc_surf, "dv surface acc", var.surfinfo.edvacc_surf->size());
+    bin.write_aux_array(*var.surfinfo.edvacc_surf, "dv surface acc");
     {   // which top facet each "dv surface acc" entry belongs to: a restart matches them by facet
         const int_vec ids = top_facet_ids(var);
-        bin.write_array(ids, "dv surface acc facets", ids.size());
+        bin.write_aux_array(ids, "dv surface acc facets");
     }
-    bin.write_array(*var.surfinfo.dhacc, "dhacc", var.surfinfo.dhacc->size());
+    bin.write_point_array(*var.surfinfo.dhacc, "dhacc");
 
-    bin.write_array(*var.volume_old, "volume_old", var.volume_old->size());
-    bin.write_array(*var.plstrain_remesh, "plstrain_remesh", var.plstrain_remesh->size());
-    bin.write_array(*var.init_elem_size_n, "init_elem_size_n", var.init_elem_size_n->size());
-    bin.write_array(*var.refined_elem_size_n, "refined_elem_size_n",
-                    var.refined_elem_size_n->size());
+    bin.write_cell_array(*var.volume_old, "volume_old");
+    bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");
+    bin.write_point_array(*var.init_elem_size_n, "init_elem_size_n");
+    bin.write_point_array(*var.refined_elem_size_n, "refined_elem_size_n");
     // The last surface-process dh: a PT-loop remesh in the first step after a restart reads it (R3,
     // compute_metric_field) before surface_processes refreshes it. Per node: a restart re-sorts
     // surfinfo.top_nodes by x.
@@ -510,7 +502,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         double_vec dh_n(var.nnode, 0.0);
         for (int i = 0; i < var.surfinfo.ntop; ++i)
             dh_n[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
-        bin.write_array(dh_n, "surface dh", dh_n.size());
+        bin.write_point_array(dh_n, "surface dh");
     }
 
     // Restored side-wall columns (remeshing_option 13, SideProfile): side_prof_sizes = {nnode,
@@ -534,24 +526,24 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         }
         // also with every column erased: the kept wall shifts continue the entry reference
         if (total > 0 || shifted) {
-            bin.write_aux_array(psz, "side_prof_sizes", psz.size());
+            bin.write_aux_array(psz, "side_prof_sizes");
             double_vec shifts(NSIDEWALL), rises(NSIDEWALL);
             for (int t = 0; t < NSIDEWALL; ++t) {
                 shifts[t] = var.side_profile[t].wall_shift;
                 rises[t]  = var.side_profile[t].top_rise;
             }
-            bin.write_aux_array(shifts, "side_prof_wall_shift", shifts.size());
-            bin.write_aux_array(rises, "side_prof_top_rise", rises.size());
+            bin.write_aux_array(shifts, "side_prof_wall_shift");
+            bin.write_aux_array(rises, "side_prof_top_rise");
             for (int t = 0; t < NSIDEWALL; ++t) {
                 const SideProfile &prof = var.side_profile[t];
                 if (prof.empty()) continue;
                 auto wrd = [&](const double_vec &a, const char *name) {
                     std::snprintf(aname, 64, "side_prof_%s.%s", name, SIDEWALL_NAME[t]);
-                    bin.write_aux_array(a, aname, a.size());
+                    bin.write_aux_array(a, aname);
                 };
                 auto wri = [&](const int_vec &a, const char *name) {
                     std::snprintf(aname, 64, "side_prof_%s.%s", name, SIDEWALL_NAME[t]);
-                    bin.write_aux_array(a, aname, a.size());
+                    bin.write_aux_array(a, aname);
                 };
                 wrd(prof.node_reldepth, "node_reldepth");
                 wrd(prof.node_coord0_z, "node_coord0_z");
@@ -572,9 +564,9 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         }
     }
     if (param.mat.is_plane_strain)
-        bin.write_array(*var.stressyy, "stressyy", var.stressyy->size());
+        bin.write_cell_array(*var.stressyy, "stressyy");
     if (param.mat.rheol_type & MatProps::rh_rsf) {
-        bin.write_array(*var.state_variable, "friction state variable", var.state_variable->size());
+        bin.write_cell_array(*var.state_variable, "friction state variable");
     }
     // Serialize the cached marker-cell index (mat.phase_change_option 3, see
     // VirtualTopology in mesh.hpp) so a restart carries forward the EXACT lagged
@@ -590,13 +582,13 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
         double_vec vt_d;
         var.vtopo->serialize(vt_i, vt_d);
         int_vec vt_len(1, static_cast<int>(vt_i.size()));
-        bin.write_aux_array(vt_len, "vtopo_len", vt_len.size());
-        bin.write_aux_array(vt_i, "vtopo_int", vt_i.size());
-        bin.write_aux_array(vt_d, "vtopo_dbl", vt_d.size());
+        bin.write_aux_array(vt_len, "vtopo_len");
+        bin.write_aux_array(vt_i, "vtopo_int");
+        bin.write_aux_array(vt_d, "vtopo_dbl");
         // vtopo_dbl is variable length too (VirtualTopology::serialize()), so
         // its length is recorded alongside vtopo_len for the restart reader.
         int_vec vt_dlen(1, static_cast<int>(vt_d.size()));
-        bin.write_aux_array(vt_dlen, "vtopo_dbl_len", vt_dlen.size());
+        bin.write_aux_array(vt_dlen, "vtopo_dbl_len");
     }
 
     for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
