@@ -5,9 +5,10 @@ Usage: frame_layout.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
 The initial position (horizon, location_x, location_y) and the tensor components are
 HDF5 virtual datasets of a column of coord0 or of a tensor, which hold no data of their own.
 1. DES writes them so in every frame of a run with sim.has_derived_fields, in their group
-   and at the root, with the values of the column: of the averaged tensor in an averaged
-   frame, and of the step's own tensor in a frame before or after a remesh.
-   The frame before a remesh holds the averaged arrays of the regular frame of its step.
+   and at the root, with the values of the column: of the averaged tensor where the frame
+   holds one as an array, and of the step's own tensor where it does not (frame 0).
+   The frame before a remesh holds the averaged arrays of the regular frame of its step (the
+   window that ends on that step), and the frame after it holds them as arrays of its new mesh.
    Frame 0 of the new run holds the step's own velocity, strain rate, plastic strain rate and
    stress under the averaged names too, as HDF5 hard links, in their group and at the root.
 2. 2vtk.py -u adds them so to the frames of a run without derived fields.
@@ -124,9 +125,10 @@ def check_first_frame_links(path, label):
                     sys.exit(f'FAIL {label}: {path}: {a} is not a second name of {prefix + name}')
 
 
-def check_before_remesh(paths, label):
+def check_remesh_frames(paths, label):
     """The first two frames of a step, its regular frame and the frame before its remesh, hold
-    the same averaged arrays. Returns the number of steps checked."""
+    the same averaged arrays; the third, after the remesh, holds arrays of its own mesh, not
+    second names of the step's own fields. Returns the number of steps checked."""
     names = ('velocity averaged', 'plastic strain-rate averaged', 'strain-rate averaged',
              'stress averaged')
     by_step = {}
@@ -135,12 +137,19 @@ def check_before_remesh(paths, label):
             by_step.setdefault(int(f['steps'][0]), []).append(path)
     checked = 0
     for step, group in by_step.items():
-        if len(group) < 2:
+        if len(group) < 3:
             continue
         with h5py.File(group[0], 'r') as a, h5py.File(group[1], 'r') as b:
             for n in names:
                 if n not in b or not np.array_equal(a[n][()], b[n][()]):
                     sys.exit(f'FAIL {label}: {group[1]}: {n} is not that of {group[0]}')
+        with h5py.File(group[2], 'r') as c:
+            rows = {'velocity averaged': int(c['nnode'][0])}
+            for n in names:
+                own = n[:-len(' averaged')]
+                if (n not in c or c[n] == c[own] or c[n].shape[0] != rows.get(n, int(c['nelem'][0]))
+                        or not np.isfinite(c[n][()]).all()):
+                    sys.exit(f'FAIL {label}: {group[2]}: {n} is not an array of its mesh')
         checked += 1
     return checked
 
@@ -199,7 +208,7 @@ def main():
                   derived_fields='[initial-position, invariants, tensor-components]')
     kinds = [check_aliases(path, 'DES') for path in derived]
     check_first_frame_links(derived[0], 'DES')
-    if not check_before_remesh(derived, 'DES'):
+    if not check_remesh_frames(derived, 'DES'):
         sys.exit('FAIL: the run must remesh on a step with a regular frame')
     for path in derived:
         check_vectors(path, 'DES')

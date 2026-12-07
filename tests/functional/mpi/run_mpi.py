@@ -375,11 +375,14 @@ def main():
               f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
 
     # Averaging maintains persistent local accumulators across remeshing.
-    # Compare all output frames in both dimensions, including the initial one.
-    # Every derived-field group is on, so they are compared from the averaged tensors too.
+    # Compare all output frames in both dimensions, including the initial one and the frames
+    # before and after each remesh, which hold the window's averages, the latter carried to the
+    # new mesh on rank zero. Every derived-field group is on, so they are compared from the
+    # averaged tensors too.
     for ndims in ((2, 3) if args.serial3d else (2,)):
         cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
         cfg["sim"].update(is_outputting_averaged_fields="yes", has_derived_fields="yes",
+                          has_output_during_remeshing="yes",
                           derived_fields="[initial-position, invariants, tensor-components, "
                                          "principal-stress, heat-flux]")
         suffix = "" if ndims == 2 else "3d"
@@ -391,11 +394,12 @@ def main():
                        - set(f["VTKHDF/grid/CellData"]) - set(f["VTKHDF/grid/PointData"]))
         if missing:
             raise RuntimeError(f"{label}: the frame holds no {sorted(missing)}")
+        frames = sorted(int(p.name.split(".")[2]) for p in reference.glob("result.save.*.vtkhdf"))
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
-            exact = all([compare(reference, current, frame, env) for frame in range(5)])
+            exact = all([compare(reference, current, frame, env) for frame in frames])
             results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact,
-                                           frames=list(range(5)), timing=timing))
+                                           frames=frames, timing=timing))
             print(f"{label}: ranks={ranks}: bit-exact", flush=True)
 
     # A restart between mesh checks with averaging switched on opens no averaging window

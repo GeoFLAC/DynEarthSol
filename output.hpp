@@ -1,20 +1,11 @@
 #ifndef DYNEARTHSOL3D_OUTPUT_HPP
 #define DYNEARTHSOL3D_OUTPUT_HPP
 
-#include "array2d.hpp"
+#include "parameters.hpp"
 #include "runtime_info.hpp"
 
 class HDF5Output;
 class HDF5Input;
-
-// The averaged fields of one step, as a frame writes them.
-struct AveragedFields
-{
-    array_t velocity;
-    tensor_t strain_rate;
-    tensor_t stress;
-    double_vec plastic_strain_rate;
-};
 
 class Output
 {
@@ -54,7 +45,7 @@ private:
     tensor_t stress_avg;
     double_vec delta_plstrain_avg;
     // The averaged fields of step held_step_, -1 if none: of the window that ends on that step,
-    // or of the frame a restart read.
+    // or of the frame a restart read; after a remesh of that step, on its new mesh.
     // The window buffers above stay as they are, so two frames of one step write the same.
     AveragedFields held_;
     int held_step_;
@@ -84,7 +75,9 @@ public:
     void average_fields(Variables& var);
     // A restart: holds the averaged fields of the frame bin, if it has all of them.
     void read_averages(HDF5Input& bin, const Variables& var);
-    // After a remesh: the held averages are of the old mesh.
+    // The held averages of step, which a remesh carries to its new mesh; null if none.
+    AveragedFields* held_averages(int step) { return held_step_ == step ? &held_ : nullptr; }
+    // After a remesh that does not carry them: the held averages are of the old mesh.
     void drop_held_averages() { held_step_ = -1; }
     // The running peak with one more sample folded in, for the manifest's end record.
     double update_peak_rss_gib();

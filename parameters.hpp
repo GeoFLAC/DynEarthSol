@@ -693,6 +693,15 @@ struct Param {
     Debug debug;
 };
 
+// The averaged fields of one step, as a frame writes them (Output), which a remesh carries to
+// its new mesh.
+struct AveragedFields {
+    array_t velocity;
+    tensor_t strain_rate;
+    tensor_t stress;
+    double_vec plastic_strain_rate;
+};
+
 //
 // The column of a restored side wall (remeshing_option 13): detect_side_profile records it, and
 // restore_side_fields and the side-wall marker replenishment re-impose it on the material that
