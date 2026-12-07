@@ -397,6 +397,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
+- `mat.visc_activation_volume` lowered the viscosity under compression: the
+  creep law added V times the mean stress, negative in compression, to the
+  activation energy. It now adds P·V with P the pressure, positive in compression.
+  Results of runs with a nonzero activation volume change; negating
+  `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -898,3 +903,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
+[#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174

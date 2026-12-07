@@ -403,9 +403,8 @@ double MatProps::visc(int e) const
     }
     T /= NODES_PER_ELEM;
 
-    // stress
-    ConstTensorAccessor s = stress[e];
-    double s0 = trace(s) / NDIMS;
+    // pressure, positive in compression
+    const double pressure = -trace(stress[e]) / NDIMS;
 
     // strain-rate
     double edot = second_invariant(strain_rate[e]);
@@ -423,7 +422,7 @@ double MatProps::visc(int e) const
         if (marker_count == 0) continue;
 
         double visc0 = 0.25 * pow_safe(log_table,edot, visc_pow_edot[m]) * visc_coef_term[m]
-            * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * s0)
+            * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * pressure)
             / (visc_nR[m] * T)) * 1e6;
         result += marker_count / visc0;
         n += marker_count;

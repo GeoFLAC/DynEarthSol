@@ -2278,6 +2278,31 @@ static void test_stress_rotation() {
     }
 }
 
+// The activation volume raises the viscosity under compression: exp(P*V/(n*R*T)),
+// with P = -trace(stress)/NDIMS.
+static void test_activation_volume() {
+    std::printf("[activation volume]\n");
+    MaterialFixture f(MatProps::rh_maxwell, 0.);
+    auto& p = f.m->param.mat;
+    const double V = 1e-5, R = 8.3144, T = 300.;
+    p.visc_activation_volume = {V};
+    p.visc_min = 1e-300; p.visc_max = 1e300;
+    f.set_material();
+    double visc[2];
+    const double P[2] = {0., 1e9};
+    for (int k=0; k<2; ++k) {
+        for (int d=0; d<NDIMS; ++d) f.m->stress[0][d] = -P[k];
+        for (int d=NDIMS; d<NSTR; ++d) f.m->stress[0][d] = 0;
+        visc[k] = f.m->var.mat->visc(0);
+    }
+    const double ratio = visc[1] / visc[0], expected = std::exp(P[1] * V / (R * T));
+    if (std::fabs(ratio - expected) <= 1e-12 * expected) ++npass;
+    else {
+        ++nfail;
+        std::printf("FAIL activation volume: viscosity ratio %.17g, expected %.17g\n", ratio, expected);
+    }
+}
+
 int main(int argc, char** argv) {
     if(argc==2 && (std::strcmp(argv[1],"--reject-mc-return")==0 ||
                    std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0)) {
@@ -2296,6 +2321,7 @@ int main(int argc, char** argv) {
     test_darcy_gravity_limit();
     test_pt_norm();
     test_material_trials();
+    test_activation_volume();
     for(int option : {0,1}) {
         return_mapping_option=option;
         std::printf("[control.iterative_return_mapping_option = %d]\n",option);
