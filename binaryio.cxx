@@ -499,6 +499,35 @@ void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_
     H5Sclose(space_id);
 }
 
+void HDF5Output::write_column_alias(const char *src, int ncols, int column, const char *name,
+                                    hsize_t len, bool is_cell)
+{
+    const Group g = is_cell ? Group::cell : Group::point;
+    const std::string group = "/VTKHDF/" + block_base + "/" +
+        group_path(g, group_length(g, len, name));
+    const std::string src_name = group + src;
+
+    hsize_t src_dims[2] = {len, static_cast<hsize_t>(ncols)};
+    hid_t src_space = H5Screate_simple(2, src_dims, nullptr);
+    hsize_t start[2] = {0, static_cast<hsize_t>(column)}, count[2] = {len, 1};
+    H5Sselect_hyperslab(src_space, H5S_SELECT_SET, start, nullptr, count, nullptr);
+    hid_t vds_space = H5Screate_simple(1, &len, nullptr);
+    hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    if (H5Pset_virtual(dcpl, vds_space, ".", src_name.c_str(), src_space) < 0)
+        die_error(EXIT_IO_RW, "H5Pset_virtual failed for '", name, "' on '", src_name, "'");
+
+    // The dataset in its group, which ParaView reads, and the root alias that the readers use.
+    for (const std::string& path : {group + name, std::string(name)}) {
+        hid_t dset = H5Dcreate2(file_id, path.c_str(), H5T_NATIVE_DOUBLE, vds_space,
+                                H5P_DEFAULT, dcpl, H5P_DEFAULT);
+        if (dset < 0) die_error(EXIT_IO_RW, "H5Dcreate2 failed for virtual dataset '", path, "'");
+        H5Dclose(dset);
+    }
+    H5Pclose(dcpl);
+    H5Sclose(vds_space);
+    H5Sclose(src_space);
+}
+
 // 2D array
 template<typename T, int N>
 void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group,

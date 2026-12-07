@@ -138,6 +138,15 @@ using EMI_vec = std::vector<ElemMarkerInfo>;
 //
 // Structures for input parameters
 //
+// The groups of fields that sim.derived_fields selects, as bits of Sim::derived_fields.
+enum DerivedField : unsigned {
+    derived_initial_position = 1,
+    derived_invariants = 2,
+    derived_tensor_components = 4,
+    derived_principal_stress = 8,
+    derived_heat_flux = 16
+};
+
 struct Sim {
     double max_time_in_yr;
     double output_time_interval_in_yr;
@@ -152,6 +161,8 @@ struct Sim {
     bool has_output_during_remeshing;
     bool has_marker_output;
     bool has_separate_marker_file;
+    bool has_derived_fields;
+    unsigned derived_fields;   // DerivedField bits of sim.derived_fields; 0 with the switch off
     int earthquake_output_step_interval;
     bool seismic_moment_calculate_output;
     double earthquake_start_factor;

@@ -71,6 +71,22 @@ static void declare_parameters(opt::Registry &cfg,
          "frame that holds them or from its marker file, whatever this switch is. Every frame "
          "holds a random id of its write, and its marker file the same, so a restart refuses a marker "
          "file of any other write; the marker properties may be edited before a restart.")
+        ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
+         "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
+         "2vtk.py -u can add them later.")
+        ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
+         "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
+         "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
+         "2vtk.py calculates without -p or -melt.\n"
+         "initial-position: horizon (each node's initial depth coordinate), location_x and, in 3D, location_y.\n"
+         "invariants: strain I and II, stress I and II, strain-rate II log10, and effective viscosity "
+         "(stress II / strain-rate II, twice the viscosity of a viscous element).\n"
+         "tensor-components: each component of strain-rate, strain and stress as a scalar field (\"stress XX\", ...).\n"
+         "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
+         "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
+         "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
+         "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
+         "tensor, which add no data to the frame.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
          "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
@@ -1544,6 +1560,30 @@ static void check_mpi_support(const Param& p)
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     std::cout << "Checking consistency of input parameters...\n";
+
+    {
+        const std::pair<const char*, DerivedField> groups[] = {
+            {"initial-position", derived_initial_position},
+            {"invariants", derived_invariants},
+            {"tensor-components", derived_tensor_components},
+            {"principal-stress", derived_principal_stress},
+            {"heat-flux", derived_heat_flux}};
+        p.sim.derived_fields = 0;
+        for (const std::string& name : vm.tokens("sim.derived_fields")) {
+            unsigned bit = 0;
+            std::string names;
+            for (const auto& group : groups) {
+                if (name == group.first) bit = group.second;
+                names += std::string(" ") + group.first;
+            }
+            if (bit == 0)
+                die_error(EXIT_CONFIG_VALUE, "sim.derived_fields lists '", name, "'. The names are:", names);
+            p.sim.derived_fields |= bit;
+        }
+        // The list is checked also with the switch off, so a wrong name fails before the run
+        // that turns the switch on.
+        if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
+    }
 
     //
     // stopping condition and output interval are based on either model time or step

@@ -376,12 +376,21 @@ def main():
 
     # Averaging maintains persistent local accumulators across remeshing.
     # Compare all output frames in both dimensions, including the initial one.
+    # Every derived-field group is on, so they are compared from the averaged tensors too.
     for ndims in ((2, 3) if args.serial3d else (2,)):
         cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
-        cfg["sim"]["is_outputting_averaged_fields"] = "yes"
+        cfg["sim"].update(is_outputting_averaged_fields="yes", has_derived_fields="yes",
+                          derived_fields="[initial-position, invariants, tensor-components, "
+                                         "principal-stress, heat-flux]")
         suffix = "" if ndims == 2 else "3d"
         label = f"averaged-remesh-{ndims}d"
         reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+        import h5py
+        with h5py.File(reference / "result.save.000004.vtkhdf", "r") as f:
+            missing = ({"horizon", "stress II", "stress XX", "s1", "heat flux"}
+                       - set(f["VTKHDF/grid/CellData"]) - set(f["VTKHDF/grid/PointData"]))
+        if missing:
+            raise RuntimeError(f"{label}: the frame holds no {sorted(missing)}")
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
             exact = all([compare(reference, current, frame, env) for frame in range(5)])

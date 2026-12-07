@@ -11,6 +11,7 @@
 #include "parameters.hpp"
 #include "binaryio.hpp"
 #include "bc.hpp"
+#include "fields.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
 #include "matprops.hpp"
@@ -19,6 +20,7 @@
 #include "mpi_simulation.hpp"
 #include "utils.hpp"
 #include "mesh.hpp"
+#include "3x3-C/dsyevh3.h"
 
 namespace {
 
@@ -135,6 +137,134 @@ void Output::write_info(const Variables& var, double dt)
 
 namespace {
 
+// s1 and s3 of one element: the most compressive and the most tensile principal vector of
+// the deviatoric stress, each scaled by its principal value.
+template <typename T>
+void principal_stress(T s, double s1[VTK_VECTOR_SIZE], double s3[VTK_VECTOR_SIZE])
+{
+#ifdef THREED
+    // Decompose the deviator: under a large mean stress the solver loses the directions.
+    const double mean = trace(s) / NDIMS;
+    double a[NDIMS][NDIMS], v[NDIMS][NDIMS], w[NDIMS];
+    a[0][0] = s[0] - mean;  a[1][1] = s[1] - mean;  a[2][2] = s[2] - mean;
+    a[0][1] = s[3];  a[0][2] = s[4];  a[1][2] = s[5];
+    dsyevh3(a, v, w);
+    const int lo = std::min_element(w, w+NDIMS) - w;
+    const int hi = std::max_element(w, w+NDIMS) - w;
+    for (int d = 0; d < NDIMS; ++d) {
+        s1[d] = w[lo] * v[d][lo];
+        s3[d] = w[hi] * v[d][hi];
+    }
+#else
+    const double mag = second_invariant(s);
+    const double theta = 0.5 * std::atan2(2*s[2], s[0] - s[1]);
+    // Tension-positive, z up: theta is the angle from +x toward +z of the most tensile axis,
+    // which s3 takes; s1 is at a right angle. Shear with sxz > 0 stretches along (1, 1).
+    s1[0] = mag * std::sin(theta);  s1[1] = -mag * std::cos(theta);  s1[NDIMS] = 0;
+    s3[0] = mag * std::cos(theta);  s3[1] = mag * std::sin(theta);   s3[NDIMS] = 0;
+#endif
+}
+
+// The conductive heat flux of each element, -k grad(T).
+void write_heat_flux(HDF5Output& bin, const Variables& var)
+{
+    Array2D<double,VTK_VECTOR_SIZE> flux(var.nelem);
+    for (int e = 0; e < var.nelem; ++e) {
+        // 2D: (x, z, 0), as the velocity
+        for (int d = NDIMS; d < VTK_VECTOR_SIZE; ++d) flux[e][d] = 0;
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double shp[NDIMS][NODES_PER_ELEM];
+#ifdef THREED
+        get_local_shape_fn(var, e, shp[0], shp[1], shp[2]);
+#else
+        get_local_shape_fn(var, e, shp[0], shp[1]);
+#endif
+        const double k = var.mat->k(e);
+        for (int d = 0; d < NDIMS; ++d) {
+            double gradient = 0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) gradient += shp[d][i] * (*var.temperature)[conn[i]];
+            flux[e][d] = -k * gradient;
+        }
+    }
+    bin.write_cell_array(flux, "heat flux");
+}
+
+// The groups of fields that sim.derived_fields lists. strain_rate and stress are the tensors
+// the frame holds; averaged: they are the frame's "... averaged" arrays. A field that is one
+// column of a frame array is a virtual dataset of that column.
+void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& var,
+                          const tensor_t& strain_rate, const tensor_t& stress, bool averaged)
+{
+    const unsigned selected = param.sim.derived_fields;
+
+    if (selected & derived_initial_position) {
+        for (int d = 0; d < NDIMS; ++d)
+            bin.write_column_alias("coord0", NDIMS, d,
+                                   d == NDIMS-1 ? "horizon" : d == 0 ? "location_x" : "location_y",
+                                   var.nnode, false);
+    }
+
+    const auto first = [](const tensor_t& t) {
+        double_vec a(t.size());
+        for (std::size_t e = 0; e < a.size(); ++e) a[e] = trace(t[e]) / NDIMS;
+        return a;
+    };
+    const auto second = [](const tensor_t& t) {
+        double_vec a(t.size());
+        for (std::size_t e = 0; e < a.size(); ++e) a[e] = second_invariant(t[e]);
+        return a;
+    };
+
+    if (strain_rate.size() != std::size_t(var.nelem) || stress.size() != std::size_t(var.nelem))
+        die(EXIT_INTERNAL_ASSERT, "The frame's strain rate or stress is not one row per element.");
+
+    if (selected & derived_invariants) {
+        bin.write_cell_array(first(*var.strain), "strain I");
+        bin.write_cell_array(second(*var.strain), "strain II");
+        // 2vtk.py's value; keeps the logarithm and the viscosity finite at zero strain rate.
+        const double tiny_strain_rate = 1e-45;
+        const double_vec rate = second(strain_rate), tau = second(stress);
+        double_vec a(rate.size());
+        for (std::size_t e = 0; e < a.size(); ++e) a[e] = std::log10(rate[e] + tiny_strain_rate);
+        bin.write_cell_array(a, "strain-rate II log10");
+        bin.write_cell_array(first(stress), "stress I");
+        bin.write_cell_array(tau, "stress II");
+        for (std::size_t e = 0; e < a.size(); ++e) a[e] = tau[e] / (rate[e] + tiny_strain_rate);
+        bin.write_cell_array(a, "effective viscosity");
+    }
+
+    if (selected & derived_tensor_components) {
+#ifdef THREED
+        const char* const component_names[NSTR] = {"XX", "YY", "ZZ", "XY", "XZ", "YZ"};
+#else
+        const char* const component_names[NSTR] = {"XX", "ZZ", "XZ"};
+#endif
+        const auto components = [&bin, &component_names](const char* src, const std::string& name,
+                                                         std::size_t len) {
+            for (int c = 0; c < NSTR; ++c)
+                bin.write_column_alias(src, NSTR, c, (name + ' ' + component_names[c]).c_str(), len,
+                                       true);
+        };
+        components("strain", "strain", var.strain->size());
+        components(averaged ? "strain-rate averaged" : "strain-rate", "strain-rate",
+                   strain_rate.size());
+        components(averaged ? "stress averaged" : "stress", "stress", stress.size());
+    }
+
+    if (selected & derived_principal_stress) {
+        Array2D<double,VTK_VECTOR_SIZE> s1(stress.size()), s3(stress.size());
+        for (std::size_t e = 0; e < std::size_t(stress.size()); ++e) {
+            double a[VTK_VECTOR_SIZE], b[VTK_VECTOR_SIZE];
+            principal_stress(stress[e], a, b);
+            for (int d = 0; d < VTK_VECTOR_SIZE; ++d) { s1[e][d] = a[d]; s3[e][d] = b[d]; }
+        }
+        bin.write_cell_array(s1, "s1");
+        bin.write_cell_array(s3, "s3");
+    }
+
+    if (selected & derived_heat_flux) write_heat_flux(bin, var);
+}
+
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
 // does its marker file, so a restart takes only the marker file written with the frame, also
 // against another run of the same mesh and step. A user may edit the marker properties before a
@@ -225,8 +355,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(delta_plstrain_avg, "plastic strain-rate averaged");
 
     bin.write_cell_array(*var.strain_rate, "strain-rate");
+    const tensor_t *strain_rate = var.strain_rate;
     if (averaged) {
         // average_strain_rate = delta_strain / delta_t
+        strain_rate = &strain0;
         double *s0 = strain0.data();
         const double *s = var.strain->data();
         #pragma omp parallel for default(none) shared(var, strain0, inv_dt, s, s0)
@@ -276,6 +408,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         tmp[e] = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
     }
     bin.write_cell_array(tmp, "material");
+    write_derived_fields(bin, param_, var, *strain_rate,
+                         averaged ? stress_avg : *var.stress, averaged);
 
     bin.write_point_vec_array(*var.force, "force");
     if (param_.control.has_PT && var.PT_force_residual_valid)

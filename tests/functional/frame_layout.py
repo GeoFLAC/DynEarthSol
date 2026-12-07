@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""Check where a frame stores its arrays.
+"""Check where and how a frame stores its arrays.
 Usage: frame_layout.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
 
-1. An array goes into PointData or CellData by what it is, not by its length. A 2 km x 1 km
+The initial position (horizon, location_x, location_y) and the tensor components are
+HDF5 virtual datasets of a column of coord0 or of a tensor, which hold no data of their own.
+1. DES writes them so in every frame of a run with sim.has_derived_fields, in their group
+   and at the root, with the values of the column: of the averaged tensor in an averaged
+   frame, and of the step's own tensor in a frame before or after a remesh.
+2. 2vtk.py -u adds them so to the frames of a run without derived fields.
+3. 2vtk.py -u -o leaves DES's virtual datasets and their source arrays as they were.
+4. 2vtk.py writes them into a .vtu.
+5. An array goes into PointData or CellData by what it is, not by its length. A 2 km x 1 km
    box at 0.5 km resolution has as many nodes as elements (8); at 1 km every node is on the
    boundary, so the boundary segments are as many as the nodes (6); at 0.4 km neither holds
-   (17 nodes, 19 elements, 13 segments). Frame 0 of each must hold the same names in
-   PointData and in CellData.
+   (17 nodes, 19 elements, 13 segments). Frame 0 of each, with every derived field, must hold
+   the same names in PointData and in CellData.
 Each box also needs its restart state in the /Checkpoint group, outside VTKHDF, where ParaView
 does not list it: none of its names is in PointData, CellData or the grid block, and each has
 its root name.
@@ -14,24 +22,45 @@ The output directory keeps the configs, logs and frames.
 """
 import argparse
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 import h5py
+import numpy as np
 
 from des_test_utils import read_config, run_des
 
+ROOT = Path(__file__).resolve().parents[2]
+TWO_VTK = ROOT / '2vtk.py'
 # mesh.resolution: nnode == nelem, nnode == nseg, and neither
 BOXES = {'tie': '0.5e3', 'boundary': '1e3', 'apart': '0.4e3'}
 
 
-def run_box(executable, source, output, name, resolution, timeout):
-    """Frame 0 of a box: its sizes and the names in its groups."""
+def run(executable, source, output, name, timeout, **sim):
     cfg = read_config(source)
-    cfg['sim'].update(modelname=name, max_steps='0')
+    cfg['sim'].update(modelname=name, max_steps='2000', output_step_interval='1000',
+                      is_outputting_averaged_fields='yes', has_output_during_remeshing='yes',
+                      **sim)
+    # Every quality check remeshes, one at each regular frame: frames before and after a
+    # remesh hold no averaged tensors.
+    cfg['mesh'].update(quality_check_step_interval='1000', min_quality='0.99')
+    run_des(executable, output, name, cfg, timeout)
+    frames = sorted(str(p) for p in output.glob(name + '.save.*.vtkhdf'))
+    assert len(frames) >= 4, (name, frames)
+    return frames
+
+
+def run_box(executable, source, output, name, resolution, timeout):
+    """Frame 0 of a box with every derived field: its sizes and the names in its groups."""
+    cfg = read_config(source)
+    cfg['sim'].update(modelname=name, max_steps='0', has_derived_fields='yes',
+                      derived_fields='[initial-position, invariants, tensor-components, '
+                                     'principal-stress, heat-flux]')
     cfg['mesh'].update(meshing_option='1', xlength='2e3', zlength='1e3', resolution=resolution)
     run_des(executable, output, name, cfg, timeout)
     with h5py.File(output / (name + '.save.000000.vtkhdf'), 'r') as f:
-        sizes = int(f['nnode'][0]), int(f['nelem'][0]), int(f['nseg'][0])
+        sizes = int(f['nnode'][0]), int(f['nelem'][0]), int(f['segment'].shape[0])
         groups = {g: set(f['VTKHDF/grid/' + g]) for g in ('PointData', 'CellData')}
         checkpoint = set(f['Checkpoint'])
         shown = groups['PointData'] | groups['CellData'] | set(f['VTKHDF/grid'])
@@ -42,17 +71,103 @@ def run_box(executable, source, output, name, resolution, timeout):
     return sizes, groups
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('executable', type=Path)
-    parser.add_argument('config', type=Path)
-    parser.add_argument('output', type=Path)
-    parser.add_argument('--timeout', type=float, default=300)
-    args = parser.parse_args()
-    executable, config, output = args.executable.resolve(), args.config.resolve(), args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
+def column_fields(f):
+    """{name: (group, source, column)}, as DES chooses them: the averaged tensor where the
+    frame holds one."""
+    ndims = f['VTKHDF/grid/PointData/coord0'].shape[1]
+    components = ('XX', 'ZZ', 'XZ') if ndims == 2 else ('XX', 'YY', 'ZZ', 'XY', 'XZ', 'YZ')
+    fields = {'horizon': ('PointData', 'coord0', ndims - 1),
+              'location_x': ('PointData', 'coord0', 0)}
+    if ndims == 3:
+        fields['location_y'] = ('PointData', 'coord0', 1)
+    for name in ('strain', 'strain-rate', 'stress'):
+        src = name + ' averaged'
+        if src not in f:
+            src = name
+        for d, c in enumerate(components):
+            fields[name + ' ' + c] = ('CellData', src, d)
+    return fields
 
-    # 1. The groups of boxes whose array lengths coincide
+
+def check_aliases(path, label):
+    """Every column field is virtual, in its group and at the root, and equals its column.
+    Returns the number of frames that took an averaged tensor."""
+    with h5py.File(path, 'r') as f:
+        averaged = 0
+        for name, (group, src, column) in column_fields(f).items():
+            grid = 'VTKHDF/grid/' + group + '/'
+            expected = f[grid + src][:, column]
+            for where in (grid + name, name):
+                if where not in f or not f[where].is_virtual:
+                    sys.exit(f'FAIL {label}: {path}: {where} is missing or not virtual')
+                if not np.array_equal(f[where][()], expected):
+                    sys.exit(f'FAIL {label}: {path}: {where} differs from column {column} of {src}')
+            averaged += src.endswith(' averaged')
+        return averaged > 0
+
+
+def update(frames, output, name, options):
+    """Run 2vtk.py with options on copies of the frames, in their own directory."""
+    work = output / name
+    work.mkdir()
+    model = Path(frames[0]).name.split('.save.')[0]
+    shutil.copy(output / (model + '.info'), work)
+    for frame in frames:
+        shutil.copy(frame, work)
+    with (output / (name + '.log')).open('w') as stream:
+        subprocess.run([sys.executable, str(TWO_VTK)] + options + [model], cwd=work,
+                       stdout=stream, stderr=subprocess.STDOUT, check=True)
+    return work, model
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('executable', type=Path)
+    p.add_argument('config', type=Path)
+    p.add_argument('output', type=Path)
+    p.add_argument('--timeout', type=int, default=900)
+    args = p.parse_args()
+    output = args.output.resolve()
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True)
+    executable, config = args.executable.resolve(), args.config.resolve()
+
+    # 1. DES
+    derived = run(executable, config, output, 'derived', args.timeout, has_derived_fields='yes',
+                  derived_fields='[initial-position, invariants, tensor-components]')
+    kinds = [check_aliases(path, 'DES') for path in derived]
+    if not (any(kinds) and not all(kinds)):
+        sys.exit(f'FAIL: the run must hold frames with and without averaged tensors: {kinds}')
+
+    # 2. 2vtk.py -u on a run without derived fields
+    plain = run(executable, config, output, 'plain', args.timeout)
+    work, model = update(plain, output, 'plain-update', ['-u'])
+    for path in sorted(work.glob(model + '.save.*.vtkhdf')):
+        check_aliases(path, '2vtk.py -u')
+
+    # 3. 2vtk.py -u -o keeps DES's virtual datasets and their sources
+    work, model = update(derived, output, 'derived-update', ['-u', '-o'])
+    for before in derived:
+        after = work / Path(before).name
+        check_aliases(after, '2vtk.py -u -o')
+        with h5py.File(before, 'r') as a, h5py.File(after, 'r') as b:
+            for group, src, _ in set(column_fields(a).values()):
+                path = 'VTKHDF/grid/' + group + '/' + src
+                if not np.array_equal(a[path][()], b[path][()]):
+                    sys.exit(f'FAIL 2vtk.py -u -o: {after}: {path} changed')
+
+    # 4. 2vtk.py writes the fields into a .vtu
+    work, model = update(derived, output, 'derived-vtu', [])
+    names = set(column_fields(h5py.File(derived[-1], 'r')))
+    vtu = sorted(work.glob(model + '.*.vtu'))
+    assert vtu, work
+    text = vtu[-1].read_text(errors='replace')
+    missing = sorted(n for n in names if f'Name="{n}"' not in text)
+    if missing:
+        sys.exit(f'FAIL 2vtk.py: {vtu[-1]} has no {missing}')
+
+    # 5. The groups of boxes whose array lengths coincide
     frames = {name: run_box(executable, config, output, name, resolution, args.timeout)
               for name, resolution in BOXES.items()}
     sizes = {name: s for name, (s, _) in frames.items()}
@@ -66,10 +181,12 @@ def main():
             if tie[group] != apart[group]:
                 sys.exit(f'FAIL: {group} differs where {name}: only there '
                          f'{sorted(tie[group] - apart[group])}, missing {sorted(apart[group] - tie[group])}')
-    print(f'PASS: {len(apart["PointData"])} nodal and {len(apart["CellData"])} element arrays are '
-          'in the groups of a mesh with neither; '
+    print(f'PASS: the column fields are virtual datasets of their columns in {len(derived)} '
+          'DES frames; 2vtk.py -u adds them so, -u -o keeps them, and the .vtu holds them; '
+          f'where nnode == nelem ({tn}) and where nnode == nseg ({bn}), the '
+          f'{len(apart["PointData"])} nodal and {len(apart["CellData"])} element arrays are in '
+          'the groups of a mesh with neither; '
           'the restart state is in /Checkpoint only, with its root names')
-
 
 if __name__ == '__main__':
     main()

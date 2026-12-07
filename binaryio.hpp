@@ -96,6 +96,11 @@ public:
     void write_point_vec_array(const Array2D<double,NDIMS>& A, const char *name)
     { write_vec3_dataset(A, name, group_length(Group::point, A.size(), name), Group::point); }
 
+    // name: one column of the len x ncols double array src of the same group, stored as an HDF5
+    // virtual dataset, which holds no data of its own. is_cell: src is an element array.
+    void write_column_alias(const char *src, int ncols, int column, const char *name, hsize_t len,
+                            bool is_cell);
+
     void write_attribute(const std::string& A, const std::string& name, hid_t& vtkgrpBlock_id);
     template <typename T>
     void write_attribute(const T& A, const std::string& name, hid_t& vtkgrpBlock_id);
