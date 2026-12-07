@@ -499,20 +499,58 @@ void set_normal_velocity(ConstArrayAccessor n, ArrayAccessor v, int components, 
 }
 
 // Removes from r its parts along the first k vectors of the orthonormal basis, and puts r.r
-// in left; returns whether more than rounding is left.
+// in left; returns whether more than tiny of r's own r.r (rounding, by default) is left. Where
+// most of r went, what is left carries the rounding of r's size, so the parts are removed
+// again (twice is enough; Daniel, Gragg, Kaufman and Stewart 1976).
 #pragma acc routine seq
-bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left)
+bool remove_parts(const double basis[NDIMS][NDIMS], int k, double r[NDIMS], double &left,
+                  double tiny = 1e-12)
 {
     double before = 0;
     for (int d=0; d<NDIMS; ++d) before += r[d] * r[d];
-    for (int j=0; j<k; ++j) {
-        double rb = 0;
-        for (int d=0; d<NDIMS; ++d) rb += r[d] * basis[j][d];
-        for (int d=0; d<NDIMS; ++d) r[d] -= rb * basis[j][d];
+    left = before;
+    for (int pass=0; pass<2; ++pass) {
+        const double start = left;
+        for (int j=0; j<k; ++j) {
+            double rb = 0;
+            for (int d=0; d<NDIMS; ++d) rb += r[d] * basis[j][d];
+            for (int d=0; d<NDIMS; ++d) r[d] -= rb * basis[j][d];
+        }
+        left = 0;
+        for (int d=0; d<NDIMS; ++d) left += r[d] * r[d];
+        if (left >= 0.5 * start) break;
     }
-    left = 0;
-    for (int d=0; d<NDIMS; ++d) left += r[d] * r[d];
-    return left > 1e-12 * before;
+    return left > tiny * before;
+}
+
+// Puts r, less its parts along the first k vectors of the orthonormal basis (remove_parts) and
+// normalized, in basis[k] and counts it; false, leaving basis and k, where no more than tiny of r.r
+// is left. r may be basis[k].
+#pragma acc routine seq
+bool add_to_basis(double basis[NDIMS][NDIMS], int &k, double r[NDIMS], double tiny = 1e-12)
+{
+    double left;
+    if (!remove_parts(basis, k, r, left, tiny)) return false;
+    for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / std::sqrt(left);
+    ++k;
+    return true;
+}
+
+// Two wall normals count as one where what is left of one off the other (add_to_basis) is below
+// this part of its squared length: the squared sine of 1e-12 rad between them, a heuristic.
+constexpr double SAME_WALL_SIN2 = 1e-24;
+
+// The unit vectors of the Cartesian components held at a node.
+#pragma acc routine seq
+int coordinate_basis(int axes, double basis[NDIMS][NDIMS])
+{
+    int k = 0;
+    for (int d=0; d<NDIMS; ++d) {
+        if (!(axes & (1 << d))) continue;
+        for (int e=0; e<NDIMS; ++e) basis[k][e] = (e == d);
+        ++k;
+    }
+    return k;
 }
 
 // Sets v.n of n boundary ib (over the horizontal components, for 11) to target by the
@@ -527,20 +565,12 @@ void set_normal_outside(const Variables &var, int ib, uint flag, int axes, const
     if (horizontal[ib]) axes |= 1 << (NDIMS-1);
     // An orthonormal basis of what is kept, the axes first.
     double basis[NDIMS][NDIMS], left;
-    int k = 0;
-    for (int d=0; d<NDIMS; ++d) {
-        if (!(axes & (1 << d))) continue;
-        for (int e=0; e<NDIMS; ++e) basis[k][e] = (e == d);
-        ++k;
-    }
+    int k = coordinate_basis(axes, basis);
     for (int ic=iboundn0; ic<ib && k<NDIMS; ++ic) {
         if (!(flag & (1U << ic)) || meets[ic] == MEETS_FREE) continue;
         double r[NDIMS];
         normal_part((*var.bnormals)[ic], horizontal[ic], r);
-        if (!remove_parts(basis, k, r, left)) continue;  // already kept
-        const double length = std::sqrt(left);
-        for (int d=0; d<NDIMS; ++d) basis[k][d] = r[d] / length;
-        ++k;
+        add_to_basis(basis, k, r);  // nothing where it is kept already
     }
     double n[NDIMS], p[NDIMS];
     normal_part((*var.bnormals)[ib], horizontal[ib], n);
@@ -904,6 +934,78 @@ void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool hom
     SideConditions c;
     side_conditions(param, var, homogeneous, c);
     apply_conditions(var, c, vel, normalized);
+}
+
+// At a node with a held oblique normal, remove the reaction in every held direction together.
+// Componentwise damping (control.damping_option 1, 3 and 4) would otherwise turn part of it into a
+// force along the directions left free.
+void remove_slant_wall_normal_force(const Param& param, const Variables& var, array_t& force)
+{
+    const int option = param.control.damping_option;
+    if (option == 0 || option == 2) return;
+    uint normals = 0, horizontal = 0, oblique = 0;
+    uint axis_sides[NDIMS] = {};
+    for (int ib=0; ib<nbdrytypes; ++ib) {
+#ifndef THREED
+        if (ib == iboundy0 || ib == iboundy1) continue;
+#endif
+        const SideBC &s = param.bc.side[ib];
+        if (var.time > s.release_time) continue;
+        const uint side = 1U << ib;
+        if (ib < iboundn0) {
+            for (int d=0; d<NDIMS; ++d)
+                if (s.type[d] == 'v') axis_sides[frame_axis(ib, d)] |= side;
+        } else if (normal_only(s)) {
+            normals |= side;
+            if (s.horizontal_normal) {
+                horizontal |= side;
+#ifdef THREED
+                // A horizontal normal can still couple both horizontal components.
+                ConstArrayAccessor n = (*var.bnormals)[ib];
+                if (n[0] != 0 && n[1] != 0) oblique |= side;
+#endif
+            } else {
+                oblique |= side;
+            }
+        } else if (s.type[0] == 'v') {
+            for (int d=0; d<NDIMS; ++d) axis_sides[d] |= side;
+        }
+    }
+    if (!oblique) return;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, force, axis_sides) \
+        firstprivate(normals, horizontal, oblique)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(normals, horizontal, oblique) copyin(axis_sides[0:NDIMS])
+    for (int i=0; i<var.nnode; ++i) {
+        const uint flag = (*var.bcflag)[i];
+        if (!(flag & oblique)) continue;
+        int axes = 0;
+        for (int d=0; d<NDIMS; ++d)
+            if (flag & axis_sides[d]) axes |= 1 << d;
+        const uint directions = flag & normals;
+        const bool intersection = axes || (directions & (directions - 1));
+        double basis[NDIMS][NDIMS];
+        int k = coordinate_basis(axes, basis);
+        ArrayAccessor f = force[i];
+        for (int ib=iboundn0; ib<=iboundn3 && k<NDIMS; ++ib) {
+            const uint side = 1U << ib;
+            if (!(flag & normals & side)) continue;
+            ConstArrayAccessor n = (*var.bnormals)[ib];
+            const bool horizontal_normal = (horizontal & side) != 0;
+            if (intersection || horizontal_normal) {
+                double r[NDIMS];
+                normal_part(n, horizontal_normal, r);
+                add_to_basis(basis, k, r, SAME_WALL_SIN2);
+            } else {
+                set_normal_velocity(n, f, NDIMS, 0.0, 1.0, 1.0);
+            }
+        }
+        for (int j=0; j<k; ++j)
+            set_normal_velocity(ConstArrayAccessor(basis[j], 1), f, NDIMS, 0.0, 1.0, 1.0);
+    }
+    #pragma acc wait
 }
 
 void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,

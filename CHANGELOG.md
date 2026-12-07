@@ -349,6 +349,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   sets the normal on an edge with a later free `n` boundary or with the top
   after `vbc_val_z1_loading_period` has passed. This changes runs with those
   intersections, for example `vbc_z1 = 2` ([#146]).
+- At an `n` boundary that holds only its normal velocity and is oblique to the
+  axes, `control.damping_option` 1, 3 and 4 no longer damp the boundary's
+  reaction with the rest of the force. They damp each component by its own
+  size, so the reaction changed the force along the wall and the model stopped
+  short of equilibrium. Runs with such a wall change, and the saved `force`
+  there no longer holds the reaction ([#146]).
 - In 2D, side-wall code 4 holds the normal velocity at 0 and no longer adds
   the lithostatic support to the saved `force`; velocities and stresses are
   unchanged ([#146]).
