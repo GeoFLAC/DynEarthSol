@@ -35,6 +35,9 @@ private:
     int frame;
     int64_t run_time_ns;
 
+    // The step of the last frame written, -1 if none.
+    int last_frame_step_;
+
     // stuffs for averging fields
     // Whether this run has opened an averaging window, on a step with steps % interval == 1.
     // Never for an interval of 1: a one-step window is the step's own field.
@@ -75,6 +78,7 @@ public:
     void average_fields(Variables& var);
     // A restart: holds the averaged fields of the frame bin, if it has all of them.
     void read_averages(HDF5Input& bin, const Variables& var);
+    int last_frame_step() const { return last_frame_step_; }
     // The held averages of step, which a remesh carries to its new mesh; null if none.
     AveragedFields* held_averages(int step) { return held_step_ == step ? &held_ : nullptr; }
     // After a remesh that does not carry them: the held averages are of the old mesh.

@@ -82,6 +82,11 @@ def main():
             rows.append((frame, struct.unpack('i', data['steps'])[0],
                          struct.unpack('d', data['time_sec'])[0]))
         histories[phase] = rows
+
+    def with_last_frame(steps):
+        # The run ends with a frame of its last step, on schedule or not.
+        last = histories['reference'][-1][1]
+        return steps if steps[-1] == last else steps + [last]
     if args.schedule == 'overflow':
         expected, index = [], 1
         for _, step, time in histories['reference']:
@@ -89,7 +94,7 @@ def main():
             if (time >= target if uses_gvs else time > target):
                 expected.append(step)
                 index += 1
-        assert [r[1] for r in histories['fresh']] == expected, ('Overflow changed time cadence', histories, expected)
+        assert [r[1] for r in histories['fresh']] == with_last_frame(expected), ('Overflow changed time cadence', histories, expected)
     differences = {}
     if changed:
         start = histories['fresh'][0][1]
@@ -105,6 +110,7 @@ def main():
                 due = elapsed >= target if uses_gvs else elapsed > target
                 if due:
                     expected.append(step); index += 1
+        expected = with_last_frame(expected)
         assert [row[1] for row in histories['resumed']] == expected
         reference = {step: (frame, time) for frame, step, time in histories['reference']}
         clock = {'reference_frame_time', 'output start time', 'output start step', 'next regular frame',

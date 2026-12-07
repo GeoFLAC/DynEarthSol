@@ -39,9 +39,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Prefix for the output files")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),
-         "Max. number of time steps")
+         "Max. number of time steps. The run ends on this step and writes a frame of its last step.")
         ("sim.max_time_in_yr", opt::value<double>(&p.sim.max_time_in_yr),
-         "Max. time (in years)")
+         "Max. time (in years). The run ends on the first step past it and writes a frame of its "
+         "last step.")
         ("sim.output_step_interval", opt::value<int>(&p.sim.output_step_interval),
          "Output step interval; 0 writes no frames by step, as when unset")
         ("sim.output_time_interval_in_yr", opt::value<double>(&p.sim.output_time_interval_in_yr),

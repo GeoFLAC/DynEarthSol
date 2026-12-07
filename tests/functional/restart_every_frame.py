@@ -360,7 +360,7 @@ def main():
     monitored = cfg.getboolean('monitor', 'enabled', fallback=False)
     if monitored:
         assert monitor_files(output, 'fresh'), 'The fresh run wrote no monitor CSV file'
-    # A run restarted at its last step runs one more step, so no frame of that step.
+    # A run restarted from its last frame runs no step: it has no later frame to compare.
     last_step = step_of(output, 'fresh', frames[-1])
     starts = [f for f in frames if step_of(output, 'fresh', f) < last_step]
 

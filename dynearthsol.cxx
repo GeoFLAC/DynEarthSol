@@ -1173,7 +1173,13 @@ int main(int argc, const char* argv[])
               << param.sim.info_display_step_interval
               << " steps.\n";
 
-    do {
+    // A run ends at sim.max_steps or on the first step past sim.max_time_in_yr.
+    // A restart from a run's last frame runs no step.
+    const auto continues = [&param]() {
+        return var.steps < param.sim.max_steps &&
+               var.time <= param.sim.max_time_in_yr * YEAR2SEC;
+    };
+    while (continues()) {
         PROFILE_RANGE_DETAIL("dynearthsol");
 #ifdef NPROF_DETAIL
         nvtxRangePush("kernel");
@@ -1309,6 +1315,10 @@ int main(int argc, const char* argv[])
 
             }
         }
+        // The last step's frame, before its remesh, off the schedule: the next regular frame
+        // stays due for a restart with larger limits.
+        if (!continues() && var.output->last_frame_step() != var.steps)
+            var.output->write(var);
 
         if (var.steps % param.mesh.quality_check_step_interval == 0) {
             double min_quality = remesh_if_needed(param, var);
@@ -1334,8 +1344,7 @@ int main(int argc, const char* argv[])
             }
         }
 
-    } while (var.steps < param.sim.max_steps &&
-             (var.time <= param.sim.max_time_in_yr * YEAR2SEC || !output_allowed(param, var)));
+    }
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
     // Report the coupling events since the last progress line, if any.
@@ -1355,7 +1364,6 @@ int main(int argc, const char* argv[])
     int64_t duration_ns = get_nanoseconds() - var.func_time.start_time;
     int64_t computation_time = duration_ns - var.func_time.remesh_time - var.func_time.output_time
         - var.func_time.phase_change_time - var.func_time.surface_time - init_time;
-    double computation_time_avg = computation_time * 1.e-9 / var.steps;
 
     std::cout << "Time summary...\n  Execute : ";
     print_time_ns(duration_ns);
@@ -1366,8 +1374,12 @@ int main(int argc, const char* argv[])
     std::cout << "  Compute : ";
     print_time_ns(computation_time);
     std::cout << " (" <<  std::setw(5) << std::fixed << std::setprecision(2) << std::setfill(' ')
-        << 100.*computation_time/duration_ns << "%)/ " << var.steps
-        << " = " << std::setprecision(6) << computation_time_avg << " s/step\n";
+        << 100.*computation_time/duration_ns << "%)";
+    // No per-step time when the run made no step (max_steps = 0).
+    if (var.steps > 0)
+        std::cout << "/ " << var.steps << " = " << std::setprecision(6)
+            << computation_time * 1.e-9 / var.steps << " s/step";
+    std::cout << "\n";
     if (var.nremesh > 0) {
         double remesh_time_avg = var.func_time.remesh_time * 1.e-9 / var.nremesh;
         std::cout << "  Remesh  : ";

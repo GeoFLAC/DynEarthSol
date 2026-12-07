@@ -99,8 +99,8 @@ The other fields:
 * As on screen, wall = init + compute + remesh + output + phase changes + surface processes.
 * Under MPI, the remesh, phase-change and surface-process times include gathering the fields
   to rank zero and sending them back.
-* `remesh_sec_per_remesh` is left out when the run did not remesh, and the three phase-change
-  fields when no phase change ran.
+* `compute_sec_per_step` is left out when the run made no step, `remesh_sec_per_remesh` when it
+  did not remesh, and the three phase-change fields when no phase change ran.
 * Every total is written twice, to read and in seconds to the millisecond:
   `wall_time = 3d 01:01:11` (the day part from one day up) and `wall_time_sec = 262871.412`.
 

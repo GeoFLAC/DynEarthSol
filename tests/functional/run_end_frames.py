@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Check the frames at the end of a run and after a restart between mesh checks.
+
+Usage: run_end_frames.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
+
+1. A run ends with a frame of its last step: at sim.max_steps, or on the first step past
+   sim.max_time_in_yr. With averaged fields, that frame holds the step's own fields under the
+   averaged names off a full window. The last frame keeps the output schedule: a
+   restart from it with a larger sim.max_steps writes the frames of the later steps byte for
+   byte as a run that never stopped. A restart from it with the same limits runs no step and
+   writes no frame.
+2. A restart with averaged fields from a frame between mesh checks writes its first regular
+   frame on schedule, with the step's own fields under the averaged names. The frames after it
+   are those of a run that never stopped.
+The output directory keeps the configs and logs.
+"""
+import argparse
+from pathlib import Path
+import sys
+
+import h5py
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from des_test_utils import read_config, run_des
+from restart_every_frame import fields, PER_PROCESS
+
+OUTPUT_EVERY = 500   # steps between regular frames
+CHECK_EVERY = 100    # mesh.quality_check_step_interval, the averaging window
+AVERAGED = ('velocity averaged', 'plastic strain-rate averaged', 'strain-rate averaged',
+            'stress averaged')
+
+
+def run(executable, source, output, name, **sim):
+    cfg = read_config(source)
+    for key in ('max_steps', 'max_time_in_yr'):
+        cfg['sim'].pop(key, None)
+    cfg['sim'].update(modelname=name, output_step_interval=str(OUTPUT_EVERY),
+                      is_outputting_averaged_fields='no')
+    cfg['sim'].update({k: str(v) for k, v in sim.items()})
+    cfg['mesh']['quality_check_step_interval'] = str(CHECK_EVERY)
+    run_des(executable, output, name, cfg, timeout=600)
+
+
+def restart(executable, source, output, name, start, frame, **sim):
+    run(executable, source, output, name, is_restarting='yes',
+        restarting_from_modelname=str(output / start), restarting_from_frame=frame, **sim)
+
+
+def frames(output, name):
+    """{frame number: (step, time in s)} of the frames on disk."""
+    result = {}
+    for path in output.glob(name + '.save.*.vtkhdf'):
+        with h5py.File(path, 'r') as stream:
+            result[int(path.name.split('.')[2])] = (int(stream['steps'][0]),
+                                                     float(stream['time_sec'][0]))
+    return dict(sorted(result.items()))
+
+
+def steps(output, name):
+    return [s for s, _ in frames(output, name).values()]
+
+
+def same_frames(output, a, b, at_steps):
+    """The frames of a and b at these steps hold the same datasets, byte for byte."""
+    by_step = lambda name: {s: f for f, (s, _) in frames(output, name).items()}
+    fa, fb = by_step(a), by_step(b)
+    for s in at_steps:
+        x, y = fields(output, a, fa[s], False), fields(output, b, fb[s], False)
+        diff = sorted(k for k in x.keys() | y.keys()
+                      if k.split('/')[-1] not in PER_PROCESS and x.get(k) != y.get(k))
+        assert not diff, f'{b} step {s} differs from {a} in {diff[:6]}'
+
+
+def full_window(output, name, frame):
+    """The frame holds the averaged fields as arrays of their own, over a window of
+    CHECK_EVERY - 1 steps after its first: dt_sec is that span's mean step."""
+    with h5py.File(output / f'{name}.save.{frame:06d}.vtkhdf', 'r') as stream:
+        for n in AVERAGED:
+            assert n in stream and stream[n] != stream[n[:-len(' averaged')]], \
+                f'{name} frame {frame}: {n} is not an array of its own'
+        return float(stream['dt_sec'][0])
+
+
+def linked(output, name, frame):
+    """The frame holds the step's own fields under the averaged names."""
+    with h5py.File(output / f'{name}.save.{frame:06d}.vtkhdf', 'r') as stream:
+        for n in AVERAGED:
+            assert n in stream and stream[n] == stream[n[:-len(' averaged')]], \
+                f'{name} frame {frame}: {n} is not a link to the step\'s own field'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('executable', type=Path)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    exe, src, out = args.executable, args.source, args.output.resolve()
+    out.mkdir(parents=True)
+
+    # 1. The last frame of a run, and restarts from it.
+    run(exe, src, out, 'plain', max_steps=1250)
+    assert steps(out, 'plain') == [0, 500, 1000, 1250], steps(out, 'plain')
+    run(exe, src, out, 'plain2250', max_steps=2250)
+    assert steps(out, 'plain2250') == [0, 500, 1000, 1500, 2000, 2250], steps(out, 'plain2250')
+    restart(exe, src, out, 'again', 'plain', 3, max_steps=1250)
+    assert steps(out, 'again') == [1250], steps(out, 'again')
+    restart(exe, src, out, 'longer', 'plain', 3, max_steps=2250)
+    assert steps(out, 'longer') == [1250, 1500, 2000, 2250], steps(out, 'longer')
+    same_frames(out, 'plain2250', 'longer', [1500, 2000, 2250])
+
+    avg = dict(is_outputting_averaged_fields='yes')
+    run(exe, src, out, 'avg', max_steps=1255, **avg)
+    assert steps(out, 'avg') == [0, 500, 1000, 1255], steps(out, 'avg')
+    full_window(out, 'avg', 2)
+    linked(out, 'avg', 3)
+
+    year = 365.2425 * 86400
+    run(exe, src, out, 'avgtime', max_time_in_yr=97, **avg)
+    run(exe, src, out, 'plaintime', max_time_in_yr=97)
+    end = list(frames(out, 'avgtime').values())[-1]
+    assert end == list(frames(out, 'plaintime').values())[-1], (end, 'plaintime')
+    assert end[1] > 97 * year and end[0] % CHECK_EVERY != 0, (end[0], end[1] / year)
+    linked(out, 'avgtime', len(frames(out, 'avgtime')) - 1)
+
+    # 2. A restart between mesh checks, 50 steps before a regular frame is due. The later
+    # frames are those of a run that never stopped.
+    run(exe, src, out, 'held', max_steps=1450)
+    assert steps(out, 'held') == [0, 500, 1000, 1450], steps(out, 'held')
+    run(exe, src, out, 'avg2250', max_steps=2250, **avg)
+    assert steps(out, 'avg2250') == [0, 500, 1000, 1500, 2000, 2250], steps(out, 'avg2250')
+    restart(exe, src, out, 'ontime', 'held', 3, max_steps=2250, **avg)
+    assert steps(out, 'ontime') == [1450, 1500, 2000, 2250], steps(out, 'ontime')
+    linked(out, 'ontime', 4)
+    same_frames(out, 'avg2250', 'ontime', [2000, 2250])
+
+    print('PASS: a run ends with a frame of its last step, a restart from it continues the '
+          'schedule, and a restart between mesh checks writes its frames on schedule')
+
+
+if __name__ == '__main__':
+    main()

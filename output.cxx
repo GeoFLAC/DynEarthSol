@@ -63,6 +63,7 @@ Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
            == model_location(param.sim.restarting_from_modelname)),
     start_frame_(start_frame),
     frame(start_frame),
+    last_frame_step_(-1),
     window_opened_(false),
     time0(0),
     held_step_(-1)
@@ -283,12 +284,14 @@ std::uint64_t new_frame_id()
 void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging,
                     CheckpointStage stage)
 {
+    // A full window ends on this step: a window opened, and every one ends on a mesh check.
+    const bool full_window = window_opened_ && var.steps % average_interval == 0;
     // A regular frame of an averaged run: its dt is the window's.
-    const bool averaged = !disable_averaging && window_opened_;
+    const bool averaged = !disable_averaging && full_window;
     // A window ends on a mesh-check step, the only step that remeshes: the frame before the
     // remesh holds the window's averages too.
     // Once per step: a second frame of the step writes what the first one held.
-    const bool from_window = window_opened_ && held_step_ != var.steps &&
+    const bool from_window = full_window && held_step_ != var.steps &&
                              (!disable_averaging || stage == checkpoint_before_remesh);
 #ifdef USEMPI
     if (var.mpi) var.mpi->collect(var, from_window);
@@ -480,7 +483,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     }
 
     frame ++;
-
+    last_frame_step_ = var.steps;
 }
 
 
