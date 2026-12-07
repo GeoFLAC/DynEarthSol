@@ -11,6 +11,7 @@ HDF5 virtual datasets of a column of coord0 or of a tensor, which hold no data o
    window that ends on that step), and the frame after it holds them as arrays of its new mesh.
    Frame 0 of the new run holds the step's own velocity, strain rate, plastic strain rate and
    stress under the averaged names too, as HDF5 hard links, in their group and at the root.
+   Every frame of a run holds the same names, with derived fields and without.
 2. 2vtk.py -u adds them so to the frames of a run without derived fields.
 3. 2vtk.py -u -o leaves DES's virtual datasets and their source arrays as they were.
 4. 2vtk.py writes them into a .vtu.
@@ -36,7 +37,7 @@ import sys
 import h5py
 import numpy as np
 
-from des_test_utils import read_config, run_des
+from des_test_utils import check_same_fields, read_config, run_des
 
 ROOT = Path(__file__).resolve().parents[2]
 TWO_VTK = ROOT / '2vtk.py'
@@ -210,6 +211,7 @@ def main():
     check_first_frame_links(derived[0], 'DES')
     if not check_remesh_frames(derived, 'DES'):
         sys.exit('FAIL: the run must remesh on a step with a regular frame')
+    check_same_fields(output, 'derived')
     for path in derived:
         check_vectors(path, 'DES')
     if not (any(kinds) and not all(kinds)):
@@ -217,6 +219,7 @@ def main():
 
     # 2. 2vtk.py -u on a run without derived fields
     plain = run(executable, config, output, 'plain', args.timeout)
+    check_same_fields(output, 'plain')
     work, model = update(plain, output, 'plain-update', ['-u'])
     for path in sorted(work.glob(model + '.save.*.vtkhdf')):
         check_aliases(path, '2vtk.py -u')

@@ -15,6 +15,7 @@ Usage: run_end_frames.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
    sim.is_waiting_for_full_window, at the first mesh check that ends a full window. The frames
    after it are those of a run that never stopped.
 3. A frame held back past later targets of the schedule counts them: regular frames go on.
+4. Every frame of each of these runs holds the same names.
 The output directory keeps the configs and logs.
 """
 import argparse
@@ -24,7 +25,7 @@ import sys
 import h5py
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from des_test_utils import read_config, run_des
+from des_test_utils import check_same_fields, read_config, run_des
 from restart_every_frame import fields, PER_PROCESS
 
 OUTPUT_EVERY = 500   # steps between regular frames
@@ -166,6 +167,8 @@ def main():
     assert steps(out, 'shifton') == [1010, 1100, 1600, 2000], steps(out, 'shifton')
     linked(out, 'shifton', 4)
 
+    for info in out.glob('*.info'):
+        check_same_fields(out, info.stem)
     print('PASS: a run ends with a frame of its last step, a restart from it continues the '
           'schedule, and a restart between mesh checks writes its frames on schedule, or with '
           'sim.is_waiting_for_full_window at full windows')

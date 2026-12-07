@@ -9,6 +9,7 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
    sim.has_output_during_remeshing, this includes the frames before and after a remesh.
    The restarted frame must hold the averaged fields of the frame it repeats, as arrays where
    that frame has arrays and as second names of the step's own fields where it has those.
+   Every frame of the fresh run and of each restart holds the same names.
    With monitor.enabled, each restart continues a copy of the fresh run's monitor CSV
    files, which must end equal to the fresh run's. The restarts run --jobs at a time, each
    on one thread, so a comparison never depends on the order of a parallel sum.
@@ -49,7 +50,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))   # Dynearthsol.py
-from des_test_utils import read_config, run_des
+from des_test_utils import check_same_fields, read_config, run_des
 CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
 
 
@@ -357,6 +358,7 @@ def main():
     assert run(executable, cfg, output, 'fresh', args.timeout, is_restarting='no') == 0
     frames = frames_of(output, 'fresh')
     assert len(frames) > 2, 'The config must write more than two frames'
+    check_same_fields(output, 'fresh')
     monitored = cfg.getboolean('monitor', 'enabled', fallback=False)
     if monitored:
         assert monitor_files(output, 'fresh'), 'The fresh run wrote no monitor CSV file'
@@ -379,6 +381,7 @@ def main():
     for frame, (name, code) in zip(starts, restarts):
         assert code == 0, f'Restart from frame {frame} exited with {code}'
         assert frames_of(output, name) == [f for f in frames if f >= frame], name
+        check_same_fields(output, name)
         result.update(differences(output, 'fresh', name, [f for f in frames if f > frame]))
         # The restarted frame holds the averaged fields of the frame it repeats.
         if averaged_values(output, 'fresh', frame) != averaged_values(output, name, frame):
