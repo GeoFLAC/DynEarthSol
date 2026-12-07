@@ -17,6 +17,21 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- A side's velocity boundary condition can be given as letters, one per
+  component of the side's frame (outward normal, then two tangents): `v` holds
+  the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
+  value per letter in `vbc_val_*`, for example `vbc_x0 = vff` and
+  `vbc_val_x0 = [1e-9, 0, 0]`. A free normal carries the side's support: the
+  lithostatic pressure beyond a side wall, the Winkler foundation on z0 and
+  water loading on z1, which then need `f` for the normal. A normal traction is
+  the whole normal traction, without the support, so `t` with 0 is a
+  traction-free side under gravity. A traction is per unit of the facet's
+  actual area: on a facet tilted by θ it gives 1/cos θ times the vertical load
+  of `stress_bc_z1 = 3`, which is per unit of map area. In 2D a held x0 normal
+  in letters tapers over the bottom shear zone whatever the other component,
+  where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
+  `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
+  lists each side's resulting conditions at startup ([#146]).
 - Experimental opt-in remeshing transfers under `[mesh]` use old and new cell
   intersections. `conservative_plstrain_remap`, `conservative_radiogenic_remap`
   and `conservative_temperature_remap` keep the domain integrals of accumulated
@@ -193,6 +208,32 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** Boundary-condition inputs that did nothing are refused with a
+  message: side-wall codes that set no velocity component (other than 0 to 7;
+  5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
+  `vbc_z1` without water loading (each support still sets its code to 0), and
+  `stress_bc_*` of an unknown type or on a 2D y wall ([#146]).
+- The velocities of side-wall code 6 now count toward the largest boundary
+  speed, which sets mass scaling and the timestep. Results of
+  `examples/oblique-rift-3d.cfg` change markedly: its timestep falls from
+  2.64 to 0.398 yr. A restart refreshes the timestep and mass when the
+  boundary speed changes. When a checkpoint lacks the recorded speed, the
+  saved automatic timestep is capped at the current limit ([#146]).
+- A restart with the run's velocity boundary conditions keeps the velocity of
+  its checkpoint instead of applying them again, so it continues the run
+  exactly, also at the edges of oblique (`n`) boundaries. One that changes
+  them applies them at the nodes where they change, so that they hold from its
+  first step; a node where the change has no effect, such as a side wall's
+  normal value at its edge with an `n` boundary, keeps its velocity.
+  Checkpoints record the velocity conditions in force at their time, tractions
+  aside, with a layout version; older ones, and ones with another layout, apply
+  them everywhere, as before ([#146]).
+- A restart keeps the normals of the oblique (`n`) boundaries in the starting
+  mesh, as the run itself does; checkpoints now carry them. It recomputed them
+  from the mesh it restarted from, so a restart from a new checkpoint differs
+  from one before wherever an `n` boundary has rotated since the start, and
+  one that has bent, as code 1 can at its corners, no longer stops the restart
+  with "boundary 6 is curved". Older checkpoints restart as before ([#146]).
 - MMG skips the overlap search after remeshing when it has no frozen mesh
   entities to release. The mesh quality check still runs ([#171]).
 - Reference-elevation transfer skips facet projections when a facet's distance bound
@@ -400,6 +441,28 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- An oblique (`n`) boundary that holds its normal velocity now sets it where
+  it meets a side that holds components other than its normal, by the
+  smallest change that keeps what the sides at the node hold (the other
+  sides' normals and the normals of earlier `n` boundaries included). It also
+  sets the normal on an edge with a later free `n` boundary or with the top
+  after `vbc_val_z1_loading_period` has passed. This changes runs with those
+  intersections, for example `vbc_z1 = 2` ([#146]).
+- At an `n` boundary that holds only its normal velocity and is oblique to the
+  axes, `control.damping_option` 1, 3 and 4 no longer damp the boundary's
+  reaction with the rest of the force. They damp each component by its own
+  size, so the reaction changed the force along the wall and the model stopped
+  short of equilibrium. Runs with such a wall change, and the saved `force`
+  there no longer holds the reaction ([#146]).
+- In 2D, side-wall code 4 holds the normal velocity at 0 and no longer adds
+  the lithostatic support to the saved `force`; velocities and stresses are
+  unchanged ([#146]).
+- `--help` gives the 2D meaning of velocity codes 4 and 6, and how
+  `stress_bc_*` loads a boundary facet ([#146]).
+- The lithostatic support, the Winkler foundation and water loading load every
+  facet of an element on their boundary; an element with two, as remeshing can
+  make where a boundary has bent, carried only one of them. A boundary with more
+  facets than the mesh has elements no longer mixes up their loads ([#146]).
 - In 3D, stress and strain rotated against the material spin: the co-rotational
   (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
   a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
@@ -423,6 +486,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
+- `mat.visc_activation_volume` lowered the viscosity under compression: the
+  creep law added V times the mean stress, negative in compression, to the
+  activation energy. It now adds P·V with P the pressure, positive in compression.
+  Results of runs with a nonzero activation volume change; negating
+  `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -914,6 +982,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
 [#144]: https://github.com/GeoFLAC/DynEarthSol/issues/144
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
+[#146]: https://github.com/GeoFLAC/DynEarthSol/pull/146
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
@@ -924,3 +993,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
+[#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174

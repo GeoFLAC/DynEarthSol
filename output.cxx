@@ -7,6 +7,7 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "bc.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
 #include "matprops.hpp"
@@ -475,6 +476,7 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
+    bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     if (hydraulic_strain_form(param))
         bin.write_scalar(1, "physical hydraulic step");
     if (hydraulic_uses_drained_wave_limit(param))
@@ -485,13 +487,25 @@ void Output::write_checkpoint(const Param& param, const Variables& var)
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
+    {
+        // The boundary normals of the starting mesh, which a restart keeps.
+        double_vec normals(nbdrytypes * NDIMS);
+        for (int i=0; i<nbdrytypes; ++i)
+            for (int d=0; d<NDIMS; ++d) normals[i*NDIMS + d] = (*var.bnormals)[i][d];
+        bin.write_aux_array(normals, "boundary normals", normals.size());
+    }
+    if (!param.control.has_PT) {
+        // The run's velocity boundary conditions in force now, which a restart compares.
+        const double_vec vbc = vbc_controls(param, var);
+        bin.write_scalar(vbc_controls_version, "boundary condition controls version");
+        bin.write_scalar(static_cast<int>(vbc.size()), "boundary condition control count");
+        bin.write_aux_array(vbc, "boundary condition controls", vbc.size());
+        if (param.bc.vbc_z1 == 8)
+            bin.write_scalar(1, "rigid top platen");
+    }
     const double_vec controls = dt_controls(param);
     bin.write_scalar(1, "dt controls version");
     bin.write_aux_array(controls, "dt controls", controls.size());
-    if (!param.control.has_PT) {
-        const double_vec velocity_controls = velocity_boundary_controls(param, var);
-        bin.write_aux_array(velocity_controls, "velocity boundary controls", velocity_controls.size());
-    }
     const MonitorCheckpoint monitor = monitor_checkpoint(param, var);
     write_material_points(bin, "monitor", monitor.elements, monitor.weights, &monitor.positions);
     // Sources fixed in the material: where a restart continues them.

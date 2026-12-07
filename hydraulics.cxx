@@ -19,10 +19,10 @@ namespace {
 
 // Calls apply for each flux-boundary facet with the element that owns it.
 template <class Apply>
-void flux_facets(const Variables &var, Apply apply)
+void flux_facets(const BC &bc, const Variables &var, Apply apply)
 {
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
-        if (var.hbc_types[side] != 3) continue;
+        if (bc.hbc_type[side] != hbc_outward_flux) continue;
         for (const auto &face : *var.bfacets[side]) {
             const int e = face.first, f = face.second;
             if (!hydraulic_element(*var.mat, e)) continue;
@@ -68,27 +68,40 @@ bool hydraulic_node(int n, const Variables &var)
     return false;
 }
 
-// Dirichlet side, or -1 for a free pressure node.
-#pragma acc routine seq
-inline int pressure_boundary(const int n, const Variables &var)
+// Value-only masks shared with the pressure kernels.
+struct PressureFaces {
+    uint prescribed, hold_initial;
+};
+
+PressureFaces pressure_faces(const BC &bc)
 {
-    const int types[nbdrytypes_hydro] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
+    PressureFaces faces{};
+    for (int i = 0; i < nbdrytypes_hydro; ++i) {
+        if (bc.hbc_type[i] == hbc_prescribed_pressure) faces.prescribed |= 1U << i;
+        if (bc.hbc_type[i] == hbc_hold_initial_pressure) faces.hold_initial |= 1U << i;
+    }
+    return faces;
+}
+
+// Dirichlet side, or -1 for a free pressure node. Prescribed pressure takes precedence.
+#pragma acc routine seq
+inline int pressure_boundary(int n, const Variables &var, PressureFaces faces)
+{
     const uint tags = hydraulic_boundary_tags(n, var);
+    const uint prescribed = tags & faces.prescribed, held = tags & faces.hold_initial;
     int fixed = -1;
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
-        if (!(tags & types[i])) continue;
-        if (var.hbc_types[i] == 2) return i;
-        if (var.hbc_types[i] == 1) fixed = i;
+        if (prescribed & (1U << i)) return i;
+        if (held & (1U << i)) fixed = i;
     }
     return fixed;
 }
 
-// Type 2 sets a pressure value. Type 1 holds the node's pressure.
 #pragma acc routine seq
-inline bool prescribed_pressure(const Variables &var, int side, const double *boundary_value,
+inline bool prescribed_pressure(PressureFaces faces, int side, const double *boundary_value,
                                 double &value)
 {
-    if (side < 0 || var.hbc_types[side] != 2) return false;
+    if (side < 0 || !(faces.prescribed & (1U << side))) return false;
     value = boundary_value[side];
     return true;
 }
@@ -130,10 +143,10 @@ void hydraulic_boundary_values(const BC &bc, const Variables &var, double start,
                                double *values)
 {
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
-        const int type = var.hbc_types[side];
-        if (type < 2) continue;
+        const int type = bc.hbc_type[side];
+        if (type < hbc_prescribed_pressure) continue;
         values[side] = bc.hbc_val[side] * period_mean(bc.hbc_period_time[side],
-            bc.hbc_period_ratio[side], var.time, type == 2 ? stop : start, stop);
+            bc.hbc_period_ratio[side], var.time, type == hbc_prescribed_pressure ? stop : start, stop);
     }
 }
 
@@ -458,18 +471,16 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var)
     if (!param.control.has_hydraulic_diffusion) return;
     // Imported boundary tags need not be box faces. Only actual shared nodes
     // constrain two prescribed values; type 2 takes precedence over type 1.
-    const uint tags[nbdrytypes_hydro] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
-    const char *const names[nbdrytypes_hydro] = {"x0", "x1", "y0", "y1", "z0", "z1"};
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
-        if (var.hbc_types[i] != 2) continue;
+        if (param.bc.hbc_type[i] != hbc_prescribed_pressure) continue;
         for (int j = 0; j < i; ++j) {
-            if (var.hbc_types[j] != 2 || same_prescribed_pressure(param.bc, i, j)) continue;
-            const uint both = tags[i] | tags[j];
+            if (param.bc.hbc_type[j] != hbc_prescribed_pressure || same_prescribed_pressure(param.bc, i, j)) continue;
+            const uint both = (1U << i) | (1U << j);
             for (int n = 0; n < var.nnode; ++n) {
                 if (((*var.bcflag)[n] & both) != both || (hydraulic_boundary_tags(n,var) & both) != both)
                     continue;
-                std::cerr << "Node " << n << ": prescribed pressures on " << names[j]
-                          << " and " << names[i] << " disagree over their period tables.\n";
+                std::cerr << "Node " << n << ": prescribed pressures on " << side_name[j]
+                          << " and " << side_name[i] << " disagree over their period tables.\n";
                 die(EXIT_CONFIG_VALUE, "Intersecting prescribed-pressure tags must agree at their shared nodes.");
             }
         }
@@ -482,58 +493,51 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
 {
     double boundary_value[nbdrytypes_hydro] = {};
     hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
-    if (param.ic.pore_pressure_option != 0) {
-        double x0 = 0, length = 0;
-        if (param.ic.pore_pressure_option == 1) {
-            x0 = (*var.coord)[0][0];
-            double x1 = x0;
-            for (int n = 1; n < var.nnode; ++n) {
-                const double x = (*var.coord)[n][0];
-                x0 = std::min(x0, x);
-                x1 = std::max(x1, x);
-            }
-            length = x1 - x0;
-            if (!(length > 0 && std::isfinite(length)))
-                die(EXIT_CONFIG_VALUE, "Linear initial pressure needs a finite nonzero mesh extent in x.");
+    const auto faces = pressure_faces(param.bc);
+    const int option = param.ic.pore_pressure_option;
+    double weight = 0, pressure_excess = 0, x0 = 0, length = 0;
+    if (option == 0) {
+        const Mat &mat = param.mat;
+        const int ref = hydraulic_reference_material(param);
+        weight = mat.fluid_rho0[ref] * param.control.gravity;
+        const double alpha = mat.biot_coeff[ref];
+        const double storage = pore_weighted(param.ic.porosity[ref], alpha,
+                                             1.0 / mat.fluid_bulk_modulus[ref], mat.grain_compressibility[ref]);
+        const double modulus = mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0;
+        if (alpha != 0)
+            pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.excess_pore_pressure;
+    } else if (option == 1) {
+        x0 = (*var.coord)[0][0];
+        double x1 = x0;
+        for (int n = 1; n < var.nnode; ++n) {
+            const double x = (*var.coord)[n][0];
+            x0 = std::min(x0, x);
+            x1 = std::max(x1, x);
         }
-        const double a = boundary_value[0], b = boundary_value[1];
-        for (int n = 0; n < var.nnode; ++n) {
-            if (!hydraulic_node(n, var)) {
-                ppressure[n] = dppressure[n] = 0;
-                continue;
-            }
-            double p = param.ic.pore_pressure_option == 1
-                ? a + (b-a)*((*var.coord)[n][0] - x0)/length : param.ic.pore_pressure_value;
-            prescribed_pressure(var, pressure_boundary(n, var), boundary_value, p);
-            ppressure[n] = p; dppressure[n] = 0;
-        }
-        return;
+        length = x1 - x0;
+        if (!(length > 0 && std::isfinite(length)))
+            die(EXIT_CONFIG_VALUE, "Linear initial pressure needs a finite nonzero mesh extent in x.");
     }
-    const Mat &mat = param.mat;
-    const int ref = hydraulic_reference_material(param);
-    const double weight = mat.fluid_rho0[ref] * param.control.gravity;
-    const double alpha = mat.biot_coeff[ref];
-    const double storage = pore_weighted(param.ic.porosity[ref], alpha,
-                                        1.0 / mat.fluid_bulk_modulus[ref], mat.grain_compressibility[ref]);
-    const double modulus = mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0;
-    const double pressure_excess = alpha == 0 ? 0 : alpha / (modulus * storage + alpha * alpha) * param.ic.excess_pore_pressure;
 
-    for (int i = 0; i < var.nnode; ++i) {
-        if (!hydraulic_node(i, var)) {
-            ppressure[i] = dppressure[i] = 0;
+    const double a = boundary_value[iboundx0], b = boundary_value[iboundx1];
+    for (int n = 0; n < var.nnode; ++n) {
+        double &p = ppressure[n];
+        dppressure[n] = 0;
+        if (!hydraulic_node(n, var)) {
+            p = 0;
             continue;
         }
-        ConstArrayAccessor coord = (*var.coord)[i];
-        double z = coord[NDIMS - 1];
-
-        const int side = pressure_boundary(i, var);
-        if (prescribed_pressure(var, side, boundary_value, ppressure[i])) {
-            dppressure[i] = 0;
-            continue;
+        const int side = pressure_boundary(n, var, faces);
+        if (prescribed_pressure(faces, side, boundary_value, p)) continue;
+        if (option == 0) {
+            const double z = (*var.coord)[n][NDIMS-1];
+            p = hydrostatic_pore_pressure(weight, z, param.ic.hydrostatic_head);
+            if (side < 0) p += pressure_excess;
+        } else if (option == 1) {
+            p = a + (b-a)*((*var.coord)[n][0] - x0)/length;
+        } else {
+            p = param.ic.pore_pressure_value;
         }
-        ppressure[i] = hydrostatic_pore_pressure(weight, z, param.ic.hydrostatic_head);
-        if (side < 0) ppressure[i] += pressure_excess;
-        dppressure[i] = 0.0;
     }
 }
 
@@ -597,7 +601,7 @@ struct FluxFacet {
 static void pressure_step(const Param &param, const Variables &var, double_vec &ppressure,
                           double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result,
                           const tensor_t &stress, const double_vec &old_mean_stress,
-                          double dt, double start, double stop,
+                          double dt, double start, double stop, PressureFaces faces,
                           const PressureElement *prepared, const int *sides,
                           const std::vector<FluxFacet> &facets)
 {
@@ -664,18 +668,18 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         for (const FluxFacet &face : facets)
             add_flux(face.side, face.element, face.facet, face.area);
     } else {
-        flux_facets(var, add_flux);
+        flux_facets(param.bc, var, add_flux);
     }
     double stored = 0, wells = 0, boundary = -prescribed_flux;
     int bad_source_storage = 0;
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, tdot, ppressure, dppressure, tmp_result) \
-        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, mpi_ne, sides) \
+        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, mpi_ne, sides, faces) \
         reduction(+:stored, wells, boundary) reduction(|:bad_source_storage)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value[0:nbdrytypes_hydro]) \
-        reduction(+:stored, wells, boundary) reduction(|:bad_source_storage) firstprivate(has_points, mpi_ne) deviceptr(sides)
+        reduction(+:stored, wells, boundary) reduction(|:bad_source_storage) firstprivate(has_points, mpi_ne, faces) deviceptr(sides)
     for (int n = 0; n < mpi_ne; n++) {
         tdot[n] = 0.0;
         {
@@ -696,12 +700,12 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
             ppressure[n] = dppressure[n] = 0;
             continue;
         }
-        const int side = sides ? sides[n] : pressure_boundary(n, var);
+        const int side = sides ? sides[n] : pressure_boundary(n, var, faces);
         double increment = 0, pressure = p0;
         if (side < 0 && mass > 0) {
             increment = tdot[n] * dt / mass;
             pressure -= increment;
-        } else if (prescribed_pressure(var, side, boundary_value, pressure)) {
+        } else if (prescribed_pressure(faces, side, boundary_value, pressure)) {
             increment = p0 - pressure;
         }
         const double change = -mass * increment;
@@ -785,6 +789,7 @@ void update_pore_pressure(const Param &param, const Variables &var,
     const int steps = explicit_substeps(var.dt, limit,
         "Hydraulic timestep needs too many explicit substeps; reduce fixed_dt.");
     const double dt = var.dt / steps;
+    const auto faces = pressure_faces(param.bc);
     std::unique_ptr<PressureElement[]> coefficients;
     int_vec boundary_side;
     std::vector<FluxFacet> flux;
@@ -807,11 +812,11 @@ void update_pore_pressure(const Param &param, const Variables &var,
         boundary_side.resize(nnode);
         int *side = boundary_side.data();
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var) firstprivate(side,nnode)
+        #pragma omp parallel for default(none) shared(var) firstprivate(side,nnode,faces)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(side) firstprivate(nnode) async
-        for (int n = 0; n < nnode; ++n) side[n] = pressure_boundary(n, var);
-        flux_facets(var, [&](int side_id, int e, int f, double area) {
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(side) firstprivate(nnode,faces) async
+        for (int n = 0; n < nnode; ++n) side[n] = pressure_boundary(n, var, faces);
+        flux_facets(param.bc, var, [&](int side_id, int e, int f, double area) {
             flux.push_back({side_id,e,f,area});
         });
     }
@@ -822,7 +827,7 @@ void update_pore_pressure(const Param &param, const Variables &var,
         // Each substep reads its neighbours' ghost pressures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, p, MpiEntity::Node);
         const double stop = -(steps - i - 1)*dt;
-        pressure_step(param, var, p, dp, rate, work, stress, old_stress, dt, start, stop,
+        pressure_step(param, var, p, dp, rate, work, stress, old_stress, dt, start, stop, faces,
                       coefficients.get(), steps > 1 ? boundary_side.data() : nullptr, flux);
         start = stop;
     }
@@ -858,7 +863,7 @@ double remap_content(const Variables &var, int n, const RemapCoefficients &coef,
     return pressure_content;
 }
 
-void restore_remapped_stress(const Variables &var, bool viscous, bool lagged,
+void restore_remapped_stress(const Variables &var, PressureFaces faces, bool viscous, bool lagged,
                              double free_change, const double_vec *prescribed_change)
 {
     const bool plane_strain = var.mat->is_plane_strain;
@@ -882,7 +887,7 @@ void restore_remapped_stress(const Variables &var, bool viscous, bool lagged,
             double fixed_change = 0;
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 const int n = (*var.connectivity)[e][j];
-                free += pressure_boundary(n,var) < 0;
+                free += pressure_boundary(n, var, faces) < 0;
                 if (prescribed_change) fixed_change += (*prescribed_change)[n];
             }
             shift = -alpha*free_change*free;
@@ -1008,14 +1013,15 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     clear_inactive_pressure_nodes(var);
     const bool lagged = !hydraulic_strain_form(param);
     const double_vec *prescribed_change = nullptr;
-    if (std::find(std::begin(var.hbc_types), std::end(var.hbc_types), 2) != std::end(var.hbc_types)) {
+    const auto faces = pressure_faces(param.bc);
+    if (faces.prescribed) {
         double boundary_value[nbdrytypes_hydro] = {};
         hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
         for (int n = 0; n < var.nnode; ++n) {
             if (var.mat->has_nonporous_material && (*var.hmass)[n] == 0) continue;
             double &p = (*var.ppressure)[n];
             const double old = p;
-            prescribed_pressure(var, pressure_boundary(n,var), boundary_value, p);
+            prescribed_pressure(faces, pressure_boundary(n, var, faces), boundary_value, p);
             const double change = p - old;
             if (lagged) {
                 // Enforce the current boundary value while preserving p + dp.
@@ -1041,7 +1047,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             }
             imported[0] += outside[e][j]*pressure_content;
             imported[1] += outside[e][j]*value[1];
-            if (pressure_boundary(n,var) < 0) {
+            if (pressure_boundary(n, var, faces) < 0) {
                 capacity[0] += volume*coef.storage/NODES_PER_ELEM;
                 capacity[1] += volume*coef.lag/NODES_PER_ELEM;
             }
@@ -1061,14 +1067,14 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     correction[1] = -correction[1];
     for (int n = 0; n < var.nnode; ++n) {
         if (var.mat->has_nonporous_material && (*var.hmass)[n] == 0) continue;
-        if (pressure_boundary(n,var) >= 0) continue;
+        if (pressure_boundary(n, var, faces) >= 0) continue;
         (*var.ppressure)[n] += correction[0];
         (*var.dppressure)[n] += correction[1];
     }
     const bool viscous = param.mat.rheol_type == MatProps::rh_viscous;
     const double mechanical = correction[0]+(lagged ? correction[1] : 0);
     if (viscous || mechanical != 0 || prescribed_change)
-        restore_remapped_stress(var, viscous, lagged, mechanical, prescribed_change);
+        restore_remapped_stress(var, faces, viscous, lagged, mechanical, prescribed_change);
     double remaining[2] = {};
     for (int e = 0; e < var.nelem; ++e) {
         const auto coef = remap_coefficients(param,var,e);

@@ -37,6 +37,7 @@ repeated shear and yielded plastic trials; and frozen initial RSF properties.
 It does not qualify full-solve convergence, remeshing or physical RSF aging.
 `rotate_stress` is checked against dt·(Ω·σ − σ·Ω) under a rigid spin, for
 stress and strain, and a uniaxial stress is turned through 45 degrees.
+The viscosity's activation-volume factor is checked against exp(P·V/(nRT)).
 
 `../functional/pt_initial_checkpoint.py EXECUTABLE CONFIG OUTPUT_DIRECTORY`
 uses a supplied short PT case to check that frame-zero initialization

@@ -1,6 +1,7 @@
 #include <algorithm>  // For std::is_sorted
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -12,10 +13,7 @@
 #include "matprops.hpp"
 #include "phasechanges.hpp"
 #include "utils.hpp"
-
-
-// The six box boundaries, in the order of the iboundx0 ... iboundz1 flags.
-static const char *const side_name[6] = {"x0", "x1", "y0", "y1", "z0", "z1"};
+#include "bc.hpp"
 
 
 static void declare_point_source(opt::Registry &cfg, const char *section,
@@ -745,7 +743,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.mantle_temperature", opt::value<double>(&p.bc.mantle_temperature)->default_value(1600),
          "Mantle temperature (in Kelvin)")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
-         "Using Winkler foundation for the bottom boundary?")
+         "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
+         "code becomes 0, and letters must give the normal as f.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
@@ -755,7 +754,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Elastic constant for elastic foundation.")
 
         ("bc.has_water_loading", opt::value<bool>(&p.bc.has_water_loading)->default_value(true),
-         "Applying water loading for top boundary that is below sea level?")
+         "Applying water loading for top boundary that is below sea level? It carries a free z1 "
+         "normal: an integer code becomes 0, and letters must give the normal as f.")
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
@@ -766,12 +766,10 @@ static void declare_parameters(opt::Registry &cfg,
     const char *hydraulic_boundary_help = "Hydraulic boundary type. 0: no normal flow; "
          "1: hold the initial nodal pressure; 2: prescribed pressure; 3: prescribed Darcy flux. "
          "Types 2 and 3 use the face's value and period table. Y faces apply only in 3D.";
-    int *const hbc[6] = {&p.bc.hbc_x0, &p.bc.hbc_x1, &p.bc.hbc_y0,
-                         &p.bc.hbc_y1, &p.bc.hbc_z0, &p.bc.hbc_z1};
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
         const std::string side = side_name[i];
         cfg.add_options()
-            (("bc.hbc_" + side).c_str(), opt::value<int>(hbc[i])->default_value(0),
+            (("bc.hbc_" + side).c_str(), opt::value<int>(&p.bc.hbc_type[i])->default_value(hbc_no_flow),
              hydraulic_boundary_help)
             (("bc.hbc_val_" + side).c_str(), opt::value<double>(&p.bc.hbc_val[i])->default_value(0),
              "Face value at ratio 1: pressure in Pa for type 2 or outward Darcy flux in m/s for type 3.")
@@ -785,65 +783,85 @@ static void declare_parameters(opt::Registry &cfg,
             ;
     }
 
-    // General stress (Neumann) boundary conditions
-    const char *stress_boundary_help = "Stress boundary type. 0: no added traction; 1: x normal-stress component; 2: y "
-         "normal-stress component (3D only); 3: z normal-stress component; 4: facet-normal "
-         "stress on any orientation. Use the corresponding bc.stress_val_* in Pa; tension is "
-         "positive and compression negative.";
-    const char *stress_value_help = "Prescribed stress value (Pa): positive in tension, negative in compression; the "
-         "corresponding bc.stress_bc_* selects the component or facet-normal direction.";
-    int *const stress_bc[6] = {&p.bc.stress_bc_x0, &p.bc.stress_bc_x1, &p.bc.stress_bc_y0,
-                               &p.bc.stress_bc_y1, &p.bc.stress_bc_z0, &p.bc.stress_bc_z1};
-    double *const stress_val[6] = {&p.bc.stress_val_x0, &p.bc.stress_val_x1, &p.bc.stress_val_y0,
-                                   &p.bc.stress_val_y1, &p.bc.stress_val_z0, &p.bc.stress_val_z1};
-    for (int i = 0; i < 6; ++i) {
-        const std::string side = side_name[i];
-        cfg.add_options()
-            (("bc.stress_bc_" + side).c_str(), opt::value<int>(stress_bc[i])->default_value(0),
-             stress_boundary_help)
-            ;
-    }
-    for (int i = 0; i < 6; ++i) {
-        const std::string side = side_name[i];
-        cfg.add_options()
-            (("bc.stress_val_" + side).c_str(), opt::value<double>(stress_val[i])->default_value(0.0),
-             stress_value_help)
-            ;
-    }
     cfg.add_options()
-        ("bc.vbc_x0", opt::value<int>(&p.bc.vbc_x0)->default_value(1),
-         "Type of velocity boundary condition for the left/western side. "
-         "Odd number indicates the normal component of the velocity is fixed. "
-         "Possible type is \n"
-         "0: all velocity components free;\n"
-         "1: normal component fixed, shear components free;\n"
-         "2: normal component free, shear components fixed at 0;\n"
-         "3: normal component fixed, shear components fixed at 0;\n"
-         "4: normal component free, shear component (not z) fixed, z component fixed at 0, only in 3D;\n"
-         "5: normal component fixed at 0, shear component (not z) fixed, z component fixed at 0, only in 3D;\n"
-         "6: normal component fixed (bc.vbc_val_*), shear component (not z) fixed (bc.vbc_val_*_l), z component free;\n"
-         "7: normal component fixed, shear component (not z) fixed at 0, z component free, only in 3D;\n"
-         "11: horizontal normal component fixed, z component and horizontal shear component free, only in 3D;\n"
-         "13: horizontal normal component fixed, z component and horizontal shear component fixed at 0, only in 3D;\n")
-        ("bc.vbc_x1", opt::value<int>(&p.bc.vbc_x1)->default_value(1),
-         "Velocity boundary type; see bc.vbc_x0 for the type definitions and dimensional "
-         "restrictions. The prescribed value is bc.vbc_val_x1.")
-        ("bc.vbc_val_x0", opt::value<double>(&p.bc.vbc_val_x0)->default_value(-1e-9),
-         "Value of boundary condition for left/western side (if velocity, unit is m/s; if stress, unit is Pa)")
+        // General stress (Neumann) boundary conditions
+        ("bc.stress_bc_x0", opt::value<int>(&p.bc.stress_bc_x0)->default_value(0),
+         "Stress boundary condition for the left/western side, with an integer code in bc.vbc_x0. "
+         "0: none; 1, 2 or 3: the normal stress xx, yy or zz given by bc.stress_val_x0 (2D: 1 or 3). "
+         "Codes 1 to 3 load each facet along the selected axis with the stress times that component of "
+         "the facet's area-weighted outward normal, so an axis along the side loads tilted facets "
+         "only. Code 4 applies stress along the actual normal of each facet. "
+         "With letters in bc.vbc_x0, give a traction as t instead.")
+        ("bc.stress_bc_x1", opt::value<int>(&p.bc.stress_bc_x1)->default_value(0),
+         "Stress boundary condition for the right/eastern side, as for bc.stress_bc_x0")
+        ("bc.stress_bc_y0", opt::value<int>(&p.bc.stress_bc_y0)->default_value(0),
+         "Stress boundary condition for the front/southern side, as for bc.stress_bc_x0")
+        ("bc.stress_bc_y1", opt::value<int>(&p.bc.stress_bc_y1)->default_value(0),
+         "Stress boundary condition for the back/northern side, as for bc.stress_bc_x0")
+        ("bc.stress_bc_z0", opt::value<int>(&p.bc.stress_bc_z0)->default_value(0),
+         "Stress boundary condition for the bottom side, as for bc.stress_bc_x0")
+        ("bc.stress_bc_z1", opt::value<int>(&p.bc.stress_bc_z1)->default_value(0),
+         "Stress boundary condition for the top side, as for bc.stress_bc_x0")
+
+        ("bc.stress_val_x0", opt::value<double>(&p.bc.stress_val_x0)->default_value(0.0),
+         "Stress at the left/western side for bc.stress_bc_* (Pa, tension positive).")
+        ("bc.stress_val_x1", opt::value<double>(&p.bc.stress_val_x1)->default_value(0.0),
+         "Stress at the right/eastern side for bc.stress_bc_* (Pa, tension positive).")
+        ("bc.stress_val_y0", opt::value<double>(&p.bc.stress_val_y0)->default_value(0.0),
+         "Stress at the front/southern side for bc.stress_bc_* (Pa, tension positive).")
+        ("bc.stress_val_y1", opt::value<double>(&p.bc.stress_val_y1)->default_value(0.0),
+         "Stress at the back/northern side for bc.stress_bc_* (Pa, tension positive).")
+        ("bc.stress_val_z0", opt::value<double>(&p.bc.stress_val_z0)->default_value(0.0),
+         "Stress at the bottom side for bc.stress_bc_* (Pa, tension positive).")
+        ("bc.stress_val_z1", opt::value<double>(&p.bc.stress_val_z1)->default_value(0.0),
+         "Stress at the top side for bc.stress_bc_* (Pa, tension positive).")
+
+        ("bc.vbc_x0", opt::value<std::string>(&p.bc.vbc_text[iboundx0])->default_value("1"),
+         "Velocity boundary condition for the left/western side: an integer code or letters. A code "
+         "holds these components, with values along the global axes:\n"
+         "0: all components free;\n"
+         "1: normal fixed at bc.vbc_val_x0, the others free;\n"
+         "2: normal free, the others fixed at 0;\n"
+         "3: normal fixed at bc.vbc_val_x0, the others fixed at 0;\n"
+         "4: 3D: normal free, horizontal shear fixed at bc.vbc_val_x0, z fixed at 0; 2D: normal fixed "
+         "at 0, z fixed at bc.vbc_val_x0;\n"
+         "5: 3D only: normal fixed at 0, horizontal shear fixed at bc.vbc_val_x0, z fixed at 0;\n"
+         "6: normal fixed at bc.vbc_val_x0, horizontal shear fixed at bc.vbc_val_x0_l, z free; 2D: "
+         "normal fixed at bc.vbc_val_x0, z fixed at bc.vbc_val_x0_l;\n"
+         "7: 3D only: normal fixed at bc.vbc_val_x0, horizontal shear fixed at 0, z free.\n"
+         "Other codes set no component and are refused; 11 and 13 are for the n boundaries. On a side "
+         "wall, a normal fixed at bc.vbc_val_x0 follows the period table and, in 2D, the depth "
+         "profile; in 2D, code 3 on x0 also tapers it over the bottom shear zone.\n"
+         "Or one letter per component of the side's frame (n, t_h, t_v): n is the outward normal, "
+         "t_h = up x n (+x on the top and bottom) and t_v = n x t_h; here (-x, -y, +z), in 2D (-x, +z). "
+         "'v' holds the component at its value in bc.vbc_val_x0, then a list such as '[1e-9, 0, 0]' "
+         "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
+         "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
+         "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
+         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
+         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
+         "is the whole normal traction, without the support. On a side wall, only a held normal value "
+         "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
+         "over the bottom shear zone. With letters, "
+         "bc.stress_bc_* is refused; give a traction as t.")
+        ("bc.vbc_x1", opt::value<std::string>(&p.bc.vbc_text[iboundx1])->default_value("1"),
+         "Type of boundary condition for the right/eastern side, as for bc.vbc_x0: an integer code or one letter per component of the frame (+x, +y, +z), in 2D (+x, +z)")
+        ("bc.vbc_val_x0", opt::list()->scalar_too()->default_value("-1e-9"),
+         "Value of boundary condition for the left/western side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_x0_l", opt::value<double>(&p.bc.vbc_val_x0_l)->default_value(0),
-         "Lateral shear velocity for left/western side (used with bc type 6, unit is m/s)")
+         "Horizontal shear velocity for the left/western side with code 6 (m/s, along the global axis; in 2D, the z velocity); with letters, give it in the side's list instead")
         ("bc.vbc_val_division_x0_min", opt::value<double>(&p.bc.vbc_val_division_x0_min)->default_value(1.),
-         "Ratio of first rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of first rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_division_x0_max", opt::value<double>(&p.bc.vbc_val_division_x0_max)->default_value(1.),
-         "Ratio of second rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of second rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio0", opt::value<double>(&p.bc.vbc_val_x0_ratio0)->default_value(1.),
-         "Ratio of the velocity at the surface of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the surface of the left boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio1", opt::value<double>(&p.bc.vbc_val_x0_ratio1)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x0_min of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x0_min of the left boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio2", opt::value<double>(&p.bc.vbc_val_x0_ratio2)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x1_max of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x1_max of the left boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio3", opt::value<double>(&p.bc.vbc_val_x0_ratio3)->default_value(1.),
-         "Ratio of the velocity at the bottom of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the bottom of the left boundary width (2D depth profile of a held normal)")
 
         ("bc.num_vbc_period_x0", opt::value<int>(&p.bc.num_vbc_period_x0)->default_value(1),
          "Number of points in the x0 velocity period table")
@@ -861,37 +879,35 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.vbc_period_x1_ratio", opt::list()->default_value("[1.]"),
          "Ratio of vbc_val_x1 at each time of the x1 period table, as for x0")
 
-        ("bc.vbc_val_x1", opt::value<double>(&p.bc.vbc_val_x1)->default_value(1e-9),
-         "Value of boundary condition for the right/eastern side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_val_x1", opt::list()->scalar_too()->default_value("1e-9"),
+         "Value of boundary condition for the right/eastern side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_x1_l", opt::value<double>(&p.bc.vbc_val_x1_l)->default_value(0),
-         "Lateral shear velocity for right/eastern side (used with bc type 6, unit is m/s)")
+         "Horizontal shear velocity for the right/eastern side with code 6 (m/s, along the global axis; in 2D, the z velocity); with letters, give it in the side's list instead")
         ("bc.vbc_val_division_x1_min", opt::value<double>(&p.bc.vbc_val_division_x1_min)->default_value(1.),
-         "Ratio of first rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of first rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_division_x1_max", opt::value<double>(&p.bc.vbc_val_division_x1_max)->default_value(1.),
-         "Ratio of second rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of second rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio0", opt::value<double>(&p.bc.vbc_val_x1_ratio0)->default_value(1.),
-         "Ratio of the velocity at the surface of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the surface of the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio1", opt::value<double>(&p.bc.vbc_val_x1_ratio1)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x0_min of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x0_min of the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio2", opt::value<double>(&p.bc.vbc_val_x1_ratio2)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x1_max of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x1_max of the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio3", opt::value<double>(&p.bc.vbc_val_x1_ratio3)->default_value(1.),
-         "Ratio of the velocity at the bottom of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the bottom of the right boundary width (2D depth profile of a held normal)")
 
-        ("bc.vbc_y0", opt::value<int>(&p.bc.vbc_y0)->default_value(0),
-         "Velocity boundary type; see bc.vbc_x0 for the type definitions and dimensional "
-         "restrictions. The prescribed value is bc.vbc_val_y0.")
-        ("bc.vbc_y1", opt::value<int>(&p.bc.vbc_y1)->default_value(0),
-         "Velocity boundary type; see bc.vbc_x0 for the type definitions and dimensional "
-         "restrictions. The prescribed value is bc.vbc_val_y1.")
-        ("bc.vbc_val_y0", opt::value<double>(&p.bc.vbc_val_y0)->default_value(0),
-         "Value of boundary condition for the southern side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_y0", opt::value<std::string>(&p.bc.vbc_text[iboundy0])->default_value("0"),
+         "Type of boundary condition for the southern side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-y, +x, +z)")
+        ("bc.vbc_y1", opt::value<std::string>(&p.bc.vbc_text[iboundy1])->default_value("0"),
+         "Type of boundary condition for the northern side, as for bc.vbc_x0: an integer code or one letter per component of the frame (+y, -x, +z)")
+        ("bc.vbc_val_y0", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the southern side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_y0_l", opt::value<double>(&p.bc.vbc_val_y0_l)->default_value(0),
-         "Lateral shear velocity for southern side (used with bc type 6, unit is m/s)")
-        ("bc.vbc_val_y1", opt::value<double>(&p.bc.vbc_val_y1)->default_value(0),
-         "Value of boundary condition for the northern side (if velocity, unit is m/s; if stress, unit is Pa)")
+         "Horizontal shear velocity for the southern side with code 6 (m/s, along the global axis); with letters, give it in the side's list instead")
+        ("bc.vbc_val_y1", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the northern side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_y1_l", opt::value<double>(&p.bc.vbc_val_y1_l)->default_value(0),
-         "Lateral shear velocity for northern side (used with bc type 6, unit is m/s)")
+         "Horizontal shear velocity for the northern side with code 6 (m/s, along the global axis); with letters, give it in the side's list instead")
         ("bc.num_vbc_period_y0", opt::value<int>(&p.bc.num_vbc_period_y0)->default_value(1),
          "Number of points in the y0 velocity period table (3D only)")
         ("bc.num_vbc_period_y1", opt::value<int>(&p.bc.num_vbc_period_y1)->default_value(1),
@@ -905,48 +921,57 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.vbc_period_y1_ratio", opt::list()->default_value("[1.]"),
          "Ratio of vbc_val_y1 at each time of the y1 period table (3D only), as for x0")
 
-        ("bc.vbc_z0", opt::value<int>(&p.bc.vbc_z0)->default_value(0),
-         "Bottom velocity boundary type. 0: all components free; 1: prescribed vertical velocity "
-         "bc.vbc_val_z0, horizontal free; 2: vertical free, horizontal zero; 3: prescribed "
-         "vertical velocity, horizontal zero; 4: prescribed x velocity and zero vertical "
-         "velocity (2D only).")
-        ("bc.vbc_z1", opt::value<int>(&p.bc.vbc_z1)->default_value(0),
-         "Top velocity boundary type. 0: all components free; 1: prescribed vertical velocity "
-         "bc.vbc_val_z1, horizontal free; 2: vertical free, horizontal zero; 3: prescribed "
-         "vertical velocity, horizontal zero; 4: prescribed x velocity and zero vertical "
-         "velocity (2D only); 8: rigid frictionless platen with one shared free vertical "
-         "velocity; load it with bc.stress_bc_z1.")
-        ("bc.vbc_val_z0", opt::value<double>(&p.bc.vbc_val_z0)->default_value(0),
-         "Value of boundary condition for the bottom side (if velocity, unit is m/s; if stress, unit is Pa)")
-        ("bc.vbc_val_z1", opt::value<double>(&p.bc.vbc_val_z1)->default_value(0),
-         "Value of boundary condition for the top side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_z0", opt::value<std::string>(&p.bc.vbc_text[iboundz0])->default_value("0"),
+         "Type of boundary condition for the bottom side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-z, +x, -y), in 2D (-z, +x)")
+        ("bc.vbc_z1", opt::value<std::string>(&p.bc.vbc_text[iboundz1])->default_value("0"),
+         "Velocity boundary condition for the top side: an integer code or one letter per component "
+         "of the frame (+z, +x, +y), in 2D (+z, +x). Code 8 is a rigid frictionless platen with "
+         "one shared vertical velocity. Load it with bc.stress_bc_z1.")
+        ("bc.vbc_val_z0", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the bottom side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
+        ("bc.vbc_val_z1", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the top side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_z1_loading_period", opt::value<double>(&p.bc.vbc_val_z1_loading_period)->default_value(std::numeric_limits<double>::max()),
-         "Loading period for the velocity on the top side")
+         "Time (s) after which bc.vbc_z1 no longer holds the velocity of the top side; a traction t "
+         "stays.")
 
-        ("bc.vbc_n0", opt::value<int>(&p.bc.vbc_n0)->default_value(1),
-         "Type of boundary condition for slant boundary #0 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n0", opt::value<double>(&p.bc.vbc_val_n0)->default_value(0),
-         "Value of boundary condition for slant boundary #0 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
-        ("bc.vbc_n1", opt::value<int>(&p.bc.vbc_n1)->default_value(1),
-         "Type of boundary condition for slant boundary #1 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n1", opt::value<double>(&p.bc.vbc_val_n1)->default_value(0),
-         "Value of boundary condition for slant boundary #1 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
-        ("bc.vbc_n2", opt::value<int>(&p.bc.vbc_n2)->default_value(1),
-         "Type of boundary condition for slant boundary #2 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n2", opt::value<double>(&p.bc.vbc_val_n2)->default_value(0),
-         "Value of boundary condition for slant boundary #2 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
-        ("bc.vbc_n3", opt::value<int>(&p.bc.vbc_n3)->default_value(1),
-         "Type of boundary condition for slant boundary #3 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n3", opt::value<double>(&p.bc.vbc_val_n3)->default_value(0),
-         "Value of boundary condition for slant boundary #3 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
+        ("bc.vbc_n0", opt::value<std::string>(&p.bc.vbc_text[iboundn0])->default_value("1"),
+         "Type of boundary condition for slant boundary #0: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n0", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #0: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
+        ("bc.vbc_n1", opt::value<std::string>(&p.bc.vbc_text[iboundn1])->default_value("1"),
+         "Type of boundary condition for slant boundary #1: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n1", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #1: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
+        ("bc.vbc_n2", opt::value<std::string>(&p.bc.vbc_text[iboundn2])->default_value("1"),
+         "Type of boundary condition for slant boundary #2: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n2", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #2: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
+        ("bc.vbc_n3", opt::value<std::string>(&p.bc.vbc_text[iboundn3])->default_value("1"),
+         "Type of boundary condition for slant boundary #3: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n3", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #3: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
         
         ("bc.bottom_shear_zone_thickness", opt::value<double>(&p.bc.bottom_shear_zone_thickness)->default_value(0.),
-         "Thickness of the bottom shear zone for bc_x0 = 3 and ndims = 2, in m: the x0 wall velocity "
-         "tapers linearly to 0 from this height above the bottom down to the bottom. 0 disables it.")
+         "Thickness of the bottom shear zone for ndims = 2 and bc.vbc_x0 = 3 or an x0 normal held by "
+         "letters, in m: the x0 wall velocity tapers linearly to 0 from this height above the bottom "
+         "down to the bottom. 0 disables it.")
         ;
 
     cfg.add_options()
@@ -1134,7 +1159,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
          "Hydrostatic zero-pressure elevation in m for pore_pressure_option=0. Pressure is rho_f*g*(hydrostatic_head - z).")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
-         "Conducting PT loop to get initial stress field from inital guess")
+         "With control.has_PT, solve for an initial stress in equilibrium before the first step. "
+         "Boundary tractions (stress_bc_* and t) are left out of that solve and apply from the first "
+         "step.")
         ("ic.initial_stress_option", opt::value<int>(&p.ic.initial_stress_option)->default_value(0),
          "How to initialize stress?\n"
          "0: lithostatic stress and strain from gravity; zero stress when gravity = 0.\n"
@@ -1317,7 +1344,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.visc_activation_energy", opt::list()->default_value("[3.76e5]"),
          "Activation energy of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in J/mol)")
         ("mat.visc_activation_volume", opt::list()->default_value("[0.e-6]"),
-         "Activation volume of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in m^3/mol)")
+         "Activation volume of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in m^3/mol). "
+         "The creep law uses E + P*V, with P the pressure of the element, positive in compression.")
 
         ("mat.heat_capacity", opt::list()->default_value("[1e3]"),
          "Heat capacity (isobaric) of the materials '[d0, d1, d2, ...]' (in J/kg/Kelvin)")
@@ -1556,6 +1584,142 @@ static void require_finite(std::initializer_list<const double_vec*> lists, const
     for (const double_vec *v : lists)
         for (double x : *v)
             if (! std::isfinite(x)) die(EXIT_CONFIG_VALUE, msg);
+}
+
+
+// stress_bc_* loads global component k of each facet with S n_k, n being the facet's
+// area-weighted normal. Refuse what adds nothing: an unknown type and the
+// y walls in 2D. A tangential component stays: it is zero on a flat side but loads a
+// tilted facet. So does a component the velocity code holds: where the side meets an n
+// boundary, the edge map passes the load on to the other components.
+static void check_stress_bcs(const Param &p)
+{
+    for (int i=0; i<nbdrytypes_hydro; ++i) {
+        const int code = p.bc.*side_stress_code[i];
+        if (code == 0) continue;
+        const std::string key = std::string("bc.stress_bc_") + side_name[i];
+#ifndef THREED
+        if (i == iboundy0 || i == iboundy1) {
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, ": 2D has no y walls.");
+        }
+        const int axis = (code == 1) ? 0 : (code == 3) ? 1 : -1;
+#else
+        const int axis = (code >= 1 && code <= 3) ? code - 1 : -1;
+#endif
+        if (axis < 0 && code != 4) {
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, " is not ",
+                      (NDIMS == 3 ? "1 (x), 2 (y), 3 (z) or 4 (facet normal)"
+                                  : "1 (x), 3 (z) or 4 (facet normal)"), ".");
+        }
+    }
+}
+
+
+// One line per side, which tests/functional/bc/run_bc_cases.py checks.
+static void print_bc_table(const Param &p)
+{
+    const char *axes = (NDIMS == 3) ? "xyz" : "xz";
+    for (int i=0; i<nbdrytypes; ++i) {
+#ifndef THREED
+        if (i == iboundy0 || i == iboundy1) continue;
+#endif
+        const SideBC &s = p.bc.side[i];
+        std::cout << "[bc][side] name=" << side_name[i] << " frame=";
+        if (i >= iboundn0)
+            std::cout << (s.horizontal_normal ? "horizontal-normal" : "normal");
+        else
+            for (int d=0; d<NDIMS; ++d)
+                std::cout << (d ? "," : "") << (frame_sign(i, d) < 0 ? '-' : '+')
+                          << axes[frame_axis(i, d)];
+        std::cout << " types=" << std::string(s.type, NDIMS) << " values=";
+        for (int d=0; d<NDIMS; ++d) std::cout << (d ? "," : "") << s.value[d];
+        std::cout << " normal_follows_period=" << s.normal_follows_period << " taper=" << s.taper
+                  << " support=" << s.support << " max_speed=" << s.max_speed
+                  << " release_time=";
+        if (s.release_time == std::numeric_limits<double>::max()) std::cout << "none";
+        else std::cout << s.release_time;
+        std::cout << " stress=";
+        if (s.stress_axis < 0) std::cout << "none";
+        else if (s.stress_axis == SideBC::facet_normal_stress)
+            std::cout << "facet-normal:" << s.stress_value;
+        else std::cout << axes[s.stress_axis] << ':' << s.stress_value;
+        std::cout << '\n';
+    }
+}
+
+
+// Keep a parsed integer code and its scalar in the legacy fields. A nonempty vbc_text
+// after parsing contains the component letters, with values in vbc_component_values.
+static void read_side_bcs(const opt::Registry &vm, Param &p)
+{
+    BC &bc = p.bc;
+    for (int i=0; i<nbdrytypes; ++i) {
+        const std::string key = std::string("bc.vbc_") + side_name[i];
+        const std::string value_key = std::string("bc.vbc_val_") + side_name[i];
+        // The raw text, without the quotes a code may carry.
+        std::string &text = bc.vbc_text[i];
+        text = opt::detail::unquoted(text);
+        const std::string list = vm.str(value_key);
+        std::vector<double> numbers;
+        char *end = nullptr;
+        const long code = std::strtol(text.c_str(), &end, 10);
+        if (!text.empty() && *end == '\0') {
+            if (code < std::numeric_limits<int>::min() || code > std::numeric_limits<int>::max()) {
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, " is out of range.");
+            }
+            if (read_numbers(list, numbers, 1)) {
+                die_error(EXIT_CONFIG_VALUE, value_key, " takes one number with an integer ", key,
+                          ", got '", list, "'.");
+            }
+            bc.*side_vbc_code[i] = static_cast<int>(code);
+            bc.*side_vbc_value[i] = numbers[0];
+            for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = 0;
+            text.clear();
+            continue;
+        }
+        // Letters leave the code and its scalar unused; give them a value, as
+        // validate_parameters and convert_bc_codes copy every side's.
+        bc.*side_vbc_code[i] = 0;
+        bc.*side_vbc_value[i] = 0;
+
+        if (text.size() != NDIMS || text.find_first_not_of("vft") != std::string::npos) {
+            die_error(EXIT_CONFIG_VALUE, key, " must be an integer code or ", NDIMS,
+                      " letters from v (velocity), t (traction) and f (free), one per component "
+                      "of the side's frame, got '", text, "'.");
+        }
+#ifndef THREED
+        if (i == iboundy0 || i == iboundy1) {
+            die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": 2D has no y walls.");
+        }
+#endif
+        if (read_numbers(list, numbers, NDIMS)) {
+            die_error(EXIT_CONFIG_VALUE, value_key, " must list ", NDIMS, " numbers, one per letter of ",
+                      key, " = ", text, ", got '", list, "'.");
+        }
+        for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = numbers[d];
+        if (i < 4 && bc.*side_vbc_lateral[i] != 0) {
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_val_", side_name[i], "_l is for the integer codes; with ",
+                      key, " = ", text, ", give the tangential values in ", value_key, ".");
+        }
+        if (i < nbdrytypes_hydro && bc.*side_stress_code[i] != 0) {
+            die_error(EXIT_CONFIG_VALUE, "bc.stress_bc_", side_name[i], " is for the integer codes; with ",
+                      key, " = ", text, ", give a traction as t.");
+        }
+        if (i >= iboundn0) {
+            // An n boundary holds the velocity of its normal, of every component with the
+            // tangential values 0, or of none; the others can carry tractions.
+            std::string held = text;
+            for (char &c : held) c = (c == 'v') ? 'v' : '-';
+            const std::string normal = "v" + std::string(NDIMS - 1, '-');
+            const std::string all(NDIMS, 'v'), none(NDIMS, '-');
+            bool zero_tangents = true;
+            for (int d=1; d<NDIMS; ++d) zero_tangents = zero_tangents && numbers[d] == 0;
+            if (!(held == normal || held == none || (held == all && zero_tangents))) {
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": an n boundary holds the velocity of "
+                          "its normal only, of every component with tangential values 0, or of none.");
+            }
+        }
+    }
 }
 
 
@@ -1996,50 +2160,77 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     // bc
     //
     {
-        if ( p.bc.has_winkler_foundation && p.control.gravity == 0 ) {
-            p.bc.has_winkler_foundation = 0;
-            std::cerr << "Warning: no gravity, Winkler foundation is turned off.\n";
+        read_side_bcs(vm, p);
+        BC &bc = p.bc;
+        // The support carries a free normal. An integer code becomes 0, which frees every
+        // component; letters must give the normal as f, and keep their tangents.
+        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support,
+                                                 const char *key) {
+            if (!enabled) return;
+            if (p.control.gravity == 0) {
+                enabled = false;
+                std::cerr << "Warning: no gravity, " << support << " is turned off.\n";
+                return;
+            }
+            const std::string &text = bc.vbc_text[i];
+            if (!text.empty()) {
+                if (text[0] != 'f')
+                    die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", text, ": ", support,
+                              " (", key, ", on by default) carries the ", side_name[i],
+                              " normal; give it as f, or set ", key, " = no.");
+                return;
+            }
+            int &code = bc.*side_vbc_code[i];
+            if (code == 0) return;
+            code = 0;
+            std::cerr << "Warning: " << support << " is turned on, setting bc.vbc_"
+                      << side_name[i] << " to 0.\n";
+        };
+        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation",
+                                "bc.has_winkler_foundation");
+        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
+
+        // A side-wall or z code that sets no component is refused: it left the side free
+        // without the support code 0 gives.
+        for (int i=iboundx0; i<=iboundy1; ++i) {
+#ifndef THREED
+            if (i == iboundy0 || i == iboundy1) continue;  // 2D has no y walls
+#endif
+            if (!bc.vbc_text[i].empty()) continue;
+            const int code = bc.*side_vbc_code[i];
+            bool sets_something = code >= 0 && code <= 7;
+#ifndef THREED
+            sets_something = sets_something && code != 5 && code != 7;
+#endif
+            if (sets_something) continue;
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", code, " sets no velocity "
+                      "component. Use 0 for a free side with lithostatic support, another code ",
+                      (NDIMS == 3 ? "from 1 to 7" : "from 1, 2, 3, 4 and 6"),
+                      ", or one letter per component; 11 and 13 are for the n boundaries.");
         }
-        if ( p.bc.has_winkler_foundation && p.bc.vbc_z0 != 0 ) {
-            p.bc.vbc_z0 = 0;
-            std::cerr << "Warning: Winkler foundation is turned on, setting bc.vbc_z0 to 0.\n";
+        if (bc.vbc_z0 < 0 || bc.vbc_z1 < 0) {
+            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 and bc.vbc_z1 cannot be negative.");
         }
-        if ( p.bc.has_water_loading && p.control.gravity == 0 ) {
-            p.bc.has_water_loading = 0;
-            std::cerr << "Warning: no gravity, water loading is turned off.\n";
+        const int max_z_code = NDIMS == 2 ? 4 : 3;
+        for (int i=iboundz0; i<=iboundz1; ++i) {
+            const int code = bc.*side_vbc_code[i];
+            if (code <= max_z_code || (i == iboundz1 && code == 8)) continue;
+            const std::string msg = std::string("bc.vbc_") + side_name[i] + " is not "
+                                  + (NDIMS == 2 ? "0, 1, 2, 3, or 4" : "0, 1, 2, or 3")
+                                  + (i == iboundz1 ? ", or 8 (rigid platen)." : ".");
+            die(EXIT_CONFIG_VALUE, msg.c_str());
         }
-        if ( p.bc.has_water_loading && p.bc.vbc_z1 != 0 ) {
-            p.bc.vbc_z1 = 0;
-            std::cerr << "Warning: water loading is turned on, setting bc.vbc_z1 to 0.\n";
+        for (int i=iboundn0; i<=iboundn3; ++i) {
+            if (!bc.vbc_text[i].empty()) continue;
+            const int code = bc.*side_vbc_code[i];
+            if (code == 1 || code == 3 || code == 11 || code == 13) continue;
+            const std::string msg = std::string("bc.vbc_") + side_name[i] + " is not 1, 3, 11, or 13.";
+            die(EXIT_CONFIG_VALUE, msg.c_str());
         }
 
-#ifdef THREED
-        if ( p.bc.vbc_z0 > 3) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 is not 0, 1, 2, or 3.");
-        }
-        if ( p.bc.vbc_z1 > 3 && p.bc.vbc_z1 != 8) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z1 is not 0, 1, 2, 3, or 8.");
-        }
-#else
-        if ( p.bc.vbc_z0 > 4) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 is not 0, 1, 2, 3, or 4.");
-        }
-        if ( p.bc.vbc_z1 > 4 && p.bc.vbc_z1 != 8) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z1 is not 0, 1, 2, 3, 4, or 8.");
-        }
-#endif
-        if ( p.bc.vbc_n0 != 1 && p.bc.vbc_n0 != 3 && p.bc.vbc_n0 != 11 && p.bc.vbc_n0 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n0 is not 1, 3, 11, or 13.");
-        }
-        if ( p.bc.vbc_n1 != 1 && p.bc.vbc_n1 != 3 && p.bc.vbc_n1 != 11 && p.bc.vbc_n1 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n1 is not 1, 3, 11, or 13.");
-        }
-        if ( p.bc.vbc_n2 != 1 && p.bc.vbc_n2 != 3 && p.bc.vbc_n2 != 11 && p.bc.vbc_n2 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n2 is not 1, 3, 11, or 13.");
-        }
-        if ( p.bc.vbc_n3 != 1 && p.bc.vbc_n3 != 3 && p.bc.vbc_n3 != 11 && p.bc.vbc_n3 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n3 is not 1, 3, 11, or 13.");
-        }
+        convert_bc_codes(p);
+        check_stress_bcs(p);
+        print_bc_table(p);
     }
 
     //
@@ -2418,12 +2609,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
                 die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
             if (p.ic.pore_pressure_option == 1 &&
-                !(p.bc.hbc_x0 == 2 && p.bc.hbc_x1 == 2 && p.mesh.xlength > 0))
+                (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
+                 p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))
                 die(EXIT_CONFIG_VALUE, "Linear initial pressure needs prescribed pressures on x0 and x1.");
         }
-        const int hbc[] = {p.bc.hbc_x0,p.bc.hbc_x1,p.bc.hbc_y0,p.bc.hbc_y1,p.bc.hbc_z0,p.bc.hbc_z1};
         for (int i = 0; i < nbdrytypes_hydro; ++i) {
-            if (hbc[i] < 0 || hbc[i] > 3)
+            if (p.bc.hbc_type[i] < hbc_no_flow || p.bc.hbc_type[i] > hbc_outward_flux)
                 die(EXIT_CONFIG_VALUE, "Hydraulic boundary types must be 0, 1, 2 or 3.");
             const std::string side = side_name[i];
             parse_period(vm, p.bc.num_hbc_period[i], "bc.num_hbc_period_" + side,

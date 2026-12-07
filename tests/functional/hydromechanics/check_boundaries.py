@@ -16,7 +16,7 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 
 from des_case import material_properties, read_config, reset_boundaries, restart_check, run_des, write_json, write_poly
-from des_test_utils import checkpoint_array
+from des_test_utils import SIDES, checkpoint_array
 
 def mesh_tags(exe, output):
     """Imported tag names do not determine which pressure faces intersect."""
@@ -32,20 +32,8 @@ def mesh_tags(exe, output):
             ('shared-period', 32, 32, (1, 5), (0, 1000, 0, 0, 0, 1000), 11)):
         folder = output/name; folder.mkdir()
         poly = folder/'boundary.poly'
-        poly.write_text(f'''4 2 0 0
-0 0 -1
-1 1 -1
-2 1 0
-3 0 0
-4 1
-0 0 1 16
-1 1 2 {right}
-2 2 3 {top}
-3 3 0 2
-0
-1
-0 .5 -.5 0 1
-''')
+        write_poly(poly, [(0, -1), (1, -1), (1, 0), (0, 0)],
+                   [(0, 1, 16), (1, 2, right), (2, 3, top), (3, 0, 2)], [(.5, -.5, 0, 1)])
         cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
         cfg['sim'].update(modelname='tags', max_steps='2', output_step_interval='1',
                           has_initial_checkpoint='yes', checkpoint_frame_interval='1')
@@ -56,7 +44,7 @@ def mesh_tags(exe, output):
                               fixed_dt='.01', has_thermal_diffusion='false', has_moving_mesh='false',
                               has_poroelastic_pressure_feedback='false',
                               inertial_scaling='1e5', characteristic_speed='1e-5')
-        for i, side in enumerate(('x0', 'x1', 'y0', 'y1', 'z0', 'z1')):
+        for i, side in enumerate(SIDES):
             cfg['bc'].update({f'hbc_{side}': '2' if i in active else '0',
                               f'hbc_val_{side}': str(values[i]),
                               f'vbc_{side}': '3', f'vbc_val_{side}': '0'})
@@ -117,9 +105,8 @@ def initial_schedule(exe, output, ndims):
         cfg['control'].update(has_PT='false', gravity='0', fixed_dt='0.01',
                               has_thermal_diffusion='false',
                               has_poroelastic_pressure_feedback='false')
-        for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
-            cfg['bc'].update({f'vbc_{side}': '3', f'hbc_{side}': '2' if side[0] == 'x' else '0'})
-        cfg['bc'].update(hbc_val_x0='100', hbc_period_x0_ratio='[0.25]',
+        reset_boundaries(cfg['bc'], vbc='3', hbc='0')
+        cfg['bc'].update(hbc_x0='2', hbc_x1='2', hbc_val_x0='100', hbc_period_x0_ratio='[0.25]',
                          hbc_val_x1='1000', num_hbc_period_x1='2',
                          hbc_period_x1_time_in_yr='[0, 0]', hbc_period_x1_ratio='[0.25, 0.5]',
                          stress_bc_z1='0')

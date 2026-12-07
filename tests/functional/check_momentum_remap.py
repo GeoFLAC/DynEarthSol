@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Check physical linear momentum at same-time MMG frames."""
 import argparse
-from itertools import combinations
 import json
 from pathlib import Path
 import sys
 
 import numpy as np
-from scipy.spatial import ConvexHull, QhullError
+from scipy.spatial import ConvexHull
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
-from des_test_utils import edit_checkpoint, read_config, run_des, simplex_volumes
+from des_test_utils import (clip_plane, edit_checkpoint, intersection_simplices,
+                            read_config, region_budget, run_des, simplex_volumes)
 
 
 def state(model, frame):
@@ -27,100 +27,6 @@ def budget(record):
     mass = volume*density
     return (float(mass.sum()), mass @ velocity[cells].mean(axis=1),
             float(mass @ np.linalg.norm(velocity[cells], axis=2).mean(axis=1)))
-
-
-def clip(vertices, axis, limit, sign):
-    distance = sign * (vertices[:, axis] - limit)
-    if np.all(distance >= 0.):
-        return vertices
-    if not np.any(distance > 0.):
-        return vertices[:0]
-    kept = list(vertices[distance >= 0.])
-    for i, j in combinations(range(len(vertices)), 2):
-        if min(distance[i], distance[j]) < 0. < max(distance[i], distance[j]):
-            weight = distance[i] / (distance[i] - distance[j])
-            crossing = vertices[i] + weight*(vertices[j] - vertices[i])
-            crossing[axis] = limit
-            kept.append(crossing)
-    vertices = np.unique(kept, axis=0)
-    return vertices[ConvexHull(vertices).vertices]
-
-
-def region_budget(record, planes, inlet_density=None):
-    """Independently integrate a P1 velocity on the axis-clipped simplex hull."""
-    x, cells, density, velocity = record
-    density = density if inlet_density is None else np.broadcast_to(inlet_density, density.shape)
-    total_mass = 0.
-    total_volume = 0.
-    momentum = np.zeros(x.shape[1])
-    for cell, rho in zip(cells, density):
-        points = x[cell]
-        vertices = points
-        for plane in planes:
-            vertices = clip(vertices, *plane)
-            if not len(vertices):
-                break
-        if not len(vertices):
-            continue
-        if vertices is points:
-            volume = float(simplex_volumes(x, cell[None, :])[0])
-            integral = volume*velocity[cell].mean(axis=0)
-        else:
-            hull = ConvexHull(vertices)
-            center = vertices[hull.vertices].mean(axis=0)
-            gradient = np.linalg.solve(points[1:] - points[0], velocity[cell[1:]] - velocity[cell[0]])
-            volume = 0.
-            integral = np.zeros(x.shape[1])
-            for facet in hull.simplices:
-                simplex = np.vstack((vertices[facet], center))
-                part = float(simplex_volumes(simplex, np.arange(len(cell))[None, :])[0])
-                volume += part
-                integral += part*(velocity[cell[0]] + (simplex.mean(axis=0) - points[0]) @ gradient)
-        total_volume += volume
-        total_mass += rho*volume
-        momentum += rho*integral
-    return total_volume, total_mass, momentum
-
-
-def intersection_simplices(a, b):
-    """Simplices filling the intersection of two simplices.
-
-    The intersection's vertices are the vertices of each simplex inside the other
-    and the crossings of each simplex's edges with the other's facets. A flat or
-    empty intersection has no volume and returns no simplices.
-    """
-    dim = a.shape[1]
-    lo, hi = np.maximum(a.min(axis=0), b.min(axis=0)), np.minimum(a.max(axis=0), b.max(axis=0))
-    if np.any(hi - lo <= 0.):
-        return []
-    planes = {0: ConvexHull(a).equations, 1: ConvexHull(b).equations}
-    tolerance = 1e-12*max(np.ptp(a, axis=0).max(), np.ptp(b, axis=0).max())
-
-    def inside(points, which):
-        eq = planes[which]
-        return np.all(points @ eq[:, :dim].T + eq[:, dim] <= tolerance, axis=-1)
-
-    found = [a[inside(a, 1)], b[inside(b, 0)]]
-    for own, other, simplex in ((0, 1, a), (1, 0, b)):
-        eq = planes[other]
-        for i, j in combinations(range(dim + 1), 2):
-            p, q = simplex[i], simplex[j]
-            dp, dq = eq[:, :dim] @ p + eq[:, dim], eq[:, :dim] @ q + eq[:, dim]
-            cross = dp*dq < 0.
-            if not cross.any():
-                continue
-            t = dp[cross]/(dp[cross] - dq[cross])
-            points = p + t[:, None]*(q - p)
-            found.append(points[inside(points, other)])
-    vertices = np.unique(np.vstack(found), axis=0)
-    if len(vertices) <= dim:
-        return []
-    try:
-        hull = ConvexHull(vertices)
-    except QhullError:
-        return []
-    middle = vertices[hull.vertices].mean(axis=0)
-    return [np.vstack((vertices[facet], middle)) for facet in hull.simplices]
 
 
 def retained_momentum(old, new, density):
@@ -379,7 +285,7 @@ def check_planar_cut(exe, folder, dim):
     x, cells = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
     fraction = np.zeros(len(cells))
     for e, (points, volume) in enumerate(zip(x[cells], simplex_volumes(x, cells))):
-        clipped = clip(points, dim - 1, contact, 1)
+        clipped = clip_plane(points, dim - 1, contact, 1)
         if clipped is points:
             fraction[e] = 1.
         elif len(clipped):

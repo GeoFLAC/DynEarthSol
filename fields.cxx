@@ -570,6 +570,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 (*force_undamped)[n][d] = force[n][d];
     }
     if (damp_force) {
+        remove_slant_wall_normal_force(param, var, force);
         apply_damping(param, var, force);
         apply_platen_force(param, var, force);
     }

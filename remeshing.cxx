@@ -6035,9 +6035,12 @@ std::vector<char> free_velocity_components(const Param &param, const Variables &
 
 std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var)
 {
-    for (int face = iboundn0; face <= iboundn3; ++face)
-        if (!var.bnodes[face]->empty() && var.vbc_types[face] != 3)
+    for (int face = iboundn0; face <= iboundn3; ++face) {
+        const auto &type = param.bc.side[face].type;
+        if (!var.bnodes[face]->empty() &&
+            !std::all_of(std::begin(type), std::end(type), [](char component) { return component == 'v'; }))
             die(EXIT_CONFIG_VALUE, "Conservative stress remapping requires fully prescribed velocities on angled boundaries.");
+    }
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
 
     auto acceleration = std::make_unique<array_t>(var.nnode, 0.);

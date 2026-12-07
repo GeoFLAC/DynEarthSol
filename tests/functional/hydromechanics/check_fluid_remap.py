@@ -251,6 +251,24 @@ def stationary_remesh_configuration(dim):
     return cfg
 
 
+def boundary_remesh_configuration(dim, regular, option='1'):
+    cfg = stationary_remesh_configuration(dim)
+    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option=option,
+                       min_quality='.01', max_boundary_distortion='.02')
+    return cfg
+
+
+def resume_seed(exe, folder, cfg):
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    return run_model(exe, folder, cfg, 'flow')
+
+
+def first_step_remesh(rows, dt):
+    regular, before, after = [row for row in rows if row['steps'] == 1]
+    assert before['time'] == after['time'] == dt
+    return regular, before, after
+
+
 def effective_stress_remap(exe, folder, dim, method):
     # A stationary elastic mesh has affine pressure and uniform Biot stress.
     effective, p0, gradient = -2e4, 1e5, 2e5
@@ -279,10 +297,8 @@ def effective_stress_remap(exe, folder, dim, method):
     edit_checkpoint(folder/'seed.save.000000', replace={'stress': set_normal_stress})
     if dim == 2:
         edit_checkpoint(folder/'seed.chkpt.000000', replace={'stressyy': total})
-    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
-    model = run_model(exe, folder, cfg, 'flow')
-    _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
-    assert before['time'] == after['time'] == dt
+    model = resume_seed(exe, folder, cfg)
+    _, before, after = first_step_remesh(scan_frames(model.modelname), dt)
     counts, errors = [], []
     for row in (before, after):
         frame = row['frame']
@@ -329,10 +345,8 @@ def viscous_bulk_stress_remap(exe, folder, dim, method):
         'strain': lambda a: with_normals(a, dilatation/dim),
         'stress': lambda a: with_normals(a, total),
     })
-    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
-    model = run_model(exe, folder, cfg, 'flow')
-    regular, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
-    assert before['time'] == after['time'] == dt
+    model = resume_seed(exe, folder, cfg)
+    regular, before, after = first_step_remesh(scan_frames(model.modelname), dt)
     if pt:
         dp = checkpoint_array(folder/f"flow.chkpt.{regular['frame']:06d}", 'pending pore pressure increment')
         np.testing.assert_allclose(dp, -p0, rtol=0, atol=1e-6)
@@ -402,10 +416,8 @@ def translated_remesh(exe, folder, cfg, dim, direction, advance, dilatation, pre
         'strain': set_dilatation, 'velocity': set_velocity, 'stress': 0.,
     })
     np.testing.assert_array_equal(seed.read_field(0, 'stress'), 0.)
-    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
-    model = run_model(exe, folder, cfg, 'flow')
-    _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
-    assert before['time'] == after['time'] == dt
+    model = resume_seed(exe, folder, cfg)
+    _, before, after = first_step_remesh(scan_frames(model.modelname), dt)
     shift = np.zeros(dim)
     shift[axis] = advance
     frame = before['frame']
@@ -422,10 +434,8 @@ def translated_remesh(exe, folder, cfg, dim, direction, advance, dilatation, pre
 
 
 def side_inflow_remap(exe, folder, dim, regular=True):
-    cfg = stationary_remesh_configuration(dim)
+    cfg = boundary_remesh_configuration(dim, regular, option='13')
     advance, dilatation, p0 = (.5 if regular else .125), -1e-3, 4e4
-    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='13',
-                       min_quality='.01', max_boundary_distortion='.02')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
     initial, (x, cells, eps, pressure) = translated_remesh(
         exe, folder, cfg, dim, 'x', advance, lambda c: np.full_like(c, dilatation))
@@ -452,10 +462,8 @@ def side_inflow_remap(exe, folder, dim, regular=True):
 
 
 def bottom_inflow_remap(exe, folder, dim, regular=True):
-    cfg = stationary_remesh_configuration(dim)
+    cfg = boundary_remesh_configuration(dim, regular)
     advance, p0 = .125, 4e4
-    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='1',
-                       min_quality='.01', max_boundary_distortion='.02')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
     initial, (x, cells, eps, pressure) = translated_remesh(
         exe, folder, cfg, dim, 'z', advance, lambda z: -1e-3*(1+z))
@@ -471,10 +479,8 @@ def bottom_inflow_remap(exe, folder, dim, regular=True):
 
 
 def hydrostatic_bottom_remap(exe, folder, dim, regular):
-    cfg = stationary_remesh_configuration(dim)
+    cfg = boundary_remesh_configuration(dim, regular)
     advance, gravity, head, density = .125, 10., .5, 1200.
-    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='1',
-                       min_quality='.01', max_boundary_distortion='.02')
     cfg['control'].update(gravity=repr(gravity), fixed_dt='1e-6')
     cfg['ic'].update(pore_pressure_option='0', hydrostatic_head=repr(head))
     cfg['mat'].update(fluid_rho0=f'[{density}]', hydraulic_perm='[1e-12]')
@@ -503,10 +509,8 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
     # Clip an affine flow pressure while the lagged mechanical pressure is uniform.
     dt, shift = .001, -.125
     p0, bottom_pressure, top_pressure = 4e4, 6e4, 5e4
-    cfg = stationary_remesh_configuration(dim)
+    cfg = boundary_remesh_configuration(dim, regular)
     cfg['sim']['max_steps'] = '2'
-    cfg['mesh'].update(meshing_elem_shape='1' if regular else '0', remeshing_option='1',
-                       min_quality='.01', max_boundary_distortion='.02')
     cfg['control'].update(has_PT='true', fixed_dt=repr(dt), PT_relative_tolerance='1e-9')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
     cfg['mat'].update(rheology_type=rheology, min_viscosity='1e5', max_viscosity='1e5')
@@ -536,8 +540,7 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
     edit_checkpoint(folder/'seed.save.000000', replace={'velocity': velocity, 'stress': stress, 'strain': 0.})
     if dim == 2:
         edit_checkpoint(folder/'seed.chkpt.000000', replace={'stressyy': -alpha*p0})
-    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
-    model = run_model(exe, folder, cfg, 'flow')
+    model = resume_seed(exe, folder, cfg)
     rows = scan_frames(model.modelname)
     first, before, after = [row['frame'] for row in rows if row['steps'] == 1 and row['time'] == dt]
     second = next(row['frame'] for row in rows if row['steps'] == 2 and row['time'] == 2*dt)

@@ -39,7 +39,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol
-from des_test_utils import read_config, run_des
+from des_test_utils import read_config, reset_boundaries, run_des
 
 LX, LZ, H_MESH = 10.0, 5.0, 0.5
 STEPS, V = 60, 10.0/60                    # m/s: the box doubles its length
@@ -60,8 +60,7 @@ def config(name, steps, point_type, restart_from=None, interval=1, remesh_output
                           has_hydraulic_diffusion='no', PT_relative_tolerance='1e-9', PT_absolute_tolerance='1e-8',
                           PT_max_iter='200000')
     bc = cfg['bc']
-    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
-        bc.update({f'vbc_{side}': '0', f'vbc_val_{side}': '0', f'stress_bc_{side}': '0', f'hbc_{side}': '0'})
+    reset_boundaries(bc, vbc='0', vbc_val='0', stress_bc='0', hbc='0')
     bc.update(vbc_x0='1', vbc_x1='1', vbc_val_x1=repr(V), vbc_z0='1', has_water_loading='no', has_winkler_foundation='no')
     cfg['ic'].update(initial_stress_option='1', initial_stress='[0,0,0]', has_body_force_adjustment='false',
                      weakzone_option='0', mattype_option='0')

@@ -13,9 +13,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'tests/functional/hydromechanics'))
 from Dynearthsol import Dynearthsol, scan_frames
 from check_fluid_remap import inventories
-from check_momentum_remap import intersection_simplices
 from check_temperature_remap import heat_below_floor
-from des_test_utils import edit_checkpoint, read_config, run_des, simplex_volumes
+from des_test_utils import edit_checkpoint, intersection_simplices, read_config, run_des, simplex_volumes
 
 DENSITY = np.array([2600., 3200.])
 
