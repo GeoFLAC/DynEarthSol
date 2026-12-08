@@ -43,7 +43,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("sim.max_time_in_yr", opt::value<double>(&p.sim.max_time_in_yr),
          "Max. time (in years)")
         ("sim.output_step_interval", opt::value<int>(&p.sim.output_step_interval),
-         "Output step interval")
+         "Output step interval; 0 writes no frames by step, as when unset")
         ("sim.output_time_interval_in_yr", opt::value<double>(&p.sim.output_time_interval_in_yr),
          "Output time interval (in years)")
         ("sim.info_display_step_interval", opt::value<int>(&p.sim.info_display_step_interval)->default_value(0),
@@ -1569,7 +1569,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if ( ! (vm.count("sim.output_step_interval") || vm.count("sim.output_time_interval_in_yr")) ) {
         die(EXIT_CONFIG, "Must provide either sim.output_step_interval or sim.output_time_interval_in_yr");
     }
-    if ( ! vm.count("sim.output_step_interval") )
+    if ( ! vm.count("sim.output_step_interval") || p.sim.output_step_interval == 0)
         p.sim.output_step_interval = std::numeric_limits<int>::max();
     if ( ! vm.count("sim.output_time_interval_in_yr") )
         p.sim.output_time_interval_in_yr = std::numeric_limits<double>::max();
@@ -1595,7 +1595,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     }
 
     if (p.sim.is_outputting_averaged_fields == true)
-        if (vm.count("sim.output_step_interval") &&
+        if (p.sim.output_step_interval != std::numeric_limits<int>::max() &&
             p.sim.output_step_interval%p.mesh.quality_check_step_interval !=0) {
             die(EXIT_CONFIG_VALUE, "sim.output_step_interval must be a multiple of mesh.quality_check_step_interval!.");
     }

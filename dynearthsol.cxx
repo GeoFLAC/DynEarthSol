@@ -382,6 +382,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 double time_interval;
                 bin_chkpt.read_scalar(step_interval, "output step interval");
                 bin_chkpt.read_scalar(time_interval, "output time interval");
+                // A 0 reads as unset, as in validate_parameters().
+                if (step_interval == 0)
+                    step_interval = std::numeric_limits<int>::max();
                 if (step_interval != param.sim.output_step_interval ||
                     time_interval != param.sim.output_time_interval_in_yr) {
                     // An explicitly changed cadence starts at the restart point.
