@@ -63,7 +63,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Restart from a frame?")
 
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
-         "Output marker coordinate and material?")
+         "Output the markers in every frame? With no, no frame holds them, so the run cannot "
+         "restart.")
         ("sim.has_separate_marker_file", opt::value<bool>(&p.sim.has_separate_marker_file)->default_value(false),
          "Write the markers of a frame into their own file, modelname.marker.NNNNNN.vtkhdf, beside the mesh in "
          "modelname.save.NNNNNN.vtkhdf? With no, the frame holds them. A restart reads the markers from the "
@@ -1592,6 +1593,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.quality_check_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "mesh.quality_check_step_interval must be positive.");
     }
+    // A restart reads the markers from a frame, so a run without them cannot restart.
+    if (! p.sim.has_marker_output)
+        std::cerr << "Warning: sim.has_marker_output = no: no frame holds the markers, so the run "
+                     "cannot restart from any of its frames.\n";
 
     if (p.sim.is_outputting_averaged_fields == true)
         if (p.sim.output_step_interval != std::numeric_limits<int>::max() &&
