@@ -25,7 +25,7 @@ a guarantee for other models or thread counts. See the finalization record in
 `../../doc/pt-validation-20261006.md` for the tested scope.
 
 The test checks the restored velocity before the next solve and compares every
-subsequent save/checkpoint physical payload exactly, excluding wall-clock duration
+subsequent frame physical payload exactly, excluding wall-clock duration
 and per-process provenance. HDF5 datasets must also have matching shapes and types and finite
 numeric values. `--require-remesh` requires completed remeshing in both runs and
 changed connectivity. The fixture deliberately triggers MMG mesh-quality
@@ -81,7 +81,7 @@ Use `--schedule step --step-after-restart 6` or
 `--schedule time --time-after-restart 3.5` to change cadence at restart and
 compare physical fields against an independent output-every-step run.
 The comparison includes frame numbers, physical steps, output times and all
-subsequent save/checkpoint payloads. Unchanged cadence retains its original
+subsequent frame payloads. Unchanged cadence retains its original
 anchors; an explicitly changed cadence starts a new schedule at the restart
 point. Checkpoints retain the schedule anchors and the next regular output
 index. Older checkpoints without these fields remain readable with a warning

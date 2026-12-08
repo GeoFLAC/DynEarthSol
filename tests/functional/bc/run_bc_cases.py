@@ -5,7 +5,7 @@ Every velocity BC code on every side, in 2D and 3D, plus the stress BCs, the per
 tables, the 2D depth profile and taper, the z1 loading period, the Winkler and water
 loading overrides, the oblique n boundaries with their edge rules, and the PT path.
 Each case runs with a parent (reference) executable and a current one: every field of
-every save and checkpoint must be bit-identical, and a value the parent rejects must
+every frame must be bit-identical, and a value the parent rejects must
 be rejected with the same exit code. This replaces a make set / make cmp pair per case.
 When the current executable prints its per-side table ([bc][side] lines), the table
 must match the conversion tables of #115 in the side frames chosen there.
@@ -49,7 +49,8 @@ the input the letters reject.
         --parent3d <parent build>/dynearthsol3d --current3d ./dynearthsol3d \
         --workdir <workdir>
 
-Build both with hdf5=1. --cases takes glob patterns of case names; --list prints them.
+Build both with hdf5=1. --cases takes glob patterns of case names; --list prints them. The
+parent must write the checkpoint data into its frames (#165 or later), as the current one does.
 """
 import argparse
 import ast
@@ -537,7 +538,7 @@ def check_table(log, ndims, cfg):
 
 def outputs(folder, model='bc'):
     names = {p.name[:-len('.vtkhdf')] if p.suffix == '.vtkhdf' else p.name
-             for p in folder.glob(model + '.*') if '.save.' in p.name or '.chkpt.' in p.name}
+             for p in folder.glob(model + '.*') if '.save.' in p.name}
     return sorted(names)
 
 
@@ -590,8 +591,7 @@ def corner_normal_velocity(result, spec):
     on = flag == FLAG_BITS['n0'] + sum(FLAG_BITS[s] for s in sides)
     if not on.any():
         raise RuntimeError('no node lies on n0 and {} only'.format(side))
-    chkpt = fields(result.folder/'bc.chkpt.{:06d}'.format(frame))
-    normals = saved_field(chkpt, 'boundary normals').reshape(-1, nd)
+    normals = saved_field(saved, 'boundary normals').reshape(-1, nd)
     checked = []
     table = expected_table(nd, result.cfg)
     for b in ['n0'] + [s for s in sides if s[0] == 'n']:
@@ -633,13 +633,14 @@ def compare(parent, current, spec):
 
 
 def largest_difference(old, new):
-    """The largest relative difference of a floating field over every save and checkpoint."""
+    """The largest relative difference of a floating field over every frame."""
     import numpy as np
     worst, where = 0.0, None
     for file in common_outputs(old, new):
         a, b = fields(old/file), fields(new/file)
         for key in a:
-            if key.startswith('@') or '@' + key + '.layout' not in a or key.split('/')[-1] == 'walltime_sec':
+            if (key.startswith('@') or '@' + key + '.layout' not in a
+                    or key.split('/')[-1] in ('walltime_sec', 'frame id')):
                 continue
             dtype = field_dtype(a, key)
             if not dtype.lstrip('<>|=').startswith('f') or key not in b:
@@ -672,7 +673,7 @@ def same_fields(a, b, name, ignored=()):
     if a.keys() != b.keys() - added:
         raise RuntimeError('{}: field sets differ: {}'.format(name, sorted(a.keys() ^ (b.keys() - added))))
     for key in a:
-        if field_name(key) not in ('walltime_sec', 'provenance') + ignored and a[key] != b[key]:
+        if field_name(key) not in ('walltime_sec', 'frame id', 'provenance') + ignored and a[key] != b[key]:
             raise RuntimeError('{}: {} differs'.format(name, key))
 
 
@@ -724,8 +725,8 @@ def same_changed_restart(parent_exe, current_exe, parent, current, spec):
 
 def check_speed_restarts(exe, parent, current):
     """Use the fresh run's timestep when migrating code 6 or changing a recorded speed."""
-    old = fields(parent.folder/'bc.chkpt.000000')
-    fresh = fields(current.folder/'bc.chkpt.000000')
+    old = fields(parent.folder/'bc.save.000000')
+    fresh = fields(current.folder/'bc.save.000000')
     old_dt = saved_field(old, 'dt').item()
     new_dt = saved_field(fresh, 'dt').item()
     if not 0 < new_dt < old_dt:
@@ -734,7 +735,7 @@ def check_speed_restarts(exe, parent, current):
     shorter_run = dict(max_steps='1', output_step_interval='1')
     slower = dict(vbc_val_x1=str(float(current.cfg['bc']['vbc_val_x1']) / 2))
     run_again(exe, current.folder, current, 'slower-fresh', slower, **shorter_run)
-    slower_fresh = fields(current.folder/'slower-fresh.chkpt.000000')
+    slower_fresh = fields(current.folder/'slower-fresh.save.000000')
     slower_dt = saved_field(slower_fresh, 'dt').item()
     if not new_dt < slower_dt:
         raise RuntimeError(f'expected a larger timestep at the lower speed, got {slower_dt:g} s')
@@ -744,7 +745,7 @@ def check_speed_restarts(exe, parent, current):
             (current.folder, 'slower-restart', slower, fresh, slower_dt)):
         run_again(exe, folder, current, model, bc, is_restarting='true',
                   restarting_from_modelname='bc', restarting_from_frame='0', **shorter_run)
-        resumed = fields(folder/f'{model}.chkpt.000001')
+        resumed = fields(folder/f'{model}.save.000001')
         elapsed = saved_field(resumed, 'time').item() - saved_field(initial, 'time').item()
         if elapsed != dt:
             raise RuntimeError(f'{model} advanced {elapsed:g} s, expected {dt:g} s')
@@ -767,9 +768,9 @@ def edge_restart(exe, result):
     import shutil
     folder, bare = result.folder, result.folder/'without-record'
     bare.mkdir()
-    for name in ('bc.info', 'bc.save.000001.vtkhdf', 'bc.chkpt.000001.vtkhdf'):
+    for name in ('bc.info', 'bc.save.000001.vtkhdf'):
         shutil.copyfile(folder/name, bare/name)
-    with h5py.File(bare/'bc.chkpt.000001.vtkhdf', 'r+') as stream:
+    with h5py.File(bare/'bc.save.000001.vtkhdf', 'r+') as stream:
         found = []
         stream.visit(lambda key: found.append(key) if key.split('/')[-1] in RECORD else None)
         for key in found:
@@ -777,9 +778,9 @@ def edge_restart(exe, result):
     restart_from_1(exe, bare, result, 'old')  # the run's conditions applied to the checkpointed velocity
     other = folder/'other-layout'
     other.mkdir()
-    for name in ('bc.info', 'bc.save.000001.vtkhdf', 'bc.chkpt.000001.vtkhdf'):
+    for name in ('bc.info', 'bc.save.000001.vtkhdf'):
         shutil.copyfile(folder/name, other/name)
-    with h5py.File(other/'bc.chkpt.000001.vtkhdf', 'r+') as stream:
+    with h5py.File(other/'bc.save.000001.vtkhdf', 'r+') as stream:
         found = []
         stream.visit(lambda key: found.append(key) if key.split('/')[-1] == RECORD[0] else None)
         if not found:
