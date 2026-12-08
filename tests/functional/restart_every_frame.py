@@ -2,12 +2,14 @@
 """Check that a run restarts from each of its frames and continues bit-exactly.
 
 Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.KEY=VALUE ...]
+                              [--jobs N] [--restarts-only]
 
 1. Every frame holds a checkpoint. A restart from each frame of a run before its
    last step must reproduce every later frame of the fresh run, byte for byte. With
    sim.has_output_during_remeshing, this includes the frames before and after a remesh.
    With monitor.enabled, each restart continues a copy of the fresh run's monitor CSV
-   files, which must end equal to the fresh run's.
+   files, which must end equal to the fresh run's. The restarts run --jobs at a time, each
+   on one thread, so a comparison never depends on the order of a parallel sum.
 2. The markers in their own files (sim.has_separate_marker_file) must continue
    bit-exactly across a restart from frame 1: from such a run with the switch off, from
    a run with the markers in the frames with the switch on, and from such a run's frame
@@ -30,10 +32,14 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
    digits). A frame whose file is gone, or that lacks these values (as from a build that did
    not write them), takes its .info row. Without .info, the frames are those on disk.
 
+--restarts-only runs part 1 alone: parts 2-6 do not depend on the dimension.
+
 The output directory keeps the configs, logs and comparison.json.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -306,7 +312,14 @@ def main():
                         help='Override a config value (repeatable)')
     parser.add_argument('--timeout', type=float, default=240,
                         help='Maximum seconds for each process (default: 240)')
+    parser.add_argument('--jobs', type=int, default=min(6, os.cpu_count() or 1),
+                        help='Restarts of part 1 that run at a time (default: the cores, at most 6)')
+    parser.add_argument('--restarts-only', action='store_true',
+                        help='Run part 1 only: parts 2-6 check files and Python code that do not '
+                             'depend on the dimension, so one run of them is enough')
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error('--jobs must be at least 1')
     executable, output = args.executable.resolve(), args.output.resolve()
     if not executable.is_file() or not args.source.is_file():
         raise FileNotFoundError('Executable and source config must exist')
@@ -335,14 +348,20 @@ def main():
     # A run restarted at its last step runs one more step, so no frame of that step.
     last_step = step_of(output, 'fresh', frames[-1])
     starts = [f for f in frames if step_of(output, 'fresh', f) < last_step]
-    for frame in starts:
+
+    def restart(frame):
         name = f'from{frame}'
         if monitored:
             for path in monitor_files(output, 'fresh'):
                 shutil.copyfile(path, output / path.name.replace('fresh_', name + '_', 1))
-        code = run(executable, cfg, output, name, args.timeout, is_restarting='yes',
-                   restarting_from_modelname=str(output / 'fresh'),
-                   restarting_from_frame=str(frame))
+        own = read_config(strict=False)   # run() updates its config: one for each restart
+        own.read_dict(cfg)
+        return name, run(executable, own, output, name, args.timeout, is_restarting='yes',
+                         restarting_from_modelname=str(output / 'fresh'),
+                         restarting_from_frame=str(frame))
+    with ThreadPoolExecutor(args.jobs) as pool:
+        restarts = list(pool.map(restart, starts))
+    for frame, (name, code) in zip(starts, restarts):
         assert code == 0, f'Restart from frame {frame} exited with {code}'
         assert frames_of(output, name) == [f for f in frames if f >= frame], name
         result.update(differences(output, 'fresh', name, [f for f in frames if f > frame]))
@@ -350,6 +369,11 @@ def main():
             for path in monitor_files(output, 'fresh'):
                 if path.read_bytes() != (output / path.name.replace('fresh_', name + '_', 1)).read_bytes():
                     result[f'{name}.{path.name}'] = ['monitor CSV']
+    if args.restarts_only:
+        (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
+        assert not result, result
+        print(f'PASS: restart from each of frames {starts[0]}-{starts[-1]} reproduces the run')
+        return
 
     # 2. The markers in their own files.
     assert run(executable, cfg, output, 'split', args.timeout, is_restarting='no',

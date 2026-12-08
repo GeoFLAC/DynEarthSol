@@ -53,12 +53,14 @@ jobs:
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
 
-    - name: test 3d evp regular remesh temp-dome
-      run: ../../dynearthsol3d 3d-evp-regular.cfg && rm -rf functional-test.*
-
-    - name: test 3d restart
-      working-directory: ./benchmarks-cores
-      run: make fresh-restart-cmp CASE=../tests/functional/3d-evp-regular.cfg && rm -rf functional-test.*
+    # One run of 3d-evp-regular.cfg (remeshing temperature dome), restarted from each frame, also
+    # those before and after a remesh. The marker-file, converter and reader parts run in 2D only:
+    # they do not depend on the dimension.
+    - name: test 3d restart from every frame, with remesh frames
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol3d 3d-evp-regular.cfg
+        "$RUNNER_TEMP/restart-every-frame-3d" --jobs 4 --set sim.has_output_during_remeshing=yes
+        --restarts-only
 
     - name: make 2d
       working-directory: .
@@ -90,7 +92,7 @@ jobs:
     - name: test 2d restart from every frame, with remesh frames, averaged output, viscosity, monitor points and a geotherm
       run: >-
         OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/restart-every-frame" --set sim.has_output_during_remeshing=yes
+        "$RUNNER_TEMP/restart-every-frame" --jobs 4 --set sim.has_output_during_remeshing=yes
         --set sim.is_outputting_averaged_fields=yes
         --set monitor.enabled=yes --set monitor.num_points=2 --set 'monitor.points_x=[30e3, 50e3]'
         --set 'monitor.points_z=[-2e3, -5e3]' --set monitor.remesh_output=both
