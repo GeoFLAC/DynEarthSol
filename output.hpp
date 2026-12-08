@@ -5,6 +5,16 @@
 #include "runtime_info.hpp"
 
 class HDF5Output;
+class HDF5Input;
+
+// The averaged fields of one step, as a frame writes them.
+struct AveragedFields
+{
+    array_t velocity;
+    tensor_t strain_rate;
+    tensor_t stress;
+    double_vec plastic_strain_rate;
+};
 
 class Output
 {
@@ -36,14 +46,18 @@ private:
 
     // stuffs for averging fields
     // Whether this run has opened an averaging window, on a step with steps % interval == 1.
-    // A restart between mesh checks opens none until the next one: its frames before then hold
-    // no averaged fields. Never for an interval of 1: a one-step window is the step's own field.
+    // Never for an interval of 1: a one-step window is the step's own field.
     bool window_opened_;
     double time0;
     array_t coord0;
     tensor_t strain0;
     tensor_t stress_avg;
     double_vec delta_plstrain_avg;
+    // The averaged fields of step held_step_, -1 if none: of the window that ends on that step,
+    // or of the frame a restart read.
+    // The window buffers above stay as they are, so two frames of one step write the same.
+    AveragedFields held_;
+    int held_step_;
 
     void write_info(const Variables& var, double dt);
     // is_checkpoint: the frame holds the arrays a restart needs; false only for the frame
@@ -51,6 +65,8 @@ private:
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
                 CheckpointStage stage=checkpoint_regular);
     void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage) const;
+    // Fills held_ from the window that ends on this step.
+    void hold_window_averages(const Variables& var);
     // Shared with compact compute ranks; the caller waits before host use.
     static void average_fields(const Variables&, int interval, double& time0,
                                array_t& coord0, tensor_t& strain0,
@@ -66,6 +82,10 @@ public:
     void write_exact(Variables& var, CheckpointStage stage=checkpoint_regular);
     void write_exact_error(const Variables& var);
     void average_fields(Variables& var);
+    // A restart: holds the averaged fields of the frame bin, if it has all of them.
+    void read_averages(HDF5Input& bin, const Variables& var);
+    // After a remesh: the held averages are of the old mesh.
+    void drop_held_averages() { held_step_ = -1; }
     // The running peak with one more sample folded in, for the manifest's end record.
     double update_peak_rss_gib();
 

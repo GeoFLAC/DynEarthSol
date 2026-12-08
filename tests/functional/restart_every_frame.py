@@ -7,6 +7,8 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
 1. Every frame holds a checkpoint. A restart from each frame of a run before its
    last step must reproduce every later frame of the fresh run, byte for byte. With
    sim.has_output_during_remeshing, this includes the frames before and after a remesh.
+   The restarted frame must hold the averaged fields of the frame it repeats, as arrays where
+   that frame has arrays and as second names of the step's own fields where it has those.
    With monitor.enabled, each restart continues a copy of the fresh run's monitor CSV
    files, which must end equal to the fresh run's. The restarts run --jobs at a time, each
    on one thread, so a comparison never depends on the order of a parallel sum.
@@ -79,6 +81,19 @@ def fields(output, name, frame, root_only):
                     result[name] = (value.shape, value.dtype.str, value.tobytes())
             stream.visititems(read_dataset)
     return result
+
+
+AVERAGED = ('velocity averaged', 'plastic strain-rate averaged', 'strain-rate averaged',
+            'stress averaged')
+
+
+def averaged_values(output, name, frame):
+    """The averaged arrays of a frame, by name: their bytes, and whether each is a second name
+    of the step's own array, which visititems() in fields() does not visit."""
+    import h5py
+    with h5py.File(output / f'{name}.save.{frame:06d}.vtkhdf', 'r') as stream:
+        return {n: (stream[n][()].tobytes(), stream[n] == stream[n[:-len(' averaged')]])
+                for n in AVERAGED if n in stream}
 
 
 def monitor_files(output, name):
@@ -365,6 +380,9 @@ def main():
         assert code == 0, f'Restart from frame {frame} exited with {code}'
         assert frames_of(output, name) == [f for f in frames if f >= frame], name
         result.update(differences(output, 'fresh', name, [f for f in frames if f > frame]))
+        # The restarted frame holds the averaged fields of the frame it repeats.
+        if averaged_values(output, 'fresh', frame) != averaged_values(output, name, frame):
+            result[f'{name}.{frame}'] = ['averaged fields']
         if monitored:
             for path in monitor_files(output, 'fresh'):
                 if path.read_bytes() != (output / path.name.replace('fresh_', name + '_', 1)).read_bytes():

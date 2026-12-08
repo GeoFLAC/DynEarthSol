@@ -535,6 +535,19 @@ void HDF5Output::write_column_alias(const char *src, int ncols, int column, cons
     H5Sclose(src_space);
 }
 
+void HDF5Output::write_array_alias(const char *src, const char *name, bool is_cell)
+{
+    const Group g = is_cell ? Group::cell : Group::point;
+    // src was written with the block's rows, so the link goes into src's group.
+    const std::string group = "/VTKHDF/" + block_base + "/" +
+        group_path(g, group_length(g, is_cell ? nelem : nnode, name));
+    for (const std::string& prefix : {group, std::string()}) {
+        const std::string from = prefix + src, to = prefix + name;
+        if (H5Lcreate_hard(file_id, from.c_str(), file_id, to.c_str(), H5P_DEFAULT, H5P_DEFAULT) < 0)
+            die_error(EXIT_IO_RW, "H5Lcreate_hard failed for '", to, "' on '", from, "'");
+    }
+}
+
 // 2D array
 template<typename T, int N>
 void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group)
@@ -773,6 +786,41 @@ HDF5Input::~HDF5Input()
 bool HDF5Input::has_array(const char *name) const
 {
     return H5Lexists(file_id, name, H5P_DEFAULT) > 0;
+}
+
+bool HDF5Input::same_object(const char *a, const char *b) const
+{
+#if H5_VERSION_GE(1, 12, 0)
+    H5O_info2_t ia, ib;
+    if (H5Oget_info_by_name3(file_id, a, &ia, H5O_INFO_BASIC, H5P_DEFAULT) < 0 ||
+        H5Oget_info_by_name3(file_id, b, &ib, H5O_INFO_BASIC, H5P_DEFAULT) < 0)
+        die_error(EXIT_IO_RW, "cannot get the objects of ", a, " and ", b);
+    int cmp = 0;
+    if (H5Otoken_cmp(file_id, &ia.token, &ib.token, &cmp) < 0)
+        die_error(EXIT_IO_RW, "cannot compare the objects of ", a, " and ", b);
+    return cmp == 0;
+#else
+    // HDF5 1.10 names an object by its address in the file.
+    H5O_info_t ia, ib;
+    if (H5Oget_info_by_name(file_id, a, &ia, H5P_DEFAULT) < 0 ||
+        H5Oget_info_by_name(file_id, b, &ib, H5P_DEFAULT) < 0)
+        die_error(EXIT_IO_RW, "cannot get the objects of ", a, " and ", b);
+    return ia.addr == ib.addr;
+#endif
+}
+
+std::size_t HDF5Input::rows(const char *name) const
+{
+    if (!has_array(name)) return 0;
+    hid_t dset_id = H5Dopen2(file_id, name, H5P_DEFAULT);
+    if (dset_id < 0) die_error(EXIT_IO_RW, "cannot open dataset: ", name);
+    hid_t space_id = H5Dget_space(dset_id);
+    hsize_t dims[2] = {0, 0};
+    if (space_id < 0 || H5Sget_simple_extent_dims(space_id, dims, nullptr) < 1)
+        die_error(EXIT_IO_RW, "cannot get the dimensions of ", name);
+    H5Sclose(space_id);
+    H5Dclose(dset_id);
+    return dims[0];
 }
 
 template <typename T>

@@ -101,6 +101,10 @@ public:
     void write_column_alias(const char *src, int ncols, int column, const char *name, hsize_t len,
                             bool is_cell);
 
+    // name: a second name of the point or cell array src, as an HDF5 hard link, in the group and
+    // at the root. is_cell: src is an element array.
+    void write_array_alias(const char *src, const char *name, bool is_cell);
+
     void write_attribute(const std::string& A, const std::string& name, hid_t& vtkgrpBlock_id);
     template <typename T>
     void write_attribute(const T& A, const std::string& name, hid_t& vtkgrpBlock_id);
@@ -135,6 +139,10 @@ public:
     ~HDF5Input();
 
     bool has_array(const char *name) const;
+    // The rows of the array name; 0 if the file has no such array.
+    std::size_t rows(const char *name) const;
+    // Whether the names a and b are links to one object.
+    bool same_object(const char *a, const char *b) const;
 
     template <typename T>
     void read_scalar(T& A, const std::string& name);

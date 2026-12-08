@@ -64,7 +64,8 @@ Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
     start_frame_(start_frame),
     frame(start_frame),
     window_opened_(false),
-    time0(0)
+    time0(0),
+    held_step_(-1)
 {}
 
 
@@ -282,21 +283,32 @@ std::uint64_t new_frame_id()
 void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging,
                     CheckpointStage stage)
 {
+    // A regular frame of an averaged run: its dt is the window's.
     const bool averaged = !disable_averaging && window_opened_;
+    // A window ends on a mesh-check step, the only step that remeshes: the frame before the
+    // remesh holds the window's averages too.
+    // Once per step: a second frame of the step writes what the first one held.
+    const bool from_window = window_opened_ && held_step_ != var.steps &&
+                             (!disable_averaging || stage == checkpoint_before_remesh);
 #ifdef USEMPI
-    if (var.mpi) var.mpi->collect(var, averaged);
+    if (var.mpi) var.mpi->collect(var, from_window);
 #endif
     PROFILE_RANGE(__FUNCTION__);
     run_time_ns = get_nanoseconds() - start_time;
 
     double dt = var.dt;
-    double inv_dt = 0; // only used when averaged
     if (averaged) {
         // time0 is the time after the window's first step: the span holds the
         // average_interval - 1 steps after it.
         dt = (var.time - time0) / (average_interval - 1);
-        inv_dt = 1.0 / (var.time - time0);
     }
+    if (from_window) hold_window_averages(var);
+    const bool use_held = is_checkpoint && held_step_ == var.steps;
+    // A frame with no averages to hold (a run's first frame, a remesh's frames without them, a
+    // frame after a short window) holds the step's own fields under the averaged names too, so
+    // that it lists the fields of the other frames.
+    const bool alias_averages = !use_held && is_checkpoint &&
+                                param_.sim.is_outputting_averaged_fields && average_interval > 1;
 
     char filename[256];
     std::snprintf(filename, 255, "%s.save.%06d.vtkhdf", modelname.c_str(), frame);
@@ -320,14 +332,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     write_frame_metadata(bin);
 
     bin.write_point_vec_array(*var.vel, "velocity");
-    if (averaged) {
-        // average_velocity = displacement / delta_t
-        double *c0 = coord0.data();
-        const double *c = var.coord->data();
-        for (int i=0; i<coord0.num_elements(); ++i) {
-            c0[i] = (c[i] - c0[i]) * inv_dt;
-        }
-        bin.write_point_vec_array(coord0, "velocity averaged");
+    if (use_held) {
+        bin.write_point_vec_array(held_.velocity, "velocity averaged");
+    } else if (alias_averages) {
+        bin.write_array_alias("velocity", "velocity averaged", false);
     }
     
     bin.write_point_array(*var.temperature, "temperature");
@@ -347,25 +355,16 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             rate[e] = (*var.delta_plstrain)[e] / var.last_step_dt;
         bin.write_cell_array(rate, "plastic strain-rate");
     }
-    #pragma omp parallel for default(none) shared(var, delta_plstrain_avg, inv_dt)
-    for (std::size_t i=0; i<delta_plstrain_avg.size(); ++i) {
-        delta_plstrain_avg[i] *= inv_dt;
-    }
-    if (averaged)
-        bin.write_cell_array(delta_plstrain_avg, "plastic strain-rate averaged");
+    if (use_held)
+        bin.write_cell_array(held_.plastic_strain_rate, "plastic strain-rate averaged");
+    else if (alias_averages)
+        bin.write_array_alias("plastic strain-rate", "plastic strain-rate averaged", true);
 
     bin.write_cell_array(*var.strain_rate, "strain-rate");
-    const tensor_t *strain_rate = var.strain_rate;
-    if (averaged) {
-        // average_strain_rate = delta_strain / delta_t
-        strain_rate = &strain0;
-        double *s0 = strain0.data();
-        const double *s = var.strain->data();
-        #pragma omp parallel for default(none) shared(var, strain0, inv_dt, s, s0)
-        for (int i=0; i<strain0.num_elements(); ++i) {
-            s0[i] = (s[i] - s0[i]) * inv_dt;
-        }
-        bin.write_cell_array(strain0, "strain-rate averaged");
+    if (use_held) {
+        bin.write_cell_array(held_.strain_rate, "strain-rate averaged");
+    } else if (alias_averages) {
+        bin.write_array_alias("strain-rate", "strain-rate averaged", true);
     }
 
     bin.write_cell_array(*var.strain, "strain");
@@ -373,14 +372,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     bin.write_cell_array(*var.viscosity, "viscosity");
 
-    if (averaged) {
-        double *s = stress_avg.data();
-        double tmp = 1.0 / average_interval;   // one sample per step of the window
-        #pragma omp parallel for default(none) shared(var, stress_avg, tmp, s)
-        for (int i=0; i<stress_avg.num_elements(); ++i) {
-            s[i] *= tmp;
-        }
-        bin.write_cell_array(stress_avg, "stress averaged");
+    if (use_held) {
+        bin.write_cell_array(held_.stress, "stress averaged");
+    } else if (alias_averages) {
+        bin.write_array_alias("stress", "stress averaged", true);
     }
 
     double_vec tmp(var.nelem);
@@ -408,8 +403,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         tmp[e] = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
     }
     bin.write_cell_array(tmp, "material");
-    write_derived_fields(bin, param_, var, *strain_rate,
-                         averaged ? stress_avg : *var.stress, averaged);
+    write_derived_fields(bin, param_, var, use_held ? held_.strain_rate : *var.strain_rate,
+                         use_held ? held_.stress : *var.stress, use_held);
 
     bin.write_point_vec_array(*var.force, "force");
     if (param_.control.has_PT && var.PT_force_residual_valid)
@@ -513,6 +508,64 @@ void Output::write_exact_error(const Variables& var)
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
+}
+
+
+void Output::read_averages(HDF5Input& bin, const Variables& var)
+{
+    if (!param_.sim.is_outputting_averaged_fields || average_interval <= 1) return;
+    // A frame of a run without averages, or of an older build, may hold some of them or none;
+    // the restart's first frames then link the averaged names to the step's own fields.
+    const std::size_t n = var.nnode, e = var.nelem;
+    if (bin.rows("velocity averaged") != n || bin.rows("strain-rate averaged") != e ||
+        bin.rows("stress averaged") != e || bin.rows("plastic strain-rate averaged") != e)
+        return;
+    // A frame that links them to the step's own fields: its restarted frame links them too.
+    if (bin.same_object("stress averaged", "stress"))
+        return;
+    held_.velocity.resize(n, false);
+    held_.strain_rate.resize(e, false);
+    held_.stress.resize(e, false);
+    held_.plastic_strain_rate.resize(e);
+    bin.read_array(held_.velocity, "velocity averaged");
+    bin.read_array(held_.strain_rate, "strain-rate averaged");
+    bin.read_array(held_.stress, "stress averaged");
+    bin.read_array(held_.plastic_strain_rate, "plastic strain-rate averaged");
+    held_step_ = var.steps;
+}
+
+
+void Output::hold_window_averages(const Variables& var)
+{
+    // time0 is the time after the window's first step: the rates span the average_interval - 1
+    // steps after it, and the stress sum holds one sample per step of the window.
+    const double inv_dt = 1.0 / (var.time - time0);
+    const double inv_n = 1.0 / average_interval;
+    held_.velocity.resize(coord0.size(), false);
+    held_.strain_rate.resize(strain0.size(), false);
+    held_.stress.resize(stress_avg.size(), false);
+    held_.plastic_strain_rate.resize(delta_plstrain_avg.size());
+
+    // velocity = displacement / delta_t; strain rate = delta_strain / delta_t
+    const double *c = var.coord->data(), *c0 = coord0.data();
+    double *v = held_.velocity.data();
+    #pragma omp parallel for default(none) shared(c, c0, v) firstprivate(inv_dt)
+    for (int i=0; i<coord0.num_elements(); ++i)
+        v[i] = (c[i] - c0[i]) * inv_dt;
+    const double *e = var.strain->data(), *e0 = strain0.data(), *s = stress_avg.data();
+    double *er = held_.strain_rate.data(), *sa = held_.stress.data();
+    #pragma omp parallel for default(none) shared(e, e0, s, er, sa) firstprivate(inv_dt, inv_n)
+    for (int i=0; i<strain0.num_elements(); ++i) {
+        er[i] = (e[i] - e0[i]) * inv_dt;
+        sa[i] = s[i] * inv_n;
+    }
+    const double *dp = delta_plstrain_avg.data();
+    double *pr = held_.plastic_strain_rate.data();
+    const int ne = delta_plstrain_avg.size();
+    #pragma omp parallel for default(none) shared(dp, pr) firstprivate(inv_dt, ne)
+    for (int i=0; i<ne; ++i)
+        pr[i] = dp[i] * inv_dt;
+    held_step_ = var.steps;
 }
 
 

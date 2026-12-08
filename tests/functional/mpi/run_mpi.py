@@ -400,7 +400,8 @@ def main():
 
     # A restart between mesh checks with averaging switched on opens no averaging window
     # before its first output, at the next mesh check: that frame must hold no empty array
-    # of a window that never opened. Every dataset in the file is compared.
+    # of a window that never opened, and the averaged names as links to the step's own fields.
+    # Every dataset in the file is compared.
     # With averaging, only a mesh-check step writes output; the short time interval makes
     # the first one, step 10, write frame 2.
     cfg = configure(2, False, 1000, steps=4, output_interval=2)
@@ -412,8 +413,11 @@ def main():
     import h5py
     with h5py.File(reference / "result.save.000002.vtkhdf", "r") as f:
         empty = sorted(name for name in f if isinstance(f[name], h5py.Dataset) and f[name].size == 0)
-    if empty:
-        raise RuntimeError(f"averaged-restart: frame 2 holds the empty arrays {empty}")
+        names = [name for name in f if name.endswith(" averaged")]
+        own = sorted(name for name in names if f[name] != f[name[:-len(" averaged")]])
+    if empty or len(names) != 4 or own:
+        raise RuntimeError(f"averaged-restart: frame 2 holds the empty arrays {empty} and the "
+                           f"averaged names {sorted(names)}, of which {own} are arrays of their own")
     ranks = max(args.ranks)
     current, timing = run(f"averaged-restart-mpi{ranks}", cfg, executables["mpi"], ranks)
     compare_physical_hdf5(reference, current, 2, groups=("/",))

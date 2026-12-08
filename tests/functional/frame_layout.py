@@ -7,6 +7,9 @@ HDF5 virtual datasets of a column of coord0 or of a tensor, which hold no data o
 1. DES writes them so in every frame of a run with sim.has_derived_fields, in their group
    and at the root, with the values of the column: of the averaged tensor in an averaged
    frame, and of the step's own tensor in a frame before or after a remesh.
+   The frame before a remesh holds the averaged arrays of the regular frame of its step.
+   Frame 0 of the new run holds the step's own velocity, strain rate, plastic strain rate and
+   stress under the averaged names too, as HDF5 hard links, in their group and at the root.
 2. 2vtk.py -u adds them so to the frames of a run without derived fields.
 3. 2vtk.py -u -o leaves DES's virtual datasets and their source arrays as they were.
 4. 2vtk.py writes them into a .vtu.
@@ -76,16 +79,17 @@ def run_box(executable, source, output, name, resolution, timeout):
 
 def column_fields(f):
     """{name: (group, source, column)}, as DES chooses them: the averaged tensor where the
-    frame holds one."""
+    frame holds one, not a second name of the step's own tensor."""
     ndims = f['VTKHDF/grid/PointData/coord0'].shape[1]
     components = ('XX', 'ZZ', 'XZ') if ndims == 2 else ('XX', 'YY', 'ZZ', 'XY', 'XZ', 'YZ')
     fields = {'horizon': ('PointData', 'coord0', ndims - 1),
               'location_x': ('PointData', 'coord0', 0)}
     if ndims == 3:
         fields['location_y'] = ('PointData', 'coord0', 1)
+    grid = 'VTKHDF/grid/CellData/'
     for name in ('strain', 'strain-rate', 'stress'):
         src = name + ' averaged'
-        if src not in f:
+        if grid + src not in f or f[grid + src] == f[grid + name]:
             src = name
         for d, c in enumerate(components):
             fields[name + ' ' + c] = ('CellData', src, d)
@@ -107,6 +111,38 @@ def check_aliases(path, label):
                     sys.exit(f'FAIL {label}: {path}: {where} differs from column {column} of {src}')
             averaged += src.endswith(' averaged')
         return averaged > 0
+
+
+def check_first_frame_links(path, label):
+    """Each averaged name of the frame is a second name of the step's own array."""
+    with h5py.File(path, 'r') as f:
+        for group, name in (('PointData', 'velocity'), ('CellData', 'plastic strain-rate'),
+                            ('CellData', 'strain-rate'), ('CellData', 'stress')):
+            for prefix in ('VTKHDF/grid/' + group + '/', ''):
+                a = prefix + name + ' averaged'
+                if a not in f or f[a] != f[prefix + name]:
+                    sys.exit(f'FAIL {label}: {path}: {a} is not a second name of {prefix + name}')
+
+
+def check_before_remesh(paths, label):
+    """The first two frames of a step, its regular frame and the frame before its remesh, hold
+    the same averaged arrays. Returns the number of steps checked."""
+    names = ('velocity averaged', 'plastic strain-rate averaged', 'strain-rate averaged',
+             'stress averaged')
+    by_step = {}
+    for path in paths:
+        with h5py.File(path, 'r') as f:
+            by_step.setdefault(int(f['steps'][0]), []).append(path)
+    checked = 0
+    for step, group in by_step.items():
+        if len(group) < 2:
+            continue
+        with h5py.File(group[0], 'r') as a, h5py.File(group[1], 'r') as b:
+            for n in names:
+                if n not in b or not np.array_equal(a[n][()], b[n][()]):
+                    sys.exit(f'FAIL {label}: {group[1]}: {n} is not that of {group[0]}')
+        checked += 1
+    return checked
 
 
 def check_vectors(path, label):
@@ -162,6 +198,9 @@ def main():
     derived = run(executable, config, output, 'derived', args.timeout, has_derived_fields='yes',
                   derived_fields='[initial-position, invariants, tensor-components]')
     kinds = [check_aliases(path, 'DES') for path in derived]
+    check_first_frame_links(derived[0], 'DES')
+    if not check_before_remesh(derived, 'DES'):
+        sys.exit('FAIL: the run must remesh on a step with a regular frame')
     for path in derived:
         check_vectors(path, 'DES')
     if not (any(kinds) and not all(kinds)):

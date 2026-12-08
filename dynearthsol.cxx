@@ -603,6 +603,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     bin.read_array(*var.viscosity, "viscosity");
     bin.read_array(*var.force, "force");
     bin.read_array(*var.delta_plstrain, "plastic strain increment");
+    // The restarted frames of this step write the averaged fields the frame holds.
+    var.output->read_averages(bin, var);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 

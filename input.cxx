@@ -94,7 +94,11 @@ static void declare_parameters(opt::Registry &cfg,
          "plastic strain rate and stress.\n"
          "no: output instantaneous fields only. The velocity and strain-rate might oscillate temporally.\n"
          "yes: also output them averaged over mesh.quality_check_step_interval time steps, as \"velocity "
-         "averaged\", \"strain-rate averaged\", \"plastic strain-rate averaged\" and \"stress averaged\".\n")
+         "averaged\", \"strain-rate averaged\", \"plastic strain-rate averaged\" and \"stress averaged\". "
+         "The frame before a remesh holds the averages of the regular frame of its step, and a "
+         "restart's first frame those of the frame it read. A frame with none (a run's first frame, "
+         "a remesh's frames without them, a frame that no full window precedes) holds the step's own "
+         "fields under these names. With mesh.quality_check_step_interval = 1, no frame holds them.\n")
         // For rate-and-state + earthquake output control
         ("sim.earthquake_output_step_interval", opt::value<int>(&p.sim.earthquake_output_step_interval)->default_value(50),
          "Output step interval while earthquake mode is active.")

@@ -28,6 +28,7 @@
 #include "markerset.hpp"
 #include "remeshing.hpp"
 #include "remesh-scratch.hpp"
+#include "output.hpp"
 
 #ifdef THREED
 #include "mmg/mmg3d/libmmg3d.h"
@@ -4831,6 +4832,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         rs.spr_blend_weight = std::make_unique<double_vec>(var.nelem);
     }
     rs.spr_p_ref_old = std::make_unique<double_vec>(var.nelem);
+    // Output's held averages of this step are of the old mesh. Here, not in the caller, so that
+    // rank zero's remesh inside the MPI op does the same.
+    var.output->drop_held_averages();
 
     {
         SurfaceTopo topo_old;
