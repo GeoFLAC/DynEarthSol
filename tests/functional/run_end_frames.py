@@ -12,6 +12,7 @@ Usage: run_end_frames.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
 2. A restart with averaged fields from a frame between mesh checks writes its first regular
    frame on schedule, with the step's own fields under the averaged names. The frames after it
    are those of a run that never stopped.
+3. A frame held back past later targets of the schedule counts them: regular frames go on.
 The output directory keeps the configs and logs.
 """
 import argparse
@@ -134,8 +135,18 @@ def main():
     linked(out, 'ontime', 4)
     same_frames(out, 'avg2250', 'ontime', [2000, 2250])
 
+    # 3. A changed output interval at a restart on step 20 starts the schedule there: its
+    # targets (520, 1020, ...) are off the mesh checks, and each frame waits for the next one.
+    run(exe, src, out, 'shift', max_steps=20, output_step_interval=1500)
+    restart(exe, src, out, 'shift', 'shift', 1, max_steps=1010)
+    assert steps(out, 'shift') == [0, 20, 520, 1010], steps(out, 'shift')
+    restart(exe, src, out, 'shifton', 'shift', 3, max_steps=2000, **avg)
+    assert steps(out, 'shifton') == [1010, 1100, 1600, 2000], steps(out, 'shifton')
+    linked(out, 'shifton', 4)
+
     print('PASS: a run ends with a frame of its last step, a restart from it continues the '
-          'schedule, and a restart between mesh checks writes its frames on schedule')
+          'schedule, a restart between mesh checks writes its frames on schedule, and a frame held '
+          'off its step counts the targets it passed')
 
 
 if __name__ == '__main__':

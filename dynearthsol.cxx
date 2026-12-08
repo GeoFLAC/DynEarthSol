@@ -1306,10 +1306,15 @@ int main(int argc, const char* argv[])
             handle_ats_output(param, var, *var.output, earthquake, next_regular_frame);
         } else {
             if (regular_output_is_due(param, var, next_regular_frame, false)) {
-                var.output_next_regular_frame = next_regular_frame + 1;
+                // A step frame held back past later targets (averaged output) counts them too.
+                int following = next_regular_frame + 1;
+                if (param.sim.output_step_interval != std::numeric_limits<int>::max())
+                    following = std::max(following, static_cast<int>(
+                        (var.steps - var.output_start_step) / param.sim.output_step_interval + 1));
+                var.output_next_regular_frame = following;
                 var.output->write(var);
 
-                next_regular_frame ++;
+                next_regular_frame = following;
                 var.reference_frame_time = var.output_start_time +
                     next_regular_frame * reference_interval_in_yr * YEAR2SEC;
 
