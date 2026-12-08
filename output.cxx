@@ -65,6 +65,7 @@ Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
     frame(start_frame),
     last_frame_step_(-1),
     window_opened_(false),
+    awaits_window_(false),
     time0(0),
     held_step_(-1)
 {}
@@ -575,7 +576,10 @@ void Output::hold_window_averages(const Variables& var)
 void Output::average_fields(Variables& var)
 {
     // The step on which the average_fields() below opens a window, here or on the compute ranks.
-    if (var.steps % average_interval == 1) window_opened_ = true;
+    if (var.steps % average_interval == 1) {
+        window_opened_ = true;
+        awaits_window_ = false;
+    }
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Average, var)) return;
 #endif

@@ -10,7 +10,8 @@
 bool output_allowed(const Param& param, const Variables& var)
 {
     return !param.sim.is_outputting_averaged_fields ||
-        var.steps % param.mesh.quality_check_step_interval == 0;
+        (var.steps % param.mesh.quality_check_step_interval == 0 &&
+         (!param.sim.is_waiting_for_full_window || var.output->has_full_window()));
 }
 
 bool regular_output_is_due(const Param& param, const Variables& var, int next_regular_frame,

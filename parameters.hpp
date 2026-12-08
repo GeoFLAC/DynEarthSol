@@ -157,6 +157,7 @@ struct Sim {
     int info_display_step_interval;
     bool has_runtime_info_display;
     bool is_outputting_averaged_fields;
+    bool is_waiting_for_full_window;
     bool is_restarting;
     bool has_output_during_remeshing;
     bool has_marker_output;

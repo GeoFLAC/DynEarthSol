@@ -402,31 +402,36 @@ def main():
                                            frames=frames, timing=timing))
             print(f"{label}: ranks={ranks}: bit-exact", flush=True)
 
-    # A restart between mesh checks with averaging switched on opens no averaging window
-    # before its first output, at the next mesh check: that frame must hold no empty array
-    # of a window that never opened, and the averaged names as links to the step's own fields.
-    # Every dataset in the file is compared.
-    # With averaging, only a mesh-check step writes output; the short time interval makes
-    # the first one, step 10, write frame 2.
+    # A restart between mesh checks with averaging switched on opens its first averaging
+    # window after the next mesh check, step 10, which so ends no full window. The short time
+    # interval makes every allowed step due. With sim.is_waiting_for_full_window the frame due
+    # at step 10 and the run's end wait for step 20, whose frame 2 holds the window 11-20;
+    # without it, frame 2 is of step 10 and holds the step's own fields under the averaged
+    # names. Every dataset in the file is compared.
     cfg = configure(2, False, 1000, steps=4, output_interval=2)
     checkpoint, _ = run("averaged-restart-checkpoint", cfg, executables["serial"])
-    cfg["sim"].update(is_outputting_averaged_fields="yes", max_steps="10", output_step_interval="10",
-                      output_time_interval_in_yr="1e-9", is_restarting="yes",
-                      restarting_from_modelname=str(checkpoint / "result"), restarting_from_frame="1")
-    reference, _ = run("averaged-restart-parent", cfg, executables["serial"])
     import h5py
-    with h5py.File(reference / "result.save.000002.vtkhdf", "r") as f:
-        empty = sorted(name for name in f if isinstance(f[name], h5py.Dataset) and f[name].size == 0)
-        names = [name for name in f if name.endswith(" averaged")]
-        own = sorted(name for name in names if f[name] != f[name[:-len(" averaged")]])
-    if empty or len(names) != 4 or own:
-        raise RuntimeError(f"averaged-restart: frame 2 holds the empty arrays {empty} and the "
-                           f"averaged names {sorted(names)}, of which {own} are arrays of their own")
     ranks = max(args.ranks)
-    current, timing = run(f"averaged-restart-mpi{ranks}", cfg, executables["mpi"], ranks)
-    compare_physical_hdf5(reference, current, 2, groups=("/",))
-    results["checks"].append(dict(case="averaged-restart", ranks=ranks, bit_exact=True, timing=timing))
-    print(f"Restart between mesh checks with averaging on {ranks} ranks: bit-exact", flush=True)
+    for wait, want_step, want_own in (("yes", 20, 4), ("no", 10, 0)):
+        cfg["sim"].update(is_outputting_averaged_fields="yes", max_steps="10",
+                          output_step_interval="10", output_time_interval_in_yr="1e-9",
+                          is_waiting_for_full_window=wait, is_restarting="yes",
+                          restarting_from_modelname=str(checkpoint / "result"),
+                          restarting_from_frame="1")
+        label = f"averaged-restart-wait-{wait}"
+        reference, _ = run(label + "-parent", cfg, executables["serial"])
+        with h5py.File(reference / "result.save.000002.vtkhdf", "r") as f:
+            step = int(f["steps"][0])
+            names = [name for name in f if name.endswith(" averaged")]
+            own = sorted(name for name in names if f[name] != f[name[:-len(" averaged")]])
+        if step != want_step or len(names) != 4 or len(own) != want_own:
+            raise RuntimeError(f"{label}: frame 2 is of step {step} and holds the averaged "
+                               f"names {sorted(names)}, of which {own} are arrays of their own")
+        current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi"], ranks)
+        compare_physical_hdf5(reference, current, 2, groups=("/",))
+        results["checks"].append(dict(case=label, ranks=ranks, bit_exact=True, timing=timing))
+        print(f"Restart between mesh checks with averaging (wait {wait}) on {ranks} ranks: "
+              "bit-exact", flush=True)
 
     cfg = configure(2, False, 1000)
     cfg["ic"]["isostasy_adjustment_time_in_yr"] = "10"

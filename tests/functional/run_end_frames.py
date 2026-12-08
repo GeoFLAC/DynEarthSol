@@ -5,13 +5,15 @@ Usage: run_end_frames.py EXECUTABLE CONFIG OUTPUT_DIRECTORY
 
 1. A run ends with a frame of its last step: at sim.max_steps, or on the first step past
    sim.max_time_in_yr. With averaged fields, that frame holds the step's own fields under the
-   averaged names off a full window. The last frame keeps the output schedule: a
+   averaged names off a full window; with sim.is_waiting_for_full_window the run goes on to the
+   first mesh check that ends a full window. The last frame keeps the output schedule: a
    restart from it with a larger sim.max_steps writes the frames of the later steps byte for
    byte as a run that never stopped. A restart from it with the same limits runs no step and
    writes no frame.
 2. A restart with averaged fields from a frame between mesh checks writes its first regular
-   frame on schedule, with the step's own fields under the averaged names. The frames after it
-   are those of a run that never stopped.
+   frame on schedule, with the step's own fields under the averaged names; with
+   sim.is_waiting_for_full_window, at the first mesh check that ends a full window. The frames
+   after it are those of a run that never stopped.
 3. A frame held back past later targets of the schedule counts them: regular frames go on.
 The output directory keeps the configs and logs.
 """
@@ -111,18 +113,27 @@ def main():
     same_frames(out, 'plain2250', 'longer', [1500, 2000, 2250])
 
     avg = dict(is_outputting_averaged_fields='yes')
+    wait = dict(avg, is_waiting_for_full_window='yes')
     run(exe, src, out, 'avg', max_steps=1255, **avg)
     assert steps(out, 'avg') == [0, 500, 1000, 1255], steps(out, 'avg')
     full_window(out, 'avg', 2)
     linked(out, 'avg', 3)
+    run(exe, src, out, 'avgwait', max_steps=1255, **wait)
+    assert steps(out, 'avgwait') == [0, 500, 1000, 1300], steps(out, 'avgwait')
+    full_window(out, 'avgwait', 3)
 
     year = 365.2425 * 86400
     run(exe, src, out, 'avgtime', max_time_in_yr=97, **avg)
+    run(exe, src, out, 'avgtimewait', max_time_in_yr=97, **wait)
     run(exe, src, out, 'plaintime', max_time_in_yr=97)
     end = list(frames(out, 'avgtime').values())[-1]
+    end_wait = list(frames(out, 'avgtimewait').values())[-1]
     assert end == list(frames(out, 'plaintime').values())[-1], (end, 'plaintime')
     assert end[1] > 97 * year and end[0] % CHECK_EVERY != 0, (end[0], end[1] / year)
     linked(out, 'avgtime', len(frames(out, 'avgtime')) - 1)
+    assert end_wait[0] % CHECK_EVERY == 0 and end[0] < end_wait[0] < end[0] + CHECK_EVERY, \
+        (end, end_wait)
+    full_window(out, 'avgtimewait', len(frames(out, 'avgtimewait')) - 1)
 
     # 2. A restart between mesh checks, 50 steps before a regular frame is due. The later
     # frames are those of a run that never stopped.
@@ -134,19 +145,30 @@ def main():
     assert steps(out, 'ontime') == [1450, 1500, 2000, 2250], steps(out, 'ontime')
     linked(out, 'ontime', 4)
     same_frames(out, 'avg2250', 'ontime', [2000, 2250])
+    # Waiting, the frame due at 1500 waits for the window 1501..1600.
+    run(exe, src, out, 'avg2250wait', max_steps=2250, **wait)
+    assert steps(out, 'avg2250wait') == [0, 500, 1000, 1500, 2000, 2300], \
+        steps(out, 'avg2250wait')
+    restart(exe, src, out, 'delayed', 'held', 3, max_steps=2250, **wait)
+    assert steps(out, 'delayed') == [1450, 1600, 2000, 2300], steps(out, 'delayed')
+    full_window(out, 'delayed', 4)
+    same_frames(out, 'avg2250wait', 'delayed', [2000, 2300])
 
     # 3. A changed output interval at a restart on step 20 starts the schedule there: its
-    # targets (520, 1020, ...) are off the mesh checks, and each frame waits for the next one.
+    # targets (520, 1020, ...) are off the mesh checks. A restart on step 1010 waits for the
+    # window 1101..1200, which holds back the frame due at 1020 by more than a window.
     run(exe, src, out, 'shift', max_steps=20, output_step_interval=1500)
     restart(exe, src, out, 'shift', 'shift', 1, max_steps=1010)
     assert steps(out, 'shift') == [0, 20, 520, 1010], steps(out, 'shift')
+    restart(exe, src, out, 'shiftwait', 'shift', 3, max_steps=2000, **wait)
+    assert steps(out, 'shiftwait') == [1010, 1200, 1600, 2000], steps(out, 'shiftwait')
     restart(exe, src, out, 'shifton', 'shift', 3, max_steps=2000, **avg)
     assert steps(out, 'shifton') == [1010, 1100, 1600, 2000], steps(out, 'shifton')
     linked(out, 'shifton', 4)
 
     print('PASS: a run ends with a frame of its last step, a restart from it continues the '
-          'schedule, a restart between mesh checks writes its frames on schedule, and a frame held '
-          'off its step counts the targets it passed')
+          'schedule, and a restart between mesh checks writes its frames on schedule, or with '
+          'sim.is_waiting_for_full_window at full windows')
 
 
 if __name__ == '__main__':

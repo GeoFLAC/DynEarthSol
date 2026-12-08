@@ -5,7 +5,8 @@
 
 class Output;
 
-// Averaged fields can be saved only at a mesh-quality step.
+// With averaged fields, a frame comes only on a mesh check; with sim.is_waiting_for_full_window,
+// only on one that ends a full window.
 bool output_allowed(const Param& param, const Variables& var);
 // catch_up (GVS): due once the next frame's step or time is reached or passed.
 // Otherwise the exact step or the first time past it, as explicit output always was; in an

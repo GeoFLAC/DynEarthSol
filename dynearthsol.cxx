@@ -605,6 +605,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     bin.read_array(*var.delta_plstrain, "plastic strain increment");
     // The restarted frames of this step write the averaged fields the frame holds.
     var.output->read_averages(bin, var);
+    var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 
@@ -1173,11 +1174,13 @@ int main(int argc, const char* argv[])
               << param.sim.info_display_step_interval
               << " steps.\n";
 
-    // A run ends at sim.max_steps or on the first step past sim.max_time_in_yr.
+    // A run ends at sim.max_steps or on the first step past sim.max_time_in_yr; with
+    // sim.is_waiting_for_full_window, on the first step from there on where a frame may come.
     // A restart from a run's last frame runs no step.
     const auto continues = [&param]() {
-        return var.steps < param.sim.max_steps &&
-               var.time <= param.sim.max_time_in_yr * YEAR2SEC;
+        const bool within = var.steps < param.sim.max_steps &&
+                            var.time <= param.sim.max_time_in_yr * YEAR2SEC;
+        return within || (param.sim.is_waiting_for_full_window && !output_allowed(param, var));
     };
     while (continues()) {
         PROFILE_RANGE_DETAIL("dynearthsol");

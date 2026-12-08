@@ -39,10 +39,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Prefix for the output files")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),
-         "Max. number of time steps. The run ends on this step and writes a frame of its last step.")
+         "Max. number of time steps. The run ends on this step and writes a frame of its last step "
+         "(see sim.is_waiting_for_full_window).")
         ("sim.max_time_in_yr", opt::value<double>(&p.sim.max_time_in_yr),
          "Max. time (in years). The run ends on the first step past it and writes a frame of its "
-         "last step.")
+         "last step (see sim.is_waiting_for_full_window).")
         ("sim.output_step_interval", opt::value<int>(&p.sim.output_step_interval),
          "Output step interval; 0 writes no frames by step, as when unset")
         ("sim.output_time_interval_in_yr", opt::value<double>(&p.sim.output_time_interval_in_yr),
@@ -99,8 +100,21 @@ static void declare_parameters(opt::Registry &cfg,
          "The frame before a remesh holds the averages of the window that ends on its step, the frame "
          "after it those averages carried to the new mesh as the fields are, and a restart's first "
          "frame those of the frame it read. A frame with none (a run's first frame, a remesh's frames "
-         "without them, a frame that no full window precedes) holds the step's own fields under these "
-         "names. With mesh.quality_check_step_interval = 1, no frame holds them.\n")
+         "without them, a frame that no full window precedes) holds the step's own fields under "
+         "these names. With mesh.quality_check_step_interval = 1, no frame holds them. Regular frames "
+         "come only on mesh checks (see sim.is_waiting_for_full_window).\n")
+        ("sim.is_waiting_for_full_window", opt::value<bool>(&p.sim.is_waiting_for_full_window)->default_value(false),
+         "With averaged fields, whether frames wait for a mesh check that ends a full averaging "
+         "window.\n"
+         "no: the regular frames come on schedule, and the run ends at sim.max_steps or on the first "
+         "step past sim.max_time_in_yr. A frame that no full window precedes (after a restart "
+         "between mesh checks, or a run's last frame between mesh checks) holds the step's own "
+         "fields under the averaged names.\n"
+         "yes: a regular frame due before the first full window after a restart between mesh checks "
+         "waits for it, and the run goes on past its limit to the first mesh check that ends a full "
+         "window, which may be a window or more later. Every regular frame then holds averages. A "
+         "restart with the same limits from the last frame of a run with this switch on runs no step.\n"
+         "No effect without averaged fields.")
         // For rate-and-state + earthquake output control
         ("sim.earthquake_output_step_interval", opt::value<int>(&p.sim.earthquake_output_step_interval)->default_value(50),
          "Output step interval while earthquake mode is active.")

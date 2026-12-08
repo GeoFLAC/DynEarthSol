@@ -42,6 +42,9 @@ private:
     // Whether this run has opened an averaging window, on a step with steps % interval == 1.
     // Never for an interval of 1: a one-step window is the step's own field.
     bool window_opened_;
+    // A restart between mesh checks, until its first window opens: the mesh check before then
+    // ends no full window (sim.is_waiting_for_full_window holds frames back from it).
+    bool awaits_window_;
     double time0;
     array_t coord0;
     tensor_t strain0;
@@ -78,6 +81,10 @@ public:
     void average_fields(Variables& var);
     // A restart: holds the averaged fields of the frame bin, if it has all of them.
     void read_averages(HDF5Input& bin, const Variables& var);
+    // A restart from step steps.
+    void resume_at(int steps) { awaits_window_ = average_interval > 1 && steps % average_interval != 0; }
+    // Whether this mesh check ends a full window, past a restart between mesh checks.
+    bool has_full_window() const { return !awaits_window_; }
     int last_frame_step() const { return last_frame_step_; }
     // The held averages of step, which a remesh carries to its new mesh; null if none.
     AveragedFields* held_averages(int step) { return held_step_ == step ? &held_ : nullptr; }
