@@ -1,11 +1,8 @@
 # Contributing to DynEarthSol
 
-The main repository is https://github.com/GeoFLAC/DynEarthSol. Clone it with
-its submodules:
-
-```bash
-git clone --recurse-submodules https://github.com/GeoFLAC/DynEarthSol.git
-```
+The main repository is https://github.com/GeoFLAC/DynEarthSol.
+[README.md](README.md), "Getting the Source Code", gives the clone command and
+the submodules.
 
 ## Design notes
 
@@ -28,19 +25,9 @@ git clone --recurse-submodules https://github.com/GeoFLAC/DynEarthSol.git
   accident. What a clause list may contain changed between g++ 8 and 9, so CI
   compiles with g++ 8 to 15 to keep the pragmas portable. Keep the paired
   `#pragma acc parallel loop` clauses in step.
-* Meaning of error codes. First digit is the category, second the specific
-  cause; 1x is the user's to fix, 2x the environment, 3x-6x ours. Exit via
-  `die(EXIT_...)` in `utils.hpp`, which prints the code and its category, so
-  never `exit()` a bare number.
-   0: Normal exit
-  10: Config error          11: bad value/unknown option  12: malformed .poly/.exo
-  20: Cannot open file      21: read/write failed (HDF5)  22: restart mismatch
-  30: Unsupported in this NDIMS                           31: library not built in
-  40: Triangle/TetGen       41: MMG                       42: mesh quality/topology
-  50: NaN/non-finite        51: marker/geometry lookup    52: resource exhausted
-  53: GoSPL step failed
-  54: mechanical solve did not converge
-  60: Assertion violated    61: unreachable branch
+* Exit via `die(EXIT_...)` in `utils.hpp`, which prints the code and its
+  category, so never `exit()` a bare number. `exit_codes.hpp` lists the codes
+  and what their digits mean; a new code goes there.
 
 ## Source files and classes
 
@@ -228,9 +215,8 @@ A release that has to be redone therefore takes the next version number.
 
 ## Git Submodule Workflow
 
-This repository uses three Git submodules: `knn-bvh`, `mmg` and `nanoflann`.
-A submodule is a pointer to one commit of another repository, so your workflow
-must account for them.
+Some libraries are Git submodules. A submodule is a pointer to one commit of
+another repository, so your workflow must account for them.
 
 **1. Pulling the latest changes:**
 When you pull updates from the main repository, Git does not automatically update the submodule contents by default. To fetch and update everything in one command, use:
@@ -241,7 +227,7 @@ git pull --recurse-submodules
 
 **2. Modifying a submodule:**
 By default, submodules are in a "detached HEAD" state. Only `knn-bvh` is a
-GeoFLAC repository; a change to `mmg` or `nanoflann` goes to its upstream
+GeoFLAC repository; a change to another submodule goes to its upstream
 project first, and this repository then moves the pointer (step 5). To modify
 `knn-bvh`:
 1. `cd` into the submodule directory.

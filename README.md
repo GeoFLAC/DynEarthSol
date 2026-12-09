@@ -429,8 +429,7 @@ small examples and expected results for CPU MPI and multiple GPUs.
 * The input format is documented in `examples/defaults.cfg`, and working cases
   are under `examples/`.
 * Process exit codes are two digits whose first digit says who fixes it: 1x the
-  input, 2x the environment, 3x-6x the code. The table is in
-  [CONTRIBUTING.md](CONTRIBUTING.md).
+  input, 2x the environment, 3x-6x the code. The list is in `exit_codes.hpp`.
 * The [input file generator](https://geoflac.github.io/des-inputgen) builds a
   cfg from a web form.
 * Benchmark cases with analytical solutions are under `benchmarks/`; the
