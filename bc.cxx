@@ -2156,7 +2156,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 
         // Dilute the element history when sedimentation adds volume.
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
-        if (plane_strain && porous) (*var.stressyy)[e] /= rdv;
+        (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
         for (int j=0;j<NSTR;j++) {
             stress[e][j] /= rdv;
