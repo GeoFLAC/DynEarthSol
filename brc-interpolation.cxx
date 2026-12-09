@@ -586,6 +586,20 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
     rs.stress_n = std::move(new_stress_n);
     rs.stressyy_n = std::move(new_stressyy_n);
 
+    // The averaged velocity, as the velocity, and the averaged stress's SPR nodal stress.
+    if (rs.averages) {
+        array_t new_avg_vel(n);
+        interpolate_field(brc, el, old_connectivity, rs.averages->velocity, new_avg_vel, n);
+        std::unique_ptr<tensor_t> new_avg_stress_n;
+        if (rs.avg_stress_n) {
+            new_avg_stress_n = std::make_unique<tensor_t>(n);
+            interpolate_field(brc, el, old_connectivity, *rs.avg_stress_n, *new_avg_stress_n, n);
+        }
+        #pragma acc wait
+        rs.averages->velocity = std::move(new_avg_vel);
+        rs.avg_stress_n = std::move(new_avg_stress_n);
+    }
+
 }
 
 

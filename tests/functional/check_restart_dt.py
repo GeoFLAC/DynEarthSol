@@ -26,8 +26,7 @@ BULK, SHEAR, DENSITY = 2e7, 1e7, 2650.
 def config():
     cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(max_time_in_yr='1e6', output_step_interval='1',
-                      output_time_interval_in_yr='1e6', checkpoint_frame_interval='1',
-                      has_initial_checkpoint='true', is_outputting_averaged_fields='false')
+                      output_time_interval_in_yr='1e6', is_outputting_averaged_fields='false')
     cfg['control'].update(gravity='0', has_thermal_diffusion='false',
                           has_hydraulic_diffusion='false', has_moving_mesh='false',
                           use_global_velocity_scaling='false', inertial_scaling='1e5',
@@ -69,7 +68,7 @@ def check_interval(folder, cfg, model):
     rows = scan_frames(str(folder/'resumed'))
     x, height, lumped = mesh_measures(model)
     expected = expected_dt(cfg,height)
-    checkpoint = fields(folder/f'resumed.chkpt.{model.frames[1]:06d}')
+    checkpoint = fields(folder/f'resumed.save.{model.frames[1]:06d}')
     saved = float(np.frombuffer(checkpoint['dt'],dtype=np.float64)[0])
     actual = rows[1]['time']-rows[0]['time']
     result = dict(expected_dt=expected,first_interval=actual,saved_next_dt=saved,

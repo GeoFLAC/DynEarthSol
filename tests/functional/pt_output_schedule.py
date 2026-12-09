@@ -44,9 +44,11 @@ def main():
         assert args.schedule == 'time' and args.time_after_restart > 1
     dt = cfg.getfloat('control', 'fixed_dt')
     assert dt > 0, 'Use a positive fixed physical dt for this schedule test'
-    interval = (0.2 if args.schedule == 'catchup' else 2.5) * dt / YEAR2SEC
-    cfg['sim'].update(max_steps='64' if args.schedule == 'overflow' else '18', max_time_in_yr='1', has_initial_checkpoint='yes',
-                      checkpoint_frame_interval='1', is_outputting_averaged_fields='no',
+    # Use the solver YEAR2SEC constant, not a calendar-year approximation.
+    year_seconds = 365.2422 * 86400
+    interval = (0.2 if args.schedule == 'catchup' else 2.5) * dt / year_seconds
+    cfg['sim'].update(max_steps='64' if args.schedule == 'overflow' else '18', max_time_in_yr='1',
+                      is_outputting_averaged_fields='no',
                       has_output_during_remeshing='no',
                       output_step_interval='3' if args.schedule in ('step', 'step-default') else
                       ('4' if args.schedule == 'mixed' else '100000000' if args.schedule == 'overflow' else '2147483647'),
@@ -79,13 +81,15 @@ def main():
             if frame < 1:
                 continue
             data = fields(output / f'{phase}.save.{frame:06d}')
-            # The resumed run rewrites its initial save, not its source checkpoint.
-            if phase == 'fresh' or frame != 1:
-                checkpoint = fields(output / f'{phase}.chkpt.{frame:06d}')
-                assert math.isfinite(struct.unpack('d', checkpoint['reference_frame_time'])[0]), 'Nonfinite output clock'
+            assert math.isfinite(struct.unpack('d', data['reference_frame_time'])[0]), 'Nonfinite output clock'
             rows.append((frame, struct.unpack('i', data['steps'])[0],
                          struct.unpack('d', data['time_sec'])[0]))
         histories[phase] = rows
+
+    def with_last_frame(steps):
+        # The run ends with a frame of its last step, on schedule or not.
+        last = histories['reference'][-1][1]
+        return steps if steps[-1] == last else steps + [last]
     if args.schedule == 'overflow':
         expected, index = [], 1
         for _, step, time in histories['reference']:
@@ -93,7 +97,7 @@ def main():
             if (time >= target if uses_gvs else time > target):
                 expected.append(step)
                 index += 1
-        assert [r[1] for r in histories['fresh']] == expected, ('Overflow changed time cadence', histories, expected)
+        assert [r[1] for r in histories['fresh']] == with_last_frame(expected), ('Overflow changed time cadence', histories, expected)
     differences = {}
     if changed:
         start = histories['fresh'][0][1]
@@ -109,6 +113,7 @@ def main():
                 due = elapsed >= target if uses_gvs else elapsed > target
                 if due:
                     expected.append(step); index += 1
+        expected = with_last_frame(expected)
         assert [row[1] for row in histories['resumed']] == expected
         reference = {step: (frame, time) for frame, step, time in histories['reference']}
         clock = {'reference_frame_time', 'output start time', 'output start step', 'next regular frame',
@@ -117,11 +122,10 @@ def main():
         for frame, step, time in histories['resumed'][1:]:
             other, expected_time = reference[step]
             assert time == expected_time
-            for suffix in ('save', 'chkpt'):
-                a = fields(output/f'reference.{suffix}.{other:06d}')
-                b = fields(output/f'resumed.{suffix}.{frame:06d}')
-                differences[f'{suffix}.{frame}'] = [key for key in physical_differences(a, b)
-                                                    if record_name(key) not in clock]
+            a = fields(output/f'reference.save.{other:06d}')
+            b = fields(output/f'resumed.save.{frame:06d}')
+            differences[f'save.{frame}'] = [key for key in physical_differences(a, b)
+                                            if record_name(key) not in clock]
         result = dict(method=args.method, schedule=args.schedule, step_after_restart=args.step_after_restart,
                       time_after_restart=args.time_after_restart,
                       histories=histories, differences=differences)
@@ -131,16 +135,15 @@ def main():
         return
     if histories['fresh'] == histories['resumed']:
         for frame, _, _ in histories['fresh'][1:]:
-            for suffix in ('save', 'chkpt'):
-                a = fields(output / f'fresh.{suffix}.{frame:06d}')
-                b = fields(output / f'resumed.{suffix}.{frame:06d}')
-                differences[f'{suffix}.{frame}'] = physical_differences(a, b)
+            a = fields(output / f'fresh.save.{frame:06d}')
+            b = fields(output / f'resumed.save.{frame:06d}')
+            differences[f'save.{frame}'] = physical_differences(a, b)
     result = {'method': args.method, 'schedule': args.schedule, 'histories': histories, 'differences': differences}
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert histories['fresh'] == histories['resumed'], result
     assert len(histories['fresh']) > 1, 'No post-restart output compared'
     assert not any(differences.values()), result
-    print(f'PASS: {args.schedule} schedule and all subsequent save/checkpoint payloads exact')
+    print(f'PASS: {args.schedule} schedule and all subsequent frame payloads exact')
 
 
 if __name__ == '__main__':

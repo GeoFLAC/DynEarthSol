@@ -32,6 +32,12 @@ struct RemeshScratch {
     std::unique_ptr<double_vec> spr_p_ref_old;
     std::unique_ptr<int_vec> remesh_is_changed;
 
+    // The averaged fields the frame after this remesh writes (Output's held averages), carried
+    // to the new mesh as their live fields are; null if that frame holds none. avg_stress_n: the
+    // SPR-recovered nodal averaged stress, null when stress_n is.
+    AveragedFields *averages = nullptr;
+    std::unique_ptr<tensor_t> avg_stress_n;
+
     // Keep the old field through NN interpolation when the overlap pass supplies plastic strain.
     bool conservative_plstrain_remap = false;
     std::unique_ptr<double_vec> old_plstrain;

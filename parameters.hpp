@@ -138,21 +138,32 @@ using EMI_vec = std::vector<ElemMarkerInfo>;
 //
 // Structures for input parameters
 //
+// The groups of fields that sim.derived_fields selects, as bits of Sim::derived_fields.
+enum DerivedField : unsigned {
+    derived_initial_position = 1,
+    derived_invariants = 2,
+    derived_tensor_components = 4,
+    derived_principal_stress = 8,
+    derived_heat_flux = 16
+};
+
 struct Sim {
     double max_time_in_yr;
     double output_time_interval_in_yr;
     int max_steps;
     int output_step_interval;
-    int checkpoint_frame_interval;
     int restarting_from_frame;
     int hdf5_compression_level;
     int info_display_step_interval;
     bool has_runtime_info_display;
     bool is_outputting_averaged_fields;
+    bool is_waiting_for_full_window;
     bool is_restarting;
-    bool has_initial_checkpoint;
     bool has_output_during_remeshing;
     bool has_marker_output;
+    bool has_separate_marker_file;
+    bool has_derived_fields;
+    unsigned derived_fields;   // DerivedField bits of sim.derived_fields; 0 with the switch off
     int earthquake_output_step_interval;
     bool seismic_moment_calculate_output;
     double earthquake_start_factor;
@@ -721,6 +732,15 @@ struct Param {
     Debug debug;
 };
 
+// The averaged fields of one step, as a frame writes them (Output), which a remesh carries to
+// its new mesh.
+struct AveragedFields {
+    array_t velocity;
+    tensor_t strain_rate;
+    tensor_t stress;
+    double_vec plastic_strain_rate;
+};
+
 //
 // The column of a restored side wall (remeshing_option 13): detect_side_profile records it, and
 // restore_side_fields and the side-wall marker replenishment re-impose it on the material that
@@ -928,6 +948,14 @@ struct WellPieces {
     double_vec length;
 };
 
+// Where in its step the state of a checkpoint frame is. Only sim.has_output_during_remeshing
+// writes the remesh stages.
+enum CheckpointStage {
+    checkpoint_regular = 0,
+    checkpoint_before_remesh = 1,
+    checkpoint_after_remesh = 2
+};
+
 struct Variables {
 #ifdef USEMPI
     MpiSimulation *mpi = nullptr; // owned by main; null in ordinary serial builds
@@ -937,6 +965,7 @@ struct Variables {
     double last_remesh_time; // Deborah-number timescale for the remesh stress blend
     double dt;
     double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
+    double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;
@@ -946,6 +975,7 @@ struct Variables {
     int output_start_step;
     int output_next_regular_frame;
     bool output_schedule_restored;
+    CheckpointStage checkpoint_stage;  // of the frame a restart read
     int steps;
     int nremesh;        // this run's remeshes, which the time summary and the manifest count
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's

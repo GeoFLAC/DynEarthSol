@@ -142,12 +142,14 @@ void compute_spr_blend_weight(const Param& param, const Variables& var, RemeshSc
 void center_stress_to_ref(const Param& param, const Variables& var,
                           const SurfaceTopo& topo, RemeshScratch& rs);
 
+// stressyy, stressyy_n: the out-of-plane stress in plane strain, else null.
 void spr_elem_to_node(const Param& param, const Variables& var,
+                      const tensor_t& stress, const double_vec* stressyy,
                       tensor_t* stress_n, double_vec* stressyy_n);
 
 void restore_stress_from_ref(const Param& param, const Variables& var,
                              const SurfaceTopo& topo, const RemeshScratch& rs,
-                             tensor_t* stress, double_vec* stressyy);
+                             tensor_t* stress, double_vec* stressyy, bool averaged = false);
 
 double_vec dt_controls(const Param& param);
 

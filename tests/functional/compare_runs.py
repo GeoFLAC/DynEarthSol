@@ -24,7 +24,7 @@ def main():
     parser.add_argument('--model', default='terzaghi')
     parser.add_argument('--report', type=Path, required=True)
     args = parser.parse_args()
-    pattern = re.compile(re.escape(args.model) + r'\.(save|chkpt)\.\d{6}(?:\.vtkhdf)?$')
+    pattern = re.compile(re.escape(args.model) + r'\.save\.\d{6}(?:\.vtkhdf)?$')
 
     def filenames(directory):
         return {p.name for p in directory.iterdir() if pattern.fullmatch(p.name)}

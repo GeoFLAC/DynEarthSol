@@ -48,8 +48,7 @@ def config(h):
     cfg = read_config(ROOT / 'benchmarks/poromechanics/1d-consolidation-des3d_traction.cfg')
     steps = int(round(END/DT))
     cfg['sim'].update(modelname='theis', max_steps=str(steps), output_step_interval=str(steps//8),
-                      max_time_in_yr=repr(2*END/YEAR2SEC), output_time_interval_in_yr='1e9',
-                      checkpoint_frame_interval='4')
+                      max_time_in_yr=repr(2*END/YEAR2SEC), output_time_interval_in_yr='1e9')
     cfg['mesh'] = dict(meshing_option='1', meshing_elem_shape='1', xlength=repr(L), ylength=repr(L),
                        zlength=repr(B), resolution=repr(h), remeshing_option='0')
     cfg['control'].update(gravity='0', has_PT='false', is_quasi_static='true', inertial_scaling='1e6',

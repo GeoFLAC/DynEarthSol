@@ -49,7 +49,7 @@ POINTS = [(2.3, -1.7), (5.1, -3.3), (7.7, -0.9)]
 def config(name, steps, point_type, restart_from=None, interval=1, remesh_output=None):
     cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname=name, max_steps=str(steps), max_time_in_yr='1', output_step_interval='1',
-                      output_time_interval_in_yr='1e9', checkpoint_frame_interval='1', has_initial_checkpoint='yes',
+                      output_time_interval_in_yr='1e9',
                       has_output_during_remeshing='yes')
     if restart_from:
         cfg['sim'].update(is_restarting='yes', restarting_from_modelname=restart_from[0],
