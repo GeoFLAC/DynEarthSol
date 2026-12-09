@@ -43,7 +43,6 @@ def main():
         if not poly.is_absolute():
             cfg['mesh']['poly_filename'] = str((source.resolve().parent / poly).resolve())
     cfg['sim'].update(modelname='fresh', max_steps=str(args.steps), output_step_interval='1',
-                      checkpoint_frame_interval='1', has_initial_checkpoint='yes',
                       has_output_during_remeshing='no',
                       is_restarting='no')
     for phase in ('fresh', 'restart'):
@@ -53,9 +52,8 @@ def main():
                               restarting_from_frame=str(args.restart_frame))
         run_des(executable, output, phase, cfg, args.timeout, threads=None)
         if phase == 'fresh':
-            initial = fields(output / 'fresh.chkpt.000000')
-            assert struct.unpack('i', initial['initial equilibrium done'])[0] == 1
             saved = fields(output / 'fresh.save.000000')
+            assert struct.unpack('i', saved['initial equilibrium done'])[0] == 1
             velocity = struct.unpack('d' * (len(saved['velocity']) // 8), saved['velocity'])
             if all(value == 0 for value in velocity):
                 rates = struct.unpack('d' * (len(saved['strain-rate']) // 8), saved['strain-rate'])
@@ -66,11 +64,10 @@ def main():
     b = fields(output / f'resumed.save.{args.restart_frame:06d}')
     differences = {'restored_velocity': [] if a['velocity'] == b['velocity'] else ['velocity']}
     for frame in range(args.restart_frame + 1, args.steps + 1):
-        for suffix in ('save', 'chkpt'):
-            a = fields(output / f'fresh.{suffix}.{frame:06d}')
-            b = fields(output / f'resumed.{suffix}.{frame:06d}')
-            assert a.keys() == b.keys()
-            differences[f'{suffix}.{frame}'] = physical_differences(a, b)
+        a = fields(output / f'fresh.save.{frame:06d}')
+        b = fields(output / f'resumed.save.{frame:06d}')
+        assert a.keys() == b.keys()
+        differences[f'save.{frame}'] = physical_differences(a, b)
     (output / 'comparison.json').write_text(json.dumps(differences, indent=2) + '\n')
     assert not any(differences.values()), differences
     if args.require_stationary:

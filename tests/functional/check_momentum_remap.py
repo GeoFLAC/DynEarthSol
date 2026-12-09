@@ -139,7 +139,7 @@ def check_case(exe, folder, dim, nmat, case, thermal_expansion=False, conservati
     if side:
         checkpoint_fields['side_prof_elem_mattype.x1'] = nmat-1
     if checkpoint_fields:
-        edit_checkpoint(folder/'seed.chkpt.000000', replace=checkpoint_fields)
+        edit_checkpoint(folder/'seed.save.000000', replace=checkpoint_fields)
     cfg['mesh']['conservative_material_remap'] = str(nmat > 1).lower()
     if conservative_temperature:
         cfg['mesh']['conservative_temperature_remap'] = 'true'

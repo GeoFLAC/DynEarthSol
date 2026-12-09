@@ -19,7 +19,7 @@ import fluid_content as water
 
 
 from des_case import biot_materials, digest, initial_porosity, mean_stress_modulus, read_config, write_json
-from des_test_utils import checkpoint_file, simplex_volumes
+from des_test_utils import simplex_volumes
 
 def analyze(config, until=None):
     config = config.resolve()
@@ -53,16 +53,8 @@ def analyze(config, until=None):
     volume = simplex_volumes(x, conn)
     previous = model.read_field(rows[0]['frame'], 'pore pressure')
     if lag:
-        # A restart's initial save may have no corresponding new checkpoint.
-        prefix, frame = Path(model.modelname), rows[0]['frame']
-        if checkpoint_file(f'{prefix}.chkpt.{frame:06d}') is not None:
-            source = model
-        else:
-            assert cfg.getboolean('sim', 'is_restarting', fallback=False)
-            prefix = config.parent/cfg['sim']['restarting_from_modelname']
-            frame = cfg.getint('sim', 'restarting_from_frame')
-            source = Dynearthsol(str(prefix))
-        previous = previous+water.checkpoint_field(source, frame, 'pending pore pressure increment')
+        previous = previous+water.checkpoint_field(model, rows[0]['frame'],
+                                                   'pending pore pressure increment')
     cumulative, initial, error, scale, residual = 0., None, 0., 0., 0.
     history = []
     for i, row in enumerate(rows):

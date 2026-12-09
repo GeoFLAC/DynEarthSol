@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 '''Recreate <modelname>.info from DynEarthSol .save.NNNNNN.vtkhdf frame files.
 
-Dynearthsol.py and restart fall back to the frame files when .info is missing,
-so this script is only needed to materialize the file again (e.g. for tools
+A restart reads none of .info, and Dynearthsol.py reads only its frame column,
+taking every other value from the frames, and lists the frames on disk without
+it. So this script is only needed to materialize the file again (e.g. for tools
 that parse .info themselves). It rebuilds it from the per-frame metadata that
-output.cxx writes as FieldData in every frame. Dynearthsol.py does not read the
-dt/walltime/nseg columns.
+output.cxx writes as FieldData in every frame, so it lists the frames on disk:
+a frame deleted from a run is not listed, nor is its row.
 
 Usage: python utils/recreate_info.py <modelname> [-f]
        <modelname> may include a directory prefix, no extension.

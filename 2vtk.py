@@ -21,8 +21,12 @@ frames (and may be restarted itself).
     2vtk.py -g -copy model      the whole series, the parents' frames written
                                 under this model's name instead of linked
 
-.vtkhdf frames: ParaView reads them as they are. Instead of writing .vtu
-files, -u or -hdf adds the calculated fields.
+.vtkhdf frames: ParaView reads them as they are. With sim.has_derived_fields,
+DES writes the calculated fields that sim.derived_fields lists into them. For
+frames without them, -u or -hdf adds the calculated fields instead of writing
+.vtu files. The fields DES wrote are used as they are: a .vtu takes them from
+the frame, and -u and -hdf leave them. With -o, a field that this script also
+calculates is calculated again and overwrites the frame's.
     2vtk.py -u model            into the frames themselves, listed in
                                 model.save.vtkhdf.series for ParaView
     2vtk.py -hdf model          into copies, model.NNNNNN.vtkhdf, listed in
@@ -30,6 +34,10 @@ files, -u or -hdf adds the calculated fields.
     2vtk.py -u -g model         a restarted model's whole series, the parents'
     2vtk.py -hdf -g model       frames linked under this model's name
                                 (-hdf -g -copy: copies under it instead)
+A run with sim.has_separate_marker_file keeps each frame's markers in
+model.marker.NNNNNN.vtkhdf. -u and -hdf leave these files as they are and
+list them in model.marker.vtkhdf.series; -u -g also links the parents'
+marker files under this model's name.
 
 Des-binary frames (model.save.NNNNNN, without an extension): 2vtk-legacy.py
 converts them; 2vtk-legacy.py -h lists its options.
@@ -44,6 +52,12 @@ options:
                 under this model's name
     -hdf        write each .vtkhdf frame with calculated fields as a copy
     -m          save marker data
+    -o          overwrite a field that DES wrote into the frame (sim.derived_fields)
+                with this script's own calculation of the same name (default:
+                use the frame's). A field is known by its name only, so -o also
+                refreshes one that an earlier -u or -hdf pass wrote. The initial
+                position and the tensor components, which are columns of frame
+                arrays, are never replaced.
     -p          save principal components (s1 and s3) of deviatoric stress
     -t          save all tensor components (default: only 1st/2nd invariants)
     -u          update the .vtkhdf frames in place with calculated fields,
@@ -74,7 +88,7 @@ Where each frame goes, W being the work directory (the current one with -c):
 With -u -g, this model's own frames are linked into W as well when W is not
 their directory, and a real frame already at a link's name is kept. A parent
 with no frame on disk before the restart frame, as when only the restart
-frame's .save and .chkpt files were copied for the restart, ends the series
+frame's .save file was copied for the restart, ends the series
 there, with a warning. Caution: a -u -g link has a .save name, and a DES run
 writing that frame in W (a fresh run of this model there) truncates the
 linked frame through it.
@@ -92,7 +106,7 @@ import h5py
 from scipy import spatial
 from numpy.linalg  import eigh
 from fractions import Fraction
-from Dynearthsol import Dynearthsol
+from Dynearthsol import Dynearthsol, marker_filename
 
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.
@@ -123,6 +137,9 @@ update_vtkhdf = False
 # Write updated copies as modelname.NNNNNN.vtkhdf instead (-hdf)?
 hdf_copies = False
 
+# Overwrite a derived field that DES wrote with this script's calculation (-o)?
+overwrite_frame_fields = False
+
 # Link a parent run's output under this model's name (-copy: write it under this name)?
 link_parent_frames = True
 
@@ -134,7 +151,8 @@ mutiprocessing_threads = 4
 
 # Options the workers read, passed to them: spawned workers (the macOS default) skip __main__.
 WORKER_OPTIONS = ('output_in_binary', 'hdf_copies', 'output_tensor_components',
-                  'output_principle_stress', 'output_markers', 'output_melting')
+                  'output_principle_stress', 'output_markers', 'output_melting',
+                  'overwrite_frame_fields')
 
 ########################
 # Is numpy version < 1.8?
@@ -172,6 +190,14 @@ if npmajor < 1 or (npmajor == 1 and npminor < 8):
     eigh_vectorized = False
 
 
+def averaged_name(des, frame, name):
+    '''"<name> averaged" where the frame holds it with rows, else name. Frames of earlier builds
+    hold empty ones after a restart that had opened no averaging window yet.'''
+    with h5py.File(des.get_fn(frame), 'r') as f:
+        averaged = name + ' averaged'
+        return averaged if averaged in f and f[averaged].shape[0] > 0 else name
+
+
 def calculate_derived_data(des, frame):
     point_data = {}
     cell_data = {}
@@ -186,29 +212,11 @@ def calculate_derived_data(des, frame):
     disp[:,0:des.ndims] = coord - coord0
     point_data['total displacement'] = (disp, 3)
     
-    # horizon
-    horizon = np.zeros((nnode), dtype=coord.dtype)
-    horizon[:] = coord0[:,-1]
-    point_data['horizon'] = (horizon, 1)
-
-    # initial (coord0) horizontal position: location_x, plus location_y in 3D
-    map0 = np.zeros((nnode), dtype=coord.dtype)
-    map0[:] = coord0[:,0]
-    point_data['location_x'] = (map0, 1)
-    if des.ndims == 3:
-        map1 = np.zeros((nnode), dtype=coord.dtype)
-        map1[:] = coord0[:,1]
-        point_data['location_y'] = (map1, 1)
-    
     # Element-based
-    # Strain Rate
-    strain_rate = des.read_field(frame, 'strain-rate')
+    # Strain Rate: the averaged one, as for the stress below
+    strain_rate = des.read_field(frame, averaged_name(des, frame, 'strain-rate'))
     srII = second_invariant(strain_rate)
     cell_data['strain-rate II log10'] = (np.log10(srII+1e-45), 1)
-    
-    if output_tensor_components:
-        for d in range(des.nstr):
-            cell_data['strain-rate ' + des.component_names[d]] = (strain_rate[:,d], 1)
 
     # Strain
     strain = des.read_field(frame, 'strain')
@@ -216,26 +224,13 @@ def calculate_derived_data(des, frame):
     sII = second_invariant(strain)
     cell_data['strain I'] = (sI, 1)
     cell_data['strain II'] = (sII, 1)
-    
-    if output_tensor_components:
-        for d in range(des.nstr):
-            cell_data['strain ' + des.component_names[d]] = (strain[:,d], 1)
 
     # Stress
-    try:
-        stress = des.read_field(frame, 'stress averaged')
-    except KeyError:
-        stress = des.read_field(frame, 'stress')
+    stress = des.read_field(frame, averaged_name(des, frame, 'stress'))
     tI = first_invariant(stress)
     tII = second_invariant(stress)
     cell_data['stress I'] = (tI, 1)
     cell_data['stress II'] = (tII, 1)
-    
-    if output_tensor_components:
-        for d in range(des.ndims):
-            cell_data['stress ' + des.component_names[d]] = (stress[:,d], 1)
-        for d in range(des.ndims, des.nstr):
-            cell_data['stress ' + des.component_names[d]] = (stress[:,d], 1)
 
     # Principal Stress
     if output_principle_stress:
@@ -277,6 +272,61 @@ def calculate_derived_data(des, frame):
         
     return point_data, cell_data
 
+def column_fields(des, frame):
+    '''The derived fields that are one column of a frame array, as DES writes them: the
+    initial position (horizon, location_x, location_y) and, with output_tensor_components,
+    each tensor component. {name: (source array, column)}. A strain-rate or stress component
+    is a column of the averaged tensor where the frame holds one (averaged_name()).'''
+    if frame != getattr(des, '_header_frame', None):
+        des.read_header(frame)
+    fields = {'horizon': ('coord0', des.ndims - 1), 'location_x': ('coord0', 0)}
+    if des.ndims == 3:
+        fields['location_y'] = ('coord0', 1)
+    if output_tensor_components:
+        for name in ('strain', 'strain-rate', 'stress'):
+            for d, c in enumerate(des.component_names):
+                fields[name + ' ' + c] = (averaged_name(des, frame, name), d)
+    return fields
+
+
+def frame_derived_fields(des, frame):
+    '''The derived fields that DES wrote into the frame (sim.derived_fields), as
+    (point_data, cell_data) of {name: (values, components)}.'''
+    point_names = ('horizon', 'location_x', 'location_y')
+    cell_names = ['strain I', 'strain II', 'strain-rate II log10', 'stress I', 'stress II',
+                  'effective viscosity', 's1', 's3', 'heat flux']
+    if frame != getattr(des, '_header_frame', None):
+        des.read_header(frame)
+    cell_names += [q + ' ' + c for q in ('strain', 'strain-rate', 'stress')
+                   for c in des.component_names]
+    found = ({}, {})
+    with h5py.File(des.get_fn(frame), 'r') as f:
+        for names, group, out in ((point_names, 'PointData', found[0]),
+                                  (cell_names, 'CellData', found[1])):
+            path = 'VTKHDF/grid/' + group
+            for name in names:
+                if path in f and name in f[path]:
+                    values = f[path][name][...]
+                    out[name] = (values, values.shape[1] if values.ndim > 1 else 1)
+    return found
+
+
+def derived_data(des, frame):
+    '''The calculated fields of a .vtu: this script's, and the ones DES wrote into the frame,
+    which win over this script's of the same name unless -o.'''
+    point_data, cell_data = calculate_derived_data(des, frame)
+    for data, held in zip((point_data, cell_data), frame_derived_fields(des, frame)):
+        for name, value in held.items():
+            if not (overwrite_frame_fields and name in data):
+                data[name] = value
+    # A column field the frame does not hold: the column itself.
+    for name, (src, column) in column_fields(des, frame).items():
+        data = point_data if src == 'coord0' else cell_data
+        if name not in data:
+            data[name] = (des.read_field(frame, src)[:, column], 1)
+    return point_data, cell_data
+
+
 def unlinked(filename):
     '''filename with any link there removed, so writing it replaces a parent's file.'''
     if os.path.islink(filename):
@@ -309,10 +359,7 @@ def process_single_frame(args):
         fvtu.write('  <PointData>\n')
 
         # averaged velocity is more stable and is preferred
-        try:
-            convert_field(des, frame, 'velocity averaged', fvtu)
-        except KeyError:
-            convert_field(des, frame, 'velocity', fvtu)
+        convert_field(des, frame, averaged_name(des, frame, 'velocity'), fvtu)
 
         convert_field(des, frame, 'force', fvtu)
         try:
@@ -322,9 +369,9 @@ def process_single_frame(args):
             # reports this once across all workers and selected frame ranges.
             pt_residual_missing = True
         
-        # Calculate derived data
-        point_data, cell_data = calculate_derived_data(des, frame)
-        
+        # Calculate derived data, with the fields DES wrote into the frame
+        point_data, cell_data = derived_data(des, frame)
+
         # Write Point Data
         for name, (data, comps) in point_data.items():
             vtk_dataarray(fvtu, data, name, comps)
@@ -381,7 +428,7 @@ def process_single_frame(args):
 
         convert_field(des, frame, 'mesh quality', fvtu)
         convert_field(des, frame, 'plastic strain', fvtu)
-        convert_field(des, frame, 'plastic strain-rate', fvtu)
+        convert_field(des, frame, averaged_name(des, frame, 'plastic strain-rate'), fvtu)
         try:
             convert_field(des, frame, 'radiogenic source', fvtu)
         except KeyError:
@@ -524,16 +571,35 @@ def process_vtkhdf_update(args):
                     del f[link_name]
                 f[link_name] = h5py.SoftLink(path)
 
-            # Calculate derived data
+            # Calculate derived data; a field DES wrote stays unless -o
             point_data, cell_data = calculate_derived_data(des, frame)
-            
+            held_point, held_cell = ({}, {}) if overwrite_frame_fields else \
+                frame_derived_fields(des, frame)
+
             # Write Point Data
             for name, (data, comps) in point_data.items():
-                write_dataset('/VTKHDF/grid/PointData/' + name, data, name)
-                
+                if name not in held_point:
+                    write_dataset('/VTKHDF/grid/PointData/' + name, data, name)
+
             # Write Cell Data
             for name, (data, comps) in cell_data.items():
-                write_dataset('/VTKHDF/grid/CellData/' + name, data, name)
+                if name not in held_cell:
+                    write_dataset('/VTKHDF/grid/CellData/' + name, data, name)
+
+            # A column field is a virtual dataset of its column, in the source's group, as DES
+            # writes it; one that the frame holds stays, also with -o.
+            for name, (src, column) in column_fields(des, frame).items():
+                grid = next('/VTKHDF/grid/' + g + '/' for g in ('PointData', 'CellData')
+                            if src in f['/VTKHDF/grid/' + g])
+                if name in f[grid]:
+                    continue
+                source = f[grid + src]
+                layout = h5py.VirtualLayout(shape=(source.shape[0],), dtype=source.dtype)
+                layout[:] = h5py.VirtualSource('.', grid + src, shape=source.shape)[:, column]
+                f.create_virtual_dataset(grid + name, layout)
+                if '/' + name in f:
+                    del f['/' + name]
+                f.create_virtual_dataset('/' + name, layout)
 
     except Exception as e:
         print(f"Error processing frame {frame}: {e}", file=sys.stderr)
@@ -666,10 +732,10 @@ def link_frames(batch, prefix, names):
                 link_file(target, name.format(prefix, suffix))
 
 
-def write_series_file(series, file_of, filename):
+def write_series_file(series, file_of, filename, optional=False):
     '''List the frames of the series whose file_of(des, i) exists in filename, the JSON file ParaView
     opens as one series: names relative to it, times each frame's time_yr (the .info time keeps
-    7 digits).'''
+    7 digits). optional: write no file when none of them exists.'''
     here = os.path.realpath(os.path.dirname(filename))
     files = []
     for des, i in series:
@@ -677,6 +743,8 @@ def write_series_file(series, file_of, filename):
         if os.path.exists(fn):
             files.append({'name': os.path.relpath(os.path.realpath(fn), here),
                           'time': des.read_field(des.frames[i], 'time_yr')[0]})
+    if optional and not files:
+        return
     with open(unlinked(filename), 'w') as f:
         json.dump({'file-series-version': '1.0', 'files': files}, f, indent=1)
     nrun = len({des.modelname for des, _ in series})
@@ -773,11 +841,18 @@ def main(modelname, start, end, delta):
                     continue
                 link_file(target, link)
                 nlinked += 1
+                marker, marker_link = d.marker_file(d.frames[i]), marker_filename(prefix, d.frames[i])
+                if marker and (os.path.islink(marker_link) or not os.path.exists(marker_link)):
+                    link_file(marker, marker_link)
             print(f'Linked {nlinked} frames as {prefix}.save.NNNNNN.vtkhdf.', file=sys.stderr)
         write_series_file(series, lambda d, i: d.get_fn(d.frames[i]), prefix + '.save.vtkhdf.series')
+        write_series_file(series, lambda d, i: d.marker_file(d.frames[i]) or '',
+                          prefix + '.marker.vtkhdf.series', optional=True)
     elif hdf_copies:
         write_series_file(series, lambda d, i: '{0}.{1:0=6}.vtkhdf'.format(own_prefix(d), d.frames[i]),
                           prefix + '.vtkhdf.series')
+        write_series_file(series, lambda d, i: d.marker_file(d.frames[i]) or '',
+                          prefix + '.marker.vtkhdf.series', optional=True)
     return
 
 
@@ -863,6 +938,7 @@ def convert_field(des, frame, name, fvtu):
 
         vtk_dataarray(fvtu, tmp, name, 3)
     else:
+        if name == 'plastic strain-rate averaged': name = 'plastic strain-rate'
         vtk_dataarray(fvtu, field, name)
     return
 
@@ -1114,6 +1190,8 @@ if __name__ == '__main__':
         update_vtkhdf = True
     if '-hdf' in sys.argv:
         hdf_copies = True
+    if '-o' in sys.argv:
+        overwrite_frame_fields = True
     if '-copy' in sys.argv:
         link_parent_frames = False
     if '-g' in sys.argv:

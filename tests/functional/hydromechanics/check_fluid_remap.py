@@ -123,18 +123,15 @@ def continuation(exe, folder, cfg, rows):
     for row in scan_frames(str(folder/'continued')):
         frame = row['frame']
         assert any(r['frame'] == frame and r['steps'] == row['steps'] and r['time'] == row['time'] for r in rows)
-        for suffix in ('save', 'chkpt'):
-            if frame == checkpoint and suffix == 'chkpt':
-                continue
-            a, b = (folder/f'{name}.{suffix}.{frame:06d}' for name in ('flow', 'continued'))
-            assert (checkpoint_file(a) is None) == (checkpoint_file(b) is None)
-            if checkpoint_file(a) is None:
-                continue
-            old, new = fields(a), fields(b)
-            assert old.keys() == new.keys()
-            different = physical_differences(old, new)
-            assert not different, (frame, suffix, different)
-            count += sum(not runtime_key(key) for key in old)
+        a, b = (folder/f'{name}.save.{frame:06d}' for name in ('flow', 'continued'))
+        assert (checkpoint_file(a) is None) == (checkpoint_file(b) is None)
+        if checkpoint_file(a) is None:
+            continue
+        old, new = fields(a), fields(b)
+        assert old.keys() == new.keys()
+        different = physical_differences(old, new)
+        assert not different, (frame, different)
+        count += sum(not runtime_key(key) for key in old)
     return count
 
 
@@ -226,7 +223,7 @@ def viscous_remap(exe, folder, dim, method):
     if method == 'pt':
         mat = material_properties(cfg)
         lag = mat['biot']**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
-        dp = checkpoint_array(folder/f'flow.chkpt.{current:06d}', 'pending pore pressure increment')
+        dp = checkpoint_array(folder/f'flow.save.{current:06d}', 'pending pore pressure increment')
         buffer = -lag*float(vol @ dp[cells].mean(axis=1))
         assert buffer > 0
     supplied = dt*rate
@@ -296,7 +293,7 @@ def effective_stress_remap(exe, folder, dim, method):
 
     edit_checkpoint(folder/'seed.save.000000', replace={'stress': set_normal_stress})
     if dim == 2:
-        edit_checkpoint(folder/'seed.chkpt.000000', replace={'stressyy': total})
+        edit_checkpoint(folder/'seed.save.000000', replace={'stressyy': total})
     model = resume_seed(exe, folder, cfg)
     _, before, after = first_step_remesh(scan_frames(model.modelname), dt)
     counts, errors = [], []
@@ -348,7 +345,7 @@ def viscous_bulk_stress_remap(exe, folder, dim, method):
     model = resume_seed(exe, folder, cfg)
     regular, before, after = first_step_remesh(scan_frames(model.modelname), dt)
     if pt:
-        dp = checkpoint_array(folder/f"flow.chkpt.{regular['frame']:06d}", 'pending pore pressure increment')
+        dp = checkpoint_array(folder/f"flow.save.{regular['frame']:06d}", 'pending pore pressure increment')
         np.testing.assert_allclose(dp, -p0, rtol=0, atol=1e-6)
     counts, errors = [], []
     for row in (before, after):
@@ -539,7 +536,7 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
 
     edit_checkpoint(folder/'seed.save.000000', replace={'velocity': velocity, 'stress': stress, 'strain': 0.})
     if dim == 2:
-        edit_checkpoint(folder/'seed.chkpt.000000', replace={'stressyy': -alpha*p0})
+        edit_checkpoint(folder/'seed.save.000000', replace={'stressyy': -alpha*p0})
     model = resume_seed(exe, folder, cfg)
     rows = scan_frames(model.modelname)
     first, before, after = [row['frame'] for row in rows if row['steps'] == 1 and row['time'] == dt]
@@ -555,7 +552,7 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
     old_p = bottom_pressure + pressure_gradient*(old_z+1-shift)
     np.testing.assert_allclose(model.read_field(before, 'pore pressure'), old_p, rtol=0, atol=1e-5)
     pending = 'pending pore pressure increment'
-    dp = checkpoint_array(folder/f'flow.chkpt.{first:06d}', pending)
+    dp = checkpoint_array(folder/f'flow.save.{first:06d}', pending)
     np.testing.assert_allclose(dp+old_p, p0, rtol=0, atol=1e-5)
     np.testing.assert_allclose(strain, 0, rtol=0, atol=1e-14)
     np.testing.assert_allclose(stress[:, :dim], -alpha*p0, rtol=0, atol=1e-5,
@@ -591,7 +588,7 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
     expected_next[free] -= residual[free]/((storage+lag)*lump[free])
     p_next = model.read_field(second, 'pore pressure')
     np.testing.assert_allclose(p_next, expected_next, rtol=0, atol=1e-5)
-    data = checkpoint_arrays(folder/f'flow.chkpt.{second:06d}', (pending, 'fluid balance'))
+    data = checkpoint_arrays(folder/f'flow.save.{second:06d}', (pending, 'fluid balance'))
     dp_next = data[pending]
     np.testing.assert_allclose(dp_next, expected-expected_next, rtol=0, atol=1e-5)
     balance = data['fluid balance']

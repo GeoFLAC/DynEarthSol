@@ -621,6 +621,24 @@ namespace {
 
             rs.spr_blend_weight = std::move(new_blend_w);
             rs.spr_p_ref_old = std::move(new_p_ref_old);
+
+            // The averaged fields, as the fields above; the plastic rate, as the plastic
+            // increment, is 0 outside the old mesh. The averaged strain rate keeps its copy
+            // there, as the stress does: the live strain rate comes again from the velocity,
+            // which no average can.
+            if (rs.averages) {
+                AveragedFields &a = *rs.averages;
+                tensor_t new_strain_rate(e), new_avg_stress(e);
+                double_vec new_plastic_rate(e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, a.strain_rate, new_strain_rate, e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, a.stress, new_avg_stress, e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, a.plastic_strain_rate, new_plastic_rate, e);
+                boundary_field(is_changed, idx_changed, empty_vec, 0.0, new_plastic_rate, e);
+                #pragma acc wait
+                a.strain_rate = std::move(new_strain_rate);
+                a.stress = std::move(new_avg_stress);
+                a.plastic_strain_rate.swap(new_plastic_rate);
+            }
         }
 
     }

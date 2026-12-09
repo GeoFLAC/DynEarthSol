@@ -1,14 +1,18 @@
 #!/usr/bin/env python
 '''Check that the current tools and DES still use the output of an earlier build.
 
-usage: python tests/backward-compat/check_backward_compat.py OLD_DIR EXE [-w WORK]
+usage: python tests/backward-compat/check_backward_compat.py OLD_DIR EXE [-w WORK] [-y]
 
 OLD_DIR holds the output of compat-2d.cfg (model "compat") from an earlier build, in
 either format; EXE is the current dynearthsol2d. The check
   1. converts every frame to .vtu and .vtp: des-binary frames with 2vtk-legacy.py,
      .vtkhdf frames with 2vtk.py, which reads them through Dynearthsol.py;
-  2. converts the last checkpoint with utils/convert_checkpoint.py;
-  3. restarts EXE from it for one more frame, whose fields must be finite;
+  2. converts the last checkpoint with utils/convert_checkpoint.py: the last .chkpt
+     file, or for a build without them the last frame that holds the checkpoint,
+     with its marker file if the build wrote the markers apart;
+  3. restarts EXE from it for one more frame, whose datasets must be finite; the run's first
+     frame, which repeats the checkpoint's step, must hold the checkpoint's strain rate,
+     viscosity, stress, plastic strain and plastic strain rate (with -y, a non-zero one);
   4. converts that frame with 2vtk.py.
 It stops at the first step that fails. WORK (default: a new temporary directory)
 receives the converted files and the restarted run.
@@ -29,6 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 MODEL = 'compat'
 CFG = os.path.join(HERE, 'compat-2d.cfg')
 TIMEOUT = 900       # seconds per command; the case runs in seconds
+REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
 
 
 def fail(msg):
@@ -43,16 +48,32 @@ def run(cmd, cwd, what):
     return r.stdout
 
 
-def frames(old, kind):
+def frames(old, kind, required=True):
     '''The frame numbers of OLD_DIR's save or chkpt files, and whether they are .vtkhdf.'''
     pat = re.compile(r'%s\.%s\.(\d{6})(\.vtkhdf)?$' % (MODEL, kind))
     found = [pat.match(os.path.basename(f)) for f in glob.glob(os.path.join(old, '%s.%s.*' % (MODEL, kind)))]
     found = [m for m in found if m]
     if not found:
+        if not required:
+            return [], False
         fail('no %s.%s.* files in %s' % (MODEL, kind, old))
     if len({bool(m.group(2)) for m in found}) != 1:
         fail('%s holds both des-binary and .vtkhdf %s files' % (old, kind))
     return sorted(int(m.group(1)) for m in found), bool(found[0].group(2))
+
+
+def last_checkpoint(old, saves, is_vtkhdf):
+    '''The frame of the last checkpoint: of the last .chkpt file, or, where the build wrote
+    the checkpoint into the frames, of the last frame that holds "segment".'''
+    chkpts, _ = frames(old, 'chkpt', required=False)
+    if chkpts:
+        return chkpts[-1]
+    if is_vtkhdf:
+        for f in reversed(saves):
+            with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, f)), 'r') as h:
+                if 'segment' in h:
+                    return f
+    fail('%s holds no checkpoint' % old)
 
 
 def convert(tool, model, outdir, numbers):
@@ -68,13 +89,39 @@ def convert(tool, model, outdir, numbers):
                 fail('%s wrote no %s' % (tool, out))
 
 
-def info_steps(path, frame):
-    '''The step of FRAME in a .info file (columns as Output::write_info() in output.cxx).'''
-    for line in open(path):
-        cols = line.split()
-        if int(cols[0]) == frame:
-            return int(cols[1])
-    fail('frame %d is not in %s' % (frame, path))
+def check_first_frame(old, work, last, is_vtkhdf, yielding):
+    '''The restarted run's first frame repeats the checkpoint's step from the values the restart
+    read, which frame last + 1 does not show. It must hold the checkpoint's strain rate,
+    viscosity, stress and plastic strain, and its plastic strain rate: the frame's own, where the
+    frame holds the checkpoint; for a pair, the window's rate of an averaged frame and the
+    increment over the step's dt otherwise. With YIELDING, that rate must be non-zero somewhere,
+    or this check covers nothing. Returns a note.'''
+    converted = os.path.join(work, 'restart', '%s.save.%06d.vtkhdf' % (MODEL, last))
+    first = os.path.join(work, 'run', 'rst.save.%06d.vtkhdf' % last)
+    if not os.path.isfile(first):
+        fail('the restart wrote no %s' % first)
+    pair = True
+    if is_vtkhdf:
+        with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
+            pair = int(h.attrs['revision']) != REVISION
+    with h5py.File(converted, 'r') as c, h5py.File(first, 'r') as r:
+        for name in ('strain-rate', 'viscosity', 'stress', 'plastic strain'):
+            if not np.array_equal(c[name][()].reshape(-1), r[name][()].reshape(-1)):
+                fail('%s: %s differs from the checkpoint\'s' % (first, name))
+        rate = c['plastic strain-rate'][()]
+        if yielding and not np.any(rate):
+            fail('frame %d of %s holds no plastic strain rate, and -y asks for one' % (last, old))
+        averaged = 'stress averaged' in c
+        if pair and not averaged:
+            rate = rate / c['dt'][0]
+        # An averaged pair's rate went through * dt in the converter and / dt in DES: a few
+        # roundings, far below 1e-12.
+        if not np.allclose(r['plastic strain-rate'][()], rate, rtol=1e-12, atol=0):
+            fail('%s: plastic strain-rate is not the checkpoint\'s %s' % (
+                first, 'rate' if averaged or not pair else 'increment over its dt'))
+    return ('the first restarted frame holds the checkpoint\'s fields and its plastic strain rate '
+            '(%s, max %.3e)' % ('a frame' if not pair else 'an averaged pair' if averaged else 'a pair',
+                               np.abs(rate).max()))
 
 
 def main():
@@ -82,6 +129,8 @@ def main():
     p.add_argument('old', help='directory with the earlier build\'s output of compat-2d.cfg')
     p.add_argument('exe', help='the current dynearthsol2d')
     p.add_argument('-w', dest='work', help='work directory (default: a new temporary one)')
+    p.add_argument('-y', dest='yielding', action='store_true',
+                   help='the checkpoint\'s step yields: its plastic strain rate must be non-zero')
     args = p.parse_args()
     old = os.path.abspath(args.old)
     exe = os.path.abspath(args.exe)
@@ -96,17 +145,25 @@ def main():
     print('1. %s converted %d %s frames' % (tool, len(saves), '.vtkhdf' if is_vtkhdf else 'des-binary'))
 
     # 2. the last checkpoint converts
-    chkpts, _ = frames(old, 'chkpt')
-    last = chkpts[-1]
+    last = last_checkpoint(old, saves, is_vtkhdf)
     msg = run([sys.executable, os.path.join(ROOT, 'utils', 'convert_checkpoint.py'),
                os.path.join(old, MODEL), str(last), '-o', os.path.join(work, 'restart')],
               work, 'convert_checkpoint.py')
+    marker = '%s.marker.%06d.vtkhdf' % (MODEL, last)
+    if (os.path.isfile(os.path.join(old, marker))
+            and not os.path.isfile(os.path.join(work, 'restart', marker))):
+        fail('convert_checkpoint.py did not copy %s' % marker)
     print('2. ' + msg.splitlines()[0])
 
     # 3. the current DES restarts from it and writes one more finite frame
-    step = info_steps(os.path.join(old, MODEL + '.info'), last)
+    # The step as the restart takes it, from the converted frame. The restart averages as its run
+    # did: an averaged run writes frames only on quality-check steps, which step + 100 may miss.
+    with h5py.File(os.path.join(work, 'restart', '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
+        step = int(h['steps'][0])
+        averaged = 'stress averaged' in h
     keys = ('[sim]\nis_restarting = yes\nrestarting_from_modelname = %s\nrestarting_from_frame = %d\n'
-            % (os.path.join(work, 'restart', MODEL), last))
+            'is_outputting_averaged_fields = %s\n'
+            % (os.path.join(work, 'restart', MODEL), last, 'yes' if averaged else 'no'))
     cfg = open(CFG).read()
     cfg = re.sub(r'^max_steps = .*$', 'max_steps = %d' % (step + 100), cfg, flags=re.M)
     cfg = re.sub(r'^modelname = .*$', 'modelname = rst', cfg, flags=re.M)
@@ -121,16 +178,24 @@ def main():
         fail('the restart wrote no %s' % new)
     if os.path.isfile(os.path.join(work, 'run', 'rst.save.000000.vtkhdf')):
         fail('the run wrote frame 0: it started from step 0, not from the checkpoint')
+    # Every dataset but reference_frame_time, which is infinite without a time interval.
     with h5py.File(new, 'r') as h:
         new_step = int(h['steps'][0])
-        bad = [k for k in h.keys() if isinstance(h.get(k), h5py.Dataset)
-               and h[k].dtype.kind == 'f' and not np.all(np.isfinite(h[k][()]))]
+        bad = []
+        def check(name, obj):
+            if (isinstance(obj, h5py.Dataset) and obj.dtype.kind == 'f'
+                    and name.split('/')[-1] != 'reference_frame_time'
+                    and not np.all(np.isfinite(obj[()]))):
+                bad.append(name)
+        for group in ('VTKHDF', 'Checkpoint'):
+            h[group].visititems(check)
     if new_step != step + 100:
         fail('%s is step %d, not %d' % (new, new_step, step + 100))
     if bad:
         fail('%s has non-finite values in %s' % (new, ', '.join(bad)))
     print('3. %s restarted from frame %d (step %d) and wrote frame %d, all fields finite'
           % (os.path.basename(exe), last, step, last + 1))
+    print('   ' + check_first_frame(old, work, last, is_vtkhdf, args.yielding))
 
     # 4. the current 2vtk.py converts the restarted run's new frame
     convert('2vtk.py', os.path.join(work, 'run', 'rst'), os.path.join(work, 'vtk-rst'), [last + 1])

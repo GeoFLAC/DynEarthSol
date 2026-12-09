@@ -41,8 +41,7 @@ from des_case import digest, material_options, provenance, read_config, run_des,
 def config(h, steps):
     cfg = read_config(ROOT / 'benchmarks/poromechanics/1d-consolidation-des3d_traction.cfg')
     cfg['sim'].update(modelname='rudnicki', max_steps=str(steps), output_step_interval=str(max(1, steps//12)),
-                      output_time_interval_in_yr='1e9', max_time_in_yr=repr(2*DURATION/YEAR2SEC),
-                      checkpoint_frame_interval='6')
+                      output_time_interval_in_yr='1e9', max_time_in_yr=repr(2*DURATION/YEAR2SEC))
     zone = f'[0, {ZONE/L!r}]'
     cfg['mesh'] = dict(meshing_option='2', xlength=repr(L), ylength=repr(L), zlength=repr(L), resolution=repr(h),
                        refined_zonex=zone, refined_zoney=zone, refined_zonez=zone,

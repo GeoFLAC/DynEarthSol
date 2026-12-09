@@ -68,7 +68,7 @@ def check(exe, out, dim):
     cfg['sim']['max_steps'] = '2'
     log = run_des(exe, out, 'remeshed', cfg).stdout
     assert log.count('New mesh (MMG):') == 2
-    frame = max(int(p.name.split('.')[2]) for p in out.glob('remeshed.chkpt.*.vtkhdf'))
+    frame = max(int(p.name.split('.')[2]) for p in out.glob('remeshed.save.*.vtkhdf'))
     last = next(r for r in scan_frames(str(out/'remeshed')) if r['frame'] == frame)
     assert last['steps'] == 2
 
