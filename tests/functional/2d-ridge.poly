@@ -1,0 +1,24 @@
+# 2d-ep-irregular.cfg's 100 km x 10 km box with a 1 km ridge on top, from x = 40 to 60 km.
+# Points: x z
+7 2 0 0
+0 0 -10e3
+1 100e3 -10e3
+2 100e3 0
+3 60e3 0
+4 50e3 1e3
+5 40e3 0
+6 0 0
+# Segments: bcflag 1 = x0, 2 = x1, 16 = z0, 32 = z1
+7 1
+0 0 1 16
+1 1 2 2
+2 2 3 32
+3 3 4 32
+4 4 5 32
+5 5 6 32
+6 6 0 1
+# Holes
+0
+# Regions: x z mattype max_area (m^2; elements of about 1 km side, as resolution = 1e3)
+1
+0 50e3 -5e3 0 5e5

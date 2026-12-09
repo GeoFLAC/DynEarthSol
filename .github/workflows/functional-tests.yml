@@ -116,6 +116,19 @@ jobs:
         --set 'mat.visc_coefficient=[6e-20]' --set 'mat.visc_activation_energy=[0]'
         --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
 
+    # The ridge's diffusion moves the top at about 1e-7 m/s, 37-72 times the side walls' 1e-9
+    # after the halving in compute_dt, so compute_dt takes the surface speed. A restart from a
+    # frame at a quality check runs that remesh's compute_dt before a surface step: the frame
+    # after the remesh fails if the checkpoint lacks the surface speed.
+    - name: test 2d restart from every frame, with remesh frames and a ridge that diffuses
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/restart-every-frame-ridge" --jobs 4 --restarts-only
+        --set sim.has_output_during_remeshing=yes --set sim.max_steps=4000
+        --set sim.output_step_interval=1000 --set mesh.meshing_option=90
+        --set mesh.poly_filename=2d-ridge.poly --set mesh.quality_check_step_interval=1000
+        --set mesh.min_quality=0.99 --set control.surface_diffusivity=1e-3
+
     - name: test 2d frame layout, the virtual columns in DES and 2vtk.py and the array groups
       run: >-
         OMP_NUM_THREADS=1 python3 frame_layout.py ../../dynearthsol2d 2d-ep-irregular.cfg

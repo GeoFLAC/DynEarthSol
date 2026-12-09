@@ -19,6 +19,7 @@ the MMG remesher reads:
                        in such a checkpoint;
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
+A checkpoint without max_surf_vel gets it as zero.
 A pair whose frame does not hold its step and mesh sizes (steps, nnode, nelem,
 nseg), as from a build that did not write them into the frames, gets them from
 the frame's row in MODEL.info: DES takes them from the frame.
@@ -202,6 +203,17 @@ def add_plastic_strain_increment(path):
     return ', added %s' % ' and '.join(added) if added else ''
 
 
+def add_surface_speed(path):
+    '''Add the top's largest surface-process speed, which compute_dt reads, to a frame that
+    lacks it, as zero: the value with which the build that wrote the frame restarted. Returns
+    a note.'''
+    with h5py.File(path, 'r+') as f:
+        if 'max_surf_vel' in f:
+            return ''
+        f.create_dataset('max_surf_vel', data=np.zeros_like(f['dt'][()]))
+    return ', added max_surf_vel'
+
+
 def add_frame_sizes(path, source, model, frame):
     """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
     PATH, converted from SOURCE, if it holds none of them; say which."""
@@ -373,7 +385,7 @@ def build_frame(kind, src, out, model, frame):
     is_pair = kind != 'checkpoint frame'
     sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
              if is_pair else '')
-    return add_element_sizes(out) + sizes
+    return add_element_sizes(out) + sizes + add_surface_speed(out)
 
 
 if __name__ == '__main__':

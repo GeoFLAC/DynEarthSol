@@ -650,6 +650,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             for (int i = 0; i < var.surfinfo.ntop; ++i)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
+        bin.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
     }

@@ -773,6 +773,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
             dh_n[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
         bin.write_point_array(dh_n, "surface dh");
     }
+    // compute_dt reads it, and a restart can call compute_dt (a resumed remesh, changed dt
+    // controls) before surface_processes sets it again.
+    bin.write_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
 
     // Restored side-wall columns (remeshing_option 13, SideProfile): side_prof_sizes = {nnode,
     // nelem, 2D node-support size / 3D facet count}, NSIDEWALL each, then the per-wall arrays.
