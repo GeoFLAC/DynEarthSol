@@ -32,7 +32,7 @@ overwrite defect. The default `mode=B0` exercises the optional undamped output.
 Both modes now require the current source tree for the added PT tests. The fixture
 also checks affine constraint fixed points, projector symmetry/idempotence/rank,
 oblique horizontal normals and imposed edge motion; pressure-only responses for
-elastic/Maxwell/viscous/EP/EVP at Biot coefficients 0, 0.6 and 1; plane-strain yy;
+elastic/Maxwell/EP/EVP at Biot coefficients 0, 0.6 and 1; plane-strain yy;
 repeated shear and yielded plastic trials; and frozen initial RSF properties.
 It does not qualify full-solve convergence, remeshing or physical RSF aging.
 `rotate_stress` is checked against dt·(Ω·σ − σ·Ω) under a rigid spin, for
@@ -68,7 +68,7 @@ exit code alone cannot rule out falsely reported convergence on a backend.
 
 The material fixture also calls the actual PT solver with iteration caps 1 and 3,
 zero stopping tolerance, nonzero shear velocity and a pending pressure increment.
-For elastic/Maxwell/viscous/EP/EVP it requires a positive residual and iteration-limit
+For elastic/Maxwell/EP/EVP it requires a positive residual and iteration-limit
 failure, then checks exact restoration of stress, strain, all seven captured scalar
 histories and velocity. Pressure inputs, physical time/dt and array identities must
 remain unchanged. The three-iteration case exercises numerical updates before

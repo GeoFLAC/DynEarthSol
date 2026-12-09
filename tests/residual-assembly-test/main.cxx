@@ -67,8 +67,30 @@ struct Fixture {
     tensor_t strain_rate, strain;
     int_vec2D markers;
     int_vec etmp_int;
+    int_vec deform_type;
 
     Fixture() {}
+};
+
+// Every per-material list of Mat (Param::mat) with its input.cxx default. build_mesh gives
+// them to one material, so MatProps finds each list it reads; a fixture overrides what
+// its case needs.
+static const struct { double_vec Mat::* list; double value; } material_defaults[] = {
+    {&Mat::rho0, 3210}, {&Mat::alpha, 3e-5},
+    {&Mat::bulk_modulus, 128.2e9}, {&Mat::shear_modulus, 80.5e9},
+    {&Mat::visc_exponent, 3.05}, {&Mat::visc_coefficient, 1.25e-1},
+    {&Mat::visc_activation_energy, 3.76e5}, {&Mat::visc_activation_volume, 0},
+    {&Mat::visc_fixed, 0},
+    {&Mat::heat_capacity, 1e3}, {&Mat::therm_cond, 3}, {&Mat::radiogenic_heat_prod, 0},
+    {&Mat::pls0, 0}, {&Mat::pls1, 0.1}, {&Mat::cohesion0, 4e7}, {&Mat::cohesion1, 4e6},
+    {&Mat::friction_angle0, 30}, {&Mat::friction_angle1, 5},
+    {&Mat::dilation_angle0, 0}, {&Mat::dilation_angle1, 0},
+    {&Mat::hydraulic_perm, 1e-14},
+    {&Mat::fluid_rho0, 1000}, {&Mat::fluid_alpha, 2.07e-4},
+    {&Mat::fluid_bulk_modulus, 2.17e9}, {&Mat::fluid_visc, 1.002e-3},
+    {&Mat::biot_coeff, 1.0}, {&Mat::frame_yield, 0},
+    {&Mat::direct_a, 0.020}, {&Mat::evolution_b, 0.025},
+    {&Mat::characteristic_velocity, 1e-6}, {&Mat::characteristic_distance, 4e-3},
 };
 
 static void build_mesh(Fixture& m) {
@@ -93,6 +115,7 @@ static void build_mesh(Fixture& m) {
     m.stress.resize(nelem);
     m.tmp_result.resize(nelem);
     m.volume.assign(nelem, 0.0);
+    m.deform_type.assign(nelem, 0);
 
     // Element 0: unit simplex in positive octant.
     for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -159,7 +182,10 @@ static void build_mesh(Fixture& m) {
     m.var.force_residual = &m.force_residual;
     m.var.tmp_result = &m.tmp_result;
     m.var.strain_rate = &m.strain_rate;
+    m.var.deform_type = &m.deform_type;
 
+    m.param.mat.nmat = 1;
+    for (const auto& d : material_defaults) m.param.mat.*d.list = {d.value};
     convert_bc_codes(m.param);  // every code and value 0
     m.param.control.gravity = 0.0;
     m.param.control.damping_option = 0;
@@ -635,7 +661,6 @@ static void test_body_force() {
     m->param.bc.vbc_n0 = m->param.bc.vbc_n1 = m->param.bc.vbc_n2 = m->param.bc.vbc_n3 = 1;
     convert_bc_codes(m->param);
     auto& p = m->param.mat;
-    p.nmat = 1;
     p.rheol_type = MatProps::rh_elastic;
     p.rho0 = {2500.0}; p.alpha = {0.0}; m->param.ic.porosity = {0.2};
     p.bulk_modulus = {1e9}; p.shear_modulus = {1e9};
@@ -648,7 +673,13 @@ static void test_body_force() {
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.damping_option = 2;
     m->param.control.damping_factor = 0.25;
-    reset_material(*m);
+    // rho_eff weights in the pore water only with has_hydraulic_diffusion, which MatProps
+    // reads at construction.
+    auto set_wet = [m](bool wet) {
+        m->param.control.has_hydraulic_diffusion = wet;
+        reset_material(*m);
+    };
+    set_wet(true);
     run_update_force(*m);
     // Each simplex distributes its weight equally among its vertices. The
     // shared vertex receives two contributions, all other vertices one.
@@ -675,7 +706,7 @@ static void test_body_force() {
         for(int n=0;n<m->var.nnode;++n)
             check("dynamic saturated nodal mass",mass[n],2240*m->volume[0]*(n==0 ? 2 : 1)/NODES_PER_ELEM);
     }
-    m->param.control.has_hydraulic_diffusion=false;
+    set_wet(false);
     run_update_force(*m);
     for(int n=0;n<m->var.nnode;++n) {
         const double dry_weight=2500*9.8*m->volume[0]*(n==0 ? 2 : 1)/NODES_PER_ELEM;
@@ -702,7 +733,8 @@ static void test_body_force() {
         m->vel[n][NDIMS-1] = 0.25;
     }
     for (bool wet : {false,true}) {
-        m->param.control.has_hydraulic_diffusion = wet;
+        set_wet(wet);
+        const double rho = wet ? 2200 : 2500;
         update_force(m->param,m->var,m->force,m->force_residual,m->tmp_result,&m->force_undamped);
         double baseline=0;
         for (int n=0;n<m->var.nnode;++n) baseline+=m->force_undamped[n][NDIMS-1];
@@ -734,7 +766,7 @@ static void test_body_force() {
     // both: the load is the sum of the loads of each facet alone.
     std::printf("[support load on more facets than elements]\n");
     m->param.bc.has_winkler_foundation = false;
-    m->param.control.has_hydraulic_diffusion = false;
+    set_wet(false);
     m->param.bc.has_water_loading = true;
     m->param.bc.sea_water_density = 1000;
     m->param.control.surf_base_level = 10;
@@ -903,7 +935,7 @@ struct MaterialFixture {
         m->var.edvoldt=div; m->var.strain_rate=&m->strain_rate;
         m->var.dt=0.1; m->var.time=1;
         auto& p=m->param.mat;
-        p.nmat=1; p.rheol_type=model; p.is_plane_strain=NDIMS==2;
+        p.rheol_type=model; p.is_plane_strain=NDIMS==2;
         p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
         p.bulk_modulus={1e9}; p.shear_modulus={1e9};
         p.visc_exponent={1}; p.visc_coefficient={1};
@@ -1689,12 +1721,10 @@ static void mix_two_materials(MaterialFixture& f, bool pure_2d) {
     if(pure_2d) p.is_plane_strain=false;
     set_mc_material(f, 0);
     p.nmat=2;
-    for(auto* v : {&p.rho0,&p.alpha,&p.bulk_modulus,&p.shear_modulus,
-                   &p.visc_exponent,&p.visc_coefficient,&p.visc_activation_energy,
-                   &p.visc_activation_volume,&p.biot_coeff,&p.heat_capacity,&p.therm_cond,
-                   &p.fluid_bulk_modulus,&p.friction_angle0,&p.friction_angle1,
-                   &p.dilation_angle0,&p.dilation_angle1})
-        v->resize(2,v->front());
+    for(const auto& d : material_defaults) {
+        double_vec& v=p.*d.list;
+        v.resize(2,v.front());
+    }
     for(auto& marks : f.m->markers) marks={1,1};
 }
 
