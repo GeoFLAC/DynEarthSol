@@ -35,8 +35,7 @@ def mesh_tags(exe, output):
         write_poly(poly, [(0, -1), (1, -1), (1, 0), (0, 0)],
                    [(0, 1, 16), (1, 2, right), (2, 3, top), (3, 0, 2)], [(.5, -.5, 0, 1)])
         cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
-        cfg['sim'].update(modelname='tags', max_steps='2', output_step_interval='1',
-                          has_initial_checkpoint='yes', checkpoint_frame_interval='1')
+        cfg['sim'].update(modelname='tags', max_steps='2', output_step_interval='1')
         cfg['mesh'].update(meshing_option='90', poly_filename=str(poly), xlength='1',
                            ylength='1', zlength='1', resolution='1', largest_size='1',
                            smallest_size='1', remeshing_option='0')
@@ -163,7 +162,7 @@ def pressure_datum(exe, output, dim):
             assert model.ndims == dim and model.frames == [0, 1]
             assert scan_frames(model.modelname)[-1]['time'] == dt
             np.testing.assert_array_equal(model.read_field(0, 'pore pressure'), offset)
-            dp = checkpoint_array(folder/'flow.chkpt.000001', 'pending pore pressure increment')
+            dp = checkpoint_array(folder/'flow.save.000001', 'pending pore pressure increment')
             if gravity == 0:
                 np.testing.assert_array_equal(dp, 0., err_msg='Constant Darcy potential')
             if offset == 0:

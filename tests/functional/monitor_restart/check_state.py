@@ -34,7 +34,7 @@ def main():
     for name, key, value, rename, error in cases:
         folder = output/name
         clone_baseline(baseline, folder)
-        checkpoint = folder/'monitor_restart.chkpt.000001'
+        checkpoint = folder/'monitor_restart.save.000001'
         if rename:
             edit_checkpoint(checkpoint, rename={key: rename})
         else:

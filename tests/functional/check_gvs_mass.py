@@ -39,8 +39,7 @@ def main():
         folder.mkdir()
         cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
         cfg['sim'].update(modelname='fresh', max_steps=str(steps), max_time_in_yr='1e6',
-                          output_step_interval='1', checkpoint_frame_interval='1',
-                          has_initial_checkpoint='yes')
+                          output_step_interval='1')
         cfg['sim'].pop('output_time_interval_in_yr', None)
         cfg['control'].update(has_PT='false', has_hydraulic_diffusion='false',
                               has_thermal_diffusion='false', gravity='0',
@@ -76,7 +75,7 @@ def main():
             scale = max(floor, np.max(np.linalg.norm(old_velocity[conn].mean(axis=1), axis=1)))
             wave_speed = min(scale * 1e6, math.sqrt((1e7 if ceiling == 'shear' else 2e7) / 2650))
             mass = lumped_volume * 2e7 / wave_speed**2
-            checkpoint = fields(folder / f'fresh.chkpt.{previous:06d}')
+            checkpoint = fields(folder / f'fresh.save.{previous:06d}')
             # Saved dt is the next interval. Subtracting two large accumulated
             # clocks loses precision after GVS shortens the step sharply.
             dt = float(np.frombuffer(checkpoint['dt'], dtype=np.float64)[0])

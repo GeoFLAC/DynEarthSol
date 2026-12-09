@@ -103,7 +103,7 @@ def trimmed_screen(exe, folder, dim):
         balance = model.read_field(frame, 'fluid balance')
         np.testing.assert_allclose(balance[2], rate*dt, rtol=BALANCE_RTOL, atol=0)
         keys = ('well piece elements', 'well piece starts')
-        checkpoint = checkpoint_arrays(folder/f'fresh.chkpt.{frame:06d}', keys)
+        checkpoint = checkpoint_arrays(folder/f'fresh.save.{frame:06d}', keys)
         conn = model.read_field(frame, 'connectivity')
         xyz = model.read_field(frame, 'coordinate')
         z = checkpoint[keys[1]][:dim+1] @ xyz[conn[checkpoint[keys[0]][0]], -1]

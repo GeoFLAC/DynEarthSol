@@ -30,8 +30,7 @@ from des_test_utils import checkpoint_file, edit_checkpoint, simplex_volumes
 def run(executable, folder, spacing):
     folder.mkdir()
     cfg = ct.config(spacing)
-    cfg['sim'].update(modelname='seed', max_steps='1', output_step_interval='1',
-                      checkpoint_frame_interval='1', has_initial_checkpoint='true')
+    cfg['sim'].update(modelname='seed', max_steps='1', output_step_interval='1')
     cfg['mesh'].update(xlength=str(L), ylength=str(WIDTH), zlength=str(WIDTH))
     cfg['control']['fixed_dt'] = str(DT)
     del cfg['fluid_source']
@@ -83,10 +82,10 @@ def run(executable, folder, spacing):
                   max_global_budget_error_m3=worst_budget,
                   global_budget_error_over_initial=worst_budget/exact_initial_stored,
                   seed_save_sha256=digest(checkpoint_file(folder/'seed.save.000000')),
-                  seed_checkpoint_sha256=digest(checkpoint_file(folder/'seed.chkpt.000000')),
+                  seed_checkpoint_sha256=digest(checkpoint_file(folder/'seed.save.000000')),
                   input_sha256=digest(folder/'pulse.cfg'), history=history,
                   outputs_sha256=file_hashes(p for p in folder.glob('pulse.*')
-                                             if '.save.' in p.name or '.chkpt.' in p.name or p.suffix == '.info'))
+                                             if '.save.' in p.name or p.suffix == '.info'))
     print(folder.name, 'pressure error', result['max_pressure_error_over_amplitude'],
           'relative budget error', result['global_budget_error_over_initial'], flush=True)
     return result

@@ -87,25 +87,24 @@ def restart(exe,folder,cfg,frame=1):
         restarting_from_modelname=str(folder/'fresh'),restarting_from_frame=str(frame))
     run_des(exe,folder,'restart',cfg,timeout=180)
     count=0;clock_rounding=[]
-    for suffix in ('save','chkpt'):
-        for p in sorted(folder.glob(f'resumed.{suffix}.*')):
-            # The shared payload reader resolves the container from a bare
-            # frame name; passing an HDF5 filename selects its native parser.
-            frame=p.with_suffix('') if p.suffix=='.vtkhdf' else p
-            a,b=fields(folder/frame.name.replace('resumed.','fresh.',1)),fields(frame)
-            assert a.keys()==b.keys()
-            # The non-PT output scheduler rebases its clock at restart, so
-            # reference_frame_time may differ by rounding: it is compared
-            # to 4 eps and recorded; every other field must match exactly.
-            different=physical_differences(a,b,rtol=dict(reference_frame_time=4*np.finfo(float).eps))
-            assert not different,(p,different)
-            for key in a:
-                if runtime_key(key):continue
-                if a[key]!=b[key]:
-                    before,after=struct.unpack('d',a[key])[0],struct.unpack('d',b[key])[0]
-                    clock_rounding.append(dict(file=p.name,fresh=before,resumed=after))
-                    continue
-                count+=1
+    for p in sorted(folder.glob('resumed.save.*.vtkhdf')):
+        # The shared payload reader resolves the container from a bare
+        # frame name; passing an HDF5 filename selects its native parser.
+        frame=p.with_suffix('') if p.suffix=='.vtkhdf' else p
+        a,b=fields(folder/frame.name.replace('resumed.','fresh.',1)),fields(frame)
+        assert a.keys()==b.keys()
+        # The non-PT output scheduler rebases its clock at restart, so
+        # reference_frame_time may differ by rounding: it is compared
+        # to 4 eps and recorded; every other field must match exactly.
+        different=physical_differences(a,b,rtol=dict(reference_frame_time=4*np.finfo(float).eps))
+        assert not different,(p,different)
+        for key in a:
+            if runtime_key(key):continue
+            if a[key]!=b[key]:
+                before,after=struct.unpack('d',a[key])[0],struct.unpack('d',b[key])[0]
+                clock_rounding.append(dict(file=p.name,fresh=before,resumed=after))
+                continue
+            count+=1
     assert count>0
     return dict(exact_physical_payloads=count,legacy_output_clock_rounding=clock_rounding)
 
@@ -124,14 +123,13 @@ def shifted_schedules(exe, out, dim):
     for label, origin in (('early', 1.), ('late', float(2**48))):
         epoch = out/label
         epoch.mkdir()
-        for suffix in ('save','chkpt'):
-            existing = checkpoint_file(out/f'seed.{suffix}.000001')
-            new = epoch/f'epoch.{suffix}.000001.vtkhdf'
-            shutil.copyfile(existing, new)
-            values = {'time_sec': origin, 'time_yr': origin/YEAR2SEC} if suffix == 'save' else {
-                key: (lambda value: value+(origin-1))
-                for key in ('time', 'reference_frame_time', 'last_remesh_time', 'output start time')}
-            edit_checkpoint(new.with_suffix(''), replace=values)
+        existing = checkpoint_file(out/'seed.save.000001')
+        new = epoch/'epoch.save.000001.vtkhdf'
+        shutil.copyfile(existing, new)
+        values = {key: (lambda value: value+(origin-1))
+                  for key in ('reference_frame_time', 'last_remesh_time', 'output start time')}
+        values.update(time_sec=origin, time_yr=origin/YEAR2SEC)
+        edit_checkpoint(new.with_suffix(''), replace=values)
 
         def years(offsets):
             dates = [(origin+offset)/YEAR2SEC for offset in offsets]
@@ -229,7 +227,7 @@ def material(exe,out,dim):
     gap=0.
     for frame in model.frames:
         x=model.read_field(frame,'coordinate');conn=model.read_field(frame,'connectivity')
-        a=checkpoint_arrays(folder/f'fresh.chkpt.{frame:06d}',names)
+        a=checkpoint_arrays(folder/f'fresh.save.{frame:06d}',names)
         where=lambda element,weights:weights[:nodes]@x[conn[element]]
         found=[where(a['fluid point elements'][0],a['fluid point weights']),
                where(a['well piece elements'][0],a['well piece starts'][:nodes]),

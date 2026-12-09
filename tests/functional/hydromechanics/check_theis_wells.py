@@ -40,7 +40,7 @@ def config(spacing, dt, wells):
     cfg = ct.config(spacing)
     steps = int(round(END/dt))
     cfg['sim'].update(modelname='multiwell', max_steps=str(steps),
-                      output_step_interval=str(steps//8), checkpoint_frame_interval='1')
+                      output_step_interval=str(steps//8))
     cfg['mesh'].update(xlength=str(L), ylength=str(L))
     cfg['control']['fixed_dt'] = str(dt)
     cfg['fluid_source'].update(num_wells=str(len(wells)),
@@ -88,7 +88,7 @@ def run(executable, folder, spacing, dt, wells):
                   frames=frames, max_error_over_scale=max(f['max_error_over_scale'] for f in frames),
                   max_volume_error_m3=max(f['absolute_volume_error_m3'] for f in frames),
                   outputs_sha256=file_hashes(p for p in folder.glob('multiwell.*')
-                                             if '.save.' in p.name or '.chkpt.' in p.name or p.suffix == '.info'),
+                                             if '.save.' in p.name or p.suffix == '.info'),
                   input_sha256=digest(folder/'input.cfg'))
     assert result['max_volume_error_m3'] < sum(abs(q) for _, _, q in wells)*PUMP*1e-10
     assert max(f['far_reference_over_scale'] for f in frames) < 1e-5

@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 # Records of a save or checkpoint that differ between a fresh and a restarted run of the same physics.
-RUNTIME_RECORDS = ('walltime_sec', 'provenance')
+RUNTIME_RECORDS = ('walltime_sec', 'frame id', 'provenance')
 
 
 SIDES = ('x0', 'x1', 'y0', 'y1', 'z0', 'z1')
@@ -98,7 +98,7 @@ def record_name(key):
 
 
 def runtime_key(key):
-    """True for the wall-time and provenance records, which differ between fresh and restarted runs."""
+    """True for runtime metadata, which differ between fresh and restarted runs."""
     return record_name(key) in RUNTIME_RECORDS or '/provenance/' in key
 
 
@@ -119,12 +119,11 @@ def compare_continuation(folder, original, resumed):
     """Assert resumed's later saves/checkpoints match original's physics; return the payload count."""
     payloads = 0
     for frame in resumed.frames[1:]:
-        for kind in ('save', 'chkpt'):
-            a = fields(Path(folder)/f'{original}.{kind}.{frame:06d}')
-            b = fields(Path(folder)/f'resumed.{kind}.{frame:06d}')
-            different = physical_differences(a, b)
-            assert not different, different
-            payloads += sum(not runtime_key(key) for key in a)
+        a = fields(Path(folder)/f'{original}.save.{frame:06d}')
+        b = fields(Path(folder)/f'resumed.save.{frame:06d}')
+        different = physical_differences(a, b)
+        assert not different, different
+        payloads += sum(not runtime_key(key) for key in a)
     return payloads
 
 
@@ -226,3 +225,32 @@ def run_des(exe, folder, name, cfg, timeout=120, *, threads=1, check=True):
     if check:
         result.check_returncode()
     return result
+
+
+def field_names(path):
+    """The names of every dataset of an HDF5 file, second names of one object (hard links)
+    included, which h5py's visititems() visits once."""
+    import h5py
+    names = set()
+    with h5py.File(path, 'r') as stream:
+        def walk(group, prefix):
+            for key in group:
+                item = group[key]
+                if isinstance(item, h5py.Group):
+                    walk(item, prefix + key + '/')
+                else:
+                    names.add(prefix + key)
+        walk(stream, '')
+    return names
+
+
+def check_same_fields(folder, name):
+    """Every frame of the run name in folder holds the same dataset names: the first frame,
+    the regular frames, the frames of a remesh and the last frame of a run, and the first
+    frame of a restart."""
+    paths = sorted(Path(folder).glob(name + '.save.*.vtkhdf'))
+    assert paths, f'{name}: no frame in {folder}'
+    names = {path.name: field_names(path) for path in paths}
+    every = set().union(*names.values())
+    missing = {frame: sorted(every - held)[:6] for frame, held in names.items() if held != every}
+    assert not missing, f'{name}: frames lack names that other frames of the run hold: {missing}'
