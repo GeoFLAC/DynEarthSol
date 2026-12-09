@@ -206,10 +206,10 @@ reviewed.
 7. **Push the tag**: this is the only command-line step. Tag the merge commit and push it; a GitHub Actions workflow, triggered by `v*` and `benchmarks-v*` tags, then packages the source code—specifically including all submodules and a shallow `.git`—and attaches the tarball to a **draft** release. Both halves of that workflow, the packaging here and the Zenodo upload in step 9, run the file as it exists in the tagged commit, so tag a commit that already carries it.
 
    ```bash
-   git tag v2.0.2 && git push origin v2.0.2
+   git tag vX.Y.Z && git push origin vX.Y.Z
 
    # to start over: delete the draft release on the website, then the tag here
-   git push origin --delete v2.0.2
+   git push origin --delete vX.Y.Z
    ```
 
 8. **Compose the release on GitHub**: once the workflow finishes, the draft release it created is waiting under [Releases](https://github.com/GeoFLAC/DynEarthSol/releases), tarball already attached. Edit it there—set the title, summarize the changelog in the notes—and publish. Skip *Generate release notes* if the notes already list the merged pull requests, or the list appears twice. Publishing is the point of no return: a published release is immutable, so confirm the tarball is on the draft first, because no asset can be added afterwards.
