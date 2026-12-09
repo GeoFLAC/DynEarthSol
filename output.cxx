@@ -296,6 +296,14 @@ std::uint64_t new_frame_id()
 } // anonymous namespace
 
 
+std::string frame_filename(const std::string& modelname, const char *kind, int frame)
+{
+    char number[16];  // "-2147483648" is 11 characters
+    std::snprintf(number, sizeof(number), "%06d", frame);
+    return modelname + '.' + kind + '.' + number + ".vtkhdf";
+}
+
+
 void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging,
                     CheckpointStage stage)
 {
@@ -328,9 +336,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     const bool alias_averages = !use_held && is_checkpoint &&
                                 param_.sim.is_outputting_averaged_fields && average_interval > 1;
 
-    char filename[256];
-    std::snprintf(filename, 255, "%s.save.%06d.vtkhdf", modelname.c_str(), frame);
-    HDF5Output bin(filename, hdf5_compression_level,
+    const std::string filename = frame_filename(modelname, "save", frame);
+    HDF5Output bin(filename.c_str(), hdf5_compression_level,
                    may_overwrite_ && (frame == start_frame_));
 
     // The frame's metadata, written alike into the frame and its marker file.
@@ -446,11 +453,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         write_checkpoint_arrays(bin, var, stage);
 
     const bool backup = may_overwrite_ && (frame == start_frame_);
-    std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf", modelname.c_str(), frame);
+    const std::string marker_filename = frame_filename(modelname, "marker", frame);
     if (!(has_marker_output && param_.sim.has_separate_marker_file)) {
         // A marker file that an earlier run left under this name is not of this frame.
-        if (backup) rename_to_old_backup(filename);
-        else std::remove(filename);
+        if (backup) rename_to_old_backup(marker_filename.c_str());
+        else std::remove(marker_filename.c_str());
     }
     if (has_marker_output) {
         const auto write_markers = [&var](HDF5Output& out) {
@@ -460,7 +467,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             }
         };
         if (param_.sim.has_separate_marker_file) {
-            HDF5Output marker_bin(filename, hdf5_compression_level, backup);
+            HDF5Output marker_bin(marker_filename.c_str(), hdf5_compression_level, backup);
             write_markers(marker_bin);
             // The grid's sizes, of the type the frame's grid block holds them in.
             marker_bin.write_fieldData(long(var.nnode), "nnode");
