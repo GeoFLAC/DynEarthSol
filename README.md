@@ -439,8 +439,10 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
   [doc/provenance.md](doc/provenance.md).
-* **Restart from the checkpoint of a build before frame revision 5** (a `.save`/`.chkpt`
-  pair, des-binary or `.vtkhdf`): `python utils/convert_checkpoint.py modelname FRAME -o DIR`
+* **Restart from the checkpoint of a build before frame revision 5.1** (a `.save`/`.chkpt`
+  pair, des-binary or `.vtkhdf`, or a frame of revision 5.0; a frame's `revision` and
+  `restart_revision` attributes give the two numbers):
+  `python utils/convert_checkpoint.py modelname FRAME -o DIR`
   (NumPy and h5py) writes a `.vtkhdf` checkpoint frame to `DIR` and prints the
   `restarting_from_modelname` and `restarting_from_frame` to set.
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use

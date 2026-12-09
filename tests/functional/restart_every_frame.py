@@ -24,11 +24,14 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
    markers, converted into a directory that holds an earlier conversion with its marker
    file, must keep that pair as <file>.old, byte for byte. A conversion whose last replace
    fails, and one that stops on a .info of another run, must leave the earlier conversion
-   in the directory as it was.
+   in the directory as it was. Frame 1 with a later restart revision, as a later build
+   writes, in both files or in the marker file alone, must stop the restart with exit 22
+   and the converter before it writes anything.
 3. A run with sim.has_marker_output = no must refuse a restart, and the converter its frame:
    no frame holds the markers.
 4. A restart from a frame without checkpoint data, as the frame written at a fatal error,
-   must stop with exit 22.
+   must stop with exit 22. So must one from a frame without the restart revision, as a build
+   before it wrote; after utils/convert_checkpoint.py it must continue bit-exactly.
 5. A restart reads no .info: one from a copy of frame 1 alone must continue bit-exactly.
 6. Dynearthsol.py, on a copy of the fresh run: the frames are the frame column of .info, and
    each frame's step, time and mesh sizes are the frame's own (time to the bit, not .info's 7
@@ -319,6 +322,26 @@ def check_mixed_pair_refused(output):
         assert converted.returncode != 0 and messages[name] in converted.stderr, (name, converted)
 
 
+def check_later_revision_refused(executable, cfg, output, timeout):
+    '''Split frame 1 with restart revision 2, in both files and in the marker file alone.'''
+    import h5py
+    for name, edited in (('laterboth', ('save', 'marker')), ('latermarker', ('marker',))):
+        for kind in ('save', 'marker'):
+            shutil.copyfile(output / f'split.{kind}.000001.vtkhdf',
+                            output / f'{name}.{kind}.000001.vtkhdf')
+        for kind in edited:
+            with h5py.File(output / f'{name}.{kind}.000001.vtkhdf', 'r+') as stream:
+                stream.attrs.create('restart_revision', 2, dtype='int32')   # as DES writes it
+        code = run(executable, cfg, output, name + '1', timeout, is_restarting='yes',
+                   restarting_from_modelname=str(output / name), restarting_from_frame='1',
+                   has_separate_marker_file='yes')
+        assert code == 22, f'A restart from {name} exited with {code}'
+        assert 'mismatching revision' in (output / (name + '1.log')).read_text()
+        converted = convert(output, name, 1, name + '-converted')
+        assert converted.returncode != 0 and 'restart revision 2' in converted.stderr, converted
+        assert not (output / (name + '-converted')).exists(), f'The converter wrote {name}'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -426,6 +449,7 @@ def main():
     check_frame_id(executable, cfg, output, args.timeout)
     check_info_keeps_destination(output)
     check_mixed_pair_refused(output)
+    check_later_revision_refused(executable, cfg, output, args.timeout)
 
     # 3. No marker output: no frame holds the markers.
     assert run(executable, cfg, output, 'nomarkers', args.timeout, is_restarting='no',
@@ -447,6 +471,22 @@ def main():
                restarting_from_modelname=str(output / 'nockpt'), restarting_from_frame='1')
     assert code == 22, f'A restart from a frame without checkpoint data exited with {code}'
     assert 'holds no checkpoint data' in (output / 'nockpt1.log').read_text()
+    # A copy of frame 1 without the restart revision.
+    shutil.copyfile(output / 'fresh.save.000001.vtkhdf', output / 'norev.save.000001.vtkhdf')
+    with h5py.File(output / 'norev.save.000001.vtkhdf', 'r+') as stream:
+        del stream.attrs['restart_revision']
+    code = run(executable, cfg, output, 'norev1', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'norev'), restarting_from_frame='1')
+    assert code == 22, f'A restart from a frame without the restart revision exited with {code}'
+    log = (output / 'norev1.log').read_text()
+    assert 'mismatching revision' in log and 'convert_checkpoint.py' in log, log
+    converted = convert(output, 'norev', 1, 'norev-converted')
+    assert converted.returncode == 0, converted
+    assert run(executable, cfg, output, 'norev2', args.timeout, is_restarting='yes',
+               restarting_from_modelname=str(output / 'norev-converted' / 'norev'),
+               restarting_from_frame='1', has_marker_output='yes',
+               has_separate_marker_file='no') == 0
+    result.update(differences(output, 'fresh', 'norev2', [f for f in frames if f > 1]))
 
     # 5. A copy of frame 1 without .info. run() keeps the options of the parts before.
     shutil.copyfile(output / 'fresh.save.000001.vtkhdf', output / 'noinfo.save.000001.vtkhdf')
@@ -462,8 +502,9 @@ def main():
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert not result, result
     print(f'PASS: restart from each of frames {starts[0]}-{starts[-1]} reproduces the run; '
-          'frames without markers or checkpoint data, or with the marker file of another write, '
-          'are refused; a failed conversion keeps the earlier one; a frame without .info restarts; '
+          'frames without markers or checkpoint data, with the marker file of another write, '
+          'or of a later restart revision are refused; a failed conversion keeps the earlier one; '
+          'a frame without .info restarts; '
           'Dynearthsol.py lists the frames of .info with the frames\' values')
 
 
