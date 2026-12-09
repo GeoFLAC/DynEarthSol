@@ -974,7 +974,9 @@ void write_manifest_end(const Param& param, const Manifest& manifest, const Vari
     // the screen uses.
     add_duration(end, "init_time", init_ns * 1e-9);
     add_duration(end, "compute_time", compute_ns * 1e-9);
-    add(end, "compute_sec_per_step", format_double("%.6g", compute_ns * 1e-9 / steps_this_run));
+    // Absent when this run made no step: max_steps = 0, or a restart from the last frame.
+    if (steps_this_run > 0)
+        add(end, "compute_sec_per_step", format_double("%.6g", compute_ns * 1e-9 / steps_this_run));
     add_duration(end, "remesh_time", var.func_time.remesh_time * 1e-9);
     // this run's, as remesh_time is; the log's "Remeshing starts (#N" counts the model's
     add(end, "remeshings", std::to_string(var.nremesh));

@@ -186,6 +186,22 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
   compatibility*, up to three times, when every failed job failed because no
   runner took it or its container pull failed ([#164]).
+- `sim.has_separate_marker_file = yes` writes each frame's markers to
+  `modelname.marker.NNNNNN.vtkhdf`, with the frame's time, step and provenance;
+  a restart reads either layout and stops with exit 22 on a marker file of
+  another write; `2vtk.py -u` and `-hdf` list these files in
+  `modelname.marker.vtkhdf.series` ([#165]).
+- `sim.has_derived_fields = yes` writes the fields of `sim.derived_fields`
+  (invariants, tensor components, principal stresses, …) into each frame, so
+  ParaView shows them without `2vtk.py`; `2vtk.py -o` calculates them again
+  ([#165]).
+- A run restarts from the frames that `sim.has_output_during_remeshing` writes
+  before and after a remesh ([#165]).
+- `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
+  frames after a restart between mesh checks and the run's end wait for a mesh
+  check that ends a full window, so that every regular frame holds averages.
+  The run may then go a window or more past `max_steps` or `max_time_in_yr`
+  ([#165]).
 
 ### Changed
 
@@ -356,6 +372,34 @@ For a release, the full auto-generated list of merged pull requests is in its
   and `2vtk.py` read only `.vtkhdf` frames; des-binary frames convert with
   `2vtk-legacy.py`, and des-binary checkpoints restart after
   `utils/convert_checkpoint.py` ([#145]).
+- **Breaking.** Every frame holds the checkpoint data in a `/Checkpoint` group,
+  outside `VTKHDF` and so hidden from ParaView; a run restarts from any frame,
+  and DES writes no `.chkpt` files; frames are larger. DES restarts
+  only from frames of this layout (revision 5): convert an older checkpoint
+  with `utils/convert_checkpoint.py` ([#165]).
+- **Breaking.** `sim.checkpoint_frame_interval` and `sim.has_initial_checkpoint`
+  are retired; a config file that sets them stops at input ([#165]).
+- **Breaking.** `plastic strain-rate` is the step's plastic strain rate in 1/s,
+  not its increment. With averaged output, the plain rate names hold the step's
+  own rates and the window's rates are `... averaged` ([#165]).
+- With averaged output, the frames before and after a remesh hold the averages
+  of the window that ends on that step, carried to the new mesh in the frame
+  after, and a restart's first frame holds those of the frame it read. A frame
+  with none (a run's first frame, a frame that no full window precedes) holds
+  the step's own fields under the `... averaged` names, as HDF5 links that add
+  no data ([#165]).
+- **Breaking.** A run ends with a frame of its last step, off the output
+  schedule, and a restart from it runs no step (`max_steps = 0` runs none).
+  With averaged output, a run past `max_time_in_yr` ends on the first step past
+  it, not on the next mesh check ([#165]).
+- **Breaking.** A restart reads nothing from `.info`, and `Dynearthsol.py`
+  reads each frame's step, time and sizes from the frame, so a time is the full
+  double, not the 7 digits of `.info` (the time of a `2vtk.py` frame changes
+  in its 7th digit): `steps`, `time`, `nnode_list` and `nelem_list` are lazy
+  sequences: `==` compares the values and `np.asarray()` gives an array, but
+  `.index()`, `+` and `.max()` do not work ([#165]).
+- A 2D frame is about 3 % smaller. A copy of its `VTKHDF` group alone reads
+  zeros for the point and vector arrays: copy the whole file ([#165]).
 - **Breaking.** `HDF5_INCLUDE_DIR` and `HDF5_LIB_DIR` must be set together
   ([#145]).
 - On Linux, `make check-deps` stops when libexodus or GoSPL's h5py loads a
@@ -770,6 +814,19 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Under `mpirun`, each line that an MPI executable writes to stderr reaches the
   log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
   output ([#163]).
+- After a remesh with `remeshing_option` 1 or 13, the masses use the reset
+  bottom temperature, and so does dt with `control.use_global_velocity_scaling`;
+  results after a remesh change by its thermal expansion ([#165]).
+- Restart and output: a run without marker output warns that it cannot
+  restart, and a restart from it stops with exit 22, not 21; a restart at a
+  mesh-quality-check step writes its remesh frames on the run's schedule;
+  element arrays stay in `CellData` on a mesh with as many nodes as elements;
+  `utils/convert_checkpoint.py` refuses a pair or a `.info` of another run and
+  keeps an earlier conversion as `.old`; an averaged restart writes no empty
+  `... averaged` arrays; an averaged run whose output schedule starts off a
+  mesh check writes its regular frames on the next mesh checks;
+  `sim.output_step_interval = 0` writes no frames by step, as when unset, also
+  with `control.use_global_velocity_scaling`, which stopped with SIGFPE ([#165]).
 
 ### Removed
 
@@ -970,6 +1027,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
 [#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170

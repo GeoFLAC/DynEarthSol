@@ -390,6 +390,8 @@ MonitorCsvRestartPlan inspect_monitor_restart_file(
 
     // Keep the rows up to the checkpoint's regular row. The rest, including the
     // checkpoint step's remesh rows that the restart repeats, is rewritten unread.
+    // A frame written after the remesh keeps that step's remesh rows: the restart
+    // does not repeat the remesh.
     while (read_monitor_csv_line(fp, filename, line, line_end)) {
         int step = -1;
         double time = 0.0;
@@ -400,7 +402,8 @@ MonitorCsvRestartPlan inspect_monitor_restart_file(
                 filename, "has a data row with the wrong number of columns");
         }
         const int kind = parse_monitor_csv_kind(filename,line);
-        if (step == var.steps && kind != monitor_row_regular) break;
+        if (step == var.steps && kind != monitor_row_regular &&
+            var.checkpoint_stage != checkpoint_after_remesh) break;
 
         if (kind == monitor_row_regular && step != 0 && step % param.monitor.step_interval != 0) {
             monitor_csv_restart_error(

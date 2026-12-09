@@ -78,7 +78,7 @@ def viscous_equilibrium(exe, output, dim, gravity):
         velocity = model.read_field(frame, 'velocity')
         normal = model.read_field(frame, 'stress')[:, :dim]
         if dim == 2:
-            yy = checkpoint_arrays(output/f'fresh.chkpt.{frame:06d}', ['stressyy'])['stressyy']
+            yy = checkpoint_arrays(output/f'fresh.save.{frame:06d}', ['stressyy'])['stressyy']
             normal = np.column_stack((normal, yy))
         np.testing.assert_allclose(normal, np.broadcast_to(total[:, None], normal.shape), rtol=0, atol=1e-8)
         np.testing.assert_allclose(model.read_field(frame, 'pore pressure'), water, rtol=0, atol=1e-8)

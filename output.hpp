@@ -1,8 +1,11 @@
 #ifndef DYNEARTHSOL3D_OUTPUT_HPP
 #define DYNEARTHSOL3D_OUTPUT_HPP
 
-#include "array2d.hpp"
+#include "parameters.hpp"
 #include "runtime_info.hpp"
+
+class HDF5Output;
+class HDF5Input;
 
 class Output
 {
@@ -24,7 +27,6 @@ private:
     // the legs chain through restart_from.
     double peak_rss_gib;
     const int64_t start_time;
-    const bool is_averaged;
     const int average_interval;
     const bool has_marker_output;
     const int hdf5_compression_level;
@@ -33,15 +35,35 @@ private:
     int frame;
     int64_t run_time_ns;
 
+    // The step of the last frame written, -1 if none.
+    int last_frame_step_;
+
     // stuffs for averging fields
+    // Whether this run has opened an averaging window, on a step with steps % interval == 1.
+    // Never for an interval of 1: a one-step window is the step's own field.
+    bool window_opened_;
+    // A restart between mesh checks, until its first window opens: the mesh check before then
+    // ends no full window (sim.is_waiting_for_full_window holds frames back from it).
+    bool awaits_window_;
     double time0;
     array_t coord0;
     tensor_t strain0;
     tensor_t stress_avg;
     double_vec delta_plstrain_avg;
+    // The averaged fields of step held_step_, -1 if none: of the window that ends on that step,
+    // or of the frame a restart read; after a remesh of that step, on its new mesh.
+    // The window buffers above stay as they are, so two frames of one step write the same.
+    AveragedFields held_;
+    int held_step_;
 
     void write_info(const Variables& var, double dt);
-    void _write(const Variables& var, bool disable_averaging=false);
+    // is_checkpoint: the frame holds the arrays a restart needs; false only for the frame
+    // written at a fatal error.
+    void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
+                CheckpointStage stage=checkpoint_regular);
+    void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage) const;
+    // Fills held_ from the window that ends on this step.
+    void hold_window_averages(const Variables& var);
     // Shared with compact compute ranks; the caller waits before host use.
     static void average_fields(const Variables&, int interval, double& time0,
                                array_t& coord0, tensor_t& strain0,
@@ -53,13 +75,21 @@ public:
            int start_frame);
     ~Output();
     void write(Variables& var);
-    // Frame regular_frame of the output schedule, after a checkpoint when regular_frame is a
-    // multiple of sim.checkpoint_frame_interval.
-    void write_regular(const Param& param, Variables& var, int regular_frame);
-    void write_exact(Variables& var);
+    // stage: where in its step the state is, which a restart from this frame resumes.
+    void write_exact(Variables& var, CheckpointStage stage=checkpoint_regular);
     void write_exact_error(const Variables& var);
-    void write_checkpoint(const Param& param, const Variables& var);
     void average_fields(Variables& var);
+    // A restart: holds the averaged fields of the frame bin, if it has all of them.
+    void read_averages(HDF5Input& bin, const Variables& var);
+    // A restart from step steps.
+    void resume_at(int steps) { awaits_window_ = average_interval > 1 && steps % average_interval != 0; }
+    // Whether this mesh check ends a full window, past a restart between mesh checks.
+    bool has_full_window() const { return !awaits_window_; }
+    int last_frame_step() const { return last_frame_step_; }
+    // The held averages of step, which a remesh carries to its new mesh; null if none.
+    AveragedFields* held_averages(int step) { return held_step_ == step ? &held_ : nullptr; }
+    // After a remesh that does not carry them: the held averages are of the old mesh.
+    void drop_held_averages() { held_step_ = -1; }
     // The running peak with one more sample folded in, for the manifest's end record.
     double update_peak_rss_gib();
 

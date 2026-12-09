@@ -42,8 +42,7 @@ from des_case import digest, provenance, read_config, run_des, write_json
 def config(ndims, h, steps, mode='pt', scaling=1e5, pt_option=None):
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname='layer', max_steps=str(steps), max_time_in_yr=repr(2*DURATION/YEAR2SEC),
-                      output_step_interval='1', output_time_interval_in_yr='1e9',
-                      checkpoint_frame_interval='100000', has_initial_checkpoint='no')
+                      output_step_interval='1', output_time_interval_in_yr='1e9')
     cfg['mesh'].update(meshing_elem_shape='1', xlength=repr(h), ylength=repr(h), zlength=repr(H), resolution=repr(h),
                        largest_size=repr(h), smallest_size=repr(h))
     cfg['control'].update(gravity='9.81', fixed_dt=repr(DURATION/steps), has_thermal_diffusion='false',

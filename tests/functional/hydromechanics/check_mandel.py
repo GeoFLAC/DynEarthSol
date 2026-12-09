@@ -43,8 +43,7 @@ from des_case import digest, material_options, provenance, read_config, run_des,
 def config(h, steps, duration):
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname='mandel', max_steps=str(steps), output_step_interval=str(max(1, steps//40)),
-                      output_time_interval_in_yr='1e9', max_time_in_yr=repr(2*duration/YEAR2SEC),
-                      checkpoint_frame_interval='10')
+                      output_time_interval_in_yr='1e9', max_time_in_yr=repr(2*duration/YEAR2SEC))
     cfg['mesh'].update(meshing_option='1', xlength=repr(A), ylength='1', zlength=repr(HEIGHT),
                        resolution=repr(h), largest_size=repr(h), smallest_size=repr(h))
     cfg['control'].update(gravity='0', has_PT='true', PT_max_iter='100000', PT_relative_tolerance='1e-9',

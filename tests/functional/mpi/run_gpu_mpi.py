@@ -20,19 +20,19 @@ from run_mpi import configure, execute, metrics
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='result'):
+def compare_fields(reference, current, frame, rtol=1e-8, prefix='result'):
     import h5py
     import numpy as np
-    name = '{}.{}.{:06d}.vtkhdf'.format(prefix,kind,frame)
-    # A restart also reads a checkpoint's root datasets, such as volume_old.
-    group='/' if kind=='chkpt' else 'VTKHDF'
+    # A frame also holds the arrays a restart reads, such as volume_old, in /Checkpoint.
+    name = '{}.save.{:06d}.vtkhdf'.format(prefix,frame)
     def arrays(path):
         found={}
         with h5py.File(str(path),'r') as file:
             def visit(name,obj):
-                if isinstance(obj,h5py.Dataset) and name.split('/')[-1]!='walltime_sec':
+                if isinstance(obj,h5py.Dataset) and name.split('/')[-1] not in ('walltime_sec','frame id'):
                     found[name]=obj[()]
-            file[group].visititems(visit)
+            for group in ('VTKHDF', 'Checkpoint'):
+                file[group].visititems(visit)
         return found
     old,new=arrays(reference/name),arrays(current/name)
     if not old or old.keys()!=new.keys():raise RuntimeError('Physical dataset sets differ: '+name)
@@ -49,7 +49,7 @@ def compare_fields(reference, current, frame, kind='save', rtol=1e-8, prefix='re
             if relative>rtol:raise RuntimeError('{} {} relative error {} > {}'.format(name,field,relative,rtol))
             if not exact:differences.append(dict(field=field,relative_max=relative,absolute_max=maximum))
         elif not exact:raise RuntimeError('Integer/topology field differs: '+name+' '+field)
-    return dict(kind=kind,frame=frame,datasets=len(old),bit_exact=not differences,
+    return dict(frame=frame,datasets=len(old),bit_exact=not differences,
                 floating_differences=differences,rtol=rtol)
 
 
@@ -149,10 +149,9 @@ def main():
                 for ranks in sorted(a.ranks):
                     current,log,timing=run(label+'-gpu'+str(ranks),cfg,executables['gpu'+suffix],ranks)
                     devices=device_records(log,ranks);checks=[]
-                    for kind in ('save','chkpt'):
-                        for frame in range(a.steps//a.output_interval+1):
-                            checks.append(compare_fields(reference,current,frame,kind,a.rtol))
-                            if single:compare_fields(single,current,frame,kind,a.rtol)
+                    for frame in range(a.steps//a.output_interval+1):
+                        checks.append(compare_fields(reference,current,frame,a.rtol))
+                        if single:compare_fields(single,current,frame,a.rtol)
                     if timing['remeshes']!=baseline['remeshes']:raise RuntimeError('Remesh count differs: '+label)
                     if ranks==1:single=current
                     report['checks'].append(dict(case=label,ranks=ranks,devices=devices,timing=timing,comparisons=checks,
@@ -163,8 +162,8 @@ def main():
                                           restarting_from_frame=str(restart_frame))
                         resumed,resume_log,resume_timing=run(label+'-gpu'+str(ranks)+'-restart',cfg,
                                                              executables['gpu'+suffix],ranks)
-                        resume_checks=[compare_fields(restart_reference,resumed,frame,kind,a.rtol)
-                                       for kind in ('save','chkpt') for frame in continuation]
+                        resume_checks=[compare_fields(restart_reference,resumed,frame,a.rtol)
+                                       for frame in continuation]
                         for frame in continuation:compare_fields(current,resumed,frame,rtol=a.rtol)
                         report['checks'].append(dict(case=label+'-restart',ranks=ranks,
                                                      devices=device_records(resume_log,ranks),timing=resume_timing,

@@ -94,11 +94,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Prefix for the output files")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),
-         "Max. number of time steps")
+         "Max. number of time steps. The run ends on this step and writes a frame of its last step "
+         "(see sim.is_waiting_for_full_window).")
         ("sim.max_time_in_yr", opt::value<double>(&p.sim.max_time_in_yr),
-         "Max. time (in years)")
+         "Max. time (in years). The run ends on the first step past it and writes a frame of its "
+         "last step (see sim.is_waiting_for_full_window).")
         ("sim.output_step_interval", opt::value<int>(&p.sim.output_step_interval),
-         "Output step interval")
+         "Output step interval; 0 writes no frames by step, as when unset")
         ("sim.output_time_interval_in_yr", opt::value<double>(&p.sim.output_time_interval_in_yr),
          "Output time interval (in years)")
         ("sim.info_display_step_interval", opt::value<int>(&p.sim.info_display_step_interval)->default_value(0),
@@ -110,25 +112,64 @@ static void declare_parameters(opt::Registry &cfg,
          "[build] then [runtime]. On by default: it is the start-of-run report every\n"
          "run printed before this option. The .manifest is written regardless.")
 
-        ("sim.checkpoint_frame_interval", opt::value<int>(&p.sim.checkpoint_frame_interval)->default_value(10),
-         "How frequent to write checkpoint file (used for restarting simulation)?")
         ("sim.restarting_from_modelname", opt::value<std::string>(&p.sim.restarting_from_modelname),
-         "Prefix for the checkpoint and save files for restarting.")
+         "Prefix of the frame files to restart from.")
         ("sim.restarting_from_frame", opt::value<int>(&p.sim.restarting_from_frame),
-         "Which output frame to read for restarting?")
+         "Which frame to restart from? Every frame holds the checkpoint data a restart needs.")
         ("sim.is_restarting", opt::value<bool>(&p.sim.is_restarting)->default_value(false),
-         "Restarting from previous checkpoint file?")
+         "Restart from a frame?")
 
-        ("sim.has_initial_checkpoint", opt::value<bool>(&p.sim.has_initial_checkpoint)->default_value(true),
-         "Output checkpoint file at 0th step?")
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
-         "Output marker coordinate and material?")
+         "Output the markers in every frame? With no, no frame holds them, so the run cannot "
+         "restart.")
+        ("sim.has_separate_marker_file", opt::value<bool>(&p.sim.has_separate_marker_file)->default_value(false),
+         "Write the markers of a frame into their own file, modelname.marker.NNNNNN.vtkhdf, beside the mesh in "
+         "modelname.save.NNNNNN.vtkhdf? With no, the frame holds them. A restart reads the markers from the "
+         "frame that holds them or from its marker file, whatever this switch is. Every frame "
+         "holds a random id of its write, and its marker file the same, so a restart refuses a marker "
+         "file of any other write; the marker properties may be edited before a restart.")
+        ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
+         "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
+         "2vtk.py -u can add them later.")
+        ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
+         "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
+         "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
+         "2vtk.py calculates without -p or -melt.\n"
+         "initial-position: horizon (each node's initial depth coordinate), location_x and, in 3D, location_y.\n"
+         "invariants: strain I and II, stress I and II, strain-rate II log10, and effective viscosity "
+         "(stress II / strain-rate II, twice the viscosity of a viscous element).\n"
+         "tensor-components: each component of strain-rate, strain and stress as a scalar field (\"stress XX\", ...).\n"
+         "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
+         "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
+         "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
+         "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
+         "tensor, which add no data to the frame.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
-         "Output immediately before and after remeshing?")
+         "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
-         "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, and stress.\n"
-         "no: output instantaneous fields. The velocity and strain-rate might oscillate temporally.\n"
-         "yes: output field variables averaged over mesh.quality_check_step_interval time steps.\n")
+         "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, "
+         "plastic strain rate and stress.\n"
+         "no: output instantaneous fields only. The velocity and strain-rate might oscillate temporally.\n"
+         "yes: also output them averaged over mesh.quality_check_step_interval time steps, as \"velocity "
+         "averaged\", \"strain-rate averaged\", \"plastic strain-rate averaged\" and \"stress averaged\". "
+         "The frame before a remesh holds the averages of the window that ends on its step, the frame "
+         "after it those averages carried to the new mesh as the fields are, and a restart's first "
+         "frame those of the frame it read. A frame with none (a run's first frame, a remesh's frames "
+         "without them, a frame that no full window precedes) holds the step's own fields under "
+         "these names. With mesh.quality_check_step_interval = 1, no frame holds them. Regular frames "
+         "come only on mesh checks (see sim.is_waiting_for_full_window).\n")
+        ("sim.is_waiting_for_full_window", opt::value<bool>(&p.sim.is_waiting_for_full_window)->default_value(false),
+         "With averaged fields, whether frames wait for a mesh check that ends a full averaging "
+         "window.\n"
+         "no: the regular frames come on schedule, and the run ends at sim.max_steps or on the first "
+         "step past sim.max_time_in_yr. A frame that no full window precedes (after a restart "
+         "between mesh checks, or a run's last frame between mesh checks) holds the step's own "
+         "fields under the averaged names.\n"
+         "yes: a regular frame due before the first full window after a restart between mesh checks "
+         "waits for it, and the run goes on past its limit to the first mesh check that ends a full "
+         "window, which may be a window or more later. Every regular frame then holds averages. A "
+         "restart with the same limits from the last frame of a run with this switch on runs no step.\n"
+         "No effect without averaged fields.")
         // For rate-and-state + earthquake output control
         ("sim.earthquake_output_step_interval", opt::value<int>(&p.sim.earthquake_output_step_interval)->default_value(50),
          "Output step interval while earthquake mode is active.")
@@ -1810,6 +1851,30 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     parse_point_source(vm,p,"fluid_source",p.injection);
     std::cout << "Checking consistency of input parameters...\n";
 
+    {
+        const std::pair<const char*, DerivedField> groups[] = {
+            {"initial-position", derived_initial_position},
+            {"invariants", derived_invariants},
+            {"tensor-components", derived_tensor_components},
+            {"principal-stress", derived_principal_stress},
+            {"heat-flux", derived_heat_flux}};
+        p.sim.derived_fields = 0;
+        for (const std::string& name : vm.tokens("sim.derived_fields")) {
+            unsigned bit = 0;
+            std::string names;
+            for (const auto& group : groups) {
+                if (name == group.first) bit = group.second;
+                names += std::string(" ") + group.first;
+            }
+            if (bit == 0)
+                die_error(EXIT_CONFIG_VALUE, "sim.derived_fields lists '", name, "'. The names are:", names);
+            p.sim.derived_fields |= bit;
+        }
+        // The list is checked also with the switch off, so a wrong name fails before the run
+        // that turns the switch on.
+        if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
+    }
+
     //
     // stopping condition and output interval are based on either model time or step
     //
@@ -1839,7 +1904,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if ( ! (vm.count("sim.output_step_interval") || vm.count("sim.output_time_interval_in_yr")) ) {
         die(EXIT_CONFIG, "Must provide either sim.output_step_interval or sim.output_time_interval_in_yr");
     }
-    if ( ! vm.count("sim.output_step_interval") )
+    if ( ! vm.count("sim.output_step_interval") || p.sim.output_step_interval == 0)
         p.sim.output_step_interval = std::numeric_limits<int>::max();
     if ( ! vm.count("sim.output_time_interval_in_yr") )
         p.sim.output_time_interval_in_yr = std::numeric_limits<double>::max();
@@ -1860,12 +1925,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.quality_check_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "mesh.quality_check_step_interval must be positive.");
     }
-    if (p.sim.checkpoint_frame_interval < 1) {
-        die(EXIT_CONFIG_VALUE, "sim.checkpoint_frame_interval must be positive.");
-    }
+    // A restart reads the markers from a frame, so a run without them cannot restart.
+    if (! p.sim.has_marker_output)
+        std::cerr << "Warning: sim.has_marker_output = no: no frame holds the markers, so the run "
+                     "cannot restart from any of its frames.\n";
 
     if (p.sim.is_outputting_averaged_fields == true)
-        if (vm.count("sim.output_step_interval") &&
+        if (p.sim.output_step_interval != std::numeric_limits<int>::max() &&
             p.sim.output_step_interval%p.mesh.quality_check_step_interval !=0) {
             die(EXIT_CONFIG_VALUE, "sim.output_step_interval must be a multiple of mesh.quality_check_step_interval!.");
     }

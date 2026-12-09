@@ -241,7 +241,7 @@ def moving_surface(exe, folder, dim, method, surface_process, replay=False):
         np.testing.assert_allclose(x[:, -1], x0[:, -1]+displacement*(x0[:, -1]+1),
                                    rtol=0, atol=1e-13)
         names = (pending, 'stressyy') if dim == 2 else (pending,)
-        state = checkpoint_arrays(folder/f'column.chkpt.{frame:06d}', names)
+        state = checkpoint_arrays(folder/f'column.save.{frame:06d}', names)
         np.testing.assert_allclose(state[pending], p_prev-p, rtol=0, atol=1e-6)
         if dim == 2:
             np.testing.assert_allclose(state['stressyy'], stress[0], rtol=0, atol=1e-6)
@@ -303,7 +303,7 @@ def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, repla
         if viscous:
             fields += ('strain', 'strain-rate', 'pore pressure')
         state = {field: model.read_field(1, field) for field in fields}
-        state.update(checkpoint_arrays(folder/f'{name}.chkpt.000001', checkpoint_fields))
+        state.update(checkpoint_arrays(folder/f'{name}.save.000001', checkpoint_fields))
         nelem = len(state['connectivity'])
         assert state['stress'].shape == (nelem, dim*(dim+1)//2)
         if dim == 2:
@@ -455,7 +455,7 @@ def pt_mixed_stress_content(exe, folder, dim, mixed, replay=False):
     lag_mass = lumped_volumes(x, cells, lag*volume)
     p0 = model.read_field(1, 'pore pressure')
     pending = 'pending pore pressure increment'
-    dp0 = checkpoint_arrays(folder/'column.chkpt.000001', (pending,))[pending]
+    dp0 = checkpoint_arrays(folder/'column.save.000001', (pending,))[pending]
     assert np.ptp(dp0) > 1.
     p, dp = p0, dp0
     max_pressure = max_content = 0.
@@ -469,7 +469,7 @@ def pt_mixed_stress_content(exe, folder, dim, mixed, replay=False):
         change = new_p - p
         p = new_p
         expected = -lumped_volumes(x, cells, volume*lag*dp[cells].mean(axis=1))/(storage_mass+lag_mass)
-        dp = checkpoint_arrays(folder/f'column.chkpt.{frame:06d}', (pending,))[pending]
+        dp = checkpoint_arrays(folder/f'column.save.{frame:06d}', (pending,))[pending]
         max_pressure = max(max_pressure, float(np.max(abs(change-expected))), float(np.max(abs(dp+expected))))
         max_content = max(max_content, abs(float(storage_mass @ (p-p0)-lag_mass @ (dp-dp0))))
     assert max_pressure < 1e-8 and max_content < 1e-14, ('Mixed-stress Biot update', max_pressure, max_content)

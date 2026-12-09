@@ -84,8 +84,7 @@ def polar(values, normal):
 def config(h, steps):
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname='hole', max_steps=str(steps), max_time_in_yr=repr(2*DURATION/YEAR2SEC),
-                      output_step_interval=str(steps//4), output_time_interval_in_yr='1e9',
-                      checkpoint_frame_interval='100000', has_initial_checkpoint='no')
+                      output_step_interval=str(steps//4), output_time_interval_in_yr='1e9')
     cfg['mesh'] = dict(meshing_option='90', poly_filename='annulus.poly', xlength=repr(R), ylength='1', zlength=repr(R),
                        resolution=repr(h), remeshing_option='0', min_angle='28', max_steiner_factor='0')
     cfg['control'].update(gravity='0', has_thermal_diffusion='false', has_moving_mesh='false',

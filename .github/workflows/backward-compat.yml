@@ -10,7 +10,11 @@ permissions:
 # A merge whose Makefile still has the hdf5 and usemmg knobs is built twice, default and
 # hdf5=1 usemmg=1. The newest merge that has them stays in the list after it leaves the
 # five, with also hdf5=1 usemmg=0 and hdf5=0 usemmg=1, so that des-binary output and output
-# without MMG stay covered. One job builds one merge, all its builds in one tree.
+# without MMG stay covered. A build that has sim.has_separate_marker_file also runs with it
+# on, so that a frame with its marker file stays covered. Each build also runs without
+# averaged output to a step where elements yield, so that the checkpoint holds a non-zero
+# plastic-strain increment (compat-2d.cfg's frames hold averaged rates). One job builds one
+# merge, all its builds in one tree.
 
 on:
   push:
@@ -116,13 +120,45 @@ jobs:
       - name: run compat-2d.cfg with each build
         env:
           OMP_NUM_THREADS: 2
+        # a build that has sim.checkpoint_frame_interval checkpoints only every 10th frame by
+        # default, so it gets 1; a later build checkpoints every frame and rejects the key.
+        # A build that has sim.has_separate_marker_file runs again with it on, into -markerfile.
+        # Each build runs without averaged output into -instant, to step 15, before the first
+        # quality check: elements of the weak zone yield at that step, with MMG and without
+        # (a measured choice: after the first remeshes, most steps have no yielding element).
         run: |
           set -eu
+          if grep -q '"sim.checkpoint_frame_interval"' old/input.cxx; then
+            sed 's/^\[sim\]$/[sim]\ncheckpoint_frame_interval = 1/' \
+              tests/backward-compat/compat-2d.cfg > compat-old.cfg
+            grep -q '^checkpoint_frame_interval = 1$' compat-old.cfg
+          else
+            cp tests/backward-compat/compat-2d.cfg compat-old.cfg
+          fi
+          sed -e 's/^\[sim\]$/[sim]\nis_outputting_averaged_fields = no/' \
+              -e 's/^max_steps = 200$/max_steps = 15/' \
+              -e 's/^output_step_interval = 100$/output_step_interval = 15/' \
+              compat-old.cfg > compat-instant.cfg
+          [ "$(grep -cxE 'is_outputting_averaged_fields = no|max_steps = 15|output_step_interval = 15' compat-instant.cfg)" = 3 ]
           for b in ${{ matrix.builds }}; do
             d=out/${{ matrix.name }}-$b
             mkdir -p $d
-            (cd $d && ../../exe/dynearthsol2d.$b ../../tests/backward-compat/compat-2d.cfg)
+            (cd $d && ../../exe/dynearthsol2d.$b ../../compat-old.cfg)
+            d=out/${{ matrix.name }}-$b-instant
+            mkdir -p $d
+            (cd $d && ../../exe/dynearthsol2d.$b ../../compat-instant.cfg)
           done
+          if grep -q '"sim.has_separate_marker_file"' old/input.cxx; then
+            sed 's/^\[sim\]$/[sim]\nhas_separate_marker_file = yes/' \
+              compat-old.cfg > compat-markerfile.cfg
+            grep -q '^has_separate_marker_file = yes$' compat-markerfile.cfg
+            for b in ${{ matrix.builds }}; do
+              d=out/${{ matrix.name }}-$b-markerfile
+              mkdir -p $d
+              (cd $d && ../../exe/dynearthsol2d.$b ../../compat-markerfile.cfg)
+              ls $d/compat.marker.*.vtkhdf > /dev/null
+            done
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -168,7 +204,10 @@ jobs:
           for d in old/*/; do
             d=${d%/}
             echo "== ${d#old/}"
+            # an -instant run's checkpoint step yields (see the run step)
+            yielding=
+            case $d in *-instant) yielding=-y ;; esac
             python tests/backward-compat/check_backward_compat.py "$d" ./dynearthsol2d \
-                -w "$RUNNER_TEMP/${d#old/}" || status=1
+                -w "$RUNNER_TEMP/${d#old/}" $yielding || status=1
           done
           exit $status

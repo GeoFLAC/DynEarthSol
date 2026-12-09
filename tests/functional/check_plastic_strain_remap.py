@@ -83,7 +83,7 @@ def check_case(parent, candidate, folder, dim, case):
     checkpoint_fields = {'plstrain_remesh': strain}
     if stored_profile:
         checkpoint_fields['side_prof_elem_radiogenic_source.x0'] = heating_inflow
-    edit_checkpoint(folder/'seed.chkpt.000000', replace=checkpoint_fields)
+    edit_checkpoint(folder/'seed.save.000000', replace=checkpoint_fields)
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
 
     stats = {}

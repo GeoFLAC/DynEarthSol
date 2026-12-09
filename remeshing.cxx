@@ -31,6 +31,7 @@
 #include "markerset.hpp"
 #include "remeshing.hpp"
 #include "remesh-scratch.hpp"
+#include "output.hpp"
 
 #ifdef THREED
 #include "mmg/mmg3d/libmmg3d.h"
@@ -4385,8 +4386,10 @@ int nearest_patch_node(const Variables &var, int n, int nd, Use use)
 // radiogenic source; stress and RSF keep their remap. Then, inflow or not, the coord0 that the
 // nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated horizontally.
 // MUST run before the plstrain_remesh snapshot, so the zeroed plstrain seeds the freeze baseline.
+// averages: the averaged fields on the new mesh, or null; a band element's plastic rate is 0 too.
 void restore_side_fields(const Param &param, Variables &var,
-                         const SideInflowState &sis, const std::vector<char> &node_outside)
+                         const SideInflowState &sis, const std::vector<char> &node_outside,
+                         AveragedFields *averages)
 {
     if (param.mesh.remeshing_option != 13) return;
 
@@ -4475,6 +4478,7 @@ void restore_side_fields(const Param &param, Variables &var,
             if (!param.mesh.conservative_plstrain_remap)
                 (*var.plstrain)[e] = 0.;
             (*var.delta_plstrain)[e] = 0.;
+            if (averages) averages->plastic_strain_rate[e] = 0.;
             for (int d = 0; d < NSTR; ++d)
                 (*var.strain)[e][d] = 0.;
             // radiogenic source of the recorded wall element at this position
@@ -5128,6 +5132,17 @@ struct OldMesh {
 } // anonymous namespace
 
 
+// center_stress_to_ref for the averaged stress: the reference pressure it added to the stress.
+static void center_averaged_stress(const Variables &var, const RemeshScratch &rs)
+{
+    tensor_t &stress = rs.averages->stress;
+    const double_vec &p_ref = *rs.spr_p_ref_old;
+    #pragma omp parallel for default(none) shared(var, stress, p_ref)
+    for (int e = 0; e < var.nelem; ++e)
+        for (int d = 0; d < NDIMS; ++d) stress[e][d] += p_ref[e];
+}
+
+
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
     ScopedTimer timer(var.func_time.remesh_time);
@@ -5232,6 +5247,15 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         rs.spr_blend_weight = std::make_unique<double_vec>(var.nelem);
     }
     rs.spr_p_ref_old = std::make_unique<double_vec>(var.nelem);
+    // Output's held averages of this step, which only the frame after the remesh writes: carried
+    // to the new mesh, or else dropped, as they are of the old mesh. Here, not in the caller, so
+    // that rank zero's remesh inside the MPI op does the same.
+    AveragedFields *averages = param.sim.has_output_during_remeshing
+                               ? var.output->held_averages(var.steps) : nullptr;
+    if (!averages) var.output->drop_held_averages();
+    rs.averages = averages;
+    if (averages && spr_stress)
+        rs.avg_stress_n = std::make_unique<tensor_t>(var.nnode);
 
     {
         SurfaceTopo topo_old;
@@ -5239,8 +5263,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (spr_stress)
             compute_spr_blend_weight(param, var, rs);   // before centering: visc() reads the trace
         center_stress_to_ref(param, var, topo_old, rs);
-        if (spr_stress)
-            spr_elem_to_node(param, var, rs.stress_n.get(), rs.stressyy_n.get());
+        if (averages)
+            center_averaged_stress(var, rs);
+        if (spr_stress) {
+            spr_elem_to_node(param, var, *var.stress,
+                             param.mat.is_plane_strain ? var.stressyy : nullptr,
+                             rs.stress_n.get(), rs.stressyy_n.get());
+            if (averages)
+                spr_elem_to_node(param, var, averages->stress, nullptr, rs.avg_stress_n.get(),
+                                 nullptr);
+        }
     }
 
     PrescribedInlet side_inlet, bottom_inlet;
@@ -5408,7 +5440,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         correct_inflow_band_marker_mattype(param, var, side_inflow.in);
 
         #pragma acc wait
-        restore_side_fields(param, var, side_inflow, rs.node_outside);
+        restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
         if (!old_radiogenic_power.empty()) {
@@ -5502,7 +5534,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     {
         SurfaceTopo topo_new;
         topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
-        restore_stress_from_ref(param, var, topo_new, rs, var.stress, var.stressyy);
+        double_vec *stressyy = param.mat.is_plane_strain ? var.stressyy : nullptr;
+        restore_stress_from_ref(param, var, topo_new, rs, var.stress, stressyy);
+        if (averages)
+            restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
 
     if (remap_temperature) {
@@ -5548,13 +5583,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
-
-    // The new mesh supplies the geometric and material timestep bounds
-    // before mass assembly uses its velocity scale.
-    var.dt = compute_dt(param, var);
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-    fluid_remap.restore(param, var, *var.ntmp);
-
 
     #pragma acc wait
 
@@ -5604,6 +5632,15 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             }
         }
     }
+    #pragma acc wait
+
+    // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
+    // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
+    var.dt = compute_dt(param, var);
+    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+
+    fluid_remap.restore(param, var, *var.ntmp);
+
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are
         // outputing right after remeshing
