@@ -38,17 +38,11 @@ def compare_outputs(reference, current, rtol, atol):
             a, b = {}, {}
             for source, target in ((left, a), (right, b)):
                 def visit(name, obj):
-                    if isinstance(obj, h5py.Dataset) and name.split('/')[-1] not in ('walltime_sec', 'provenance'):
+                    if isinstance(obj, h5py.Dataset) and name.split('/')[-1] not in ('walltime_sec', 'frame id', 'provenance'):
                         target[name] = obj[()]
                 source.visititems(visit)
             assert a.keys() == b.keys(), filename
             pressure_scale = float(np.max(np.abs(a.get('pore pressure', np.array([]))), initial=0))
-            if '.chkpt.' in filename:
-                save = reference/filename.replace('.chkpt.', '.save.')
-                if save.is_file():
-                    with h5py.File(save) as saved:
-                        if 'pore pressure' in saved:
-                            pressure_scale = float(np.max(np.abs(saved['pore pressure'][()]), initial=0))
             for name, value in a.items():
                 other = b[name]
                 assert value.shape == other.shape and value.dtype == other.dtype, (filename, name)

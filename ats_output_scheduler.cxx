@@ -6,12 +6,12 @@
 
 #include "constants.hpp"
 #include "output.hpp"
-#include "utils.hpp"
 
 bool output_allowed(const Param& param, const Variables& var)
 {
     return !param.sim.is_outputting_averaged_fields ||
-        var.steps % param.mesh.quality_check_step_interval == 0;
+        (var.steps % param.mesh.quality_check_step_interval == 0 &&
+         (!param.sim.is_waiting_for_full_window || var.output->has_full_window()));
 }
 
 bool regular_output_is_due(const Param& param, const Variables& var, int next_regular_frame,
@@ -20,9 +20,11 @@ bool regular_output_is_due(const Param& param, const Variables& var, int next_re
     if (!output_allowed(param, var)) return false;
 
     const int64_t step_target = static_cast<int64_t>(next_regular_frame) * param.sim.output_step_interval;
-    const int64_t steps = var.steps - var.output_start_step;
+    const int64_t late = var.steps - var.output_start_step - step_target;
+    // An averaged run writes only where output_allowed() lets it: a frame whose step it refuses
+    // comes on the next step it allows.
     const bool step_due = param.sim.output_step_interval != std::numeric_limits<int>::max() &&
-        (catch_up ? steps >= step_target : steps == step_target);
+        ((catch_up || param.sim.is_outputting_averaged_fields) ? late >= 0 : late == 0);
     if (step_due) return true;
     if (param.sim.output_time_interval_in_yr == std::numeric_limits<double>::max()) return false;
     const double time_target = next_regular_frame * param.sim.output_time_interval_in_yr * YEAR2SEC;
@@ -68,11 +70,6 @@ void handle_ats_output(const Param& param,
         state.allow_earthquake_output &&
         output_allowed(param, var)) {
 
-        if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-            ScopedTimer timer(var.func_time.output_time);
-            output.write_checkpoint(param, var);
-        }
-
         output.write(var);
 
         state.last_output_step = var.steps;
@@ -85,11 +82,6 @@ void handle_ats_output(const Param& param,
             wrote_earthquake_output && state.last_output_step == var.steps;
 
         if (!regular_frame_satisfied_by_earthquake_output) {
-            if (next_regular_frame % param.sim.checkpoint_frame_interval == 0) {
-                ScopedTimer timer(var.func_time.output_time);
-                output.write_checkpoint(param, var);
-            }
-
             output.write(var);
         }
 

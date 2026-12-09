@@ -439,10 +439,10 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
   [doc/provenance.md](doc/provenance.md).
-* **Restart from a des-binary checkpoint**, or from one that a build without MMG
-  wrote: `python utils/convert_checkpoint.py modelname FRAME -o DIR` (NumPy and
-  h5py) writes a `.vtkhdf` pair to `DIR` and prints the `restarting_from_modelname`
-  and `restarting_from_frame` to set.
+* **Restart from the checkpoint of a build before frame revision 5** (a `.save`/`.chkpt`
+  pair, des-binary or `.vtkhdf`): `python utils/convert_checkpoint.py modelname FRAME -o DIR`
+  (NumPy and h5py) writes a `.vtkhdf` checkpoint frame to `DIR` and prints the
+  `restarting_from_modelname` and `restarting_from_frame` to set.
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use
   the generated wrapper; in the Docker image the environment is already active.
   ```bash
@@ -459,11 +459,13 @@ small examples and expected results for CPU MPI and multiple GPUs.
   lists the options, among them markers (`-m`), principal stresses (`-p`) and
   full tensors (`-t`).
 * What a frame contains is set in the input file (`has_marker_output`,
-  `is_outputting_averaged_fields`, ... in the `[sim]` section of
+  `has_separate_marker_file`, `is_outputting_averaged_fields`, ... in the `[sim]` section of
   `examples/defaults.cfg`), not by editing sources.
 * The output is already `.vtkhdf`, which
-  [ParaView](https://www.paraview.org/download/) opens directly; `2vtk.py -u` adds
-  the derived fields to it in place. Plain VTK files open in ParaView or
+  [ParaView](https://www.paraview.org/download/) opens directly. With
+  `sim.has_derived_fields = yes` it also holds the derived fields (invariants,
+  tensor components, initial positions, ...) that `sim.derived_fields` lists;
+  `2vtk.py -u` adds them in place to a frame written without them. Plain VTK files open in ParaView or
   [VisIt](https://visit-dav.github.io/visit-website/).
 * Des-binary frames (`modelname.save.NNNNNN`, without an extension) convert with
   `2vtk-legacy.py modelname`; `2vtk-legacy.py -h` lists its options.

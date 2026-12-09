@@ -1325,6 +1325,7 @@ void center_stress_to_ref(const Param &param, const Variables &var,
 
 
 void spr_elem_to_node(const Param &param, const Variables &var,
+                      const tensor_t &stress, const double_vec *stressyy,
                       tensor_t *stress_n, double_vec *stressyy_n)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -1356,10 +1357,10 @@ void spr_elem_to_node(const Param &param, const Variables &var,
     };
 
     for (int d = 0; d < NSTR; ++d)
-        add_field_acc(var.stress->component_const(d), stress_n->component(d));
+        add_field_acc(stress.component_const(d), stress_n->component(d));
 
-    if (param.mat.is_plane_strain)
-        add_field_ptr(var.stressyy->data(), stressyy_n->data());
+    if (stressyy)
+        add_field_ptr(stressyy->data(), stressyy_n->data());
 
     // Compute SPR-recovered nodal stresses from element-centroid stresses on the old mesh.
     // Uses Zienkiewicz-Zhu superconvergent patch recovery with linear polynomial basis [1, x, y].
@@ -1372,6 +1373,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 
 void spr_node_to_elem(const Param &param, const Variables &var,
                       const SurfaceTopo &topo, RemeshScratch &rs,
+                      tensor_t *stress_n, const double_vec *stressyy_n,
                       tensor_t *stress, double_vec *stressyy)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -1385,8 +1387,6 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     const double sea_level = param.control.surf_base_level;
     const double rho_w_g = param.bc.has_water_loading
                          ? param.bc.sea_water_density * param.control.gravity : 0.0;
-    tensor_t *stress_n = rs.stress_n.get();
-    const double_vec *stressyy_n = rs.stressyy_n.get();
     const double_vec *spr_blend_weight = rs.spr_blend_weight.get();
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
 #ifndef ACC
@@ -1415,7 +1415,7 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     // Consumers: the surface fallback, the Deborah blend and the untouched-element
     // carry-through below.
     tensor_t stress_nn(var.nelem);
-    double_vec stressyy_nn(param.mat.is_plane_strain ? var.nelem : 0);
+    double_vec stressyy_nn(stressyy ? var.nelem : 0);
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn)
 #endif
@@ -1425,7 +1425,7 @@ void spr_node_to_elem(const Param &param, const Variables &var,
         TensorAccessor s_nn = stress_nn[e];
         for (int d = 0; d < NSTR; ++d)
             s_nn[d] = s[d];
-        if (param.mat.is_plane_strain)
+        if (stressyy)
             stressyy_nn[e] = (*stressyy)[e];
     }
 
@@ -1438,7 +1438,7 @@ void spr_node_to_elem(const Param &param, const Variables &var,
         average_nodal_to_elem(stress_n->component_const(d), *var.connectivity,
                               var.nelem, stress->component(d));
 
-    if (param.mat.is_plane_strain)
+    if (stressyy)
         average_nodal_to_elem(static_cast<const double*>(stressyy_n->data()), *var.connectivity,
                               var.nelem, stressyy->data());
 
@@ -1459,13 +1459,13 @@ void spr_node_to_elem(const Param &param, const Variables &var,
             p_spr += s[d];
             p += s_nn[d];
         }
-        if (param.mat.is_plane_strain) {
+        if (stressyy) {
             p_spr += (*stressyy)[e];
             p += stressyy_nn[e];
         }
         if (p < p_spr) {
             for (int d = 0; d < NSTR; ++d) s[d] = s_nn[d];
-            if (param.mat.is_plane_strain) (*stressyy)[e] = stressyy_nn[e];
+            if (stressyy) (*stressyy)[e] = stressyy_nn[e];
         }
     }
 
@@ -1487,14 +1487,14 @@ void spr_node_to_elem(const Param &param, const Variables &var,
         if ((*remesh_is_changed)[e] == 0) {
             for (int d = 0; d < NSTR; ++d)
                 s[d] = s_nn[d];
-            if (param.mat.is_plane_strain)
+            if (stressyy)
                 (*stressyy)[e] = stressyy_nn[e];
         }
         else {
             const double w = (*spr_blend_weight)[e];
             for (int d = 0; d < NSTR; ++d)
                 s[d] = w * s_nn[d] + (1.0 - w) * s[d];
-            if (param.mat.is_plane_strain)
+            if (stressyy)
                 (*stressyy)[e] = w * stressyy_nn[e] + (1.0 - w) * (*stressyy)[e];
         }
     }
@@ -1542,7 +1542,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
         TensorAccessor s = (*stress)[e];
         for (int d = 0; d < NDIMS; ++d) s[d] -= p_ref;
 
-        if (param.mat.is_plane_strain)
+        if (stressyy)
             (*stressyy)[e] -= p_ref;
     }
 

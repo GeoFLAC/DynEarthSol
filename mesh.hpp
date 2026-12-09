@@ -64,7 +64,7 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity, int nelem, T_
  * only: build_index() and the dominance and extent setters in
  * build_serpentinization_grid(), and invalidate_dominant_cell() in the host step between
  * the passes of subduction_phase_changes(). serialize() runs in
- * Output::write_checkpoint(), and restart() replaces the object through
+ * Output::write_checkpoint_arrays(), and restart() replaces the object through
  * deserialize(). Only label_cell(), neighbor_cell(),
  * is_dominant() and dominant_xext_ok() run from the passes (OpenMP threads,
  * or device kernels in an ACC build), and they never meet a writer: the

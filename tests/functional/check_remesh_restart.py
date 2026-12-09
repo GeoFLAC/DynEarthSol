@@ -74,14 +74,12 @@ def check_sloped_reference(exe, out, cfg, model, row):
     seed = out/'seed'
     seed.mkdir(parents=True)
     saved = Path(f"{model}.save.{row['frame']:06d}.vtkhdf")
-    checkpoint = checkpoint_file(Path(f"{model}.chkpt.{row['frame']:06d}"))
-    assert checkpoint is not None
-    for path in (saved, checkpoint, Path(f'{model}.info')):
+    for path in (saved, Path(f'{model}.info')):
         shutil.copyfile(path, seed/path.name)
 
     original = Dynearthsol(str(model))
     points = original.read_field(row['frame'], 'coordinate')
-    with h5py.File(checkpoint, 'r') as frame:
+    with h5py.File(saved, 'r') as frame:
         facets = frame['segment'][()][(frame['segflag'][()].ravel() & 32) != 0]
     reference = (points[:, :-1] * np.array([.1, -.2])[:points.shape[1]-1]).sum(axis=1)
     with h5py.File(seed/saved.name, 'r+') as frame:
@@ -121,12 +119,17 @@ def check_sloped_reference(exe, out, cfg, model, row):
     np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-7)
 
 
+def regular_stage(path):
+    with h5py.File(path, 'r') as frame:
+        return int(frame['checkpoint stage'][()].item()) == 0
+
+
 def check_curved_surface(exe, out, ndims):
     # Extension and surface diffusion curve the top of the core-complex model, and
     # remeshing at every quality check resamples it on both sides of the old surface.
     cfg = read_config(ROOT/'examples/core-complex-mmg.cfg')
     cfg['sim'].update(modelname='surface', max_steps='196', max_time_in_yr='1e20',
-                      output_step_interval='10', output_time_interval_in_yr='1e20', checkpoint_frame_interval='1',
+                      output_step_interval='10', output_time_interval_in_yr='1e20',
                       has_output_during_remeshing='yes', has_marker_output='yes')
     cfg['mesh'].update(resolution='1000', quality_check_step_interval='10', min_quality='.95',
                        max_boundary_distortion='1e-6', mmg_verbose='-1')
@@ -143,8 +146,8 @@ def check_curved_surface(exe, out, ndims):
         with h5py.File(out/f"surface.save.{row['frame']:06d}.vtkhdf", 'r') as frame:
             top = (frame['bcflag'][()].ravel() & 32) != 0
             np.testing.assert_allclose(frame['coord0'][()][top, -1], 0.0, rtol=0, atol=1e-6)
-    row = next(r for r in rows if r['steps'] == 10 and
-               checkpoint_file(Path(f"{model}.chkpt.{r['frame']:06d}")) is not None)
+    # the regular frame at step 10, before its remesh: every frame holds the checkpoint
+    row = next(r for r in rows if r['steps'] == 10 and regular_stage(out/f"surface.save.{r['frame']:06d}.vtkhdf"))
     check_sloped_reference(exe, out/'sloped-reference', cfg, model, row)
 
 
@@ -169,8 +172,7 @@ def check_continuation(exe, out, cfg):
     rows = check_remesh_frames(fresh/'reset')
     def exists(path):
         return checkpoint_file(path) is not None
-    checkpoint = next(r['frame'] for r in rows if r['steps']==1 and
-                      exists(fresh/f"reset.chkpt.{r['frame']:06d}"))
+    checkpoint = next(r['frame'] for r in rows if r['steps']==1)
     cfg['sim'].update(modelname='continued',is_restarting='true',
         restarting_from_modelname=str(fresh/'reset'),restarting_from_frame=str(checkpoint))
     resumed = out/'resumed'; run_des(exe, resumed, 'input', cfg, timeout=90)
@@ -178,19 +180,16 @@ def check_continuation(exe, out, cfg):
     for row in scan_frames(child.modelname):
         frame=row['frame']
         assert any(r['frame']==frame and r['time']==row['time'] and r['steps']==row['steps'] for r in rows)
-        for kind in ('save','chkpt'):
-            original=fresh/f'reset.{kind}.{frame:06d}'
-            current=resumed/f'continued.{kind}.{frame:06d}'
-            if kind == 'chkpt' and frame == checkpoint:
-                continue  # Restart opens the seed but writes no duplicate checkpoint.
-            assert exists(original)==exists(current),(kind,frame)
-            if not exists(original): continue
-            a=fields(original)
-            b=fields(current)
-            assert a.keys() == b.keys(), (kind, frame, a.keys() ^ b.keys())
-            for key in a:
-                if key.split('/')[-1] not in ('walltime_sec','provenance'):
-                    assert a[key]==b[key],(kind,frame,key);matched+=1
+        original=fresh/f'reset.save.{frame:06d}'
+        current=resumed/f'continued.save.{frame:06d}'
+        assert exists(original)==exists(current),frame
+        if not exists(original): continue
+        a=fields(original)
+        b=fields(current)
+        assert a.keys() == b.keys(), (frame, a.keys() ^ b.keys())
+        for key in a:
+            if key.split('/')[-1] not in ('walltime_sec','frame id','provenance'):
+                assert a[key]==b[key],(frame,key);matched+=1
     return matched
 
 
@@ -204,7 +203,7 @@ def check_gvs_isostasy(exe, out):
     cfg['bc'].update(vbc_val_z1='-.01', vbc_val_x0='-.01')
 
     run_des(exe, out/'seed', 'input', cfg)
-    filename = checkpoint_file(out/'seed/iso.chkpt.000000')
+    filename = checkpoint_file(out/'seed/iso.save.000000')
     with h5py.File(filename, 'r') as checkpoint:
         initial_dt = checkpoint['dt'][()].item()
     cfg['ic']['isostasy_adjustment_time_in_yr'] = str(2.25 * initial_dt / YEAR2SEC)
@@ -217,7 +216,7 @@ def check_gvs_isostasy(exe, out):
             folder = out/f'moving-{moving_mesh}-pt-{has_pt}'
             result = run_des(exe, folder, 'input', cfg)
             assert 'Adjusted isostasy for 2 steps.' in result.stdout
-            filename = checkpoint_file(folder/'iso.chkpt.000000')
+            filename = checkpoint_file(folder/'iso.save.000000')
             with h5py.File(filename, 'r') as checkpoint:
                 motion, following = (checkpoint[key][()].item() for key in ('motion dt', 'dt'))
             assert abs(motion - following) > 1e-6 * motion
@@ -236,7 +235,7 @@ def check_gvs_fixed_restart(exe, out):
     cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='.01', vbc_val_z0='0', vbc_val_z1='-.005')
     run_des(exe, out/'seed', 'input', cfg)
     model = Dynearthsol(str(out/'seed/motion'))
-    filename = checkpoint_file(out/'seed/motion.chkpt.000001')
+    filename = checkpoint_file(out/'seed/motion.save.000001')
     with h5py.File(filename, 'r') as checkpoint:
         previous, following = (checkpoint[key][()].item() for key in ('motion dt', 'dt'))
 
@@ -265,7 +264,7 @@ def check_gvs_fixed_restart(exe, out):
     initial = model.read_field(1, 'strain')[:, :ndims].sum(axis=1)
     final = result.read_field(2, 'strain')[:, :ndims].sum(axis=1)
     np.testing.assert_allclose(final - initial, previous * projected, rtol=0, atol=1e-12)
-    filename = checkpoint_file(out/'resumed/continued.chkpt.000002')
+    filename = checkpoint_file(out/'resumed/continued.save.000002')
     with h5py.File(filename, 'r') as checkpoint:
         assert checkpoint['motion dt'][()].item() == 0
 

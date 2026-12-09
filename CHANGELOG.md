@@ -17,6 +17,21 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- A side's velocity boundary condition can be given as letters, one per
+  component of the side's frame (outward normal, then two tangents): `v` holds
+  the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
+  value per letter in `vbc_val_*`, for example `vbc_x0 = vff` and
+  `vbc_val_x0 = [1e-9, 0, 0]`. A free normal carries the side's support: the
+  lithostatic pressure beyond a side wall, the Winkler foundation on z0 and
+  water loading on z1, which then need `f` for the normal. A normal traction is
+  the whole normal traction, without the support, so `t` with 0 is a
+  traction-free side under gravity. A traction is per unit of the facet's
+  actual area: on a facet tilted by θ it gives 1/cos θ times the vertical load
+  of `stress_bc_z1 = 3`, which is per unit of map area. In 2D a held x0 normal
+  in letters tapers over the bottom shear zone whatever the other component,
+  where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
+  `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
+  lists each side's resulting conditions at startup ([#146]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -135,9 +150,51 @@ For a release, the full auto-generated list of merged pull requests is in its
   `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
   half-space solution: within 2% at a 1 km mesh. CPU and GPU MPI builds
   support all prescribed-slip options ([#172]).
+- `sim.has_separate_marker_file = yes` writes each frame's markers to
+  `modelname.marker.NNNNNN.vtkhdf`, with the frame's time, step and provenance;
+  a restart reads either layout and stops with exit 22 on a marker file of
+  another write; `2vtk.py -u` and `-hdf` list these files in
+  `modelname.marker.vtkhdf.series` ([#165]).
+- `sim.has_derived_fields = yes` writes the fields of `sim.derived_fields`
+  (invariants, tensor components, principal stresses, …) into each frame, so
+  ParaView shows them without `2vtk.py`; `2vtk.py -o` calculates them again
+  ([#165]).
+- A run restarts from the frames that `sim.has_output_during_remeshing` writes
+  before and after a remesh ([#165]).
+- `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
+  frames after a restart between mesh checks and the run's end wait for a mesh
+  check that ends a full window, so that every regular frame holds averages.
+  The run may then go a window or more past `max_steps` or `max_time_in_yr`
+  ([#165]).
 
 ### Changed
 
+- **Breaking.** Boundary-condition inputs that did nothing are refused with a
+  message: side-wall codes that set no velocity component (other than 0 to 7;
+  5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
+  `vbc_z1` without water loading (each support still sets its code to 0), and
+  `stress_bc_*` of an unknown type or on a 2D y wall ([#146]).
+- The velocities of side-wall code 6 now count toward the largest boundary
+  speed, which sets mass scaling and the timestep. Results of
+  `examples/oblique-rift-3d.cfg` change markedly: its timestep falls from
+  2.64 to 0.398 yr. A restart refreshes the timestep and mass when the
+  boundary speed changes. When a checkpoint lacks the recorded speed, the
+  saved automatic timestep is capped at the current limit ([#146]).
+- A restart with the run's velocity boundary conditions keeps the velocity of
+  its checkpoint instead of applying them again, so it continues the run
+  exactly, also at the edges of oblique (`n`) boundaries. One that changes
+  them applies them at the nodes where they change, so that they hold from its
+  first step; a node where the change has no effect, such as a side wall's
+  normal value at its edge with an `n` boundary, keeps its velocity.
+  Checkpoints record the velocity conditions in force at their time, tractions
+  aside, with a layout version; older ones, and ones with another layout, apply
+  them everywhere, as before ([#146]).
+- A restart keeps the normals of the oblique (`n`) boundaries in the starting
+  mesh, as the run itself does; checkpoints now carry them. It recomputed them
+  from the mesh it restarted from, so a restart from a new checkpoint differs
+  from one before wherever an `n` boundary has rotated since the start, and
+  one that has bent, as code 1 can at its corners, no longer stops the restart
+  with "boundary 6 is curved". Older checkpoints restart as before ([#146]).
 - MMG skips the overlap search after remeshing when it has no frozen mesh
   entities to release. The mesh quality check still runs ([#171]).
 - Reference-elevation transfer skips facet projections when a facet's distance bound
@@ -247,6 +304,34 @@ For a release, the full auto-generated list of merged pull requests is in its
   and `2vtk.py` read only `.vtkhdf` frames; des-binary frames convert with
   `2vtk-legacy.py`, and des-binary checkpoints restart after
   `utils/convert_checkpoint.py` ([#145]).
+- **Breaking.** Every frame holds the checkpoint data in a `/Checkpoint` group,
+  outside `VTKHDF` and so hidden from ParaView; a run restarts from any frame,
+  and DES writes no `.chkpt` files; frames are larger. DES restarts
+  only from frames of this layout (revision 5): convert an older checkpoint
+  with `utils/convert_checkpoint.py` ([#165]).
+- **Breaking.** `sim.checkpoint_frame_interval` and `sim.has_initial_checkpoint`
+  are retired; a config file that sets them stops at input ([#165]).
+- **Breaking.** `plastic strain-rate` is the step's plastic strain rate in 1/s,
+  not its increment. With averaged output, the plain rate names hold the step's
+  own rates and the window's rates are `... averaged` ([#165]).
+- With averaged output, the frames before and after a remesh hold the averages
+  of the window that ends on that step, carried to the new mesh in the frame
+  after, and a restart's first frame holds those of the frame it read. A frame
+  with none (a run's first frame, a frame that no full window precedes) holds
+  the step's own fields under the `... averaged` names, as HDF5 links that add
+  no data ([#165]).
+- **Breaking.** A run ends with a frame of its last step, off the output
+  schedule, and a restart from it runs no step (`max_steps = 0` runs none).
+  With averaged output, a run past `max_time_in_yr` ends on the first step past
+  it, not on the next mesh check ([#165]).
+- **Breaking.** A restart reads nothing from `.info`, and `Dynearthsol.py`
+  reads each frame's step, time and sizes from the frame, so a time is the full
+  double, not the 7 digits of `.info` (the time of a `2vtk.py` frame changes
+  in its 7th digit): `steps`, `time`, `nnode_list` and `nelem_list` are lazy
+  sequences: `==` compares the values and `np.asarray()` gives an array, but
+  `.index()`, `+` and `.max()` do not work ([#165]).
+- A 2D frame is about 3 % smaller. A copy of its `VTKHDF` group alone reads
+  zeros for the point and vector arrays: copy the whole file ([#165]).
 - **Breaking.** `HDF5_INCLUDE_DIR` and `HDF5_LIB_DIR` must be set together
   ([#145]).
 - On Linux, `make check-deps` stops when libexodus or GoSPL's h5py loads a
@@ -313,6 +398,28 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- An oblique (`n`) boundary that holds its normal velocity now sets it where
+  it meets a side that holds components other than its normal, by the
+  smallest change that keeps what the sides at the node hold (the other
+  sides' normals and the normals of earlier `n` boundaries included). It also
+  sets the normal on an edge with a later free `n` boundary or with the top
+  after `vbc_val_z1_loading_period` has passed. This changes runs with those
+  intersections, for example `vbc_z1 = 2` ([#146]).
+- At an `n` boundary that holds only its normal velocity and is oblique to the
+  axes, `control.damping_option` 1, 3 and 4 no longer damp the boundary's
+  reaction with the rest of the force. They damp each component by its own
+  size, so the reaction changed the force along the wall and the model stopped
+  short of equilibrium. Runs with such a wall change, and the saved `force`
+  there no longer holds the reaction ([#146]).
+- In 2D, side-wall code 4 holds the normal velocity at 0 and no longer adds
+  the lithostatic support to the saved `force`; velocities and stresses are
+  unchanged ([#146]).
+- `--help` gives the 2D meaning of velocity codes 4 and 6, and how
+  `stress_bc_*` loads a boundary facet ([#146]).
+- The lithostatic support, the Winkler foundation and water loading load every
+  facet of an element on their boundary; an element with two, as remeshing can
+  make where a boundary has bent, carried only one of them. A boundary with more
+  facets than the mesh has elements no longer mixes up their loads ([#146]).
 - In 3D, stress and strain rotated against the material spin: the co-rotational
   (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
   a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
@@ -351,6 +458,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   not contain exactly nine finite values ([#172]).
 - Prescribed slip checks that patch area, potency, moment and eigenstrain are
   representable before applying them to the stress update ([#172]).
+- `mat.visc_activation_volume` lowered the viscosity under compression: the
+  creep law added V times the mean stress, negative in compression, to the
+  activation energy. It now adds P·V with P the pressure, positive in compression.
+  Results of runs with a nonzero activation volume change; negating
+  `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -575,6 +687,19 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Under `mpirun`, each line that an MPI executable writes to stderr reaches the
   log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
   output ([#163]).
+- After a remesh with `remeshing_option` 1 or 13, the masses use the reset
+  bottom temperature, and so does dt with `control.use_global_velocity_scaling`;
+  results after a remesh change by its thermal expansion ([#165]).
+- Restart and output: a run without marker output warns that it cannot
+  restart, and a restart from it stops with exit 22, not 21; a restart at a
+  mesh-quality-check step writes its remesh frames on the run's schedule;
+  element arrays stay in `CellData` on a mesh with as many nodes as elements;
+  `utils/convert_checkpoint.py` refuses a pair or a `.info` of another run and
+  keeps an earlier conversion as `.old`; an averaged restart writes no empty
+  `... averaged` arrays; an averaged run whose output schedule starts off a
+  mesh check writes its regular frames on the next mesh checks;
+  `sim.output_step_interval = 0` writes no frames by step, as when unset, also
+  with `control.use_global_velocity_scaling`, which stopped with SIGFPE ([#165]).
 
 ## [2.0.2] - 2026-09-17
 
@@ -759,14 +884,17 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#136]: https://github.com/GeoFLAC/DynEarthSol/pull/136
 [#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
+[#146]: https://github.com/GeoFLAC/DynEarthSol/pull/146
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
 [#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
 [#172]: https://github.com/GeoFLAC/DynEarthSol/pull/172
+[#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174

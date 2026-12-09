@@ -22,7 +22,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 # Output fields the current executables write that a reference from an earlier commit may lack.
-ADDED_FIELDS = {"dv surface acc facets"}
+ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val"}
 SLIP_CASES = {
     "step": (40, 10),
     "ramp": (40, 10),
@@ -51,7 +51,7 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     cfg.read(ROOT / "examples/core-complex-mmg.cfg")
     cfg["sim"].update(modelname="result", max_steps=str(steps), max_time_in_yr="1e20",
                       output_step_interval=str(output_interval),
-                      output_time_interval_in_yr="1e20", checkpoint_frame_interval="1")
+                      output_time_interval_in_yr="1e20")
     cfg["mesh"].update(resolution=str(resolution), quality_check_step_interval="10",
                        max_boundary_distortion="1e-6" if moving else "0.2", mmg_verbose="-1")
     cfg["control"]["has_moving_mesh"] = "yes" if moving else "no"
@@ -143,19 +143,21 @@ def execute(command, directory, env, logname="run.log", expected_failure=False, 
     return log, elapsed
 
 
-def compare_physical_hdf5(reference, current, frame, prefix="result", kind="save", finite=True,
-                          group="VTKHDF"):
+def compare_physical_hdf5(reference, current, frame, prefix="result", finite=True,
+                          groups=("VTKHDF", "Checkpoint")):
     import h5py
     import numpy as np
 
-    name = f"{prefix}.{kind}.{frame:06d}.vtkhdf"
+    name = f"{prefix}.save.{frame:06d}.vtkhdf"
     with h5py.File(reference / name) as old, h5py.File(current / name) as new:
         def datasets(file):
             found = {}
             def visit(path, obj):
-                if isinstance(obj, h5py.Dataset) and path.split("/")[-1] != "walltime_sec":
+                if isinstance(obj, h5py.Dataset) and path.split("/")[-1] not in ("walltime_sec", "frame id"):
                     found[path] = obj
-            file[group].visititems(visit)
+            for group in groups:
+                if group in file:
+                    file[group].visititems(visit)
             return found
         left, right = datasets(old), datasets(new)
         # A reference from an older executable lacks the fields added since; compare the rest.
@@ -172,7 +174,7 @@ def compare_physical_hdf5(reference, current, frame, prefix="result", kind="save
             if a.tobytes() != b.tobytes():
                 raise RuntimeError(f"Physical data differ: frame {frame}, {path}")
         report = dict(frame=frame, bit_exact=True, datasets=sorted(left))
-        (current / f"full-compare-{kind}-{frame}.json").write_text(json.dumps(report, indent=2) + "\n")
+        (current / f"full-compare-{frame}.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
 def compare(reference, current, frame, env):
@@ -191,9 +193,9 @@ def check_slip_source(directory, ndims, frames, source, rigidity, expected_momen
     import numpy as np
 
     band_frame = next((i for i, active in enumerate(SLIP_BAND_FRAMES.get(kind, ())) if active), 1)
-    with h5py.File(directory / f"result.chkpt.{band_frame:06d}.vtkhdf", "r") as checkpoint:
-        band = checkpoint["prescribed slip eigenstrain"][()]
-        volume = checkpoint["volume_old"][()]
+    with h5py.File(directory / f"result.save.{band_frame:06d}.vtkhdf", "r") as output:
+        band = output["Checkpoint/prescribed slip eigenstrain"][()]
+        volume = output["Checkpoint/volume_old"][()]
     tensor_norm = np.sqrt(np.sum(band[:, :ndims]**2, axis=1)
                           + 2 * np.sum(band[:, ndims:]**2, axis=1))
     moment = np.sqrt(2) * rigidity * (volume @ tensor_norm)
@@ -225,8 +227,8 @@ def check_slip_band_frames(directory, expected):
     import h5py
 
     for frame, present in enumerate(expected):
-        with h5py.File(directory / f"result.chkpt.{frame:06d}.vtkhdf", "r") as checkpoint:
-            if ("prescribed slip eigenstrain" in checkpoint) != present:
+        with h5py.File(directory / f"result.save.{frame:06d}.vtkhdf", "r") as output:
+            if ("prescribed slip eigenstrain" in output["Checkpoint"]) != present:
                 raise RuntimeError(f"Unexpected slip band state in {directory.name}, frame {frame}")
 
 
@@ -243,7 +245,7 @@ def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="e
     cfg, _ = configure_slip(ndims, "pulse-boundary", work)
     cfg["control"].update(has_PT="yes" if method == "pt" else "no", PT_option="1",
                           has_thermal_diffusion="no", has_hydraulic_diffusion="no", fixed_dt=repr(time))
-    cfg["sim"].update(max_steps="1", has_initial_checkpoint="yes")
+    cfg["sim"]["max_steps"] = "1"
     cfg["source"].update(slip_start_time_in_yr=repr(time / year), slip_duration_in_yr=repr(1.25 * dt / year))
     seed, _ = run(name + "-seed", cfg, executable, ranks)
     with h5py.File(seed / "result.save.000001.vtkhdf") as saved:
@@ -253,9 +255,9 @@ def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="e
     cfg["sim"].update(max_steps="3", is_restarting="yes", restarting_from_frame="1",
                       restarting_from_modelname=str(seed / "result"))
     reference, _ = run(name, cfg, executable, ranks)
-    with h5py.File(reference / "result.chkpt.000002.vtkhdf") as checkpoint:
-        assert int(checkpoint["prescribed slip source size"][0]) > 0
-        band = checkpoint["prescribed slip eigenstrain"][()]
+    with h5py.File(reference / "result.save.000002.vtkhdf") as saved:
+        assert int(saved["Checkpoint/prescribed slip source size"][0]) > 0
+        band = saved["Checkpoint/prescribed slip eigenstrain"][()]
     for step, fraction in ((2, 0.8), (3, 1)):
         with h5py.File(reference / f"result.save.{step:06d}.vtkhdf") as saved:
             assert saved["time_sec"][0] == time + (step - 1) * dt
@@ -266,15 +268,13 @@ def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="e
     cfg["sim"].update(restarting_from_frame="2", restarting_from_modelname=str(reference / "result"))
     resumed, _ = run(name + "-resumed", cfg, executable, ranks)
     compare_physical_hdf5(reference, resumed, 3)
-    compare_physical_hdf5(reference, resumed, 3, kind="chkpt", group="/")
     if method == "explicit":
         invalid = work / (name + "-invalid-band")
         invalid.mkdir()
-        for kind in ("save", "chkpt"):
-            filename = f"result.{kind}.000002.vtkhdf"
-            copyfile(reference / filename, invalid / filename)
-        with h5py.File(invalid / "result.chkpt.000002.vtkhdf", "r+") as checkpoint:
-            checkpoint["prescribed slip eigenstrain"][0, 0] = np.inf
+        filename = "result.save.000002.vtkhdf"
+        copyfile(reference / filename, invalid / filename)
+        with h5py.File(invalid / filename, "r+") as saved:
+            saved["Checkpoint/prescribed slip eigenstrain"][0, 0] = np.inf
         cfg["sim"].update(max_steps="2", restarting_from_modelname=str(invalid / "result"))
         rejected, _ = run(name + "-invalid-restart", cfg, executable, ranks, expected_failure=True)
         log = (rejected / "run.log").read_text()
@@ -332,7 +332,7 @@ def main():
     launcher = shlex.split(args.launcher)
     env = dict(os.environ, OMP_NUM_THREADS="1", OMP_DYNAMIC="FALSE")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
-    results = {"comparison": "All VTKHDF datasets exact and finite; walltime_sec excluded",
+    results = {"comparison": "All VTKHDF and Checkpoint datasets exact and finite; walltime_sec and frame id excluded",
                "executables": {k: str(v) for k, v in executables.items()}, "checks": []}
 
     def run(name, cfg, exe, ranks=None, threads=1, *, expected_failure=False):
@@ -415,9 +415,8 @@ def main():
             current, timing = run(f"{case}-mpi{ranks}-omp{threads}", cfg, executables["mpi"],
                                   ranks, threads)
             exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
-            # The checkpoints MPI writes match the serial ones in every dataset.
-            for frame in range(5):
-                compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+            # Each frame holds the checkpoint data; frame 0 too matches in every dataset.
+            compare_physical_hdf5(reference, current, 0)
             if moving and ranks > 1 and timing["ownership_reports"] < 2*ranks:
                 raise RuntimeError("Ownership was not updated across remeshing")
             results["checks"].append(dict(case=case, ranks=ranks, threads=threads,
@@ -474,8 +473,7 @@ def main():
                 if "PrescribedSlip" not in timing["kernels"]:
                     raise RuntimeError(f"{name}: ranks={ranks} never ran the PrescribedSlip operation")
                 exact = all(compare(reference, current, frame, env) for frame in frames)
-                for frame in range(len(frames) + 1):
-                    compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+                compare_physical_hdf5(reference, current, 0)
                 results["checks"].append(dict(case=name, ranks=ranks, bit_exact=exact, timing=timing))
                 print(f"{name}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
                       flush=True)
@@ -499,7 +497,6 @@ def main():
                 resumed, timing = run(f"{name}-restart", cfg, mpi, 2)
                 for frame in range(3, steps + 1):
                     compare_physical_hdf5(reference, resumed, frame)
-                    compare_physical_hdf5(reference, resumed, frame, kind="chkpt", group="/")
                 results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=True, timing=timing))
 
                 changed = work / f"{name}-changed.txt"
@@ -532,7 +529,6 @@ def main():
             else:
                 for frame in (2, 3):
                     compare_physical_hdf5(reference, current, frame)
-                    compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
                 comparison = dict(bit_exact=True)
             results["checks"].append(dict(case=name, ranks=2, **comparison))
             verdict = "bit-exact" if comparison["bit_exact"] else "within PT tolerance"
@@ -546,8 +542,7 @@ def main():
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"remesh-3d-mpi{ranks}", cfg, executables["mpi3d"], ranks)
             exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
-            for frame in range(5):
-                compare_physical_hdf5(reference, current, frame, kind="chkpt", group="/")
+            compare_physical_hdf5(reference, current, 0)
             results["checks"].append(dict(case="remesh-3d", ranks=ranks, bit_exact=exact, timing=timing))
             print(f"remesh-3d: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
                   flush=True)
@@ -575,7 +570,7 @@ def main():
         cfg.read(ROOT / "examples/defaults.cfg")
         cfg["sim"].update(modelname="result", max_steps=str(steps), max_time_in_yr="1e20",
                           output_step_interval=str(max(1, steps // 2)), output_time_interval_in_yr="1e20",
-                          checkpoint_frame_interval="1", is_outputting_averaged_fields="no")
+                          is_outputting_averaged_fields="no")
         cfg["mesh"].update(meshing_option="90", poly_filename=str(poly), xlength="10000", ylength="4000",
                            zlength="4000", resolution=resolution, smallest_size="0.001", min_quality="0.001",
                            min_angle="8", remeshing_option="0", quality_check_step_interval=str(2 * steps))
@@ -586,42 +581,116 @@ def main():
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi"], ranks)
             for frame in range(3):
-                for kind, group in (("save", "VTKHDF"), ("chkpt", "/")):
-                    compare_physical_hdf5(reference, current, frame, kind=kind, group=group)
+                compare_physical_hdf5(reference, current, frame)
             results["checks"].append(dict(case=label, ranks=ranks, bit_exact=True, timing=timing))
             print(f"{label}: ranks={ranks}: bit-exact", flush=True)
 
-    # Averaging maintains persistent local accumulators across remeshing.
-    # Compare all output frames in both dimensions, including the initial one.
+    # The per-side BC table, which every rank reads from the input: letters with a velocity,
+    # a traction and an oblique n boundary on the cut-corner box of tests/functional/bc, the
+    # Winkler and water supports, and a restart that changes x0's velocity, which applies it
+    # where it changes and keeps the boundary normals of the checkpoint.
     for ndims in ((2, 3) if args.serial3d else (2,)):
-        cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
-        cfg["sim"]["is_outputting_averaged_fields"] = "yes"
         suffix = "" if ndims == 2 else "3d"
-        label = f"averaged-remesh-{ndims}d"
+        free, zeros = "f" * (ndims - 1), ", 0" * (ndims - 1)
+        cfg = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+        cfg.optionxform = str
+        cfg.read(ROOT / "examples/defaults.cfg")
+        cfg["sim"].update(modelname="result", max_steps="20", max_time_in_yr="1e20",
+                          output_step_interval="10", output_time_interval_in_yr="1e20",
+                          has_marker_output="yes", is_outputting_averaged_fields="no")
+        cfg["mesh"].update(meshing_option="90", meshing_elem_shape="0",
+                           poly_filename=str(ROOT / f"tests/functional/bc/cut-corner-{ndims}d.poly"),
+                           xlength="10000", ylength="10000", zlength="10000", resolution="2500",
+                           remeshing_option="0", quality_check_step_interval="1000")
+        cfg["bc"].update(vbc_x0="v" + free, vbc_val_x0=f"[1e-9{zeros}]",
+                         vbc_x1="t" + free, vbc_val_x1=f"[-2e4{zeros}]",
+                         vbc_n0="v" + free, vbc_val_n0=f"[-1e-9{zeros}]",
+                         has_winkler_foundation="yes", has_water_loading="yes")
+        if ndims == 3:
+            cfg["bc"].update(vbc_y0="v" + free, vbc_val_y0=f"[0{zeros}]",
+                             vbc_y1="v" + free, vbc_val_y1=f"[0{zeros}]")
+        else:
+            cfg["bc"]["bottom_shear_zone_thickness"] = "4000"  # 2D x0 normal taper
+        label = f"bc-table-{ndims}d"
         reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
-            exact = all([compare(reference, current, frame, env) for frame in range(5)])
+            exact = all([compare(reference, current, frame, env) for frame in range(3)])
+            for frame in range(3):
+                compare_physical_hdf5(reference, current, frame, groups=("/",))
+            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
+            print(f"{label}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
+                  flush=True)
+        cfg["bc"]["vbc_val_x0"] = f"[2e-9{zeros}]"
+        cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(reference / "result"),
+                          restarting_from_frame="1")
+        restarted, _ = run(label + "-restart-parent", cfg, executables["serial" + suffix])
+        ranks = max(args.ranks)
+        current, timing = run(f"{label}-restart-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+        exact = compare(restarted, current, 2, env)
+        compare_physical_hdf5(restarted, current, 2, groups=("/",))
+        results["checks"].append(dict(case=label + "-restart", ranks=ranks, bit_exact=exact, timing=timing))
+        print(f"{label}: restart with x0 changed on {ranks} ranks: "
+              f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+
+    # Averaging maintains persistent local accumulators across remeshing.
+    # Compare all output frames in both dimensions, including the initial one and the frames
+    # before and after each remesh, which hold the window's averages, the latter carried to the
+    # new mesh on rank zero. Every derived-field group is on, so they are compared from the
+    # averaged tensors too.
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
+        cfg["sim"].update(is_outputting_averaged_fields="yes", has_derived_fields="yes",
+                          has_output_during_remeshing="yes",
+                          derived_fields="[initial-position, invariants, tensor-components, "
+                                         "principal-stress, heat-flux]")
+        suffix = "" if ndims == 2 else "3d"
+        label = f"averaged-remesh-{ndims}d"
+        reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+        import h5py
+        with h5py.File(reference / "result.save.000004.vtkhdf", "r") as f:
+            missing = ({"horizon", "stress II", "stress XX", "s1", "heat flux"}
+                       - set(f["VTKHDF/grid/CellData"]) - set(f["VTKHDF/grid/PointData"]))
+        if missing:
+            raise RuntimeError(f"{label}: the frame holds no {sorted(missing)}")
+        frames = sorted(int(p.name.split(".")[2]) for p in reference.glob("result.save.*.vtkhdf"))
+        for ranks in (r for r in args.ranks if r > 1):
+            current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+            exact = all([compare(reference, current, frame, env) for frame in frames])
             results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact,
-                                           frames=list(range(5)), timing=timing))
+                                           frames=frames, timing=timing))
             print(f"{label}: ranks={ranks}: bit-exact", flush=True)
 
-    # A restart between mesh checks with averaging switched on opens no averaging window
-    # before its first output, at the next mesh check, so that frame's averaged fields are
-    # empty. compare.py cannot read empty fields; every dataset in the file is compared.
-    # With averaging, only a mesh-check step writes output; the short time interval makes
-    # the first one, step 10, write frame 2.
+    # A restart between mesh checks with averaging switched on opens its first averaging
+    # window after the next mesh check, step 10, which so ends no full window. The short time
+    # interval makes every allowed step due. With sim.is_waiting_for_full_window the frame due
+    # at step 10 and the run's end wait for step 20, whose frame 2 holds the window 11-20;
+    # without it, frame 2 is of step 10 and holds the step's own fields under the averaged
+    # names. Every dataset in the file is compared.
     cfg = configure(2, False, 1000, steps=4, output_interval=2)
     checkpoint, _ = run("averaged-restart-checkpoint", cfg, executables["serial"])
-    cfg["sim"].update(is_outputting_averaged_fields="yes", max_steps="10", output_step_interval="10",
-                      output_time_interval_in_yr="1e-9", is_restarting="yes",
-                      restarting_from_modelname=str(checkpoint / "result"), restarting_from_frame="1")
-    reference, _ = run("averaged-restart-parent", cfg, executables["serial"])
+    import h5py
     ranks = max(args.ranks)
-    current, timing = run(f"averaged-restart-mpi{ranks}", cfg, executables["mpi"], ranks)
-    compare_physical_hdf5(reference, current, 2, group="/")
-    results["checks"].append(dict(case="averaged-restart", ranks=ranks, bit_exact=True, timing=timing))
-    print(f"Restart between mesh checks with averaging on {ranks} ranks: bit-exact", flush=True)
+    for wait, want_step, want_own in (("yes", 20, 4), ("no", 10, 0)):
+        cfg["sim"].update(is_outputting_averaged_fields="yes", max_steps="10",
+                          output_step_interval="10", output_time_interval_in_yr="1e-9",
+                          is_waiting_for_full_window=wait, is_restarting="yes",
+                          restarting_from_modelname=str(checkpoint / "result"),
+                          restarting_from_frame="1")
+        label = f"averaged-restart-wait-{wait}"
+        reference, _ = run(label + "-parent", cfg, executables["serial"])
+        with h5py.File(reference / "result.save.000002.vtkhdf", "r") as f:
+            step = int(f["steps"][0])
+            names = [name for name in f if name.endswith(" averaged")]
+            own = sorted(name for name in names if f[name] != f[name[:-len(" averaged")]])
+        if step != want_step or len(names) != 4 or len(own) != want_own:
+            raise RuntimeError(f"{label}: frame 2 is of step {step} and holds the averaged "
+                               f"names {sorted(names)}, of which {own} are arrays of their own")
+        current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi"], ranks)
+        compare_physical_hdf5(reference, current, 2, groups=("/",))
+        results["checks"].append(dict(case=label, ranks=ranks, bit_exact=True, timing=timing))
+        print(f"Restart between mesh checks with averaging (wait {wait}) on {ranks} ranks: "
+              "bit-exact", flush=True)
 
     cfg = configure(2, False, 1000)
     cfg["ic"]["isostasy_adjustment_time_in_yr"] = "10"

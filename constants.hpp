@@ -26,6 +26,8 @@ const int ELEMS_PER_CELL = (NDIMS-2)*3 + 2;
 // # of indep. components of a symmetric tensor
 // 2D -> 3;  3D -> 6
 const int NSTR = NDIMS * (NDIMS + 1) / 2;
+// Components of a vector field in a frame file: VTK takes three, also in 2D.
+const int VTK_VECTOR_SIZE = 3;
 
 // Flags for boundary
 const int iboundx0 = 0;

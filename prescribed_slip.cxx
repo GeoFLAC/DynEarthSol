@@ -502,9 +502,9 @@ void write_prescribed_slip_checkpoint(const Param& param, const Variables& var, 
     if (source.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         die(EXIT_RUNTIME_RESOURCE, "Prescribed slip source is too large to checkpoint.");
     output.write_scalar(static_cast<int>(source.size()), source_size_field);
-    if (active) output.write_aux_array(source, source_field, source.size());
+    if (active) output.write_aux_array(source, source_field);
     if (var.slip_eigenstrain)
-        output.write_array(*var.slip_eigenstrain, band_field, var.slip_eigenstrain->size());
+        output.write_cell_array(*var.slip_eigenstrain, band_field);
 }
 
 

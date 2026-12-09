@@ -27,10 +27,8 @@ def _scan_frame(fname):
             raise KeyError('%s missing in %s' % (e, fname))
 
 
-def scan_frames(modelname):
-    '''Read the per-frame .info metadata (frame, steps, time, dt, walltime,
-    nnode, nelem, nseg) directly from <modelname>.save.NNNNNN.vtkhdf frame
-    files, sorted by frame number.'''
+def frames_on_disk(modelname):
+    '''(frame, file name) of each <modelname>.save.NNNNNN.vtkhdf file, by frame number.'''
     import glob, re
     pat = re.compile(re.escape(os.path.basename(modelname))
                      + r'\.save\.(\d+)\.vtkhdf$')
@@ -39,14 +37,52 @@ def scan_frames(modelname):
         m = pat.search(os.path.basename(fname))
         if m:
             found.append((int(m.group(1)), fname))
-    found.sort()
+    return sorted(found)
 
+
+def scan_frames(modelname):
+    '''Read the per-frame .info metadata (frame, steps, time, dt, walltime,
+    nnode, nelem, nseg) directly from <modelname>.save.NNNNNN.vtkhdf frame
+    files, sorted by frame number.'''
     rows = []
-    for frame, fname in found:
+    for frame, fname in frames_on_disk(modelname):
         d = _scan_frame(fname)
         d['frame'] = frame
         rows.append(d)
     return rows
+
+
+def marker_filename(modelname, frame):
+    '''The name of the marker file of a frame of a run with sim.has_separate_marker_file.'''
+    return '{0}.marker.{1:0=6}.vtkhdf'.format(modelname, frame)
+
+
+class _PerFrame:
+    """One value of each frame of des.frames, read from the frame when first asked for:
+    des.steps[i] is the step of frame des.frames[i]."""
+
+    def __init__(self, des, key):
+        self.des, self.key = des, key
+
+    def __len__(self):
+        return len(self.des.frames)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        return self.des.meta(self.des.frames[i])[self.key]
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+    def __eq__(self, other):
+        try:
+            return list(self) == list(other)
+        except TypeError:
+            return NotImplemented
+
+    def __array__(self, dtype=None, copy=None):
+        return np.array(list(self), dtype=dtype)
 
 
 class Dynearthsol:
@@ -61,40 +97,69 @@ class Dynearthsol:
 
 
     def read_info(self):
-        # The .info index is one small file, so it is read when present; the
-        # metadata embedded in every .save frame is scanned only without it.
+        # The frames are the rows of .info, in the run's order, also for a missing or stale file;
+        # without .info, the frames on disk. meta() reads each frame's step, time and mesh sizes.
         info = self.modelname + '.info'
+        self._info_rows = {}
         if os.path.isfile(info):
-            tmp = np.fromfile(info, dtype=float, sep=' ')
-            tmp.shape = (-1, 8)
-            self.frames = list(tmp[:,0].astype(int))
-            self.steps = list(tmp[:,1].astype(int))
-            self.time = list(tmp[:,2].astype(float))
-            self.nnode_list = tmp[:,5].astype(int)
-            self.nelem_list = tmp[:,6].astype(int)
-            return
-        print('Warning: cannot open info file {0}; using metadata embedded in '
-              'the {1}.save.* frames.'.format(info, self.modelname), file=sys.stderr)
-        try:
-            rows = scan_frames(self.modelname)
-        except KeyError as e:
-            raise IOError('{0}; no {1} fallback found'.format(e, info))
-        if not rows:
-            import glob
-            if glob.glob(self.modelname + '.save.[0-9][0-9][0-9][0-9][0-9][0-9]'):
-                raise IOError('{0}.save.NNNNNN are des-binary frames, which '
-                              '2vtk-legacy.py converts'.format(self.modelname))
-            raise IOError('neither {0}.save.* frame files nor {0}.info '
-                          'found'.format(self.modelname))
-        self.frames = [r['frame'] for r in rows]
-        self.steps = [r['steps'] for r in rows]
-        self.time = [r['time'] for r in rows]
-        self.nnode_list = np.array([r['nnode'] for r in rows], dtype=int)
-        self.nelem_list = np.array([r['nelem'] for r in rows], dtype=int)
+            with open(info) as f:
+                rows = [line.split() for line in f if line.strip()]
+            self.frames = [int(r[0]) for r in rows]
+            # columns as Output::write_info() in output.cxx
+            self._info_rows = {int(r[0]): dict(steps=int(r[1]), time=float(r[2]), dt=float(r[3]),
+                                               walltime=float(r[4]), nnode=int(r[5]),
+                                               nelem=int(r[6]), nseg=int(r[7])) for r in rows}
+        else:
+            print('Warning: cannot open info file {0}; the frames are the {1}.save.* frames '
+                  'on disk.'.format(info, self.modelname), file=sys.stderr)
+            self.frames = [frame for frame, _ in frames_on_disk(self.modelname)]
+            if not self.frames:
+                import glob
+                if glob.glob(self.modelname + '.save.[0-9][0-9][0-9][0-9][0-9][0-9]'):
+                    raise IOError('{0}.save.NNNNNN are des-binary frames, which '
+                                  '2vtk-legacy.py converts'.format(self.modelname))
+                raise IOError('neither {0}.save.* frame files nor {0}.info '
+                              'found'.format(self.modelname))
+        self._meta = {}
+        self.steps = _PerFrame(self, 'steps')
+        self.time = _PerFrame(self, 'time')
+        self.nnode_list = _PerFrame(self, 'nnode')
+        self.nelem_list = _PerFrame(self, 'nelem')
+
+
+    def meta(self, frame):
+        '''The step, time (s), dt (s), walltime (s), nnode, nelem and nseg of a frame, as the
+        frame holds them. A frame written before the frames held them, or whose file is gone,
+        takes them from its row in .info.'''
+        if frame not in self._meta:
+            try:
+                self._meta[frame] = _scan_frame(self.get_fn(frame))
+            except (KeyError, OSError):
+                if frame not in self._info_rows:
+                    raise
+                self._meta[frame] = self._info_rows[frame]
+        return self._meta[frame]
 
 
     def get_fn(self, frame):
         return '{0}.{1}.{2:0=6}.vtkhdf'.format(self.modelname, self.suffix, frame)
+
+    def marker_file(self, frame):
+        '''This frame's marker file (sim.has_separate_marker_file), as a restart takes it: the
+        frame holds no markers, and the file holds its frame id. None otherwise.'''
+        import h5py
+        fn = marker_filename(self.modelname, frame)
+        if not os.path.exists(fn):
+            return None
+        with h5py.File(self.get_fn(frame), 'r') as f, h5py.File(fn, 'r') as m:
+            if ('markerset.nmarkers' in f or 'frame id' not in f or 'frame id' not in m
+                    or m['frame id'][0] != f['frame id'][0]):
+                return None
+        return fn
+
+    def get_marker_fn(self, frame):
+        "The file with this frame's markers: its marker file, else the frame itself."
+        return self.marker_file(frame) or self.get_fn(frame)
 
     def read_header(self, frame):
         self._header_frame = frame
@@ -180,7 +245,7 @@ class Dynearthsol:
         if frame is None: frame = self._header_frame
         if frame != self._header_frame: self.read_header(frame)
         import h5py
-        with h5py.File(self.get_fn(frame), 'r') as f:
+        with h5py.File(self.get_marker_fn(frame), 'r') as f:
             return sorted(k[:-len('.nmarkers')] for k in f.keys()
                           if k.endswith('.nmarkers'))
 
@@ -189,7 +254,7 @@ class Dynearthsol:
         'Read and return marker data'
         if frame != self._header_frame: self.read_header(frame)
         import h5py
-        with h5py.File(self.get_fn(frame), 'r') as f:
+        with h5py.File(self.get_marker_fn(frame), 'r') as f:
             marker_data = {}
             for var in f.keys():
                 if var.startswith(markername):
@@ -201,25 +266,26 @@ class Dynearthsol:
 
 
 class DynearthsolCheckpoint(Dynearthsol):
-    '''Read chkpt file of 2D/3D DynEarthSol'''
+    '''Read the checkpoint data of 2D/3D DynEarthSol. Every frame file holds it, except the frame
+    written at a fatal error, in its /Checkpoint group with root names; that frame's
+    /Checkpoint holds at most the marker ids. read_field() and read_markers() return it like any
+    other frame data.'''
 
     def __init__(self, modelname, frame):
-        self.suffix = 'chkpt'
+        self.suffix = 'save'
         self.modelname = modelname
         self.read_info()
         self.read_header(frame)
+        if self.revision < 5:
+            raise IOError('{0} has layout revision {1}: its checkpoint is in a separate file. '
+                          'Convert the pair with utils/convert_checkpoint.py'.format(
+                              self.get_fn(frame), self.revision))
         return
 
 
     def read_markers(self, frame, markername):
-        '''Read and return the marker data a checkpoint holds: last_id, reserved_space and
-        genesis. Positions, element, mattype and time are in the save frame
-        (Dynearthsol.read_markers).'''
-        if frame != self._header_frame: self.read_header(frame)
-        import h5py
-        with h5py.File(self.get_fn(frame), 'r') as f:
-            last_id = f[markername+'.last_id'][0]
-            reserved_space = f[markername+'.reserved_space'][0]
-            genesis = f[markername+'.genesis'][:]
-        return {'size': len(genesis), markername+'.last_id': int(last_id),
-                markername+'.reserved_space': int(reserved_space), markername+'.genesis': genesis}
+        'Read and return marker data; last_id and reserved_space as int.'
+        marker_data = super().read_markers(frame, markername)
+        for key in ('last_id', 'reserved_space'):
+            marker_data[markername+'.'+key] = int(marker_data[markername+'.'+key][0])
+        return marker_data

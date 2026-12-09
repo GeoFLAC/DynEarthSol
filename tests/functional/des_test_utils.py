@@ -43,3 +43,32 @@ def run_des(exe, folder, name, cfg, timeout=120, *, threads=1, check=True):
     if check:
         result.check_returncode()
     return result
+
+
+def field_names(path):
+    """The names of every dataset of an HDF5 file, second names of one object (hard links)
+    included, which h5py's visititems() visits once."""
+    import h5py
+    names = set()
+    with h5py.File(path, 'r') as stream:
+        def walk(group, prefix):
+            for key in group:
+                item = group[key]
+                if isinstance(item, h5py.Group):
+                    walk(item, prefix + key + '/')
+                else:
+                    names.add(prefix + key)
+        walk(stream, '')
+    return names
+
+
+def check_same_fields(folder, name):
+    """Every frame of the run name in folder holds the same dataset names: the first frame,
+    the regular frames, the frames of a remesh and the last frame of a run, and the first
+    frame of a restart."""
+    paths = sorted(Path(folder).glob(name + '.save.*.vtkhdf'))
+    assert paths, f'{name}: no frame in {folder}'
+    names = {path.name: field_names(path) for path in paths}
+    every = set().union(*names.values())
+    missing = {frame: sorted(every - held)[:6] for frame, held in names.items() if held != every}
+    assert not missing, f'{name}: frames lack names that other frames of the run hold: {missing}'
