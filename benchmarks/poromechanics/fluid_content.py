@@ -84,8 +84,7 @@ def configuration(h, dt, duration, method, scaling, inflow):
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname='column', max_steps=str(round(duration/dt) if method == 'pt' else 10**8),
                       max_time_in_yr=repr(duration/YEAR2SEC), output_step_interval='1',
-                      output_time_interval_in_yr='1e9', checkpoint_frame_interval='1',
-                      has_initial_checkpoint='yes', info_display_step_interval='100000')
+                      output_time_interval_in_yr='1e9', info_display_step_interval='100000')
     cfg['mesh'].update(meshing_elem_shape='1', xlength=repr(2*h), ylength=repr(2*h),
                        zlength='1', resolution=repr(h), largest_size=repr(h), smallest_size=repr(h))
     cfg['control'].update(has_PT=str(method == 'pt').lower(), fixed_dt=repr(dt if method == 'pt' else 0.),
@@ -104,7 +103,7 @@ def configuration(h, dt, duration, method, scaling, inflow):
 
 
 def checkpoint_field(model, frame, name):
-    return checkpoint_array(f'{model.modelname}.chkpt.{frame:06d}', name)
+    return checkpoint_array(f'{model.modelname}.save.{frame:06d}', name)
 
 
 def analyze(folder, method, inflow):

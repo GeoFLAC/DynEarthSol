@@ -36,8 +36,7 @@ CASES = (
 def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
     cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
     cfg['sim'].update(modelname='cell', max_steps=str(STEPS), max_time_in_yr='1',
-                      output_step_interval='4', output_time_interval_in_yr='1e9',
-                      checkpoint_frame_interval='1', has_initial_checkpoint='true')
+                      output_step_interval='4', output_time_interval_in_yr='1e9')
     cfg['mesh'].update(meshing_elem_shape='1', resolution='1', largest_size='1', smallest_size='1')
     cfg['control'].update(fixed_dt='1', has_PT='true', PT_option='1', has_moving_mesh='false',
                           has_poroelastic_pressure_feedback='false', is_using_mixed_stress='false',
@@ -107,7 +106,7 @@ def study(executable, output, ndims, show_failure):
     assert digest(executable) == binary_hash
     report['passed'] = all(c['passed'] for c in report['cases'].values())
     report['files_sha256'] = file_hashes((p for p in output.rglob('*')
-                                          if p.suffix in ('.cfg', '.info') or '.save.' in p.name or '.chkpt.' in p.name), output)
+                                          if p.suffix in ('.cfg', '.info') or '.save.' in p.name), output)
     write_json(output/'qualification.json', report)
     assert report['passed'] or show_failure, 'Pressure-dependent strength fails the reference'
 

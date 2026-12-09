@@ -77,14 +77,14 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
 }
 
 template
-MarkerSet::MarkerSet(const Param& param, Variables& var, HDF5Input& bin_save, HDF5Input& bin_chkpt, const std::string& name);
+MarkerSet::MarkerSet(const Param& param, Variables& var, HDF5Input& bin, const std::string& name);
 
 template <class T>
-MarkerSet::MarkerSet(const Param& param, Variables& var, T& bin_save, T& bin_chkpt, const std::string& name) :
+MarkerSet::MarkerSet(const Param& param, Variables& var, T& bin, const std::string& name) :
     _name(name)
 {
-    // init from checkpoint file
-    read_chkpt_file(var, bin_save, bin_chkpt);
+    // init from a frame file
+    read_save_file(var, bin);
 
     for( int i = 0; i < _nmarkers; i++ ) {
         int e = (*_elem)[i];
@@ -827,38 +827,26 @@ void MarkerSet::resize( const int newsize )
 }
 
 template
-void MarkerSet::write_chkpt_file(HDF5Output &bin) const;
+void MarkerSet::read_save_file(Variables &var, HDF5Input &bin);
 
 template <class T>
-void MarkerSet::write_chkpt_file(T &bin) const
+void MarkerSet::read_save_file(Variables &var, T &bin)
 {
-    bin.write_scalar(_last_id, _name + ".last_id");
-    bin.write_scalar(_reserved_space, _name + ".reserved_space");
-    bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
-}
-
-template
-void MarkerSet::read_chkpt_file(Variables &var, HDF5Input &bin_save, HDF5Input &bin_chkpt);
-
-template <class T>
-void MarkerSet::read_chkpt_file(Variables &var, T &bin_save, T &bin_chkpt)
-{
-    bin_save.read_scalar(_nmarkers, _name + ".nmarkers");
-    bin_chkpt.read_scalar(_last_id, _name + ".last_id");
-    bin_chkpt.read_scalar(_reserved_space, _name + ".reserved_space");
+    bin.read_scalar(_nmarkers, _name + ".nmarkers");
+    bin.read_scalar(_last_id, _name + ".last_id");
+    bin.read_scalar(_reserved_space, _name + ".reserved_space");
     allocate_markerdata(_reserved_space);
 
     if (_nmarkers != 0) {
-        bin_save.read_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
-        bin_save.read_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
-        bin_save.read_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
-        bin_save.read_array(*_id, (_name + ".id").c_str(), _nmarkers);
-        bin_save.read_array(*_time, (_name + ".time").c_str(), _nmarkers);
-        bin_save.read_array(*_z, (_name + ".z").c_str(), _nmarkers);
-        bin_save.read_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
-        bin_save.read_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
-
-        bin_chkpt.read_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
+        bin.read_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
+        bin.read_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
+        bin.read_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
+        bin.read_array(*_id, (_name + ".id").c_str(), _nmarkers);
+        bin.read_array(*_time, (_name + ".time").c_str(), _nmarkers);
+        bin.read_array(*_z, (_name + ".z").c_str(), _nmarkers);
+        bin.read_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
+        bin.read_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
+        bin.read_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
     }
 }
 
@@ -870,18 +858,21 @@ void MarkerSet::write_save_file(const Variables &var, T &bin) const
 {
     PROFILE_RANGE_DETAIL("write markersets");
 
-    bin.write_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
-    bin.write_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
-    bin.write_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
-    bin.write_array(*_id, (_name + ".id").c_str(), _nmarkers);
-    bin.write_array(*_time, (_name + ".time").c_str(), _nmarkers);
-    bin.write_array(*_z, (_name + ".z").c_str(), _nmarkers);
-    bin.write_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
-    bin.write_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
+    bin.write_point_array(*_eta, (_name + ".eta").c_str());
+    bin.write_point_array(*_elem, (_name + ".elem").c_str());
+    bin.write_point_array(*_mattype, (_name + ".mattype").c_str());
+    bin.write_point_array(*_id, (_name + ".id").c_str());
+    bin.write_point_array(*_time, (_name + ".time").c_str());
+    bin.write_point_array(*_z, (_name + ".z").c_str());
+    bin.write_point_array(*_distance, (_name + ".distance").c_str());
+    bin.write_point_array(*_slope, (_name + ".slope").c_str());
 
-    // temporary show results
-    bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
+    bin.write_point_array(*_genesis, (_name + ".genesis").c_str());
 
+    // a restart continues the marker ids and the array capacity from these
+    const typename T::CheckpointScope checkpoint(bin);
+    bin.write_scalar(_last_id, _name + ".last_id");
+    bin.write_scalar(_reserved_space, _name + ".reserved_space");
 }
 
 

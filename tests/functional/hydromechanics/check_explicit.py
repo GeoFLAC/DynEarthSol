@@ -67,7 +67,7 @@ def stress_coupling(executable, output, dim, method, rheology):
         np.testing.assert_allclose(s, np.broadcast_to(total, s.shape), rtol=0, atol=1e-10)
         errors.append(float(np.max(np.abs(s-total))))
         if dim == 2:
-            yy = checkpoint_arrays(output/f'ramp.chkpt.{frame:06d}', ['stressyy'])['stressyy']
+            yy = checkpoint_arrays(output/f'ramp.save.{frame:06d}', ['stressyy'])['stressyy']
             np.testing.assert_allclose(yy, -biot*p, rtol=0, atol=1e-10)
     return max(errors)
 
@@ -78,7 +78,7 @@ def single_step(executable, output, cfg, dim):
     assert model.ndims == dim and [row['steps'] for row in scan_frames(model.modelname)] == [0, 1]
     normal = model.read_field(1, 'stress')[:, :dim]
     if dim == 2:
-        yy = checkpoint_arrays(output/'case.chkpt.000001', ['stressyy'])['stressyy']
+        yy = checkpoint_arrays(output/'case.save.000001', ['stressyy'])['stressyy']
         normal = np.column_stack((normal, yy))
     return model, normal
 
@@ -132,7 +132,7 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
 
     before, after = rows[0]['frame'], rows[1]['frame']
     dt = rows[1]['time']-rows[0]['time']
-    saved = checkpoint_arrays(folder/f'{name}.chkpt.{after:06d}', ['dt'])['dt'][0]
+    saved = checkpoint_arrays(folder/f'{name}.save.{after:06d}', ['dt'])['dt'][0]
     np.testing.assert_allclose([dt, saved], expected, rtol=2e-13, atol=0, err_msg='Hydraulic wave timestep')
     strain = model.read_field(after, 'strain') - model.read_field(before, 'strain')
     np.testing.assert_allclose(strain[:, :dim].sum(axis=1), -speed*dt, rtol=2e-13, atol=0)
@@ -218,7 +218,7 @@ def main():
         folder.mkdir()
         cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
         cfg['sim'].update(modelname='fresh', max_steps='64', max_time_in_yr='1',
-                          output_step_interval='1', checkpoint_frame_interval='1')
+                          output_step_interval='1')
         cfg['control'].update(has_PT='false', is_quasi_static='true',
                               has_thermal_diffusion='false', gravity='0',
                               has_moving_mesh='false', fixed_dt='0', dt_fraction='.5',
@@ -269,8 +269,8 @@ def main():
                 np.testing.assert_array_equal(model.read_field(original['frame'], field),
                                               resumed.read_field(row['frame'], field))
             if row['steps'] > 16:
-                a = fields(folder / f'fresh.chkpt.{original["frame"]:06d}')
-                b = fields(folder / f'resumed.chkpt.{row["frame"]:06d}')
+                a = fields(folder / f'fresh.save.{original["frame"]:06d}')
+                b = fields(folder / f'resumed.save.{row["frame"]:06d}')
                 for key in ('dt', 'pending pore pressure increment', 'physical hydraulic step',
                             'fluid balance', 'max_global_vel_mag'):
                     assert a[key] == b[key], (method, key)

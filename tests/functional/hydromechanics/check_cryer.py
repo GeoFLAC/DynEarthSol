@@ -74,8 +74,7 @@ def write_octant_poly(path, h):
 def config(h, steps, duration):
     cfg = read_config(ROOT / 'benchmarks/poromechanics/1d-consolidation-des3d_traction.cfg')
     cfg['sim'].update(modelname='cryer', max_steps=str(steps), output_step_interval=str(max(1, steps//40)),
-                      output_time_interval_in_yr='1e9', max_time_in_yr=repr(2*duration/YEAR2SEC),
-                      checkpoint_frame_interval='10')
+                      output_time_interval_in_yr='1e9', max_time_in_yr=repr(2*duration/YEAR2SEC))
     cfg['mesh'] = dict(meshing_option='90', poly_filename='octant.poly', xlength=repr(R), ylength=repr(R),
                        zlength=repr(R), resolution=repr(h), remeshing_option='0')
     cfg['control'].update(gravity='0', has_PT='true', PT_max_iter='100000', PT_relative_tolerance='1e-9',

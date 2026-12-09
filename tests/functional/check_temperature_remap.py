@@ -111,7 +111,7 @@ def check_case(reference, candidate, folder, dim, case):
         checkpoint_fields['side_prof_node_temperature.x0'] = inlet_temperature
         cfg['control']['has_moving_mesh'] = 'true'
     edit_checkpoint(folder/'seed.save.000000', replace=seed_fields)
-    edit_checkpoint(folder/'seed.chkpt.000000', replace=checkpoint_fields)
+    edit_checkpoint(folder/'seed.save.000000', replace=checkpoint_fields)
     cfg['mat']['therm_cond'] = '[0]'
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
 
@@ -222,7 +222,7 @@ def check_inlet_corner(exe, folder, dim):
     v[:, 0], v[:, -1] = dx/dt, dz/dt
     edit_checkpoint(folder/'seed.save.000000',
                     replace={'velocity': v, 'temperature': 273. - 50.*x[:, -1], 'radiogenic source': old_h})
-    edit_checkpoint(folder/'seed.chkpt.000000', replace={
+    edit_checkpoint(folder/'seed.save.000000', replace={
         'bottom_temperature': bottom_t,
         'side_prof_node_temperature.x0': lambda t: np.linspace(278., 298., len(t)),
         'side_prof_elem_radiogenic_source.x0': lambda h: np.linspace(5e-9, 8e-9, len(h)),

@@ -76,7 +76,7 @@ def check(exe, out, dim):
     cfg['sim']['max_steps'] = '2'
     log = run_des(exe, out, 'remeshed', cfg).stdout
     assert log.count('New mesh (MMG):') == 2
-    frame = max(int(p.name.split('.')[2]) for p in out.glob('remeshed.chkpt.*.vtkhdf'))
+    frame = max(int(p.name.split('.')[2]) for p in out.glob('remeshed.save.*.vtkhdf'))
     last = next(r for r in scan_frames(str(out/'remeshed')) if r['frame'] == frame)
     assert last['steps'] == 2
 
@@ -121,7 +121,7 @@ def check(exe, out, dim):
     # Read the checkpoint written after conversion through the normal restart path.
     converted_step = rows[changed[0]]['steps']
     restart = next(row for row in rows if row['steps'] >= converted_step and
-                   (out/f"phase.chkpt.{row['frame']:06d}.vtkhdf").is_file())
+                   (out/f"phase.save.{row['frame']:06d}.vtkhdf").is_file())
     cfg['sim'].update(modelname='resumed', max_steps=str(restart['steps'] + 1),
                       restarting_from_modelname='phase', restarting_from_frame=str(restart['frame']))
     run_des(exe, out, 'resumed', cfg)

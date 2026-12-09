@@ -36,8 +36,8 @@ with tempfile.TemporaryDirectory(prefix="des-plane-strain-elastic-") as tmp:
 
     strain0 = read(run_dir / f"{MODEL}.save.000000.vtkhdf", "strain")
     strain1 = read(run_dir / f"{MODEL}.save.000001.vtkhdf", "strain")
-    stress0 = read(run_dir / f"{MODEL}.chkpt.000000.vtkhdf", "stressyy")
-    stress1 = read(run_dir / f"{MODEL}.chkpt.000001.vtkhdf", "stressyy")
+    stress0 = read(run_dir / f"{MODEL}.save.000000.vtkhdf", "stressyy")
+    stress1 = read(run_dir / f"{MODEL}.save.000001.vtkhdf", "stressyy")
 
     if strain0.shape != strain1.shape or len(strain1) != len(stress1):
         raise AssertionError("plane-strain output dimensions differ")
