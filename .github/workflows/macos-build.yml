@@ -24,9 +24,46 @@ on:
       - '*.py'
 
 jobs:
-  build:
+  # The build runs on a self-hosted macOS runner of the repository when one is online and idle,
+  # else on GitHub's macos-latest. Only the repository's own runners count: a runner that the
+  # organization shares may sit in a runner group that does not serve this repository, and the
+  # build would then wait for it without end. A runner that turns busy after the pick makes the
+  # build wait for it. Listing the runners needs the secret RUNNER_STATUS_TOKEN, a fine-grained
+  # token with read access to the repository's Administration; without it the build runs on
+  # macos-latest. A pull request from a fork always runs on macos-latest: the repository is
+  # public, and a self-hosted runner must not run code from outside it.
+  pick-runner:
+    runs-on: ubuntu-latest
+    outputs:
+      runs-on: ${{ steps.pick.outputs.runs-on }}
+    steps:
+    - name: pick an idle self-hosted macOS runner, else macos-latest
+      id: pick
+      env:
+        GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        IN_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        pick='"macos-latest"'
+        if [ "$IN_REPO" = true ] && [ -n "$GH_TOKEN" ]; then
+          idle='.runners[] | select(.status == "online" and (.busy | not)
+                and ([.labels[].name] | index("self-hosted") and index("macOS"))) | .name'
+          if names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runners" --jq "$idle"); then
+            [ -n "$names" ] && pick='["self-hosted", "macOS"]' && echo "Idle: $names"
+          else
+            echo "::warning::cannot list the runners; check RUNNER_STATUS_TOKEN"
+          fi
+        fi
+        echo "runs-on=$pick" >> "$GITHUB_OUTPUT"
+        echo "The macOS build runs on $pick"
 
-    runs-on: macos-latest
+  build:
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runs-on) }}
+    # On the self-hosted runner, brew installs what is missing and leaves the host's other
+    # packages as they are.
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: ${{ contains(needs.pick-runner.outputs.runs-on, 'self-hosted') && '1' || '' }}
+      HOMEBREW_NO_INSTALL_UPGRADE: ${{ contains(needs.pick-runner.outputs.runs-on, 'self-hosted') && '1' || '' }}
 
     steps:
     - uses: actions/checkout@v4
