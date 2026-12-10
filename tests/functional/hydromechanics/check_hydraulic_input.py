@@ -63,7 +63,8 @@ def check_biot_inputs(exe, folder, base):
 
 
 def check_saturation_inputs(exe, folder, base):
-    """Partial saturation needs quasi-static mass; the undrained load applies only to saturated nodes."""
+    """Hydrostatic initial pressure reaches into suction, and the undrained load applies only
+    where every loaded node stays at or above its law's air-entry pressure."""
     cfg = read_config(base)
     cfg['sim']['max_steps'] = '1'
     cfg['control'].update(has_PT='false', gravity='10', fixed_dt='.01')
@@ -72,9 +73,6 @@ def check_saturation_inputs(exe, folder, base):
                      has_body_force_adjustment='false')
     reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0', stress_bc='0')
     cfg['mat'].update(pore_saturation_option='[1]', pore_saturation_alpha='[1e-4]', pore_saturation_n='[2]')
-    inertia = copy.deepcopy(cfg)
-    inertia['control']['is_quasi_static'] = 'false'
-    expect_exit(exe, folder, 'unsaturated-inertia', inertia, 11, timeout=10, message='is_quasi_static')
     model = run_model(exe, folder, cfg, 'unsaturated-suction', timeout=20)
     z = model.read_field(0, 'coordinate')[:, -1]
     hydrostatic = -1000*10*(z+1)
@@ -89,7 +87,7 @@ def check_saturation_inputs(exe, folder, base):
     phi, kd, g, kf, load = .3, 1e7, 1e7, 2.17e9, 1e5
     excess = load / ((kd+4*g/3)*phi/kf + 1)
     np.testing.assert_allclose(model.read_field(0, 'pore pressure'), hydrostatic+excess, rtol=1e-13)
-    print('PASS: partial saturation rejects physical inertia and undrained loading below air entry')
+    print('PASS: partial saturation rejects undrained loading below air entry and keeps it above')
 
 
 def main():

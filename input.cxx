@@ -1382,7 +1382,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.pore_saturation_option", opt::list()->default_value("[0]"),
          "Pore saturation law of the materials '[m0, m1, ...]': 0 saturated, "
          "1 van Genuchten-Mualem, 2 Brooks-Corey-Burdine, 3 Gardner exponential. "
-         "Needs control.is_quasi_static. A phase change must join materials that hold "
+         "A phase change must join materials that hold "
          "the same saturation at the pressure where it occurs.")
         ("mat.pore_saturation_alpha", opt::list()->default_value("[1e-4]"),
          "Pore saturation alpha of the materials '[d0, d1, ...]' (1/Pa); "
@@ -2842,9 +2842,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             if (active && !p.control.has_hydraulic_diffusion)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
-            // The physical mass and wave-speed limit use the saturated density.
-            if (active && !p.control.is_quasi_static)
-                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires control.is_quasi_static = yes.");
             const int storage = p.mat.pore_saturation_storage_option;
             if (storage != 0 && storage != 1)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");

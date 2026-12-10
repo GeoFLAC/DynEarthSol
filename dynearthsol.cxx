@@ -1341,9 +1341,15 @@ int main(int argc, const char* argv[])
             update_strain_rate(var, *var.strain_rate);
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
-            if (hydraulic_strain_form(param))
+            if (hydraulic_strain_form(param)) {
                 update_pore_pressure(param, var, *var.ppressure, *var.dppressure,
                     *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
+                // The physical mass of partly saturated pores follows the
+                // pressure that update_force() weighs by gravity.
+                if (!param.control.is_quasi_static && var.mat->has_partial_saturation)
+                    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
+                                 *var.tmass, *var.hmass, *var.ymass, *var.tmp_result, false);
+            }
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
                 *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
                 *var.strain_rate,

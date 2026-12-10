@@ -97,7 +97,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   Remeshing conserves water content, which is the saturated Biot content
   where every node is wet, and reports domain exchange and prescribed-pressure
   reactions. In a mixed element, each material holds water in proportion to
-  its pore volume. Partial saturation needs `control.is_quasi_static`. A run
+  its pore volume. With physical inertia (`control.is_quasi_static = no`), the
+  nodal mass carries the pore water at the current saturation. A run
   stops when a phase change would alter the saturation at a node's pressure,
   or when an undrained initial load leaves a node below a saturation law's
   air-entry pressure.
