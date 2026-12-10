@@ -94,9 +94,9 @@ python3 tests/functional/hydromechanics/check_unsaturated_drainage.py ./dynearth
 
 `check_unsaturated_column.py` checks accuracy and fluid balance.
 `check_saturated_limit.py` runs PT, explicit and remeshed cases with
-retention laws in their saturated range and again without retention; every
+pore saturation laws in their saturated range and again without them; every
 saved field must match bit for bit.
-`check_fluid_remap.py --retention` checks the remesh budget for the lumped
+`check_fluid_remap.py --unsaturated` checks the remesh budget for the lumped
 content measured from full saturation,
 `storage*p - porosity*(1-S) + alpha*Se*eps_v`, which is the saturated Biot
 content where every node is wet. During stepping, the strain source
@@ -188,9 +188,9 @@ python3 tests/functional/hydromechanics/check_reference_density.py ./dynearthsol
   for an infinite aquifer or finite annulus, with numerical Laplace inversion
   for the finite case. Bear-Corapcioglu is a limiting case. See the
   [derivation and storage convention](https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/poroelastic-consolidation/aquifer).
-- `unsaturated_reference.py`: retention laws, conservative explicit column
+- `unsaturated_reference.py`: pore saturation laws, conservative explicit column
   updates and transient/steady infiltration references. The
   [unsaturated formulation](https://geoflac.github.io/DynEarthSol/docs/theory/poromechanics#partly-saturated-flow)
-  describes retention and element-aware Bishop coupling.
+  describes the saturation laws and element-aware Bishop coupling.
   `check_unsaturated_column.py EXECUTABLE OUTPUT_DIRECTORY [--ndims 3]` runs transient,
   steady, mechanics-mode (2D) and fixed/remeshed restart checks.

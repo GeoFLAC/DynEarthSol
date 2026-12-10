@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'benchmarks'/'poromechanics')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from scipy.integrate import cumulative_trapezoid
-from unsaturated_reference import Retention, bishop_column, bishop_pressure
+from unsaturated_reference import SaturationLaw, bishop_column, equivalent_pore_pressure
 
 G, RHO, MU = 9.81, 1000.0, 1e-3
 GAMMA = RHO*G
@@ -41,9 +41,9 @@ H, TABLE0, TABLE1 = 10.0, 9.0, 5.0
 COLUMN = dict(height=H, phi=0.4, biot=0.9, bulk=2e7, shear=1e7)
 GRAIN = COLUMN['bulk']/(1 - COLUMN['biot'])      # consistent with the Biot coefficient
 FLUID_BULK, PERM = 1e5, 1e-10                    # compressible pore fluid; permeable column
-LAWS = dict(van_genuchten=Retention('van_genuchten', 1/2e4, 1.6, 0.1),
-            brooks_corey=Retention('brooks_corey', 1/1e4, 0.8, 0.05),
-            gardner=Retention('gardner', 0.5/GAMMA))
+LAWS = dict(van_genuchten=SaturationLaw('van_genuchten', 1/2e4, 1.6, 0.1),
+            brooks_corey=SaturationLaw('brooks_corey', 1/1e4, 0.8, 0.05),
+            gardner=SaturationLaw('gardner', 0.5/GAMMA))
 LAYERED = ('van_genuchten', 'gardner')          # below and above z = INTERFACE
 INTERFACE = 7.0                                  # between TABLE1 and TABLE0
 DURATION = 4e5                                   # end time (s)
@@ -55,7 +55,7 @@ TEMPORAL_CASES = tuple((SPACINGS[-1], n) for n in (20, STEPS, 80))
 
 
 from des_case import (assert_accuracy, digest, layer_strain, provenance, read_config, refinement_failures,
-                      refinement_report, retention_options, run_des, write_json)
+                      refinement_report, pore_saturation_options, run_des, write_json)
 
 
 def layered_column(z):
@@ -66,7 +66,7 @@ def layered_column(z):
     for side, key in ((~upper, LAYERED[0]), (upper, LAYERED[1])):
         ret = LAWS[key]
         p0, p1 = -GAMMA*(zf[side] - TABLE0), -GAMMA*(zf[side] - TABLE1)
-        dpi[side] = bishop_pressure(ret, p1) - bishop_pressure(ret, p0)
+        dpi[side] = equivalent_pore_pressure(ret, p1) - equivalent_pore_pressure(ret, p0)
         dse[side] = (1 - ret.sr)*(ret.se(p1) - ret.se(p0))
     above = cumulative_trapezoid(dse[::-1], zf[::-1], initial=0)[::-1]    # -int_z^H dSe (reversed grid)
     dsig = GAMMA*COLUMN['phi']*above
@@ -109,7 +109,7 @@ def config(ndims, h, law, steps):
                       shear_modulus=each(COLUMN['shear']), biot_coeff=each(COLUMN['biot']),
                       bulk_modulus_s=each(GRAIN), fluid_bulk_modulus=each(FLUID_BULK),
                       hydraulic_perm=each(PERM), fluid_visc=each(MU), fluid_rho0=each(RHO), fluid_alpha=each(0.0),
-                      **retention_options(*(LAWS[k] for k in laws)))
+                      **pore_saturation_options(*(LAWS[k] for k in laws)))
     return cfg
 
 

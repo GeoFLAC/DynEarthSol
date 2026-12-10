@@ -187,14 +187,14 @@ def check_phase_transition(exe, folder):
     np.testing.assert_array_equal(model.read_field(model.frames[-1], 'material'), 1)
 
 
-def check_retention_phase_change(exe, folder):
+def check_saturation_phase_change(exe, folder):
     # Sealed, without flow or strain coupling, so only the phase change can
     # alter the water. Under suction the Gardner law holds less water than the
     # saturated law at the same pressure; at positive pressure both hold phi.
     cfg = phase_transition_configuration()
     cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
     cfg['mat'].update(hydraulic_perm='[0]', fluid_bulk_modulus='[7e8,7e8]',
-                      retention_model='[3,0]', retention_alpha='[2e-4,2e-4]')
+                      pore_saturation_option='[3,0]', pore_saturation_alpha='[2e-4,2e-4]')
     cfg['ic']['pore_pressure_value'] = '-5000'
     expect_exit(exe, folder/'suction', 'phase', cfg, 11, message='different saturation')
     cfg['ic']['pore_pressure_value'] = '5000'
@@ -206,7 +206,7 @@ def check_retention_phase_change(exe, folder):
         cells = model.read_field(frame, 'connectivity')
         volume = simplex_volumes(model.read_field(frame, 'coordinate'), cells)
         np.testing.assert_array_equal(model.read_field(frame, 'pore pressure'), 5000.)
-        water.append(float(volume@(model.read_field(frame, 'porosity')*model.read_field(frame, 'saturation'))))
+        water.append(float(volume@(model.read_field(frame, 'porosity')*model.read_field(frame, 'pore saturation'))))
     assert water[0] > 0 and np.ptp(water) == 0, water
 
 
@@ -230,7 +230,7 @@ def main():
         check_porous_boundary(exe, out/'porous-boundary')
         check_nonporous_plane_strain(exe, out/'plane-strain')
         check_phase_transition(exe, out/'phase-transition')
-        check_retention_phase_change(exe, out/'retention-phase-change')
+        check_saturation_phase_change(exe, out/'saturation-phase-change')
     write_json(out/'summary.json', results)
     print(results, flush=True)
 

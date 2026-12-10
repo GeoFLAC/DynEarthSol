@@ -9,7 +9,7 @@ add or remove the uniform excess content of the swept volume. This does not
 check total retained mass. Sealed viscous cases also check the pending
 fixed-stress contribution at the next physical step.
 
-With --retention, check an independent sealed and drained retentive inventory,
+With --unsaturated, check an independent sealed and drained unsaturated inventory,
 and a Gardner column compacted until its Bishop-weighted dilatation would make
 the content fall with pressure. The remesh correction leaves the strain
 unchanged, so the inventory after it keeps the Bishop weight of the pressure
@@ -27,11 +27,11 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional'), str(ROOT/'benchmarks/poromechanics')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 
 
 from des_case import (biot_materials, initial_porosity, material_properties, mean_stress_modulus, read_config,
-                      reset_boundaries, retention_options, run_des, run_model, write_json)
+                      reset_boundaries, pore_saturation_options, run_des, run_model, write_json)
 from des_test_utils import (checkpoint_array, checkpoint_arrays, checkpoint_file, edit_checkpoint,
                             fields, lumped_volumes, physical_differences, runtime_key,
                             simplex_gradients, simplex_heights, simplex_volumes)
@@ -39,13 +39,13 @@ from des_test_utils import (checkpoint_array, checkpoint_arrays, checkpoint_file
 # Gardner soil of low porosity and high residual saturation. Compacted by
 # more than phi*(1-Sr)/alpha_Biot = 1.25%, its Bishop-weighted dilatation
 # alpha*Se*eps_v falls with pressure faster than its pore water rises.
-COMPACTED_SOIL = Retention('gardner', 2e-4, sr=0.5)
+COMPACTED_SOIL = SaturationLaw('gardner', 2e-4, sr=0.5)
 
 # bcflag bits of the faces whose hydraulic type 1 or 2 holds or prescribes pressure.
 PRESSURE_FACES = dict(x0=1, x1=2, y0=4, y1=8, z0=16, z1=32)
 
 
-def configuration(case, retention=None):
+def configuration(case, saturation_law=None):
     cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='flow', max_steps='3', has_marker_output='true',
                       has_output_during_remeshing='true')
@@ -71,8 +71,8 @@ def configuration(case, retention=None):
                               use_global_velocity_scaling=str(case == 'gvs'))
     if case == 'uncoupled':
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
-    if retention is not None:
-        cfg['mat'].update(retention_options(retention))
+    if saturation_law is not None:
+        cfg['mat'].update(pore_saturation_options(saturation_law))
         cfg['ic']['hydrostatic_head'] = '-4'
         if case == 'sealed':
             cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
@@ -111,8 +111,8 @@ def free_pressure_nodes(model, frame, cfg):
     return (model.read_field(frame, 'bcflag').astype(int) & fixed) == 0
 
 
-def inventories(model, frame, cfg, *, cell_volumes=None, retention=None, correction=0.):
-    """Volumes and mobile content of a frame. After a retentive remesh,
+def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, correction=0.):
+    """Volumes and mobile content of a frame. After an unsaturated remesh,
     correction is the pressure shift of the free nodes; it leaves the strain
     unchanged, so the dilatation keeps the Bishop weight from before it."""
     dim = int(model.ndims)
@@ -144,25 +144,25 @@ def inventories(model, frame, cfg, *, cell_volumes=None, retention=None, correct
     pressure = nodal_pressure.mean(axis=1)
     content = storage*pressure
     chi = 1
-    if retention is not None:
-        saturation = retention.sat(nodal_pressure)
+    if saturation_law is not None:
+        saturation = saturation_law.sat(nodal_pressure)
         assert np.any(saturation < 1)
         content += phi*(saturation.mean(axis=1)-1)
         free = free_pressure_nodes(model, frame, cfg)[cells]
-        chi = retention.se(nodal_pressure-correction*free).mean(axis=1)
+        chi = saturation_law.se(nodal_pressure-correction*free).mean(axis=1)
     if feedback:
         strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
         content += alpha*chi*strain
     mobile = float(volume@content)
     result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
                   max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
-    if retention is not None:
+    if saturation_law is not None:
         result['wet'] = bool(np.any(saturation == 1))
         if feedback:
             # Slope of the free nodes' content under a uniform pressure shift
             # if the Bishop weight of the dilatation followed the shift.
             nodal = np.atleast_1d(storage)[:, None] + \
-                (phi*(1-retention.sr)+alpha*strain)[:, None]*retention.dse(nodal_pressure)
+                (phi*(1-saturation_law.sr)+alpha*strain)[:, None]*saturation_law.dse(nodal_pressure)
             result['moving_weight_slope'] = float(np.sum(volume[:, None]/cells.shape[1]*nodal*free))
     return result
 
@@ -365,12 +365,12 @@ def effective_stress_remap(exe, folder, dim, method):
                 maximum_effective_stress_error_pa=max(errors))
 
 
-def viscous_bulk_stress_remap(exe, folder, dim, method, retention=None):
+def viscous_bulk_stress_remap(exe, folder, dim, method, saturation_law=None):
     cfg = stationary_remesh_configuration(dim)
     dt = cfg.getfloat('control', 'fixed_dt')
     pt = method == 'pt'
-    # Retention runs at suction, where the Bishop pressure is Se*p.
-    p0 = 4e4 if retention is None else -4e4
+    # The unsaturated run is at suction, where the equivalent pore pressure is Se*p.
+    p0 = 4e4 if saturation_law is None else -4e4
     cfg['control'].update(has_PT=str(pt).lower(), is_using_mixed_stress='true')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
     cfg['mat'].update(rheology_type='viscous', is_plane_strain='false',
@@ -381,11 +381,11 @@ def viscous_bulk_stress_remap(exe, folder, dim, method, retention=None):
             cfg['bc'].update({f'hbc_{side}': '2', f'hbc_val_{side}': repr(p0),
                               f'num_hbc_period_{side}': '3', f'hbc_period_{side}_ratio': '[1, 1, 2]',
                               f'hbc_period_{side}_time_in_yr': json.dumps([0, jump, jump])})
-    if retention is not None:
-        cfg['mat'].update(retention_options(retention))
+    if saturation_law is not None:
+        cfg['mat'].update(pore_saturation_options(saturation_law))
     mat = material_properties(cfg)
     # Mechanical pressure: p0 in both methods, the PT pending increment included.
-    bishop = p0 if retention is None else float(retention.se(p0))*p0
+    bishop = p0 if saturation_law is None else float(saturation_law.se(p0))*p0
     seed = run_model(exe, folder, cfg, 'seed')
     assert seed.ndims == dim
     x, cells = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
@@ -418,7 +418,7 @@ def viscous_bulk_stress_remap(exe, folder, dim, method, retention=None):
     assert counts[0] != counts[1]
     np.testing.assert_allclose(errors, 0., rtol=0, atol=1e-5,
                                err_msg='Viscous mean total stress before and after remeshing (Pa)')
-    suffix = '' if retention is None else '-retention'
+    suffix = '' if saturation_law is None else '-unsaturated'
     return dict(case=f'{method}-viscous-bulk-stress{suffix}', dimension=dim, cells_before_after=counts,
                 mean_stress_errors_pa=errors)
 
@@ -677,7 +677,7 @@ def remap_case(exe, folder, case, law, ndims=None):
                 if not np.array_equal(*(model.read_field(r['frame'], 'coordinate') for r in (a, b)))]
     log = (folder/'input.log').read_text()
     budgets = [tuple(map(float, m)) for m in re.findall(
-        r'(?:Biot|Retention) content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+); '
+        r'(?:Biot|Unsaturated) content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+); '
         r'dp \[Pa\] = (\S+);', log)]
     mobile_changes = [added-removed+reaction for removed, added, reaction, _ in budgets]
     assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
@@ -685,8 +685,8 @@ def remap_case(exe, folder, case, law, ndims=None):
         assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
     defects, pore_defects, slopes = [], [], []
     for i, (a, b) in enumerate(remeshes):
-        before = inventories(model, a['frame'], cfg, retention=law)
-        after = inventories(model, b['frame'], cfg, retention=law, correction=budgets[i][3])
+        before = inventories(model, a['frame'], cfg, saturation_law=law)
+        after = inventories(model, b['frame'], cfg, saturation_law=law, correction=budgets[i][3])
         if case in ('drained', 'sealed') and law is not None:
             assert before['wet'], (case, a['frame'])
         if 'moving_weight_slope' in before:
@@ -714,7 +714,7 @@ def remap_case(exe, folder, case, law, ndims=None):
         # free pressure rises if the dilatation weight followed it.
         assert min(slopes) < 0, slopes
     if case.startswith('domain'):
-        before, after = (inventories(model, r['frame'], cfg, retention=law) for r in remeshes[-1])
+        before, after = (inventories(model, r['frame'], cfg, saturation_law=law) for r in remeshes[-1])
         np.testing.assert_allclose(after['volume']-before['volume'],
                                   1e-4 if case == 'domain-add' else -1e-4, rtol=1e-7)
         exact = 0
@@ -734,24 +734,24 @@ def main():
     parser.add_argument('executable', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, choices=(2, 3))
-    parser.add_argument('--retention', action='store_true')
+    parser.add_argument('--unsaturated', action='store_true')
     args = parser.parse_args()
     exe, output = args.executable.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     records = []
-    retention = Retention('van_genuchten', 2e-4, 1.6, 0.1) if args.retention else None
-    cases = ('drained', 'sealed', 'compacted') if retention else ('drained', 'sealed', 'explicit', 'gvs',
+    saturation_law = SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1) if args.unsaturated else None
+    cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs',
                                                     'uncoupled', 'domain-add', 'domain-remove',
                                                     'domain-prescribed', 'porosity', 'stiff-fluid')
     for case in cases:
-        law = COMPACTED_SOIL if case == 'compacted' else retention
+        law = COMPACTED_SOIL if case == 'compacted' else saturation_law
         record, dim = remap_case(exe, output/case, case, law, args.ndims)
         records.append(record)
         print('PASS fluid remap', case, flush=True)
-    if retention is not None:
+    if saturation_law is not None:
         for method in ('explicit', 'pt'):
-            case = f'{method}-viscous-bulk-stress-retention'
-            records.append(viscous_bulk_stress_remap(exe, output/case, dim, method, retention))
+            case = f'{method}-viscous-bulk-stress-unsaturated'
+            records.append(viscous_bulk_stress_remap(exe, output/case, dim, method, saturation_law))
             print('PASS fluid remap', case, flush=True)
         write_json(output/'summary.json', dict(passed=True, cases=records))
         return

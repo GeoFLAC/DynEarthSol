@@ -169,12 +169,12 @@ const int pore_slot = NODES_PER_ELEM;
 // Bishop fixed-stress slots: D = mean(p - p_old), E = mean(Se*p - Se_old*p_old)
 // of the last physical step. Retain E=D for a wet step through later suction.
 const int pressure_d_slot = NODES_PER_ELEM + 1;
-const int bishop_e_slot = NODES_PER_ELEM + 2;
+const int equivalent_e_slot = NODES_PER_ELEM + 2;
 
-// Retention laws in the fixed-stress branch with pressure feedback.
+// Saturation laws in the fixed-stress branch with pressure feedback.
 inline bool has_bishop_correction(const Param &param, const Variables &var)
 {
-    return var.mat->has_retention && param.control.has_poroelastic_pressure_feedback &&
+    return var.mat->has_partial_saturation && param.control.has_poroelastic_pressure_feedback &&
            !hydraulic_strain_form(param);
 }
 
@@ -199,7 +199,7 @@ void pressure_increments(const Variables &var, const double_vec &ppressure, cons
     for (int e = 0; e < owned; ++e) {
         const auto value = element_pressure<true>(var,e,ppressure,dppressure,true,false);
         work[e][pressure_d_slot] = value.increment;
-        work[e][bishop_e_slot] = value.bishop;
+        work[e][equivalent_e_slot] = value.equivalent_increment;
     }
 }
 
@@ -214,7 +214,7 @@ struct PorePatch
     #pragma acc routine seq
     int size() const { return count * mat.nmat; }
     #pragma acc routine seq
-    const Retention &law(int k) const { return mat.retention(k % mat.nmat); }
+    const SaturationLaw &law(int k) const { return mat.saturation_law(k % mat.nmat); }
     #pragma acc routine seq
     double weight(int k) const
     {
@@ -567,7 +567,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
         if (option == 0) {
             const double z = (*var.coord)[n][NDIMS-1];
             p = hydrostatic_pore_pressure(weight, z, param.ic.hydrostatic_head);
-            if (side < 0 && pressure_excess != 0 && var.mat->has_retention) {
+            if (side < 0 && pressure_excess != 0 && var.mat->has_partial_saturation) {
                 // The undrained increment assumes saturated storage and chi = 1
                 // from the hydrostatic to the loaded pressure.
                 const double lowest = std::min(p, p + pressure_excess);
@@ -576,11 +576,11 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
                     const int_vec &markers = (*var.elemmarkers)[patch[i]];
                     for (int m = 0; m < var.mat->nmat; ++m) {
                         if (markers[m] == 0 || !var.mat->porous_material(m) ||
-                            retention_wet(var.mat->retention(m), lowest)) continue;
+                            is_saturated(var.mat->saturation_law(m), lowest)) continue;
                         std::cerr << "Node " << n << " at pore pressure " << lowest
                                   << " Pa is below the air entry of material " << m << ".\n";
                         die(EXIT_CONFIG_VALUE, "ic.undrained_uniaxial_load needs every loaded node at or "
-                            "above the air entry pressure of its retention laws.");
+                            "above the air entry pressure of its saturation laws.");
                     }
                 }
             }
@@ -593,7 +593,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
     }
 }
 
-void check_retention_phase_change(const Variables &var, const int_vec2D &before)
+void check_saturation_phase_change(const Variables &var, const int_vec2D &before)
 {
     // A phase change keeps the nodal pressure and the element porosity, so the
     // pore water stays the same only if every material whose marker count
@@ -609,7 +609,7 @@ void check_retention_phase_change(const Variables &var, const int_vec2D &before)
             double s0 = 0;
             for (int m = 0; m < mat.nmat; ++m) {
                 if (after[m] == before[e][m] || !mat.porous_material(m)) continue;
-                const double s = retention_sat(mat.retention(m), p);
+                const double s = saturation(mat.saturation_law(m), p);
                 if (first < 0) {
                     first = m;
                     s0 = s;
@@ -617,9 +617,9 @@ void check_retention_phase_change(const Variables &var, const int_vec2D &before)
                     std::cerr << "Element " << e << " at pore pressure " << p << " Pa: material "
                               << first << " holds saturation " << s0 << ", material " << m
                               << " holds " << s << ".\n";
-                    die(EXIT_CONFIG_VALUE, "A phase change moves markers between retention laws with "
+                    die(EXIT_CONFIG_VALUE, "A phase change moves markers between saturation laws with "
                         "different saturation at the same pressure, which would create or remove pore "
-                        "water. Give both materials the same retention law or keep the transition "
+                        "water. Give both materials the same saturation law or keep the transition "
                         "where both are saturated.");
                 }
             }
@@ -665,9 +665,9 @@ static void pressure_element(const Param &param, const Variables &var, int e,
     coef.mobility = hydraulic_mobility(*var.mat, e);
     coef.volume = volume;
     coef.pore_weight = 0;
-    if (var.mat->has_retention) {
+    if (var.mat->has_partial_saturation) {
         // Pore volume per node, per unit of a material's markers times its
-        // reference porosity; see element_se().
+        // reference porosity; see element_effective_saturation().
         const auto &markers = (*var.elemmarkers)[e];
         double pores = 0;
         for (int m = 0; m < var.mat->nmat; ++m)
@@ -706,7 +706,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
     PROFILE_RANGE(__FUNCTION__);
 
     double source = 0;
-    const bool has_retention = var.mat->has_retention;
+    const bool has_partial_saturation = var.mat->has_partial_saturation;
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     const bool fixed_stress_strain = fixed_stress_strain_source(param);
     const bool mean_stress = hydraulic_mean_stress_source(param);
@@ -715,15 +715,15 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, ppressure, tmp_result, stress, old_mean_stress, param) \
-        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared, has_retention, bishop_term, feedback) reduction(+:source)
+        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared, has_partial_saturation, bishop_term, feedback) reduction(+:source)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, has_retention, bishop_term, feedback) reduction(+:source) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, has_partial_saturation, bishop_term, feedback) reduction(+:source) async
     for (int e = 0; e < mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         ElemCacheAccessor tr = tmp_result[e];
         if (!hydraulic_element(*var.mat, e)) {
             for (int i = 0; i < NODES_PER_ELEM; ++i) tr[i] = 0;
-            if (has_retention) tr[pore_slot] = 0;
+            if (has_partial_saturation) tr[pore_slot] = 0;
             continue;
         }
         PressureElement local;
@@ -734,16 +734,16 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         double pe = coef.source;
         double mobility = coef.mobility;
         double chi = 1;
-        if (has_retention) {
+        if (has_partial_saturation) {
             const int_vec &markers = (*var.elemmarkers)[e];
-            mobility *= element_mean_kr(*var.mat, markers, conn, ppressure, feedback ? &chi : nullptr);
+            mobility *= element_mean_relative_permeability(*var.mat, markers, conn, ppressure, feedback ? &chi : nullptr);
             if (chi != 1) pe *= chi;
             tr[pore_slot] = coef.pore_weight;
         }
         if (fixed_stress_strain)
             pe -= coef.buffer;
         else if (bishop_term) {
-            const double correction = chi * tr[bishop_e_slot] - tr[pressure_d_slot];
+            const double correction = chi * tr[equivalent_e_slot] - tr[pressure_d_slot];
             if (correction != 0)
                 pe += coef.lag * correction * coef.volume / NODES_PER_ELEM / var.dt;
         }
@@ -793,7 +793,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, tdot, ppressure, dppressure, tmp_result) \
-        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, has_retention, mpi_ne, porous_tags, faces) \
+        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, has_partial_saturation, mpi_ne, porous_tags, faces) \
         reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value[0:nbdrytypes_hydro]) \
@@ -829,7 +829,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         }
         double change = -mass * increment;
 
-        if (has_retention) {
+        if (has_partial_saturation) {
             // Below the patch's saturation threshold the content, not the
             // pressure, is advanced; saturated nodes keep the line above.
             const PorePatch pore = {*var.mat, *var.elemmarkers, tmp_result,
@@ -856,7 +856,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
     #pragma acc wait
     if (bad_source_storage)
         die(EXIT_RUNTIME_LOOKUP, "A fluid source reaches a node with invalid hydraulic storage.");
-    if (has_retention && mpi_any(var, invalid))
+    if (has_partial_saturation && mpi_any(var, invalid))
         die_together(EXIT_RUNTIME_NAN, "Unsaturated content update did not converge; check the pressure state.");
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
@@ -981,11 +981,11 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
     return {feedback ? hydraulic_inverse_biot_modulus(*var.mat,e) : hydraulic_storage(param,*var.mat,e),
             feedback && !hydraulic_strain_form(param) ? hydraulic_fixed_stress_lag(*var.mat,e) : 0,
             feedback ? var.mat->alpha_biot(e)*volumetric_strain : 0,
-            volumetric_strain, var.mat->has_retention && hydraulic_element(*var.mat,e) ? var.mat->phi(e) : 0};
+            volumetric_strain, var.mat->has_partial_saturation && hydraulic_element(*var.mat,e) ? var.mat->phi(e) : 0};
 }
 
 // Mobile content and numerical fixed-stress buffer; returns the pressure
-// part of the content. Retentive content is measured from full saturation,
+// part of the content. Unsaturated content is measured from full saturation,
 // storage*p - phi*(1-S), plus the dilatation weighted by Bishop's chi = Se.
 // The mechanical source alpha*chi*d(strain) adds water only as the strain
 // changes, so the dilatation term, exact while chi stays constant, is set
@@ -999,7 +999,7 @@ double remap_content(const Variables &var, int e, int n, const RemapCoefficients
     double pressure_content = coef.storage*p, se = 1;
     if (coef.porosity > 0) {
         double sat;
-        se = element_se(*var.mat,(*var.elemmarkers)[e],p,&sat);
+        se = element_effective_saturation(*var.mat,(*var.elemmarkers)[e],p,&sat);
         pressure_content += coef.porosity*(sat-1);
     }
     value[0] = pressure_content;
@@ -1046,7 +1046,7 @@ void restore_remapped_stress(const Variables &var, PressureFaces faces, bool vis
             const double bulk = var.mat->bulkm(e) * trace((*var.strain)[e]);
             const double mean = plane_strain ? (trace(stress) + (*var.stressyy)[e]) / 3
                                              : trace(stress) / NDIMS;
-            shift = bulk - alpha * (p.mean + p.bishop) - mean;
+            shift = bulk - alpha * (p.equivalent + p.equivalent_increment) - mean;
         } else {
             // Preserve effective stress when free or prescribed pressures change.
             shift = saturated_stress_shift(var, faces, e, free_change, prescribed_change, porous_tags);
@@ -1056,12 +1056,12 @@ void restore_remapped_stress(const Variables &var, PressureFaces faces, bool vis
     }
 }
 
-double retentive_remap_offset(const Variables &var, PressureFaces faces, const uint *porous_tags,
+double unsaturated_remap_offset(const Variables &var, PressureFaces faces, const uint *porous_tags,
                               double difference, double capacity, double tolerance)
 {
     // The shift leaves the strain, and so the dilatation term, unchanged.
     // Saturation is monotone in pressure, so the linear-only shift brackets
-    // the root with zero even where a retention curve is flat.
+    // the root with zero even where a saturation curve is flat.
     const double bound = difference/capacity;
     if (!std::isfinite(bound)) die(EXIT_RUNTIME_NAN,"Invalid fluid remap correction.");
     // The free (element, node) entries, their pore volume and their saturation
@@ -1076,7 +1076,7 @@ double retentive_remap_offset(const Variables &var, PressureFaces faces, const u
             if (pressure_boundary(n, var, faces, porous_tags) >= 0) continue;
             const double p = (*var.ppressure)[n];
             double before;
-            element_se(*var.mat,(*var.elemmarkers)[e],p,&before);
+            element_effective_saturation(*var.mat,(*var.elemmarkers)[e],p,&before);
             entries.push_back({e, p, pores, before});
         }
     }
@@ -1085,7 +1085,7 @@ double retentive_remap_offset(const Variables &var, PressureFaces faces, const u
         double change = 0;
         for (const Entry &k : entries) {
             double after;
-            element_se(*var.mat,(*var.elemmarkers)[k.e],k.p+shift,&after);
+            element_effective_saturation(*var.mat,(*var.elemmarkers)[k.e],k.p+shift,&after);
             change += k.pores*(after-k.sat);
         }
         return change;
@@ -1330,18 +1330,18 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
                                  std::max(magnitude[k]+current_magnitude[k],1e-30);
         if (std::fabs(difference) <= tolerance) continue;
         if (capacity[k] <= 0) reaction[k] = -difference;
-        else if (k == 0 && var.mat->has_retention)
-            correction[k] = retentive_remap_offset(var,faces,porous_tags,difference,capacity[k],tolerance);
+        else if (k == 0 && var.mat->has_partial_saturation)
+            correction[k] = unsaturated_remap_offset(var,faces,porous_tags,difference,capacity[k],tolerance);
         else correction[k] = difference/capacity[k];
         if (!std::isfinite(correction[k])) die(EXIT_RUNTIME_NAN,"Invalid fluid remap correction.");
     }
     // The buffer is -L*dppressure. Reconstruct it independently of real water.
     correction[1] = -correction[1];
     const double mechanical = correction[0]+(lagged ? correction[1] : 0);
-    const bool retention = var.mat->has_retention;
+    const bool partial = var.mat->has_partial_saturation;
     const bool viscous = param.mat.rheol_type == MatProps::rh_viscous;
     // The viscous bulk stress is rebuilt below from the corrected pressure.
-    if (retention && !viscous && (mechanical != 0 || prescribed_change)) {
+    if (partial && !viscous && (mechanical != 0 || prescribed_change)) {
         for (int e = 0; e < var.nelem; ++e) {
             if (!hydraulic_element(*var.mat, e)) continue;
             double bishop_change = 0;
@@ -1353,8 +1353,8 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
                 const bool free = pressure_boundary(n, var, faces, porous_tags) < 0;
                 const double before = !free && prescribed_change ? p - (*prescribed_change)[n] : p;
                 const double after = free ? p+mechanical : p;
-                const double se_after = element_se(*var.mat,markers,after);
-                const double se_before = element_se(*var.mat,markers,before);
+                const double se_after = element_effective_saturation(*var.mat,markers,after);
+                const double se_before = element_effective_saturation(*var.mat,markers,before);
                 wet = wet && se_after == 1 && se_before == 1;
                 bishop_change += se_after*after - se_before*before;
             }
@@ -1372,17 +1372,17 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         (*var.ppressure)[n] += correction[0];
         (*var.dppressure)[n] += correction[1];
     }
-    if (viscous || (!retention && (mechanical != 0 || prescribed_change)))
+    if (viscous || (!partial && (mechanical != 0 || prescribed_change)))
         restore_remapped_stress(var, faces, viscous, lagged, mechanical, prescribed_change, porous_tags);
-    // The retentive dilatation term keeps its remapped value; see remap_content().
-    double remaining[2] = {retention ? remapped_dilatation : 0, 0};
+    // The unsaturated dilatation term keeps its remapped value; see remap_content().
+    double remaining[2] = {partial ? remapped_dilatation : 0, 0};
     for (int e = 0; e < var.nelem; ++e) {
         const auto coef = remap_coefficients(param,var,e);
         const double volume = (*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             double value[2];
             const double pressure_content = remap_content(var,e,(*var.connectivity)[e][j],coef,feedback,value);
-            if (retention) value[0] = pressure_content;
+            if (partial) value[0] = pressure_content;
             for (int k = 0; k < 2; ++k) remaining[k] += volume*value[k]/NODES_PER_ELEM;
         }
     }
@@ -1392,7 +1392,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             die(EXIT_INTERNAL_ASSERT,"Fluid remapping fails its inventory constraint.");
     std::printf("    %s content remap: removed/added/Dirichlet [m^%d] = %.17g %.17g %.17g; "
                 "dp [Pa] = %.17g; buffer correction [m^%d] = %.17g\n",
-                var.mat->has_retention ? "Retention" : "Biot",
+                var.mat->has_partial_saturation ? "Unsaturated" : "Biot",
                 NDIMS,total-mapped[0],imported[0],reaction[0],correction[0],NDIMS,
                 capacity[1]*(-correction[1]));
 }

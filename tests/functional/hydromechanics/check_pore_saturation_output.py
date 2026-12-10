@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Check retention cell fields across material interfaces in VTK-HDF and converted VTU output.
+"""Check pore saturation cell fields across material interfaces in VTK-HDF and converted VTU output.
 
 Six-point meshes deliberately have nnode == nelem in both dimensions, so
-array length cannot identify field association. Three retention laws with
+array length cannot identify field association. Three saturation laws with
 different reference porosities share interface nodes. Independent Python laws
 and saved marker counts define the element values: saturation and effective
 saturation average the materials by pore volume, relative permeability by
@@ -20,15 +20,15 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 import check_bishop_cell as cell
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 
-FIELDS = ('saturation', 'effective saturation', 'relative permeability', 'bulk density')
-LAWS = (Retention('van_genuchten', .001, 1.6, .1),
-        Retention('brooks_corey', .001, .8, .05), Retention('gardner', .002, sr=.2))
+FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability', 'bulk density')
+LAWS = (SaturationLaw('van_genuchten', .001, 1.6, .1),
+        SaturationLaw('brooks_corey', .001, .8, .05), SaturationLaw('gardner', .002, sr=.2))
 PHI = np.array([.05, .3, .5])
 
 
-from des_case import digest, file_hashes, reset_boundaries, retention_options, run_des, run_solver, write_json
+from des_case import digest, file_hashes, reset_boundaries, pore_saturation_options, run_des, run_solver, write_json
 
 def polygon(ndims):
     if ndims == 2:
@@ -59,9 +59,9 @@ def config(ndims, pressure, active=True):
     cfg['ic']['porosity_by_mattype'] = json.dumps(PHI.tolist())
     cfg['mat'].update(num_materials='3', rho0='[2650,2650,2650]',
                       fluid_rho0='[1000,1000,1000]', hydraulic_perm='[0,0,0]', alpha='[0,0,0]',
-                      is_plane_strain=str(ndims == 2).lower(), **retention_options(*LAWS))
+                      is_plane_strain=str(ndims == 2).lower(), **pore_saturation_options(*LAWS))
     if not active:
-        cfg['mat']['retention_model'] = '[0,0,0]'
+        cfg['mat']['pore_saturation_option'] = '[0,0,0]'
     return cfg
 
 
@@ -82,13 +82,13 @@ def compare(folder, active):
     if active:
         pressure = model.read_field(frame, 'pore pressure')[conn]
         expected = {}
-        for name, method in (('saturation', 'sat'), ('effective saturation', 'se'), ('relative permeability', 'kr')):
+        for name, method in (('pore saturation', 'sat'), ('effective pore saturation', 'se'), ('relative permeability', 'kr')):
             per_material = np.stack([getattr(law, method)(pressure).mean(axis=1) for law in LAWS], axis=1)
             if name == 'relative permeability':
                 expected[name] = np.sum(per_material*weights, axis=1)
             else:
                 expected[name] = np.sum(per_material*pores, axis=1)/porosity
-        expected['bulk density'] = 2650*(1-porosity)+1000*porosity*expected['saturation']
+        expected['bulk density'] = 2650*(1-porosity)+1000*porosity*expected['pore saturation']
         for name, values in expected.items():
             actual = model.read_field(frame, name)
             assert actual.shape == (len(conn),) and np.isfinite(actual).all()
@@ -97,7 +97,7 @@ def compare(folder, active):
         for name in FIELDS:
             try: model.read_field(frame, name)
             except KeyError: pass
-            else: raise AssertionError(f'Disabled retention emits {name}')
+            else: raise AssertionError(f'Disabled partial saturation emits {name}')
     import h5py
     with h5py.File(model.get_fn(frame), 'r') as stream:
         cells, points = stream['VTKHDF/grid/CellData'], stream['VTKHDF/grid/PointData']

@@ -28,7 +28,7 @@ def analyze(config, until=None):
     assert cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     assert not cfg.getboolean('control', 'has_moving_mesh', fallback=True)
 
-    assert not any(json.loads(cfg.get('mat', 'retention_model', fallback='[0]')))
+    assert not any(json.loads(cfg.get('mat', 'pore_saturation_option', fallback='[0]')))
 
     def uniform(values, name):
         assert len(set(values)) == 1, ('nonuniform coefficient', name)

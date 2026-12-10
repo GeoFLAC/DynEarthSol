@@ -130,24 +130,24 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
 }
 
 // Marker-weighted relative permeability of an element's materials at pressure p.
-// effective and sat, if given, receive the pore-volume means of element_se().
+// effective and sat, if given, receive the pore-volume means of element_effective_saturation().
 #pragma acc routine seq
-inline double element_kr(const MatProps &mat, const int_vec &markers, double p,
+inline double element_relative_permeability(const MatProps &mat, const int_vec &markers, double p,
                          double *effective = nullptr, double *sat = nullptr)
 {
-    if (mat.nmat == 1 && mat.porous_material(0) && !effective && !sat) return retention_kr(mat.retention(0), p);
+    if (mat.nmat == 1 && mat.porous_material(0) && !effective && !sat) return relative_permeability(mat.saturation_law(0), p);
     double kr = 0, se = 0, s = 0, pores = 0;
     int total = 0;
     for (int m = 0; m < mat.nmat; ++m) {
         if (markers[m] == 0 || !mat.porous_material(m)) continue;
-        const Retention &r = mat.retention(m);
-        double se_m;
-        const double kr_m = retention_kr(r, p, effective || sat ? &se_m : nullptr);
+        const SaturationLaw &r = mat.saturation_law(m);
+        double se_m = 1;
+        const double kr_m = relative_permeability(r, p, effective || sat ? &se_m : nullptr);
         const double w = markers[m] * mat.material_porosity(m);
         if (mat.nmat == 1) kr = kr_m;
         else kr += markers[m] * kr_m;
         if (effective) se += w * se_m;
-        if (sat) s += w * retention_sat_of_se(r, se_m);
+        if (sat) s += w * saturation_of_effective(r, se_m);
         total += markers[m];
         pores += w;
     }
@@ -165,19 +165,19 @@ inline double element_kr(const MatProps &mat, const int_vec &markers, double p,
 // given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
 // its marker count times its reference porosity, its share of the pores, so
 // that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
-// so the element's Bishop pressure is Se*p. Both are exactly 1 where every
+// so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
 // present law is saturated.
 #pragma acc routine seq
-inline double element_se(const MatProps &mat, const int_vec &markers, double p, double *sat = nullptr)
+inline double element_effective_saturation(const MatProps &mat, const int_vec &markers, double p, double *sat = nullptr)
 {
     double se = 0, s = 0, pores = 0;
     for (int m = 0; m < mat.nmat; ++m) {
         if (markers[m] == 0 || !mat.porous_material(m)) continue;
-        const Retention &r = mat.retention(m);
+        const SaturationLaw &r = mat.saturation_law(m);
         const double w = markers[m] * mat.material_porosity(m);
-        const double se_m = retention_se(r, p);
+        const double se_m = effective_saturation(r, p);
         se += w * se_m;
-        s += w * retention_sat_of_se(r, se_m);
+        s += w * saturation_of_effective(r, se_m);
         pores += w;
     }
     if (sat) *sat = pores > 0 ? s / pores : 1;
@@ -195,7 +195,7 @@ inline double element_mean_saturation(const MatProps &mat, const int_vec &marker
     double s = 0, se = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         double sat;
-        se += element_se(mat, markers, p[conn[j]], &sat);
+        se += element_effective_saturation(mat, markers, p[conn[j]], &sat);
         s += sat;
     }
     if (se_mean) *se_mean = se / NODES_PER_ELEM;
@@ -203,14 +203,14 @@ inline double element_mean_saturation(const MatProps &mat, const int_vec &marker
 }
 
 #pragma acc routine seq
-inline double element_mean_kr(const MatProps &mat, const int_vec &markers,
+inline double element_mean_relative_permeability(const MatProps &mat, const int_vec &markers,
                               ConstConnAccessor conn, const double_vec &p,
                               double *se_mean = nullptr, double *sat_mean = nullptr)
 {
     double kr = 0, se = 0, s = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         double se_j, s_j;
-        kr += element_kr(mat, markers, p[conn[j]], se_mean ? &se_j : nullptr,
+        kr += element_relative_permeability(mat, markers, p[conn[j]], se_mean ? &se_j : nullptr,
                          sat_mean ? &s_j : nullptr);
         if (se_mean) se += se_j;
         if (sat_mean) s += s_j;
@@ -227,11 +227,12 @@ inline double hydrostatic_pore_pressure(double weight, double z, double head)
 }
 
 // Element means of the nodal pressure terms. increment is the pending raw
-// change dp and bishop its Bishop counterpart, equal to it while saturated.
-// mean is the Bishop pressure at the current level, so mean + bishop is the
-// Bishop pressure at the mechanical time level.
+// change dp and equivalent_increment the matching change of the equivalent
+// pore pressure (Bishop's Se*p), equal to it while saturated. equivalent is
+// the equivalent pore pressure at the current level, so equivalent +
+// equivalent_increment is its value at the mechanical time level.
 struct ElementPressure {
-    double increment, bishop, mean;
+    double increment, equivalent_increment, equivalent;
 };
 
 // The hydraulic residual and constitutive increment use opposite signs.
@@ -240,11 +241,11 @@ struct ElementPressure {
 template <bool residual>
 inline ElementPressure element_pressure(const Variables &var, int e,
                                         const double_vec &p, const double_vec &dp,
-                                        bool increment, bool mean)
+                                        bool increment, bool equivalent)
 {
     ConstConnAccessor conn = (*var.connectivity)[e];
     const int_vec &markers = (*var.elemmarkers)[e];
-    const bool retention = increment && var.mat->has_retention;
+    const bool partial = increment && var.mat->has_partial_saturation;
     ElementPressure value = {0, 0, 0};
     bool saturated = true;
     #pragma acc loop seq
@@ -254,17 +255,17 @@ inline ElementPressure element_pressure(const Variables &var, int e,
             if constexpr (residual) value.increment -= dp[n] / NODES_PER_ELEM;
             else value.increment += dp[n] / double(NODES_PER_ELEM);
         }
-        if (!retention && !mean) continue;
-        const double se = var.mat->has_retention ? element_se(*var.mat, markers, p[n]) : 1;
-        if (mean) value.mean += se * p[n] / NODES_PER_ELEM;
-        if (!retention) continue;
+        if (!partial && !equivalent) continue;
+        const double se = var.mat->has_partial_saturation ? element_effective_saturation(*var.mat, markers, p[n]) : 1;
+        if (equivalent) value.equivalent += se * p[n] / NODES_PER_ELEM;
+        if (!partial) continue;
         const double old = p[n] + dp[n];
-        const double se_old = element_se(*var.mat, markers, old);
+        const double se_old = element_effective_saturation(*var.mat, markers, old);
         if (se != 1 || se_old != 1) saturated = false;
-        if constexpr (residual) value.bishop += (se * p[n] - se_old * old) / NODES_PER_ELEM;
-        else value.bishop += (se_old * old - se * p[n]) / double(NODES_PER_ELEM);
+        if constexpr (residual) value.equivalent_increment += (se * p[n] - se_old * old) / NODES_PER_ELEM;
+        else value.equivalent_increment += (se_old * old - se * p[n]) / double(NODES_PER_ELEM);
     }
-    if (saturated) value.bishop = value.increment;
+    if (saturated) value.equivalent_increment = value.increment;
     return value;
 }
 
@@ -306,10 +307,10 @@ private:
 // PT constitutive trials must not advance transport or its stress reference.
 void initial_hydrostatic_state(const Param &param, const Variables &var,
                               double_vec &ppressure, double_vec &dppressure);
-// Stops a phase change that moves markers between retention laws holding
+// Stops a phase change that moves markers between saturation laws holding
 // different saturations at a node's pressure; before holds the element marker
 // counts from just before the change.
-void check_retention_phase_change(const Variables &var, const int_vec2D &before);
+void check_saturation_phase_change(const Variables &var, const int_vec2D &before);
 void update_old_mean_stress(const Param &param, const Variables &var,
                            tensor_t &stress, double_vec &old_mean_stress);
 

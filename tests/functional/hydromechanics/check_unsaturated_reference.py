@@ -16,16 +16,16 @@ from scipy.linalg import expm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] /
                        'benchmarks' / 'poromechanics'))
-from unsaturated_reference import (Column, Retention, advance_content, bishop_column,
-                                   bishop_pressure,
+from unsaturated_reference import (Column, SaturationLaw, advance_content, bishop_column,
+                                   equivalent_pore_pressure,
                                    content, content_slope, eigenvalues, srivastava_yeh,
                                    steady_pressure)
 
 GAMMA = 1000.0 * 9.81
 PHI = 0.4
-LAWS = (Retention('van_genuchten', 1 / 5e3, 1.6, 0.1),
-        Retention('brooks_corey', 1 / 3e3, 0.8, 0.05),
-        Retention('gardner', 2 / GAMMA))
+LAWS = (SaturationLaw('van_genuchten', 1 / 5e3, 1.6, 0.1),
+        SaturationLaw('brooks_corey', 1 / 3e3, 0.8, 0.05),
+        SaturationLaw('gardner', 2 / GAMMA))
 # Srivastava and Yeh (1991) example: alpha = 0.1/cm, L = 100 cm, Ks = 1 cm/h.
 SY = dict(length=1.0, alpha=10.0, ks=1 / 3.6e5, dtheta=0.4)
 SY_Q = dict(qa=0.1 * SY['ks'], qb=0.9 * SY['ks'])
@@ -56,7 +56,7 @@ class Constitutive(unittest.TestCase):
                 np.testing.assert_array_equal(ret.se(p), 1.0)
                 np.testing.assert_array_equal(ret.kr(p), 1.0)
                 np.testing.assert_array_equal(ret.dse(p), 0.0)
-                np.testing.assert_array_equal(bishop_pressure(ret, p), p)
+                np.testing.assert_array_equal(equivalent_pore_pressure(ret, p), p)
                 self.assertLess(float(ret.se(-1e9)), 1e-3)
                 self.assertLess(float(ret.kr(-1e9)), 1e-9)
 
@@ -94,7 +94,7 @@ class Constitutive(unittest.TestCase):
         for args in (('nope', 1.0), ('gardner', 0.0), ('van_genuchten', 1.0, 1.0),
                      ('brooks_corey', 1.0, 0.0), ('gardner', 1.0, None, 1.0)):
             with self.assertRaises(ValueError):
-                Retention(*args)
+                SaturationLaw(*args)
 
 
 class Inversion(unittest.TestCase):
@@ -157,7 +157,7 @@ class SrivastavaYeh(unittest.TestCase):
 class ExplicitColumn(unittest.TestCase):
     def test_gardner_transient_second_order(self):
         """Gardner column without storage, local bound, against the exact series."""
-        ret = Retention('gardner', SY['alpha'] / GAMMA)
+        ret = SaturationLaw('gardner', SY['alpha'] / GAMMA)
         perm = SY['ks'] * 1e-3 / GAMMA
         t = 0.5 * SY['dtheta'] / (SY['alpha'] * SY['ks'])
         errors = []
@@ -178,8 +178,8 @@ class ExplicitColumn(unittest.TestCase):
         """Any storage gives the same steady profile; the error falls with h."""
         perm = 1e-12
         q = 0.5 * perm * GAMMA / 1e-3
-        for ret, ratio in ((Retention('van_genuchten', 1 / 2e3, 2.0, 0.1), 3.5),
-                           (Retention('brooks_corey', 1 / 1e3, 1.5, 0.05), 1.5)):
+        for ret, ratio in ((SaturationLaw('van_genuchten', 1 / 2e3, 2.0, 0.1), 3.5),
+                           (SaturationLaw('brooks_corey', 1 / 1e3, 1.5, 0.05), 1.5)):
             errors = []
             for n in (11, 21):
                 z = np.linspace(0, 2.0, n)
@@ -222,7 +222,7 @@ class ExplicitColumn(unittest.TestCase):
         self.assertLess(np.max(np.abs(p - ref)), 0.02 * np.max(np.abs(p + GAMMA * z)))
 
     def test_local_bound_retries_keep_monotone_steps(self):
-        ret = Retention('gardner', SY['alpha'] / GAMMA)
+        ret = SaturationLaw('gardner', SY['alpha'] / GAMMA)
         perm = SY['ks'] * 1e-3 / GAMMA
         z = np.linspace(0, SY['length'], 41)
         col = Column(z, ret, phi=SY['dtheta'], storage=0.0, perm=perm)
@@ -274,7 +274,7 @@ class BishopColumn(unittest.TestCase):
             dse = ret.se(p1) - ret.se(p0)
             above = cumulative_trapezoid(dse[::-1], z, initial=0)[::-1]  # int_z^H dSe
             dsig = -GAMMA * COLUMN['phi'] * (1 - ret.sr) * above
-            eps = (dsig + COLUMN['biot'] * (bishop_pressure(ret, p1) - bishop_pressure(ret, p0))) / MOD
+            eps = (dsig + COLUMN['biot'] * (equivalent_pore_pressure(ret, p1) - equivalent_pore_pressure(ret, p0))) / MOD
             u = cumulative_trapezoid(eps, z, initial=0)
             pick = np.arange(0, z.size, 20000)
             exact = bishop_column(ret, z[pick], table0=9.0, table1=3.0, **COLUMN)

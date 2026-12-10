@@ -76,9 +76,9 @@ def config(ndims, h, steps):
                       biot_coeff=f"[{p['biot']!r}]",
                       fluid_bulk_modulus=f"[{p['fluid_bulk']!r}]",
                       hydraulic_perm=f"[{p['permeability']!r}]", fluid_visc=f"[{p['viscosity']!r}]",
-                      fluid_rho0=f'[{RHO!r}]', fluid_alpha='[0]', retention_model='[1]',
-                      retention_alpha=f"[{p['vg_alpha']!r}]", retention_n=f"[{p['vg_n']!r}]",
-                      residual_saturation=f"[{p['sr']!r}]")
+                      fluid_rho0=f'[{RHO!r}]', fluid_alpha='[0]', pore_saturation_option='[1]',
+                      pore_saturation_alpha=f"[{p['vg_alpha']!r}]", pore_saturation_n=f"[{p['vg_n']!r}]",
+                      pore_saturation_residual=f"[{p['sr']!r}]")
     return cfg
 
 

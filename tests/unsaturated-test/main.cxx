@@ -18,24 +18,24 @@ const int max_patch = 4;
 // A node patch stored in flat arrays: entries [c*max_patch, c*max_patch + count).
 struct FlatPatch
 {
-    const Retention *laws;
+    const SaturationLaw *laws;
     const int *id;
     const double *w;
     int first, count;
     #pragma acc routine seq
     int size() const { return count; }
     #pragma acc routine seq
-    const Retention &law(int k) const { return laws[id[first + k]]; }
+    const SaturationLaw &law(int k) const { return laws[id[first + k]]; }
     #pragma acc routine seq
     double weight(int k) const { return w[first + k]; }
 };
 
-const Retention law_table[] = {
-    {retention_van_genuchten, 1 / 5e3, 1.6, 0.1},
-    {retention_van_genuchten, 1 / 2e4, 3.0, 0.0},
-    {retention_brooks_corey, 1 / 3e3, 0.8, 0.05},
-    {retention_gardner, 2 / 9810.0, 0.0, 0.0},
-    {retention_saturated, 1e-4, 2.0, 0.0},
+const SaturationLaw law_table[] = {
+    {saturation_van_genuchten, 1 / 5e3, 1.6, 0.1},
+    {saturation_van_genuchten, 1 / 2e4, 3.0, 0.0},
+    {saturation_brooks_corey, 1 / 3e3, 0.8, 0.05},
+    {saturation_gardner, 2 / 9810.0, 0.0, 0.0},
+    {saturation_full, 1e-4, 2.0, 0.0},
 };
 const int nlaw = sizeof(law_table) / sizeof(law_table[0]);
 
@@ -92,7 +92,7 @@ void advance_all(const Cases &c, bool serial, std::vector<double> &x,
     x.assign(n, 0);
     change.assign(n, 0);
     invalid.assign(n, 0);
-    const Retention *laws = law_table;
+    const SaturationLaw *laws = law_table;
     const int *id = c.id.data(), *count = c.count.data();
     const double *w = c.w.data(), *hm = c.hmass.data(), *p = c.p.data(), *dm = c.dm.data();
     double *xo = x.data(), *co = change.data();
@@ -118,24 +118,24 @@ void advance_all(const Cases &c, bool serial, std::vector<double> &x,
     }
 }
 
-// se, dse, sat, kr and Bishop pressure for each law at each pressure.
+// se, dse, sat, kr and equivalent pore pressure for each law at each pressure.
 void evaluate_all(const std::vector<double> &pv, bool serial, std::vector<double> &out)
 {
     const int n = static_cast<int>(pv.size()), m = nlaw * n * 5;
     out.assign(m, 0);
-    const Retention *laws = law_table;
+    const SaturationLaw *laws = law_table;
     const double *p = pv.data();
     double *o = out.data();
     if (serial) {
         for (int j = 0; j < nlaw * n; ++j) {
-            const Retention &r = laws[j / n];
+            const SaturationLaw &r = laws[j / n];
             const double x = p[j % n];
             double dse;
-            o[5*j] = retention_se(r, x, &dse);
+            o[5*j] = effective_saturation(r, x, &dse);
             o[5*j+1] = dse;
-            o[5*j+2] = retention_sat(r, x);
-            o[5*j+3] = retention_kr(r, x);
-            o[5*j+4] = bishop_pressure(r, x);
+            o[5*j+2] = saturation(r, x);
+            o[5*j+3] = relative_permeability(r, x);
+            o[5*j+4] = equivalent_pore_pressure(r, x);
         }
         return;
     }
@@ -145,14 +145,14 @@ void evaluate_all(const std::vector<double> &pv, bool serial, std::vector<double
     #pragma omp parallel for
 #endif
     for (int j = 0; j < nlaw * n; ++j) {
-        const Retention &r = laws[j / n];
+        const SaturationLaw &r = laws[j / n];
         const double x = p[j % n];
         double dse;
-        o[5*j] = retention_se(r, x, &dse);
+        o[5*j] = effective_saturation(r, x, &dse);
         o[5*j+1] = dse;
-        o[5*j+2] = retention_sat(r, x);
-        o[5*j+3] = retention_kr(r, x);
-        o[5*j+4] = bishop_pressure(r, x);
+        o[5*j+2] = saturation(r, x);
+        o[5*j+3] = relative_permeability(r, x);
+        o[5*j+4] = equivalent_pore_pressure(r, x);
     }
 }
 
@@ -193,13 +193,13 @@ int main()
     bool finite = true;
     for (std::size_t j = 0; j < host.size(); ++j) {
         finite = finite && std::isfinite(dev[j]);
-        // A backend can flush subnormal Se to zero. Bishop pressure scales
+        // A backend can flush subnormal Se to zero. The equivalent pore pressure scales
         // that underflow by the magnitude of the applied pressure.
         const double scale = j%5 == 4 ? std::max(1.0,std::fabs(pv[(j/5)%pv.size()])) : 1.0;
         if (std::fabs(host[j]-dev[j]) > std::numeric_limits<double>::min()*scale)
             worst = std::max(worst, rel(host[j], dev[j]));
     }
-    check(finite && worst <= 1e-12, "retention values: max relative host/parallel difference", worst);
+    check(finite && worst <= 1e-12, "saturation law values: max relative host/parallel difference", worst);
 
     const char *names[] = {"saturated", "unsaturated", "mixed"};
     for (int kind = 0; kind < 3; ++kind) {

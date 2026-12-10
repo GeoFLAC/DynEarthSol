@@ -88,16 +88,18 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
-- Richards transport uses the retention law selected by `mat.retention_model`
-  (van Genuchten–Mualem, Brooks–Corey–Burdine or Gardner) for each material.
+- Richards transport uses the pore saturation law selected by
+  `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
+  Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
+  `_residual`; output adds `pore saturation` and `effective pore saturation`.
   Saturation enters Bishop effective stress and the partly saturated bulk
   weight. `ic.hydrostatic_head` sets the initial hydrostatic water table.
   Remeshing conserves water content, which is the saturated Biot content
   where every node is wet, and reports domain exchange and prescribed-pressure
   reactions. In a mixed element, each material holds water in proportion to
-  its pore volume. Retention needs `control.is_quasi_static`. A run stops
-  when a phase change would alter the saturation at a node's pressure, or
-  when an undrained initial load leaves a node below a retention law's
+  its pore volume. Partial saturation needs `control.is_quasi_static`. A run
+  stops when a phase change would alter the saturation at a node's pressure,
+  or when an undrained initial load leaves a node below a saturation law's
   air-entry pressure.
 
 - Vertical rate-controlled wells in `[fluid_source]` share one period table
@@ -117,8 +119,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Infiltration, Bishop stress and gravity drainage checks enforce pressure,
   settlement and fluid balance error limits against independent reference
   solutions. With `--check-convergence`, the Bishop column and drainage
-  checks also refine the mesh and the timestep separately. Retention laws in
-  their saturated range must reproduce saturated flow bit for bit.
+  checks also refine the mesh and the timestep separately. Pore saturation
+  laws in their saturated range must reproduce saturated flow bit for bit.
 
 - Independent Theis analytical benchmark reference for pumping, injection,
   rate changes and shut-in, with standalone checks requiring NumPy/SciPy.

@@ -2,24 +2,24 @@
 
 Contents:
 
-- ``Retention``: van Genuchten-Mualem, Brooks-Corey-Burdine and Gardner
+- ``SaturationLaw``: van Genuchten-Mualem, Brooks-Corey-Burdine and Gardner
   exponential saturation and relative-permeability laws;
 - ``content`` / ``content_slope`` / ``advance_content``: the nodal fluid
   content F(p) = phi*S(p) + s*p that the explicit update conserves, and the
   pointwise pressure for a given content increment;
-- ``bishop_pressure``: the equivalent pore pressure chi*p for the mechanics;
+- ``equivalent_pore_pressure``: the equivalent pore pressure chi*p for the mechanics;
 - ``Column``: a 1D vertical model of the explicit DES update (lumped P1
   storage, element mobility, conservative content update, local inversion);
 - ``srivastava_yeh``: exact transient infiltration for the Gardner model
   (Srivastava and Yeh, 1991, Water Resour. Res. 27(5), 753-762);
 - ``steady_pressure``: exact steady infiltration profile above a water table
-  for any retention law;
+  for any saturation law;
 - ``bishop_column``: exact drained settlement of an elastic, laterally
   confined column when its water table moves (verification level U8).
 
 Conventions follow DES: z upward, pore pressure p positive in compression
 (p = rho*g*psi for pressure head psi), suction is -p, and pressure enters
-Darcy as q = -(k*kr/mu)*(grad p + rho*g*e_z). Retention ``alpha`` is in 1/Pa.
+Darcy as q = -(k*kr/mu)*(grad p + rho*g*e_z). SaturationLaw ``alpha`` is in 1/Pa.
 Infiltration flux is positive into the domain. The derivation and the
 explicit stability argument are in https://geoflac.github.io/des3d/docs/theory/poromechanics#partly-saturated-flow.
 
@@ -35,7 +35,7 @@ from scipy.optimize import brentq
 MODELS = ('van_genuchten', 'brooks_corey', 'gardner')
 
 
-class Retention:
+class SaturationLaw:
     """Effective saturation Se(p), saturation S(p) and kr(p) for one material.
 
     van_genuchten: Se = (1 + (alpha*s)^n)^-m, m = 1 - 1/n, Mualem kr.
@@ -164,7 +164,7 @@ def advance_content(ret, phi, s, p, dm, iterations=100):
     return out
 
 
-def bishop_pressure(ret, p):
+def equivalent_pore_pressure(ret, p):
     """Equivalent pore pressure pi = chi*p with Bishop chi = Se (Lu et al., 2010,
     doi:10.1029/2009WR008646). Effective stress is sigma' = sigma + alpha*pi,
     tension positive; pi = p when saturated. Mechanics and porosity take the
@@ -342,7 +342,7 @@ def bishop_column(ret, z, *, height, table0, table1, phi, biot, bulk, shear,
     gamma = rho * g
     modulus = bulk + 4 * shear / 3
     p = lambda x, t: -gamma * (x - t)
-    dpi = lambda x: float(bishop_pressure(ret, p(x, table1)) - bishop_pressure(ret, p(x, table0)))
+    dpi = lambda x: float(equivalent_pore_pressure(ret, p(x, table1)) - equivalent_pore_pressure(ret, p(x, table0)))
     dse = lambda x: float(ret.se(p(x, table1)) - ret.se(p(x, table0)))
     # Kinks: each water table, and the Brooks-Corey air-entry height above it.
     kinks = [t + d for t in (table0, table1) for d in (0.0, -ret.p_sat / gamma)]

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Retention laws in their saturated range reproduce saturated flow bit for bit.
+"""Pore saturation laws in their saturated range reproduce saturated flow bit for bit.
 
-Each case runs twice with one executable: with retention laws whose
-saturation threshold no node crosses, and without the retention keys, which
-is saturated flow and also an input for builds without retention.
+Each case runs twice with one executable: with saturation laws whose
+saturation threshold no node crosses, and without the saturation keys, which
+is saturated flow and also an input for builds without partial saturation.
 Every saved physical field that both runs write must be identical. The
-retention run also writes saturation, effective saturation and relative
+unsaturated run also writes pore saturation, effective pore saturation and relative
 permeability, which must be 1, and bulk density.
 
   two-laws      PT column of check_bishop_column.py: van Genuchten below
@@ -31,12 +31,12 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'benchmarks'/'poromechanics'), str(ROOT/'tests'/'functional')]
 from Dynearthsol import YEAR2SEC
 from des_test_utils import checkpoint_array, fields, physical_differences, record_name
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 
 import check_bishop_column as column
-from des_case import read_config, retention_options, run_des, write_json
+from des_case import read_config, pore_saturation_options, run_des, write_json
 
-RETENTION_FIELDS = ('saturation', 'effective saturation', 'relative permeability', 'bulk density')
+UNSATURATED_FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability', 'bulk density')
 
 
 def tables(cfg, high, low):
@@ -62,20 +62,20 @@ def cases(ndims):
     remesh['sim']['max_steps'] = '6'
     remesh['control']['PT_absolute_tolerance'] = '1e-8'
     remesh['ic']['hydrostatic_head'] = '0.5'
-    remesh['mat'].update(retention_options(Retention('van_genuchten', 2e-4, 1.6, 0.1)))
+    remesh['mat'].update(pore_saturation_options(SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1)))
     return {'two-laws': two_laws, 'brooks-corey': brooks_corey, 'explicit': explicit, 'remesh': remesh}
 
 
 def saturated(cfg):
     cfg = copy.deepcopy(cfg)
-    for key in retention_options(Retention('gardner', 1.0)):
+    for key in pore_saturation_options(SaturationLaw('gardner', 1.0)):
         del cfg['mat'][key]
     return cfg
 
 
 def compare(folder, name):
     """Compare every saved frame of the two runs; return the number of compared payloads."""
-    wet, dry = folder/'retention', folder/'saturated'
+    wet, dry = folder/'unsaturated', folder/'saturated'
     frames = sorted(p.name for p in wet.glob(f'{name}.save.*.vtkhdf'))
     assert frames and frames == sorted(p.name for p in dry.glob(f'{name}.save.*.vtkhdf')), folder
     payloads = 0
@@ -83,12 +83,12 @@ def compare(folder, name):
         stem = frame[:-len('.vtkhdf')]
         a, b = fields(wet/stem), fields(dry/stem)
         only = {record_name(k) for k in a.keys() - b.keys()}
-        assert only == set(RETENTION_FIELDS), (frame, sorted(only))
+        assert only == set(UNSATURATED_FIELDS), (frame, sorted(only))
         assert b.keys() <= a.keys(), (frame, sorted(b.keys() - a.keys()))
         different = physical_differences({k: a[k] for k in b}, b)
         assert not different, (frame, different)
         payloads += len(b)
-        for field in RETENTION_FIELDS[:3]:
+        for field in UNSATURATED_FIELDS[:3]:
             np.testing.assert_array_equal(checkpoint_array(wet/stem, field), 1.0, err_msg=f'{frame} {field}')
     return payloads, len(frames)
 
@@ -104,15 +104,15 @@ def main():
     summary = {}
     for case, cfg in cases(a.ndims).items():
         name = cfg['sim']['modelname']
-        for label, run in (('retention', cfg), ('saturated', saturated(cfg))):
+        for label, run in (('unsaturated', cfg), ('saturated', saturated(cfg))):
             run_des(exe, out/case/label, name, run, timeout=1800)
         if case == 'remesh':
-            assert 'Remeshing finished.' in (out/case/'retention'/f'{name}.log').read_text(), case
+            assert 'Remeshing finished.' in (out/case/'unsaturated'/f'{name}.log').read_text(), case
         payloads, frames = compare(out/case, name)
         summary[case] = dict(frames=frames, payloads=payloads)
         print(case, summary[case], flush=True)
     write_json(out/'summary.json', summary)
-    print('PASS: retention in its saturated range matches saturated flow bit for bit')
+    print('PASS: partial saturation in its saturated range matches saturated flow bit for bit')
 
 
 if __name__ == '__main__':

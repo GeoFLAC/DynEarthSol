@@ -636,21 +636,21 @@ def main():
     print(f"A return rejected on {ranks} ranks is reported once, as in serial: passed", flush=True)
 
     # Partly saturated flow runs only in the serial kernels, so an MPI build
-    # refuses a retention law before the first step.
+    # refuses a pore saturation law before the first step.
     cfg = configure(2, False, 1000, steps=4, output_interval=1)
     cfg["control"]["has_hydraulic_diffusion"] = "yes"
     cfg["ic"]["porosity_by_mattype"] = "[0.01]"
-    cfg["mat"].update(hydraulic_perm="[1e-20]", retention_model="[1]",
-                      retention_alpha="[1e-4]", retention_n="[1.6]")
-    directory = work / f"retention-mpi{ranks}"
+    cfg["mat"].update(hydraulic_perm="[1e-20]", pore_saturation_option="[1]",
+                      pore_saturation_alpha="[1e-4]", pore_saturation_n="[1.6]")
+    directory = work / f"unsaturated-mpi{ranks}"
     directory.mkdir()
     with (directory / "model.cfg").open("w") as f:
         cfg.write(f)
     log, _ = execute(runs[f"mpi{ranks}"] + ["model.cfg"], directory, env, expected_failure=True)
-    if "[DES exit 11]" not in log or "mat.retention_model has not been checked with MPI" not in log:
-        raise RuntimeError("expected the MPI build to refuse mat.retention_model with DES exit 11")
-    results["checks"].append(dict(case="retention-refused", ranks=ranks, passed=True))
-    print(f"The MPI build refuses a retention law on {ranks} ranks: passed", flush=True)
+    if "[DES exit 11]" not in log or "mat.pore_saturation_option has not been checked with MPI" not in log:
+        raise RuntimeError("expected the MPI build to refuse mat.pore_saturation_option with DES exit 11")
+    results["checks"].append(dict(case="unsaturated-refused", ranks=ranks, passed=True))
+    print(f"The MPI build refuses a pore saturation law on {ranks} ranks: passed", flush=True)
 
     (work / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"Passed. Results: {work / 'results.json'}")

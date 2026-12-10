@@ -2144,18 +2144,18 @@ static void test_darcy_gravity_limit() {
         m->param.control.has_poroelastic_pressure_feedback=feedback;
     }
     {
-        const double alpha = .6, retention_alpha = 2e-4;
+        const double alpha = .6, pore_saturation_alpha = 2e-4;
         const double target = -5000, interpolated = -1000, pending = -125;
-        const auto bishop = [retention_alpha](double pressure) {
-            return pressure*std::exp(retention_alpha*std::min(0.0,pressure));
+        const auto bishop = [pore_saturation_alpha](double pressure) {
+            return pressure*std::exp(pore_saturation_alpha*std::min(0.0,pressure));
         };
         m->strain.resize(ne,0.0);
         m->var.strain = &m->strain;
         p.biot_coeff = {alpha};
-        p.retention_model = {retention_gardner};
-        p.retention_alpha = {retention_alpha};
-        p.retention_n = {0};
-        p.residual_saturation = {.1};
+        p.pore_saturation_option = {saturation_gardner};
+        p.pore_saturation_alpha = {pore_saturation_alpha};
+        p.pore_saturation_n = {0};
+        p.pore_saturation_residual = {.1};
         p.is_plane_strain = NDIMS == 2;
         double_vec stressyy(ne,0.0);
         m->var.stressyy = &stressyy;
@@ -2180,10 +2180,10 @@ static void test_darcy_gravity_limit() {
                     for (int d = 0; d < NSTR; ++d) m->stress[e][d] = 0;
                 stressyy.assign(ne,0.0);
                 remap.restore(m->param,m->var,*rate);
-                check("retentive remap preserves Dirichlet pressure",m->pressure[0],target);
+                check("unsaturated remap preserves Dirichlet pressure",m->pressure[0],target);
                 for (int n = 1; n < nn; ++n) {
-                    check("retentive remap restores free-node content",m->pressure[n],target);
-                    check("retentive remap restores pending pressure",m->pressure_increment[n],pending);
+                    check("unsaturated remap restores free-node content",m->pressure[n],target);
+                    check("unsaturated remap restores pending pressure",m->pressure_increment[n],pending);
                 }
                 for (int e = 0; e < ne; ++e) {
                     double before = 0, after = 0;
@@ -2194,10 +2194,10 @@ static void test_darcy_gravity_limit() {
                         after += bishop(m->pressure[n]+(pt ? m->pressure_increment[n] : 0));
                     }
                     for (int d = 0; d < NDIMS; ++d)
-                        check("retentive remap preserves effective stress",
+                        check("unsaturated remap preserves effective stress",
                               m->stress[e][d]+alpha*after/NODES_PER_ELEM,alpha*before/NODES_PER_ELEM);
                     if (p.is_plane_strain)
-                        check("retentive remap preserves transverse effective stress",
+                        check("unsaturated remap preserves transverse effective stress",
                               stressyy[e]+alpha*after/NODES_PER_ELEM,alpha*before/NODES_PER_ELEM);
                 }
             }

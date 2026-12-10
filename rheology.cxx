@@ -2129,8 +2129,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (increment || mean) {
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
-            dpp = pressure.bishop * alpha;
-            pore_pressure_shift = pressure.mean * (strength ? var.mat->failure_pressure_coeff(e) : alpha);
+            dpp = pressure.equivalent_increment * alpha;
+            pore_pressure_shift = pressure.equivalent * (strength ? var.mat->failure_pressure_coeff(e) : alpha);
         }
 
         // No vz in 2D: compute_slip_rate2 takes the vertical component as its second

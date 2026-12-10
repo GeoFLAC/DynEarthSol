@@ -109,7 +109,7 @@ from fractions import Fraction
 from Dynearthsol import Dynearthsol, marker_filename
 
 # Fields that a frame holds only under some fluid-flow options.
-OPTIONAL_ELEM_FIELDS = ('saturation', 'effective saturation', 'relative permeability',
+OPTIONAL_ELEM_FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability',
                         'bulk density')
 
 # Save in ASCII or encoded binary.

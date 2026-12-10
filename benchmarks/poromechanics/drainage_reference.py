@@ -26,7 +26,7 @@ import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.linalg import solve_triangular
 
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 
 
 class Drainage:
@@ -38,7 +38,7 @@ class Drainage:
         self.Hm = bulk + 4*shear/3
         self.S0 = porosity/fluid_bulk + (biot - porosity)/grain_bulk
         self.k, self.mu, self.rho, self.g = permeability, viscosity, rho, g
-        self.law = Retention('van_genuchten', vg_alpha, vg_n, sr)
+        self.law = SaturationLaw('van_genuchten', vg_alpha, vg_n, sr)
 
     def se(self, p):
         return self.law.se(p)

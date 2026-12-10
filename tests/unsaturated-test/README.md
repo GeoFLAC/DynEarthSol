@@ -22,7 +22,7 @@ Checks:
 
 | Check | Pass criterion |
 | --- | --- |
-| Se, dSe/dp, S, kr and Bishop pressure for 5 laws over 11 decades of suction | host/parallel relative difference <= 1e-12 above the underflow floor |
+| Se, dSe/dp, S, kr and equivalent pore pressure for 5 laws over 11 decades of suction | host/parallel relative difference <= 1e-12 above the underflow floor |
 | Saturated patches, 2e5 nodes | parallel result bit-identical to `p + dm/hmass`, the existing update |
 | Unsaturated single-law and mixed-material patches (one law on the saturated model), 2e5 nodes each | content residual <= 1e-15, no invalid flag, pressure host/parallel difference <= 1e-9 relative |
 | Nonfinite pressure, infinite increment and zero storage | `invalid` set |

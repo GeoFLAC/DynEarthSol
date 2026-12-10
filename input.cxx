@@ -1132,7 +1132,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.undrained_uniaxial_load", opt::value<double>(&p.ic.undrained_uniaxial_load)->default_value(0.0),
          "Compressive uniaxial load in Pa for pore_pressure_option=0. Initializes the uniform "
          "undrained pressure increment of a laterally confined column using a reference material. "
-         "Set a top traction to load the solid. With retention, every loaded node must stay "
+         "Set a top traction to load the solid. With a pore saturation law, every loaded node must stay "
          "at or above the air entry pressure.")
         ("ic.excess_pore_pressure", opt::value<double>()->default_value(0.0),
          "Legacy alias for ic.undrained_uniaxial_load.")
@@ -1379,18 +1379,18 @@ static void declare_parameters(opt::Registry &cfg,
          "Pore-pressure coefficient for the yield law '[d0, d1, ...]' (no unit). One gives Terzaghi effective stress.")
         ("mat.bulk_modulus_s", opt::list(),
          "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
-        ("mat.retention_model", opt::list()->default_value("[0]"),
-         "Retention law of the materials '[m0, m1, ...]': 0 saturated, "
+        ("mat.pore_saturation_option", opt::list()->default_value("[0]"),
+         "Pore saturation law of the materials '[m0, m1, ...]': 0 saturated, "
          "1 van Genuchten-Mualem, 2 Brooks-Corey-Burdine, 3 Gardner exponential. "
          "Needs control.is_quasi_static. A phase change must join materials that hold "
          "the same saturation at the pressure where it occurs.")
-        ("mat.retention_alpha", opt::list()->default_value("[1e-4]"),
-         "Retention alpha of the materials '[d0, d1, ...]' (1/Pa); "
+        ("mat.pore_saturation_alpha", opt::list()->default_value("[1e-4]"),
+         "Pore saturation alpha of the materials '[d0, d1, ...]' (1/Pa); "
          "1/alpha is the Brooks-Corey air-entry pressure.")
-        ("mat.retention_n", opt::list()->default_value("[2]"),
-         "Retention exponent '[d0, d1, ...]': van Genuchten n > 1, "
+        ("mat.pore_saturation_n", opt::list()->default_value("[2]"),
+         "Pore saturation exponent '[d0, d1, ...]': van Genuchten n > 1, "
          "or the Brooks-Corey pore-size index > 0. Unused by Gardner.")
-        ("mat.residual_saturation", opt::list()->default_value("[0]"),
+        ("mat.pore_saturation_residual", opt::list()->default_value("[0]"),
          "Residual saturation of the materials '[d0, d1, ...]', 0 <= Sr < 1.")
         // for rate-and-state friction
         ("mat.direct_a", opt::list()->default_value("[0.020]"),
@@ -1756,7 +1756,7 @@ static void check_mpi_support(const Param& p)
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
     const Feature features[] = {
-        {"mat.retention_model", any_nonzero(p.mat.retention_model)},
+        {"mat.pore_saturation_option", any_nonzero(p.mat.pore_saturation_option)},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
@@ -2810,35 +2810,35 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
             }
         }
-        get_numbers(vm, "mat.retention_model", p.mat.retention_model, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.retention_alpha", p.mat.retention_alpha, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.retention_n", p.mat.retention_n, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.residual_saturation", p.mat.residual_saturation, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_alpha", p.mat.pore_saturation_alpha, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_n", p.mat.pore_saturation_n, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_residual", p.mat.pore_saturation_residual, p.mat.nmat, nmat_key, true);
         {
             bool active = false;
             for (int m = 0; m < p.mat.nmat; ++m) {
-                const int model = p.mat.retention_model[m];
+                const int model = p.mat.pore_saturation_option[m];
                 if (model < 0 || model > 3)
-                    die(EXIT_CONFIG_VALUE, "mat.retention_model must be 0, 1, 2 or 3.");
+                    die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option must be 0, 1, 2 or 3.");
                 if (model == 0) continue;
                 active = true;
-                const double a = p.mat.retention_alpha[m], n = p.mat.retention_n[m];
-                const double sr = p.mat.residual_saturation[m];
+                const double a = p.mat.pore_saturation_alpha[m], n = p.mat.pore_saturation_n[m];
+                const double sr = p.mat.pore_saturation_residual[m];
                 if (!(a > 0 && std::isfinite(a)) || !(sr >= 0 && sr < 1) ||
                     (model == 1 && !(n > 1 && std::isfinite(n))) ||
                     (model == 2 && !(n > 0 && std::isfinite(n))) ||
                     !(p.ic.porosity[m] > 0)) {
-                    std::cerr << "Invalid retention properties for material " << m << ".\n";
+                    std::cerr << "Invalid pore saturation properties for material " << m << ".\n";
                     die(EXIT_CONFIG_VALUE,
-                        "Retention laws require finite alpha > 0, 0 <= residual_saturation < 1, "
-                        "porosity > 0, and retention_n > 1 (van Genuchten) or > 0 (Brooks-Corey).");
+                        "Pore saturation laws require finite alpha > 0, 0 <= pore_saturation_residual < 1, "
+                        "porosity > 0, and pore_saturation_n > 1 (van Genuchten) or > 0 (Brooks-Corey).");
                 }
             }
             if (active && !p.control.has_hydraulic_diffusion)
-                die(EXIT_CONFIG_VALUE, "mat.retention_model > 0 requires has_hydraulic_diffusion=true.");
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
             // The physical mass and wave-speed limit use the saturated density.
             if (active && !p.control.is_quasi_static)
-                die(EXIT_CONFIG_VALUE, "mat.retention_model > 0 requires control.is_quasi_static = yes.");
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires control.is_quasi_static = yes.");
         }
         // Rate-and-state friction parameters
         get_numbers(vm, "mat.direct_a", p.mat.direct_a, p.mat.nmat, nmat_key, true);

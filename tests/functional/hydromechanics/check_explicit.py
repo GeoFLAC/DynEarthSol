@@ -19,17 +19,17 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests/functional'))
 sys.path.insert(0, str(ROOT / "benchmarks/poromechanics"))
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 
 from des_case import (digest, material_properties, mean_stress_modulus,
-                      read_config, reset_boundaries, retention_options, run_model, write_json)
+                      read_config, reset_boundaries, pore_saturation_options, run_model, write_json)
 from des_test_utils import (SIDES, checkpoint_arrays, compare_continuation, fields,
                             lumped_volumes, mesh_measures, record_name, run_des,
                             runtime_key, simplex_volumes)
 
 
-RETENTION = Retention('van_genuchten', 2e-4, 1.6, .1)
+SOIL = SaturationLaw('van_genuchten', 2e-4, 1.6, .1)
 
 def stress_coupling(executable, output, dim, method, rheology):
     """An isochoric pressure ramp and decaying shear select the viscous EVP branch."""
@@ -238,8 +238,8 @@ def main():
             cfg['ic'].update(has_body_force_adjustment='false',
                              pore_pressure_value=str(initial), pore_pressure_option='2')
             cfg['mat'].update(bulk_modulus='[2e7]', shear_modulus='[1e7]', alpha='[0]', hydraulic_perm='[0]')
-            # Every law takes the parameters of RETENTION, the reference of the unsaturated case.
-            cfg['mat'].update(retention_options(RETENTION), retention_model=f'[{law}]')
+            # Every law takes the parameters of SOIL, the reference of the unsaturated case.
+            cfg['mat'].update(pore_saturation_options(SOIL), pore_saturation_option=f'[{law}]')
             run_des(executable, folder, 'fresh', cfg, timeout=60)
             model = Dynearthsol(str(folder / 'fresh'))
             rows = scan_frames(str(folder / 'fresh'))
@@ -267,11 +267,11 @@ def main():
                     # The rate law contains alpha*chi*d(eps_v), not alpha*d(eps_v)
                     # or d(alpha*chi*eps_v). This zero-mobility fixture takes one
                     # hydraulic interval per saved mechanical step.
-                    chi = RETENTION.se(previous_p[conn]).mean(axis=1)
+                    chi = SOIL.se(previous_p[conn]).mean(axis=1)
                     change = volume*chi*(eps-previous_eps)/(dim+1)
                     np.add.at(mechanical_content, conn, np.broadcast_to(change[:, None], conn.shape))
                     content = storage*(p-p0) + mechanical_content/nodal_volume
-                    content += .3*(RETENTION.sat(p)-RETENTION.sat(p0))
+                    content += .3*(SOIL.sat(p)-SOIL.sat(p0))
                     previous_p, previous_eps = p, eps
                 else:
                     assert np.min(p) > 0, 'Wet-law equivalence left the saturated range'
@@ -281,14 +281,14 @@ def main():
                 if baseline is not None and initial > 0:
                     a = fields(baseline / f'fresh.save.{frame:06d}')
                     b = fields(folder / f'fresh.save.{frame:06d}')
-                    # A retentive law adds four diagnostics even on a wet branch;
+                    # A pore saturation law adds four diagnostics even on a wet branch;
                     # every other field must equal the saturated baseline byte for byte.
-                    diagnostics = {'saturation', 'effective saturation',
+                    diagnostics = {'pore saturation', 'effective pore saturation',
                                    'relative permeability', 'bulk density'}
                     assert a.keys() <= b.keys()
                     assert all(record_name(k) in diagnostics for k in b.keys()-a.keys())
                     assert all(a[k] == b[k] for k in a if not runtime_key(k))
-                    for field in ('saturation', 'effective saturation', 'relative permeability'):
+                    for field in ('pore saturation', 'effective pore saturation', 'relative permeability'):
                         np.testing.assert_array_equal(model.read_field(frame, field), 1.0)
             assert max_content_error < 2e-13, (name, max_content_error)
             if law == 0:

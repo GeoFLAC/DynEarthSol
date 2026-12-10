@@ -1,7 +1,8 @@
 #ifndef DYNEARTHSOL3D_UNSATURATED_HPP
 #define DYNEARTHSOL3D_UNSATURATED_HPP
 
-// Retention laws, Bishop pressure and the pointwise nodal content update.
+// Pore saturation laws, the equivalent pore pressure and the pointwise nodal
+// content update.
 // Pore pressure p is compression positive, suction is -p; alpha is in 1/Pa.
 // The nonlinear step is one bracketed scalar root per node.
 
@@ -10,12 +11,12 @@
 #include <cmath>
 
 // Model 0 uses linear saturated storage.
-enum RetentionModel { retention_saturated = 0, retention_van_genuchten = 1,
-                      retention_brooks_corey = 2, retention_gardner = 3 };
+enum SaturationModel { saturation_full = 0, saturation_van_genuchten = 1,
+                      saturation_brooks_corey = 2, saturation_gardner = 3 };
 
 // n is the van Genuchten n (> 1) or the Brooks-Corey pore-size index (> 0).
 // sr is the residual saturation.
-struct Retention
+struct SaturationLaw
 {
     int model;
     double alpha, n, sr;
@@ -23,30 +24,30 @@ struct Retention
 
 // Pressure at and above which the material is saturated.
 #pragma acc routine seq
-inline double retention_p_sat(const Retention &r)
+inline double air_entry_pressure(const SaturationLaw &r)
 {
-    return r.model == retention_brooks_corey ? -1 / r.alpha : 0.0;
+    return r.model == saturation_brooks_corey ? -1 / r.alpha : 0.0;
 }
 
 #pragma acc routine seq
-inline bool retention_wet(const Retention &r, double p)
+inline bool is_saturated(const SaturationLaw &r, double p)
 {
-    return r.model == retention_saturated || p >= retention_p_sat(r);
+    return r.model == saturation_full || p >= air_entry_pressure(r);
 }
 
 // Effective saturation Se and, if requested, dSe/dp >= 0, from one evaluation.
 // On the unsaturated branch x = alpha*suction > 0 (> 1 for Brooks-Corey).
 #pragma acc routine seq
-inline double retention_se(const Retention &r, double p, double *dse = nullptr)
+inline double effective_saturation(const SaturationLaw &r, double p, double *dse = nullptr)
 {
-    if (retention_wet(r, p)) {
+    if (is_saturated(r, p)) {
         if (dse) *dse = 0;
         return 1.0;
     }
     const double x = -r.alpha * p;
     double se;
     switch (r.model) {
-    case retention_van_genuchten: {
+    case saturation_van_genuchten: {
         const double y = std::pow(x, r.n);
         se = std::pow(1 + y, 1 / r.n - 1);
         if (dse) {
@@ -55,7 +56,7 @@ inline double retention_se(const Retention &r, double p, double *dse = nullptr)
         }
         break;
     }
-    case retention_brooks_corey:
+    case saturation_brooks_corey:
         se = std::pow(x, -r.n);
         if (dse) *dse = r.alpha*(r.n * se / x);
         break;
@@ -68,26 +69,26 @@ inline double retention_se(const Retention &r, double p, double *dse = nullptr)
 
 // Saturation S = Sr + (1-Sr)*Se from the effective saturation se.
 #pragma acc routine seq
-inline double retention_sat_of_se(const Retention &r, double se)
+inline double saturation_of_effective(const SaturationLaw &r, double se)
 {
     return r.sr + (1 - r.sr) * se;
 }
 
 #pragma acc routine seq
-inline double retention_sat(const Retention &r, double p)
+inline double saturation(const SaturationLaw &r, double p)
 {
-    return retention_sat_of_se(r, retention_se(r, p));
+    return saturation_of_effective(r, effective_saturation(r, p));
 }
 
 // Mualem (van Genuchten), Burdine (Brooks-Corey) or exponential (Gardner).
 #pragma acc routine seq
-inline double retention_kr(const Retention &r, double p, double *effective = nullptr)
+inline double relative_permeability(const SaturationLaw &r, double p, double *effective = nullptr)
 {
-    if (retention_wet(r, p)) {
+    if (is_saturated(r, p)) {
         if (effective) *effective = 1.0;
         return 1.0;
     }
-    if (r.model == retention_van_genuchten) {
+    if (r.model == saturation_van_genuchten) {
         // Se^(1/m) = 1/(1+y), so 1 - (1 - Se^(1/m))^m = -expm1(-m*log1p(1/y)),
         // accurate both near saturation and in the dry tail.
         const double y = std::pow(-r.alpha * p, r.n), m = 1 - 1 / r.n;
@@ -95,19 +96,19 @@ inline double retention_kr(const Retention &r, double p, double *effective = nul
         const double inner = -std::expm1(-m * std::log1p(1 / y));
         return std::pow(1 + y, -0.5 * m) * inner * inner;
     }
-    const double se = retention_se(r, p);
+    const double se = effective_saturation(r, p);
     if (effective) *effective = se;
-    return r.model == retention_brooks_corey ? std::pow(se, 3 + 2 / r.n) : se;
+    return r.model == saturation_brooks_corey ? std::pow(se, 3 + 2 / r.n) : se;
 }
 
 // Unsaturated-branch inverse of Se, for 0 < se < 1.
 #pragma acc routine seq
-inline double retention_p_of_se(const Retention &r, double se)
+inline double pressure_of_effective_saturation(const SaturationLaw &r, double se)
 {
     switch (r.model) {
-    case retention_van_genuchten:
+    case saturation_van_genuchten:
         return -std::pow(std::expm1(-std::log(se) / (1 - 1 / r.n)), 1 / r.n) / r.alpha;
-    case retention_brooks_corey:
+    case saturation_brooks_corey:
         return -std::pow(se, -1 / r.n) / r.alpha;
     default:
         return std::log(se) / r.alpha;
@@ -117,9 +118,9 @@ inline double retention_p_of_se(const Retention &r, double se)
 // Bishop equivalent pore pressure pi = Se*p (chi = Se), so that
 // sigma' = sigma + alpha_B*pi. Equal to p when saturated.
 #pragma acc routine seq
-inline double bishop_pressure(const Retention &r, double p)
+inline double equivalent_pore_pressure(const SaturationLaw &r, double p)
 {
-    return retention_se(r, p) * p;
+    return effective_saturation(r, p) * p;
 }
 
 // A node's lumped content is M(p) = hmass*p + sum_k w_k*S_k(p). Entry k is
@@ -135,13 +136,13 @@ inline double pore_content(const Patch &patch, double x, double *slope = nullptr
 {
     double c = 0, dc = 0;
     for (int k = 0; k < patch.size(); ++k) {
-        const Retention &r = patch.law(k);
-        if (r.model == retention_saturated) continue;
+        const SaturationLaw &r = patch.law(k);
+        if (r.model == saturation_full) continue;
         const double weight = patch.weight(k);
         if (weight == 0) continue;
         const double w = weight * (1 - r.sr);
         double dse;
-        c += w * retention_se(r, x, slope ? &dse : nullptr);
+        c += w * effective_saturation(r, x, slope ? &dse : nullptr);
         if (slope) dc += w * dse;
     }
     if (slope) *slope = dc;
@@ -157,9 +158,9 @@ inline double patch_p_sat(const Patch &patch)
 {
     double p_sat = -HUGE_VAL;
     for (int k = 0; k < patch.size(); ++k) {
-        const Retention &r = patch.law(k);
-        if (r.model != retention_saturated && patch.weight(k) != 0)
-            p_sat = std::max(p_sat, retention_p_sat(r));
+        const SaturationLaw &r = patch.law(k);
+        if (r.model != saturation_full && patch.weight(k) != 0)
+            p_sat = std::max(p_sat, air_entry_pressure(r));
     }
     return p_sat;
 }
@@ -190,8 +191,8 @@ inline double advance_content(const Patch &patch, double hmass, double p, double
     double pores = 0, widest = 0;
     int guide = 0;
     for (int k = 0; k < patch.size(); ++k) {
-        const Retention &r = patch.law(k);
-        if (r.model == retention_saturated) continue;
+        const SaturationLaw &r = patch.law(k);
+        if (r.model == saturation_full) continue;
         const double weight = patch.weight(k);
         if (weight == 0) continue;
         const double w = weight * (1 - r.sr);
@@ -207,9 +208,9 @@ inline double advance_content(const Patch &patch, double hmass, double p, double
     // First guess: the dominant element's inverse with storage neglected.
     double x = 0.5*lo + 0.5*hi;
     {
-        const Retention &r = patch.law(guide);
-        const double se = retention_se(r, p) + dm / pores;
-        if (se > 0 && se < 1) x = std::min(std::max(retention_p_of_se(r, se), lo), hi);
+        const SaturationLaw &r = patch.law(guide);
+        const double se = effective_saturation(r, p) + dm / pores;
+        if (se > 0 && se < 1) x = std::min(std::max(pressure_of_effective_saturation(r, se), lo), hi);
     }
     for (int it = 0; it < 100; ++it) {
         double slope;

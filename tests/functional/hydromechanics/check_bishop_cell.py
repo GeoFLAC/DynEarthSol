@@ -29,7 +29,7 @@ from scipy.integrate import solve_ivp
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'benchmarks'/'poromechanics')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 
 MAT = dict(bulk=1e4, shear=1e4, biot=1.0, porosity=.3, fluid_bulk=2.2e9, permeability=1e-30,
            viscosity=1e-3, sr=.1)
@@ -39,14 +39,14 @@ S0 = MAT['porosity']/MAT['fluid_bulk']
 
 
 from des_case import (assert_accuracy, provenance, read_config, reset_boundaries,
-                      retention_options, run_des, write_json)
+                      pore_saturation_options, run_des, write_json)
 from des_test_utils import checkpoint_array, fields, physical_differences, runtime_key
 
 
 def exact(state, strain):
     """Pressure along a strain path from the initial state (strain increasing in magnitude)."""
     p0, alpha = STATES[state]
-    law = Retention('gardner', alpha, sr=MAT['sr'])
+    law = SaturationLaw('gardner', alpha, sr=MAT['sr'])
     def rate(eps, p):
         se = float(law.se(p[0])); dse = alpha*se if p[0] < 0 else 0.0
         return [-MAT['biot']*se/(S0 + MAT['porosity']*(1 - MAT['sr'])*dse)]
@@ -81,7 +81,7 @@ def config(ndims, steps, state, pt_option=0):
                       biot_coeff=f"[{MAT['biot']!r}]",
                       fluid_bulk_modulus=f"[{MAT['fluid_bulk']!r}]",
                       hydraulic_perm=f"[{MAT['permeability']!r}]", fluid_visc=f"[{MAT['viscosity']!r}]",
-                      **retention_options(Retention('gardner', alpha, sr=MAT['sr'])))
+                      **pore_saturation_options(SaturationLaw('gardner', alpha, sr=MAT['sr'])))
     return cfg
 
 

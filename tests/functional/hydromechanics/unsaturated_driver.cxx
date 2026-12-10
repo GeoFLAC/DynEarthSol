@@ -15,10 +15,10 @@ namespace {
 
 struct Patch
 {
-    std::vector<Retention> laws;
+    std::vector<SaturationLaw> laws;
     std::vector<double> weights;
     int size() const { return static_cast<int>(laws.size()); }
-    const Retention &law(int k) const { return laws[k]; }
+    const SaturationLaw &law(int k) const { return laws[k]; }
     double weight(int k) const { return weights[k]; }
 };
 
@@ -30,9 +30,9 @@ double num(std::istream &in)
     return std::strtod(s.c_str(), nullptr);
 }
 
-Retention read_law(std::istream &in)
+SaturationLaw read_law(std::istream &in)
 {
-    Retention r;
+    SaturationLaw r;
     r.model = static_cast<int>(num(in));
     r.alpha = num(in);
     r.n = num(in);
@@ -47,15 +47,15 @@ int main()
     std::string cmd;
     while (std::cin >> cmd) {
         if (cmd == "eval") {
-            const Retention r = read_law(std::cin);
+            const SaturationLaw r = read_law(std::cin);
             const double p = num(std::cin);
             double dse;
-            const double se = retention_se(r, p, &dse);
+            const double se = effective_saturation(r, p, &dse);
             std::printf("%.17g %.17g %.17g %.17g %.17g\n", se, dse,
-                        retention_sat(r, p), retention_kr(r, p), bishop_pressure(r, p));
+                        saturation(r, p), relative_permeability(r, p), equivalent_pore_pressure(r, p));
         } else if (cmd == "pinv") {
-            const Retention r = read_law(std::cin);
-            std::printf("%.17g\n", retention_p_of_se(r, num(std::cin)));
+            const SaturationLaw r = read_law(std::cin);
+            std::printf("%.17g\n", pressure_of_effective_saturation(r, num(std::cin)));
         } else if (cmd == "advance") {
             const double hmass = num(std::cin), p = num(std::cin), dm = num(std::cin);
             const int count = static_cast<int>(num(std::cin));

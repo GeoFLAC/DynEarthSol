@@ -204,13 +204,13 @@ def restart_check(executable, cfg_or_path, case, steps, restart_frame, require_r
     return run_solver(command, log=case.parent/(case.name+'.log'), env=env, check=True, timeout=timeout)
 
 
-def retention_options(*laws):
-    """[mat] retention lists for one unsaturated_reference.Retention law per material."""
+def pore_saturation_options(*laws):
+    """[mat] pore saturation lists for one unsaturated_reference.SaturationLaw per material."""
     from unsaturated_reference import MODELS
-    return dict(retention_model=json.dumps([MODELS.index(law.model)+1 for law in laws]),
-                retention_alpha=json.dumps([law.alpha for law in laws]),
-                residual_saturation=json.dumps([law.sr for law in laws]),
-                retention_n=json.dumps([law.n if law.n is not None else 2.0 for law in laws]))
+    return dict(pore_saturation_option=json.dumps([MODELS.index(law.model)+1 for law in laws]),
+                pore_saturation_alpha=json.dumps([law.alpha for law in laws]),
+                pore_saturation_residual=json.dumps([law.sr for law in laws]),
+                pore_saturation_n=json.dumps([law.n if law.n is not None else 2.0 for law in laws]))
 
 
 def layer_strain(coord, conn, ezz, h, origin, height):

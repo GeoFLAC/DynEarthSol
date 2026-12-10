@@ -183,7 +183,7 @@ void init(const Param& param, Variables& var)
                 if (!hydraulic_element(*var.mat, e)) continue;
                 const auto pressure = element_pressure<false>(var, e, *var.ppressure,
                                                               *var.dppressure, false, true);
-                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.mean;
+                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.equivalent;
                 const double normal_strain = effective / var.mat->bulkm(e) / NDIMS;
                 for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] = normal_strain;
             }
@@ -1377,9 +1377,9 @@ int main(int argc, const char* argv[])
             // composition, for the next step and for a restart from this step,
             // which rebuilds the masses from it.
             int_vec2D before;
-            if (var.mat->has_retention) before = *var.elemmarkers;
+            if (var.mat->has_partial_saturation) before = *var.elemmarkers;
             phase_changes(param, var);
-            if (var.mat->has_retention) check_retention_phase_change(var, before);
+            if (var.mat->has_partial_saturation) check_saturation_phase_change(var, before);
 #ifdef USEMPI
             if (!var.mpi || !var.mpi->distributed())
 #endif

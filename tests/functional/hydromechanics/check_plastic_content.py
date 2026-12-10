@@ -29,13 +29,13 @@ STORAGE = PHI/FLUID
 
 
 from des_case import (digest, file_hashes, hydraulic_substeps, mean_stress_modulus, reset_boundaries,
-                     retention_options, run_model, write_json)
+                     pore_saturation_options, run_model, write_json)
 from des_test_utils import (checkpoint_arrays, compare_continuation, edit_checkpoint,
                             lumped_volumes, simplex_gradients, simplex_volumes)
-from unsaturated_reference import Retention
+from unsaturated_reference import SaturationLaw
 
 # Partly saturated sediment at -50 kPa, where Se is about 0.77.
-SEDIMENT_LAW = Retention('van_genuchten', 2e-5, 1.6, .1)
+SEDIMENT_LAW = SaturationLaw('van_genuchten', 2e-5, 1.6, .1)
 
 def configuration(method, psi, elastic=False, flowing=False):
     cfg = water.configuration(.5, DT, DURATION, method, 1e5, inflow=0.)
@@ -133,16 +133,16 @@ def exact_continuation(exe, folder, cfg, source):
     return compare_continuation(folder, str(source), resumed)
 
 
-def retention_check(exe, folder, ndims, replay=False):
+def saturation_check(exe, folder, ndims, replay=False):
     """Independent scalar content inversion for uniform Gardner wetting.
 
-    This checks the implemented strain-driven retention rate and raw pressure
+    This checks the implemented strain-driven unsaturated content rate and raw pressure
     buffer, not a finite nonlinear porosity/deformation mass law.
     """
     cfg = configuration('pt', 10)
     initial, coefficient = -5000., 2e-4
     cfg['ic']['pore_pressure_value'] = repr(initial)
-    cfg['mat'].update(retention_model='[3]', retention_alpha=f'[{coefficient}]', residual_saturation='[0]')
+    cfg['mat'].update(pore_saturation_option='[3]', pore_saturation_alpha=f'[{coefficient}]', pore_saturation_residual='[0]')
     model = Dynearthsol(str(folder/'column')) if replay else run_model(exe, folder, cfg, 'column')
     assert int(model.ndims) == ndims
     rows = scan_frames(str(folder/'column'))
@@ -177,11 +177,11 @@ def retention_check(exe, folder, ndims, replay=False):
     assert plastic > 1e-5 and np.max(previous) < 0, (plastic, previous.max())
     assert worst_budget < 1e-8 and worst_pressure < 1e-9, (worst_budget, worst_pressure)
     np.savetxt(folder/'history.csv', history, delimiter=',', comments='',
-               header='time_s,reference_pressure_Pa,mean_pressure_Pa,retention_content_m3,strain_source_m3,pending_split_m3')
+               header='time_s,reference_pressure_Pa,mean_pressure_Pa,unsaturated_content_m3,strain_source_m3,pending_split_m3')
     return dict(case='pt-gardner', dimension=ndims, frames=len(rows),
                 max_rate_budget_error_over_imposed_volume=worst_budget,
                 max_pressure_error_over_initial_scale=worst_pressure, max_plastic_strain=plastic,
-                scope='Uniform nonlinear retention rate and fixed-stress pressure buffer; no finite porosity-remapping claim.')
+                scope='Uniform nonlinear unsaturated content rate and fixed-stress pressure buffer; no finite porosity-remapping claim.')
 
 
 def edge_return(axial, lateral, nphi, npsi):
@@ -327,7 +327,7 @@ def moving_surface(exe, folder, dim, method, surface_process, replay=False):
     return dict(case=folder.name, dimension=dim, surface_process=surface_process, errors=worst)
 
 
-def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, retention=None, replay=False):
+def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, saturation_law=None, replay=False):
     """Check stress through erosion and deposition on a sloping surface."""
     cfg = moving_surface_configuration(method, 0)
     cfg['sim']['max_steps'] = '1'
@@ -335,10 +335,10 @@ def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, reten
     cfg['control']['surface_diffusivity'] = '.03'
     eta = 1e5
     if viscous:
-        cfg['ic']['pore_pressure_value'] = '50000' if retention is None else '-50000'
+        cfg['ic']['pore_pressure_value'] = '50000' if saturation_law is None else '-50000'
         cfg['mat'].update(rheology_type='viscous', min_viscosity=str(eta), max_viscosity=str(eta))
-        if retention is not None:
-            cfg['mat'].update(retention_options(retention))
+        if saturation_law is not None:
+            cfg['mat'].update(pore_saturation_options(saturation_law))
     if not replay:
         seed = run_model(exe, folder, cfg, 'seed')
         assert seed.ndims == dim
@@ -382,7 +382,7 @@ def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, reten
         np.testing.assert_array_equal(sediment[pending], dp)
         p_mech = p+dp if method == 'pt' else p
         assert np.min(np.abs(p_mech)) > 1e4 and np.max(np.abs(dp)) > 1
-        bishop = p_mech if retention is None else retention.se(p_mech)*p_mech
+        bishop = p_mech if saturation_law is None else saturation_law.se(p_mech)*p_mech
         pore_load = ALPHA*bishop[cells].mean(axis=1)
         errors = {}
         for label, state in zip(('material', 'sediment'), data):
@@ -399,7 +399,7 @@ def sediment_stress(exe, folder, method, mesh_check, dim=2, viscous=False, reten
                 errors[f'{label}_yy_pa'] = float(np.max(np.abs(state['stressyy']-expected_yy)))
         assert max(errors.values()) < 1e-6, ('Viscous sediment constitutive stress', errors)
         return dict(case=folder.name, dimension=dim, sediment_mesh_check=mesh_check, viscous=True,
-                    retention=retention is not None, errors=errors)
+                    unsaturated=saturation_law is not None, errors=errors)
 
     assert np.all(np.abs(material['stressyy'][deposited]) > 1e3)
     retained = 1/np.maximum(1, ratio)
@@ -556,7 +556,7 @@ def main():
             name = previous['case']; folder = output/name
             dim = previous['dimension']
             if name == 'pt-gardner':
-                current = retention_check(exe, folder, dim, replay=True)
+                current = saturation_check(exe, folder, dim, replay=True)
             elif 'mixed_stress' in previous:
                 current = pt_mixed_stress_content(exe, folder, dim, previous['mixed_stress'], replay=True)
             elif 'sediment_markers' in previous:
@@ -566,7 +566,7 @@ def main():
                 method = name.split('-', 1)[0]
                 current = sediment_stress(exe, folder, method, previous['sediment_mesh_check'],
                                           dim=dim, viscous=previous.get('viscous', False),
-                                          retention=SEDIMENT_LAW if previous.get('retention') else None,
+                                          saturation_law=SEDIMENT_LAW if previous.get('unsaturated') else None,
                                           replay=True)
             elif 'surface_process' in previous:
                 method = name.split('-', 1)[0]
@@ -626,7 +626,7 @@ def main():
         write_json(output/'summary.json', report)
         print(json.dumps(item), flush=True)
     retained = output/'pt-gardner'; retained.mkdir()
-    report['cases'].append(retention_check(exe, retained, args.ndims))
+    report['cases'].append(saturation_check(exe, retained, args.ndims))
     print(json.dumps(report['cases'][-1]), flush=True)
     rsf = output/'pt-rsf'; rsf.mkdir()
     report['cases'].append(rsf_check(exe, rsf, args.ndims))
@@ -654,9 +654,9 @@ def main():
                                                         dim=args.ndims, viscous=viscous))
                 print(json.dumps(report['cases'][-1]), flush=True)
         if method == 'pt':
-            folder = output/'pt-viscous-retention-sediment-0'
+            folder = output/'pt-viscous-unsaturated-sediment-0'
             report['cases'].append(sediment_stress(exe, folder, method, False, dim=args.ndims,
-                                                    viscous=True, retention=SEDIMENT_LAW))
+                                                    viscous=True, saturation_law=SEDIMENT_LAW))
             print(json.dumps(report['cases'][-1]), flush=True)
         folder = output/f'{method}-sediment-porosity'
         report['cases'].append(sediment_porosity(exe, folder, method, args.ndims))

@@ -68,7 +68,7 @@ def config(ndims, h, steps, mode='pt', scaling=1e5, pt_option=None):
                       shear_modulus=f"[{m['shear']!r}]", biot_coeff=f"[{m['biot']!r}]",
                       fluid_bulk_modulus=f"[{m['fluid_bulk']!r}]",
                       hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=f"[{m['viscosity']!r}]",
-                      fluid_rho0=f"[{m['rho_fluid']!r}]", fluid_alpha='[0]', retention_model='[0]',
+                      fluid_rho0=f"[{m['rho_fluid']!r}]", fluid_alpha='[0]', pore_saturation_option='[0]',
                       cohesion0=f"[{m['cohesion']!r}]", cohesion1=f"[{m['cohesion']!r}]",
                       friction_angle0=f"[{m['friction']!r}]", friction_angle1=f"[{m['friction']!r}]",
                       dilation_angle0='[0]', dilation_angle1='[0]', max_tension='1e9')

@@ -18,12 +18,12 @@ import sys
 
 import numpy as np
 
-from check_bishop_cell import Retention
+from check_bishop_cell import SaturationLaw
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
-from des_case import digest, file_hashes, read_config, reset_boundaries, retention_options, run_des, write_json
+from des_case import digest, file_hashes, read_config, reset_boundaries, pore_saturation_options, run_des, write_json
 
 G, COHESION, PHI, STRAIN, STEPS = 1e9, 1e5, np.pi/6, .0005, 64
 CASES = (
@@ -36,7 +36,7 @@ CASES = (
 )
 
 
-LAW = Retention('gardner', 1e-5, sr=.1)
+LAW = SaturationLaw('gardner', 1e-5, sr=.1)
 
 def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
     cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
@@ -63,7 +63,7 @@ def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
     if failure_coeff is not None:
         cfg['mat']['failure_pressure_coeff'] = f'[{failure_coeff}]'
     if pressure < 0:
-        cfg["mat"].update(retention_options(LAW))
+        cfg["mat"].update(pore_saturation_options(LAW))
     return cfg
 
 

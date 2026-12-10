@@ -54,7 +54,7 @@ def study(executable, output, ndims):
     stabilizer = 1/(1e4+(1e4/3 if ndims == 2 else 0))
     report = dict(executable=str(executable), executable_sha256=binary_hash, ndims=ndims,
                   reference=dict(dt_s=DT, expansion_rate_per_s=RATE, steps=STEPS, initial_pressure_Pa=1.,
-                                 porosity=PHI, residual_saturation=RESIDUAL, retention_alpha_per_Pa=ALPHA,
+                                 porosity=PHI, pore_saturation_residual=RESIDUAL, pore_saturation_alpha_per_Pa=ALPHA,
                                  inverse_biot_modulus_per_Pa=S0, stabilizer_per_Pa=stabilizer), cases=[])
     for source in (Path(__file__), Path(cell.__file__)):
         shutil.copy2(source, output/source.name)
@@ -67,8 +67,8 @@ def study(executable, output, ndims):
         cfg['bc'].update(vbc_val_z1='0', vbc_val_x1=str(RATE))
         cfg['ic'].update(pore_pressure_value='1', porosity_by_mattype=f'[{PHI}]')
         cfg['mat'].update(bulk_modulus='[1e4]', shear_modulus='[1e4]',
-                          fluid_bulk_modulus='[2.2e9]', alpha='[0]', retention_alpha=f'[{ALPHA}]',
-                          residual_saturation=f'[{RESIDUAL}]', hydraulic_perm=f'[{permeability}]',
+                          fluid_bulk_modulus='[2.2e9]', alpha='[0]', pore_saturation_alpha=f'[{ALPHA}]',
+                          pore_saturation_residual=f'[{RESIDUAL}]', hydraulic_perm=f'[{permeability}]',
                           is_plane_strain=str(ndims == 2).lower())
         run_des(executable, folder, 'input', cfg)
         model = cell.Dynearthsol(str(folder/'cell'))

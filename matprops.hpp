@@ -70,10 +70,10 @@ public:
     // Reference porosity of material m: its pore volume per unit volume of its markers.
     #pragma acc routine seq
     double material_porosity(int m) const { return porosity0[m]; }
-    // Retention law of material m; has_retention when any law is unsaturated.
+    // Saturation law of material m; has_partial_saturation when any law is unsaturated.
     #pragma acc routine seq
-    const Retention &retention(int m) const { return retention_laws[m]; }
-    const bool has_retention;
+    const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
+    const bool has_partial_saturation;
 
     // rate-and-state friction parameters
     #pragma acc routine seq
@@ -235,7 +235,7 @@ private:
     double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
-    std::vector<Retention> retention_laws;
+    std::vector<SaturationLaw> saturation_laws;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

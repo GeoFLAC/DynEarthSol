@@ -26,7 +26,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / 'benchmarks' / 'poromechanics')]
-from unsaturated_reference import Retention, srivastava_yeh, steady_pressure
+from unsaturated_reference import SaturationLaw, srivastava_yeh, steady_pressure
 
 G, RHO, MU = 9.81, 1000.0, 1.002e-3
 GAMMA = RHO * G
@@ -35,9 +35,9 @@ KS, ALPHA_HEAD = 1 / 3.6e5, 10.0  # Srivastava and Yeh example: 1 cm/h, 0.1/cm
 PERM = KS * MU / GAMMA
 
 
-from des_case import read_config, restart_check, retention_options, run_model, write_json
+from des_case import read_config, restart_check, pore_saturation_options, run_model, write_json
 
-def column(ndims, res, tend, dt, *, retention, table=-1.0, flux=0.9 * KS, fluid_bulk=2.17e9, frames=4):
+def column(ndims, res, tend, dt, *, law_options, table=-1.0, flux=0.9 * KS, fluid_bulk=2.17e9, frames=4):
     """A laterally confined column, z in [-1, 0], water table at `table`,
     fixed p = 0 at the base and an inward flux at the top."""
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
@@ -55,7 +55,7 @@ def column(ndims, res, tend, dt, *, retention, table=-1.0, flux=0.9 * KS, fluid_
                      hbc_val_z1=repr(-flux))
     cfg['ic'].update(hydrostatic_head=repr(table), porosity_by_mattype='[0.4]')
     cfg['mat'].update(hydraulic_perm=f'[{PERM!r}]', fluid_visc=f'[{MU!r}]',
-                      fluid_bulk_modulus=f'[{fluid_bulk!r}]', **retention)
+                      fluid_bulk_modulus=f'[{fluid_bulk!r}]', **law_options)
     return cfg
 
 
@@ -82,14 +82,14 @@ def balance_error(model, inflow):
 
 def transient(exe, out, ndims):
     """U6: Gardner column against Srivastava-Yeh at T = alpha*Ks*t/dtheta = 0.5."""
-    ret = retention_options(Retention('gardner', ALPHA_HEAD / GAMMA))
+    ret = pore_saturation_options(SaturationLaw('gardner', ALPHA_HEAD / GAMMA))
     sy = dict(length=1.0, alpha=ALPHA_HEAD, ks=KS, dtheta=0.4, qa=0.0, qb=0.9 * KS)
     # The step stays fixed while the spatial mesh is refined.
     # This is an isothermal flow check, so unused heat diffusion is disabled.
     dt = 60.0 if ndims == 2 else 30.0
     rows = []
     for res in (0.05, 0.025):
-        model = run(exe, column(ndims, res, 7200.0, dt, retention=ret), out / f'transient-{res}')
+        model = run(exe, column(ndims, res, 7200.0, dt, law_options=ret), out / f'transient-{res}')
         assert model.ndims == ndims, 'the executable and --ndims disagree'
         err = []
         for i, frame in enumerate(model.frames):
@@ -116,11 +116,11 @@ def modes(exe, out, ndims, reference):
     7,200 s run would take 1.4e8 steps, more than max_steps; main() runs this
     part in 2D only.
     """
-    ret = retention_options(Retention('gardner', ALPHA_HEAD / GAMMA))
+    ret = pore_saturation_options(SaturationLaw('gardner', ALPHA_HEAD / GAMMA))
     sy = dict(length=1.0, alpha=ALPHA_HEAD, ks=KS, dtheta=0.4, qa=0.0, qb=0.9 * KS)
     rows = {}
     for gvs in ('false', 'true'):
-        cfg = column(ndims, 0.05, 7200.0, 0.0, retention=ret)
+        cfg = column(ndims, 0.05, 7200.0, 0.0, law_options=ret)
         cfg['control'].update(has_PT='false', inertial_scaling='1e5', use_global_velocity_scaling=gvs)
         cfg['ic']['has_body_force_adjustment'] = 'false'
         model = run(exe, cfg, out / f'modes-gvs-{gvs}')
@@ -141,8 +141,8 @@ def steady(exe, out, ndims):
     limits it. In 3D the short steps at 2.5 cm would make 2e6 s of explicit
     run too long, so one 5 cm run must stay within 6% of the profile range.
     """
-    laws = {'van_genuchten': (Retention('van_genuchten', 1 / 2e3, 2.0, 0.1), 3.0),
-            'brooks_corey': (Retention('brooks_corey', 1 / 1e3, 1.5, 0.05), 1.5)}
+    laws = {'van_genuchten': (SaturationLaw('van_genuchten', 1 / 2e3, 2.0, 0.1), 3.0),
+            'brooks_corey': (SaturationLaw('brooks_corey', 1 / 1e3, 1.5, 0.05), 1.5)}
     rows = {}
     for name, (ret, rate) in laws.items():
         rows[name] = []
@@ -150,7 +150,7 @@ def steady(exe, out, ndims):
         # profile.
         dt = 300.0 if ndims == 2 else 120.0
         for res in ((0.05, 0.025) if ndims == 2 else (0.05,)):
-            cfg = column(ndims, res, 2e6, dt, retention=retention_options(ret), flux=0.5 * KS,
+            cfg = column(ndims, res, 2e6, dt, law_options=pore_saturation_options(ret), flux=0.5 * KS,
                          fluid_bulk=4e4, frames=2)
             model = run(exe, cfg, out / f'steady-{name}-{res}')
             assert model.ndims == ndims, 'the executable and --ndims disagree'
@@ -180,7 +180,7 @@ def restart(exe, out):
         if mode == 'fixed':
             cfg['control']['has_moving_mesh'] = 'false'
         cfg['ic']['hydrostatic_head'] = '-0.5'
-        cfg['mat'].update(retention_options(Retention('van_genuchten', 2e-4, 1.6, 0.1)))
+        cfg['mat'].update(pore_saturation_options(SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1)))
         restart_check(exe, cfg, out / f'restart-{mode}', 4, 1, require_remesh=mode == 'remesh', timeout=600)
         result[mode] = 'exact'
     return result

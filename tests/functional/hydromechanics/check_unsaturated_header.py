@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Check the C++ retention header (unsaturated.hpp) against the Python
-reference: constitutive values, inverse, Bishop pressure, the saturated fast
+"""Check the C++ saturation-law header (unsaturated.hpp) against the Python
+reference: constitutive values, inverse, equivalent pore pressure, the saturated fast
 path (exactly the linear update), and the nodal content update for single- and
 mixed-material patches. Compiles a small driver with g++, warnings as errors.
 """
@@ -16,13 +16,13 @@ from scipy.optimize import brentq
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'benchmarks' / 'poromechanics'))
-from unsaturated_reference import Retention, advance_content, bishop_pressure
+from unsaturated_reference import SaturationLaw, advance_content, equivalent_pore_pressure
 
 MODEL = {'van_genuchten': 1, 'brooks_corey': 2, 'gardner': 3}
-LAWS = (Retention('van_genuchten', 1 / 5e3, 1.6, 0.1),
-        Retention('van_genuchten', 1 / 2e4, 3.0, 0.0),
-        Retention('brooks_corey', 1 / 3e3, 0.8, 0.05),
-        Retention('gardner', 2 / 9810.0))
+LAWS = (SaturationLaw('van_genuchten', 1 / 5e3, 1.6, 0.1),
+        SaturationLaw('van_genuchten', 1 / 2e4, 3.0, 0.0),
+        SaturationLaw('brooks_corey', 1 / 3e3, 0.8, 0.05),
+        SaturationLaw('gardner', 2 / 9810.0))
 PHI = 0.4
 
 
@@ -53,7 +53,7 @@ class Header(unittest.TestCase):
         for r in LAWS:
             with self.subTest(r.model, n=r.n):
                 got = self.run_driver([f'eval {spec(r)} {x:.17g}' for x in p])
-                want = np.column_stack([r.se(p), r.dse(p), r.sat(p), r.kr(p), bishop_pressure(r, p)])
+                want = np.column_stack([r.se(p), r.dse(p), r.sat(p), r.kr(p), equivalent_pore_pressure(r, p)])
                 np.testing.assert_allclose(got, want, rtol=2e-13, atol=1e-300)
 
     def test_saturated_model_is_inert(self):
