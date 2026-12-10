@@ -9,6 +9,9 @@ import numpy as np
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import Delaunay
 
+PROFILE_TIMES = np.array([2e6, 2e7, 5e7, 1e8])
+TIME_TOLERANCE = 0.01  # seconds
+
 
 def sample_profiles(triangulation, values, x, depths):
     # Interpolate in the undeformed coordinates and away from the split nodes.
@@ -27,23 +30,24 @@ def read_des_profiles(prefix, x, depths):
     for path in sorted(prefix.parent.glob(prefix.name + '.save.*.vtkhdf')):
         with h5py.File(path) as data:
             assert int(data.attrs['ndims']) == 2
-            step = int(data['steps'][0])
-            if step not in (1, 10, 25, 50):
-                continue
             time = float(data['time_sec'][0])
-            mesh = data['coord0'][()] - [1500e3, 0]
+            index = int(np.argmin(np.abs(PROFILE_TIMES - time)))
+            if abs(PROFILE_TIMES[index] - time) >= TIME_TOLERANCE:
+                continue
+            mesh = data['coord0'][()]
+            # The benchmark fault is halfway between the side walls.
+            mesh[:, 0] -= 0.5 * (mesh[:, 0].min() + mesh[:, 0].max())
             if not frames:
                 tri = Delaunay(mesh)
             else:
                 np.testing.assert_array_equal(mesh, tri.points)
-            if step in frames:
-                raise ValueError(f'Multiple DES frames for step {step}')
-            frames[step] = time, sample_profiles(tri, data['displacement'][()], x, depths)
-    required = (1, 10, 25, 50)
-    missing = set(required) - frames.keys()
+            if index in frames:
+                raise ValueError(f'Multiple DES frames at {PROFILE_TIMES[index]:g} s')
+            frames[index] = time, sample_profiles(tri, data['displacement'][()], x, depths)
+    missing = [f'{time:g}' for i, time in enumerate(PROFILE_TIMES) if i not in frames]
     if missing:
-        raise ValueError(f'Missing DES frames at steps {sorted(missing)} for {prefix}')
-    times, profiles = zip(*(frames[step] for step in required))
+        raise ValueError(f'Missing DES frames at {", ".join(missing)} s for {prefix}')
+    times, profiles = zip(*(frames[i] for i in range(len(PROFILE_TIMES))))
     return np.array(times), np.array(profiles)
 
 
@@ -51,7 +55,7 @@ def read_pylith_profiles(path, times, x, depths):
     with h5py.File(path) as data:
         saved_times = data['time'][()].ravel()
         indices = np.argmin(np.abs(saved_times[:, None] - times), axis=0)
-        np.testing.assert_allclose(saved_times[indices], times, rtol=0, atol=0.01)
+        np.testing.assert_allclose(saved_times[indices], times, rtol=0, atol=TIME_TOLERANCE)
         tri = Delaunay(data['geometry/vertices'][()])
         displacement = data['vertex_fields/displacement']
         return np.array([sample_profiles(tri, displacement[i], x, depths) for i in indices])
@@ -70,20 +74,22 @@ def maxwell_halfspace(times, x, depths):
     tau_alpha = (3 * bulk + 4 * shear) / (3 * bulk) * tau
     tau_inverse = (3 * bulk + shear) / (3 * bulk) * tau
 
-    def elastic(alpha):
-        nu = 1 - 0.5 / alpha
-        # Sample in the middle of a rectangle 1000 times longer than its width.
+    def elastic(alpha, length):
         u = okada92(obs_x, obs_y, obs_z, np.array([0.]), np.array([0.]), np.array([10e3]),
-                    np.array([1e7]), np.array([10e3]), np.array([45.]), np.array([0.]),
-                    np.array([0.]), np.array([1.]), np.array([0.]), shear, nu)[0]
+                    np.array([length]), np.array([10e3]), np.array([45.]), np.array([0.]),
+                    np.array([0.]), np.array([1.]), np.array([0.]), shear, 1 - 0.5 / alpha)[0]
         return u.reshape(-1, 3)[:, (0, 2)].ravel()
+
+    def plane_strain(alpha):
+        # The far tails of the along-strike integral contribute O(1/length).
+        return 2 * elastic(alpha, 4e7) - elastic(alpha, 2e7)
 
     # The elastic field is a linear combination of 1, alpha and 1/alpha.
     # Their Maxwell step responses follow eqs. 8–17 of doi:10.1111/j.1365-246X.2007.03283.x.
     alpha = np.array([0.5, alpha0, 0.95])
     basis = np.column_stack((np.ones_like(alpha), alpha, 1 / alpha))
-    constant, linear, inverse = np.linalg.solve(basis, np.array([elastic(a) for a in alpha]))
-    np.testing.assert_allclose(constant + 0.83 * linear + inverse / 0.83, elastic(0.83),
+    constant, linear, inverse = np.linalg.solve(basis, np.array([plane_strain(a) for a in alpha]))
+    np.testing.assert_allclose(constant + 0.83 * linear + inverse / 0.83, plane_strain(0.83),
                                atol=3e-12, rtol=0)
     step_alpha = 1 + (alpha0 - 1) * np.exp(-times / tau_alpha)
     step_inverse = 1 + (1 / alpha0 - 1) * np.exp(-times / tau_inverse)
