@@ -199,7 +199,6 @@ struct Mesh {
     bool conservative_radiogenic_remap;
     bool conservative_temperature_remap;
     bool conservative_material_remap;
-    bool conservative_momentum_remap;
     bool conservative_stress_remap;
     int remesh_bottom_material;
 

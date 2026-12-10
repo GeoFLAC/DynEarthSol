@@ -41,8 +41,6 @@ struct RemeshScratch {
     // Keep the old field through NN interpolation when the overlap pass supplies plastic strain.
     bool conservative_plstrain_remap = false;
     std::unique_ptr<double_vec> old_plstrain;
-    bool conservative_momentum_remap = false;
-    std::unique_ptr<array_t> old_velocity;
     bool conservative_stress_remap = false;
     std::unique_ptr<tensor_t> old_centered_stress;
     std::unique_ptr<double_vec> old_centered_stressyy;
