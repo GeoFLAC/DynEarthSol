@@ -2121,18 +2121,23 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const bool hydraulic = param.control.has_hydraulic_diffusion;
-    const bool plane_strain = hydraulic && param.mat.is_plane_strain;
+    const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
     const bool lagged = !hydraulic_strain_form(param);
     const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
     const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
+    const bool water_load = param.bc.has_water_loading;
+    const double sea_level = param.control.surf_base_level;
+    const double water_weight = param.bc.sea_water_density * param.control.gravity;
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, volume, stress, strain, strain_rate, plstrain) \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     water_load, sea_level, water_weight)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     water_load, sea_level, water_weight)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
@@ -2154,7 +2159,11 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         }
         if (rdv <= 1.0) continue;
 
-        // Dilute the element history when sedimentation adds volume.
+        // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
+        // settles unsheared and unstrained at the load of the surface: an isotropic stress
+        // -load. Its stress, strain and plastic strain become the volume averages of the two.
+        // A viscous element rebuilds its stress from its strain in each step, so there the load
+        // lasts only as the pore load of a porous element.
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
         (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
@@ -2163,15 +2172,31 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             strain[e][j] /= rdv;
             strain_rate[e][j] /= rdv;
         }
+        double load = 0;
         if (viscous && porous) {
-            // Viscous skeleton stress dilutes with strain and strain rate.
-            // The pore load uses the retained pressure at the mechanical time.
+            // The pore load, with the retained pressure at the mechanical time.
             const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
                                                    lagged, true);
-            const double shift = var.mat->alpha_biot(e) * (p.mean + p.increment) * added;
-            for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
-            if (plane_strain) (*var.stressyy)[e] -= shift;
+            load = var.mat->alpha_biot(e) * (p.mean + p.increment);
         }
+        else if (water_load) {
+            // The water load at the element's top, as the top boundary carries it; every top
+            // element has a node on the top boundary.
+            double top = 0;
+            int ntop = 0;
+            #pragma acc loop seq
+            for (int k=0; k<NODES_PER_ELEM; k++) {
+                const int n = (*var.connectivity)[e][k];
+                if ((*var.bcflag)[n] & BOUNDZ1) {
+                    top += (*var.coord)[n][NDIMS-1];
+                    ntop++;
+                }
+            }
+            load = water_weight * std::max(sea_level - top / ntop, 0.0);
+        }
+        const double shift = load * ((rdv - 1) / rdv);   // the deposited share carries -load
+        for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
+        if (plane_strain) (*var.stressyy)[e] -= shift;
     }
 
 }
