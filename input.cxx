@@ -1380,13 +1380,16 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.bulk_modulus_s", opt::list(),
          "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
         ("mat.pore_saturation_option", opt::list()->default_value("[0]"),
-         "Pore saturation law of the materials '[m0, m1, ...]': 0 saturated, "
-         "1 van Genuchten-Mualem, 2 Brooks-Corey-Burdine, 3 Gardner exponential. "
-         "A phase change must join materials that hold "
+         "Pore saturation law of the materials '[m0, m1, ...]', with suction s = -p "
+         "and relative permeability kr: 0 saturated; 1 van Genuchten-Mualem, "
+         "Se = (1 + (alpha*s)^n)^(-m), m = 1 - 1/n, kr = Se^(1/2)*(1 - (1 - Se^(1/m))^m)^2; "
+         "2 Brooks-Corey-Burdine, Se = (alpha*s)^(-n) above the air-entry suction 1/alpha, "
+         "kr = Se^(3 + 2/n); 3 Gardner, Se = kr = exp(-alpha*s), one alpha for both. "
+         "Saturation S = Sr + (1 - Sr)*Se. A phase change must join materials that hold "
          "the same saturation at the pressure where it occurs.")
         ("mat.pore_saturation_alpha", opt::list()->default_value("[1e-4]"),
-         "Pore saturation alpha of the materials '[d0, d1, ...]' (1/Pa); "
-         "1/alpha is the Brooks-Corey air-entry pressure.")
+         "Pore saturation alpha of the materials '[d0, d1, ...]' (1/Pa). An alpha per metre "
+         "of pressure head converts as alpha/(rho_f*g).")
         ("mat.pore_saturation_n", opt::list()->default_value("[2]"),
          "Pore saturation exponent '[d0, d1, ...]': van Genuchten n > 1, "
          "or the Brooks-Corey pore-size index > 0. Unused by Gardner.")
