@@ -136,8 +136,10 @@ inline double pore_content(const Patch &patch, double x, double *slope = nullptr
     double c = 0, dc = 0;
     for (int k = 0; k < patch.size(); ++k) {
         const Retention &r = patch.law(k);
-        if (r.model == retention_saturated || patch.weight(k) == 0) continue;
-        const double w = patch.weight(k) * (1 - r.sr);
+        if (r.model == retention_saturated) continue;
+        const double weight = patch.weight(k);
+        if (weight == 0) continue;
+        const double w = weight * (1 - r.sr);
         double dse;
         c += w * retention_se(r, x, slope ? &dse : nullptr);
         if (slope) dc += w * dse;
@@ -170,27 +172,29 @@ inline double content_change(const Patch &patch, double hmass, double p, double 
     return hmass * (x - p) + (pore_content(patch, x) - pore_content(patch, p));
 }
 
-// Pressure x with M(x) - M(p) = dm (hmass > 0). If p and trial are saturated,
-// return trial; otherwise safeguarded Newton brackets p and p + dm/hmass,
-// with bisection as fallback. Sets (never clears) invalid for nonfinite input
-// or a residual that does not reach round-off.
+// Pressure x with M(x) - M(p) = dm (hmass > 0), with p_sat = patch_p_sat(patch).
+// If p and trial are saturated, return trial; otherwise safeguarded Newton
+// brackets p and p + dm/hmass, with bisection as fallback. Sets (never clears)
+// invalid for nonfinite input or a residual that does not reach round-off.
 #pragma acc routine seq
 template <class Patch>
-inline double advance_content(const Patch &patch, double hmass, double p, double dm, int &invalid)
+inline double advance_content(const Patch &patch, double hmass, double p, double dm, int &invalid,
+                              double p_sat)
 {
     const double trial = p + dm / hmass;
     if (!(hmass > 0 && std::isfinite(hmass) && std::isfinite(p) && std::isfinite(trial))) {
         invalid = 1;
         return p;
     }
-    const double p_sat = patch_p_sat(patch);
     if (p >= p_sat && trial >= p_sat) return trial;
     double pores = 0, widest = 0;
     int guide = 0;
     for (int k = 0; k < patch.size(); ++k) {
         const Retention &r = patch.law(k);
-        if (r.model == retention_saturated || patch.weight(k) == 0) continue;
-        const double w = patch.weight(k) * (1 - r.sr);
+        if (r.model == retention_saturated) continue;
+        const double weight = patch.weight(k);
+        if (weight == 0) continue;
+        const double w = weight * (1 - r.sr);
         pores += w;
         if (w > widest) { widest = w; guide = k; }
     }

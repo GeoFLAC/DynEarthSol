@@ -65,7 +65,7 @@ int main()
                 patch.weights.push_back(num(std::cin));
             }
             int invalid = 0;
-            const double x = advance_content(patch, hmass, p, dm, invalid);
+            const double x = advance_content(patch, hmass, p, dm, invalid, patch_p_sat(patch));
             std::printf("%.17g %.17g %d\n", x, content_change(patch, hmass, p, x), invalid);
         } else {
             std::fprintf(stderr, "unknown command %s\n", cmd.c_str());

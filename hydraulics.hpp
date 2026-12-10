@@ -255,7 +255,7 @@ inline ElementPressure element_pressure(const Variables &var, int e,
             else value.increment += dp[n] / double(NODES_PER_ELEM);
         }
         if (!retention && !mean) continue;
-        const double se = element_se(*var.mat, markers, p[n]);
+        const double se = var.mat->has_retention ? element_se(*var.mat, markers, p[n]) : 1;
         if (mean) value.mean += se * p[n] / NODES_PER_ELEM;
         if (!retention) continue;
         const double old = p[n] + dp[n];

@@ -100,7 +100,7 @@ void advance_all(const Cases &c, bool serial, std::vector<double> &x,
     if (serial) {
         for (int i = 0; i < n; ++i) {
             const FlatPatch patch = {laws, id, w, i * max_patch, count[i]};
-            xo[i] = advance_content(patch, hm[i], p[i], dm[i], bad[i]);
+            xo[i] = advance_content(patch, hm[i], p[i], dm[i], bad[i], patch_p_sat(patch));
             co[i] = content_change(patch, hm[i], p[i], xo[i]);
         }
         return;
@@ -113,7 +113,7 @@ void advance_all(const Cases &c, bool serial, std::vector<double> &x,
 #endif
     for (int i = 0; i < n; ++i) {
         const FlatPatch patch = {laws, id, w, i * max_patch, count[i]};
-        xo[i] = advance_content(patch, hm[i], p[i], dm[i], bad[i]);
+        xo[i] = advance_content(patch, hm[i], p[i], dm[i], bad[i], patch_p_sat(patch));
         co[i] = content_change(patch, hm[i], p[i], xo[i]);
     }
 }

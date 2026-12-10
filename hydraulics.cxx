@@ -834,9 +834,10 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
             // pressure, is advanced; saturated nodes keep the line above.
             const PorePatch pore = {*var.mat, *var.elemmarkers, tmp_result,
                                     var.support.patch(n), var.support.size(n)};
-            if (std::min(p0, pressure) < patch_p_sat(pore)) {
+            const double p_sat = patch_p_sat(pore);
+            if (std::min(p0, pressure) < p_sat) {
                 if (side < 0 && mass > 0) {
-                    pressure = advance_content(pore, mass, p0, -(tdot[n] * dt), invalid);
+                    pressure = advance_content(pore, mass, p0, -(tdot[n] * dt), invalid, p_sat);
                     increment = p0 - pressure;
                 }
                 change = content_change(pore, mass, p0, pressure);
@@ -1063,22 +1064,29 @@ double retentive_remap_offset(const Variables &var, PressureFaces faces, const u
     // the root with zero even where a retention curve is flat.
     const double bound = difference/capacity;
     if (!std::isfinite(bound)) die(EXIT_RUNTIME_NAN,"Invalid fluid remap correction.");
-    // Change of the pore water of the free nodes after a uniform shift.
+    // The free (element, node) entries, their pore volume and their saturation
+    // before the shift are fixed during the bisection.
+    struct Entry { int e; double p, pores, sat; };
+    std::vector<Entry> entries;
+    for (int e = 0; e < var.nelem; ++e) {
+        if (!hydraulic_element(*var.mat, e)) continue;
+        const double pores = (*var.volume)[e]*var.mat->phi(e)/NODES_PER_ELEM;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const int n = (*var.connectivity)[e][j];
+            if (pressure_boundary(n, var, faces, porous_tags) >= 0) continue;
+            const double p = (*var.ppressure)[n];
+            double before;
+            element_se(*var.mat,(*var.elemmarkers)[e],p,&before);
+            entries.push_back({e, p, pores, before});
+        }
+    }
+    // Change of the pore water after a uniform shift.
     const auto retained = [&](double shift) {
         double change = 0;
-        for (int e = 0; e < var.nelem; ++e) {
-            if (!hydraulic_element(*var.mat, e)) continue;
-            const double pores = (*var.volume)[e]*var.mat->phi(e)/NODES_PER_ELEM;
-            const auto &markers = (*var.elemmarkers)[e];
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const int n = (*var.connectivity)[e][j];
-                if (pressure_boundary(n, var, faces, porous_tags) >= 0) continue;
-                const double p = (*var.ppressure)[n];
-                double before, after;
-                element_se(*var.mat,markers,p,&before);
-                element_se(*var.mat,markers,p+shift,&after);
-                change += pores*(after-before);
-            }
+        for (const Entry &k : entries) {
+            double after;
+            element_se(*var.mat,(*var.elemmarkers)[k.e],k.p+shift,&after);
+            change += k.pores*(after-k.sat);
         }
         return change;
     };
