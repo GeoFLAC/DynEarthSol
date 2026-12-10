@@ -9,6 +9,9 @@ struct SourcePositions {
     double_vec fluid, wells;
 };
 SourcePositions source_positions(const Variables &var);
+// Ordered input coordinates for restart validation, independent of mesh motion.
+// Each well stores its horizontal coordinates followed by bottom and top.
+SourcePositions configured_source_positions(const Param &param);
 // Fix the point sources and well screens in the material of the whole mesh: at
 // their configured places, or at the positions taken before a remesh. Then
 // assemble the well source on it.

@@ -37,7 +37,7 @@ REF = Mandel(MAT['bulk'], MAT['shear'], MAT['biot'], MAT['porosity'], MAT['fluid
 TC = A**2/REF.c                      # consolidation time a^2/c
 
 
-from des_case import digest, material_options, provenance, read_config, run_des, write_json
+from des_case import digest, set_material_options, provenance, read_config, run_des, write_json
 
 
 def config(h, steps, duration):
@@ -54,7 +54,7 @@ def config(h, steps, duration):
               hbc_x0='0', hbc_x1='2', hbc_z0='0', hbc_z1='0',
               stress_bc_z1='3', stress_val_z1=repr(-P))
     cfg['ic'].update(has_body_force_adjustment='false', pore_pressure_option='0')
-    cfg['mat'].update(material_options(MAT))
+    set_material_options(cfg, MAT)
     return cfg
 
 

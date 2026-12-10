@@ -222,16 +222,15 @@ void init(const Param& param, Variables& var)
 
 // Points fixed in the material, as Output::write_checkpoint stores them under "<prefix> point
 // ...". Returns the saved count, 0 without one, and reads the points only when it is `expected`.
-template <class Input>
-static int read_material_points(Input &bin, const std::string &prefix, int expected,
+static int read_material_points(HDF5Input &bin, const std::string &prefix, int expected,
                                 int_vec &elements, double_vec &weights,
                                 double_vec *positions = nullptr)
 {
     int count = 0;
-    if (bin.has_array((prefix + " point count").c_str()))
+    const bool has_count = bin.has_array((prefix + " point count").c_str());
+    if (has_count)
         bin.read_scalar(count, prefix + " point count");
-    const int fields = bin.has_array((prefix + " point count").c_str()) +
-        bin.has_array((prefix + " point elements").c_str()) +
+    const int fields = has_count + bin.has_array((prefix + " point elements").c_str()) +
         bin.has_array((prefix + " point weights").c_str()) +
         (positions && bin.has_array((prefix + " point positions").c_str()));
     if (fields != 0 && fields != (positions ? 4 : 3))
@@ -248,18 +247,35 @@ static int read_material_points(Input &bin, const std::string &prefix, int expec
     return count;
 }
 
-// A restart keeps source locations by list index. The point count and the
-// well screen lengths must match the checkpoint, or the set is placed again.
-template <class Input>
-static void restore_sources(const Param &param, Variables &var, Input &bin)
+static void check_source_coordinates(HDF5Input &bin, const char *key, const double_vec &input,
+                                     const char *what)
+{
+    const std::size_t rows = bin.rows(key);
+    if (rows == 0)
+        die_error(EXIT_IO_RESTART, "The checkpoint lacks ", what, " input coordinates required for restart.");
+    if (rows == input.size()) {
+        double_vec saved(rows);
+        bin.read_array(saved, key);
+        if (saved == input) return;
+    }
+    die_error(EXIT_IO_RESTART, "Restart requires the saved ", what, " input coordinates in the same order.");
+}
+
+static void restore_sources(const Param &param, Variables &var, HDF5Input &bin)
 {
     const Injection &injection = param.injection;
+    const SourcePositions input = configured_source_positions(param);
     PointSourceOwners &owners = var.fluid_points;
-    if (!injection.enabled ||
+    const int points = injection.enabled ?
         read_material_points(bin, "fluid", injection.num_points, owners.element,
-                             owners.weight) != injection.num_points)
+                             owners.weight) : 0;
+    if (points < 0) die(EXIT_IO_RESTART, "Invalid fluid point count in the checkpoint.");
+    if (points == 0)
         place_point_sources(injection, var, owners);
     else {
+        check_source_coordinates(bin, "fluid source input coordinates", input.fluid, "point-source");
+        if (points != injection.num_points)
+            die(EXIT_IO_RESTART, "Inconsistent fluid point count in the checkpoint.");
         for (int p = 0; p < injection.num_points; ++p)
             if (owners.element[p] < 0 || owners.element[p] >= var.nelem)
                 die(EXIT_IO_RESTART, "Invalid point-source element in the checkpoint.");
@@ -274,9 +290,10 @@ static void restore_sources(const Param &param, Variables &var, Input &bin)
     int count = 0;
     if (param.control.has_hydraulic_diffusion && bc.num_wells > 0 && bin.has_array("well piece count"))
         bin.read_scalar(count, "well piece count");
+    if (count < 0) die(EXIT_IO_RESTART, "Invalid well piece count in the checkpoint.");
     WellPieces &pieces = var.well_pieces;
-    bool same = count > 0;
-    if (same) {
+    if (count > 0) {
+        check_source_coordinates(bin, "well screen input coordinates", input.wells, "well-screen");
         pieces.well.resize(count);
         pieces.element.resize(count);
         pieces.length.resize(count);
@@ -291,19 +308,19 @@ static void restore_sources(const Param &param, Variables &var, Input &bin)
         double_vec length(bc.num_wells, 0.0);
         for (int k = 0; k < count; ++k) {
             if (pieces.element[k] < 0 || pieces.element[k] >= var.nelem ||
-                !std::isfinite(pieces.length[k]))
+                pieces.well[k] < 0 || pieces.well[k] >= bc.num_wells ||
+                !(pieces.length[k] > 0 && std::isfinite(pieces.length[k])))
                 die(EXIT_IO_RESTART, "Invalid well piece in the checkpoint.");
             if (!hydraulic_element(*var.mat, pieces.element[k]))
                 die(EXIT_IO_RESTART, "A checkpoint well screen lies outside porous elements.");
-            if (pieces.well[k] < 0 || pieces.well[k] >= bc.num_wells) same = false;
-            else length[pieces.well[k]] += pieces.length[k];
+            length[pieces.well[k]] += pieces.length[k];
         }
-        for (int w = 0; same && w < bc.num_wells; ++w) {
+        for (int w = 0; w < bc.num_wells; ++w) {
             const double screen = bc.well_z_top[w] - bc.well_z_bottom[w];
-            same = std::fabs(length[w] - screen) <= 1e-9 * screen;
+            if (std::fabs(length[w] - screen) > 1e-9 * screen)
+                die(EXIT_IO_RESTART, "Invalid total well-screen length in the checkpoint.");
         }
-    }
-    if (!same) place_well_screens(param, var);
+    } else place_well_screens(param, var);
     assemble_well_source(param, var);
 }
 
@@ -1337,7 +1354,7 @@ int main(int argc, const char* argv[])
             if (param.control.is_using_mixed_stress)
                 NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                            param.control.has_hydraulic_diffusion && param.mat.is_plane_strain
-                               ? var.stressyy : nullptr);
+                               ? var.stressyy : nullptr, true);
 
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
             update_velocity(var, *var.vel);

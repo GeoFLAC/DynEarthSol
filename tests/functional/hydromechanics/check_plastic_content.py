@@ -38,8 +38,9 @@ def configuration(method, psi, elastic=False, flowing=False):
     cfg['control']['fixed_dt'] = repr(DT)
     reset_boundaries(cfg['bc'], vbc='1', hbc='0')
     cfg['bc'].update(vbc_val_z1=repr(-SPEED), stress_bc_z1='0')
+    cfg['ic']['porosity_by_mattype'] = f'[{PHI}]'
     cfg['mat'].update(rheology_type='elastic' if elastic else 'elasto-plastic', is_plane_strain='true',
-                      biot_coeff=f'[{ALPHA}]', porosity=f'[{PHI}]', bulk_modulus=f'[{BULK}]',
+                      biot_coeff=f'[{ALPHA}]', bulk_modulus=f'[{BULK}]',
                       shear_modulus=f'[{SHEAR}]', fluid_bulk_modulus=f'[{FLUID}]',
                       hydraulic_perm='[1e-8]' if flowing else '[0]', cohesion0='[100]', cohesion1='[100]',
                       friction_angle0='[20]', friction_angle1='[20]', dilation_angle0=f'[{psi}]',
@@ -359,7 +360,8 @@ def sediment_porosity(exe, folder, method, dim, replay=False, hydraulic=True):
                           has_hydraulic_diffusion=str(hydraulic).lower(),
                           has_poroelastic_pressure_feedback='false')
     cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='.5')
-    cfg['mat'].update(num_materials='2', mattype_sediment='1', porosity=f'[{PHI}, {deposited_phi}]')
+    cfg['mat'].update(num_materials='2', mattype_sediment='1')
+    cfg['ic']['porosity_by_mattype'] = f'[{PHI}, {deposited_phi}]'
     cfg['markers'] = {'markers_per_element': '1024'}
     if hydraulic:
         cfg['bc'].update(hbc_z1='3', hbc_val_z1='-.001')

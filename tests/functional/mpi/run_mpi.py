@@ -236,7 +236,7 @@ def main():
             cfg["control"]["has_thermal_diffusion"]="no"
         else:
             cfg["control"]["has_hydraulic_diffusion"]="yes"
-            cfg["mat"]["porosity"]="[0.01]"
+            cfg["ic"]["porosity_by_mattype"]="[0.01]"
             cfg["mat"]["hydraulic_perm"]="[1e-20]"
         if name=="hydraulic-sources":
             # A well screen and a point source inside the mesh, so that they

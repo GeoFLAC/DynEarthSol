@@ -38,13 +38,12 @@ def configuration(case):
         cfg['bc']['hbc_z1'] = '0'
     if case in ('porosity', 'stiff-fluid'):
         cfg['mat'].update(num_materials='2')
-        cfg['mat'].pop('porosity')
-        cfg['ic'].update(porosity='[0.15, 0.45]', mattype_option='1',
+        cfg['ic'].update(porosity_by_mattype='[0.15, 0.45]', mattype_option='1',
                          layer_mattypes='[0, 1]', mattype_layer_depths='[0.5]')
     if case == 'stiff-fluid':
         cfg['control'].update(has_PT='false', has_thermal_diffusion='false',
                               fixed_dt='.001', gravity='0', inertial_scaling='1e5')
-        cfg['ic'].update(porosity='[0.125, 0.375]', weakzone_option='0',
+        cfg['ic'].update(porosity_by_mattype='[0.125, 0.375]', weakzone_option='0',
                          pore_pressure_option='2', pore_pressure_value='0',
                          has_body_force_adjustment='false')
         reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
@@ -194,7 +193,7 @@ def viscous_remap(exe, folder, dim, method):
     cfg['mat'].update(rheology_type='viscous', is_plane_strain=str(dim == 2).lower(),
                       min_viscosity='1e5', max_viscosity='1e5', biot_coeff='[0.6]', hydraulic_perm='[0]')
     cfg['fluid_source'] = dict(num_points='1', point_x='[0.33]', point_z='[-0.42]',
-                               point_unit='m', point_rate_model='constant_rate', point_rate=f'[{rate}]',
+                               point_rate_model='constant_rate', point_rate=f'[{rate}]',
                                point_start_time_in_yr='[0]', point_end_time_in_yr=json.dumps([dt/YEAR2SEC]))
     if dim == 3:
         cfg['fluid_source']['point_y'] = '[0.47]'

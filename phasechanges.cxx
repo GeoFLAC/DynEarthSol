@@ -14,17 +14,15 @@
 
 namespace {
 
+    constexpr int mt_mantle = 0;
+    constexpr int mt_serpentinized_mantle = 1;
+    constexpr int mt_oceanic_crust = 2;
+    constexpr int mt_eclogite = 3;
+    constexpr int mt_sediment = 4;
+    constexpr int mt_schist = 5;
+
     void simple_subduction(const Param& param, const Variables& var, const MarkerSet& ms, int m, int& new_mt)
     {
-        const int mt_mantle = 0;
-        const int mt_serpentinized_mantle = 1;
-        const int mt_oceanic_crust = 2;
-        const int mt_eclogite = 3;
-        const int mt_sediment = 4;
-        const int mt_schist = 5;
-        const int mt_upper_continental_crust = 6;
-        const int mt_lower_continental_crust = 7;
-
         double Z, P, T;
         ms.get_ZPT(param, var, m, Z, P, T);
 
@@ -573,6 +571,23 @@ void check_phase_transition_rules(const Param& param)
 }
 
 
+void check_phase_transition_porosity(const Param& param)
+{
+    const auto check = [&](int from, int to) {
+        if (param.ic.porosity[from] != param.ic.porosity[to])
+            die_error(EXIT_CONFIG_VALUE, "Saturated hydraulics requires the same reference porosity ",
+                      "across phase transitions. Material ", from, " can convert to ", to, ".");
+    };
+    if (param.mat.phase_change_option == 1) {
+        check(mt_oceanic_crust, mt_eclogite);
+        check(mt_sediment, mt_schist);
+        check(mt_serpentinized_mantle, mt_mantle);
+    } else if (param.mat.phase_change_option == 3) {
+        for (const PhaseTransition &rule : build_phase_transition_rules(param))
+            check(rule.from, rule.to);
+    }
+}
+
 std::vector<const char*> phase_change_keys(const Param& param)
 {
     std::vector<const char*> keys;
@@ -642,8 +657,8 @@ void build_serpentinization_grid(const Param& param, Variables& var)
     // No deeper than a mantle marker at the depth cap can look down for wet
     // crust, plus one cell: build_index() leaves out the markers below, so
     // the deep mantle costs no cells. The extra cell is headroom for a marker
-    // that rises between rebuilds; it covers a rise of up to one cell per
-    // quality-check interval.
+    // that rises between rebuilds (in examples/subduction.cfg about 40 m per
+    // quality-check interval, against 3 km cells).
     const double cell_size = param.mesh.resolution * param.mesh.vt_size;
     lo[NDIMS-1] = std::max(lo[NDIMS-1], -(param.mat.serpentinization_max_depth
                                           + param.mat.serpentinization_thickness + cell_size));
@@ -758,7 +773,7 @@ static void change_phases(const Param& param, Variables& var)
 
 void phase_changes(const Param& param, Variables& var)
 {
-    if (param.mat.nmat == 1 || param.mat.phase_change_option == 0) return;
+    if (param.mat.nmat == 1 || param.mat.phase_change_option == 0) return; // no phase change
 
     // Timed whole, for every option, so the run summary shows its cost. Under MPI
     // that includes the op's gather to root and its redistribution: the time of the
