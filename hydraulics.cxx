@@ -219,7 +219,7 @@ struct PorePatch
     double weight(int k) const
     {
         const int e = patch[k / mat.nmat], m = k % mat.nmat;
-        return work[e][pore_slot] * (markers[e][m] * mat.material_porosity(m));
+        return work[e][pore_slot] * (markers[e][m] * mat.pore_share(m));
     }
 };
 
@@ -671,7 +671,7 @@ static void pressure_element(const Param &param, const Variables &var, int e,
         const auto &markers = (*var.elemmarkers)[e];
         double pores = 0;
         for (int m = 0; m < var.mat->nmat; ++m)
-            pores += markers[m] * var.mat->material_porosity(m);
+            pores += markers[m] * var.mat->pore_share(m);
         if (pores > 0) coef.pore_weight = volume * var.mat->phi(e) / (NODES_PER_ELEM * pores);
     }
     coef.weight = var.mat->rho_fluid_reference(e) * param.control.gravity;

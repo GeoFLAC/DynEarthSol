@@ -5,8 +5,9 @@ Six-point meshes deliberately have nnode == nelem in both dimensions, so
 array length cannot identify field association. Three saturation laws with
 different reference porosities share interface nodes. Independent Python laws
 and saved marker counts define the element values: saturation and effective
-saturation average the materials by pore volume, relative permeability by
-marker count. VTK-HDF and converted VTU fields must be cell data.
+saturation average the materials by pore volume, and relative permeability at
+each node is the marker-weighted harmonic mean of k*kr over that of k, averaged
+over the nodes. VTK-HDF and converted VTU fields must be cell data.
 """
 
 import argparse
@@ -26,6 +27,7 @@ FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability
 LAWS = (SaturationLaw('van_genuchten', .001, 1.6, .1),
         SaturationLaw('brooks_corey', .001, .8, .05), SaturationLaw('gardner', .002, sr=.2))
 PHI = np.array([.05, .3, .5])
+PERM = np.array([1e-15, 4e-16, 2e-15])
 
 
 from des_case import digest, file_hashes, reset_boundaries, pore_saturation_options, run_des, run_solver, write_json
@@ -58,7 +60,7 @@ def config(ndims, pressure, active=True):
             if len(values) == 1: cfg['mat'][key] = json.dumps(values*3)
     cfg['ic']['porosity_by_mattype'] = json.dumps(PHI.tolist())
     cfg['mat'].update(num_materials='3', rho0='[2650,2650,2650]',
-                      fluid_rho0='[1000,1000,1000]', hydraulic_perm='[0,0,0]', alpha='[0,0,0]',
+                      fluid_rho0='[1000,1000,1000]', hydraulic_perm=json.dumps(PERM.tolist()), alpha='[0,0,0]',
                       is_plane_strain=str(ndims == 2).lower(), **pore_saturation_options(*LAWS))
     if not active:
         cfg['mat']['pore_saturation_option'] = '[0,0,0]'
@@ -82,12 +84,15 @@ def compare(folder, active):
     if active:
         pressure = model.read_field(frame, 'pore pressure')[conn]
         expected = {}
-        for name, method in (('pore saturation', 'sat'), ('effective pore saturation', 'se'), ('relative permeability', 'kr')):
+        for name, method in (('pore saturation', 'sat'), ('effective pore saturation', 'se')):
             per_material = np.stack([getattr(law, method)(pressure).mean(axis=1) for law in LAWS], axis=1)
-            if name == 'relative permeability':
-                expected[name] = np.sum(per_material*weights, axis=1)
-            else:
-                expected[name] = np.sum(per_material*pores, axis=1)/porosity
+            expected[name] = np.sum(per_material*pores, axis=1)/porosity
+        kr = np.stack([law.kr(pressure) for law in LAWS], axis=2)
+        resistance = np.broadcast_to((count/PERM)[:, None, :], kr.shape)
+        # Absent materials add no resistance; a present one with kr = 0 blocks the node.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            series = np.where(resistance > 0, resistance/kr, 0.0).sum(axis=2)
+        expected['relative permeability'] = (resistance.sum(axis=2)/series).mean(axis=1)
         expected['bulk density'] = 2650*(1-porosity)+1000*porosity*expected['pore saturation']
         for name, values in expected.items():
             actual = model.read_field(frame, name)

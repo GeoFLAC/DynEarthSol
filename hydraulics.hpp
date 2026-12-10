@@ -129,23 +129,39 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
     return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * phi * sat;
 }
 
-// Marker-weighted relative permeability of an element's materials at pressure p.
-// effective and sat, if given, receive the pore-volume means of element_effective_saturation().
+// Relative permeability of an element's materials at pressure p. A mixed
+// element takes the marker-weighted harmonic mean of k_m*kr_m over that of
+// k_m, the mean MatProps::perm() takes, so its materials pass water in series
+// as they do when saturated; the ratio is exactly 1 where every law is
+// saturated. effective and sat, if given, receive the pore-volume means of
+// element_effective_saturation().
 #pragma acc routine seq
 inline double element_relative_permeability(const MatProps &mat, const int_vec &markers, double p,
-                         double *effective = nullptr, double *sat = nullptr)
+                                            double *effective = nullptr, double *sat = nullptr)
 {
-    if (mat.nmat == 1 && mat.porous_material(0) && !effective && !sat) return relative_permeability(mat.saturation_law(0), p);
+    if (mat.nmat == 1 && mat.porous_material(0) && !effective && !sat)
+        return relative_permeability(mat.saturation_law(0), p);
     double kr = 0, se = 0, s = 0, pores = 0;
+    // Sums of n_m/(k_m*kr_m) and n_m/k_m over the present permeable materials.
+    double resistance = 0, saturated_resistance = 0;
     int total = 0;
     for (int m = 0; m < mat.nmat; ++m) {
-        if (markers[m] == 0 || !mat.porous_material(m)) continue;
+        if (markers[m] == 0) continue;
+        const bool porous = mat.porous_material(m);
         const SaturationLaw &r = mat.saturation_law(m);
         double se_m = 1;
-        const double kr_m = relative_permeability(r, p, effective || sat ? &se_m : nullptr);
-        const double w = markers[m] * mat.material_porosity(m);
-        if (mat.nmat == 1) kr = kr_m;
-        else kr += markers[m] * kr_m;
+        const double kr_m = porous ? relative_permeability(r, p, effective || sat ? &se_m : nullptr) : 1;
+        if (mat.nmat == 1) {
+            kr = kr_m;
+        } else {
+            const double k = mat.material_permeability(m);
+            if (k > 0) {
+                resistance += markers[m] / (k * kr_m);
+                saturated_resistance += markers[m] / k;
+            }
+        }
+        if (!porous) continue;
+        const double w = markers[m] * mat.pore_share(m);
         if (effective) se += w * se_m;
         if (sat) s += w * saturation_of_effective(r, se_m);
         total += markers[m];
@@ -158,7 +174,8 @@ inline double element_relative_permeability(const MatProps &mat, const int_vec &
     }
     if (effective) *effective = se / pores;
     if (sat) *sat = s / pores;
-    return mat.nmat == 1 ? kr : kr / total;
+    if (mat.nmat == 1) return kr;
+    return resistance > 0 ? saturated_resistance / resistance : 0;
 }
 
 // Effective saturation Se of an element's materials at pressure p; sat, if
@@ -174,7 +191,7 @@ inline double element_effective_saturation(const MatProps &mat, const int_vec &m
     for (int m = 0; m < mat.nmat; ++m) {
         if (markers[m] == 0 || !mat.porous_material(m)) continue;
         const SaturationLaw &r = mat.saturation_law(m);
-        const double w = markers[m] * mat.material_porosity(m);
+        const double w = markers[m] * mat.pore_share(m);
         const double se_m = effective_saturation(r, p);
         se += w * se_m;
         s += w * saturation_of_effective(r, se_m);
