@@ -108,55 +108,69 @@ class SaturationLaw:
         return np.log(se) / self.alpha
 
 
-def content(ret, phi, s, p):
-    """Fluid volume per bulk volume, F(p) = phi*S(p) + s*p.
+def content(ret, phi, s, p, fluid=0.0):
+    """Fluid volume per bulk volume, F(p) = phi*S(p) + s*p - fluid*(1 - S(p))*p.
 
-    s is the saturated fixed-stress storage (1/Pa). For p >= ret.p_sat this is
-    phi + s*p, the saturated content.
+    s is the saturated fixed-stress storage (1/Pa). fluid is its part phi0/K_f
+    that partly saturated pores weight by S (DES
+    mat.pore_saturation_storage_option = 1), else 0. For p >= ret.p_sat this
+    is phi + s*p, the saturated content.
     """
-    return phi * ret.sat(p) + s * np.asarray(p, float)
+    p = np.asarray(p, float)
+    sat = ret.sat(p)
+    return phi * sat + s * p - fluid * (1 - sat) * p
 
 
-def content_slope(ret, phi, s, p):
-    """dF/dp = phi*(1 - Sr)*dSe/dp + s >= s."""
-    return phi * (1 - ret.sr) * ret.dse(p) + s
+def content_slope(ret, phi, s, p, fluid=0.0):
+    """dF/dp = phi*(1 - Sr)*dSe/dp + s - fluid*((1 - S) - p*(1 - Sr)*dSe/dp),
+    at least s - fluid*(1 - Sr) while p > -phi/fluid."""
+    p = np.asarray(p, float)
+    dse = ret.dse(p)
+    return phi * (1 - ret.sr) * dse + s - fluid * ((1 - ret.sat(p)) - p * (1 - ret.sr) * dse)
 
 
-def advance_content(ret, phi, s, p, dm, iterations=100):
+def advance_content(ret, phi, s, p, dm, iterations=100, fluid=0.0):
     """Pointwise pressure p1 with F(p1) - F(p) = dm, to round-off.
 
     The increment form keeps the saturated update exact: when p and the trial
     p + dm/s are both saturated, the result is that trial, as in the saturated
     DES update. Otherwise a safeguarded Newton iteration keeps a bracket on
-    g(x) = phi*(S(x) - S(p)) + s*(x - p) - dm, which increases with x. Since S
-    is monotone, x = p + dm/s and x = p bracket the root. With s = 0 the
-    unsaturated inverse is closed-form. This is a local scalar root per node,
-    not a global solve.
+    g(x) = F(x) - F(p) - dm, which increases with x at a slope of at least
+    s - fluid*(1 - Sr) > 0, so x = p + dm/(s - fluid*(1 - Sr)) and x = p
+    bracket the root. With s = 0 the unsaturated inverse is closed-form. This
+    is a local scalar root per node, not a global solve.
     """
     p = np.atleast_1d(np.asarray(p, float))
     dm = np.broadcast_to(np.asarray(dm, float), p.shape)
     s_old = ret.sat(p)
     target = (s_old + dm / phi - ret.sr) / (1 - ret.sr)  # Se reached when s = 0
     if s == 0:
+        if fluid != 0:
+            raise ValueError('The weighted fluid storage is part of s')
         if np.any(target <= 0) or np.any(target > 1 + 1e-15):
             raise ValueError('Without storage, saturation must stay in (Sr, 1]')
         return np.where(target >= 1, ret.p_sat,
                         ret.pressure_of_se(np.minimum(target, 1.0)))
+    floor = s - fluid * (1 - ret.sr)
+    if not floor > 0:
+        raise ValueError('Require s > fluid*(1 - Sr)')
     trial = p + dm / s
     out = trial.copy()
     todo = ~((p >= ret.p_sat) & (trial >= ret.p_sat))
     if not np.any(todo):
         return out
     p0, d, s0 = p[todo], dm[todo], s_old[todo]
-    lo, hi = np.minimum(p0, trial[todo]), np.maximum(p0, trial[todo])
+    reach = p0 + d / floor
+    lo, hi = np.minimum(p0, reach), np.maximum(p0, reach)
     guess = ret.pressure_of_se(np.clip(target[todo], 1e-300, 1 - 1e-16))
     x = np.where((target[todo] > 0) & (target[todo] < 1), guess, 0.5 * (lo + hi))
     x = np.clip(x, lo, hi)
     for _ in range(iterations):
-        g = phi * (ret.sat(x) - s0) + s * (x - p0) - d
+        sx = ret.sat(x)
+        g = phi * (sx - s0) + s * (x - p0) - fluid * ((1 - sx) * x - (1 - s0) * p0) - d
         lo = np.where(g <= 0, x, lo)
         hi = np.where(g >= 0, x, hi)
-        step = x - g / content_slope(ret, phi, s, x)
+        step = x - g / content_slope(ret, phi, s, x, fluid)
         new = np.where((step > lo) & (step < hi), step, 0.5 * (lo + hi))
         done = (new == x) | (hi - lo <= 4 * np.spacing(np.maximum(np.abs(lo), np.abs(hi))))
         x = new

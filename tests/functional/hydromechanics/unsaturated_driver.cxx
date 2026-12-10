@@ -3,6 +3,7 @@
 //   eval model alpha n sr p        -> se dse sat kr bishop
 //   pinv model alpha n sr se       -> p
 //   advance hmass p dm count {model alpha n sr weight}*count -> x change(x) invalid
+//   weighted hmass p dm count {model alpha n sr weight fluid}*count -> x change(x) invalid
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -16,10 +17,11 @@ namespace {
 struct Patch
 {
     std::vector<SaturationLaw> laws;
-    std::vector<double> weights;
+    std::vector<double> weights, fluids;
     int size() const { return static_cast<int>(laws.size()); }
     const SaturationLaw &law(int k) const { return laws[k]; }
     double weight(int k) const { return weights[k]; }
+    double fluid(int k) const { return fluids.empty() ? 0 : fluids[k]; }
 };
 
 // strtod also accepts nan and inf, which operator>> rejects.
@@ -56,13 +58,14 @@ int main()
         } else if (cmd == "pinv") {
             const SaturationLaw r = read_law(std::cin);
             std::printf("%.17g\n", pressure_of_effective_saturation(r, num(std::cin)));
-        } else if (cmd == "advance") {
+        } else if (cmd == "advance" || cmd == "weighted") {
             const double hmass = num(std::cin), p = num(std::cin), dm = num(std::cin);
             const int count = static_cast<int>(num(std::cin));
             Patch patch;
             for (int k = 0; k < count; ++k) {
                 patch.laws.push_back(read_law(std::cin));
                 patch.weights.push_back(num(std::cin));
+                if (cmd == "weighted") patch.fluids.push_back(num(std::cin));
             }
             int invalid = 0;
             const double x = advance_content(patch, hmass, p, dm, invalid, patch_p_sat(patch));

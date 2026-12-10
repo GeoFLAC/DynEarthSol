@@ -80,6 +80,8 @@ public:
     #pragma acc routine seq
     const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
     const bool has_partial_saturation;
+    // Partly saturated pores store fluid compressibility only in their water.
+    const bool saturation_weighted_storage;
 
     // rate-and-state friction parameters
     #pragma acc routine seq

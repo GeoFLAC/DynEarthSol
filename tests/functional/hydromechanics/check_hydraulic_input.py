@@ -148,6 +148,10 @@ def main():
             ('mat', {'pore_saturation_option': '[1]', 'pore_saturation_n': '[1]'}, None),
             ('mat', {'pore_saturation_option': '[2]', 'pore_saturation_n': '[0]'}, None),
             ('mat', {'pore_saturation_option': '[3]', 'pore_saturation_residual': '[1]'}, None),
+            ('mat', {'pore_saturation_storage_option': '2'}, 'mat.pore_saturation_storage_option must be 0 or 1'),
+            # Incompressible grains (biot_coeff 1) and Sr = 0 leave no storage at residual saturation.
+            ('mat', {'pore_saturation_option': '[1]', 'pore_saturation_storage_option': '1'},
+             'mat.pore_saturation_storage_option = 1 requires'),
         ]
         for section, updates, message in extra:
             cfg = read_config(base)

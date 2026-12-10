@@ -13,7 +13,9 @@ With --unsaturated, check an independent sealed and drained unsaturated inventor
 and a Gardner column compacted until its Bishop-weighted dilatation would make
 the content fall with pressure. The remesh correction leaves the strain
 unchanged, so the inventory after it keeps the Bishop weight of the pressure
-before it.
+before it. --storage-option 1 runs these three cases with the fluid storage
+of the pores weighted by saturation (mat.pore_saturation_storage_option),
+which takes phi0/K_f*(1 - S)*p from the inventory.
 """
 import argparse
 import json
@@ -148,6 +150,8 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
         saturation = saturation_law.sat(nodal_pressure)
         assert np.any(saturation < 1)
         content += phi*(saturation.mean(axis=1)-1)
+        if cfg.getint('mat', 'pore_saturation_storage_option', fallback=0) == 1:
+            content -= phi0*compressibility('fluid_bulk_modulus')*((1-saturation)*nodal_pressure).mean(axis=1)
         free = free_pressure_nodes(model, frame, cfg)[cells]
         chi = saturation_law.se(nodal_pressure-correction*free).mean(axis=1)
     if feedback:
@@ -662,10 +666,12 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
                 next_inventory_error=float(abs(defect)))
 
 
-def remap_case(exe, folder, case, law, ndims=None):
+def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
     """Remesh budget and exact restart of one configuration() case."""
     folder.mkdir()
     cfg = configuration(case, law)
+    if storage_option:
+        cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
     run_des(exe, folder, 'input', cfg)
     model = Dynearthsol(str(folder/'flow'))
     dim = int(model.ndims)
@@ -735,7 +741,11 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, choices=(2, 3))
     parser.add_argument('--unsaturated', action='store_true')
+    parser.add_argument('--storage-option', type=int, choices=(0, 1), default=0,
+                        help='mat.pore_saturation_storage_option of the unsaturated remesh cases')
     args = parser.parse_args()
+    if args.storage_option and not args.unsaturated:
+        parser.error('--storage-option needs --unsaturated')
     exe, output = args.executable.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     records = []
@@ -745,9 +755,12 @@ def main():
                                                     'domain-prescribed', 'porosity', 'stiff-fluid')
     for case in cases:
         law = COMPACTED_SOIL if case == 'compacted' else saturation_law
-        record, dim = remap_case(exe, output/case, case, law, args.ndims)
+        record, dim = remap_case(exe, output/case, case, law, args.ndims, args.storage_option)
         records.append(record)
         print('PASS fluid remap', case, flush=True)
+    if args.storage_option:
+        write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
+        return
     if saturation_law is not None:
         for method in ('explicit', 'pt'):
             case = f'{method}-viscous-bulk-stress-unsaturated'

@@ -144,6 +144,9 @@ def steady(exe, out, ndims):
     Genuchten and at about first order for Brooks-Corey, whose air-entry kink
     limits it. In 3D the short steps at 2.5 cm would make 2e6 s of explicit
     run too long, so one 5 cm run must stay within 6% of the profile range.
+    The 5 cm van Genuchten column also runs with the fluid storage weighted
+    by saturation (mat.pore_saturation_storage_option = 1), which changes
+    the approach but not the steady profile, and must close its balance.
     """
     laws = {'van_genuchten': (SaturationLaw('van_genuchten', 1 / 2e3, 2.0, 0.1), 3.0),
             'brooks_corey': (SaturationLaw('brooks_corey', 1 / 1e3, 1.5, 0.05), 1.5)}
@@ -153,18 +156,31 @@ def steady(exe, out, ndims):
         # A compressible fluid shortens the explicit run; it changes no steady
         # profile.
         dt = 300.0 if ndims == 2 else 120.0
-        for res in ((0.05, 0.025) if ndims == 2 else (0.05,)):
-            cfg = column(ndims, res, 2e6, dt, law_options=pore_saturation_options(ret), flux=0.5 * KS,
-                         fluid_bulk=4e4, frames=2)
-            model = run(exe, cfg, out / f'steady-{name}-{res}')
+        runs = [(res, 0) for res in ((0.05, 0.025) if ndims == 2 else (0.05,))]
+        if name == 'van_genuchten':
+            runs.append((0.05, 1))
+        pressures = {}
+        for res, storage in runs:
+            options = dict(pore_saturation_options(ret), pore_saturation_storage_option=str(storage))
+            cfg = column(ndims, res, 2e6, dt, law_options=options, flux=0.5 * KS, fluid_bulk=4e4, frames=2)
+            model = run(exe, cfg, out / (f'steady-{name}-{res}' + ('-weighted' if storage else '')))
             assert model.ndims == ndims, 'the executable and --ndims disagree'
             frame = model.frames[-1]
             z = model.read_field(frame, 'coordinate')[:, -1] + 1.0
             p = model.read_field(frame, 'pore pressure')
+            pressures[res, storage] = p
             exact = steady_pressure(ret, z, flux=0.5 * KS, perm=PERM, mu=MU, rho=RHO, g=G)
             inflow = 0.5 * KS * (2 * res)**(ndims - 1) * dt
-            rows[name].append(dict(resolution=res, max_error_pa=float(np.max(np.abs(p - exact))),
-                                   p_range=float(-exact.min()), balance=balance_error(model, inflow)))
+            row = dict(resolution=res, max_error_pa=float(np.max(np.abs(p - exact))),
+                       p_range=float(-exact.min()), balance=balance_error(model, inflow))
+            if storage:
+                row.update(storage_option=storage,
+                           change_pa=float(np.max(np.abs(p - pressures[res, 0]))))
+                assert row['change_pa'] <= 1e-6 * row['p_range'], row
+                assert row['balance'] <= BALANCE_TOL, row
+                rows[f'{name}_weighted_storage'] = row
+                continue
+            rows[name].append(row)
         assert max(r['balance'] for r in rows[name]) <= BALANCE_TOL, rows[name]
         if ndims == 2:
             coarse, fine = rows[name]

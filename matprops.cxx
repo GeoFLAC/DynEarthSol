@@ -228,6 +228,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   nmat(p.mat.nmat),
   has_partial_saturation(std::any_of(p.mat.pore_saturation_option.begin(), p.mat.pore_saturation_option.end(),
                             [](int m) { return m != saturation_full; })),
+  saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
   visc_max(p.mat.visc_max),

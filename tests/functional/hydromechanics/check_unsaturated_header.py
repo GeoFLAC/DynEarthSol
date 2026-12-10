@@ -116,6 +116,41 @@ class Header(unittest.TestCase):
                 root = brentq(lambda y: change(p, y) - dm, lo, hi, xtol=1e-9, rtol=1e-15)
                 self.assertAlmostEqual(x, root, delta=1e-6 * max(1.0, abs(root)))
 
+    def test_weighted_storage_matches_reference(self):
+        """Fluid storage weighted by saturation: one law against the Python
+        root, and a mixed patch against an independent bracketed root."""
+        rng = np.random.default_rng(17)
+        w, hmass, fluid = 0.25 * PHI, 0.25 * 1e-9, 0.9e-9
+        for r in LAWS:
+            with self.subTest(r.model, n=r.n):
+                p = np.concatenate([-np.geomspace(1, 1e6, 200), rng.uniform(-2e4, 2e5, 200)])
+                dm = rng.normal(0, 2.5e-4, p.size)
+                got = self.run_driver([f'weighted {hmass:.17g} {a:.17g} {b:.17g} 1 {spec(r)} {w:.17g} '
+                                       f'{0.25 * fluid:.17g}' for a, b in zip(p, dm)])
+                self.assertLess(np.max(np.abs(got[:, 1] - dm)), 1e-15)
+                np.testing.assert_array_equal(got[:, 2], 0)
+                want = advance_content(r, PHI, 1e-9, p, dm / 0.25, fluid=fluid)
+                np.testing.assert_allclose(got[:, 0], want, rtol=1e-9, atol=1e-6)
+        laws = [(LAWS[0], 0.03, 2e-11), (LAWS[2], 0.05, 6e-11), (LAWS[3], 0.02, 3e-11)]
+        hmass = 2e-10
+        tail = ' '.join(f'{spec(r)} {w:.17g} {f:.17g}' for r, w, f in laws) + ' 0 1 2 0 0.04 1e-11'
+
+        def change(p, x):
+            return hmass * (x - p) + sum(w * (r.sat(x) - r.sat(p)) - f * ((1 - r.sat(x)) * x - (1 - r.sat(p)) * p)
+                                         for r, w, f in laws)
+        floor = hmass - sum(f * (1 - r.sr) for r, _, f in laws)
+        for p in (-5e4, -2e3, -10.0, 0.0, 3e3):
+            for dm in rng.normal(0, 5e-4, 20):
+                x, c, bad = self.run_driver([f'weighted {hmass:.17g} {p:.17g} {dm:.17g} 4 {tail}'])[0]
+                self.assertLess(abs(c - dm), 1e-15)
+                self.assertEqual(bad, 0)
+                if p >= 0 and p + dm / hmass >= 0:
+                    self.assertEqual(x, p + dm / hmass)
+                    continue
+                lo, hi = sorted((p, p + dm / floor))
+                root = brentq(lambda y: change(p, y) - dm, lo, hi, xtol=1e-9, rtol=1e-15)
+                self.assertAlmostEqual(x, root, delta=1e-6 * max(1.0, abs(root)))
+
     def test_absent_material_is_ignored(self):
         """A zero-weight entry (an absent material) changes neither result nor
         saturation threshold: Brooks-Corey here would mark p in (-1/alpha, 0)

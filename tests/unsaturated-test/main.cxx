@@ -20,7 +20,7 @@ struct FlatPatch
 {
     const SaturationLaw *laws;
     const int *id;
-    const double *w;
+    const double *w, *f;
     int first, count;
     #pragma acc routine seq
     int size() const { return count; }
@@ -28,6 +28,8 @@ struct FlatPatch
     const SaturationLaw &law(int k) const { return laws[id[first + k]]; }
     #pragma acc routine seq
     double weight(int k) const { return w[first + k]; }
+    #pragma acc routine seq
+    double fluid(int k) const { return f[first + k]; }
 };
 
 const SaturationLaw law_table[] = {
@@ -42,11 +44,12 @@ const int nlaw = sizeof(law_table) / sizeof(law_table[0]);
 struct Cases
 {
     std::vector<int> id, count;
-    std::vector<double> w, hmass, p, dm;
+    std::vector<double> w, f, hmass, p, dm;
     int size() const { return static_cast<int>(p.size()); }
 };
 
-// kind 0: saturated nodes; 1: one unsaturated law; 2: mixed patches.
+// kind 0: saturated nodes; 1: one unsaturated law; 2: mixed patches;
+// 3: mixed patches whose fluid storage is weighted by saturation.
 Cases make_cases(int kind, int n, unsigned seed)
 {
     std::mt19937 gen(seed);
@@ -55,6 +58,7 @@ Cases make_cases(int kind, int n, unsigned seed)
     Cases c;
     c.id.assign(n * max_patch, 0);
     c.w.assign(n * max_patch, 0);
+    c.f.assign(n * max_patch, 0);
     for (int i = 0; i < n; ++i) {
         const double h = 1e-10 * (0.5 + uni(gen));
         int count = 1;
@@ -76,6 +80,13 @@ Cases make_cases(int kind, int n, unsigned seed)
             dm = 5e-4 * nrm(gen);
         }
         for (int k = 0; k < count; ++k) c.w[i * max_patch + k] = 0.01 + 0.04 * uni(gen);
+        // Fluid storage of up to 90% of hmass, shared as the pores are.
+        if (kind == 3) {
+            double pores = 0;
+            for (int k = 0; k < count; ++k) pores += c.w[i * max_patch + k];
+            const double beta = 0.9 * uni(gen) * h / pores;
+            for (int k = 0; k < count; ++k) c.f[i * max_patch + k] = beta * c.w[i * max_patch + k];
+        }
         c.count.push_back(count);
         c.hmass.push_back(h);
         c.p.push_back(p);
@@ -94,12 +105,12 @@ void advance_all(const Cases &c, bool serial, std::vector<double> &x,
     invalid.assign(n, 0);
     const SaturationLaw *laws = law_table;
     const int *id = c.id.data(), *count = c.count.data();
-    const double *w = c.w.data(), *hm = c.hmass.data(), *p = c.p.data(), *dm = c.dm.data();
+    const double *w = c.w.data(), *f = c.f.data(), *hm = c.hmass.data(), *p = c.p.data(), *dm = c.dm.data();
     double *xo = x.data(), *co = change.data();
     int *bad = invalid.data();
     if (serial) {
         for (int i = 0; i < n; ++i) {
-            const FlatPatch patch = {laws, id, w, i * max_patch, count[i]};
+            const FlatPatch patch = {laws, id, w, f, i * max_patch, count[i]};
             xo[i] = advance_content(patch, hm[i], p[i], dm[i], bad[i], patch_p_sat(patch));
             co[i] = content_change(patch, hm[i], p[i], xo[i]);
         }
@@ -107,12 +118,12 @@ void advance_all(const Cases &c, bool serial, std::vector<double> &x,
     }
 #ifdef ACC
     #pragma acc parallel loop gang vector copyin(laws[0:nlaw], id[0:n*max_patch], count[0:n], \
-        w[0:n*max_patch], hm[0:n], p[0:n], dm[0:n]) copy(xo[0:n], co[0:n], bad[0:n])
+        w[0:n*max_patch], f[0:n*max_patch], hm[0:n], p[0:n], dm[0:n]) copy(xo[0:n], co[0:n], bad[0:n])
 #else
     #pragma omp parallel for
 #endif
     for (int i = 0; i < n; ++i) {
-        const FlatPatch patch = {laws, id, w, i * max_patch, count[i]};
+        const FlatPatch patch = {laws, id, w, f, i * max_patch, count[i]};
         xo[i] = advance_content(patch, hm[i], p[i], dm[i], bad[i], patch_p_sat(patch));
         co[i] = content_change(patch, hm[i], p[i], xo[i]);
     }
@@ -201,8 +212,8 @@ int main()
     }
     check(finite && worst <= 1e-12, "saturation law values: max relative host/parallel difference", worst);
 
-    const char *names[] = {"saturated", "unsaturated", "mixed"};
-    for (int kind = 0; kind < 3; ++kind) {
+    const char *names[] = {"saturated", "unsaturated", "mixed", "weighted storage"};
+    for (int kind = 0; kind < 4; ++kind) {
         const Cases c = make_cases(kind, 200000, 17 + kind);
         std::vector<double> xh, ch, xd, cd;
         std::vector<int> bh, bd;

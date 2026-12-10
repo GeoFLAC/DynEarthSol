@@ -43,6 +43,15 @@ inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e)
     return pore_weighted(mat.phi0(e), mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
 }
 
+// Fluid part phi0/K_f of the inverse Biot modulus. With
+// MatProps::saturation_weighted_storage, partly saturated pores keep only
+// S times it.
+#pragma acc routine seq
+inline double hydraulic_fluid_storage(const MatProps &mat, int e)
+{
+    return mat.phi0(e) * mat.beta_fluid(e);
+}
+
 // The P1 shape gradients sum to zero, so only potential differences drive flow.
 #pragma acc routine seq
 inline void hydraulic_drive(const Variables &var, const double_vec &pressure, int e,
@@ -199,6 +208,34 @@ inline double element_effective_saturation(const MatProps &mat, const int_vec &m
     }
     if (sat) *sat = pores > 0 ? s / pores : 1;
     return pores > 0 ? se / pores : 1;
+}
+
+// Lowest saturation an element's materials reach, with the weights of
+// element_effective_saturation(): Sr for an unsaturated law, 1 for a
+// saturated one.
+#pragma acc routine seq
+inline double element_residual_saturation(const MatProps &mat, const int_vec &markers)
+{
+    double s = 0, pores = 0;
+    for (int m = 0; m < mat.nmat; ++m) {
+        if (markers[m] == 0 || !mat.porous_material(m)) continue;
+        const SaturationLaw &r = mat.saturation_law(m);
+        const double w = markers[m] * mat.pore_share(m);
+        s += w * (r.model == saturation_full ? 1.0 : r.sr);
+        pores += w;
+    }
+    return pores > 0 ? s / pores : 1;
+}
+
+// Smallest storage of element e over all saturations, relative to its
+// saturated storage: 1 unless MatProps::saturation_weighted_storage, which
+// removes the fluid storage of the pores left empty at residual saturation.
+#pragma acc routine seq
+inline double hydraulic_storage_floor_ratio(const Param &param, const MatProps &mat, const int_vec &markers, int e)
+{
+    if (!mat.saturation_weighted_storage) return 1;
+    const double storage = hydraulic_storage(param, mat, e);
+    return 1 - hydraulic_fluid_storage(mat, e) * (1 - element_residual_saturation(mat, markers)) / storage;
 }
 
 // Element means of the nodal saturation S and effective saturation Se

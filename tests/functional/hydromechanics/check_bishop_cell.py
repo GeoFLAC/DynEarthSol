@@ -11,12 +11,22 @@ with chi = Se, gives the exact pressure along the strain path,
 with no skeleton-stiffness term: the fixed-stress stabilisation must cancel
 as the step shrinks. This tests the rate equation, not conservation of a
 product state alpha*chi*eps, whose derivative would add alpha*eps*dchi/dp.
-Two states: moderate suction (chi*Pi' > 0) and strong suction, where
-Pi' = Se + p dSe/dp < 0 for the Gardner law (alpha_p*suction > 1). The pressure of every PT run, at several step counts,
-and of the explicit strain-form run is compared with this ODE integrated
-along each run's own vertical strain.
+Three states: moderate suction (chi*Pi' > 0), strong suction, where
+Pi' = Se + p dSe/dp < 0 for the Gardner law (alpha_p*suction > 1), and a dry
+state (Se about 5e-7) where the fluid storage S0 equals phi (1 - Sr) dSe/dp.
+With --storage-option 1 (mat.pore_saturation_storage_option) the pores keep
+fluid storage only in their water, and the rate equation becomes
+(S0 S + phi (1 - Sr) (1 + p/K_f) dSe/dp) dp/dt = -alpha chi deps/dt; in the
+dry state that changes the pressure response by a factor of 1.8. The
+pressure of every PT run, at several step counts, and of the explicit
+strain-form run is compared with this ODE integrated along each run's own
+vertical strain. The dry state runs only in the strain form: PT's
+fixed-stress lag relaxes the pressure towards the rate equation by
+storage/(storage + alpha^2/K) per step, about 3e-6 there for this soft
+skeleton.
 
     check_bishop_cell.py EXECUTABLE OUTPUT [--ndims 2] [--steps 10 20 40 80] [--explicit]
+                         [--states dry] [--storage-option 1]
 """
 import argparse
 import json
@@ -33,8 +43,10 @@ from unsaturated_reference import SaturationLaw
 
 MAT = dict(bulk=1e4, shear=1e4, biot=1.0, porosity=.3, fluid_bulk=2.2e9, permeability=1e-30,
            viscosity=1e-3, sr=.1)
-STATES = dict(moderate=(-5000.0, 1e-4), strong=(-2000.0, 1e-3))   # initial pressure (Pa), Gardner alpha (1/Pa)
+# initial pressure (Pa), Gardner alpha (1/Pa)
+STATES = dict(moderate=(-5000.0, 1e-4), strong=(-2000.0, 1e-3), dry=(-14500.0, 1e-3))
 STRAIN, DURATION = -1e-3, 1000.0                   # final vertical strain, end time (s)
+STRAIN_FORM_ONLY = {'dry'}
 S0 = MAT['porosity']/MAT['fluid_bulk']
 
 
@@ -43,19 +55,23 @@ from des_case import (assert_accuracy, provenance, read_config, reset_boundaries
 from des_test_utils import checkpoint_array, fields, physical_differences, runtime_key
 
 
-def exact(state, strain):
+def exact(state, strain, storage_option=0):
     """Pressure along a strain path from the initial state (strain increasing in magnitude)."""
     p0, alpha = STATES[state]
     law = SaturationLaw('gardner', alpha, sr=MAT['sr'])
     def rate(eps, p):
         se = float(law.se(p[0])); dse = alpha*se if p[0] < 0 else 0.0
-        return [-MAT['biot']*se/(S0 + MAT['porosity']*(1 - MAT['sr'])*dse)]
+        if storage_option == 0:
+            storage = S0 + MAT['porosity']*(1 - MAT['sr'])*dse
+        else:
+            storage = S0*float(law.sat(p[0])) + MAT['porosity']*(1 + p[0]/MAT['fluid_bulk'])*(1 - MAT['sr'])*dse
+        return [-MAT['biot']*se/storage]
     sol = solve_ivp(rate, (0.0, float(np.min(strain))), [p0], method='DOP853', rtol=1e-12, atol=1e-9,
                     dense_output=True)
     return sol.sol(np.asarray(strain, float))[0]
 
 
-def config(ndims, steps, state, pt_option=0):
+def config(ndims, steps, state, pt_option=0, storage_option=0):
     cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
     explicit = steps == 0
     cfg['sim'].update(modelname='cell', max_time_in_yr=repr(DURATION/YEAR2SEC),
@@ -81,18 +97,19 @@ def config(ndims, steps, state, pt_option=0):
                       biot_coeff=f"[{MAT['biot']!r}]",
                       fluid_bulk_modulus=f"[{MAT['fluid_bulk']!r}]",
                       hydraulic_perm=f"[{MAT['permeability']!r}]", fluid_visc=f"[{MAT['viscosity']!r}]",
+                      pore_saturation_storage_option=str(storage_option),
                       **pore_saturation_options(SaturationLaw('gardner', alpha, sr=MAT['sr'])))
     return cfg
 
 
-def compare(folder, state):
+def compare(folder, state, storage_option=0):
     model = Dynearthsol(str(folder/'cell')); rows = scan_frames(str(folder/'cell'))
     zz = model.read_field(0, 'coordinate').shape[1] - 1
     out = []
     for row in rows[1:]:
         eps = float(np.mean(model.read_field(row['frame'], 'strain')[:, zz]))
         p = model.read_field(row['frame'], 'pore pressure')
-        ref = float(exact(state, [eps])[0])
+        ref = float(exact(state, [eps], storage_option)[0])
         out.append(dict(time=row['time'], strain=eps, pressure_mean=float(p.mean()), pressure_spread=float(np.ptp(p)),
                         pressure_ref=ref))
     change = abs(out[-1]['pressure_ref'] - STATES[state][0])
@@ -101,15 +118,18 @@ def compare(folder, state):
                 final_pressure=out[-1]['pressure_mean'], final_ref=out[-1]['pressure_ref'])
 
 
-def study(exe, out, ndims, steps, explicit, states, pt_option=0):
+def study(exe, out, ndims, steps, explicit, states, pt_option=0, storage_option=0):
     out.mkdir(parents=True, exist_ok=False)
-    result = dict(provenance(exe, __file__, out),
-                  ndims=ndims, material=MAT, states=STATES, pt_option=pt_option, cases=[])
-    for state, n in [(s, n) for s in states for n in list(steps) + ([0] if explicit else [])]:
+    result = dict(provenance(exe, __file__, out), ndims=ndims, material=MAT, states=STATES,
+                  pt_option=pt_option, storage_option=storage_option, cases=[])
+    runs = [(s, n) for s in states
+            for n in ([] if s in STRAIN_FORM_ONLY else list(steps)) + ([0] if explicit else [])]
+    for state, n in runs:
         folder = out/f"{state}-{f'pt-{n}' if n else 'explicit'}"; folder.mkdir()
-        run_des(exe, folder, 'cell', config(ndims, n, state, pt_option), timeout=20000)
+        run_des(exe, folder, 'cell', config(ndims, n, state, pt_option, storage_option), timeout=20000)
         assert Dynearthsol(str(folder/'cell')).ndims == ndims, 'the executable and --ndims disagree'
-        item = dict(state=state, mode='explicit' if n == 0 else 'PT', steps=n, **compare(folder, state))
+        item = dict(state=state, mode='explicit' if n == 0 else 'PT', steps=n,
+                    **compare(folder, state, storage_option))
         result['cases'].append(item)
         write_json(out/'summary.json', result)
         print(json.dumps({k: v for k, v in item.items() if k != 'frames'}), flush=True)
@@ -179,15 +199,18 @@ if __name__ == '__main__':
     p.add_argument('--states', nargs='+', default=list(STATES))
     p.add_argument('--restart', action='store_true', help='run only the restart and changed-step checks')
     p.add_argument('--pt-option', type=int, default=0, help='control.PT_option of the PT runs')
+    p.add_argument('--storage-option', type=int, choices=(0, 1), default=0,
+                   help='mat.pore_saturation_storage_option of every run')
     p.add_argument('--measure', action='store_true', help='report errors for an exploratory run')
     a = p.parse_args()
     if a.restart:
-        for state in a.states:
+        for state in [s for s in a.states if s not in STRAIN_FORM_ONLY]:
             report = restart_checks(a.executable.resolve(), a.output.resolve()/state, a.ndims, state)
             print(state, json.dumps(report))
             if not a.measure:
                 assert report['finer_error_over_change'] < report['fresh_error_over_change'], report
         sys.exit(0)
-    result = study(a.executable.resolve(), a.output.resolve(), a.ndims, a.steps, a.explicit, a.states, a.pt_option)
+    result = study(a.executable.resolve(), a.output.resolve(), a.ndims, a.steps, a.explicit, a.states,
+                   a.pt_option, a.storage_option)
     if not a.measure:
         check_accuracy(result)

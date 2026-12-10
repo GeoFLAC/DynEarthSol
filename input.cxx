@@ -1392,6 +1392,12 @@ static void declare_parameters(opt::Registry &cfg,
          "or the Brooks-Corey pore-size index > 0. Unused by Gardner.")
         ("mat.pore_saturation_residual", opt::list()->default_value("[0]"),
          "Residual saturation of the materials '[d0, d1, ...]', 0 <= Sr < 1.")
+        ("mat.pore_saturation_storage_option", opt::value<int>(&p.mat.pore_saturation_storage_option)->default_value(0),
+         "Fluid storage of partly saturated pores: 0 keeps the saturated phi0/K_f at every saturation; "
+         "1 (experimental) weights it by the saturation S, so the content is "
+         "(alpha - phi0)/K_s*p + phi*S + phi0/K_f*S*p plus the fixed-stress terms. Option 1 needs "
+         "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
+         "shrinks by the smallest ratio of that storage, with the fixed-stress term, to the saturated one.")
         // for rate-and-state friction
         ("mat.direct_a", opt::list()->default_value("[0.020]"),
          "rate-and-state friction parameter a '[d0, d1, d2, ...]' (-)")
@@ -2839,6 +2845,23 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // The physical mass and wave-speed limit use the saturated density.
             if (active && !p.control.is_quasi_static)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires control.is_quasi_static = yes.");
+            const int storage = p.mat.pore_saturation_storage_option;
+            if (storage != 0 && storage != 1)
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
+            // With option 1 the content slope of a node at residual saturation
+            // keeps this storage, which must stay positive.
+            for (int m = 0; active && storage == 1 && m < p.mat.nmat; ++m) {
+                if (p.mat.pore_saturation_option[m] == 0) continue;
+                const double phi = p.ic.porosity[m];
+                const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
+                                     phi * p.mat.pore_saturation_residual[m] / p.mat.fluid_bulk_modulus[m];
+                if (!(floor > 0)) {
+                    std::cerr << "Invalid pore saturation storage for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE,
+                        "mat.pore_saturation_storage_option = 1 requires (biot_coeff - porosity)/bulk_modulus_s "
+                        "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
+                }
+            }
         }
         // Rate-and-state friction parameters
         get_numbers(vm, "mat.direct_a", p.mat.direct_a, p.mat.nmat, nmat_key, true);

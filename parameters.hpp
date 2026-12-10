@@ -600,6 +600,9 @@ struct Mat {
     double_vec pore_saturation_alpha;      // 1/Pa
     double_vec pore_saturation_n;          // van Genuchten n or Brooks-Corey index
     double_vec pore_saturation_residual;
+    // Fluid storage of partly saturated pores: 0 keeps the saturated
+    // phi0/K_f, 1 (experimental) weights it by the saturation S.
+    int pore_saturation_storage_option = 0;
 
     // rate-and-state friction parameters
     double_vec direct_a;
