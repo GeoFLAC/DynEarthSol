@@ -2023,7 +2023,7 @@ static void test_darcy_gravity_limit() {
               hydraulic_diffusivity(m->param,*m->var.mat,0),
               1e-12/1e-3/(inv_M+alpha*alpha/mean_modulus));
         m->param.control.gravity=10;
-        m->param.ic.excess_pore_pressure=1e5;
+        m->param.ic.undrained_uniaxial_load=1e5;
         initial_hydrostatic_state(m->param,m->var,m->pressure,m->pressure_increment);
         const double H=1e9+4e9/3;
         const double initial_pressure=alpha*1e5/(H*inv_M+alpha*alpha);

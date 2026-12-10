@@ -36,7 +36,7 @@ TC = R**2/REF.c
 BOUNDX0, BOUNDY0, BOUNDZ0, BOUNDZ1 = 1, 4, 16, 32
 
 
-from des_case import digest, material_options, provenance, read_config, run_des, write_json
+from des_case import digest, set_material_options, provenance, read_config, run_des, write_json
 
 
 def write_octant_poly(path, h):
@@ -87,7 +87,7 @@ def config(h, steps, duration):
         bc[f'vbc_{side}'], bc[f'hbc_{side}'] = '0', '0'
     bc.update(hbc_z1='2', stress_bc_z1='4', stress_val_z1=repr(-P))
     cfg['ic'].update(has_body_force_adjustment='false', pore_pressure_option='0')
-    cfg['mat'].update(material_options(MAT))
+    set_material_options(cfg, MAT)
     return cfg
 
 

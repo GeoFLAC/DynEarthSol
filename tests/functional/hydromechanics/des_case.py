@@ -18,7 +18,7 @@ from des_test_utils import (digest, lumped_volumes, read_config as _read_config,
 read_config = _read_config
 
 # [mat] option of each poroelastic property, named as in the reference modules' constructors.
-MATERIAL_KEYS = dict(bulk='bulk_modulus', shear='shear_modulus', porosity='porosity', biot='biot_coeff',
+MATERIAL_KEYS = dict(bulk='bulk_modulus', shear='shear_modulus', biot='biot_coeff',
                      fluid_bulk='fluid_bulk_modulus', grain_bulk='bulk_modulus_s',
                      permeability='hydraulic_perm', viscosity='fluid_visc')
 
@@ -39,13 +39,18 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, allow_nan=False)+'\n')
 
 
-def material_options(props):
-    """[mat] lists of one material for the properties in props that MATERIAL_KEYS names; others are skipped."""
-    return {MATERIAL_KEYS[name]: f'[{value!r}]' for name, value in props.items() if name in MATERIAL_KEYS}
+def set_material_options(cfg, props, **mat_options):
+    """Set one material's properties and reference porosity in their input sections."""
+    cfg['mat'].update({MATERIAL_KEYS[name]: f'[{value!r}]' for name, value in props.items()
+                       if name in MATERIAL_KEYS}, **mat_options)
+    if 'porosity' in props:
+        cfg['ic']['porosity_by_mattype'] = f"[{props['porosity']!r}]"
 
 
 def initial_porosity(cfg):
-    return json.loads(cfg.get('ic', 'porosity', fallback=cfg.get('mat', 'porosity', fallback='[0]')))
+    # Some archived benchmark inputs predate the current spelling.
+    old = cfg.get('ic', 'porosity', fallback=cfg.get('mat', 'porosity', fallback='[0]'))
+    return json.loads(cfg.get('ic', 'porosity_by_mattype', fallback=old))
 
 
 def biot_materials(cfg):
@@ -66,7 +71,7 @@ def material_properties(cfg):
     """The first material's poroelastic properties from the input."""
     mat = cfg['mat']
     values = {name: float(json.loads(mat[key])[0]) for name, key in MATERIAL_KEYS.items()
-              if name not in ('porosity', 'biot', 'grain_bulk')}
+              if name not in ('biot', 'grain_bulk')}
     values['porosity'] = float(initial_porosity(cfg)[0])
     biot, beta_s = biot_materials(cfg)
     ks = 1/float(beta_s[0]) if beta_s[0] else math.inf

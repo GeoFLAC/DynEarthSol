@@ -32,7 +32,7 @@ PRESSURE = INFLOW*PROPS['height']/MOBILITY
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tests/functional/hydromechanics'))
-from des_case import (check_hashes, digest, file_hashes, material_options, mean_stress_modulus,
+from des_case import (check_hashes, digest, file_hashes, set_material_options, mean_stress_modulus,
                       read_config, reset_boundaries, run_des, source_revision, write_json)
 from des_test_utils import checkpoint_array, facet_areas, simplex_gradients, simplex_volumes
 
@@ -98,7 +98,7 @@ def configuration(h, dt, duration, method, scaling, inflow):
     cfg['bc'].update(vbc_z1='0', hbc_z1='2', hbc_z0='3', hbc_val_z0=repr(-inflow), stress_val_z1='0')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
                      pore_pressure_option='2', pore_pressure_value='0')
-    cfg['mat'].update(material_options(PROPS), rho0='[2650]', fluid_rho0='[1000]', fluid_alpha='[0]', alpha='[0]')
+    set_material_options(cfg, PROPS, rho0='[2650]', fluid_rho0='[1000]', fluid_alpha='[0]', alpha='[0]')
     return cfg
 
 

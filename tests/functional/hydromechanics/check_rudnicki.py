@@ -35,7 +35,7 @@ REF = Rudnicki(MAT['bulk'], MAT['shear'], MAT['biot'], MAT['porosity'], MAT['flu
                MAT['grain_bulk'], MAT['permeability'], MAT['viscosity'], Q)
 
 
-from des_case import digest, material_options, provenance, read_config, run_des, write_json
+from des_case import digest, set_material_options, provenance, read_config, run_des, write_json
 
 
 def config(h, steps):
@@ -57,9 +57,9 @@ def config(h, steps):
     bc.update(stress_bc_z1='0', stress_val_z1='0')
     cfg['ic'].update(has_body_force_adjustment='false', pore_pressure_option='0')
     cfg['fluid_source'] = dict(num_points='1', point_x='[0]', point_y='[0]', point_z='[0]',
-                               point_unit='m', point_rate_model='constant_rate', point_rate=f'[{Q/8!r}]',
+                               point_rate_model='constant_rate', point_rate=f'[{Q/8!r}]',
                                point_start_time_in_yr='[0]', point_end_time_in_yr=f'[{2*DURATION/YEAR2SEC!r}]')
-    cfg['mat'].update(material_options(MAT))
+    set_material_options(cfg, MAT)
     return cfg
 
 

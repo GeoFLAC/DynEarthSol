@@ -33,10 +33,9 @@ def configuration(remesh, dim):
                           has_thermal_diffusion='false')
     cfg['ic'].update(mattype_option='1', layer_mattypes='[1,0]', mattype_layer_depths='[0.5]',
                      weakzone_option='0', has_body_force_adjustment='false',
-                     pore_pressure_option='2', pore_pressure_value='0', porosity=f'[0,{PHI}]')
+                     pore_pressure_option='2', pore_pressure_value='0', porosity_by_mattype=f'[0,{PHI}]')
     reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0', stress_bc='0')
     cfg['bc'].update(hbc_z1='3', hbc_val_z1=str(-INFLOW), hbc_z0='3', hbc_val_z0='-1')
-    del cfg['mat']['porosity']
     cfg['mat'].update(num_materials='2', mattype_ref='0',
                       biot_coeff=f'[1,{ALPHA}]', bulk_modulus=f'[{BULK}]',
                       shear_modulus=f'[{SHEAR}]', is_plane_strain=str(dim == 2).lower(),
@@ -112,7 +111,7 @@ def main():
                for remesh, name in ((False, 'fixed'), (True, 'remeshing'))]
     cfg = configuration(False, args.ndims)
     cfg['fluid_source'] = dict(num_points='1', point_x='[0.31]', point_y='[0.31]',
-                               point_z='[-0.84]', point_unit='m', point_rate_model='constant_rate',
+                               point_z='[-0.84]', point_rate_model='constant_rate',
                                point_rate='[1e-5]')
     expect_exit(exe, out, 'dry-source', cfg, 51,
                 message='could not be mapped into a porous element')

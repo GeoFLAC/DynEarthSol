@@ -276,12 +276,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   `0 < porosity <= biot_coeff <= 1` and consistent grain modulus and Biot
   coefficient. Supply either `mat.bulk_modulus_s` or `mat.biot_coeff` to
   derive the other, or omit both for incompressible grains. Inconsistent
-  pairs are rejected. `mat.derive_biot_coeff_from_bulk_moduli` is accepted
-  for compatibility and has no effect.
+  pairs are rejected.
 - Elements with zero reference porosity share the mechanical mesh with
   saturated elements and contribute zero hydraulic storage, flux and
   pressure coupling. Hydraulic sources must lie in porous elements.
-- `ic.porosity` initializes the element pore fraction in [0, 1], with or
+- With `ic.porosity_option = 0`, `ic.porosity_by_mattype` initializes the
+  element pore fraction in [0, 1] from its material markers, with or
   without hydraulic diffusion. The field follows the mesh, is transferred
   by overlap volume on remeshing, and is saved for restart. Linear Biot
   storage uses the reference porosity of the current material mixture.
@@ -289,6 +289,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   the field initializes it from the saved markers.
   If donor overlaps exceed the receiving element's volume or nodal weight
   during porosity or fluid remapping, the run stops with exit 42.
+- `ic.undrained_uniaxial_load` initializes the uniform pressure increment of
+  a laterally confined column. Apply a top traction to load the solid.
+  The released name `ic.excess_pore_pressure` is accepted as an alias.
 - Mohr–Coulomb and rate-and-state strength use `mat.failure_pressure_coeff`
   for the weight of pore pressure. It defaults to 1 (Terzaghi effective
   stress). For a nonunit `mat.biot_coeff`, specify the same failure

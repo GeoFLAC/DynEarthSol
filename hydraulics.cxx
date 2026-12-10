@@ -507,7 +507,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
                                              1.0 / mat.fluid_bulk_modulus[ref], mat.grain_compressibility[ref]);
         const double modulus = mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0;
         if (alpha != 0)
-            pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.excess_pore_pressure;
+            pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.undrained_uniaxial_load;
     } else if (option == 1) {
         x0 = (*var.coord)[0][0];
         double x1 = x0;

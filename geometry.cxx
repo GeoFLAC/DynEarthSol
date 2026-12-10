@@ -1518,6 +1518,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Restore total stress using the reference loads of the receiving elements.
+    // The window average already contains the pore load of each sample in time.
     const double_vec *pore_excess = averaged ? nullptr : remesh_pore_excess(param, var);
     tensor_t *stress_n = averaged ? rs.avg_stress_n.get() : rs.stress_n.get();
     if (stress_n)

@@ -25,13 +25,11 @@ static void declare_point_source(opt::Registry &cfg, const char *section,
         ((group+"num_points").c_str(), opt::value<int>(&source.num_points)->default_value(0),
          "Number of fluid point sources. Zero disables them.")
         ((point+"x").c_str(), opt::list()->default_value("[]"),
-         "x coordinate of each point.")
+         "x coordinate of each point in metres.")
         ((point+"y").c_str(), opt::list()->default_value("[]"),
-         "y coordinate of each point (3D only).")
+         "y coordinate of each point in metres (3D only).")
         ((point+"z").c_str(), opt::list()->default_value("[]"),
-         "z coordinate of each point.")
-        ((point+"unit").c_str(), opt::value<std::string>(&source.points_unit)->default_value("m"),
-         "Coordinate unit: mm, cm, m or km.")
+         "z coordinate of each point in metres.")
         ((point+"rate_model").c_str(), opt::value<std::string>()->default_value("constant_rate"),
          "Source schedule: constant_rate or total_amount.")
         ((point+"rate").c_str(), opt::list()->default_value("[0]"),
@@ -1131,13 +1129,19 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.isostasy_adjustment_time_in_yr", opt::value<double>(&p.ic.isostasy_adjustment_time_in_yr)->default_value(0),
          "Time for spinning up isostasy adjustment.\n")
         
-        ("ic.excess_pore_pressure", opt::value<double>(&p.ic.excess_pore_pressure)->default_value(0.0),
-         "Initial uniaxial load in Pa, converted to excess pore pressure at free-pressure nodes using mat.mattype_ref.")
+        ("ic.undrained_uniaxial_load", opt::value<double>(&p.ic.undrained_uniaxial_load)->default_value(0.0),
+         "Compressive uniaxial load in Pa for pore_pressure_option=0. Initializes the uniform "
+         "undrained pressure increment of a laterally confined column using a reference material. "
+         "Set a top traction to load the solid.")
+        ("ic.excess_pore_pressure", opt::value<double>()->default_value(0.0),
+         "Legacy alias for ic.undrained_uniaxial_load.")
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
          "Initial pressure: 0 hydrostatic/excess, 1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
          "Uniform initial pressure in Pa for pore_pressure_option=2.")
-        ("ic.porosity", opt::list()->default_value("[0.0]"),
+        ("ic.porosity_option", opt::value<int>()->default_value(0),
+         "Porosity initialization: 0 by material type.")
+        ("ic.porosity_by_mattype", opt::list()->default_value("[0.0]"),
          "Initial pore volume fraction, one value for all materials or one per material.")
         ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
          "Hydrostatic zero-pressure elevation in m for pore_pressure_option=0. Pressure is rho_f*g*(hydrostatic_head - z).")
@@ -1356,13 +1360,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Dilation angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
 
         ("mat.porosity", opt::list()->default_value("[0.0]"),
-         "Alias for ic.porosity.")
+         "Legacy alias for ic.porosity_by_mattype.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
          "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
         ("mat.fluid_rho0", opt::list()->default_value("[1000]"),
          "Reference fluid density for Darcy gravity and saturated mixture weight '[d0, d1, d2, ...]' (kg/m^3)")
-        ("mat.derive_biot_coeff_from_bulk_moduli", opt::value<bool>()->default_value(false),
-         "Compatibility key. Hydraulic inputs always use biot_coeff=1-bulk_modulus/bulk_modulus_s.")
         ("mat.fluid_alpha", opt::list()->default_value("[2.07e-4]"),
          "Thermal expansivity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in K^-1)")
         ("mat.fluid_bulk_modulus", opt::list()->default_value("[2.17e9]"),
@@ -1767,11 +1769,9 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
     };
     get_points(vm,section,n,source.points_x,source.points_y,source.points_z,
                []() { return "point_z"; },"point_");
-    if (points_to_metres(source.points_unit,n,source.points_x,source.points_y,source.points_z) == 0)
-        fail("point_unit must be mm, cm, m or km.");
     const bool box = p.mesh.meshing_option == 1 || p.mesh.meshing_option == 2;
     const auto coordinate = [&](double &v,double lo,double hi) {
-        if (!std::isfinite(v)) fail("point coordinates must remain finite after unit conversion.");
+        if (!std::isfinite(v)) fail("point coordinates must be finite.");
         if (box) {
             const double tol = 5e-11*std::abs(hi-lo);
             if (v < lo-tol || v > hi+tol) fail("source point lies outside the box mesh.");
@@ -2315,6 +2315,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
         }
 
+        if (!vm.defaulted("ic.excess_pore_pressure")) {
+            if (!vm.defaulted("ic.undrained_uniaxial_load"))
+                die(EXIT_CONFIG_VALUE, "Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.");
+            p.ic.undrained_uniaxial_load = vm.as<double>("ic.excess_pore_pressure");
+        }
+
         if (p.ic.initial_stress_option != 0 &&
             p.ic.initial_stress_option != 1) {
             die(EXIT_CONFIG_VALUE,
@@ -2700,9 +2706,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
         // Hydraulic parameters
         const bool legacy_porosity = !vm.defaulted("mat.porosity");
-        if (legacy_porosity && !vm.defaulted("ic.porosity"))
-            die(EXIT_CONFIG_VALUE, "Specify only ic.porosity or mat.porosity.");
-        get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity",
+        if (vm.as<int>("ic.porosity_option") != 0)
+            die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type).");
+        if (legacy_porosity && !vm.defaulted("ic.porosity_by_mattype"))
+            die(EXIT_CONFIG_VALUE, "Specify only ic.porosity_by_mattype or mat.porosity.");
+        get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity_by_mattype",
                     p.ic.porosity, p.mat.nmat, nmat_key, true);
         if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
                          [](double phi) { return phi >= 0 && phi <= 1; }))

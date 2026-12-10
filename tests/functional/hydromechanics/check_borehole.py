@@ -38,7 +38,7 @@ REF = Borehole(radius=A, outer=R, bulk=MAT['bulk'], shear=MAT['shear'], biot=MAT
 BAND = (1.05*A, 4*A)
 
 
-from des_case import digest, material_options, provenance, read_config, reset_boundaries, run_des, write_json, write_poly
+from des_case import digest, set_material_options, provenance, read_config, reset_boundaries, run_des, write_json, write_poly
 
 
 def polygon(path, spacing, refined_radius=None):
@@ -97,7 +97,7 @@ def config(h, steps):
               hbc_val_x1=repr(PW), num_hbc_period_x1='2',
               hbc_period_x1_time_in_yr=f'[0, {RAMP/YEAR2SEC!r}]', hbc_period_x1_ratio='[0, 1]')
     cfg['ic'].update(pore_pressure_option='0', has_body_force_adjustment='false', weakzone_option='0')
-    cfg['mat'].update(material_options(MAT), rheology_type='elastic',
+    set_material_options(cfg, MAT, rheology_type='elastic',
                       is_plane_strain='true', alpha='[0]', fluid_alpha='[0]')
     return cfg
 

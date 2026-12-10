@@ -11,7 +11,7 @@ Generated study results are ignored by Git. Run and check them on a compute host
 For saturated poromechanics, enter the drained frame bulk modulus `K_d` in
 `mat.bulk_modulus`. Biot coupling gives the undrained bulk modulus
 `K_u = K_d + alpha^2 M`, which enters the explicit pressure-wave timestep bound.
-Set reference porosities in `ic.porosity`. A zero value denotes a nonporous
+Set reference porosities in `ic.porosity_by_mattype`. A zero value denotes a nonporous
 solid. Porous elements assemble the nodal pressure equation, and facets of
 nonporous elements carry zero hydraulic flux. In mixed marker elements, the
 fluid properties are averaged over the porous constituents, and intrinsic

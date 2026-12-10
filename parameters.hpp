@@ -516,7 +516,7 @@ struct IC {
 
     double isostasy_adjustment_time_in_yr;
 
-    double excess_pore_pressure;
+    double undrained_uniaxial_load;
     int pore_pressure_option;
     double pore_pressure_value;
     double hydrostatic_head;
@@ -707,7 +707,6 @@ enum { injection_rate_constant = 0, injection_rate_total_amount = 1 };
 struct Injection {
     bool enabled = false;
     int num_points = 0;
-    std::string points_unit;
     int rate_model = injection_rate_constant;
     double_vec points_x, points_y, points_z;
     double_vec rate, total_amount, start_time, end_time;

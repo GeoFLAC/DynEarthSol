@@ -45,7 +45,7 @@ def config():
     cfg['bc'].update(stress_bc_z1='0',stress_val_z1='0')
     cfg['mat'].update(rho0='[2500]',alpha='[0]',hydraulic_perm='[0]')
     cfg['fluid_source']=dict(num_points='2',point_x='[0.37,0.61]',point_y='[0.43,0.57]',
-        point_z='[-0.53,-0.41]',point_unit='m',point_rate_model='constant_rate',point_rate=json.dumps(RATES),
+        point_z='[-0.53,-0.41]',point_rate_model='constant_rate',point_rate=json.dumps(RATES),
         point_start_time_in_yr=json.dumps([.25/YEAR2SEC,.8/YEAR2SEC]),
         point_end_time_in_yr=json.dumps([2.75/YEAR2SEC,2.1/YEAR2SEC]))
     return cfg
@@ -254,7 +254,7 @@ def main():
     shutil.copy2(Path(__file__),out/'runner.py')
     result=dict(executable_sha256=digest(exe),checks={},runner_sha256=digest(Path(__file__)))
     modes=['fluid-only','total-amount','half-step','subcycled',
-           'millimetres','centimetres','kilometres','point-and-well','physical-inertia','zero-count']
+           'point-and-well','physical-inertia','zero-count']
     for mode in modes:
         cfg=config()
         sources=cfg['fluid_source']
@@ -270,11 +270,6 @@ def main():
         if mode=='point-and-well':
             sources.update(num_wells='1',well_x='[0.5]',well_y='[0.5]',
                 well_screen_top='[-0.2]',well_screen_bottom='[-0.8]',well_rate='[-5e-9]')
-        if mode in ('millimetres','centimetres','kilometres'):
-            unit,scale={'millimetres':('mm',1000),'centimetres':('cm',100),'kilometres':('km',.001)}[mode]
-            sources['point_unit']=unit
-            for name in ('point_x','point_y','point_z'):
-                sources[name]=json.dumps((np.array(json.loads(sources[name]))*scale).tolist())
         if dim==2:del sources['point_y']
         folder=out/mode;run(exe,folder,cfg)
         assert Dynearthsol(str(folder/'fresh')).ndims==dim
@@ -286,7 +281,7 @@ def main():
         'negative-count':('fluid_source','num_points','-1'),
         'no-hydraulics':('control','has_hydraulic_diffusion','false'),
         'outside':('fluid_source','point_x','[2,.5]'),
-        'bad-unit':('fluid_source','point_unit','feet'),
+        'retired-coordinate-unit':('fluid_source','point_unit','feet'),
         'nan-rate':('fluid_source','point_rate','[nan]'),
         'bad-duration':('fluid_source','point_duration_in_yr','[0]'),
         'nan-time':('fluid_source','point_start_time_in_yr','[nan]'),
