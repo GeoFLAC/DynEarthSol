@@ -21,8 +21,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = {
-    'ss': {'source.patch_strike': '0', 'source.patch_dip': '90', 'source.patch_rake': '0'},
-    'thrust': {'source.patch_strike': '0', 'source.patch_dip': '45', 'source.patch_rake': '90'},
+    'ss': {'slip_source.patch_strike': '0', 'slip_source.patch_dip': '90', 'slip_source.patch_rake': '0'},
+    'thrust': {'slip_source.patch_strike': '0', 'slip_source.patch_dip': '45', 'slip_source.patch_rake': '90'},
 }
 
 
@@ -56,7 +56,7 @@ def main():
     ap.add_argument('--case', choices=sorted(CASES), default='ss')
     ap.add_argument('--resolution', default=None,
                     help="element size in the refined zone (m) (default: the base cfg's)")
-    ap.add_argument('--halfwidth', default='1.0', help='source.band_halfwidth (x resolution)')
+    ap.add_argument('--halfwidth', default='1.0', help='slip_source.band_halfwidth (x resolution)')
     ap.add_argument('--largest-size', default=None,
                     help="mesh.largest_size outside the zone (default: the base cfg's)")
     ap.add_argument('--max-steps', default=None)
@@ -83,14 +83,17 @@ def main():
     overrides = dict(CASES[args.case])
     overrides.update({'sim.modelname': name,
                       'mesh.resolution': args.resolution,
-                      'source.band_halfwidth': args.halfwidth})
+                      'slip_source.band_halfwidth': args.halfwidth})
     if args.largest_size:
         overrides['mesh.largest_size'] = args.largest_size
     if args.max_steps:
         overrides['sim.max_steps'] = args.max_steps
     for item in args.set:
         key, value = item.split('=', 1)
-        overrides[key.strip()] = value.strip()
+        key = key.strip()
+        if key.startswith('source.'):
+            key = 'slip_source.' + key[len('source.'):]
+        overrides[key] = value.strip()
     cfg = os.path.join(rundir, name + '.cfg')
     base = 'okada_base.cfg' if args.ndims == 3 else 'okada_base_2d.cfg'
     write_cfg(os.path.join(HERE, base), cfg, overrides)

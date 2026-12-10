@@ -185,6 +185,9 @@ REJECTED = [
      replace("remeshing_option = 0", "remeshing_option = 2"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
     ("remeshing_option 11",
      replace("remeshing_option = 0", "remeshing_option = 11"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
+    ("a key repeated through the fault source section alias",
+     append("[source]\nslip_option = 0\n[slip_source]\nslip_option = 0\n"),
+     EXIT_CONFIG_VALUE, "option 'slip_source.slip_option' cannot be specified more than once"),
 ]
 
 
@@ -356,7 +359,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
             folder = Path(tmp)
             (folder / "subfaults.txt").write_text(patch + " # valid comment\n" + row + "\n")
-            cfg = append("[source]\nslip_option = 3\nsubfault_filename = subfaults.txt")(base)
+            cfg = append("[slip_source]\nslip_option = 3\nsubfault_filename = subfaults.txt")(base)
             result = run(exe, cfg, folder)
             message = f"subfaults.txt:2 {diagnostic}"
             check(f"rejects: subfault row {row!r}", result.returncode == EXIT_CONFIG_DATA
@@ -367,13 +370,13 @@ def main() -> int:
     nonfinite_source = (("slip_duration_in_yr", "nan"), ("slip_duration_in_yr", "inf"),
                         ("slip_start_time_in_yr", "1e308"), ("patch_width", "inf"),
                         ("band_halfwidth", "inf"), ("patch_strike", "nan"))
-    bad_source = [({key: value}, f"source.{key}") for key, value in nonfinite_source]
+    bad_source = [({key: value}, f"slip_source.{key}") for key, value in nonfinite_source]
     bad_source.append(({"patch_width": "1e200", "patch_slip": "1e200"}, "area and slip potency"))
     for invalid, diagnostic in bad_source:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
             settings = "\n".join(f"{name} = {setting}" for name, setting in {**source, **invalid}.items())
-            result = run(exe, append("[source]\n" + settings)(base), Path(tmp))
-            label = ", ".join(f"source.{key} = {value}" for key, value in invalid.items())
+            result = run(exe, append("[slip_source]\n" + settings)(base), Path(tmp))
+            label = ", ".join(f"slip_source.{key} = {value}" for key, value in invalid.items())
             check(f"rejects: {label}", result.returncode == EXIT_CONFIG_VALUE
                   and diagnostic in result.stdout, result.stdout.strip().splitlines()[-4:])
 

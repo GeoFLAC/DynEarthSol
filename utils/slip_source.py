@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the subfault table of source.slip_option = 3 from a finite-fault model.
+"""Write the subfault table of slip_source.slip_option = 3 from a finite-fault model.
 
     python3 slip_source.py model.fsp --origin 150e3 150e3 -o subfaults.txt
 
@@ -19,6 +19,7 @@ point, moved here half a width down dip to the center; USGS files locate the
 center. --position overrides the guess.
 """
 import argparse
+from contextlib import ExitStack
 import math
 import re
 import sys
@@ -115,19 +116,18 @@ def main():
     if facts['header_moment']:
         summary += f'; header Mo {facts["header_moment"]:.4e} N m'
 
-    out = sys.stdout if args.output == '-' else open(args.output, 'w')
-    out.write(f'# DES source.subfault_filename, written by utils/slip_source.py from {args.fsp}\n')
-    out.write(f'# x east, y north (the file\'s X==EW, Y==NS), z up, in m; epicenter at '
-              f'({args.origin[0]:g}, {args.origin[1]:g}); file coordinates taken as '
-              f'{facts["position"]}, written as centers\n')
-    out.write(f'# {summary}\n')
-    out.write('#        x            y            z    strike     dip     rake      slip'
-              '     length      width\n')
-    for i in range(len(rows)):
-        out.write(f'{x[i]:12.1f} {y[i]:12.1f} {z[i]:12.1f} {rows[i, 3]:8.2f} {rows[i, 4]:7.2f} '
-                  f'{rows[i, 5]:8.2f} {slip[i]:9.4f} {length[i]:10.1f} {width[i]:10.1f}\n')
-    if out is not sys.stdout:
-        out.close()
+    with ExitStack() as resources:
+        out = sys.stdout if args.output == '-' else resources.enter_context(open(args.output, 'w'))
+        out.write(f'# DES slip_source.subfault_filename, written by utils/slip_source.py from {args.fsp}\n')
+        out.write(f'# x east, y north (the file\'s X==EW, Y==NS), z up, in m; epicenter at '
+                  f'({args.origin[0]:g}, {args.origin[1]:g}); file coordinates taken as '
+                  f'{facts["position"]}, written as centers\n')
+        out.write(f'# {summary}\n')
+        out.write('#        x            y            z    strike     dip     rake      slip'
+                  '     length      width\n')
+        for i in range(len(rows)):
+            out.write(f'{x[i]:12.1f} {y[i]:12.1f} {z[i]:12.1f} {rows[i, 3]:8.2f} {rows[i, 4]:7.2f} '
+                      f'{rows[i, 5]:8.2f} {slip[i]:9.4f} {length[i]:10.1f} {width[i]:10.1f}\n')
     print(summary, file=sys.stderr)
     return 0
 

@@ -61,7 +61,7 @@ SlipPatch scaled_patch(const Source& src)
     p.slip = 0;
     p.moment = moment_of_magnitude(src.magnitude);
     if (!std::isfinite(p.length) || !std::isfinite(p.width) || !std::isfinite(p.moment))
-        die(EXIT_CONFIG_VALUE, "source.magnitude gives a nonfinite patch size or moment.");
+        die(EXIT_CONFIG_VALUE, "slip_source.magnitude gives a nonfinite patch size or moment.");
     for (int d=0; d<NDIMS; ++d)
         p.center[d] = src.hypocenter[d];
 
@@ -253,7 +253,7 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
         if (count == 0) {
             die_error(EXIT_CONFIG_VALUE, "prescribed slip patch ", p,
                       " contains no element centroid; ",
-                      "widen source.band_halfwidth or check the patch position.");
+                      "widen slip_source.band_halfwidth or check the patch position.");
         }
         if (!finite_positive(band_volume) || !finite_positive(mu_volume))
             invalid_slip_patch(p, "requires a finite, positive band volume and rigidity");
@@ -360,7 +360,7 @@ std::vector<SlipPatch> read_subfault_table(const std::string& filename)
 {
     std::ifstream f(filename);
     if (! f) {
-        die_error(EXIT_IO_OPEN, "cannot open source.subfault_filename '", filename, "'.");
+        die_error(EXIT_IO_OPEN, "cannot open slip_source.subfault_filename '", filename, "'.");
     }
 
     std::vector<SlipPatch> patches;
@@ -413,7 +413,7 @@ std::vector<SlipPatch> read_subfault_table(const std::string& filename)
         if (p.slip > 0) patches.push_back(p);
     }
     if (patches.empty()) {
-        die_error(EXIT_CONFIG_DATA, "source.subfault_filename '", filename,
+        die_error(EXIT_CONFIG_DATA, "slip_source.subfault_filename '", filename,
                   "' has no patch with slip.");
     }
     return patches;

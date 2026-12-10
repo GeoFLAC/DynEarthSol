@@ -166,7 +166,7 @@ def main():
                         if slip in SLIP_BAND_FRAMES:
                             check_slip_band_frames(current, SLIP_BAND_FRAMES[slip])
                         if expected_moment is not None:
-                            check_slip_source(current, dim, range(1, frames + 1), cfg['source'],
+                            check_slip_source(current, dim, range(1, frames + 1), cfg['slip_source'],
                                               SLIP_RIGIDITY, expected_moment, kind=slip)
                     for frame in range(frames + 1):
                         checks.append(compare_fields(reference,current,frame,a.rtol))

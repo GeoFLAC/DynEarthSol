@@ -179,14 +179,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
   compatibility*, up to three times, when every failed job failed because no
   runner took it or its container pull failed ([#164]).
-- Prescribed fault slip, `[source]` section: `source.slip_option = 1` puts the
-  slip of one rectangular patch (a segment in 2D) set by `source.patch_*` into
-  the band of elements within `source.band_halfwidth` of it, as an eigenstrain
-  ramped over `source.slip_duration_in_yr`. The band's moment is exact on any
+- Prescribed fault slip, `[slip_source]` section: `slip_source.slip_option = 1` puts the
+  slip of one rectangular patch (a segment in 2D) set by `slip_source.patch_*` into
+  the band of elements within `slip_source.band_halfwidth` of it, as an eigenstrain
+  ramped over `slip_source.slip_duration_in_yr`. The band's moment is exact on any
   mesh, and the log reports it. Off by default ([#172]).
-- `source.slip_option = 2` builds the patch from an earthquake's moment
+- `slip_source.slip_option = 2` builds the patch from an earthquake's moment
   magnitude, hypocenter and mechanism, sized by Wells and Coppersmith (1994);
-  `source.slip_option = 3` reads a table of patches, which
+  `slip_source.slip_option = 3` reads a table of patches, which
   `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
   `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
   half-space solution: within 2% at a 1 km mesh. CPU and GPU MPI builds

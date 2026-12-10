@@ -306,6 +306,12 @@ public:
 
     Adder add_options() { return Adder(*this); }
 
+    void alias_section(const std::string &name, const std::string &alias)
+    {
+        sections_.at(name)->alias(alias);
+        section_aliases_.emplace(alias, name);
+    }
+
     // Read the INI file and fill every bound variable. Throws ConfigError.
     void read_file(const char *filename)
     {
@@ -379,7 +385,7 @@ public:
             const std::string name = detail::trim(line.substr(0, eq));
 
             // A key at the top of the file may carry its own section, "mat.rho0".
-            const std::string key = in_section ? section + "." + name : name;
+            std::string key = in_section ? section + "." + name : name;
             const std::string value = detail::trim(line.substr(eq + 1));
 
             // From here on a key is "section.name", each part letters, digits and _
@@ -393,6 +399,11 @@ public:
                 defer("unrecognised option '" + key + "' (a misspelled or retired key; a "
                       "name may only use letters, digits and _, and cannot start with a digit)");
                 continue;
+            }
+            if (! section_aliases_.empty()) {
+                const auto dot = key.find('.');
+                const auto alias = section_aliases_.find(key.substr(0, dot));
+                if (alias != section_aliases_.end()) key.replace(0, dot, alias->second);
             }
             const detail::Entry *e = find(key);
             if (! e) {
@@ -507,6 +518,7 @@ private:
 
     CLI::App app_{"Config file options"};
     std::map<std::string, CLI::App*> sections_;
+    std::map<std::string, std::string> section_aliases_;
     std::map<std::string, detail::Entry> entries_;
     std::vector<std::string> order_;
     std::vector<std::unique_ptr<detail::SpecBase>> specs_;

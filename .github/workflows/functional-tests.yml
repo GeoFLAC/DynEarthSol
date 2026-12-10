@@ -70,6 +70,10 @@ jobs:
     - name: test elastic plane-strain stress update
       run: python3 plane_strain_elastic/run_plane_strain_elastic.py ../../dynearthsol2d
 
+    - name: test 2d prescribed-slip surface displacement
+      run: >-
+        python3 check_slip_surface.py ../../dynearthsol2d "$RUNNER_TEMP/slip-surface"
+
     - name: test monitor CSV restart
       run: python3 monitor_restart/run_monitor_restart.py --exe ../../dynearthsol2d --threads 1
 

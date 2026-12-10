@@ -77,7 +77,7 @@ def configure_slip(ndims, kind, work):
                            resolution="0.25")
     length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
     center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
-    cfg["source"] = dict(slip_option="1", slip_start_time_in_yr="0",
+    cfg["slip_source"] = dict(slip_option="1", slip_start_time_in_yr="0",
                          slip_duration_in_yr="0",
                          band_halfwidth="1.0", patch_center=str(center),
                          patch_strike="0", patch_dip="45", patch_rake="90",
@@ -87,7 +87,7 @@ def configure_slip(ndims, kind, work):
     if kind != "step":
         cfg["control"]["fixed_dt"] = "6e6"
     if kind == "ramp":
-        cfg["source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
+        cfg["slip_source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
     if kind in ("magnitude", "subfaults", "pulse-boundary", "wide-scale"):
         # In the limit dt << h / c, particle motion and objective rotation are
         # negligible while the prescribed ramp still applies its full increment.
@@ -98,9 +98,9 @@ def configure_slip(ndims, kind, work):
         cfg["mat"].update(rheology_type="elastic", shear_modulus=f"[{SLIP_RIGIDITY}]")
     if kind in ("magnitude", "pulse-boundary"):
         magnitude = 4.5
-        cfg["source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
+        cfg["slip_source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
         for key in ("patch_center", "patch_length", "patch_width", "patch_slip"):
-            del cfg["source"][key]
+            del cfg["slip_source"][key]
         expected_moment = 10**(1.5 * magnitude + 9.1)
         if ndims == 2:
             # Plane strain reports moment per unit strike length. Use the Wells and
@@ -110,18 +110,18 @@ def configure_slip(ndims, kind, work):
         dt = 0.01
         # Reconstructing the start of step 3 gives a time one ULP below step 2's end.
         cfg['control']['fixed_dt'] = repr(dt)
-        cfg['source']['slip_start_time_in_yr'] = repr((dt + dt + dt - dt) / year_seconds)
+        cfg['slip_source']['slip_start_time_in_yr'] = repr((dt + dt + dt - dt) / year_seconds)
     if kind == "wide-scale":
         cfg["control"]["fixed_dt"] = "1e-12"
         length, width = ("1e154", "1e154") if ndims == 3 else ("1", "1e308")
-        cfg["source"].update(patch_length=length, patch_width=width, patch_slip="1e-310")
+        cfg["slip_source"].update(patch_length=length, patch_width=width, patch_slip="1e-310")
         expected_moment = SLIP_RIGIDITY * 0.01
     if kind == "subfaults":
         table = work / f"slip-{kind}-{ndims}d.txt"
         patch_length, patch_width = width / 2, depth / 2
         table.write_text(f"{center[0]} {width / 2} {-depth / 2} 0 45 90 1 {patch_length} {patch_width}\n"
                          f"{center[0] + 500} {width / 2} {-depth / 2} 0 45 90 0.5 {patch_length} {patch_width}\n")
-        cfg["source"] = dict(slip_option="3", subfault_filename=str(table),
+        cfg["slip_source"] = dict(slip_option="3", subfault_filename=str(table),
                              slip_start_time_in_yr=str(0.5e-6 / year_seconds),
                              slip_duration_in_yr=str(3e-6 / year_seconds))
         expected_moment = SLIP_RIGIDITY * patch_width * 1.5 * (patch_length if ndims == 3 else 1)
@@ -268,7 +268,7 @@ def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="e
     cfg["control"].update(has_PT="yes" if method == "pt" else "no", PT_option="1",
                           has_thermal_diffusion="no", has_hydraulic_diffusion="no", fixed_dt=repr(time))
     cfg["sim"]["max_steps"] = "1"
-    cfg["source"].update(slip_start_time_in_yr=repr(time / year), slip_duration_in_yr=repr(1.25 * dt / year))
+    cfg["slip_source"].update(slip_start_time_in_yr=repr(time / year), slip_duration_in_yr=repr(1.25 * dt / year))
     seed, _ = run(name + "-seed", cfg, executable, ranks)
     with h5py.File(seed / "result.save.000001.vtkhdf") as saved:
         assert saved["time_sec"][0] == time
@@ -558,7 +558,7 @@ def main():
             if kind in SLIP_BAND_FRAMES:
                 check_slip_band_frames(reference, SLIP_BAND_FRAMES[kind])
             if expected_moment is not None:
-                moment = check_slip_source(reference, ndims, frames, cfg["source"], SLIP_RIGIDITY,
+                moment = check_slip_source(reference, ndims, frames, cfg["slip_source"], SLIP_RIGIDITY,
                                            expected_moment, kind=kind)
                 print(f"{name}: moment {moment:.8e}, integrated elastic response verified", flush=True)
             for ranks in (r for r in args.ranks if r > 1):
@@ -583,13 +583,16 @@ def main():
                 print(f"{name}: restart on two ranks from an MPI checkpoint inside the ramp: "
                       f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
             if kind == "subfaults":
-                table = Path(cfg["source"]["subfault_filename"])
+                table = Path(cfg["slip_source"]["subfault_filename"])
                 cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(reference / "result"),
                                   restarting_from_frame="2")
                 equivalent = work / f"{name}-equivalent.txt"
                 equivalent.write_text("# Same source in a new file\n" + table.read_text())
-                cfg["source"]["subfault_filename"] = str(equivalent)
-                resumed, timing = run(f"{name}-restart", cfg, mpi, 2)
+                legacy = read_config()
+                legacy.read_dict({("source" if section == "slip_source" else section): cfg[section]
+                                  for section in cfg.sections()})
+                legacy["source"]["subfault_filename"] = str(equivalent)
+                resumed, timing = run(f"{name}-restart", legacy, mpi, 2)
                 for frame in range(3, steps + 1):
                     compare_physical_hdf5(reference, resumed, frame)
                 results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=True, timing=timing))
@@ -598,10 +601,10 @@ def main():
                 rows = [line.split() for line in table.read_text().splitlines()]
                 rows[0][6] = "2"
                 changed.write_text("".join(" ".join(row) + "\n" for row in rows))
-                cfg["source"]["subfault_filename"] = str(changed)
+                cfg["slip_source"]["subfault_filename"] = str(changed)
                 for difference in ("amplitude", "disabled"):
                     if difference == "disabled":
-                        cfg["source"]["slip_option"] = "0"
+                        cfg["slip_source"]["slip_option"] = "0"
                     rejected, _ = run(f"{name}-restart-{difference}", cfg, mpi, 2, expected_failure=True)
                     log = (rejected / "run.log").read_text()
                     if ("[DES exit 22]" not in log or

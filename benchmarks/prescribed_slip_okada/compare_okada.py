@@ -43,7 +43,7 @@ def read_cfg(path):
                 section = m.group(1)
                 continue
             k, v = (s.strip() for s in line.split('=', 1))
-            cfg[f'{section}.{k}'] = v
+            cfg[f'{section}.{k}' if section else k] = v
     return cfg
 
 
@@ -107,21 +107,23 @@ def main():
     import okada4py
 
     cfg = read_cfg(args.cfg or args.modelname + '.cfg')
-    center = np.array(numbers(cfg['source.patch_center']))
+    source = {key.split('.', 1)[1]: value for key, value in cfg.items()
+              if key.startswith(('slip_source.', 'source.'))}
+    center = np.array(numbers(source['patch_center']))
     ndims = len(center)
-    strike = float(cfg.get('source.patch_strike', 0))
-    dip = float(cfg.get('source.patch_dip', 90))
-    rake = float(cfg.get('source.patch_rake', 0))
-    width = float(cfg['source.patch_width'])
+    strike = float(source.get('patch_strike', 0))
+    dip = float(source.get('patch_dip', 90))
+    rake = float(source.get('patch_rake', 0))
+    width = float(source['patch_width'])
     if ndims == 3:
-        length = float(cfg['source.patch_length'])
+        length = float(source['patch_length'])
     else:
         # plane strain: Okada's patch, very long along strike, seen at its middle
         length = 1000 * width
         center = np.array([center[0], 0.0, center[1]])
-    slip = float(cfg['source.patch_slip'])
+    slip = float(source['patch_slip'])
     resolution = float(cfg['mesh.resolution'])
-    halfwidth = float(cfg.get('source.band_halfwidth', 1.0)) * resolution
+    halfwidth = float(source.get('band_halfwidth', 1.0)) * resolution
     K = numbers(cfg['mat.bulk_modulus'])[0]
     mu = numbers(cfg['mat.shear_modulus'])[0]
     nu = (3*K - 2*mu) / (2*(3*K + mu))

@@ -1,6 +1,6 @@
 # Prescribed slip against Okada (1992)
 
-`source.slip_option` puts a fault's slip into the band of elements around it as
+`slip_source.slip_option` puts a fault's slip into the band of elements around it as
 an eigenstrain. This benchmark compares the static displacement of one
 rectangular patch in a homogeneous elastic box with Okada's half-space
 solution (DC3D, through [okada4py](https://github.com/jolivetr/okada4py)).
@@ -38,7 +38,7 @@ python3 run_okada_benchmark.py --case thrust --resolution 2e3
 python3 run_okada_benchmark.py --ndims 2 --case thrust --resolution 500 \
     --largest-size 20000 --set mesh.xlength=3000e3 --set mesh.zlength=1500e3 \
     --set "mesh.refined_zonex=[0.49,0.51]" --set "mesh.refined_zonez=[0.0,0.02]" \
-    --set "source.patch_center=[1500e3,-10e3]" \
+    --set "slip_source.patch_center=[1500e3,-10e3]" \
     --set sim.max_steps=200000 --set sim.output_step_interval=20000
 ~~~
 
@@ -74,6 +74,19 @@ below 1, and the 300 km box is large enough.
 | 3D thrust | 0.5 km | 1.22% | 2.31% | 1.002 |
 | 2D thrust (PT) | 1 km | 2.88% | 3.70% | 1.005 |
 | 2D thrust | 0.5 km | 1.44% | 2.67% | 1.000 |
+
+At 1 km, continuing the same 3D strike-slip run from 20,000 to 40,000 steps
+changes the best-fit scale from 0.98813 to 0.98815. The surface displacement
+changes by 0.018% in relative L2. Integrating twice the xy component of total
+strain minus elastic strain over the band gives 1.99999993 × 10⁸ m³ at both
+times, compared with the prescribed 2 × 10⁸ m³. The remaining scale difference
+persists after relaxation with the prescribed potency.
+
+CI also runs `tests/functional/check_slip_surface.py`. The 2D thrust's
+free-surface displacement is compared with the finite-width line dislocation
+solution of [Singh and Rani (1993)](https://doi.org/10.4294/jpe1952.41.87),
+eqs. 2–4. The relative L2 error is 3.71% over 46 nodes within 30 km of the
+patch center (6% tolerance). The check uses NumPy and h5py.
 
 A half-width of 1.0 is the most accurate: in 3D at 1 km, with nodes within
 4 km of the patch left out, 0.5, 1.0 and 2.0 give 2.8%, 1.7% and 3.0% on the
