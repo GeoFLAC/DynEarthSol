@@ -14,6 +14,8 @@ Contents:
   (Srivastava and Yeh, 1991, Water Resour. Res. 27(5), 753-762);
 - ``steady_pressure``: exact steady infiltration profile above a water table
   for any saturation law;
+- ``InfiltrationWave``: travelling wetting front of a constant infiltration
+  flux into uniformly dry soil, for any saturation law;
 - ``bishop_column``: exact drained settlement of an elastic, laterally
   confined column when its water table moves (verification level U8).
 
@@ -248,13 +250,17 @@ class Column:
         # The free nodes receive the first element's upward flux from the fixed node.
         return new, courant, q[0]
 
-    def run(self, p, t_end, q_top, p_bottom, mode='saturated', safety=0.5, max_steps=10**7):
-        """Advance to t_end. 'local' halves rejected steps (an explicit retry)."""
+    def run(self, p, t_end, q_top, p_bottom, mode='saturated', safety=0.5, max_steps=10**7,
+            max_dt=math.inf):
+        """Advance to t_end. 'local' halves rejected steps (an explicit retry).
+        max_dt caps the step: a flux into a dry top node, whose conductance is
+        about zero, sets no local limit of its own."""
         p = np.asarray(p, float).copy()
         t, boundary, steps, retries, worst = 0.0, 0.0, 0, 0, 0.0
         m0 = float(np.dot(self.vol[1:], content(self.ret, self.phi, self.s, p[1:])))
         while t < t_end:
-            dt = min(t_end - t, self.stable_dt(p, mode) * (1.0 if mode == 'saturated' else safety))
+            dt = min(t_end - t, max_dt,
+                     self.stable_dt(p, mode) * (1.0 if mode == 'saturated' else safety))
             while True:
                 new, courant, bottom = self.step(p, dt, q_top, p_bottom)
                 if courant <= 1 + 1e-12 or mode == 'saturated':
@@ -322,6 +328,79 @@ def steady_pressure(ret, z, *, flux, perm, mu=1e-3, rho=1000.0, g=9.81):
     sol = solve_ivp(rhs, (0.0, top), [0.0], method='DOP853', rtol=1e-12, atol=1e-9,
                     dense_output=True, max_step=top / 200)
     return sol.sol(z)[0]
+
+
+class InfiltrationWave:
+    """Wetting front that a constant infiltration flux drives down through
+    soil at a uniform pressure p_init: the travelling wave that the profile
+    approaches once the front is far below the surface (Philip, 1957, The
+    theory of infiltration: 2. The profile at infinity, Soil Sci. 83, 435-448).
+
+    Below the front the soil keeps p_init and drains under gravity at
+    K_i = K(p_init); above it the pressure p_wet with K(p_wet) = flux carries
+    the infiltration. With content F(p) = phi*S(p) + s*p, a profile
+    F(z + v*t) that moves down at v = (flux - K_i)/(F(p_wet) - F(p_init))
+    conserves water when the upward flux is v*(F(p_init) - F(p)) - K_i, so
+    Darcy's law gives
+        dp/dzeta = gamma*((K_i + v*(F(p) - F(p_init)))/K(p) - 1),
+    zeta = z + v*t + c. Both ends are equilibria, approached exponentially.
+    zeta(p) is integrated from the midpoint Se in the logarithm of the
+    distance to each end, where the integrand is smooth.
+    """
+
+    def __init__(self, ret, *, phi, storage, perm, flux, p_init, mu=1e-3, rho=1000.0, g=9.81,
+                 points=20001):
+        gamma = rho * g
+        conductivity = lambda p: perm * gamma / mu * ret.kr(p)
+        if not 0 < flux < perm * gamma / mu:
+            raise ValueError('Require 0 < flux < Ks')
+        p_wet = brentq(lambda p: conductivity(p) - flux, -1e3 / ret.alpha, ret.p_sat,
+                       xtol=1e-14, rtol=1e-15)
+        if not p_init < p_wet:
+            raise ValueError('The soil must start drier than the infiltration keeps it')
+        s_init = ret.sat(p_init)
+        gain = lambda p: phi * (ret.sat(p) - s_init) + storage * (p - p_init)
+        k_init = float(conductivity(p_init))
+        speed = float((flux - k_init) / gain(p_wet))
+        slope = lambda p: gamma * ((k_init + speed * gain(p)) / conductivity(p) - 1)
+        middle = float(ret.pressure_of_se(0.5 * (ret.se(p_init) + ret.se(p_wet))))
+        sides = []
+        for end, sign in ((p_wet, -1.0), (p_init, 1.0)):
+            u = np.linspace(math.log(abs(middle - end)), math.log(1e-13 * abs(end)), points)
+            p = end + sign * np.exp(u)
+            dz = sign * np.exp(u) / slope(p)
+            zeta = np.concatenate([[0.0], np.cumsum(0.5 * (dz[1:] + dz[:-1]) * np.diff(u))])
+            sides.append((zeta, p))
+        (zw, pw), (zd, pd) = sides
+        zeta = np.concatenate([zd[::-1], zw[1:]])
+        p = np.concatenate([pd[::-1], pw[1:]])
+        if not (np.all(np.diff(zeta) >= 0) and np.all(np.diff(p) >= 0)):
+            raise ValueError('No monotone wave: K(p) - K_i must stay below the chord v*(F(p) - F_i)')
+        # Next to each end zeta or p stops changing in round-off; keep the
+        # points where both still increase.
+        keep = np.concatenate([[True], (np.diff(zeta) > 0) & (np.diff(p) > 0)])
+        self.zeta, self.p = zeta[keep], p[keep]
+        self.ret, self.phi, self.s = ret, phi, storage
+        self.flux, self.p_init, self.p_wet = flux, p_init, p_wet
+        self.k_init, self.speed = k_init, speed
+
+    def pressure(self, zeta):
+        return np.interp(zeta, self.zeta, self.p, left=self.p_init, right=self.p_wet)
+
+    def column(self, z, t, *, bottom, top=0.0, nodes=20001):
+        """Pressure at heights z at time t in a column bottom <= z <= top
+        whose content has gained (flux - K_i)*t, as when the bottom keeps
+        p_init and the front stays far from both ends."""
+        zz = np.linspace(bottom, top, nodes)
+        stored = (self.flux - self.k_init) * t
+        F0 = content(self.ret, self.phi, self.s, self.p_init)
+
+        def excess(c):
+            p = self.pressure(zz + self.speed * t + c)
+            return np.trapezoid(content(self.ret, self.phi, self.s, p) - F0, zz) - stored
+        span = top - bottom + self.zeta[-1] - self.zeta[0]
+        c = brentq(excess, -span - self.speed * t, span, xtol=1e-13)
+        return self.pressure(np.asarray(z, float) + self.speed * t + c)
 
 
 def bishop_column(ret, z, *, height, table0, table1, phi, biot, bulk, shear,

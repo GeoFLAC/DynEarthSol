@@ -2,8 +2,9 @@
 """Check the unsaturated-flow references and the explicit prototype update:
 constitutive limits and derivatives, the pointwise content inversion, the
 Srivastava-Yeh series against an independent solution, the explicit column
-against exact transient and steady infiltration, with its fluid balance and
-stability bound, and the Bishop column settlement."""
+against exact transient and steady infiltration and the travelling wave of a
+sharp front, with its fluid balance and stability bound, and the Bishop
+column settlement."""
 
 import math
 from pathlib import Path
@@ -16,8 +17,8 @@ from scipy.linalg import expm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] /
                        'benchmarks' / 'poromechanics'))
-from unsaturated_reference import (Column, SaturationLaw, advance_content, bishop_column,
-                                   equivalent_pore_pressure,
+from unsaturated_reference import (Column, InfiltrationWave, SaturationLaw, advance_content,
+                                   bishop_column, equivalent_pore_pressure,
                                    content, content_slope, eigenvalues, srivastava_yeh,
                                    steady_pressure)
 
@@ -230,6 +231,42 @@ class ExplicitColumn(unittest.TestCase):
         _, info = col.run(p0, 2e4, SY_Q['qb'], 0.0, mode='local', safety=4.0)
         self.assertGreater(info['retries'], 0)
         self.assertLessEqual(info['courant'], 1 + 1e-12)
+
+    def test_sharp_front_approaches_travelling_wave(self):
+        """A flux into dry van Genuchten soil (n = 8) against InfiltrationWave.
+
+        The front height (half its Se rise) of the column, with the base kept
+        at the initial pressure, must approach the wave's at first order and
+        hold its distance between two times, i.e. move at the wave's speed.
+        """
+        ret = SaturationLaw('van_genuchten', 1e-3, 8.0, 0.05)
+        perm, mu, p_init, storage, length = 2.84e-13, 1e-3, -2e4, PHI / 1e6, 0.4
+        q = 0.5 * perm * GAMMA / mu
+        wave = InfiltrationWave(ret, phi=PHI, storage=storage, perm=perm, flux=q, p_init=p_init, mu=mu)
+        level = 0.5 * (ret.se(p_init) + ret.se(wave.p_wet))
+
+        def front(z, p):
+            se = ret.se(p)
+            i = int(np.argmax(se >= level))
+            return z[i - 1] + (level - se[i - 1]) / (se[i] - se[i - 1]) * (z[i] - z[i - 1])
+        fine = np.linspace(-length, 0, 40001)
+        times = (0.125 / wave.speed, 0.25 / wave.speed)
+        offsets = []
+        for h in (0.02, 0.01, 0.005):
+            z = np.linspace(-length, 0, int(round(length / h)) + 1)
+            col = Column(z, ret, phi=PHI, storage=storage, perm=perm, mu=mu)
+            p, t, row = np.full(len(z), p_init), 0.0, []
+            for end in times:
+                # Each step fills at most 5% of the top node's pores.
+                p, info = col.run(p, end - t, q, p_init, mode='local', max_dt=0.05 * PHI * h / 2 / q)
+                self.assertLess(abs(info['balance']), 1e-15)
+                t = end
+                row.append(front(z, p) - front(fine, wave.column(fine, t, bottom=-length)))
+            self.assertLess(abs(row[1] - row[0]), 0.1 * h)
+            offsets.append(abs(row[1]))
+        self.assertLess(offsets[-1], 0.3 * 0.005)
+        for coarse, fine_offset in zip(offsets, offsets[1:]):
+            self.assertGreater(coarse / fine_offset, 1.7)
 
 
 COLUMN = dict(height=10.0, phi=0.4, biot=0.9, bulk=2e7, shear=1e7)
