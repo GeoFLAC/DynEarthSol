@@ -10,9 +10,10 @@ Usage: check_unsaturated_column.py EXECUTABLE OUTPUT_DIRECTORY [--ndims 3]
 - steady: van Genuchten and Brooks-Corey columns reach the exact steady
   profile for a top flux. Storage does not enter the steady state, so a
   compressible pore fluid shortens the explicit run.
-- modes: the 5 cm transient without PT (dynamic relaxation, inertial_scaling
-  1e5, with and without global velocity scaling) matches the PT result. The
-  transport does not depend on how mechanics reaches equilibrium.
+- modes (2D): the 5 cm transient without PT (dynamic relaxation,
+  inertial_scaling 1e5, with and without global velocity scaling) matches the
+  PT result. The transport does not depend on how mechanics reaches
+  equilibrium.
 - restart: exact checkpoint continuation of a partly unsaturated column, on a
   fixed and on a remeshed mesh, with the pt_initial_checkpoint.py comparator.
 """
@@ -109,7 +110,12 @@ def transient(exe, out, ndims):
 
 
 def modes(exe, out, ndims, reference):
-    """The 5 cm transient without PT, as tectonic and cycle runs are set up."""
+    """The 5 cm transient without PT, as tectonic and cycle runs are set up.
+
+    In 3D the stable step of dynamic relaxation is about 5e-5 s, so the
+    7,200 s run would take 1.4e8 steps, more than max_steps; main() runs this
+    part in 2D only.
+    """
     ret = retention_options(Retention('gardner', ALPHA_HEAD / GAMMA))
     sy = dict(length=1.0, alpha=ALPHA_HEAD, ks=KS, dtheta=0.4, qa=0.0, qb=0.9 * KS)
     rows = {}
@@ -189,11 +195,13 @@ def main():
     exe, out, ndims = a.executable.resolve(), a.output.resolve(), a.ndims
     out.mkdir(parents=True, exist_ok=False)
     summary = dict(ndims=ndims, transient=transient(exe, out, ndims))
-    summary['modes'] = modes(exe, out, ndims, summary['transient'][0]['max_error'][-1])
+    if ndims == 2:
+        summary['modes'] = modes(exe, out, ndims, summary['transient'][0]['max_error'][-1])
     summary.update(steady=steady(exe, out, ndims), restart=restart(exe, out))
     write_json(out / 'summary.json', summary)
     print(json.dumps(summary, indent=2))
-    print('PASS: unsaturated transient (PT and dynamic relaxation), steady profiles, exact restart and remeshing')
+    modes_note = ' (PT and dynamic relaxation)' if ndims == 2 else ''
+    print(f'PASS: unsaturated transient{modes_note}, steady profiles, exact restart and remeshing')
 
 
 if __name__ == '__main__':

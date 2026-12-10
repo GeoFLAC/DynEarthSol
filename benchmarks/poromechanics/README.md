@@ -193,4 +193,4 @@ python3 tests/functional/hydromechanics/check_reference_density.py ./dynearthsol
   [unsaturated formulation](https://geoflac.github.io/DynEarthSol/docs/theory/poromechanics#partly-saturated-flow)
   describes retention and element-aware Bishop coupling.
   `check_unsaturated_column.py EXECUTABLE OUTPUT_DIRECTORY [--ndims 3]` runs transient,
-  steady, mechanics-mode and fixed/remeshed restart checks.
+  steady, mechanics-mode (2D) and fixed/remeshed restart checks.
