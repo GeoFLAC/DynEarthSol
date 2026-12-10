@@ -166,14 +166,14 @@ bool same_prescribed_pressure(const BC &bc, int i, int j)
 // times a material's marker count it is that material's pore weight at a node.
 const int pore_slot = NODES_PER_ELEM;
 
-// Bishop fixed-stress slots: D = mean(p - p_old), E = mean(Se*p - Se_old*p_old)
-// of the last physical step. Retain E=D for a wet step through later suction.
-const int pressure_d_slot = NODES_PER_ELEM + 1;
-const int equivalent_e_slot = NODES_PER_ELEM + 2;
-
 // With MatProps::saturation_weighted_storage, V*phi0/(K_f*N*markers): times a
 // material's marker count it is the fluid storage of its pores at a node.
-const int fluid_slot = NODES_PER_ELEM + 3;
+const int fluid_slot = NODES_PER_ELEM + 1;
+
+// Bishop fixed-stress slots: D = mean(p - p_old), E = mean(Se*p - Se_old*p_old)
+// of the last physical step. Retain E=D for a wet step through later suction.
+const int pressure_d_slot = NODES_PER_ELEM + 2;
+const int equivalent_e_slot = NODES_PER_ELEM + 3;
 
 // Saturation laws in the fixed-stress branch with pressure feedback.
 inline bool has_bishop_correction(const Param &param, const Variables &var)
@@ -778,10 +778,13 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         }
     }
 
-    // Ghost elements take their rows from the ranks that own them; the boundary
-    // flux below is added afterwards to every local facet, so each owned node
-    // receives each facet once.
-    mpi_sync(var, tmp_result, MpiEntity::Element, NODES_PER_ELEM);
+    // Ghost elements take their rows, and the pore and fluid weights that the
+    // node update reads, from the ranks that own them; the boundary flux below
+    // is added afterwards to every local facet, so each owned node receives
+    // each facet once.
+    const int synced = !has_partial_saturation ? NODES_PER_ELEM
+                     : weighted_storage ? fluid_slot + 1 : pore_slot + 1;
+    mpi_sync(var, tmp_result, MpiEntity::Element, synced);
 
     // Use the same signed supply rate for both source types over the substep.
     const bool has_wells = param.bc.num_wells > 0;

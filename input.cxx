@@ -1752,17 +1752,13 @@ static void check_mpi_support(const Param& p)
                       option.last, ".");
         }
     }
-    // Saturated pore pressure, wells, fluid point sources and hydraulic
-    // boundaries run distributed. The coupled models below advance fields that
-    // only the serial kernels update.
-    const auto any_nonzero = [](const int_vec& v) {
-        return std::any_of(v.begin(), v.end(), [](int x) { return x != 0; });
-    };
+    // Pore pressure, saturated or partly saturated, wells, fluid point sources
+    // and hydraulic boundaries run distributed. The coupled models below
+    // advance fields that only the serial kernels update.
     const int stress_bc[] = {p.bc.stress_bc_x0, p.bc.stress_bc_x1, p.bc.stress_bc_y0,
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
     const Feature features[] = {
-        {"mat.pore_saturation_option", any_nonzero(p.mat.pore_saturation_option)},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
