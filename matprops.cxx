@@ -911,6 +911,7 @@ double MatProps::phi(int e) const
     return porosity ? (*porosity)[e] : 0;
 }
 
+// Reference porosity of the current material mixture for storage and hydraulic activity.
 double MatProps::phi0(int e) const
 {
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_PHI0];

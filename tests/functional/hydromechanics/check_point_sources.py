@@ -45,7 +45,7 @@ def config():
     cfg['bc'].update(stress_bc_z1='0',stress_val_z1='0')
     cfg['mat'].update(rho0='[2500]',alpha='[0]',hydraulic_perm='[0]')
     cfg['fluid_source']=dict(num_points='2',point_x='[0.37,0.61]',point_y='[0.43,0.57]',
-        point_z='[-0.53,-0.41]',point_unit='m',point_rate_model='constant_rate',point_rate=json.dumps(RATES),
+        point_z='[-0.53,-0.41]',point_rate_model='constant_rate',point_rate=json.dumps(RATES),
         point_start_time_in_yr=json.dumps([.25/YEAR2SEC,.8/YEAR2SEC]),
         point_end_time_in_yr=json.dumps([2.75/YEAR2SEC,2.1/YEAR2SEC]))
     return cfg
@@ -107,6 +107,57 @@ def restart(exe,folder,cfg,frame=1):
             count+=1
     assert count>0
     return dict(exact_physical_payloads=count,legacy_output_clock_rounding=clock_rounding)
+
+
+def check_restart_coordinates(exe, folder, dim):
+    cfg = config()
+    spec = cfg['fluid_source']
+    spec.update(num_wells='2', well_x='[0.37,0.61]', well_y='[0.43,0.57]',
+                well_screen_top='[-0.2,-0.2]', well_screen_bottom='[-0.9,-0.9]',
+                well_rate='[8e-8,-8e-8]')
+    point_keys = ['point_x', 'point_z', 'point_rate', 'point_start_time_in_yr',
+                  'point_end_time_in_yr']
+    well_keys = ['well_x', 'well_screen_top', 'well_screen_bottom', 'well_rate']
+    if dim == 3:
+        point_keys.append('point_y')
+        well_keys.append('well_y')
+    else:
+        del spec['point_y']
+        del spec['well_y']
+    run(exe, folder, cfg)
+    result = restart(exe, folder, cfg)
+
+    for name, keys in (('point-source', point_keys), ('well-screen', well_keys)):
+        reordered = copy.deepcopy(cfg)
+        reordered['sim']['modelname'] = name
+        for key in keys:
+            values = json.loads(spec[key])
+            reordered['fluid_source'][key] = json.dumps(values[::-1])
+        expect_exit(exe, folder, name, reordered, 22,
+                    message=f'Restart requires the saved {name} input coordinates in the same order')
+
+    # A source-bearing frame has to identify its input locations.
+    legacy = folder/'legacy.save.000001.vtkhdf'
+    shutil.copyfile(folder/'fresh.save.000001.vtkhdf', legacy)
+    edit_checkpoint(legacy.with_suffix(''),
+                    rename={'fluid source input coordinates': 'unidentified fluid source'})
+    changed = copy.deepcopy(cfg)
+    changed['sim'].update(modelname='legacy', restarting_from_modelname='legacy')
+    expect_exit(exe, folder, 'legacy', changed, 22,
+                message='The checkpoint lacks point-source input coordinates')
+
+    # A rate change can continue the same material-attached geometry.
+    changed = copy.deepcopy(cfg)
+    changed['sim']['modelname'] = 'rate-changed'
+    changed['fluid_source']['well_rate'] = '[1.8e-7,-8e-8]'
+    run_des(exe, folder, 'rate-changed', changed)
+    model = Dynearthsol(str(folder/'rate-changed'))
+    control = Dynearthsol(str(folder/'resumed'))
+    final = model.frames[-1]
+    assert final == control.frames[-1]
+    delta = model.read_field(final, 'fluid balance') - control.read_field(final, 'fluid balance')
+    np.testing.assert_allclose(delta[2], -1e-7, rtol=1e-12, atol=0)
+    return result
 
 
 def shifted_schedules(exe, out, dim):
@@ -254,7 +305,7 @@ def main():
     shutil.copy2(Path(__file__),out/'runner.py')
     result=dict(executable_sha256=digest(exe),checks={},runner_sha256=digest(Path(__file__)))
     modes=['fluid-only','total-amount','half-step','subcycled',
-           'millimetres','centimetres','kilometres','point-and-well','physical-inertia','zero-count']
+           'point-and-well','physical-inertia','zero-count']
     for mode in modes:
         cfg=config()
         sources=cfg['fluid_source']
@@ -270,11 +321,6 @@ def main():
         if mode=='point-and-well':
             sources.update(num_wells='1',well_x='[0.5]',well_y='[0.5]',
                 well_screen_top='[-0.2]',well_screen_bottom='[-0.8]',well_rate='[-5e-9]')
-        if mode in ('millimetres','centimetres','kilometres'):
-            unit,scale={'millimetres':('mm',1000),'centimetres':('cm',100),'kilometres':('km',.001)}[mode]
-            sources['point_unit']=unit
-            for name in ('point_x','point_y','point_z'):
-                sources[name]=json.dumps((np.array(json.loads(sources[name]))*scale).tolist())
         if dim==2:del sources['point_y']
         folder=out/mode;run(exe,folder,cfg)
         assert Dynearthsol(str(folder/'fresh')).ndims==dim
@@ -286,7 +332,7 @@ def main():
         'negative-count':('fluid_source','num_points','-1'),
         'no-hydraulics':('control','has_hydraulic_diffusion','false'),
         'outside':('fluid_source','point_x','[2,.5]'),
-        'bad-unit':('fluid_source','point_unit','feet'),
+        'retired-coordinate-unit':('fluid_source','point_unit','feet'),
         'nan-rate':('fluid_source','point_rate','[nan]'),
         'bad-duration':('fluid_source','point_duration_in_yr','[0]'),
         'nan-time':('fluid_source','point_start_time_in_yr','[nan]'),
@@ -316,6 +362,7 @@ def main():
         previous=time
     result['checks']['injection-fixed-node']=dict(reactions=reactions,restart=restart(exe,folder,cfg))
     result['checks']['remesh']=material(exe,out,dim)
+    result['checks']['restart-coordinates']=check_restart_coordinates(exe,out/'restart-coordinates',dim)
     result['checks']['shifted-schedules']=shifted_schedules(exe,out/'shifted-schedules',dim)
     assert digest(exe)==result['executable_sha256']
     write_json(out/'summary.json',result)

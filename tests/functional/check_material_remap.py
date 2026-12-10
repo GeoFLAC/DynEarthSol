@@ -67,9 +67,8 @@ def check_case(exe, out, dim, case, hydraulic, nmat=2, *, compact_layers=False, 
     if hydraulic:
         inlet_porosity = porosities[inlet]
         cfg['control'].update(has_hydraulic_diffusion='true', has_poroelastic_pressure_feedback='false')
-        cfg['ic'].update(porosity=json.dumps(porosities.tolist()),
+        cfg['ic'].update(porosity_by_mattype=json.dumps(porosities.tolist()),
                          pore_pressure_option='2', pore_pressure_value='40000')
-        cfg['mat'].pop('porosity')
         cfg['mat']['hydraulic_perm'] = '[0]'
     for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
         cfg['bc'].update({f'vbc_{side}': '1', f'vbc_val_{side}': '0',
@@ -220,8 +219,8 @@ def check_mixed_hydraulic_strain(exe, out):
                           has_moving_mesh='true', has_hydraulic_diffusion='true',
                           has_poroelastic_pressure_feedback='true', has_thermal_diffusion='false',
                           damping_option='0')
-    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', porosity='[0, .3]')
-    cfg['mat'].pop('porosity')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
+                     porosity_by_mattype='[0, .3]')
     cfg['mat'].update(num_materials='2', rho0='[2650, 2650]', alpha='[0]',
                       hydraulic_perm='[0]', biot_coeff='[0, 1]')
     for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):

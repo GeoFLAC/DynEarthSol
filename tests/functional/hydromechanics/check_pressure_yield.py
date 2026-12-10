@@ -63,8 +63,9 @@ def config(ndims, h, steps, mode='pt', scaling=1e5, pt_option=None):
               hbc_period_z1_ratio='[0, 1]')
     cfg['ic'].update(pore_pressure_option='0', weakzone_option='0')
     m = MAT
+    cfg['ic']['porosity_by_mattype'] = f"[{m['porosity']!r}]"
     cfg['mat'].update(rheology_type='elasto-plastic', rho0=f"[{m['rho_solid']!r}]", bulk_modulus=f"[{m['bulk']!r}]",
-                      shear_modulus=f"[{m['shear']!r}]", biot_coeff=f"[{m['biot']!r}]", porosity=f"[{m['porosity']!r}]",
+                      shear_modulus=f"[{m['shear']!r}]", biot_coeff=f"[{m['biot']!r}]",
                       fluid_bulk_modulus=f"[{m['fluid_bulk']!r}]",
                       hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=f"[{m['viscosity']!r}]",
                       fluid_rho0=f"[{m['rho_fluid']!r}]", fluid_alpha='[0]',

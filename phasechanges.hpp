@@ -14,6 +14,8 @@ bool uses_serpentinization_grid(const Param&);
 // or mattype_sediment equal to mattype_oceanic_crust while has_eclogitization
 // is on. Called at input.
 void check_phase_transition_rules(const Param&);
+// Saturated Biot has no fluid transfer law for a change of reference porosity.
+void check_phase_transition_porosity(const Param&);
 
 // The mat.mattype_* keys (without "mat.") that mat.phase_change_option 3 reads:
 // the source and target of each active rule, mattype_mantle when any rule is
