@@ -1136,7 +1136,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.excess_pore_pressure", opt::value<double>()->default_value(0.0),
          "Legacy alias for ic.undrained_uniaxial_load.")
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
-         "Initial pressure: 0 hydrostatic/excess, 1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
+         "Initial pressure: 0 hydrostatic plus the undrained response to ic.undrained_uniaxial_load, "
+         "1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
          "Uniform initial pressure in Pa for pore_pressure_option=2.")
         ("ic.porosity_option", opt::value<int>()->default_value(0),

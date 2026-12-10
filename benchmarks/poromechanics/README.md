@@ -50,9 +50,25 @@ python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechan
 
 Each study saves its configurations, logs, raw fields, metrics and provenance.
 The Cryer, Mandel, Rudnicki and borehole studies report analytical errors
-for their mesh and timestep sequences. Theis can also enforce a pressure error
-budget. This run requires a maximum error of 1% of the pressure scale
-`Q/(4*pi*T)` between radii 10 and 30 m on a 1.25 m grid:
+for their mesh and timestep sequences. Cryer and Rudnicki also have
+on-demand refinement checks:
+
+```sh
+python3 tests/functional/hydromechanics/check_cryer.py ./dynearthsol3d benchmarks/poromechanics/results/cryer-refinement --check-convergence
+python3 tests/functional/hydromechanics/check_rudnicki.py ./dynearthsol3d benchmarks/poromechanics/results/rudnicki-refinement --check-convergence
+```
+
+Cryer pairs 0.2 m and 0.1 m meshes with 400 and 800 steps, and checks the
+centre pressure peak with 200, 400 and 800 steps on the 0.1 m mesh. The
+finest peak error must be within 0.5% of the undrained centre pressure.
+Rudnicki compares all meshes at the same 96 locations from 2.5 to 8 m
+and twelve times from 20 to 240 s. The finest pressure error must be
+within 8% of the analytical pressure maximum over that window. Each
+check requires the error to decrease until it meets its budget.
+
+Theis can also enforce a pressure error budget. This run requires a maximum
+error of 1% of the pressure scale `Q/(4*pi*T)` between radii 10 and 30 m on a
+1.25 m grid:
 
 ```sh
 python3 tests/functional/hydromechanics/check_theis.py ./dynearthsol3d benchmarks/poromechanics/results/theis-1p25 --spacings 1.25 --max-error 0.01

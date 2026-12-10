@@ -39,6 +39,14 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, allow_nan=False)+'\n')
 
 
+def refinement_within_budget(errors, limit):
+    """Require decreasing error until the refinement meets its error budget."""
+    if len(errors) < 2 or not np.isfinite(errors).all() or errors[-1] > limit:
+        return False
+    return all(fine < coarse or max(coarse, fine) <= limit
+               for coarse, fine in zip(errors, errors[1:]))
+
+
 def set_material_options(cfg, props, **mat_options):
     """Set one material's properties and reference porosity in their input sections."""
     cfg['mat'].update({MATERIAL_KEYS[name]: f'[{value!r}]' for name, value in props.items()
