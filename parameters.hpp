@@ -702,14 +702,11 @@ struct PointCloud {
 
 using NANOKDTree = nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<double, PointCloud>, PointCloud, NDIMS>;
 
-enum { injection_rate_constant = 0, injection_rate_total_amount = 1 };
-
 struct Injection {
     bool enabled = false;
     int num_points = 0;
-    int rate_model = injection_rate_constant;
     double_vec points_x, points_y, points_z;
-    double_vec rate, total_amount, start_time, end_time;
+    double_vec rate, start_time, end_time;
 };
 
 struct Param {

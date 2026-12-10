@@ -1786,15 +1786,17 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
         coordinate(source.points_z[i],-p.mesh.zlength,0);
     }
     const std::string model = vm.str(key("rate_model"));
-    if (model == "constant_rate") source.rate_model=injection_rate_constant;
-    else if (model == "total_amount") source.rate_model=injection_rate_total_amount;
-    else fail("point_rate_model must be constant_rate or total_amount.");
-    list("rate",source.rate,true);list("total_amount",source.total_amount,true);
+    const bool use_total_amount = model == "total_amount";
+    if (model != "constant_rate" && !use_total_amount)
+        fail("point_rate_model must be constant_rate or total_amount.");
+    double_vec total_amount;
+    list("rate", source.rate, true);
+    list("total_amount", total_amount, true);
     list("start_time_in_yr",source.start_time,true);
     const bool end = !vm.defaulted(key("end_time_in_yr"));
     const bool duration = !vm.defaulted(key("duration_in_yr"));
     if (end && duration) fail("point_end_time_in_yr and point_duration_in_yr are mutually exclusive.");
-    if (source.rate_model == injection_rate_total_amount && !end && !duration)
+    if (use_total_amount && !end && !duration)
         fail("point_total_amount requires an end time or duration.");
     if (end) list("end_time_in_yr",source.end_time,true);
     else if (duration) {
@@ -1806,7 +1808,7 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
         }
     } else source.end_time.assign(n,std::numeric_limits<double>::infinity());
     for (int i=0;i<n;++i) {
-        if (!std::isfinite(source.rate[i]) || !std::isfinite(source.total_amount[i]) ||
+        if (!std::isfinite(source.rate[i]) || !std::isfinite(total_amount[i]) ||
             !std::isfinite(source.start_time[i]) ||
             ((end || duration) && !std::isfinite(source.end_time[i])))
             fail("source strengths and supplied times must be finite.");
@@ -1815,6 +1817,12 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
         if (!std::isfinite(source.start_time[i]) ||
             ((end || duration) && !std::isfinite(source.end_time[i])) ||
             !(source.end_time[i]>source.start_time[i])) fail("invalid or overflowing source interval.");
+        if (use_total_amount) {
+            const double span = source.end_time[i] - source.start_time[i];
+            source.rate[i] = total_amount[i] / span;
+            if (!std::isfinite(span) || !std::isfinite(source.rate[i]))
+                fail("point_total_amount requires a finite interval and resulting rate.");
+        }
     }
 }
 
@@ -2715,6 +2723,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
                          [](double phi) { return phi >= 0 && phi <= 1; }))
             die(EXIT_CONFIG_VALUE, "Initial porosity must be between 0 and 1.");
+        if (p.control.has_hydraulic_diffusion)
+            check_phase_transition_porosity(p);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_rho0", p.mat.fluid_rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);

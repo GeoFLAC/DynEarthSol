@@ -280,6 +280,15 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Elements with zero reference porosity share the mechanical mesh with
   saturated elements and contribute zero hydraulic storage, flux and
   pressure coupling. Hydraulic sources must lie in porous elements.
+  Prescribed pressure acts only on exterior facets of porous elements.
+  In explicit plane strain the stress correction uses the same trace as
+  the constitutive update in each porous or nonporous element.
+- **Breaking.** With hydraulic diffusion, an enabled phase transition
+  requires the same initial reference porosity for both materials.
+- **Breaking.** Restarting saved point sources or well screens requires the
+  input coordinates in their saved order. The rates and time tables can
+  change. Frames with saved sources but without their input coordinates
+  cannot continue those sources and stop with exit 22.
 - With `ic.porosity_option = 0`, `ic.porosity_by_mattype` initializes the
   element pore fraction in [0, 1] from its material markers, with or
   without hydraulic diffusion. The field follows the mesh, is transferred

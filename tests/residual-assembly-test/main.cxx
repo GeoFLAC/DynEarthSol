@@ -1945,6 +1945,44 @@ static void test_pt_norm() {
     delete constraints; delete m;
 }
 
+#ifndef THREED
+static void test_mixed_stress_trace()
+{
+    Fixture m;
+    build_mesh(m);
+    bind_fields(m, 273);
+    m.param.control.has_hydraulic_diffusion = true;
+    m.param.mat.nmat = 2;
+    m.param.mat.is_plane_strain = true;
+    m.param.mat.visc_exponent = {1, 1};
+    m.param.mat.visc_coefficient = {1, 1};
+    m.param.mat.fluid_bulk_modulus = {2e9, 2e9};
+    m.param.ic.porosity = {0, 0.3};
+    m.markers = {{1, 0}, {0, 1}};
+    reset_material(m);
+
+    double_vec trace_increment = {8, 12}, stressyy(2, 0), element_work(2);
+    double_vec volume_n(m.var.nnode, m.volume[0]), nodal_work(m.var.nnode);
+    volume_n[0] += m.volume[1];
+    m.var.dpressure = &trace_increment;
+    m.var.volume_n = &volume_n;
+    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy, true);
+    #pragma acc wait
+    for (int e = 0; e < m.var.nelem; ++e)
+        for (int d = 0; d < NDIMS; ++d)
+            check("equal mean stress across porous and nonporous elements", m.stress[e][d], 0);
+
+    trace_increment = {0, 18};
+    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy, true);
+    #pragma acc wait
+    check("in-plane correction in nonporous element", m.stress[0][0], 1);
+    check("out-of-plane stress in nonporous element", stressyy[0], 0);
+    check("in-plane correction in porous element", m.stress[1][0], -1);
+    check("out-of-plane correction in porous element", stressyy[1], -1);
+    delete m.var.mat;
+}
+#endif
+
 static void test_darcy_gravity_limit() {
     std::printf("[Darcy zero-gravity and hydrostatic invariants]\n");
     auto* m = new Fixture();
@@ -2190,10 +2228,10 @@ static void test_point_sources() {
     std::printf("[Point-source shape weights, signed schedules and intervals]\n");
     auto* m=new Fixture();build_mesh(*m);
     Injection source;
-    source.enabled=true;source.num_points=3;source.rate_model=injection_rate_constant;
+    source.enabled=true;source.num_points=3;
     const double c=1.0/NODES_PER_ELEM;
     source.points_x={c,-c,0};source.points_y={c,-c,0};source.points_z={c,-c,0};
-    source.rate={5,-2,7};source.total_amount={3,-1.4,2.8};
+    source.rate={5,-2,7};
     source.start_time={.2,.5,.3};source.end_time={.8,1.2,.7};
     double_vec rate(m->var.nnode,0),integrated(m->var.nnode,0);
     PointSourceOwners owners;
@@ -2210,10 +2248,6 @@ static void test_point_sources() {
     }
     double total=0;for(double v:integrated) total+=v;
     check("subintervals conserve signed scheduled amount",total,4.4);
-    source.rate_model=injection_rate_total_amount;
-    assemble_point_sources(source,owners,m->var,0,0,1.4,rate);
-    for(int n=0;n<m->var.nnode;++n)
-        check("rate/total-amount equivalence",rate[n]*1.4,integrated[n]);
     // The points are fixed in the material: they move with the mesh, away from
     // their configured coordinates.
     for(int n=0;n<m->var.nnode;++n) for(int d=0;d<NDIMS;++d) m->coord[n][d]+=10;
@@ -2435,6 +2469,9 @@ int main(int argc, char** argv) {
     test_well_screens();
     test_strain_pressure();
     test_strain_pressure(true);
+#ifndef THREED
+    test_mixed_stress_trace();
+#endif
     test_darcy_gravity_limit();
     test_pt_norm();
     test_material_trials();
