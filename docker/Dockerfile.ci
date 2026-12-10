@@ -1,0 +1,55 @@
+# The environment of the Linux CI jobs: build tools, HDF5, Python with
+# numpy/scipy/h5py, clang with libomp, OpenMPI with METIS, and the SEACAS
+# exodus library in /opt/seacas.
+#
+# .github/workflows/ci-image.yml tags the image with a hash of this file alone
+# and builds it from an empty context, so nothing may be COPY'd from the
+# repository. No secrets in ARG or ENV: the image history keeps them.
+#
+#   docker build -t ci-env - < docker/Dockerfile.ci
+
+# ubuntu:24.04, the multi-arch index digest.
+ARG UBUNTU=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+FROM ${UBUNTU} AS seacas
+
+# SEACAS tag v2026-11-12. Only the exodus C library, on Ubuntu's NetCDF and
+# serial HDF5, so libexodus loads the libhdf5 that DES links.
+ARG SEACAS_COMMIT=86638545f4f7a616ecfb10016865a18373c87611
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates libhdf5-dev libnetcdf-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# /usr/lib/<triple>/hdf5/serial is Debian's prefix for its serial HDF5.
+RUN git init -q /src/seacas \
+ && cd /src/seacas \
+ && git fetch -q --depth 1 https://github.com/sandialabs/seacas.git "$SEACAS_COMMIT" \
+ && git checkout -q FETCH_HEAD \
+ && mkdir build && cd build \
+ && T=$(gcc -dumpmachine) \
+ && ACCESS=/src/seacas INSTALL_PATH=/opt/seacas \
+    COMPILER=gnu FORTRAN=NO NETCDF_PATH=/usr \
+    HDF5_PATH=/usr/lib/$T/hdf5/serial \
+    ../cmake-exodus -DNetCDF_LIBRARY_DIR=/usr/lib/$T \
+ && make -j"$(nproc)" && make install
+
+FROM ${UBUNTU}
+
+# upgrade: the base is pinned, so its own packages get Ubuntu's security
+# updates only here, at the weekly rebuild without cache.
+# python3-dev: the GoSPL build embeds Python. python-is-python3: the jobs call
+# `python`.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential make cmake pkg-config git ca-certificates \
+      libhdf5-dev libnetcdf-dev \
+      python3 python3-dev python-is-python3 \
+      python3-numpy python3-scipy python3-h5py \
+      clang libomp-dev \
+      openmpi-bin libopenmpi-dev libmetis-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=seacas /opt/seacas /opt/seacas

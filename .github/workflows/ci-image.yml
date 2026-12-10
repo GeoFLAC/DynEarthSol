@@ -1,0 +1,139 @@
+name: CI image
+
+# The image of the Linux CI jobs, ghcr.io/<owner>/dynearthsol/ci-env:<tag>,
+# built from docker/Dockerfile.ci. <owner> is the lowercased repository owner,
+# so a fork's own runs build and use the fork's copy; <tag> is a hash of the
+# Dockerfile, so a pull request that changes it gets its own tag and every
+# other branch keeps theirs. A workflow calls this one first and runs its jobs
+# in the `image` output; the caller's job needs `packages: write` for a build.
+#
+# Only push, schedule and same-repository pull_request runs push the image. A
+# fork's pull request whose tag is missing stops in resolve.
+
+permissions:
+  contents: read
+  packages: read
+
+on:
+  workflow_call:
+    outputs:
+      image:
+        description: The image reference, ghcr.io/<owner>/dynearthsol/ci-env:<tag>
+        value: ${{ jobs.resolve.outputs.image }}
+
+  push:
+    branches: [ "master" ]
+    paths:
+      - 'docker/Dockerfile.ci'
+      - '.github/workflows/ci-image.yml'
+
+  # Builds a pull request's own tag before any job uses it.
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - 'docker/Dockerfile.ci'
+      - '.github/workflows/ci-image.yml'
+
+  # Weekly rebuild of master's tag without the layer cache, for Ubuntu's
+  # security updates.
+  schedule:
+    - cron: '30 6 * * 1'
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      exists: ${{ steps.resolve.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve the image tag
+        id: resolve
+        env:
+          OWNER: ${{ github.repository_owner }}
+          # In a called workflow these name the caller's event. A fork's pull
+          # request runs with a read-only token.
+          CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+        run: |
+          # Locally: sha256sum docker/Dockerfile.ci | cut -c1-12
+          tag=$(sha256sum docker/Dockerfile.ci | cut -c1-12)
+          image="ghcr.io/${OWNER,,}/dynearthsol/ci-env:$tag"
+          if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
+            exists=true
+          elif grep -qiE 'manifest unknown|no such manifest' inspect.err; then
+            exists=false
+          else
+            echo "::error::docker manifest inspect $image failed: $(cat inspect.err)"
+            exit 1
+          fi
+          echo "$image: exists=$exists, can push=$CAN_PUSH"
+          if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
+            echo "::error::The image $image of this pull request's docker/Dockerfile.ci does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
+            exit 1
+          fi
+          {
+            echo "image=$image"
+            echo "exists=$exists"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    # resolve has stopped a run that cannot push a missing tag. github.workflow
+    # names the caller in a called workflow: a caller's own schedule must not
+    # rebuild an existing tag.
+    if: |
+      needs.resolve.outputs.exists == 'false' ||
+      (github.event_name == 'schedule' && github.workflow == 'CI image')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The tag hashes the Dockerfile alone: an empty context makes any COPY
+      # from the repository fail the build.
+      - name: Empty build context and cache reference
+        id: names
+        run: |
+          mkdir -p "$RUNNER_TEMP/empty-context"
+          echo "context=$RUNNER_TEMP/empty-context" >> "$GITHUB_OUTPUT"
+          echo "cache=${IMAGE%:*}:buildcache" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ steps.names.outputs.context }}
+          file: ./docker/Dockerfile.ci
+          tags: ${{ env.IMAGE }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+
+          # zstd layers decompress far faster than gzip, which is most of what
+          # "Initialize containers" spends its time on. It needs OCI media
+          # types, and the provenance attestation is disabled so the pushed tag
+          # stays a plain image manifest for the runner to pull.
+          outputs: type=image,push=true,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
+          provenance: false
+
+          cache-from: type=registry,ref=${{ steps.names.outputs.cache }}
+          cache-to: type=registry,ref=${{ steps.names.outputs.cache }},mode=max,compression=zstd
