@@ -126,7 +126,8 @@ def main():
                 cfg=configure(dim,moving,1000,steps=a.steps,output_interval=a.output_interval)
                 if case=='hydraulic':
                     cfg['control']['has_hydraulic_diffusion']='yes'
-                    cfg['mat'].update(porosity='[0.01]',hydraulic_perm='[1e-20]')
+                    cfg['ic']['porosity_by_mattype'] = '[0.01]'
+                    cfg['mat']['hydraulic_perm'] = '[1e-20]'
                 if case=='averaged':
                     cfg['sim']['is_outputting_averaged_fields']='yes'
                     cfg['mesh']['quality_check_step_interval']=str(a.output_interval)

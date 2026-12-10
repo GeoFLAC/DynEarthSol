@@ -42,8 +42,8 @@ def check(exe, out, dim):
     # The sediment's own porosity sets the pores it brings; in this dry run the fractions
     # still split the whole cell, so it must not change the sediment they gain.
     cfg['mat'].update(num_materials=str(nmat), rho0=json.dumps(DENSITY.tolist()), alpha='[0]',
-                      mattype_sediment=str(SEDIMENT), bulk_modulus='[1e-6]', shear_modulus='[1e-6]',
-                      porosity='[0.3, 0.3, 0.1]')
+                      mattype_sediment=str(SEDIMENT), bulk_modulus='[1e-6]', shear_modulus='[1e-6]')
+    cfg['ic']['porosity_by_mattype'] = '[0.3, 0.3, 0.1]'
     for side in ('x0', 'x1', 'y0', 'y1', 'z0'):
         cfg['bc'].update({f'vbc_{side}': '1', f'vbc_val_{side}': '0'})
     for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):

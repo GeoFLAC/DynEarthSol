@@ -30,7 +30,7 @@ BALANCE_RTOL = 1e-9
 
 
 from check_fluid_remap import configuration as remesh_configuration
-from des_case import material_options, mean_stress_modulus, read_config, reset_boundaries, restart_check, run_des, write_json, write_poly
+from des_case import set_material_options, mean_stress_modulus, read_config, reset_boundaries, restart_check, run_des, write_json, write_poly
 from des_test_utils import checkpoint_arrays, lumped_volumes, simplex_volumes
 
 def config(dim, edge):
@@ -53,7 +53,7 @@ def config(dim, edge):
                                well_rate=f'[{-Q}]', num_well_period='5',
                                well_period_time_in_yr='[' + ', '.join(repr(x / YEAR2SEC) for x in t) + ']',
                                well_period_ratio='[1, 1, 0, 0, -0.5]')
-    cfg['mat'].update(material_options(MAT))
+    set_material_options(cfg, MAT)
     return cfg, Q
 
 

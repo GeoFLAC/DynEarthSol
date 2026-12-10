@@ -57,12 +57,7 @@ double injection_rate_for_step(const Injection& injection, double origin,
         std::min(step_end, source_end - origin) - std::max(step_start, source_start - origin);
     if (!(overlap > 0.0)) return 0.0;
 
-    double base_rate = injection.rate[point_id];
-    if (injection.rate_model == injection_rate_total_amount) {
-        base_rate = injection.total_amount[point_id] /
-                    (source_end - source_start);
-    }
-    return base_rate * (overlap / (step_end - step_start));
+    return injection.rate[point_id] * (overlap / (step_end - step_start));
 }
 
 bool source_totals_match(long double actual, long double expected,
@@ -156,6 +151,26 @@ SourcePositions source_positions(const Variables &var)
     return at;
 }
 
+SourcePositions configured_source_positions(const Param &param)
+{
+    SourcePositions at;
+    const Injection &injection = param.injection;
+    at.fluid.resize(std::size_t(injection.num_points)*NDIMS);
+    for (int p = 0; p < injection.num_points; ++p)
+        point_position(injection, p, &at.fluid[p*NDIMS]);
+    const BC &bc = param.bc;
+    at.wells.reserve(std::size_t(bc.num_wells)*(NDIMS+1));
+    for (int w = 0; w < bc.num_wells; ++w) {
+        at.wells.push_back(bc.well_x[w]);
+#ifdef THREED
+        at.wells.push_back(bc.well_y[w]);
+#endif
+        at.wells.push_back(bc.well_z_bottom[w]);
+        at.wells.push_back(bc.well_z_top[w]);
+    }
+    return at;
+}
+
 void place_sources(const Param &param, Variables &var, const SourcePositions *at)
 {
     #pragma acc wait
@@ -199,22 +214,20 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
         const double source_rate = injection_rate_for_step(injection, origin, start, stop, p);
         totals.requested += source_rate;
         totals.magnitude += std::abs(source_rate);
-        if (source_rate != 0) totals.contributions += NODES_PER_ELEM;
+        if (source_rate == 0) continue;
+        totals.contributions += NODES_PER_ELEM;
 
         // The owner is an element of the whole mesh; a compute rank holds it
         // as an owned or ghost element, or not at all.
         const int mapped_element = mpi_local_element(var, owners.element[p]);
         const double *mapped_weights = &owners.weight[p*NODES_PER_ELEM];
         if (mapped_element < 0) continue;  // on another rank
-        double q[NDIMS];
-        point_position(injection, p, q);
-
         if (!std::isfinite(source_rate)) {
+            double q[NDIMS];
+            point_position(injection, p, q);
             point_source_error(EXIT_RUNTIME_NAN, p, q, var,
                                "produced a non-finite rate");
         }
-        if (source_rate == 0.0) continue;
-
         ConstConnAccessor conn = (*var.connectivity)[mapped_element];
         long double distributed_rate = 0.0L;
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -228,6 +241,8 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
         const long double point_rate = static_cast<long double>(source_rate);
         if (!source_totals_match(distributed_rate, point_rate,
                                  std::abs(point_rate), NODES_PER_ELEM)) {
+            double q[NDIMS];
+            point_position(injection, p, q);
             point_source_error(EXIT_INTERNAL_ASSERT, p, q, var,
                                "did not conserve its requested nodal source total");
         }

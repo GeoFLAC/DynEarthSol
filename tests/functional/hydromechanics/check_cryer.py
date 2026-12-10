@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """DES Cryer problem: a poroelastic sphere under a sudden external pressure.
 
-This refinement study reports numerical errors against the analytical solution.
+The default study reports spatial errors. --check-convergence runs a fixed
+matrix with finer steps on the finer mesh and checks the centre-pressure
+peak under timestep refinement at a fixed spacing.
 
 One octant (x, y >= 0, z <= 0) of a sphere of radius R is meshed from a .poly
 file. The three flat faces are symmetry planes (normal velocity zero, sealed);
@@ -34,9 +36,14 @@ REF = Cryer(MAT['bulk'], MAT['shear'], MAT['biot'], MAT['porosity'], MAT['fluid_
             MAT['permeability'], MAT['viscosity'], R, P)
 TC = R**2/REF.c
 BOUNDX0, BOUNDY0, BOUNDZ0, BOUNDZ1 = 1, 4, 16, 32
+# Paired space-time resolutions and the temporal refinement on the finer mesh.
+SPATIAL_CASES = ((.2, 400), (.1, 800))
+TEMPORAL_CASES = ((.1, 200), (.1, 400), (.1, 800))
+PEAK_ERROR_LIMIT = .005  # fraction of the undrained centre pressure
 
 
-from des_case import digest, material_options, provenance, read_config, run_des, write_json
+from des_case import (digest, set_material_options, provenance, read_config,
+                      refinement_within_budget, run_des, write_json)
 
 
 def write_octant_poly(path, h):
@@ -87,7 +94,7 @@ def config(h, steps, duration):
         bc[f'vbc_{side}'], bc[f'hbc_{side}'] = '0', '0'
     bc.update(hbc_z1='2', stress_bc_z1='4', stress_val_z1=repr(-P))
     cfg['ic'].update(has_body_force_adjustment='false', pore_pressure_option='0')
-    cfg['mat'].update(material_options(MAT))
+    set_material_options(cfg, MAT)
     return cfg
 
 
@@ -108,34 +115,59 @@ def compare(folder):
     return frames, len(r), float(r[centre])
 
 
-def study(exe, out, spacings, steps, duration):
+def study(exe, out, spacings, steps, duration, *, check_convergence=False):
     out.mkdir(parents=True, exist_ok=False)
     result = dict(provenance(exe, __file__, out),
                   reference=dict(c=REF.c, p0=REF.p0, beta=REF.beta, tc=TC, radius=R, pressure=P),
-                  steps=steps, duration_s=duration, cases=[])
-    for h in spacings:
-        folder = out/f'h{h:g}'; folder.mkdir()
+                  duration_s=duration, cases=[])
+    if not check_convergence:
+        result['steps'] = steps
+    cases = list(dict.fromkeys(SPATIAL_CASES + TEMPORAL_CASES)) if check_convergence else [
+        (h, steps) for h in spacings]
+    for h, case_steps in cases:
+        name = f'h{h:g}-n{case_steps}' if check_convergence else f'h{h:g}'
+        folder = out/name
+        folder.mkdir()
         n = write_octant_poly(folder/'octant.poly', h)
-        run_des(exe, folder, 'cryer', config(h, steps, duration), timeout=14400)
+        run_des(exe, folder, 'cryer', config(h, case_steps, duration), timeout=14400)
         frames, nodes, r0 = compare(folder)
         item = dict(spacing_m=h, surface_subdivision=n, nodes=nodes, centre_node_radius=r0, frames=frames,
                     max_error_over_p0=max(f['max_error_over_p0'] for f in frames),
                     rms_error_over_p0=max(f['rms_error_over_p0'] for f in frames),
-                    centre_peak_des_over_p0=max(f['centre_des_over_p0'] for f in frames),
+                    centre_peak_des_over_p0=float(np.max([f['centre_des_over_p0'] for f in frames])),
                     centre_peak_ref_over_p0=max(f['centre_ref_over_p0'] for f in frames),
+                    steps=case_steps, dt_s=duration/case_steps, directory=name,
                     input_sha256=digest(folder/'cryer.cfg'), poly_sha256=digest(folder/'octant.poly'))
         result['cases'].append(item)
         write_json(out/'summary.json', result)
         print(json.dumps({k: v for k, v in item.items() if k != 'frames'}), flush=True)
     assert digest(exe) == result['executable_sha256']
+    if check_convergence:
+        by_case = dict(zip(cases, result['cases']))
+        errors = []
+        for case in TEMPORAL_CASES:
+            item = by_case[case]
+            errors.append(abs(item['centre_peak_des_over_p0'] - item['centre_peak_ref_over_p0']))
+        passed = refinement_within_budget(errors, PEAK_ERROR_LIMIT)
+        result['convergence'] = dict(spatial_cases=SPATIAL_CASES, temporal_cases=TEMPORAL_CASES,
+                                     centre_peak_errors_over_p0=errors,
+                                     finest_peak_error_limit_over_p0=PEAK_ERROR_LIMIT, passed=passed)
+        write_json(out/'summary.json', result)
+        if not passed:
+            raise SystemExit(f'Cryer centre peak fails timestep refinement: {errors}')
     return result
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('executable', type=Path); p.add_argument('output', type=Path)
-    p.add_argument('--spacings', type=float, nargs='+', default=[0.2, 0.1, 0.07])
-    p.add_argument('--steps', type=int, default=200)
+    p.add_argument('--spacings', type=float, nargs='+', help='reporting spacings (default: 0.2 0.1 0.07)')
+    p.add_argument('--steps', type=int, help='reporting steps per case (default: 200)')
     p.add_argument('--duration', type=float, default=None, help='seconds; default 0.5 R^2/c')
+    p.add_argument('--check-convergence', action='store_true', help='run the fixed refinement regression')
     a = p.parse_args()
-    study(a.executable.resolve(), a.output.resolve(), a.spacings, a.steps, a.duration or .5*TC)
+    if a.check_convergence and any(v is not None for v in (a.spacings, a.steps, a.duration)):
+        p.error('--check-convergence uses the standard spacings, timesteps and duration')
+    study(a.executable.resolve(), a.output.resolve(),
+          a.spacings or [.2, .1, .07], 200 if a.steps is None else a.steps, a.duration or .5*TC,
+          check_convergence=a.check_convergence)

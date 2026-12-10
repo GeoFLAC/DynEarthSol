@@ -41,7 +41,7 @@ SCALE = Q/(4*math.pi*T)                 # pressure scale of the Theis solution, 
 SCHEDULE = [(0.0, Q), (PUMP, 0.0)]
 
 
-from des_case import digest, material_options, provenance, read_config, reset_boundaries, run_des, write_json
+from des_case import digest, set_material_options, provenance, read_config, reset_boundaries, run_des, write_json
 
 
 def config(h):
@@ -66,7 +66,7 @@ def config(h):
                                well_period_ratio='[1, 1, 0]')
     cfg['ic'].update(has_body_force_adjustment='false')
     del cfg['mat']['bulk_modulus_s']
-    cfg['mat'].update(material_options(dict(MAT, permeability=PERM)))
+    set_material_options(cfg, dict(MAT, permeability=PERM))
     return cfg
 
 

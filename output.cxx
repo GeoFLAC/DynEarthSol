@@ -9,7 +9,6 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
-#include "bc.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
@@ -18,6 +17,7 @@
 #include "output.hpp"
 #include "mpi_simulation.hpp"
 #include "monitor.hpp"
+#include "point_sources.hpp"
 #include "utils.hpp"
 #include "mesh.hpp"
 #include "3x3-C/dsyevh3.h"
@@ -40,8 +40,7 @@ std::string model_location(const std::string& modelname)
 // Points fixed in the material (monitor points, point sources) under "<prefix> point ...": their
 // count, positions when given, containing elements and barycentric weights; nothing for no points.
 // restart() reads them back.
-template <class Out>
-void write_material_points(Out &bin, const std::string &prefix, const int_vec &elements,
+void write_material_points(HDF5Output &bin, const std::string &prefix, const int_vec &elements,
                            const double_vec &weights, const double_vec *positions = nullptr)
 {
     if (elements.empty()) return;
@@ -726,6 +725,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     // Sources fixed in the material: where a restart continues them.
     write_material_points(bin, "fluid", var.fluid_points.element, var.fluid_points.weight);
     const WellPieces &pieces = var.well_pieces;
+    if (!var.fluid_points.element.empty() || !pieces.element.empty()) {
+        const SourcePositions input = configured_source_positions(param_);
+        if (!input.fluid.empty()) bin.write_aux_array(input.fluid, "fluid source input coordinates");
+        if (!input.wells.empty()) bin.write_aux_array(input.wells, "well screen input coordinates");
+    }
     if (!pieces.element.empty()) {
         bin.write_scalar(int(pieces.element.size()), "well piece count");
         bin.write_aux_array(pieces.well, "well piece wells");

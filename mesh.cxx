@@ -3477,6 +3477,7 @@ void create_boundary_facets(Variables& var)
                   return a.e < b.e || (a.e == b.e && a.f < b.f);
               });
 
+    // Looping through var.segment, in its order
     for (int i=0; i<var.nseg; ++i) {
         uint flag = static_cast<uint>((*var.segflag)[i][0]);
         if ((flag & BOUND_ANY) == 0) continue; // not a boundary facet
@@ -3490,7 +3491,7 @@ void create_boundary_facets(Variables& var)
         auto c = std::lower_bound(candidates.begin(), candidates.end(), af,
                                   [](const Candidate &a, const facet_key &k) { return a.key < k; });
         for (; c != candidates.end() && c->key == af && !found; ++c) {
-            if ((flag & c->flag) == 0U) continue;
+            if ((flag & c->flag) == 0U) continue; // skip
             for (int k=0; k<nbdrytypes; ++k) {
                 if (flag == (1U << k)) {
                     var.bfacets[k]->emplace_back(c->e, c->f);

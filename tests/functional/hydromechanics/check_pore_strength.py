@@ -55,7 +55,6 @@ def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
                       cohesion0='[1e5]', cohesion1='[1e5]', friction_angle0='[30]', friction_angle1='[30]',
                       dilation_angle0='[0]', dilation_angle1='[0]', max_tension='1e9',
                       direct_a='[0]', evolution_b='[0]', state_var_model='1')
-    cfg['ic']['porosity'] = cfg['mat'].pop('porosity')
     if failure_coeff is not None:
         cfg['mat']['failure_pressure_coeff'] = f'[{failure_coeff}]'
     return cfg
