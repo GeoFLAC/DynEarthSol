@@ -24,18 +24,27 @@ on:
       - '*.py'
 
 jobs:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+
   build:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
 
     steps:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
 
-    - name: Install system dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y python3-dev python3-numpy libhdf5-dev pkg-config
+    # In a container the workspace belongs to the runner's user, not root.
+    - name: Fix git safe directory
+      run: git config --global --add safe.directory '*'
 
     - name: Build gospl_extensions
       run: |
