@@ -12,7 +12,9 @@ A few cases must be accepted. They guard against the parser getting stricter
 than the old one did: a string value is taken whole, with its commas, spaces and
 quotes, and a decimal integer may carry leading zeros.
 
-Usage: check_bad_input.py [--exe PATH] [--exe3d PATH]
+Usage: check_bad_input.py [--exe PATH] [--exe3d PATH] [--only-3d]
+
+--only-3d runs the 3D cases alone, with no 2D executable.
 """
 
 from __future__ import annotations
@@ -305,13 +307,27 @@ def run(exe: Path, cfg_text: str, workdir: Path, filename: str = "case.cfg"):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
+def report(failures: list[str], count: int) -> int:
+    """Print the failed cases, or that all COUNT cases passed; return the exit code."""
+    if failures:
+        print(f"\n{len(failures)} case(s) failed:", file=sys.stderr)
+        for line in failures:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    print(f"\nall {count} cases behave as required")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", type=Path, default=REPO_ROOT / "dynearthsol2d")
     parser.add_argument("--exe3d", type=Path, help="Optional 3D solver for TetGen input checks")
+    parser.add_argument("--only-3d", action="store_true", help="Run the 3D cases alone")
     args = parser.parse_args()
+    if args.only_3d and not args.exe3d:
+        parser.error("--only-3d needs --exe3d")
     exe = args.exe.resolve()
-    if not exe.is_file():
+    if not args.only_3d and not exe.is_file():
         raise FileNotFoundError(f"executable not found: {exe}")
     base = BASE_CFG.read_text()
 
@@ -321,13 +337,6 @@ def main() -> int:
         print(f"{'ok  ' if ok else 'FAIL'} {name}")
         if not ok:
             failures.append(f"{name}: {detail}")
-
-    for name, edit, code, text in REJECTED:
-        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
-            result = run(exe, edit(base), Path(tmp))
-            tail = result.stdout.strip().splitlines()[-4:]
-            check(f"rejects: {name}", result.returncode == code and text in result.stdout,
-                  f"want exit {code} and {text!r}, got exit {result.returncode}: {tail}")
 
     tested_3d = 0
     if args.exe3d:
@@ -344,6 +353,16 @@ def main() -> int:
                           f"want a {key} error (exit {EXIT_CONFIG_VALUE}), got "
                           f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
                     tested_3d += 1
+
+    if args.only_3d:
+        return report(failures, tested_3d)
+
+    for name, edit, code, text in REJECTED:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            result = run(exe, edit(base), Path(tmp))
+            tail = result.stdout.strip().splitlines()[-4:]
+            check(f"rejects: {name}", result.returncode == code and text in result.stdout,
+                  f"want exit {code} and {text!r}, got exit {result.returncode}: {tail}")
 
     for name, edit, text in PREM_REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
@@ -374,13 +393,7 @@ def main() -> int:
                 detail = f"no output file starts with {prefix!r}"
             check(f"accepts: {name}", ok, detail)
 
-    if failures:
-        print(f"\n{len(failures)} case(s) failed:", file=sys.stderr)
-        for line in failures:
-            print(f"  {line}", file=sys.stderr)
-        return 1
-    print(f"\nall {len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED) + tested_3d} cases behave as required")
-    return 0
+    return report(failures, len(REJECTED) + len(PREM_REJECTED) + 2 + len(ACCEPTED) + tested_3d)
 
 
 if __name__ == "__main__":
