@@ -29,20 +29,34 @@ For 250 m near the fault, use a separate copy of the inputs. Set `mesh.resolutio
 `mesh.largest_size = 80000`, and `control.PT_max_iter = 24000` in the DES
 input and pass `-setnumber h 250` to Gmsh.
 
-At 10⁸ s, the two programs give the following differences in displacement
-increment.
-
-| Near-fault resolution | Profile | Relative L2 | Maximum vector difference |
-|---|---|---:|---:|
-| 500 m | Surface | 76.3% | 12.0 mm |
-| 500 m | 20 km depth | 48.2% | 11.6 mm |
-| 500 m | 30 km depth | 68.0% | 10.2 mm |
-| 250 m | Surface | 81.1% | 13.4 mm |
-| 250 m | 20 km depth | 59.3% | 12.9 mm |
-| 250 m | 30 km depth | 95.1% | 13.1 mm |
-
-The surface increment reaches 22.6 mm in the 250 m PyLith run. These results
-quantify an open discrepancy in the spatial relaxation response.
-
 The PyLith material setup follows the
 [PyLith Maxwell example](https://pylith.readthedocs.io/en/v4.1.3/user/examples/reverse-2d/step07-twofaults-maxwell.html).
+The displacement basis is linear on each triangle. The total and viscous
+strain history fields use elementwise constant bases to match the resulting
+strain field.
+
+## Homogeneous half-space reference
+
+For a uniform Maxwell material, remove the material-layer settings under
+`[ic]`, set one material, and set both viscosity bounds to `3e18` Pa s. The
+bounds fix the viscosity throughout the box. Use a fresh output directory.
+
+~~~bash
+mkdir homogeneous
+sed -E '/^(mattype_option|num_mattype_layers|layer_mattypes|mattype_layer_depths|visc_)/d;
+        s/^num_materials = .*/num_materials = 1/;
+        s/^((min|max)_viscosity) = .*/\1 = 3e18/' maxwell.cfg > homogeneous/maxwell.cfg
+(cd homogeneous && OMP_NUM_THREADS=4 ../../../../dynearthsol2d maxwell.cfg)
+python3 compare.py --halfspace homogeneous/maxwell
+~~~
+
+This mode also needs [okada4py](https://github.com/jolivetr/okada4py). An
+optional PyLith HDF5 argument compares a uniform PyLith run against the same
+reference. Use the Maxwell material settings for both regions, keeping their
+distinct material labels. The reference applies the linear viscoelastic correspondence of
+[Piombo et al. (2007)](https://doi.org/10.1111/j.1365-246X.2007.03283.x),
+eqs. 8–17, to the elastic DC3D field of a 10,000 km long rectangle. The
+mid-strike field approximates plane strain at depth. The exact plane-strain
+surface displacement is independent of the elastic moduli, so its
+postseismic increment is zero and the script reports an absolute error.
+[Singh and Rani (1993), eqs. 2–4](https://doi.org/10.4294/jpe1952.41.87)
