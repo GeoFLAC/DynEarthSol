@@ -97,6 +97,30 @@ jobs:
     - name: make 3d
       run: make clean ndims=3; make ndims=3 opt=2 openmp=1
 
+    # Apple's leaks tool stands in for LeakSanitizer, which has no macOS port; it
+    # exits 1 on a leak. The run loads libomp and Homebrew's HDF5, and a zero
+    # distortion limit makes MMG remesh at steps 2 and 4. leaks exits 0 whatever
+    # the run itself did: a crash leaves no leak report, and an early stop leaves
+    # no step-4 row in benchmark.info, so both are checked.
+    - name: leak check 3d with libomp, HDF5 and MMG remeshing
+      run: |
+        mkdir -p "$RUNNER_TEMP/leaks-3d" && cd "$RUNNER_TEMP/leaks-3d"
+        sed 's/^max_boundary_distortion = .*/max_boundary_distortion = 1e-12/' \
+          "$GITHUB_WORKSPACE/benchmarks-cores/test-3d-tiny.cfg" > leaks-3d.cfg
+        grep -q '^max_boundary_distortion = 1e-12$' leaks-3d.cfg
+        grep -q '^max_steps = 4$' leaks-3d.cfg
+        status=0
+        OMP_NUM_THREADS=2 MallocStackLogging=1 leaks --atExit -- \
+          "$GITHUB_WORKSPACE/dynearthsol3d" leaks-3d.cfg > leaks.log 2>&1 || status=$?
+        cat leaks.log
+        grep -qE '^Process [0-9]+: [0-9]+ leaks? for' leaks.log \
+          || { echo "::error::no leak report: the run crashed"; exit 1; }
+        awk '$2 == 4 { found = 1 } END { exit !found }' benchmark.info \
+          || { echo "::error::the run stopped before step 4"; exit 1; }
+        grep -q 'Remeshing starts' leaks.log \
+          || { echo "::error::the leak check run did not remesh"; exit 1; }
+        exit "$status"
+
     # Changing a build flag must rebuild. Objects are named only for ndims and the
     # openacc suffix, so before the flag stamp `make openmp=0` followed by `make`
     # relinked nothing and silently left a single-threaded executable -- and the
