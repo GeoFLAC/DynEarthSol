@@ -276,7 +276,7 @@ def cases():
                                                                 stress_val_z1='-4e4'), mesh='cut',
                           corner=(('z1',), 3, dict(x=0.0, y=0.0) if nd == 3 else dict(x=0.0))))
         # What adds nothing is refused: an unknown type, and (2D) the y walls.
-        found.append(case(f'{d}-stress-type4', nd, dict(vbc_x0='0', stress_bc_x0='4', stress_val_x0='2e4'),
+        found.append(case(f'{d}-stress-type5', nd, dict(vbc_x0='0', stress_bc_x0='5', stress_val_x0='2e4'),
                           refused=True))
         if nd == 2:
             found.append(case('2d-stress-y', 2, dict(stress_bc_y0='2', stress_val_y0='2e4'), refused=True))

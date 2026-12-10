@@ -5,9 +5,12 @@ import json
 import math
 from pathlib import Path
 import struct
+import sys
 
-from pt_initial_checkpoint import fields
-from des_test_utils import read_config, run_des
+from des_test_utils import fields, physical_differences, read_config, record_name, run_des
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from Dynearthsol import YEAR2SEC
 
 
 def main():
@@ -68,7 +71,7 @@ def main():
             if args.step_after_restart:
                 cfg['sim']['output_step_interval'] = str(args.step_after_restart)
             if args.time_after_restart:
-                cfg['sim']['output_time_interval_in_yr'] = repr(args.time_after_restart*dt/year_seconds)
+                cfg['sim']['output_time_interval_in_yr'] = repr(args.time_after_restart*dt/YEAR2SEC)
         run_des(executable, output, phase, cfg, timeout=240)
     histories = {}
     for phase in phases:
@@ -90,7 +93,7 @@ def main():
     if args.schedule == 'overflow':
         expected, index = [], 1
         for _, step, time in histories['reference']:
-            target = index*interval*year_seconds
+            target = index*interval*YEAR2SEC
             if (time >= target if uses_gvs else time > target):
                 expected.append(step)
                 index += 1
@@ -106,7 +109,7 @@ def main():
             period = float(cfg['sim']['output_time_interval_in_yr'])
             for _, step, time in histories['reference']:
                 if step <= start: continue
-                elapsed, target = time-epoch, index*period*year_seconds
+                elapsed, target = time-epoch, index*period*YEAR2SEC
                 due = elapsed >= target if uses_gvs else elapsed > target
                 if due:
                     expected.append(step); index += 1
@@ -121,9 +124,8 @@ def main():
             assert time == expected_time
             a = fields(output/f'reference.save.{other:06d}')
             b = fields(output/f'resumed.save.{frame:06d}')
-            differences[f'save.{frame}'] = [key for key in a.keys() | b.keys()
-                if key.split('/')[-1] not in clock | {'walltime_sec', 'frame id', 'provenance'}
-                and a.get(key) != b.get(key)]
+            differences[f'save.{frame}'] = [key for key in physical_differences(a, b)
+                                            if record_name(key) not in clock]
         result = dict(method=args.method, schedule=args.schedule, step_after_restart=args.step_after_restart,
                       time_after_restart=args.time_after_restart,
                       histories=histories, differences=differences)
@@ -135,8 +137,7 @@ def main():
         for frame, _, _ in histories['fresh'][1:]:
             a = fields(output / f'fresh.save.{frame:06d}')
             b = fields(output / f'resumed.save.{frame:06d}')
-            differences[f'save.{frame}'] = [key for key in a.keys() | b.keys()
-                if key.split('/')[-1] not in ('walltime_sec', 'frame id', 'provenance') and a.get(key) != b.get(key)]
+            differences[f'save.{frame}'] = physical_differences(a, b)
     result = {'method': args.method, 'schedule': args.schedule, 'histories': histories, 'differences': differences}
     (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
     assert histories['fresh'] == histories['resumed'], result

@@ -66,6 +66,47 @@ For a release, the full auto-generated list of merged pull requests is in its
   using shared-node connectivity and a communication volume objective; meshes with
   no more elements than ranks use recursive coordinate bisection, and a one-rank
   GPU run keeps every element on its rank.
+- The saturated fluid-content check includes the pending PT pressure increment
+  when integrating from a checkpoint.
+
+- A coupled inflow/drainage column checks fluid content from pressure and
+  strain, quantifies the PT coupling lag, and verifies water budgets through
+  adaptive GVS timesteps and exact restarts against an analytical reference.
+
+- A rigid frictionless top platen (`bc.vbc_z1=8`) and normal surface stress
+  on arbitrary facets (`bc.stress_bc_*=4`) support Mandel and Cryer
+  consolidation benchmarks.
+- The `[fluid_source]` section configures wells and point sources. Positive
+  rates inject and negative rates extract. Point sources support signed
+  rates or total amounts and exact partial-step schedules. Contributions at
+  prescribed-pressure nodes enter the boundary reaction.
+- Explicit hydraulic transport supports independent face values
+  (`bc.hbc_val_*`) and period tables (`bc.num_hbc_period_*`,
+  `bc.hbc_period_*`) for prescribed pressure or flux, and a checkpointed
+  fluid balance. Large fixed timesteps use stable hydraulic substeps.
+  If too many substeps are needed, the run stops with exit 52.
+- `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
+  pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
+  sets the uniform pressure in Pa.
+
+- Vertical rate-controlled wells in `[fluid_source]` share one period table
+  that scales every rate. Screens and point sources move with the
+  material and restart from their saved locations. After a remesh cuts a
+  screen, the log reports the retained fraction and the in-domain length
+  carries the prescribed total rate. A screen with no in-domain length
+  stops with exit 51.
+
+- A thickness-averaged Biot pumping reference covers finite well/domain
+  radii and compressible fluid and grains, with standalone NumPy/SciPy checks.
+
+- Analytical comparisons report pressure and settlement for 2D/3D Terzaghi
+  consolidation. Two-well checks verify small-strain superposition and
+  scheduled-volume closure. See `benchmarks/poromechanics/README.md`.
+
+- Independent Theis analytical benchmark reference for pumping, injection,
+  rate changes and shut-in, with standalone checks requiring NumPy/SciPy.
+  Executable pumping/recovery and superposition comparisons are described
+  in `benchmarks/poromechanics/README.md`.
 
 - PT save files expose the accepted projected undamped `PT residual force`
   separately from the legacy damped `force`; `examples/pt-elastic-load.cfg`
@@ -233,6 +274,50 @@ For a release, the full auto-generated list of merged pull requests is in its
   checkpoint written before this, even by one thread, stops the restart with
   exit 22 when an element with two top facets has different entries on them;
   other older checkpoints restart as before.
+- Explicit physical-inertia steps and coupled quasistatic steps, including
+  GVS, advance pressure before stress. With feedback enabled this uses the
+  current strain increment and inverse Biot modulus. PT advances pressure
+  after mechanics and uses fixed-stress storage. Disabling mechanical
+  feedback with `control.has_poroelastic_pressure_feedback = no` selects
+  fixed-stress storage at either inertia setting.
+- **Breaking.** Hydraulic checkpoints from an incompatible pressure update
+  order stop at restart with exit 22. This includes checkpoints saved after
+  step 0 by earlier non-PT hydraulic runs when restarted with the
+  strain-first update.
+- **Breaking.** Saturated hydraulic materials require
+  `0 < porosity <= biot_coeff <= 1` and consistent grain modulus and Biot
+  coefficient. Supply either `mat.bulk_modulus_s` or `mat.biot_coeff` to
+  derive the other, or omit both for incompressible grains. Inconsistent
+  pairs are rejected.
+- Elements with zero reference porosity share the mechanical mesh with
+  saturated elements and contribute zero hydraulic storage, flux and
+  pressure coupling. Hydraulic sources must lie in porous elements.
+  Prescribed pressure acts only on exterior facets of porous elements.
+  In explicit plane strain the stress correction uses the same trace as
+  the constitutive update in each porous or nonporous element.
+- **Breaking.** With hydraulic diffusion, an enabled phase transition
+  requires the same initial reference porosity for both materials.
+- **Breaking.** Restarting saved point sources or well screens requires the
+  input coordinates in their saved order. The rates and time tables can
+  change. Frames with saved sources but without their input coordinates
+  cannot continue those sources and stop with exit 22.
+- With `ic.porosity_option = 0`, `ic.porosity_by_mattype` initializes the
+  element pore fraction in [0, 1] from its material markers, with or
+  without hydraulic diffusion. The field follows the mesh, is transferred
+  by overlap volume on remeshing, and is saved for restart. Linear Biot
+  storage uses the reference porosity of the current material mixture.
+  `mat.porosity` is accepted as an input alias. A restart frame without
+  the field initializes it from the saved markers.
+  If donor overlaps exceed the receiving element's volume or nodal weight
+  during porosity or fluid remapping, the run stops with exit 42.
+- `ic.undrained_uniaxial_load` initializes the uniform pressure increment of
+  a laterally confined column. Apply a top traction to load the solid.
+  The released name `ic.excess_pore_pressure` is accepted as an alias.
+- Mohr–Coulomb and rate-and-state strength use `mat.failure_pressure_coeff`
+  for the weight of pore pressure. It defaults to 1 (Terzaghi effective
+  stress). For a nonunit `mat.biot_coeff`, specify the same failure
+  coefficient to recover Biot-weighted strength.
+
 - **Breaking.** Remove the experimental `control.has_hydration_processes` and
   `control.hydration_migration_speed`, with the hydrous marker set they enabled;
   delete them from existing inputs. The virtual grid of
@@ -249,7 +334,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   `resolution = 5e3` (`ylength = 10e3`). Lower `mesh.resolution`, or widen
   `mesh.refined_zone<axis>` if it does not span the axis.
   `benchmarks/core-complex_new_mesh.cfg` now sets `resolution = 2.5e3`, and the
-  four `benchmarks/1d-consolidation-*` cfgs use `meshing_option = 1` with
+  four 1D consolidation cfgs use `meshing_option = 1` with
   `meshing_elem_shape = 1`, which is the uniform grid they asked for. The 3D water
   loading one also sets `PT_option = 1`, as the 3D traction one does, since its finer
   grid needs more than its 5000 PT iterations otherwise ([#138]).
@@ -493,6 +578,80 @@ For a release, the full auto-generated list of merged pull requests is in its
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
   rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
+
+- Fixed-property saturated remeshing preserves global linear Biot excess
+  content and its pending pressure buffer separately. Geometric domain
+  transfer and prescribed-pressure reactions have their own report.
+- Saturated stress remapping accounts for excess pore pressure at the
+  mechanical time level when reconstructing total stress on the new mesh.
+- Coupled remeshing uses the same cell overlaps for fluid content and
+  volumetric strain, preserving hydrostatic pressure for uniform material.
+- Prescribed hydraulic pressures are enforced at the end of each
+  substep and on the remeshed boundary at the same physical time.
+- Point-source windows and hydraulic period tables use substep offsets
+  in seconds, preserving their integrals when the substep is shorter
+  than the resolution of the elapsed-time clock.
+- OpenACC restart waits for the rebuilt mesh volumes before placing
+  new fluid sources.
+- Well screen integration uses distances measured from the screen bottom
+  to retain accuracy on translated meshes.
+
+- Solver help documents hydraulic pressure/flux boundary types, stress
+  signs, fluid-viscosity units and the actual simplex mesh layouts and
+  region/depth conventions used by the manual examples. Option names,
+  defaults and numerical behavior are unchanged.
+
+- PT flow with plastic or viscous rheologies uses accepted volumetric strain
+  for the mechanical source and retains the fixed-stress pressure buffer
+  across hydraulic substeps and restarts with a changed timestep.
+
+- Imported meshes may prescribe unequal pressures on disjoint tagged
+  boundaries. Conflicting pressures at actual shared nodes are rejected
+  during initialization, restart and remeshing, including when their tags
+  are named as opposite faces of the same nominal axis. Linear initial
+  pressure uses the mesh x bounds, including on translated imported meshes.
+
+- Explicit and GVS Maxwell and viscoelastic-plastic stress updates include
+  the Biot-weighted pressure increment and use the current step's volumetric
+  strain. Viscous stress uses the current pressure and initializes volumetric
+  strain from effective mean stress. In 2D poromechanical plane strain, the
+  viscous updates and nodal mixed stress correction include the
+  out-of-plane component. The explicit wave limit uses the applicable
+  mechanical mass. With physical inertia and pressure feedback disabled, it
+  uses the drained stiffness for rheologies with an elastic component.
+- Global velocity scaling updates the mechanical mass from the accepted
+  velocity when using a fixed timestep. Initialization and restart assemble
+  the mass with the selected timestep and velocity scale once.
+- Explicit restart reuses the accepted velocity when its boundary controls
+  match the checkpoint. Changes to those controls are applied before the
+  next timestep and mass are selected.
+- The first timestep on a remeshed grid uses its current hydraulic
+  diffusivities. Conservative overlap groups remap donors by size. In 3D,
+  the clipped faces and their cap use the same tolerance-offset plane.
+- Saturated viscous models conserve linear Biot content through remeshing,
+  including the separate pending pressure contribution in fixed-stress PT.
+
+- Hydrostatic initialization, Darcy gravity, saturated mixture weight, dynamic
+  mass and foundation loads honor `mat.fluid_rho0` instead of assuming
+  1000 kg/m^3 water. With transport disabled, body force uses the dry solid
+  density even when a nonzero porosity is configured.
+- The Darcy drive uses element-local differences in pore pressure and elevation
+  to preserve weak flow and exact zero flow under a uniform pressure offset.
+- `ic.hydrostatic_head` sets the elevation of zero hydrostatic gauge pressure,
+  with a default of 0 m. Initial excess pressure from a uniaxial load uses
+  the properties of `mat.mattype_ref` and applies at zero gravity as well.
+
+- Poroelastic pressure storage and initial excess-pressure loading include
+  grain compressibility from `bulk_modulus_s`, with Biot's
+  1/M = phi*beta_f + (alpha - phi)/K_s. At alpha = 1 the grain contribution
+  is (1 - phi)/K_s. This storage also sets the hydraulic diffusivity
+  used in the timestep bound ([#144]).
+- The startup check "pseudo speed is too slow, increase mass scaling!" is
+  removed. It compared the pseudo wave speed (m/s) with the hydraulic
+  diffusivity (m^2/s) and refused permeable crust that runs stably; the
+  timestep is now bounded by the undrained wave speed of the coupled skeleton
+  and fluid instead.
+
 - `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
   metres apart, no longer rounded down to whole metres. A model small enough to
   make that spacing under 1 m crashed at startup; a spacing that is not positive,
@@ -701,6 +860,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   `sim.output_step_interval = 0` writes no frames by step, as when unset, also
   with `control.use_global_velocity_scaling`, which stopped with SIGFPE ([#165]).
 
+### Removed
+
+- The old consolidation notebooks `1d_consolidation-plot.ipynb` and
+  `2d_consolidation-plot.ipynb` and the input `2d-consolidation.cfg` in
+  `benchmarks/`.
+  The traction columns and analytical comparison are in
+  `benchmarks/poromechanics/`.
+
 ## [2.0.2] - 2026-09-17
 
 DOI: [10.5281/zenodo.20330979](https://doi.org/10.5281/zenodo.20330979).
@@ -883,6 +1050,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#135]: https://github.com/GeoFLAC/DynEarthSol/pull/135
 [#136]: https://github.com/GeoFLAC/DynEarthSol/pull/136
 [#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
+[#144]: https://github.com/GeoFLAC/DynEarthSol/issues/144
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
 [#146]: https://github.com/GeoFLAC/DynEarthSol/pull/146
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150

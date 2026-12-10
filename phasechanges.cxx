@@ -14,17 +14,15 @@
 
 namespace {
 
+    constexpr int mt_mantle = 0;
+    constexpr int mt_serpentinized_mantle = 1;
+    constexpr int mt_oceanic_crust = 2;
+    constexpr int mt_eclogite = 3;
+    constexpr int mt_sediment = 4;
+    constexpr int mt_schist = 5;
+
     void simple_subduction(const Param& param, const Variables& var, const MarkerSet& ms, int m, int& new_mt)
     {
-        const int mt_mantle = 0;
-        const int mt_serpentinized_mantle = 1;
-        const int mt_oceanic_crust = 2;
-        const int mt_eclogite = 3;
-        const int mt_sediment = 4;
-        const int mt_schist = 5;
-        const int mt_upper_continental_crust = 6;
-        const int mt_lower_continental_crust = 7;
-
         double Z, P, T;
         ms.get_ZPT(param, var, m, Z, P, T);
 
@@ -572,6 +570,23 @@ void check_phase_transition_rules(const Param& param)
     }
 }
 
+
+void check_phase_transition_porosity(const Param& param)
+{
+    const auto check = [&](int from, int to) {
+        if (param.ic.porosity[from] != param.ic.porosity[to])
+            die_error(EXIT_CONFIG_VALUE, "Saturated hydraulics requires the same reference porosity ",
+                      "across phase transitions. Material ", from, " can convert to ", to, ".");
+    };
+    if (param.mat.phase_change_option == 1) {
+        check(mt_oceanic_crust, mt_eclogite);
+        check(mt_sediment, mt_schist);
+        check(mt_serpentinized_mantle, mt_mantle);
+    } else if (param.mat.phase_change_option == 3) {
+        for (const PhaseTransition &rule : build_phase_transition_rules(param))
+            check(rule.from, rule.to);
+    }
+}
 
 std::vector<const char*> phase_change_keys(const Param& param)
 {

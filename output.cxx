@@ -1,24 +1,24 @@
-#include <algorithm>  // For std::max_element
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>   // For realpath, std::free
-#include <iterator>  // For std::distance
 #include <iostream>
 #include <random>    // For std::random_device
 
 #include "constants.hpp"
 #include "parameters.hpp"
-#include "binaryio.hpp"
 #include "bc.hpp"
+#include "binaryio.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
 #include "matprops.hpp"
-#include "monitor.hpp"
+#include "hydraulics.hpp"
 #include "output.hpp"
 #include "prescribed_slip.hpp"
 #include "mpi_simulation.hpp"
+#include "monitor.hpp"
+#include "point_sources.hpp"
 #include "utils.hpp"
 #include "mesh.hpp"
 #include "3x3-C/dsyevh3.h"
@@ -36,6 +36,20 @@ std::string model_location(const std::string& modelname)
     const std::string location = std::string(dir) + "/" + modelname.substr(bare ? 0 : slash + 1);
     std::free(dir);
     return location;
+}
+
+// Points fixed in the material (monitor points, point sources) under "<prefix> point ...": their
+// count, positions when given, containing elements and barycentric weights; nothing for no points.
+// restart() reads them back.
+void write_material_points(HDF5Output &bin, const std::string &prefix, const int_vec &elements,
+                           const double_vec &weights, const double_vec *positions = nullptr)
+{
+    if (elements.empty()) return;
+    bin.write_scalar(int(elements.size()), prefix + " point count");
+    if (positions)
+        bin.write_aux_array(*positions, (prefix + " point positions").c_str());
+    bin.write_aux_array(elements, (prefix + " point elements").c_str());
+    bin.write_aux_array(weights, (prefix + " point weights").c_str());
 }
 
 }
@@ -345,6 +359,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     
     bin.write_point_array(*var.temperature, "temperature");
     bin.write_point_array(*var.ppressure, "pore pressure");
+    if (var.porosity)
+        bin.write_cell_array(*var.porosity, "porosity");
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
 
     bin.write_cell_array(*var.plstrain, "plastic strain");
@@ -402,11 +418,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     }
 
     #pragma omp parallel for default(none) shared(var, tmp)
-    for (int e=0; e<var.nelem; ++e) {
-        // Find the most abundant marker mattype in this element
-        int_vec &a = (*var.elemmarkers)[e];
-        tmp[e] = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
-    }
+    for (int e=0; e<var.nelem; ++e)
+        tmp[e] = dominant_material((*var.elemmarkers)[e]);
     bin.write_cell_array(tmp, "material");
     write_derived_fields(bin, param_, var, use_held ? held_.strain_rate : *var.strain_rate,
                          use_held ? held_.stress : *var.stress, use_held);
@@ -668,6 +681,10 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
+    if (hydraulic_strain_form(param_))
+        bin.write_scalar(1, "physical hydraulic step");
+    if (hydraulic_uses_drained_wave_limit(param_))
+        bin.write_scalar(1, "drained hydraulic timestep");
     bin.write_scalar(var.motion_dt, "motion dt");
     bin.write_scalar(1, "motion dt version");
     bin.write_scalar(var.last_step_dt, "last step dt");
@@ -689,17 +706,33 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(vbc_controls_version, "boundary condition controls version");
         bin.write_scalar(static_cast<int>(vbc.size()), "boundary condition control count");
         bin.write_aux_array(vbc, "boundary condition controls");
+        if (param_.bc.vbc_z1 == 8)
+            bin.write_scalar(1, "rigid top platen");
     }
     const double_vec controls = dt_controls(param_);
     bin.write_scalar(1, "dt controls version");
     bin.write_aux_array(controls, "dt controls");
     const MonitorCheckpoint monitor = monitor_checkpoint(param_, var);
-    if (!monitor.positions.empty()) {
-        bin.write_scalar(param_.monitor.num_points, "monitor point count");
-        bin.write_aux_array(monitor.positions, "monitor point positions");
-        bin.write_aux_array(monitor.elements, "monitor point elements");
-        bin.write_aux_array(monitor.weights, "monitor point weights");
+    write_material_points(bin, "monitor", monitor.elements, monitor.weights, &monitor.positions);
+    // Sources fixed in the material: where a restart continues them.
+    write_material_points(bin, "fluid", var.fluid_points.element, var.fluid_points.weight);
+    const WellPieces &pieces = var.well_pieces;
+    if (!var.fluid_points.element.empty() || !pieces.element.empty()) {
+        const SourcePositions input = configured_source_positions(param_);
+        if (!input.fluid.empty()) bin.write_aux_array(input.fluid, "fluid source input coordinates");
+        if (!input.wells.empty()) bin.write_aux_array(input.wells, "well screen input coordinates");
     }
+    if (!pieces.element.empty()) {
+        bin.write_scalar(int(pieces.element.size()), "well piece count");
+        bin.write_aux_array(pieces.well, "well piece wells");
+        bin.write_aux_array(pieces.element, "well piece elements");
+        bin.write_aux_array(pieces.start, "well piece starts");
+        bin.write_aux_array(pieces.end, "well piece ends");
+        bin.write_aux_array(pieces.mean, "well piece means");
+        bin.write_aux_array(pieces.length, "well piece lengths");
+    }
+    if (param_.control.has_hydraulic_diffusion && var.fluid_balance)
+        bin.write_aux_array(*var.fluid_balance, "fluid balance");
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
     write_prescribed_slip_checkpoint(param_, var, bin);
