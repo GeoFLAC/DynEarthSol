@@ -10,6 +10,8 @@ constexpr double prem_max_depth = 2891e3;
 
 #pragma acc routine seq
 double ref_pressure(const Param& param, double z);
+double initial_porosity(const IC &ic, const int_vec &marker_counts);
+void initialize_porosity(const Param &param, Variables &var);
 
 
 class MatProps
@@ -20,6 +22,7 @@ public:
 
     const int rheol_type;
     const int nmat;
+    double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
 
     #pragma acc routine seq
     double bulkm(int e) const;
@@ -39,20 +42,28 @@ public:
     #pragma acc routine seq
     double phi(int e) const;
     #pragma acc routine seq
+    double phi0(int e) const;
+    #pragma acc routine seq
     double perm(int e) const;
     #pragma acc routine seq
     double alpha_fluid(int e) const;
     #pragma acc routine seq
     double beta_fluid(int e) const;
+    // Constant material reference density for Darcy gravity and mixture weight.
     #pragma acc routine seq
-    double rho_fluid(int e) const;
+    double rho_fluid_reference(int e) const;
+    #pragma acc routine seq
+    static double rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
+                                      const double_vec *porosity);
     #pragma acc routine seq
     double mu_fluid(int e) const;
     #pragma acc routine seq
     double alpha_biot(int e) const;
     #pragma acc routine seq
+    double failure_pressure_coeff(int e) const;
+    #pragma acc routine seq
     double beta_mineral(int e) const;
-
+    bool has_nonporous_material = false;
     // rate-and-state friction parameters
     #pragma acc routine seq
     double d_a(int e) const;
@@ -74,20 +85,18 @@ public:
         double hardn;
     };
 
-    #pragma acc routine seq
-    PlasticProps plastic_props(int e, double pls) const;
-    // One linear piece of an element's weakening law, starting at plastic
-    // strain pls: the cohesion and the friction and dilation angles at pls,
-    // their change per unit plastic strain, and the plastic strain where the
-    // piece ends (the next pls0 or pls1 of the element's materials, or the
-    // largest double). A rate-and-state piece also keeps this step's rate and
-    // state terms, which stay fixed along it.
     // Factors of the strength that depend only on the friction and dilation
     // angles, so that a strength with fixed angles needs no trigonometry.
     struct AngleFactors {
         double anphi, anpsi, sqrt_anphi, tan_phi;
         bool zero_friction;
     };
+    // One linear piece of an element's weakening law, starting at plastic
+    // strain pls: the cohesion and the friction and dilation angles at pls,
+    // their change per unit plastic strain, and the plastic strain where the
+    // piece ends (the next pls0 or pls1 of the element's materials, or the
+    // largest double). A rate-and-state piece also keeps this step's rate and
+    // state terms, which stay fixed along it.
     struct StrengthPiece {
         double pls, end;
         double cohesion, friction, dilation;
@@ -148,14 +157,13 @@ public:
 
     // Rebuild the per-element property means if elemmarkers changed since the last call.
     // Must be called after ANYTHING that mutates elemmarkers, before the next read.
-    void refresh_elem_cache();
+    bool refresh_elem_cache();
 
     const bool is_plane_strain;
     const double visc_min;
     const double visc_max;
     const double tension_max;
     const double therm_diff_max;
-    double hydro_diff_max;
 
     // rheol_type is a sum of these bits; the combinations are the cases of the stress update.
     static constexpr int rh_elastic = 1 << 0;                   // 1
@@ -189,12 +197,11 @@ private:
     // Pure function of visc_exponent / visc_coefficient, never mutated.
     double_vec visc_pow_edot, visc_coef_term, visc_nR;
 
-    // Store each element's material means contiguously. refresh_elem_cache()
-    // updates them from the marker counts. Density and viscosity depend on
-    // the evolving fields and are evaluated when needed.
-    static constexpr int MP_STRIDE = 8;  // The stride matches a 64-byte cache line.
-    enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_PHI, MPC_ALPHA_BIOT,
-                           MPC_CP, MPC_K, MPC_BETA_FLUID };
+    // refresh_elem_cache() updates these material means from marker counts.
+    // Density and viscosity also depend on evolving fields.
+    static constexpr int MP_STRIDE = 8;  // One 64-byte stride per element.
+    enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
+                           MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
 
     // Flat copy of elemmarkers, kept ONLY to detect that it moved. A version counter
@@ -209,17 +216,14 @@ private:
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;
 
-    // hydraulic process
-    const double_vec &ppressure;
-    const double_vec &dppressure;
-
     const double_vec &log_table;
     const double_vec &tan_table;
     const double_vec &sin_table;
 
-    double_vec porosity, hydraulic_perm, fluid_rho0;
+    const double_vec *porosity;
+    double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
-    double_vec biot_coeff, bulk_modulus_s;
+    double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;
@@ -251,6 +255,10 @@ private:
     // tables of Mohr-Coulomb.
     #pragma acc routine seq
     AngleFactors angle_factors(double phi, double psi, bool rsf) const;
+    // The angle factors of the piece at friction angle phi and dilation angle
+    // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
+    #pragma acc routine seq
+    AngleFactors piece_factors(const StrengthPiece& piece, double phi, double psi) const;
     // The cohesion and angle factors at plastic strain piece.pls + offset.
     struct PiecePoint {
         double cohesion;

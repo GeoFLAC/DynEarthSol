@@ -82,6 +82,16 @@ jobs:
       working-directory: ./tests/earthquake-moment-test
       run: make ndims=2 check && make ndims=3 check
 
+    - name: test 2d linear Biot content through remeshing
+      run: >-
+        OMP_NUM_THREADS=1 python3 hydromechanics/check_fluid_remap.py
+        ../../dynearthsol2d fluid-remap-2d
+
+    - name: test exact simplex overlap moments
+      run: >-
+        OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3
+        hydromechanics/check_overlap.py overlap
+
     # One run of 2d-ep-irregular.cfg, restarted from each frame, also those before and after a
     # remesh; it also checks the Python readers. The geotherm and thermal expansion make the
     # remesh's bottom-temperature reset change the masses, so the restart from the frame after a

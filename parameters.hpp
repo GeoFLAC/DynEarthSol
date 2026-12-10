@@ -259,6 +259,7 @@ struct Control {
     bool is_quasi_static;
     bool has_thermal_diffusion;
     bool has_hydraulic_diffusion;
+    bool has_poroelastic_pressure_feedback = true;
 
     bool has_PT;
     bool PT_use_running_scale;
@@ -293,7 +294,8 @@ struct SideBC {
                                  // load; a normal traction ('t') is the whole normal load
     double max_speed;            // the largest held value, which find_max_vbc takes
     double release_time;         // in s; the side is free after it (bc.vbc_val_z1_loading_period)
-    int stress_axis;             // stress_bc_*: adds stress_value * normal[axis]; -1 for none
+    static constexpr int facet_normal_stress = NDIMS;
+    int stress_axis;             // stress_bc_*: global axis, facet_normal_stress, or -1 for none
     double stress_value;         // Pa
 };
 
@@ -309,6 +311,13 @@ const int side_frame[nbdrytypes_hydro][NDIMS] = {{-1, 2}, {1, 2}, {0, 0}, {0, 0}
 // The global axis of component d of side i's frame, and its sign.
 inline int frame_axis(int i, int d) { return std::abs(side_frame[i][d]) - 1; }
 inline double frame_sign(int i, int d) { return side_frame[i][d] < 0 ? -1. : 1.; }
+
+enum HydraulicBoundaryType {
+    hbc_no_flow = 0,
+    hbc_hold_initial_pressure = 1,
+    hbc_prescribed_pressure = 2,
+    hbc_outward_flux = 3
+};
 
 struct BC {
     double surface_temperature;
@@ -390,13 +399,22 @@ struct BC {
     int stress_bc_z0;
     int stress_bc_z1;
 
-    // hyrdaulic bouncdary
-    int hbc_x0;
-    int hbc_x1;
-    int hbc_y0;
-    int hbc_y1;
-    int hbc_z0;
-    int hbc_z1;
+    // Hydraulic boundary conditions in side_name order.
+    int hbc_type[nbdrytypes_hydro] = {};
+    double hbc_val[nbdrytypes_hydro] = {};
+    int num_hbc_period[nbdrytypes_hydro];
+    double_vec hbc_period_time[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro]; // seconds
+
+    // Vertical rate-controlled wells sharing one period table.
+    int num_wells;
+    int num_well_period;
+    double_vec well_x;
+    double_vec well_y;
+    double_vec well_z_top;
+    double_vec well_z_bottom;
+    double_vec well_rate;
+    double_vec well_period_time; // seconds
+    double_vec well_period_ratio;
 
     double stress_val_x0;
     double stress_val_x1;
@@ -498,7 +516,11 @@ struct IC {
 
     double isostasy_adjustment_time_in_yr;
 
-    double excess_pore_pressure;
+    double undrained_uniaxial_load;
+    int pore_pressure_option;
+    double pore_pressure_value;
+    double hydrostatic_head;
+    double_vec porosity = {0.0};
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;
@@ -564,23 +586,21 @@ struct Mat {
     double_vec dilation_angle0, dilation_angle1;
 
     // hydraulic parameters
-    double_vec porosity;
     double_vec hydraulic_perm;
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus
     double_vec fluid_visc;  // pore fluid dynamic viscosity
     double_vec biot_coeff;  // Biot-Willis coefficient
-    double_vec bulk_modulus_s;  // bulk modulus of solid grain (mineral)
-  
+    double_vec failure_pressure_coeff = {1.0};
+    double_vec grain_compressibility = {0.0};  // Inverse solid grain bulk modulus, in 1/Pa.
+
     // rate-and-state friction parameters
     double_vec direct_a;
     double_vec evolution_b;
     double_vec characteristic_velocity;
     double_vec characteristic_distance;
     int state_var_model;
-    // double_vec static_friction_coefficient;
-
 };
 
 struct Time {
@@ -682,7 +702,15 @@ struct PointCloud {
 
 using NANOKDTree = nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<double, PointCloud>, PointCloud, NDIMS>;
 
+struct Injection {
+    bool enabled = false;
+    int num_points = 0;
+    double_vec points_x, points_y, points_z;
+    double_vec rate, start_time, end_time;
+};
+
 struct Param {
+    Injection injection;
     Sim sim;
     Monitor monitor;
     Mesh mesh;
@@ -891,6 +919,25 @@ struct SurfaceInfo {
 class MatProps;
 class MarkerSet;
 class VirtualTopology;
+// Point sources fixed in the material, as monitor points are: the element of the
+// whole mesh that holds each point and its barycentric weights there. They move
+// with the mesh and are placed again by their positions after a remesh.
+struct PointSourceOwners {
+    int_vec element;      // per point
+    double_vec weight;    // NODES_PER_ELEM per point
+};
+
+// Well screens fixed in the material: the screen in pieces, each a straight
+// segment in one element of the whole mesh, in order from bottom to top. The
+// barycentric coordinates of its ends, and their mean over it, which weights its
+// nodal source, stay fixed while the mesh moves. length weights the prescribed
+// rate and sums to the configured screen length over the active pieces.
+struct WellPieces {
+    int_vec well, element;
+    double_vec start, end, mean;  // NODES_PER_ELEM per piece
+    double_vec length;
+};
+
 // Where in its step the state of a checkpoint frame is. Only sim.has_output_during_remeshing
 // writes the remesh stages.
 enum CheckpointStage {
@@ -903,6 +950,7 @@ struct Variables {
 #ifdef USEMPI
     MpiSimulation *mpi = nullptr; // owned by main; null in ordinary serial builds
 #endif
+    double_vec *fluid_point_source = nullptr;
     double time;
     double last_remesh_time; // Deborah-number timescale for the remesh stress blend
     double dt;
@@ -941,16 +989,6 @@ struct Variables {
     double compensation_pressure;
     double bottom_temperature;
 
-// #ifdef ATS
-//     double vmax, hmin, dt_elastic, dt_min, vmax_shear_zone, CL_min;
-// #endif    
-//     double a0, b0, a1, b1, max_pls, number_plf, seismic_eff, S_E, K_E;
-
-//     double_vec *MAX_shear, *CL, *dl_min, *maxv, *strain_energy, *kinetic_energy, *MAX_shear_0;
-// #ifdef RS
-//     double_vec *state1, *slip_velocity, *friction_coefficient, *RS_shear, *Failure_mode, avg_shear_stress, avg_vm, slip_area;
-// #endif
-
     // These 5 arrays are allocated by external library
     array_t *coord = nullptr;
     conn_t *connectivity = nullptr;
@@ -968,7 +1006,6 @@ struct Variables {
 
     // the recorded column of each restored side wall, SIDEWALL_* order (SideProfile)
     SideProfile side_profile[NSIDEWALL];
-    int hbc_types[nbdrytypes_hydro];
 
     // Unit vector along the edge where two boundaries meet, NDIMS doubles per pair in
     // edge_vec. edge_slot[i*nbdrytypes + j] with i < j indexes it, and is -1 when that
@@ -1010,12 +1047,14 @@ struct Variables {
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
 
-    // For hyraulic proceses
-    double_vec *fmass = nullptr; // pore water mass
+    // For hydraulic processes
+    double_vec *porosity = nullptr; // pore volume fraction in each element
     double_vec *ppressure = nullptr; // pore pressure
     double_vec *dppressure = nullptr; // delta pore pressure
-    double_vec *dppressure_zero = nullptr; // delta pore pressure
-    double_vec *fluid_source = nullptr; // injection and pumping of pore water
+    double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)
+    PointSourceOwners fluid_points;
+    WellPieces well_pieces;
+    double_vec *fluid_balance = nullptr; // last accepted step: storage, mechanics, wells, boundary, error
 
     // For rate-and-state friction
     double_vec *dyn_fric_coeff = nullptr;
@@ -1039,13 +1078,11 @@ struct Variables {
     double_vec *etmp = nullptr;
     int_vec *etmp_int = nullptr;
 
-    // tensor_t *stress_old;
-
     MatProps *mat = nullptr;
 
     std::vector<MarkerSet*> markersets;
 
-    int_vec2D *elemmarkers = nullptr; // for marksersets[0] (mattype markers)
+    int_vec2D *elemmarkers = nullptr; // for markersets[0] (mattype markers)
 
     bool initial_equilibrium_done = false;
     // Cached marker-cell index (when uses_serpentinization_grid(), see

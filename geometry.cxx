@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <climits>
 #include <cmath>
 #include <limits>
@@ -12,6 +14,7 @@
 #include "geometry.hpp"
 #include "remesh-scratch.hpp"
 #include "fields.hpp"
+#include "hydraulics.hpp"
 #include "bc.hpp"
 #include "mesh.hpp"
 #include "output.hpp"
@@ -160,6 +163,17 @@ static double triangle_area(ConstArrayAccessor a,
 #endif
 }
 
+double compute_facet_measure(ConstArrayIndirectAccessor coord)
+{
+#ifdef THREED
+    return triangle_area(coord[0], coord[1], coord[2]);
+#else
+    const double dx = coord[1][0] - coord[0][0];
+    const double dz = coord[1][1] - coord[0][1];
+    return std::sqrt(dx*dx + dz*dz);
+#endif
+}
+
 double compute_area_facet(ConstArrayIndirectAccessor coord)
 {
     ConstArrayAccessor a = coord[0];
@@ -187,67 +201,42 @@ double compute_volume(ConstArrayIndirectAccessor coord)
 #endif
 }
 
-void compute_volume(const array_t &coord, const conn_t &connectivity,
-                    double_vec &volume)
+static void compute_volume(const array_t &coord, const conn_t &connectivity,
+                           double_vec &volume, int nelem)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none)      \
-        shared(coord, connectivity, volume)
+        shared(coord, connectivity, volume) firstprivate(nelem)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int e=0; e<int(volume.size()); ++e) {
-        int n0 = connectivity[e][0];
-        int n1 = connectivity[e][1];
-        int n2 = connectivity[e][2];
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(nelem)
+    for (int e=0; e<nelem; ++e)
+        volume[e] = compute_volume(coord.view_const(connectivity[e]));
+}
 
-        ConstArrayAccessor a = coord[n0];
-        ConstArrayAccessor b = coord[n1];
-        ConstArrayAccessor c = coord[n2];
+void compute_volume(const array_t &coord, const conn_t &connectivity,
+                    double_vec &volume)
+{
+    compute_volume(coord, connectivity, volume, int(volume.size()));
+}
 
-#ifdef THREED
-        int n3 = connectivity[e][3];
-        ConstArrayAccessor d = coord[n3];
-        volume[e] = tetrahedron_volume(a, b, c, d);
-#else
-        volume[e] = triangle_area(a, b, c);
-#endif
+void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS])
+{
+    ConstConnAccessor conn = (*var.connectivity)[e];
+    for (int d = 0; d < NDIMS; ++d) {
+        x[d] = 0;
+        for (int k = 0; k < NODES_PER_ELEM; ++k) x[d] += w[k] * (*var.coord)[conn[k]][d];
     }
 }
 
-void compute_volume(const Variables &var,
-                    double_vec &volume)
+void update_element_volumes(Variables &var)
 {
+    std::swap(var.volume, var.volume_old);
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var, 0.0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var)) return;
 #endif
-    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-
-    PROFILE_RANGE_DETAIL(__FUNCTION__);
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, volume) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-    for (int e=mpi_eb; e<mpi_ee; ++e) {
-        int n0 = (*var.connectivity)[e][0];
-        int n1 = (*var.connectivity)[e][1];
-        int n2 = (*var.connectivity)[e][2];
-
-        ConstArrayAccessor a = (*var.coord)[n0];
-        ConstArrayAccessor b = (*var.coord)[n1];
-        ConstArrayAccessor c = (*var.coord)[n2];
-
-#ifdef THREED
-        int n3 = (*var.connectivity)[e][3];
-        ConstArrayAccessor d = (*var.coord)[n3];
-        volume[e] = tetrahedron_volume(a, b, c, d);
-#else
-        volume[e] = triangle_area(a, b, c);
-#endif
-    }
+    compute_volume(*var.coord, *var.connectivity, *var.volume, mpi_element_end(var));
 }
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
@@ -333,24 +322,34 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 }
 
 
-void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp, double_vec* stressyy)
+// Put both mean-stress increments on the in-plane scale for a mixed stencil.
+#pragma acc routine seq
+static double nmd_pressure_increment(const Variables &var, int e, bool mixed_trace)
+{
+    const double dp = (*var.dpressure)[e];
+    return mixed_trace && hydraulic_element(*var.mat, e) ? dp * (double(NDIMS) / (NDIMS + 1)) : dp;
+}
+
+void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
+                double_vec *stressyy, bool porous_only)
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, 0.0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 + porous_only : 0)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+    const bool mixed_trace = stressyy && porous_only && var.mat->has_nonporous_material;
 
     PROFILE_RANGE(__FUNCTION__);
     // dp_nd is the pressure change, weighted by the element volume,
     // lumped onto the nodes.
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,etmp) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for default(none) shared(var,etmp) firstprivate(mpi_eb,mpi_ee,mixed_trace)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mixed_trace)
     for (int e=mpi_eb; e<mpi_ee;e++) {
-        etmp[e] = (*var.dpressure)[e] * (*var.volume)[e];
+        etmp[e] = nmd_pressure_increment(var, e, mixed_trace) * (*var.volume)[e];
     }
 
     mpi_sync(var, etmp, MpiEntity::Element);
@@ -372,9 +371,11 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
     mpi_sync(var, dp_nd, MpiEntity::Node);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy) \
+        firstprivate(mpi_eb,mpi_ee,porous_only,mixed_trace)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(mpi_eb,mpi_ee,porous_only,mixed_trace)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         double dp = 0;
@@ -384,13 +385,13 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
         }
         double dp_el = dp / NODES_PER_ELEM;
 
-    	TensorAccessor s = stress[e];
-
-	    double dp_orig = (*var.dpressure)[e];
-        double ddp = ( - dp_orig + dp_el ) / (stressyy ? 3 : NDIMS);
-	    for (int i=0; i<NDIMS; ++i)
+        TensorAccessor s = stress[e];
+        const double dp_orig = nmd_pressure_increment(var, e, mixed_trace);
+        const bool use_stressyy = stressyy && (!porous_only || hydraulic_element(*var.mat, e));
+        const double ddp = (dp_el - dp_orig) / (stressyy && !mixed_trace ? NDIMS + 1 : NDIMS);
+        for (int i=0; i<NDIMS; ++i)
             s[i] += ddp;
-        if (stressyy) (*stressyy)[e] += ddp;
+        if (use_stressyy) (*stressyy)[e] += ddp;
     }
 
 }
@@ -1266,35 +1267,54 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
 }
 
 
+static const double_vec* remesh_pore_excess(const Param &param, const Variables &var)
+{
+    if (!param.control.has_hydraulic_diffusion) return nullptr;
+
+    const double weight = param.mat.fluid_rho0[hydraulic_reference_material(param)] * param.control.gravity;
+    const double head = param.ic.hydrostatic_head;
+    // A pressure step after mechanics leaves dp = p_used - p_current.
+    const bool lagged = !hydraulic_strain_form(param);
+    double_vec &excess = *var.ntmp;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, excess) firstprivate(weight, head, lagged)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int n = 0; n < var.nnode; ++n) {
+        const double z = (*var.coord)[n][NDIMS-1];
+        excess[n] = (*var.ppressure)[n] - hydrostatic_pore_pressure(weight, z, head);
+        if (lagged) excess[n] += (*var.dppressure)[n];
+    }
+    return &excess;
+}
+
+#pragma acc routine seq
+template <bool surface_only>
+static double remesh_pore_load(const Variables &var, const double_vec &excess, int e)
+{
+    const ConstConnAccessor conn = (*var.connectivity)[e];
+    double mean = 0;
+    #pragma acc loop seq
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = conn[j];
+        if (surface_only && !((*var.bcflag)[n] & BOUNDZ1)) continue;
+        mean += excess[n] / NODES_PER_ELEM;
+    }
+    return var.mat->alpha_biot(e) * mean;
+}
+
+
 void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceTopo &topo, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // ----------------------------------------------------------------
-    // Reference the stress to the lithostat on the OLD mesh: add ref_pressure to
-    // each element's diagonal components, and record what was added.
-    //
-    // This serves the whole remap, not just the SPR fit that follows it:
-    //  - for the SPR fit, the polynomial then fits the small deviatoric residual
-    //    instead of the steep lithostatic background. Independent fits for σxx and
-    //    σzz on a one-sided surface-node patch differ by the deviatoric stress, and
-    //    a large pressure background amplifies any extrapolation error at boundary
-    //    nodes. Cold surface ice (η≈visc_max) has a Maxwell time of ~250 Myr, so
-    //    even a tiny artifact persists for the whole simulation.
-    //  - for the NN remap, which is the entire stress remap when the SPR chain is
-    //    off, it is what makes the copy depth-aware: a CHANGED element takes stress
-    //    from a source at another depth, and restore_stress_from_ref subtracting
-    //    p_ref at the DESTINATION centroid supplies the lithostat difference.
-    //    Without it the copy carries the source's lithostat and lands ~rho*g*dz
-    //    wrong.
-    //
-    // Must run before prepare_interpolation (reads old var.stress, var.support,
-    // old_coord, old_connectivity — all still old here). Undone by
-    // restore_stress_from_ref on the new mesh.
-    // ----------------------------------------------------------------
+    // Transfer the stress relative to the lithostat and excess pore load.
+    // This removes the depth dependence for nearest-neighbor interpolation
+    // and reduces extrapolation error in the SPR fit at the surface.
+    const double_vec *pore_excess = remesh_pore_excess(param, var);
     double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, topo, spr_p_ref_old)
+    #pragma omp parallel for default(none) shared(param, var, topo, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -1305,7 +1325,9 @@ void center_stress_to_ref(const Param &param, const Variables &var,
                 c[d] += (*var.coord)[conn[k]][d];
         for (int d = 0; d < NDIMS; ++d)
             c[d] /= NODES_PER_ELEM;
-        double p_ref_old = ref_pressure(param, topo.zeff(c));
+        const double lithostat = ref_pressure(param, topo.zeff(c));
+        double p_ref_old = lithostat;
+        if (pore_excess) p_ref_old += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*var.stress)[e];
         // Shift diagonal components: add p_ref so stress becomes small deviatoric
         for (int d = 0; d < NDIMS; ++d) s[d] += p_ref_old;
@@ -1313,10 +1335,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
         if (param.mat.is_plane_strain)
             (*var.stressyy)[e] += p_ref_old;
 
-        // Record the reference ADDED here so an unchanged element can subtract the
-        // identical value in restore_stress_from_ref (the new-mesh topo table
-        // differs globally).
-        (*spr_p_ref_old)[e] = p_ref_old;
+        // The new topo table can change the lithostat even at untouched elements.
+        (*spr_p_ref_old)[e] = lithostat;
     }
 
     #pragma acc wait
@@ -1330,8 +1350,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
-    // the OLD mesh, which center_stress_to_ref has already referenced to the
-    // lithostat. Same old-mesh preconditions as that function.
+    // the OLD mesh, after center_stress_to_ref removed the reference loads.
 
     // dynamic registration of all fields involved in SPR
     const double* in_ptrs[MAX_SPR_FIELDS];
@@ -1371,10 +1390,10 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 
 }
 
-void spr_node_to_elem(const Param &param, const Variables &var,
-                      const SurfaceTopo &topo, RemeshScratch &rs,
-                      tensor_t *stress_n, const double_vec *stressyy_n,
-                      tensor_t *stress, double_vec *stressyy)
+static void spr_node_to_elem(const Param &param, const Variables &var,
+                             const SurfaceTopo &topo, const RemeshScratch &rs,
+                             tensor_t *stress_n, const double_vec *stressyy_n,
+                             const double_vec *pore_excess, tensor_t *stress, double_vec *stressyy)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Use the new-mesh surface table shared with restore_stress_from_ref().
@@ -1382,8 +1401,8 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     // Pin the top-boundary nodal stress before averaging back to elements: the SPR
     // patch fit is one-sided at surface nodes, its least reliable spot, while the
     // traction there is known exactly -- sigma.n = -p_water n, mirroring the load
-    // apply_stress_bcs puts on this boundary. Centered that is p_ref - p_water,
-    // with p_ref exact because z_eff = 0 at a top node.
+    // apply_stress_bcs puts on this boundary. The pore load at these nodes
+    // is added below with the receiving element's Biot coefficient.
     const double sea_level = param.control.surf_base_level;
     const double rho_w_g = param.bc.has_water_loading
                          ? param.bc.sea_water_density * param.control.gravity : 0.0;
@@ -1447,12 +1466,13 @@ void spr_node_to_elem(const Param &param, const Variables &var,
     // The measure is the mean stress (trace); sigma_yy is reverted atomically
     // with the in-plane tensor so the element is never left in a mixed state.
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn)
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, stress_nn, stressyy_nn, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i = 0; i < var.ntop_elems; ++i) {
         int e = (*var.top_elems)[i];
         TensorAccessor s = (*stress)[e];
+        if (pore_excess) s[NDIMS-1] += remesh_pore_load<true>(var, *pore_excess, e);
         ConstTensorAccessor s_nn = stress_nn[e];
         double p = 0.0, p_spr = 0.0;
         for (int d = 0; d < NDIMS; ++d) {
@@ -1506,28 +1526,28 @@ void spr_node_to_elem(const Param &param, const Variables &var,
 
 void restore_stress_from_ref(const Param &param, const Variables &var,
                              const SurfaceTopo &topo, const RemeshScratch &rs,
-                             tensor_t *stress, double_vec *stressyy)
+                             tensor_t *stress, double_vec *stressyy, bool averaged)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Undo center_stress_to_ref on the NEW mesh, whatever produced the centered
-    // stress that arrives here: the Deborah blend of NN and SPR, or -- when the SPR
-    // chain is off -- the NN remap alone. Runs last either way.
-    //
-    // Restore reference pressure at new element centroids.
-    // The SPR operated on pressure-centered stress; add back p_ref at each
-    // new element's depth (below the NEW surface) to recover the total stress.
+    // Restore total stress using the reference loads of the receiving elements.
+    // The window average already contains the pore load of each sample in time.
+    const double_vec *pore_excess = averaged ? nullptr : remesh_pore_excess(param, var);
+    tensor_t *stress_n = averaged ? rs.avg_stress_n.get() : rs.stress_n.get();
+    if (stress_n)
+        spr_node_to_elem(param, var, topo, rs, stress_n, rs.stressyy_n.get(),
+                         pore_excess, stress, stressyy);
+
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
     const double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, stress, stressyy, topo, \
-            remesh_is_changed, spr_p_ref_old)
+            remesh_is_changed, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         double p_ref;
         if ((*remesh_is_changed)[e] == 0) {
-            // Untouched element: subtract exactly what spr_elem_to_node added, so
-            // the round trip is a bit-exact no-op (the new topo table differs).
+            // Keep the old lithostat for untouched elements.
             p_ref = (*spr_p_ref_old)[e];
         } else {
             ConstConnAccessor conn = (*var.connectivity)[e];
@@ -1539,6 +1559,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                 c[d] /= NODES_PER_ELEM;
             p_ref = ref_pressure(param, topo.zeff(c));
         }
+        if (pore_excess) p_ref += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*stress)[e];
         for (int d = 0; d < NDIMS; ++d) s[d] -= p_ref;
 
@@ -1562,17 +1583,17 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_hydraulic_diffusion)};
 }
 
-double compute_dt(const Param& param, Variables& var,
-                  bool include_rsf_state_limit)
-
+double compute_dt(const Param& param, Variables& var)
 {
+    const bool fixed_step = param.control.fixed_dt != 0;
+    if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
+
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, include_rsf_state_limit ? 1.0 : 0.0)) {
+    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, 0.0)) {
         const double dt = var.mpi->result();
         // The op reports a NaN velocity or dt <= 0 below and returns a non-positive
-        // dt, as the serial checks fail; a fixed dt returns before them. The error
-        // frame gathers every field to rank zero, and die() stops the workers.
-        if (param.control.fixed_dt == 0 && dt <= 0) {
+        // dt. The error frame gathers every field to rank zero, and die() stops the workers.
+        if (dt <= 0) {
             var.output->write_exact_error(var);
             die(EXIT_RUNTIME_NAN);
         }
@@ -1588,17 +1609,18 @@ double compute_dt(const Param& param, Variables& var,
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
-    // constant dt
-    if (param.control.fixed_dt != 0) return param.control.fixed_dt;
 
     // dynamic dt
     double dt_maxwell = std::numeric_limits<double>::max();
     double dt_rsf = std::numeric_limits<double>::max();
     double dt_diffusion = std::numeric_limits<double>::max();
-    double dt_hydro_diffusion = std::numeric_limits<double>::max();
+    double hydro_diffusivity = 0;
+    double dt_hydro_wave = std::numeric_limits<double>::max();
+    double hydro_wave_length = std::numeric_limits<double>::max();
+    double hydro_wave_floor = std::numeric_limits<double>::max();
+    const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double minl = std::numeric_limits<double>::max();
     const bool uses_rsf_state_step_limit =
-        include_rsf_state_limit &&
         (param.mat.rheol_type & MatProps::rh_rsf) &&
         param.mat.state_var_model == 1 &&
         param.control.rsf_slip_rate_projection_option ==
@@ -1606,25 +1628,23 @@ double compute_dt(const Param& param, Variables& var,
     const double rsf_dtheta_max = uses_rsf_state_step_limit ?
         param.control.rsf_dtheta_max : 0.0;
 
-    // Define element velocity arrays
     // double_vec velocity_x_element(var.nelem, 0.0);
     // double_vec velocity_y_element(var.nelem, 0.0);
     // double_vec velocity_z_element(var.nelem, 0.0); // Used only for 3D
     // double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
     // Global max velocity for elements
-    // double global_max_vem = std::max(std::max(var.max_vbc_val, 0.0), 1E-20);
-    double global_max_vem = 0.0;  // 
+    double global_max_vem = 0.0;
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
     int nan_elem_count = 0;
 
 #ifndef ACC
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min) \
-        reduction(max: global_max_vem) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
+        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
+        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min) \
-        reduction(max: global_max_vem) reduction(+: nan_elem_count) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
+        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -1632,7 +1652,7 @@ double compute_dt(const Param& param, Variables& var,
         int n1 = (*var.connectivity)[e][1];
         int n2 = (*var.connectivity)[e][2];
 
-        // calculate maxium velocity in the element
+        // Mean of the element's nodal velocities
         ConstArrayIndirectAccessor v = var.vel->view_const((*var.connectivity)[e]);
         double weight = 1.0 / NODES_PER_ELEM; 
 
@@ -1650,20 +1670,20 @@ double compute_dt(const Param& param, Variables& var,
 //         velocity_z_element[e] = vz_element;
 // #endif
 
-        // min height of this element
+        // Magnitude of the element-mean velocity
 #ifdef THREED
         double max_vem = std::sqrt(vx_element*vx_element + vy_element*vy_element + vz_element*vz_element);
 #else
         double max_vem = std::sqrt(vx_element*vx_element + vy_element*vy_element);
 #endif
 
-        // Find global max velocity
         global_max_vem = std::max(global_max_vem, max_vem);
         // max() silently drops NaN, deflating vmax and inflating the velocity-based dt
         // limits -- count NaN here so a blow-up fails fast instead of spewing frames.
         nan_elem_count += (max_vem != max_vem);
 
-        // std::cout<< "Element: " << e << " max_vem: " << global_max_vem << std::scientific << std::setprecision(5) << std::endl;
+        // Fixed-time GVS still builds its mass from the accepted velocity scale.
+        if (fixed_step) continue;
 
         ConstArrayAccessor a = (*var.coord)[n0];
         ConstArrayAccessor b = (*var.coord)[n1];
@@ -1710,31 +1730,59 @@ double compute_dt(const Param& param, Variables& var,
             dt_diffusion = std::min(dt_diffusion,
                                     0.5 * minh * minh / var.mat->therm_diff_max);
         
-        // Compute dt_hydro_diffusion (hydraulic)
-        if (param.control.has_hydraulic_diffusion)
-            if (var.mat->hydro_diff_max > 0) {
-                dt_hydro_diffusion = std::min(dt_hydro_diffusion,
-                                            0.5 * minh * minh / var.mat->hydro_diff_max);
-            }
+        const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
+        const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e) : 0;
+        const double diffusivity = hydraulic
+            ? hydraulic_mobility(*var.mat, e) / hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
+        hydro_diffusivity = std::max(hydro_diffusivity, diffusivity);
         minl = std::min(minl, minh);
+        const double dry_density = var.mat->rho(e);
+        const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
+
+        if (hydraulic && hydraulic_strain_form(param)) {
+            double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
+            if (!drained_wave_limit) {
+                const double alpha = var.mat->alpha_biot(e);
+                modulus += alpha*alpha / inverse_biot;
+            }
+            // Use the same CFL safety factor (1/5) as global_dt_min below.
+            if (!param.control.is_quasi_static) {
+                const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e));
+                dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));
+            } else {
+                // rho_fict = K/(S*v)^2. Divide this length by S*v after
+                // reducing the global velocity, using the same GVS mass floor.
+                hydro_wave_length = std::min(hydro_wave_length,
+                    minh*std::sqrt(var.mat->bulkm(e)/modulus)/5);
+                if (param.control.use_global_velocity_scaling) {
+                    const double density_floor = dry_density*var.mat->bulkm(e) / inertial_modulus;
+                    hydro_wave_floor = std::min(hydro_wave_floor,
+                        minh*std::sqrt(density_floor/modulus)/5);
+                }
+            }
+        }
 
         // Find global min delta t to meet CFL condition
         global_dt_min = std::min(
             global_dt_min,
-            minh / std::sqrt(
-                mass_scaling_modulus(param, *var.mat, e) /
-                var.mat->rho(e)) / 5.0);
+            minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
     #pragma acc wait
 
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_diffusion, global_dt_min};
-        var.mpi->minimum(limits, std::size(limits));
-        minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
-        dt_hydro_diffusion=limits[4]; global_dt_min=limits[5];
-        global_max_vem=var.mpi->maximum(global_max_vem);
+        if (!fixed_step) {
+            double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
+                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor};
+            var.mpi->minimum(limits, std::size(limits));
+            minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
+            global_dt_min=limits[4]; dt_hydro_wave=limits[5];
+            hydro_wave_length=limits[6]; hydro_wave_floor=limits[7];
+        }
+        double maxima[] = {global_max_vem, hydro_diffusivity};
+        var.mpi->maximum(maxima, fixed_step ? 1 : 2);
+        global_max_vem=maxima[0]; hydro_diffusivity=maxima[1];
         nan_elem_count=var.mpi->sum(nan_elem_count);
     }
 #endif
@@ -1755,6 +1803,11 @@ double compute_dt(const Param& param, Variables& var,
         die(EXIT_RUNTIME_NAN);
     }
 
+    global_max_vem = std::max(global_max_vem, var.max_vbc_val);
+    var.max_global_vel_mag = global_max_vem;
+    if (fixed_step) return param.control.fixed_dt;
+    var.global_dt_min = global_dt_min;
+
     double max_vbc_val;
     if (param.control.characteristic_speed == 0) {
         max_vbc_val = var.max_vbc_val;
@@ -1766,18 +1819,24 @@ double compute_dt(const Param& param, Variables& var,
 
     double dt_advection = 0;
     double dt_elastic = 0;
-    global_max_vem = std::max(global_max_vem, var.max_vbc_val);
-    var.max_global_vel_mag = global_max_vem;
-    var.global_dt_min = global_dt_min;
 
-    // Calculate dt_advection and dt_elastic 
+    if (hydraulic_strain_form(param) && param.control.is_quasi_static) {
+        const double scale = param.control.inertial_scaling *
+            (param.control.use_global_velocity_scaling ? global_max_vem : max_vbc_val);
+        dt_hydro_wave = hydro_wave_length/scale;
+        // max(min(a),min(b)) <= min(max(a,b)): conservative also for mixed
+        // materials whose velocity ceiling is reached in different elements.
+        if (param.control.use_global_velocity_scaling)
+            dt_hydro_wave = std::max(dt_hydro_wave, hydro_wave_floor);
+    }
+
     if(param.control.use_global_velocity_scaling)
     {
         dt_advection = 0.5 * minl / global_max_vem;
         dt_elastic = (param.control.is_quasi_static) ?
         0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
         0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
-        dt_elastic = std::max(dt_elastic, global_dt_min); // Ensure dt_elastic is not smaller than global_dt_min
+        dt_elastic = std::max(dt_elastic, global_dt_min);
     }
     else
     {
@@ -1787,21 +1846,24 @@ double compute_dt(const Param& param, Variables& var,
         0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
     }
 
-    // Combine dt calculations and incorporate dt_hydro_diffusion
+    // The step is the smallest of the limits, times dt_fraction.
+    const double dt_hydro_diffusion = hydro_diffusivity > 0
+        ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_diffusion}) *
+                          dt_diffusion, dt_hydro_diffusion, dt_hydro_wave}) *
                 param.control.dt_fraction;
-    // double dt = std::min({dt_elastic, dt_maxwell, dt_advection, dt_diffusion}) * param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << " sec\n";
+                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                  << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic << "\n";
+                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                      << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
         die(EXIT_RUNTIME_NAN);
@@ -1812,116 +1874,80 @@ double compute_dt(const Param& param, Variables& var,
 
 void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
-                  double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass, elem_cache &tmp_result)
+                  double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
+                  elem_cache &tmp_result, bool rebuild_hydraulics)
 
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Mass, var, max_vbc_val)) return;
+    const MpiOp op = rebuild_hydraulics ? MpiOp::Mass : MpiOp::MassFixedHydraulics;
+    if (var.mpi && var.mpi->dispatch(op, var, max_vbc_val)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // volume_n is (node-averaged volume * NODES_PER_ELEM)
-    // volume_n.assign(volume_n.size(), 0);
-    // mass.assign(mass.size(), 0);
-    // tmass.assign(tmass.size(), 0);
-
     const double pseudo_speed = max_vbc_val * param.control.inertial_scaling; // for non-ATP using max velocity on boundary
     const double pseudo_speed_ATP = var.max_global_vel_mag * param.control.inertial_scaling; // for ATP using global max velocity
 
-    if (param.control.has_hydraulic_diffusion) {
-        // Index the per-material arrays: the MatProps accessors take an ELEMENT index.
-        // LIMITATION: compares m/s against m^2/s (wants a length, diff/minl) and covers
-        // only mattype_ref, not the domain-wide max that dt_hydro_diffusion uses.
-        const int mt = param.mat.mattype_ref;
-        const double perm_m = param.mat.hydraulic_perm[mt];               // Intrinsic permeability
-        const double mu_m = param.mat.fluid_visc[mt];                     // Fluid dynamic viscosity
-        const double alpha_b = param.mat.biot_coeff[mt];                  // Biot coefficient
-        const double phi_m = param.mat.porosity[mt];                      // Porosity
-        const double comp_fluid = 1.0 / param.mat.fluid_bulk_modulus[mt]; // Fluid compressibility
-        const double matrix_comp = 1.0 / (param.mat.bulk_modulus[mt] + 4.0*param.mat.shear_modulus[mt]/3.0);
-
-        // As reduced into mat->hydro_diff_max by update_pore_pressure(); the specific
-        // weight cancels between conductivity and storage, so it is not carried.
-        const double diff_ref = perm_m / (mu_m * (phi_m * comp_fluid + alpha_b * matrix_comp));
-
-        if (pseudo_speed < diff_ref) {
-            if (mpi_reports(var))
-                std::cerr << "Error: pseudo speed is too slow, increase mass scaling!  "
-                          << "pseudo_speed = " << pseudo_speed << " m/s, hydraulic diffusivity of "
-                          << "reference material " << mt << " = " << diff_ref << " m^2/s\n";
-            die_together(EXIT_CONFIG_VALUE);
-        }
-    }
+    const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
+    if (hydraulic) var.mat->hydro_step_limit = 0;
+    constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             ElemCacheAccessor tr = tmp_result[e];
             double rho;
 
-            if(param.control.use_global_velocity_scaling)
-            {
-                double apprent_speed = std::min(
-                    pseudo_speed_ATP,
-                    std::sqrt(
-                        mass_scaling_modulus(param, *var.mat, e) /
-                        var.mat->rho(e)));
-
-                rho = (param.control.is_quasi_static) ?
-                (*var.mat).bulkm(e) / (apprent_speed * apprent_speed) :  // pseudo density for quasi-static sim
-                (*var.mat).rho(e);  // true density for dynamic sim
-
-                if (param.control.has_hydraulic_diffusion && (param.control.is_quasi_static == false)) {
-                    // Modified density considering porosity for hydraulic diffusion
-                        rho = (*var.mat).rho(e) * (1 - (*var.mat).phi(e)) + 1000.0 * (*var.mat).phi(e);
-                    }
-            }
-            else
-            {    
-                rho = (param.control.is_quasi_static) ?
-                (*var.mat).bulkm(e) / (pseudo_speed * pseudo_speed) :  // pseudo density for quasi-static sim
-                (*var.mat).rho(e);  // true density for dynamic sim
-
-                if (param.control.has_hydraulic_diffusion && (param.control.is_quasi_static == false)) {
-                    // Modified density considering porosity for hydraulic diffusion
-                        rho = (*var.mat).rho(e) * (1 - (*var.mat).phi(e)) + 1000.0 * (*var.mat).phi(e);
-                    }
-
+            if (param.control.is_quasi_static) {
+                const double speed = param.control.use_global_velocity_scaling
+                    ? std::min(pseudo_speed_ATP,
+                               std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
+                    : pseudo_speed;
+                rho = var.mat->bulkm(e) / (speed * speed);
+            } else {
+                rho = param.control.has_hydraulic_diffusion
+                    ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
             }
 
-            double bulk_comp = 1.0/(*var.mat).bulkm(e); // lambda + 2G/3
-            if(NDIMS == 2) bulk_comp = 1.0/((*var.mat).bulkm(e) + (*var.mat).shearm(e)/3.0); // lambda + G 
-
-            double hm_coeff = (*var.mat).alpha_biot(e) + (*var.mat).phi(e) - (*var.mat).alpha_biot(e) * (*var.mat).phi(e); 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
-            double tm = (*var.mat).rho(e) * (*var.mat).cp(e) * (*var.volume)[e] / NODES_PER_ELEM;
-            double hm = (hm_coeff * bulk_comp + (*var.mat).phi(e) * (*var.mat).beta_fluid(e)) * (*var.volume)[e] / NODES_PER_ELEM;
+            const double tm = param.control.has_thermal_diffusion
+                ? var.mat->rho(e) * var.mat->cp(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
+            if (hydraulic) {
+                if (hydraulic_element(*var.mat, e)) {
+                    const double storage = hydraulic_storage(param, *var.mat, e);
+                    const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
+                    tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
+                    tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
+                                              !std::isfinite(diffusivity) || diffusivity < 0;
+                } else {
+                    tr[hydraulic_mass_slot] = 0;
+                    tr[hydraulic_check_slot] = 0;
+                }
+            }
             double ym = 9 * (*var.mat).bulkm(e) * (*var.mat).shearm(e) / (3 * (*var.mat).bulkm(e) + (*var.mat).shearm(e)) / NODES_PER_ELEM; // Young's modulus
 
             tr[0] = (*var.volume)[e];
             tr[1] = m;
-            tr[2] = param.control.has_thermal_diffusion ? tm : 0.0;
-            tr[3] = hm; // check
-            tr[4] = ym; 
+            tr[2] = tm;
+            tr[3] = ym;
         }
 
 #if !defined(ACC) && defined(USEMPI)
         #pragma omp master
 #endif
         {
-            mpi_begin_gather(var,tmp_result,5);
+            mpi_begin_gather(var,tmp_result,hydraulic ? hydraulic_check_slot : hydraulic_mass_slot);
         }
 #if !defined(ACC) && defined(USEMPI)
         #pragma omp barrier
@@ -1941,13 +1967,13 @@ void compute_mass(const Param &param, const Variables &var,
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows,hydraulic)
             for(int row=0;row<rows.count;++row) {
                 const int n=rows.ids?rows.ids[row]:row;
                 volume_n[n]=0;
                 mass[n]=0;
                 tmass[n]=0;
-                hmass[n]=0;
+                if (hydraulic) hmass[n]=0;
                 ymass[n]=0;
         
                 const int npatch = var.support.size(n);
@@ -1958,13 +1984,25 @@ void compute_mass(const Param &param, const Variables &var,
                     mass[n] += tr[1];
                     if (param.control.has_thermal_diffusion)
                         tmass[n] += tr[2];
-                    hmass[n] += tr[3];
-                    ymass[n] += tr[4];
+                    if (hydraulic) hmass[n] += tr[hydraulic_mass_slot];
+                    ymass[n] += tr[3];
                 }
             }
         }
     }
 
+    if (hydraulic) {
+        int invalid_hydraulics = 0;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(tmp_result) firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
+        for (int e = mpi_eb; e < mpi_ee; ++e)
+            invalid_hydraulics |= tmp_result[e][hydraulic_check_slot] != 0;
+        #pragma acc wait
+        if (mpi_any(var, invalid_hydraulics))
+            die_together(EXIT_RUNTIME_NAN, "Invalid current hydraulic properties.");
+    }
 }
 
 
@@ -2095,8 +2133,8 @@ void compute_pt_factors(const Param& param, const Variables& var,
         const double theta = param.control.PT_Re*param.control.PT_CFL*h/((ratio+2)*length);
         bad |= !(effective > 0 && std::isfinite(effective) && theta > 0 && std::isfinite(theta));
         effective_viscosity[e] = effective;
-        // Retain the same material/mesh checks for both options; ADR only
-        // consumes effective viscosity and supplies no legacy-factor arrays.
+        // Both options run the checks above; ADR uses only the effective
+        // viscosity, so height and stress_fraction serve the other option.
         if (!adaptive) {
             height[e] = h;
             stress_fraction[e] = theta/(1+theta);
@@ -2179,4 +2217,345 @@ void compute_pt_mass(const Variables& var, const double_vec& effective_viscosity
             mass[n][d] = sum;
         }
     }
+}
+
+
+namespace { namespace overlap {
+
+#ifdef THREED
+using Real = long double;
+#else
+using Real = double;
+#endif
+
+constexpr int N = NDIMS + 1;
+constexpr int MAX_VERTEX = 32;
+using Point = std::array<Real, NDIMS>;
+using Simplex = std::array<Point, N>;
+
+static Real dot(const Point &a, const Point &b)
+{
+    Real value = 0;
+    for (int d = 0; d < NDIMS; ++d) value += a[d]*b[d];
+    return value;
+}
+
+template<int columns>
+static bool eliminate(Real (&a)[NDIMS][columns])
+{
+    for (int d = 0; d < NDIMS; ++d) {
+        int pivot = d;
+        for (int k = d+1; k < NDIMS; ++k)
+            if (std::fabs(a[k][d]) > std::fabs(a[pivot][d])) pivot = k;
+        if (std::fabs(a[pivot][d]) < 16*std::numeric_limits<Real>::epsilon()) return false;
+        for (int k = d; k < columns; ++k) std::swap(a[pivot][k], a[d][k]);
+        const Real scale = a[d][d];
+        for (int k = d; k < columns; ++k) a[d][k] /= scale;
+        for (int j = 0; j < NDIMS; ++j)
+            if (j != d) {
+                const Real ratio = a[j][d];
+                for (int k = d; k < columns; ++k) a[j][k] -= ratio*a[d][k];
+            }
+    }
+    return true;
+}
+
+struct Shape {
+    Real coefficient[N][N] = {};
+    bool build(const Simplex &x)
+    {
+        Real a[NDIMS][2*NDIMS];
+        for (int k = 0; k < NDIMS; ++k)
+            for (int d = 0; d < NDIMS; ++d) {
+                a[k][d] = x[k+1][d]-x[0][d];
+                a[k][NDIMS+d] = k == d;
+            }
+        if (!eliminate(a)) return false;
+        for (int j = 1; j < N; ++j) {
+            for (int d = 0; d < NDIMS; ++d) {
+                const Real gradient = a[d][NDIMS+j-1];
+                coefficient[j][d+1] = gradient;
+                coefficient[j][0] -= gradient*x[0][d];
+            }
+        }
+        coefficient[0][0] = 1;
+        for (int j = 1; j < N; ++j)
+            for (int k = 0; k < N; ++k) coefficient[0][k] -= coefficient[j][k];
+        return true;
+    }
+    Real at(int j, const Point &x) const
+    {
+        Real value = coefficient[j][0];
+        for (int d = 0; d < NDIMS; ++d) value += coefficient[j][d+1]*x[d];
+        return value;
+    }
+};
+
+static Real volume(const Simplex &x)
+{
+    Point a, b;
+    for (int d = 0; d < NDIMS; ++d) { a[d]=x[1][d]-x[0][d]; b[d]=x[2][d]-x[0][d]; }
+#ifndef THREED
+    return std::fabs(a[0]*b[1]-a[1]*b[0])/2;
+#else
+    Point c;
+    for (int d = 0; d < NDIMS; ++d) c[d]=x[3][d]-x[0][d];
+    return std::fabs(a[0]*(b[1]*c[2]-b[2]*c[1])+
+                     a[1]*(b[2]*c[0]-b[0]*c[2])+
+                     a[2]*(b[0]*c[1]-b[1]*c[0]))/6;
+#endif
+}
+
+static void integrate(const Simplex &piece, const Shape &old, const Shape &current,
+                      Real scale_volume, SimplexOverlap &result)
+{
+    const Real v = volume(piece)*scale_volume;
+    if (v == 0) return;
+    Real a[N][N], b[N][N], suma[N]={}, sumb[N]={};
+    for (int k = 0; k < N; ++k)
+        for (int j = 0; j < N; ++j) {
+            a[k][j]=old.at(j,piece[k]); b[k][j]=current.at(j,piece[k]);
+            suma[j]+=a[k][j]; sumb[j]+=b[k][j];
+        }
+    result.volume += v;
+    for (int i = 0; i < N; ++i)
+        for (int j = 0; j < N; ++j) {
+            Real value = suma[j]*sumb[i];
+            for (int k = 0; k < N; ++k) value += a[k][j]*b[k][i];
+            result.product[i][j] += v*value/(N*(N+1));
+        }
+}
+
+#ifdef THREED
+// The old simplex clipped by the half-spaces of the current one, face by face.
+// Use one tolerance-offset plane for both classifying vertices and intersecting
+// edges, so the clipped faces and their cap share the same boundary.
+static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
+                           const Shape &current_shape, const Real tolerance[N],
+                           Real scale)
+{
+    struct Face { int count = 0; Point vertex[MAX_VERTEX] = {}; };
+    struct Polyhedron { int count = 0; Face face[2*N] = {}; };
+    Polyhedron poly, next;
+    const int corners[N][NDIMS] = {{1,2,3},{0,3,2},{0,1,3},{0,2,1}};
+    poly.count = N;
+    for (int f = 0; f < N; ++f) {
+        poly.face[f].count = NDIMS;
+        for (int j = 0; j < NDIMS; ++j) poly.face[f].vertex[j] = old[corners[f][j]];
+    }
+    Face cap, clipped;
+    auto append = [](Face &face, const Point &point) {
+        if (face.count == MAX_VERTEX)
+            die(EXIT_INTERNAL_ASSERT,"Simplex clip exceeds its face vertex bound.");
+        face.vertex[face.count++] = point;
+    };
+    auto add_to_cap = [&](const Point &point) {
+        auto end = cap.vertex+cap.count;
+        if (std::find(cap.vertex,end,point) == end) append(cap,point);
+    };
+    for (int plane = 0; plane < N; ++plane) {
+        next.count = 0;
+        cap.count = 0;
+        bool inside = false, outside = false;
+        for (int f = 0; f < poly.count; ++f) {
+            const Face &face = poly.face[f];
+            Real value[MAX_VERTEX];
+            for (int j = 0; j < face.count; ++j) {
+                const Real distance = current_shape.at(plane,face.vertex[j]);
+                value[j] = distance+tolerance[plane];
+                inside |= distance > tolerance[plane];
+                outside |= value[j] < 0;
+            }
+            clipped.count = 0;
+            for (int j = 0; j < face.count; ++j) {
+                const int k = (j+1)%face.count;
+                const bool keep_j = value[j] >= 0;
+                if (keep_j) append(clipped,face.vertex[j]);
+                if (keep_j == (value[k] >= 0)) continue;
+                const int kept = keep_j ? j : k;
+                const int removed = keep_j ? k : j;
+                if (value[kept] == 0) {
+                    add_to_cap(face.vertex[kept]);
+                    continue;
+                }
+                const Real t = value[kept]/(value[kept]-value[removed]);
+                Point crossing;
+                // Both faces sharing this edge interpolate from the kept end.
+                for (int d = 0; d < NDIMS; ++d)
+                    crossing[d] = face.vertex[kept][d]+t*(face.vertex[removed][d]-face.vertex[kept][d]);
+                append(clipped,crossing);
+                add_to_cap(crossing);
+            }
+            if (clipped.count >= NDIMS) next.face[next.count++] = clipped;
+        }
+        if (!outside) continue;
+        if (!inside) return {};
+        if (cap.count >= NDIMS) {
+            Point center{}, normal, u{}, v;
+            for (int k = 0; k < cap.count; ++k)
+                for (int d = 0; d < NDIMS; ++d) center[d] += cap.vertex[k][d]/cap.count;
+            for (int d = 0; d < NDIMS; ++d) normal[d] = current_shape.coefficient[plane][d+1];
+            const Real norm = std::sqrt(dot(normal,normal));
+            for (int d = 0; d < NDIMS; ++d) normal[d] /= norm;
+            int axis = 0;
+            for (int d = 1; d < NDIMS; ++d)
+                if (std::fabs(normal[d]) < std::fabs(normal[axis])) axis = d;
+            u[(axis+1)%NDIMS] = normal[(axis+2)%NDIMS];
+            u[(axis+2)%NDIMS] = -normal[(axis+1)%NDIMS];
+            const Real length = std::sqrt(dot(u,u));
+            for (int d = 0; d < NDIMS; ++d) u[d] /= length;
+            for (int d = 0; d < NDIMS; ++d)
+                v[d] = normal[(d+1)%NDIMS]*u[(d+2)%NDIMS]-normal[(d+2)%NDIMS]*u[(d+1)%NDIMS];
+            std::pair<Real, Point> ordered[MAX_VERTEX];
+            for (int k = 0; k < cap.count; ++k) {
+                const Point &point = cap.vertex[k];
+                Point delta;
+                for (int d = 0; d < NDIMS; ++d) delta[d] = point[d]-center[d];
+                ordered[k] = {std::atan2(dot(v,delta),dot(u,delta)), point};
+            }
+            std::sort(ordered,ordered+cap.count,
+                      [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (int k = 0; k < cap.count; ++k) cap.vertex[k] = ordered[k].second;
+            if (next.count == 2*N)
+                die(EXIT_INTERNAL_ASSERT,"Simplex clip exceeds its face bound.");
+            next.face[next.count++] = cap;
+        }
+        poly = next;
+        if (!poly.count) return {};
+    }
+    Point center{};
+    int count = 0;
+    for (int f = 0; f < poly.count; ++f)
+        for (int j = 0; j < poly.face[f].count; ++j) {
+            ++count;
+            for (int d = 0; d < NDIMS; ++d) center[d] += poly.face[f].vertex[j][d];
+        }
+    if (!count) return {};
+    for (int d = 0; d < NDIMS; ++d) center[d] /= count;
+    SimplexOverlap result;
+    const Real scale_volume = scale*scale*scale;
+    for (int f = 0; f < poly.count; ++f) {
+        const Face &face = poly.face[f];
+        Point midpoint{};
+        for (int j = 0; j < face.count; ++j)
+            for (int d = 0; d < NDIMS; ++d) midpoint[d] += face.vertex[j][d]/face.count;
+        for (int j = 0; j < face.count; ++j) {
+            const Simplex piece = {center,midpoint,face.vertex[j],face.vertex[(j+1)%face.count]};
+            integrate(piece,old_shape,current_shape,scale_volume,result);
+        }
+    }
+    return result;
+}
+#endif
+
+static SimplexOverlap intersect(const Simplex &source, const Simplex &target)
+{
+    SimplexOverlap result;
+    Real scale = 0;
+#ifdef THREED
+    Real span[NDIMS];
+#endif
+    for (int d = 0; d < NDIMS; ++d) {
+        Real alo=source[0][d], ahi=alo, blo=target[0][d], bhi=blo;
+        for (int j = 1; j < N; ++j) {
+            alo=std::min(alo,source[j][d]); ahi=std::max(ahi,source[j][d]);
+            blo=std::min(blo,target[j][d]); bhi=std::max(bhi,target[j][d]);
+        }
+        if (bhi <= alo || ahi <= blo) return result;
+        scale=std::max(scale,ahi-alo);
+#ifdef THREED
+        span[d]=std::max(ahi-alo,bhi-blo);
+#endif
+    }
+    Simplex old, current;
+    for (int j = 0; j < N; ++j)
+        for (int d = 0; d < NDIMS; ++d) {
+            old[j][d]=(source[j][d]-source[0][d])/scale;
+            current[j][d]=(target[j][d]-source[0][d])/scale;
+        }
+    Shape old_shape, current_shape;
+    if (!old_shape.build(old) || !current_shape.build(current))
+        die(EXIT_MESH_QUALITY, "Degenerate simplex in conservative remapping.");
+#ifdef THREED
+    // The inputs are doubles. Scale the coordinate tolerance by the
+    // local extent of the simplex pair in each direction.
+    constexpr Real eps = 128*std::numeric_limits<double>::epsilon();
+    Real margin[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) margin[d] = eps*(span[d]/scale);
+    Real tolerance[N];
+    for (int p = 0; p < N; ++p) {
+        tolerance[p] = eps;
+        for (int d = 0; d < NDIMS; ++d)
+            tolerance[p] += margin[d]*std::fabs(current_shape.coefficient[p][d+1]);
+    }
+    return clip(old,old_shape,current_shape,tolerance,scale);
+#else
+    Point normal[2*N]; Real constant[2*N];
+    for (int p = 0; p < 2*N; ++p) {
+        const Shape &shape = p < N ? old_shape : current_shape;
+        Real norm2=0;
+        for (int d = 0; d < NDIMS; ++d) {
+            normal[p][d]=shape.coefficient[p%N][d+1]; norm2+=normal[p][d]*normal[p][d];
+        }
+        const Real norm=std::sqrt(norm2);
+        for (int d = 0; d < NDIMS; ++d) normal[p][d]/=norm;
+        constant[p]=shape.coefficient[p%N][0]/norm;
+    }
+    constexpr Real eps=128*std::numeric_limits<Real>::epsilon();
+    Point vertices[MAX_VERTEX]; int count=0;
+    auto candidate = [&](const int *planes) {
+        Real a[NDIMS][NDIMS+1]; Point x;
+        for (int k = 0; k < NDIMS; ++k) {
+            for (int d = 0; d < NDIMS; ++d) a[k][d]=normal[planes[k]][d];
+            a[k][NDIMS]=-constant[planes[k]];
+        }
+        if (!eliminate(a)) return;
+        for (int d = 0; d < NDIMS; ++d) x[d] = a[d][NDIMS];
+        for (int p = 0; p < 2*N; ++p) if (constant[p]+dot(normal[p],x) < -eps) return;
+        for (int k = 0; k < count; ++k) {
+            Real distance2=0;
+            for (int d = 0; d < NDIMS; ++d) distance2+=(x[d]-vertices[k][d])*(x[d]-vertices[k][d]);
+            if (distance2 < 64*eps*eps) return;
+        }
+        if (count == MAX_VERTEX)
+            die(EXIT_INTERNAL_ASSERT, "Simplex intersection exceeds its vertex bound.");
+        vertices[count++]=x;
+    };
+    for (int i = 0; i < 2*N; ++i)
+        for (int j = i+1; j < 2*N; ++j) {
+            const int planes[NDIMS]={i,j}; candidate(planes);
+        }
+    if (count < N) return result;
+    Point center{};
+    for (int k = 0; k < count; ++k)
+        for (int d = 0; d < NDIMS; ++d) center[d]+=vertices[k][d]/count;
+    Real scale_volume=1;
+    for (int d = 0; d < NDIMS; ++d) scale_volume*=scale;
+    int order[MAX_VERTEX];
+    Real angle[MAX_VERTEX];
+    for (int k = 0; k < count; ++k) {
+        order[k] = k;
+        angle[k] = std::atan2(vertices[k][1]-center[1],vertices[k][0]-center[0]);
+    }
+    std::sort(order,order+count,[&](int a,int b) { return angle[a] < angle[b]; });
+    for (int k = 0; k < count; ++k) {
+        const Simplex piece={center,vertices[order[k]],vertices[order[(k+1)%count]]};
+        integrate(piece,old_shape,current_shape,scale_volume,result);
+    }
+    return result;
+#endif
+}
+
+} } // namespace overlap
+
+SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
+                               ConstArrayIndirectAccessor new_coordinate)
+{
+    overlap::Simplex old, current;
+    for (int j = 0; j < NODES_PER_ELEM; ++j)
+        for (int d = 0; d < NDIMS; ++d) {
+            old[j][d] = old_coordinate[j][d];
+            current[j][d] = new_coordinate[j][d];
+        }
+    return overlap::intersect(old, current);
 }

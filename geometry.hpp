@@ -7,9 +7,22 @@ double dist2(T a, T b);
 double compute_volume(ConstArrayIndirectAccessor coord);
 #pragma acc routine seq
 double compute_area_facet(ConstArrayIndirectAccessor coord);
+#pragma acc routine seq
+double compute_facet_measure(ConstArrayIndirectAccessor coord);
 void compute_volume(const array_t &coord, const conn_t &connectivity,
                     double_vec &volume);
-void compute_volume(const Variables &var, double_vec &volume);
+void update_element_volumes(Variables &var);
+// The point of element e with barycentric coordinates w (NODES_PER_ELEM).
+void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS]);
+
+// Integral of old shape j times new shape i over their simplex intersection.
+// Host-only geometry; includes partial overlap without normalizing lost volume.
+struct SimplexOverlap {
+    double volume = 0;
+    double product[NODES_PER_ELEM][NODES_PER_ELEM] = {};
+};
+SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
+                               ConstArrayIndirectAccessor new_coordinate);
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt,
                     double_vec &etmp);
@@ -18,7 +31,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
                      double_vec &edvoldt);
 
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
-                double_vec &etmp, double_vec* stressyy = nullptr);
+                double_vec &etmp, double_vec *stressyy = nullptr, bool porous_only = false);
 
 // Surface-relative reference pressure for SPR remeshing: ref_pressure is evaluated
 // at the effective depth below the CURRENT surface instead of the fixed datum z = 0,
@@ -97,26 +110,19 @@ void spr_elem_to_node(const Param& param, const Variables& var,
                       const tensor_t& stress, const double_vec* stressyy,
                       tensor_t* stress_n, double_vec* stressyy_n);
 
-void spr_node_to_elem(const Param& param, const Variables& var,
-                      const SurfaceTopo& topo, RemeshScratch& rs,
-                      tensor_t* stress_n, const double_vec* stressyy_n,
-                      tensor_t* stress, double_vec* stressyy);
-
 void restore_stress_from_ref(const Param& param, const Variables& var,
                              const SurfaceTopo& topo, const RemeshScratch& rs,
-                             tensor_t* stress, double_vec* stressyy);
+                             tensor_t* stress, double_vec* stressyy, bool averaged = false);
 
 double_vec dt_controls(const Param& param);
 
-double compute_dt(const Param& param, Variables& var,
-                  bool include_rsf_state_limit = true);
+double compute_dt(const Param& param, Variables& var);
 
 
 void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
                   double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
-
-                  elem_cache &tmp_result);
+                  elem_cache &tmp_result, bool rebuild_hydraulics = true);
 
 
 #pragma acc routine seq
@@ -128,7 +134,8 @@ double worst_elem_quality(const array_t &coord, const conn_t &connectivity,
 
 // Local dual-time factors on the fixed mechanical reference mesh.
 // Caller-owned element scratch arrays are reused for the lifetime of a solve.
-// ADR only writes effective_viscosity; the three legacy-factor arrays may be empty.
+// With PT_option=1 (ADR) only effective_viscosity is written; stress_fraction,
+// mobility and height may then be empty.
 void compute_pt_factors(const Param& param, const Variables& var,
                         double_vec& stress_fraction, double_vec& mobility,
                         double_vec& height, double_vec& effective_viscosity);
