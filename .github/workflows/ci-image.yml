@@ -8,8 +8,8 @@ name: CI image
 # workflow calls this one first and runs its jobs in the `image` output; the
 # caller's job needs `packages: write` for a build.
 #
-# Only push, schedule and same-repository pull_request runs push the image. A
-# fork's pull request whose tag is missing stops in resolve.
+# Only push, schedule, workflow_dispatch and same-repository pull_request runs
+# push the image. A fork's pull request whose tag is missing stops in resolve.
 
 permissions:
   contents: read
@@ -48,7 +48,8 @@ on:
       - 'docker/Dockerfile.ci'
       - '.github/workflows/ci-image.yml'
 
-  # Builds a pull request's own tag before any job uses it.
+  # Builds a pull request's own tag; the callers' runs of the same pull
+  # request start at the same time and build it too if it is still missing.
   pull_request:
     branches: [ "master" ]
     paths:
@@ -86,8 +87,9 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
           # In a called workflow these name the caller's event. A fork's pull
-          # request runs with a read-only token.
-          CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          # request runs with a read-only token; a manual run needs write access
+          # to the repository.
+          CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
           # github.workflow names the caller in a called workflow: a caller's
           # own schedule must not rebuild an existing tag.
           REBUILD: ${{ github.event_name == 'schedule' && github.workflow == 'CI image' }}
