@@ -288,6 +288,14 @@ struct ElementPressure {
     double increment, equivalent_increment, equivalent;
 };
 
+// element_pressure() with partial saturation, with the same signs: Se
+// weights each nodal pressure. Defined out of line, so that the saturated
+// element_pressure() stays small enough to inline.
+#pragma acc routine seq
+ElementPressure partial_element_pressure(const Variables &var, int e, const double_vec &p,
+                                         const double_vec &dp, bool increment, bool equivalent,
+                                         bool residual);
+
 // The hydraulic residual and constitutive increment use opposite signs.
 // Keep each subtraction order, including the saturated raw-pressure path.
 #pragma acc routine seq
@@ -296,11 +304,10 @@ inline ElementPressure element_pressure(const Variables &var, int e,
                                         const double_vec &p, const double_vec &dp,
                                         bool increment, bool equivalent)
 {
+    if (var.mat->has_partial_saturation)
+        return partial_element_pressure(var, e, p, dp, increment, equivalent, residual);
     ConstConnAccessor conn = (*var.connectivity)[e];
-    const int_vec &markers = (*var.elemmarkers)[e];
-    const bool partial = increment && var.mat->has_partial_saturation;
     ElementPressure value = {0, 0, 0};
-    bool saturated = true;
     #pragma acc loop seq
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         const int n = conn[j];
@@ -308,17 +315,9 @@ inline ElementPressure element_pressure(const Variables &var, int e,
             if constexpr (residual) value.increment -= dp[n] / NODES_PER_ELEM;
             else value.increment += dp[n] / double(NODES_PER_ELEM);
         }
-        if (!partial && !equivalent) continue;
-        const double se = var.mat->has_partial_saturation ? element_effective_saturation(*var.mat, markers, p[n]) : 1;
-        if (equivalent) value.equivalent += se * p[n] / NODES_PER_ELEM;
-        if (!partial) continue;
-        const double old = p[n] + dp[n];
-        const double se_old = element_effective_saturation(*var.mat, markers, old);
-        if (se != 1 || se_old != 1) saturated = false;
-        if constexpr (residual) value.equivalent_increment += (se * p[n] - se_old * old) / NODES_PER_ELEM;
-        else value.equivalent_increment += (se_old * old - se * p[n]) / double(NODES_PER_ELEM);
+        if (equivalent) value.equivalent += p[n] / NODES_PER_ELEM;
     }
-    if (saturated) value.equivalent_increment = value.increment;
+    value.equivalent_increment = value.increment;
     return value;
 }
 

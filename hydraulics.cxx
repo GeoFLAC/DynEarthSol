@@ -242,6 +242,35 @@ struct PorePatch
 
 } // namespace
 
+ElementPressure partial_element_pressure(const Variables &var, int e, const double_vec &p,
+                                         const double_vec &dp, bool increment, bool equivalent,
+                                         bool residual)
+{
+    ConstConnAccessor conn = (*var.connectivity)[e];
+    const int_vec &markers = (*var.elemmarkers)[e];
+    ElementPressure value = {0, 0, 0};
+    bool saturated = true;
+    #pragma acc loop seq
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = conn[j];
+        if (increment) {
+            if (residual) value.increment -= dp[n] / NODES_PER_ELEM;
+            else value.increment += dp[n] / double(NODES_PER_ELEM);
+        }
+        if (!increment && !equivalent) continue;
+        const double se = element_effective_saturation(*var.mat, markers, p[n]);
+        if (equivalent) value.equivalent += se * p[n] / NODES_PER_ELEM;
+        if (!increment) continue;
+        const double old = p[n] + dp[n];
+        const double se_old = element_effective_saturation(*var.mat, markers, old);
+        if (se != 1 || se_old != 1) saturated = false;
+        if (residual) value.equivalent_increment += (se * p[n] - se_old * old) / NODES_PER_ELEM;
+        else value.equivalent_increment += (se_old * old - se * p[n]) / double(NODES_PER_ELEM);
+    }
+    if (saturated) value.equivalent_increment = value.increment;
+    return value;
+}
+
 void allocate_hydraulic_state(Variables &var)
 {
     var.hmass = new double_vec(var.nnode);
