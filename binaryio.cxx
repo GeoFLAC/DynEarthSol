@@ -158,6 +158,7 @@ void HDF5Output::write_header()
 {
     write_attribute(NDIMS, "ndims", file_id);
     write_attribute(FILE_REVISION, "revision", file_id);
+    write_attribute(RESTART_REVISION, "restart_revision", file_id);
 
     hid_t gid = create_group_with_order("/VTKHDF");
 
@@ -737,20 +738,22 @@ HDF5Input::HDF5Input(const char *filename)
     read_header();
 }
 
+// The integer attribute NAME of the file.
+static int read_int_attribute(hid_t file_id, const char *name)
+{
+    hid_t attr = H5Aopen(file_id, name, H5P_DEFAULT);
+    int value = -1;   // stays so when the attribute is not an integer
+    H5Aread(attr, H5T_NATIVE_INT, &value);
+    H5Aclose(attr);
+    return value;
+}
+
 void HDF5Input::read_header()
 {
     if (H5Aexists(file_id, "ndims") <= 0) {
         die(EXIT_IO_RESTART, "missing attribute ndims in HDF5 file");
     }
-
-    hid_t attr = H5Aopen(file_id, "ndims", H5P_DEFAULT);
-    hid_t atype = H5Aget_type(attr);
-
-    int ndims = -1;
-    H5Aread(attr, atype, &ndims);
-    H5Tclose(atype);
-    H5Aclose(attr);
-
+    const int ndims = read_int_attribute(file_id, "ndims");
     if (ndims != NDIMS) {
         die_error(EXIT_IO_RESTART, "mismatching ndims in HDF5 file\n", "  Expect: ", NDIMS,
                   "  Got: ", ndims);
@@ -759,18 +762,14 @@ void HDF5Input::read_header()
     if (H5Aexists(file_id, "revision") <= 0) {
         die(EXIT_IO_RESTART, "missing attribute revision in HDF5 file");
     }
-
-    attr = H5Aopen(file_id, "revision", H5P_DEFAULT);
-    atype = H5Aget_type(attr);
-
-    int revision = -1;
-    H5Aread(attr, atype, &revision);
-    H5Tclose(atype);
-    H5Aclose(attr);
-
-    if (revision != FILE_REVISION) {
+    const int revision = read_int_attribute(file_id, "revision");
+    // A file without the attribute is of a build before RESTART_REVISION: 0.
+    const int restart_revision = H5Aexists(file_id, "restart_revision") > 0 ?
+        read_int_attribute(file_id, "restart_revision") : 0;
+    if (revision != FILE_REVISION || restart_revision != RESTART_REVISION) {
         die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file\n", "  Expect: ",
-                  FILE_REVISION, "  Got: ", revision);
+                  FILE_REVISION, ".", RESTART_REVISION, "  Got: ", revision, ".", restart_revision,
+                  "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
     }
 }
 

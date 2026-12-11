@@ -54,6 +54,12 @@ reductions also go through pinned host buffers; scalars go from stack variables.
 No MPI data buffer is managed memory: a CUDA-aware transport (UCX) corrupted
 managed buffers on two GPUs.
 
+For prescribed fault slip, rank zero gathers the current geometry, builds the
+eigenstrain band on the whole mesh, and sends the band rows to each rank that
+holds them. Compact CPU and GPU ranks apply the ramp increment in the
+constitutive update. The stress and physical-step PT commands carry the
+fraction for that step. Each rank releases its band rows when the source ends.
+
 Compact timestep fields use managed allocation and are prefetched after
 distribution. Initialization, MMG, double-precision nearest-neighbor remapping,
 global marker/surface management and output run on the root CPU. Conditional
@@ -69,10 +75,11 @@ containing an older SDK can make a newer compiler link the old OpenACC runtime.
 
 The validation drivers retain full-field and checkpoint comparisons at `1e-8`,
 integer/topology equality and GPU identities, and require each rank's GPU to run
-the force update in its OpenACC launch log. Short 2D/3D
-fixed, MMG, hydraulic and averaged-output cases exercise GPU MPI. Non-averaged MMG
-checkpoints also exercise each run's own restart. The parent resets averaging
-windows at restart, so averaged-output trajectory restart is outside this matrix.
+the force update in its OpenACC launch log. Short 2D/3D fixed, MMG, hydraulic,
+averaged-output and prescribed-slip cases exercise GPU MPI. Non-averaged MMG
+checkpoints, including active slip ramps, exercise each run's own restart. The
+parent resets averaging windows at restart, so averaged-output trajectory restart
+is outside this matrix.
 See the test README for commands and retained reports. Longer CPU/GPU comparisons
 must be assessed separately: host compilers can generate different Triangle
 meshes, and adaptive trajectories can diverge. Once meshes differ, compare
@@ -173,8 +180,8 @@ authoritative values. Residual norms use a global sum, whose rounding can vary
 with process count.
 
 Rank zero drives initialization/isostasy, scheduling, phase changes, marker
-creation/correction, MMG/interpolation, surface management and
-output. Workers wait during this work. Thus **not every operation is parallel**.
+creation/correction, prescribed-slip band selection, MMG/interpolation,
+surface management and output. Workers wait during this work.
 Rank zero runs this work with its OpenMP threads, so models with phase
 changes or frequent remeshing usually run faster with fewer ranks per node and
 several threads each than with one single-threaded rank per core.
@@ -262,8 +269,8 @@ volumes, `boundary()` for the surface strip, `surface_coordinates()` for its
 coordinates, `phase_inputs()` for what the phase-change rules read), runs the
 function on `*master` under `if (rank == 0)`, and then sends the result back
 with `distribute(false)`, `distribute(true)` when the mesh changed (this also
-repartitions), `scatter_surface()`, or `scatter_elemmarkers()` when only
-material counts changed. OpenACC offload is off during these operations.
+repartitions), `scatter_rows()` for selected fields, or `scatter_elemmarkers()`
+when only material counts changed. OpenACC offload is off during these operations.
 
 **5. The version rule.** After every operation, `execute()` advances `version`
 unless the operation is on the list at its end (`Collect`, `Geometry`,

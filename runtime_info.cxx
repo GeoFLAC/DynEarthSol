@@ -75,10 +75,10 @@ __attribute__((used)) const char snapshot_sentinel[] =
 #ifdef ACC
     " gpu_cc=cc" DES_GPU_CC
 #endif
-    // The frame format output.cxx writes; layout = FILE_REVISION.
+    // The frame format output.cxx writes; layout = FILE_REVISION.RESTART_REVISION.
     "\nbuild.snapshot.output     :"
     " container=vtkhdf"
-    " layout=" DES_STR(FILE_REVISION)
+    " layout=" DES_STR(FILE_REVISION) "." DES_STR(RESTART_REVISION)
     // version@rev: a patched submodule still reports its release's version.
     "\nbuild.snapshot.submodules :"
 #ifdef ACC
