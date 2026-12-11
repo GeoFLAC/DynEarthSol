@@ -19,6 +19,13 @@ the MMG remesher reads:
                        in such a checkpoint;
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
+A checkpoint without max_surf_vel gets it as zero.
+The frame, and a marker file copied with it, get the restart revision that DES checks
+(the restart_revision attribute). A checkpoint frame or marker file of a restart revision
+other than 0 (no attribute) or RESTART_REVISION, as a later build writes, is refused.
+The frame keeps its volume_old: where that is of a build before restart revision 1, the
+first step after the restart gives the elements at the top no volume change, as that
+build gave them in every step.
 A pair whose frame does not hold its step and mesh sizes (steps, nnode, nelem,
 nseg), as from a build that did not write them into the frames, gets them from
 the frame's row in MODEL.info: DES takes them from the frame.
@@ -41,6 +48,7 @@ import numpy as np
 HEADERLEN = 4096    # the ASCII header of a des-binary file
 PAIR_REVISION = 4   # the layout of a .save/.chkpt pair, in both formats
 REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
+RESTART_REVISION = 1    # RESTART_REVISION in binaryio.hpp: the data that a restart reads
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 
@@ -202,6 +210,32 @@ def add_plastic_strain_increment(path):
     return ', added %s' % ' and '.join(added) if added else ''
 
 
+def add_surface_speed(path):
+    '''Add the top's largest surface-process speed, which compute_dt reads, to a frame that
+    lacks it, as zero: the value with which the build that wrote the frame restarted. Returns
+    a note.'''
+    with h5py.File(path, 'r+') as f:
+        if 'max_surf_vel' in f:
+            return ''
+        f.create_dataset('max_surf_vel', data=np.zeros_like(f['dt'][()]))
+    return ', added max_surf_vel'
+
+
+def set_restart_revision(path):
+    '''Mark the file at PATH as one that a restart of RESTART_REVISION reads.'''
+    with h5py.File(path, 'r+') as f:
+        f.attrs['restart_revision'] = np.int32(RESTART_REVISION)     # int32, as DES writes it
+
+
+def check_restart_revision(path, stream):
+    '''Stop unless the file at PATH, open as STREAM, is of a restart revision this tool
+    converts: 0, of a build before the attribute, or RESTART_REVISION.'''
+    revision = int(stream.attrs.get('restart_revision', 0))
+    if revision not in (0, RESTART_REVISION):
+        die('%s has restart revision %d; this tool converts a frame of restart revision 0 or %d'
+            % (path, revision, RESTART_REVISION))
+
+
 def add_frame_sizes(path, source, model, frame):
     """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
     PATH, converted from SOURCE, if it holds none of them; say which."""
@@ -258,6 +292,7 @@ def main():
         with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
             if 'segment' not in save:
                 die('%s.vtkhdf is not a checkpoint frame' % src['save'])
+            check_restart_revision(src['save'] + '.vtkhdf', save)
             has_markers = 'markerset.nmarkers' in save
             frame_id = save['frame id'][0] if 'frame id' in save else None
         # DES reads the frame's markers, else its marker file, so the marker file must be the
@@ -274,6 +309,7 @@ def main():
                 if 'frame id' not in marker or marker['frame id'][0] != frame_id:
                     die('%s.vtkhdf is not the marker file of %s.vtkhdf: their frame ids '
                         'differ' % (src['marker'], src['save']))
+                check_restart_revision(src['marker'] + '.vtkhdf', marker)
     elif os.path.isfile(src['chkpt'] + '.vtkhdf'):
         kind = '.vtkhdf pair'
         if save_revision != PAIR_REVISION:
@@ -320,6 +356,7 @@ def main():
         if kind == 'checkpoint frame' and not has_markers:
             created.append(dst['marker'])
             shutil.copyfile(src['marker'] + '.vtkhdf', dst['marker'])
+            set_restart_revision(dst['marker'])
         os.replace(tmp, dst['save'])
     except BaseException:
         for path in created:
@@ -350,8 +387,7 @@ def build_frame(kind, src, out, model, frame):
         # The save file keeps its VTKHDF layout; the checkpoint's records join it at the root.
         shutil.copyfile(src['save'] + '.vtkhdf', out)
         with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt, h5py.File(out, 'r+') as save:
-            # int32: HDF5Input reads the attribute into an int with the file's type.
-            save.attrs['revision'] = np.int32(REVISION)
+            save.attrs['revision'] = np.int32(REVISION)     # int32, as DES writes it
             for name in chkpt:
                 if isinstance(chkpt[name], h5py.Dataset) and name not in save:
                     save.create_dataset(name, data=chkpt[name][()])
@@ -373,7 +409,9 @@ def build_frame(kind, src, out, model, frame):
     is_pair = kind != 'checkpoint frame'
     sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
              if is_pair else '')
-    return add_element_sizes(out) + sizes
+    note = add_element_sizes(out) + sizes + add_surface_speed(out)
+    set_restart_revision(out)
+    return note
 
 
 if __name__ == '__main__':

@@ -498,7 +498,6 @@ const char* op_name(MpiOp op) {
         OP_NAME(PhysicalPT);
         OP_NAME(InitialPT);
         OP_NAME(Surface);
-        OP_NAME(SurfaceIdle);
         OP_NAME(SurfaceTopography);
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
@@ -956,16 +955,19 @@ struct MpiSimulation::Impl {
         return fields;
     }
 
-    // Apply the surface correction and share the corrected element fields.
+    // Correct each rank's surface elements for their growth by the surface move, restore their
+    // volumes and share the corrected element fields: the ghost rows get the restored volume
+    // of their owners. The caller saves the top volumes before the move.
     void correct_surface() {
         Variables& var = local;
         correct_surface_element(param, var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                 *var.plstrain);
+        restore_top_volumes(var, *var.volume);
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
-            {var.stress->data(), NSTR}, {var.strain->data(), NSTR}, {var.strain_rate->data(), NSTR},
-            {porosity, porosity ? 1 : 0}});
+            {var.stress->data(), NSTR}, {var.stressyy->data(), 1}, {var.strain->data(), NSTR},
+            {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0}});
     }
 
     void boundary() {
@@ -1247,17 +1249,8 @@ struct MpiSimulation::Impl {
                 master->PT_force_residual_valid = var.PT_force_residual_valid;
             }
             break;
-        case MpiOp::SurfaceIdle:
-            // Even without erosion, surface_processes() corrects stress for the
-            // volume change since the preceding coordinate update.
-            correct_surface();
-            var.surfinfo.max_surf_vel = 0;
-            break;
         case MpiOp::SurfaceTopography:
-            if (param.control.has_hydraulic_diffusion)
-                save_surface_element_volumes(var, *var.volume);
-            else if (var.porosity)
-                save_surface_element_volumes(var, *var.etmp);
+            save_surface_element_volumes(var, *var.volume_old);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
@@ -1663,8 +1656,9 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
         if (idle) {
             std::fill(impl.master->surfinfo.dh->begin(), impl.master->surfinfo.dh->end(), 0.0);
             impl.master->surfinfo.max_surf_vel = 0;
-            if (impl.param.control.has_hydraulic_diffusion) return true;
-            op = MpiOp::SurfaceIdle;
+            // No top node moves and no marker update runs: surface_processes() would change
+            // nothing on the ranks, and the next command gives them the zero surface speed.
+            return true;
         }
         else if (impl.param.control.surface_process_option == 1) {
             op = MpiOp::SurfaceTopography;
