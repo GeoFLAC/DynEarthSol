@@ -23,6 +23,8 @@ on:
       - '.github/workflows/omp-gcc-matrix.yml'
       - '.github/workflows/scripts/install-debian-deps.sh'
       - '.github/workflows/scripts/acc-syntax-check.sh'
+      - '.github/workflows/ci-image.yml'
+      - 'docker/Dockerfile.ci'
   workflow_dispatch:
 
 concurrency:
