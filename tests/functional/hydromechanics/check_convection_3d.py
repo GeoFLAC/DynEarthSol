@@ -48,7 +48,7 @@ def study(exe,out,spacing,ratio,steps,dt,seed,threads,fluid_bulk=1000.):
     cfg=cc.config(spacing,ra/critical_rayleigh(1,1),seed,steps,dt,40)
     cfg['mesh']['meshing_elem_shape']='1'
     cfg['mat']['fluid_bulk_modulus']=repr([fluid_bulk])
-    cfg['ic']['temp_anomaly_ycenter']='0.25'
+    cfg['ic']['temperature_anomaly_ycenter']='0.25'
     cfg['sim'].update(has_marker_output='false')
     run_des(exe,out,'box',cfg,timeout=14400,threads=threads)
     measured,nodes,elements=series(out)

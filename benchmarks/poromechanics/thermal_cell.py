@@ -35,7 +35,7 @@ def configuration(method, boundary, dt):
     cfg = water.configuration(.5, dt, END, method, 1e5, inflow=0.)
     cfg['sim'].update(max_steps=str(round(END/dt)), max_time_in_yr='1e9')
     cfg['control'].update(fixed_dt=repr(dt), has_thermal_pressurization='true',
-                          has_thermal_diffusion='true', has_fluid_thermal_advection='true')
+                          has_thermal_diffusion='true', has_darcy_heat_advection='true')
     if boundary == 'drained':
         # A material cell with every vertex drained: no unresolved pressure
         # boundary layer is used as an approximation to the uniform reference.
@@ -47,7 +47,7 @@ def configuration(method, boundary, dt):
             cfg['bc'][f'vbc_{side}'] = '1' if side.endswith('0') else '0'
     cfg['bc'].update(stress_bc_z1='0',
                      surface_temperature=repr(T0), mantle_temperature=repr(T0))
-    cfg['ic'].update(temperature_option='4', temp_background=repr(T0), temp_anomaly_amplitude='0')
+    cfg['ic'].update(temperature_option='4', temperature_background=repr(T0), temperature_anomaly_amplitude='0')
     cfg['ic']['porosity_by_mattype'] = f'[{PHI}]'
     cfg['mat'].update(bulk_modulus=f'[{K}]', shear_modulus=f'[{G}]', biot_coeff=f'[{ALPHA}]',
                       fluid_bulk_modulus=f'[{KF}]', bulk_modulus_s=f'[{KS}]',

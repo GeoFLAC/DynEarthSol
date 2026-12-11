@@ -390,9 +390,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(density, "bulk density");
     }
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
-    if (var.shear_heat) {
-        bin.write_cell_array(*var.shear_heat, "shear heating");
-        bin.write_cell_array(*var.pending_heat, "pending shear heat");
+    if (var.shear_heating_rate) {
+        bin.write_cell_array(*var.shear_heating_rate, "shear heating");
+        bin.write_cell_array(*var.pending_shear_heat, "pending shear heat");
     }
 
     bin.write_cell_array(*var.plstrain, "plastic strain");
@@ -717,7 +717,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
-    if (var.pending_heat)
+    if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
     if (hydraulic_strain_form(param_))
         bin.write_scalar(1, "physical hydraulic step");

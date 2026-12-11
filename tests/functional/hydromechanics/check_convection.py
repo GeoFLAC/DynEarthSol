@@ -42,12 +42,12 @@ def config(h, ratio, seed, steps, dt, outputs):
                        largest_size=str(h), smallest_size=str(h))
     cfg['control'].update(has_PT='false', is_quasi_static='true', inertial_scaling='1e6',
         use_global_velocity_scaling='false', has_moving_mesh='false', gravity=str(G), damping_option='0',
-        fixed_dt=repr(dt), has_thermal_diffusion='true', has_fluid_thermal_advection='true',
-        has_fluid_thermal_buoyancy='true',
+        fixed_dt=repr(dt), has_thermal_diffusion='true', has_darcy_heat_advection='true',
+        has_darcy_thermal_buoyancy='true',
         has_poroelastic_pressure_feedback='false')
     cfg['ic'].update(has_body_force_adjustment='false', temperature_option='5',
-        temp_anomaly_amplitude=repr(seed), temp_anomaly_xcenter='0.25', temp_anomaly_zcenter='-0.5',
-        temp_anomaly_xsemi_axis='0.25', temp_anomaly_ysemi_axis='0.25', temp_anomaly_zsemi_axis='0.25')
+        temperature_anomaly_amplitude=repr(seed), temperature_anomaly_xcenter='0.25', temperature_anomaly_zcenter='-0.5',
+        temperature_anomaly_xwidth='0.25', temperature_anomaly_ywidth='0.25', temperature_anomaly_zwidth='0.25')
     reset_boundaries(cfg['bc'], vbc='1', hbc='0', tbc='0')
     cfg['bc'].update(surface_temperature=repr(T_TOP), mantle_temperature=repr(T_TOP+DT),
                      tbc_z0='1', tbc_val_z0=repr(T_TOP+DT), tbc_z1='1', tbc_val_z1=repr(T_TOP),

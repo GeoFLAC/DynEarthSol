@@ -136,7 +136,7 @@ Use `[heat_source]` for direct heat addition or removal.
 `check_heat_restart.py` accepts a
 version 1 executable via `--legacy-executable` to check ordinary wet
 conduction and resume a nonzero-step checkpoint. Enable Boussinesq buoyancy
-with `control.has_fluid_thermal_buoyancy`. The default conduction path uses
+with `control.has_darcy_thermal_buoyancy`. The default conduction path uses
 one update per physical step. Coupled thermal runs split a prescribed step
 if it exceeds the explicit conduction bound.
 

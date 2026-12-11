@@ -226,9 +226,9 @@ static const double_vec& table_or_empty(const double_vec *table)
 MatProps::MatProps(const Param& p, const Variables& var) :
   rheol_type(p.mat.rheol_type),
   nmat(p.mat.nmat),
-  fluid_thermal_advection(p.control.has_fluid_thermal_advection),
   has_partial_saturation(std::any_of(p.mat.pore_saturation_option.begin(), p.mat.pore_saturation_option.end(),
                             [](int m) { return m != saturation_full; })),
+  use_saturated_heat_capacity(p.control.has_hydraulic_diffusion && !has_partial_saturation),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
@@ -931,11 +931,12 @@ double MatProps::cp_fluid(int e) const
     return arithmetic_mean(fluid_heat_capacity, elemmarkers[e]);
 }
 
-double MatProps::thermal_capacity(int e) const
+double MatProps::vol_heat_capacity(int e) const
 {
     const double solid = rho(e) * cp(e);
-    if (!fluid_thermal_advection) return solid;
+    if (!use_saturated_heat_capacity) return solid;
     const double pore = phi(e);
+    if (pore == 0) return solid;
     return (1-pore)*solid + pore*rho_fluid_reference(e)*cp_fluid(e);
 }
 

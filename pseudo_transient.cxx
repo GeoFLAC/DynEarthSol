@@ -68,7 +68,7 @@ void MechanicalState::capture(const Variables& var)
     physical_dt = var.dt;
     physical_time = var.time;
     connectivity = var.connectivity;
-    if (var.shear_heat) shear_heat.resize(var.nelem);
+    if (var.shear_heating_rate) shear_heating_rate.resize(var.nelem);
     if (var.pending_plastic_pore_content) pending_plastic_pore_content.resize(var.nelem);
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) firstprivate(ee)
@@ -86,7 +86,7 @@ void MechanicalState::capture(const Variables& var)
         delta_plstrain[e] = (*var.delta_plstrain)[e];
         dyn_fric_coeff[e] = (*var.dyn_fric_coeff)[e];
         state_variable[e] = (*var.state_variable)[e];
-        if (var.shear_heat) shear_heat[e] = (*var.shear_heat)[e];
+        if (var.shear_heating_rate) shear_heating_rate[e] = (*var.shear_heating_rate)[e];
         if (var.pending_plastic_pore_content)
             pending_plastic_pore_content[e] = (*var.pending_plastic_pore_content)[e];
     }
@@ -114,7 +114,7 @@ void MechanicalState::restore(Variables& var) const
         (*var.delta_plstrain)[e] = delta_plstrain[e];
         (*var.dyn_fric_coeff)[e] = dyn_fric_coeff[e];
         (*var.state_variable)[e] = state_variable[e];
-        if (var.shear_heat) (*var.shear_heat)[e] = shear_heat[e];
+        if (var.shear_heating_rate) (*var.shear_heating_rate)[e] = shear_heating_rate[e];
         if (var.pending_plastic_pore_content)
             (*var.pending_plastic_pore_content)[e] = pending_plastic_pore_content[e];
     }
@@ -241,7 +241,7 @@ bool is_finite_candidate(const Variables& var)
                !std::isfinite((*var.delta_plstrain)[e]) || !std::isfinite((*var.viscosity)[e]) ||
                !std::isfinite((*var.dpressure)[e]) ||
                !std::isfinite((*var.state_variable)[e]) || !std::isfinite((*var.dyn_fric_coeff)[e]);
-        if (var.shear_heat) bad |= !std::isfinite((*var.shear_heat)[e]);
+        if (var.shear_heating_rate) bad |= !std::isfinite((*var.shear_heating_rate)[e]);
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) var.mpi->maximum(&bad, 1);

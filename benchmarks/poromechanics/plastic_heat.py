@@ -65,13 +65,13 @@ def configuration(dim, method, dt, steps, elastic=False):
                        largest_size='1', smallest_size='1')
     cfg['control'].update(fixed_dt=repr(dt), has_hydraulic_diffusion='false',
                           has_thermal_diffusion='false', has_shear_heating='true',
-                          has_fluid_thermal_advection='false', is_using_mixed_stress='false',
+                          has_darcy_heat_advection='false', is_using_mixed_stress='false',
                           PT_option=method[-1] if method.startswith('pt') else '1')
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', tbc='0', stress_bc='0')
     cfg['bc'].update(vbc_val_x1=repr(RATE), vbc_val_z0=repr(RATE),
                      surface_temperature=repr(T0),
                      mantle_temperature=repr(T0))
-    cfg['ic'].update(temperature_option='4', temp_background=repr(T0), temp_anomaly_amplitude='0',
+    cfg['ic'].update(temperature_option='4', temperature_background=repr(T0), temperature_anomaly_amplitude='0',
                      initial_stress_option='1',
                      initial_stress=repr([-CONFINING]*dim+[0.]*(3 if dim == 3 else 1)))
     cfg['mat'].update(rheology_type='elastic' if elastic else 'elasto-plastic',

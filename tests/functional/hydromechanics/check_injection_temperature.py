@@ -57,12 +57,12 @@ def config(h, steps, ndims=2):
     cfg['control'].update(gravity='0', has_PT='false', is_quasi_static='true', inertial_scaling='1e6',
                           use_global_velocity_scaling='false', has_moving_mesh='false', damping_option='0',
                           fixed_dt=repr(DURATION/steps), has_poroelastic_pressure_feedback='false',
-                          has_thermal_diffusion='true', has_fluid_thermal_advection='true')
+                          has_thermal_diffusion='true', has_darcy_heat_advection='true')
     bc = cfg['bc']
     reset_boundaries(bc, vbc='1', vbc_val='0', hbc='0', tbc='0')
     bc.update(hbc_x1='2', hbc_z0='2', stress_bc_z1='0',
               surface_temperature=repr(T0), mantle_temperature=repr(T0))
-    cfg['ic'].update(temperature_option='4', temp_background=repr(T0), temp_anomaly_amplitude='0',
+    cfg['ic'].update(temperature_option='4', temperature_background=repr(T0), temperature_anomaly_amplitude='0',
                      pore_pressure_option='0', has_body_force_adjustment='false', weakzone_option='0')
     cfg['fluid_source'] = dict(num_points='1', point_x='[0]', point_z='[0]',
                                point_rate=f'[{Q/4*(h if ndims == 3 else 1)!r}]',

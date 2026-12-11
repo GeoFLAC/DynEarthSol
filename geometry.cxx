@@ -1581,8 +1581,8 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
             static_cast<double>(c.has_thermal_diffusion),
             static_cast<double>(c.has_hydraulic_diffusion),
-            static_cast<double>(c.has_fluid_thermal_advection),
-            static_cast<double>(c.has_fluid_thermal_buoyancy)};
+            static_cast<double>(c.has_darcy_heat_advection),
+            static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
 double compute_dt(const Param& param, Variables& var)
@@ -1742,12 +1742,12 @@ double compute_dt(const Param& param, Variables& var)
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
 
-        if (hydraulic && param.control.has_fluid_thermal_advection) {
+        if (hydraulic && param.control.has_darcy_heat_advection) {
             double q[NDIMS], norm = 0;
             hydraulic_element_flux(param, var, e, q);
             for (int d = 0; d < NDIMS; ++d) norm += q[d]*q[d];
             const double speed = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
-                std::sqrt(norm)/var.mat->thermal_capacity(e);
+                std::sqrt(norm)/var.mat->vol_heat_capacity(e);
             if (speed > 0)
                 dt_thermal_advection = std::min(dt_thermal_advection, 0.5*minh/speed);
         }
@@ -1944,7 +1944,7 @@ void compute_mass(const Param &param, const Variables &var,
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
             const double tm = has_temperature_transport(param)
-                ? var.mat->thermal_capacity(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
+                ? var.mat->vol_heat_capacity(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
             if (hydraulic) {
                 if (hydraulic_element(*var.mat, e)) {
                     const double storage = hydraulic_storage(param, *var.mat, e);

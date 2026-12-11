@@ -40,8 +40,8 @@ def config(dim):
     cfg['mesh'].update(resolution='.25',largest_size='.25',smallest_size='.25')
     cfg['control'].update(gravity='0',has_PT='false',is_quasi_static='true',inertial_scaling='1e11',
         has_moving_mesh='false',has_thermal_diffusion='false',fixed_dt='1',
-        has_poroelastic_pressure_feedback='false',has_fluid_thermal_advection='false')
-    cfg['ic'].update(temperature_option='4',temp_background='300',temp_anomaly_amplitude='0',
+        has_poroelastic_pressure_feedback='false',has_darcy_heat_advection='false')
+    cfg['ic'].update(temperature_option='4',temperature_background='300',temperature_anomaly_amplitude='0',
                      has_body_force_adjustment='false',pore_pressure_option='2',pore_pressure_value='0')
     reset_boundaries(cfg['bc'], vbc='1', hbc='0', tbc='0')
     cfg['bc'].update(stress_bc_z1='0',stress_val_z1='0')
@@ -70,7 +70,7 @@ def check_balance(folder,cfg):
     sb = phi/mat['fluid_bulk'] + (biot-phi)/mat['grain_bulk'] + biot**2/bulk
     prop = lambda key: json.loads(cfg['mat'][key])[0]
     capacity = prop('rho0')*prop('heat_capacity')
-    if cfg.getboolean('control','has_fluid_thermal_advection'):
+    if cfg.getboolean('control','has_hydraulic_diffusion'):
         capacity = (1-phi)*capacity + phi*prop('fluid_rho0')*prop('fluid_heat_capacity')
     p0=model.read_field(0,'pore pressure');t0=model.read_field(0,'temperature')
     report=[]
@@ -338,7 +338,7 @@ def main():
             cfg['mat'].update(hydraulic_perm='[1e-10]',therm_cond='[1e6]')
         if mode=='heat-only':cfg['control']['has_hydraulic_diffusion']='false'
         if mode=='fluid-only':heat['num_points']='0'
-        if mode=='mixed-capacity':cfg['control']['has_fluid_thermal_advection']='true'
+        if mode=='mixed-capacity':cfg['control']['has_darcy_heat_advection']='true'
         if mode=='physical-inertia':cfg['control']['is_quasi_static']='false'
         if mode=='point-and-well':
             sources.update(num_wells='1',well_x='[0.5]',
@@ -366,7 +366,7 @@ def main():
     messages={
         'retired-fluid-unit':"unrecognised option 'fluid_source.point_unit'",
         'retired-heat-unit':"unrecognised option 'heat_source.point_unit'",
-        'negative-heat-capacity':'Heat sources require positive finite solid density/capacity',
+        'negative-heat-capacity':'Saturated heat transport requires nonnegative solid capacity',
         'negative-heat-count':'num_points must be nonnegative',
         'retired-heat-enable':"unrecognised option 'heat_source.enabled'"}
     for name,(section,key,value) in invalid.items():

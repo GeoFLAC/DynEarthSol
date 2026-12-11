@@ -88,11 +88,11 @@ def configuration(case, saturation_law=None):
     if case in ('thermal', 'uncoupled-thermal'):
         cfg['control']['has_thermal_pressurization'] = 'true'
         cfg['mat'].update(alpha='[3e-5]', fluid_alpha='[2e-4]')
-        cfg['ic'].update(temperature_option='4', temp_background='273',
-                         temp_anomaly_amplitude='10', temp_anomaly_xcenter='.5',
-                         temp_anomaly_ycenter='.5', temp_anomaly_zcenter='-5',
-                         temp_anomaly_xsemi_axis='1', temp_anomaly_ysemi_axis='1',
-                         temp_anomaly_zsemi_axis='3')
+        cfg['ic'].update(temperature_option='4', temperature_background='273',
+                         temperature_anomaly_amplitude='10', temperature_anomaly_xcenter='.5',
+                         temperature_anomaly_ycenter='.5', temperature_anomaly_zcenter='-5',
+                         temperature_anomaly_xwidth='1', temperature_anomaly_ywidth='1',
+                         temperature_anomaly_zwidth='3')
     if case.startswith('domain'):
         cfg['sim']['max_steps'] = '1'
         cfg['mesh'].update(xlength='1', ylength='1', zlength='1', resolution='1',

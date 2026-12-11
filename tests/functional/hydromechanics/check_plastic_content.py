@@ -136,13 +136,14 @@ def exact_continuation(exe, folder, cfg, source, restart_frame=20):
 def plastic_pore_coupling(exe, folder, ndims, method):
     """Recover the plastic strain with isotropic compliance in a sealed column."""
     alpha, failure, initial = 0.6, 1., 2e5
-    specific_heat = 1000.
+    specific_heat, fluid_density, fluid_specific_heat = 1000., 1000., 4180.
     cfg = configuration(method, 10)
     cfg['sim']['max_steps'] = '40'
     cfg['control'].update(has_shear_heating='true', is_using_mixed_stress='false')
     cfg['ic']['pore_pressure_value'] = repr(initial)
     cfg['mat'].update(biot_coeff=f'[{alpha}]', failure_pressure_coeff=f'[{failure}]',
-                      heat_capacity=f'[{specific_heat}]')
+                      heat_capacity=f'[{specific_heat}]', fluid_rho0=f'[{fluid_density}]',
+                      fluid_heat_capacity=f'[{fluid_specific_heat}]')
     folder.mkdir()
     model = run_model(exe, folder, cfg, 'column')
     assert model.ndims == ndims
@@ -151,7 +152,8 @@ def plastic_pore_coupling(exe, folder, ndims, method):
     storage = PHI/FLUID + (alpha-PHI)*(1-alpha)/BULK
     lag = alpha**2/mean_stress_modulus(ndims, BULK, SHEAR) if method == 'pt' else 0.
     lame = BULK - 2*SHEAR/3
-    capacity = json.loads(cfg['mat']['rho0'])[0]*specific_heat
+    capacity = ((1-PHI)*json.loads(cfg['mat']['rho0'])[0]*specific_heat
+                + PHI*fluid_density*fluid_specific_heat)
     initial_temperature = model.read_field(0, 'temperature')[conn].mean(axis=1)
 
     def state(frame):
@@ -649,12 +651,12 @@ def thermal_check(exe, folder, ndims, replay=False):
     cfg = configuration('pt', 10)
     cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
     cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true',
-                          has_fluid_thermal_advection='true')
+                          has_darcy_heat_advection='true')
     alpha_s, alpha_f = 1e-5, 2e-4
     cfg['mat'].update(alpha=f'[{alpha_s}]', fluid_alpha=f'[{alpha_f}]', heat_capacity='[1000]',
                       fluid_heat_capacity='[4180]', therm_cond='[0]')
     reset_boundaries(cfg['bc'], tbc='0')
-    cfg['ic'].update(temperature_option='4', temp_background='273', temp_anomaly_amplitude='0')
+    cfg['ic'].update(temperature_option='4', temperature_background='273', temperature_anomaly_amplitude='0')
     if replay:
         model = Dynearthsol(str(folder/'column'))
     else:

@@ -35,8 +35,10 @@ from mctigue_reference import McTigue
 
 L, T0, DT, DURATION = 1.0, 273.0, 10.0, 4e4     # column (m), start and step temperature (K), end time (s)
 MAT = dict(bulk=1e9, shear=1e9, biot=.8, porosity=.2, fluid_bulk=2.2e9, grain_bulk=5e9, permeability=1e-19,
-           viscosity=1e-3, alpha_solid=3e-5, alpha_fluid=2.07e-4, rho=2650.0, cp=1000.0, conductivity=2.65)
-KAPPA = MAT['conductivity']/(MAT['rho']*MAT['cp'])
+           viscosity=1e-3, alpha_solid=3e-5, alpha_fluid=2.07e-4, rho=2650.0, cp=1000.0,
+           fluid_rho=1000.0, fluid_cp=4180.0, conductivity=2.65)
+CAPACITY = (1-MAT['porosity'])*MAT['rho']*MAT['cp'] + MAT['porosity']*MAT['fluid_rho']*MAT['fluid_cp']
+KAPPA = MAT['conductivity']/CAPACITY
 REF = McTigue(MAT['bulk'], MAT['shear'], MAT['biot'], MAT['porosity'], MAT['fluid_bulk'], MAT['grain_bulk'],
               MAT['permeability'], MAT['viscosity'], MAT['alpha_solid'], MAT['alpha_fluid'], KAPPA, DT)
 SPATIAL = [(h, 800) for h in (0.1, 0.05, 0.025)]
@@ -60,16 +62,17 @@ def config(ndims, h, steps, start=None):
                        largest_size=repr(h), smallest_size=repr(h))
     cfg['control'].update(gravity='0', fixed_dt=repr(DURATION/steps), PT_max_iter='100000',
                           has_thermal_diffusion='true', has_thermal_pressurization='true',
-                          has_fluid_thermal_advection='false', has_poroelastic_pressure_feedback='true')
+                          has_darcy_heat_advection='false', has_poroelastic_pressure_feedback='true')
     bc = cfg['bc']
     for side in ('x0', 'x1', 'y0', 'y1', 'z0'):
         bc[f'vbc_{side}'], bc[f'vbc_val_{side}'], bc[f'hbc_{side}'], bc[f'tbc_{side}'] = '1', '0', '0', '0'
-    bc.update(hbc_z1='2', tbc_z1='1', tbc_val_z1=repr(T0 + DT if start else T0),
-              surface_temperature=repr(T0), mantle_temperature=repr(T0))
-    cfg['ic'].update(temperature_option='4', temp_background=repr(T0), temp_anomaly_amplitude='0',
+    bc.update(hbc_z1='2', tbc_z1='1', surface_temperature=repr(T0 + DT if start else T0),
+              mantle_temperature=repr(T0))
+    cfg['ic'].update(temperature_option='4', temperature_background=repr(T0), temperature_anomaly_amplitude='0',
                      pore_pressure_option='0', has_body_force_adjustment='false')
     cfg['ic']['porosity_by_mattype'] = f"[{MAT['porosity']!r}]"
     cfg['mat'].update(rho0=f"[{MAT['rho']!r}]", heat_capacity=f"[{MAT['cp']!r}]", therm_cond=f"[{MAT['conductivity']!r}]",
+                      fluid_rho0=f"[{MAT['fluid_rho']!r}]", fluid_heat_capacity=f"[{MAT['fluid_cp']!r}]",
                       alpha=f"[{MAT['alpha_solid']!r}]", fluid_alpha=f"[{MAT['alpha_fluid']!r}]",
                       bulk_modulus=f"[{MAT['bulk']!r}]", shear_modulus=f"[{MAT['shear']!r}]",
                       biot_coeff=f"[{MAT['biot']!r}]",
@@ -109,7 +112,7 @@ def study(exe, out, ndims, spacings, steps, *, check_convergence=False):
     out.mkdir(parents=True, exist_ok=False)
     result = dict(provenance(exe, __file__, out),
                   ndims=ndims, duration_s=DURATION, material=MAT,
-                  reference=dict(kappa=KAPPA, c=REF.c, gamma=REF.gamma, S=REF.S, dT=DT), cases=[])
+                  reference=dict(capacity=CAPACITY, kappa=KAPPA, c=REF.c, gamma=REF.gamma, S=REF.S, dT=DT), cases=[])
     if not check_convergence:
         result['steps'] = steps
     paths = dict(spatial=SPATIAL, temporal=TEMPORAL)

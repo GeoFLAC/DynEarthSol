@@ -290,9 +290,9 @@ static void restore_sources(const Param &param, Variables &var, HDF5Input &bin)
                     die(EXIT_IO_RESTART, "A checkpoint fluid point source lies outside porous elements.");
     };
     points("fluid", "fluid source input coordinates", "point-source", input.fluid,
-           param.injection, var.fluid_points, true);
+           param.fluid_point_sources, var.fluid_points, true);
     points("heat", "heat source input coordinates", "heat point-source", input.heat,
-           param.heat_injection, var.heat_points, false);
+           param.heat_point_sources, var.heat_points, false);
 
     const BC &bc = param.bc;
     int count = 0;
@@ -589,8 +589,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         const bool plastic_pending = bin.has_array("pending plastic pore content");
         if (plastic_content || plastic_pending) {
             if (!(plastic_content && plastic_pending) ||
-                bin.rows("plastic pore content") != var.nelem ||
-                bin.rows("pending plastic pore content") != var.nelem)
+                bin.rows("plastic pore content") != static_cast<std::size_t>(var.nelem) ||
+                bin.rows("pending plastic pore content") != static_cast<std::size_t>(var.nelem))
                 die(EXIT_IO_RESTART, "Incomplete plastic pore content checkpoint.");
             double_vec content(var.nelem), pending(var.nelem);
             bin.read_array(content, "plastic pore content");
@@ -626,12 +626,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 if (!(std::isfinite(pending[e]) && pending[e] >= 0 &&
                       std::isfinite(power[e]) && power[e] >= 0))
                     die(EXIT_IO_RESTART, "Invalid shear-heat checkpoint energy or power.");
-                if (!var.pending_heat && pending[e] != 0)
+                if (!var.pending_shear_heat && pending[e] != 0)
                     die(EXIT_IO_RESTART, "Cannot disable shear heating with undeposited checkpoint energy.");
             }
-            if (var.pending_heat) {
-                *var.pending_heat = pending;
-                *var.shear_heat = power;
+            if (var.pending_shear_heat) {
+                *var.pending_shear_heat = pending;
+                *var.shear_heating_rate = power;
             }
         }
         bin.read_array(*var.ppressure, "pore pressure");
@@ -794,7 +794,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 #ifdef ACC
     // Placing new sources on the host needs the reconstructed element volumes.
-    if (param.injection.enabled || param.bc.num_wells > 0) {
+    if (param.fluid_point_sources.enabled || param.bc.num_wells > 0) {
         #pragma acc wait
     }
 #endif
@@ -1362,6 +1362,7 @@ int main(int argc, const char* argv[])
 
     const int first_step = var.steps;  // a restart resumes the step count
     EarthquakeState earthquake;
+    ShearHeatReport heat_report;
     init_earthquake_state(param, earthquake);
 
     std::cout << "Starting simulation...\n";
@@ -1431,7 +1432,8 @@ int main(int argc, const char* argv[])
         }
 
         // One physical commit, after acceptance; PT trials never deposit energy.
-        accumulate_shear_heat(var);
+        accumulate_shear_heat(var, heat_report);
+        if (!heat_report.reported) heat_report.warn(var.steps);
 
         if(param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param))
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
@@ -1547,6 +1549,7 @@ int main(int argc, const char* argv[])
             double min_quality = remesh_if_needed(param, var);
 
             if (var.steps >= var.info_display_next_step) {
+                heat_report.warn(var.steps);
                 int64_t now_ns = get_nanoseconds();
                 std::cout << "              Step = " << var.steps
                     << ", time = " << std::scientific << std::setprecision(5)
@@ -1568,6 +1571,8 @@ int main(int argc, const char* argv[])
         }
 
     }
+
+    heat_report.warn(var.steps);
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
     // Report the coupling events since the last progress line, if any.

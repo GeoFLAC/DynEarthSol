@@ -73,7 +73,7 @@ inline double thermal_boundary_value(const Param &param, int side)
 {
     const double value = param.bc.tbc_value[side];
     return std::isfinite(value) ? value :
-        (side == 4 ? param.bc.mantle_temperature : param.bc.surface_temperature);
+        (side == iboundz0 ? param.bc.mantle_temperature : param.bc.surface_temperature);
 }
 
 // Number of explicit substeps of at most limit that cover dt; dies with
@@ -90,10 +90,18 @@ void reallocate_variables(const Param &param, Variables& var);
 #pragma acc routine seq
 inline bool has_temperature_transport(const Param &param)
 {
-    return param.control.has_thermal_diffusion || param.control.has_fluid_thermal_advection ||
-           param.heat_injection.enabled || param.control.has_shear_heating;
+    return param.control.has_thermal_diffusion || param.control.has_darcy_heat_advection ||
+           param.heat_point_sources.enabled || param.control.has_shear_heating;
 }
-void accumulate_shear_heat(const Variables &var);
+struct ShearHeatReport {
+    std::size_t count = 0;
+    double minimum = 0, omitted_energy = 0;
+    bool reported = false;
+
+    void warn(int step);
+};
+
+void accumulate_shear_heat(const Variables &var, ShearHeatReport &report);
 void update_temperature(const Param &param, const Variables &var,
     double_vec &temperature, elem_cache& tmp_result);
 // Check shared Dirichlet nodes. Set their temperatures only when a field is supplied.

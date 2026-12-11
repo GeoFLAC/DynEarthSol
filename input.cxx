@@ -15,6 +15,7 @@
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "bc.hpp"
+#include "fields.hpp"
 
 
 static void declare_point_source(opt::Registry &cfg, const char *section,
@@ -90,11 +91,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Multiplier applied to every well rate, linear between the period times and held "
          "outside them. Each hydraulic substep uses its exact time average.")
         ;
-    declare_point_source(cfg, "fluid_source", p.injection, true);
-    declare_point_source(cfg, "heat_source", p.heat_injection, false);
+    declare_point_source(cfg, "fluid_source", p.fluid_point_sources, true);
+    declare_point_source(cfg, "heat_source", p.heat_point_sources, false);
     cfg.add_options()
         ("fluid_source.point_temperature", opt::list()->default_value("[]"),
-         "Temperature (K) of the injected fluid of each point; requires has_fluid_thermal_advection. "
+         "Temperature (K) of the injected fluid of each point; requires has_darcy_heat_advection. "
          "The linear-content heat input is rho_f*c_f*Q*(T_in - T), using fluid properties of mat.mattype_ref. "
          "Injection with no temperature supplied and all extraction use the local fluid temperature.")
         ;
@@ -671,24 +672,27 @@ static void declare_parameters(opt::Registry &cfg,
          "Assuming the width of the channel is 50 km, 5e7 ton/yr ~= 2.e-5 m^2/s")
 
         ("control.has_thermal_pressurization", opt::value<bool>(&p.control.has_thermal_pressurization)->default_value(false),
-         "Couple thermal expansion to solid stress and fluid content; requires hydraulic and thermal diffusion.")
+         "Apply drained thermal expansion stress to the solid skeleton and thermal expansion to fluid content. "
+         "Requires hydraulic and thermal diffusion and an elastic bulk response.")
         ("control.has_shear_heating", opt::value<bool>(&p.control.has_shear_heating)->default_value(false),
          "Convert accepted viscous, plastic and frictional work to heat, including with conduction off. "
          "Pending energy is deposited at the next "
          "physical thermal update, independently of changes in timestep; initial PT equilibration "
-         "does not generate heat. All computed nonelastic work is converted (unit heat fraction).")
-        ("control.has_fluid_thermal_advection", opt::value<bool>(&p.control.has_fluid_thermal_advection)->default_value(false),
-         "Transport heat with Darcy flow; requires hydraulics. Conduction then also uses the combined "
-         "rock/water heat capacity, and radiogenic heat is weighted by the solid volume fraction.")
-        ("control.has_fluid_thermal_buoyancy", opt::value<bool>(&p.control.has_fluid_thermal_buoyancy)->default_value(false),
-         "Use Boussinesq fluid density in Darcy gravity and hydrostatic initialization; requires hydraulics.")
+         "does not generate heat. Nonnegative dissipation is converted with unit heat fraction.")
+        ("control.has_darcy_heat_advection", opt::value<bool>(&p.control.has_darcy_heat_advection)->default_value(false),
+         "Transport heat with Darcy flow. Requires saturated hydraulics. The low-order spatial scheme "
+         "adds numerical diffusion which increases with the cell Peclet number.")
+        ("control.has_darcy_thermal_buoyancy", opt::value<bool>(&p.control.has_darcy_thermal_buoyancy)->default_value(false),
+         "Use Boussinesq fluid density relative to bc.surface_temperature in Darcy gravity "
+         "and hydrostatic initialization. Requires hydraulics.")
         ("control.has_poroelastic_pressure_feedback", opt::value<bool>(&p.control.has_poroelastic_pressure_feedback)->default_value(true),
          "Include mechanical changes in the hydraulic source. With false, use the constant mean total stress capacity "
          "1/M + alpha^2/K, with K + G/3 for the in-plane mean in 2D.")
         ("control.has_thermal_diffusion", opt::value<bool>(&p.control.has_thermal_diffusion)->default_value(true),
          "Solve heat conduction. A moving mesh still advects temperature with conduction off. "
-         "Darcy heat advection is controlled by control.has_fluid_thermal_advection. "
-         "Radiogenic heat is active with conduction or Darcy heat advection.")
+         "Darcy heat advection is controlled by control.has_darcy_heat_advection. "
+         "Radiogenic heat is active with conduction or Darcy heat advection. Saturated hydraulic models "
+         "use rock/water heat capacity and weight radiogenic heat by the solid volume fraction.")
         ("control.has_hydraulic_diffusion", opt::value<bool>(&p.control.has_hydraulic_diffusion)->default_value(false),
          "Does the model have hydraulic diffusion? If not, pore pressure is advected, but not diffused. "
          "The third entry (index 2) of 'fluid balance' is net extraction by wells and point sources. "
@@ -747,10 +751,11 @@ static void declare_parameters(opt::Registry &cfg,
 
     const char *thermal_boundary_help = "Thermal boundary: 0 insulated, 1 fixed temperature.";
     const char *thermal_value_help = "Fixed boundary temperature in K; defaults to surface_temperature (mantle_temperature at z0). "
+         "Explicit face and legacy values at z0 or z1 must agree. "
          "It is applied at initialization, so a value that differs from the initial temperature is part "
          "of the initial state, not a thermal load; to heat a boundary at t > 0, restart with the new value.";
     // Only the top boundary holds a fixed temperature by default.
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < nbdrytypes_hydro; ++i) {
         const std::string side = side_name[i];
         cfg.add_options()
             (("bc.tbc_" + side).c_str(), opt::value<int>(&p.bc.tbc[i])->default_value(i == iboundz1 ? 1 : 0),
@@ -1094,7 +1099,7 @@ static void declare_parameters(opt::Registry &cfg,
          "1: continental thermal gradient.\n"
          "2: equilibrium temperature for crustal radiogenic heating.\n"
          "3: continental thermal gradient with adiabatic mantle.\n"
-         "4: uniform ic.temp_background plus a Gaussian anomaly.\n"
+         "4: uniform ic.temperature_background plus a Gaussian anomaly.\n"
          "5: linear conduction from bc.surface_temperature at the top to bc.mantle_temperature\n"
          "   at the bottom (mesh.zlength), plus the same Gaussian anomaly.\n"
          "90: temperature read from an external grid\n"
@@ -1155,22 +1160,22 @@ static void declare_parameters(opt::Registry &cfg,
          "the fault's GWB thickness still bounds the zone, so make it about 4 to 6 sigma. The "
          "world's faults then need distinct names.\n")
 
-        ("ic.temp_background", opt::value<double>(&p.ic.temp_background)->default_value(273),
+        ("ic.temperature_background", opt::value<double>(&p.ic.temperature_background)->default_value(273),
          "Uniform background temperature in K for temperature_option=4.")
-        ("ic.temp_anomaly_amplitude", opt::value<double>(&p.ic.temp_anomaly_amplitude)->default_value(0),
+        ("ic.temperature_anomaly_amplitude", opt::value<double>(&p.ic.temperature_anomaly_amplitude)->default_value(0),
          "Gaussian temperature amplitude in K.")
-        ("ic.temp_anomaly_xcenter", opt::value<double>(&p.ic.temp_anomaly_xcenter)->default_value(0),
+        ("ic.temperature_anomaly_xcenter", opt::value<double>(&p.ic.temperature_anomaly_xcenter)->default_value(0),
          "Gaussian thermal anomaly x coordinate in m.")
-        ("ic.temp_anomaly_ycenter", opt::value<double>(&p.ic.temp_anomaly_ycenter)->default_value(0),
+        ("ic.temperature_anomaly_ycenter", opt::value<double>(&p.ic.temperature_anomaly_ycenter)->default_value(0),
          "Gaussian thermal anomaly y coordinate in m.")
-        ("ic.temp_anomaly_zcenter", opt::value<double>(&p.ic.temp_anomaly_zcenter)->default_value(0),
+        ("ic.temperature_anomaly_zcenter", opt::value<double>(&p.ic.temperature_anomaly_zcenter)->default_value(0),
          "Gaussian thermal anomaly z coordinate in m.")
-        ("ic.temp_anomaly_xsemi_axis", opt::value<double>(&p.ic.temp_anomaly_xsemi_axis)->default_value(1),
-         "Positive Gaussian x scale in m.")
-        ("ic.temp_anomaly_ysemi_axis", opt::value<double>(&p.ic.temp_anomaly_ysemi_axis)->default_value(1),
-         "Positive Gaussian y scale in m.")
-        ("ic.temp_anomaly_zsemi_axis", opt::value<double>(&p.ic.temp_anomaly_zsemi_axis)->default_value(1),
-         "Positive Gaussian z scale in m.")
+        ("ic.temperature_anomaly_xwidth", opt::value<double>(&p.ic.temperature_anomaly_xwidth)->default_value(1),
+         "Positive x distance in m at which the Gaussian falls to 1/e of its peak.")
+        ("ic.temperature_anomaly_ywidth", opt::value<double>(&p.ic.temperature_anomaly_ywidth)->default_value(1),
+         "Positive y distance in m at which the Gaussian falls to 1/e of its peak.")
+        ("ic.temperature_anomaly_zwidth", opt::value<double>(&p.ic.temperature_anomaly_zwidth)->default_value(1),
+         "Positive z distance in m at which the Gaussian falls to 1/e of its peak.")
         // for temperature_option = 90
         ("ic.Temp_filename", opt::value<std::string>(&p.ic.Temp_filename)->default_value("Thermal.dat"),
          "Filename of the input thermal field, for temperature_option=90.\n"
@@ -1878,10 +1883,10 @@ static void check_mpi_support(const Param& p)
     const Feature features[] = {
         {"control.has_thermal_pressurization", p.control.has_thermal_pressurization},
         {"control.has_shear_heating", p.control.has_shear_heating},
-        {"control.has_fluid_thermal_advection", p.control.has_fluid_thermal_advection},
-        {"control.has_fluid_thermal_buoyancy", p.control.has_fluid_thermal_buoyancy},
-        {"heat point sources", p.heat_injection.enabled},
-        {"fluid injected at a temperature", !p.injection.temperature.empty()},
+        {"control.has_darcy_heat_advection", p.control.has_darcy_heat_advection},
+        {"control.has_darcy_thermal_buoyancy", p.control.has_darcy_thermal_buoyancy},
+        {"heat point sources", p.heat_point_sources.enabled},
+        {"fluid injected at a temperature", !p.fluid_point_sources.temperature.empty()},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
@@ -1914,10 +1919,10 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
     const std::string count = group+"num_points";
     const auto list = [&](const char *name, double_vec &v, bool broadcast=false) {
         const std::string name_key = key(name);
-        get_numbers(vm,name_key.c_str(),v,n,count.c_str(),broadcast);
+        get_numbers(vm, name_key.c_str(), v, n, count.c_str(), broadcast);
     };
-    get_points(vm,section,n,source.points_x,source.points_y,source.points_z,
-               []() { return "point_z"; },"point_");
+    get_points(vm, section, n, source.points_x, source.points_y, source.points_z,
+               []() { return "point_z"; }, "point_");
     const bool box = p.mesh.meshing_option == 1 || p.mesh.meshing_option == 2;
     const auto coordinate = [&](double &v,double lo,double hi) {
         if (!std::isfinite(v)) fail("point coordinates must be finite.");
@@ -1957,8 +1962,8 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
         }
     } else source.end_time.assign(n,std::numeric_limits<double>::infinity());
     if (fluid && !vm.defaulted(key("temperature"))) {
-        if (!p.control.has_fluid_thermal_advection)
-            fail("point_temperature requires control.has_fluid_thermal_advection=true.");
+        if (!p.control.has_darcy_heat_advection)
+            fail("point_temperature requires control.has_darcy_heat_advection=true.");
         list("temperature",source.temperature,true);
         for (int i=0;i<n;++i)
             if (!(source.temperature[i] > 0 && std::isfinite(source.temperature[i])))
@@ -1985,8 +1990,8 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
 
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
-    parse_point_source(vm,p,"fluid_source",p.injection,true);
-    parse_point_source(vm,p,"heat_source",p.heat_injection,false);
+    parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
+    parse_point_source(vm,p,"heat_source",p.heat_point_sources,false);
     std::cout << "Checking consistency of input parameters...\n";
 
     {
@@ -2016,14 +2021,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     //
     // Unspecified thermal side values use bc.surface_temperature and bc.mantle_temperature.
     {
-        for (int i = 0; i < 6; ++i) {
-            const std::string type = std::string("bc.tbc_") + side_name[i];
+        for (int i = 0; i < nbdrytypes_hydro; ++i) {
             const std::string value = std::string("bc.tbc_val_") + side_name[i];
+            const bool bottom = i == iboundz0, top = i == iboundz1;
+            const char *legacy_key = bottom ? "bc.mantle_temperature" : "bc.surface_temperature";
+            const double legacy_value = bottom ? p.bc.mantle_temperature : p.bc.surface_temperature;
             const bool supplied = !vm.defaulted(value);
-            p.bc.custom_temperature_boundary |= supplied || !vm.defaulted(type);
             if (p.bc.tbc[i] < 0 || p.bc.tbc[i] > 1 ||
                 (supplied && !std::isfinite(p.bc.tbc_value[i])))
                 die(EXIT_CONFIG_VALUE, "Thermal boundaries require tbc=0/1 and finite supplied temperatures.");
+            const bool different_value = supplied && p.bc.tbc_value[i] != legacy_value;
+            if ((bottom || top) && different_value && !vm.defaulted(legacy_key))
+                die_error(EXIT_CONFIG_VALUE, "Conflicting boundary temperatures in ", legacy_key, " and ", value, ".");
+            p.bc.has_nondefault_temperature_boundary |= p.bc.tbc[i] != int(top) ||
+                (p.bc.tbc[i] == 1 && different_value);
         }
     }
     // stopping condition and output interval are based on either model time or step
@@ -2505,16 +2516,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (p.ic.temperature_option == 5 &&
                 !(std::isfinite(p.bc.surface_temperature) && std::isfinite(p.bc.mantle_temperature)))
                 die(EXIT_CONFIG_VALUE, "Linear conduction requires finite top and bottom temperatures.");
-            const double base = p.ic.temperature_option == 4 ? p.ic.temp_background :
+            const double base = p.ic.temperature_option == 4 ? p.ic.temperature_background :
                 std::min(p.bc.surface_temperature, p.bc.mantle_temperature);
-            const double values[] = {base,p.ic.temp_anomaly_amplitude,
-                p.ic.temp_anomaly_xcenter,p.ic.temp_anomaly_ycenter,p.ic.temp_anomaly_zcenter,
-                p.ic.temp_anomaly_xsemi_axis,p.ic.temp_anomaly_ysemi_axis,p.ic.temp_anomaly_zsemi_axis};
+            const double values[] = {base,p.ic.temperature_anomaly_amplitude,
+                p.ic.temperature_anomaly_xcenter,p.ic.temperature_anomaly_ycenter,p.ic.temperature_anomaly_zcenter,
+                p.ic.temperature_anomaly_xwidth,p.ic.temperature_anomaly_ywidth,p.ic.temperature_anomaly_zwidth};
             for (double v : values)
                 if (!std::isfinite(v)) die(EXIT_CONFIG_VALUE, "Gaussian temperature parameters must be finite.");
-            if (!(base+std::min(0.0,p.ic.temp_anomaly_amplitude) > 0 &&
-                  p.ic.temp_anomaly_xsemi_axis > 0 && p.ic.temp_anomaly_ysemi_axis > 0 &&
-                  p.ic.temp_anomaly_zsemi_axis > 0))
+            if (!(base+std::min(0.0,p.ic.temperature_anomaly_amplitude) > 0 &&
+                  p.ic.temperature_anomaly_xwidth > 0 && p.ic.temperature_anomaly_ywidth > 0 &&
+                  p.ic.temperature_anomaly_zwidth > 0))
                 die(EXIT_CONFIG_VALUE, "Gaussian temperature requires positive Kelvin values and scales.");
         }
         if (p.ic.initial_stress_option != 0 &&
@@ -2932,32 +2943,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "Thermal expansivities must be finite.");
         if (p.control.has_thermal_pressurization && !(p.mat.rheol_type & MatProps::rh_elastic))
             die(EXIT_CONFIG_VALUE, "Thermal pressurization requires a rheology with elastic bulk response.");
-        if (p.control.has_fluid_thermal_advection) {
+        if (p.control.has_darcy_heat_advection && !p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "Darcy heat advection requires has_hydraulic_diffusion=true.");
+        if (p.control.has_darcy_thermal_buoyancy) {
             if (!p.control.has_hydraulic_diffusion)
-                die(EXIT_CONFIG_VALUE, "Fluid thermal advection requires has_hydraulic_diffusion=true.");
-            for (int m = 0; m < p.mat.nmat; ++m) {
-                const double phi = p.ic.porosity[m], cs = p.mat.heat_capacity[m];
-                const double cf = p.mat.fluid_heat_capacity[m];
-                const double capacity = (1-phi)*p.mat.rho0[m]*cs + phi*p.mat.fluid_rho0[m]*cf;
-                if (!(cs >= 0 && std::isfinite(cs) && cf > 0 && std::isfinite(cf) &&
-                      capacity > 0 && std::isfinite(capacity) &&
-                      p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
-                    die(EXIT_CONFIG_VALUE, "Fluid heat transport requires nonnegative solid capacity/conductivity, positive fluid capacity and bulk storage.");
-            }
-        }
-        if (p.control.has_fluid_thermal_buoyancy) {
-            if (!p.control.has_hydraulic_diffusion)
-                die(EXIT_CONFIG_VALUE, "Fluid thermal buoyancy requires has_hydraulic_diffusion=true.");
+                die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires has_hydraulic_diffusion=true.");
             for (int m = 0; m < p.mat.nmat; ++m)
                 if (!std::isfinite(p.mat.fluid_alpha[m]))
-                    die(EXIT_CONFIG_VALUE, "Fluid thermal buoyancy requires finite mat.fluid_alpha.");
+                    die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires finite mat.fluid_alpha.");
         }
-        if (p.heat_injection.enabled && !p.control.has_fluid_thermal_advection)
-            for (int m=0; m<p.mat.nmat; ++m)
-                if (!(p.mat.rho0[m]>0 && std::isfinite(p.mat.rho0[m]) &&
-                      p.mat.heat_capacity[m]>0 && std::isfinite(p.mat.heat_capacity[m]) &&
-                      p.mat.therm_cond[m]>=0 && std::isfinite(p.mat.therm_cond[m])))
-                    die(EXIT_CONFIG_VALUE, "Heat sources require positive finite solid density/capacity and nonnegative conductivity.");
         if (p.control.has_thermal_pressurization &&
             !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
             die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
@@ -3054,8 +3048,27 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
             }
             // The unsaturated content balance does not account for thermal coupling.
-            if (active && (p.control.has_thermal_pressurization || p.control.has_fluid_thermal_advection))
+            if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection))
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling.");
+            if (!active && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
+                for (int m = 0; m < p.mat.nmat; ++m) {
+                    const double phi = p.ic.porosity[m];
+                    const double cs = p.mat.heat_capacity[m], cf = p.mat.fluid_heat_capacity[m];
+                    const double solid = p.mat.rho0[m] * cs;
+                    const double capacity = phi > 0 ? (1-phi)*solid + phi*p.mat.fluid_rho0[m]*cf : solid;
+                    if (!(cs >= 0 && std::isfinite(cs) &&
+                          (phi == 0 || (cf > 0 && std::isfinite(cf))) &&
+                          capacity > 0 && std::isfinite(capacity) &&
+                          p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
+                        die(EXIT_CONFIG_VALUE, "Saturated heat transport requires nonnegative solid capacity and conductivity, positive fluid capacity in porous material, and positive bulk capacity.");
+                }
+            } else if (p.heat_point_sources.enabled) {
+                for (int m = 0; m < p.mat.nmat; ++m)
+                    if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
+                          p.mat.heat_capacity[m] > 0 && std::isfinite(p.mat.heat_capacity[m]) &&
+                          p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
+                        die(EXIT_CONFIG_VALUE, "Heat sources require positive finite solid density/capacity and nonnegative conductivity.");
+            }
         }
         // Rate-and-state friction parameters
         get_numbers(vm, "mat.direct_a", p.mat.direct_a, p.mat.nmat, nmat_key, true);

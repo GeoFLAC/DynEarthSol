@@ -51,7 +51,13 @@ def legacy_dt_checkpoint(exe, legacy_exe, folder):
     cfg['control']['fixed_dt'] = '.01'
     cfg['bc'].update(hbc_x1='0', mantle_temperature='1600')
     cfg['ic'].update(temperature_option='0', oceanic_plate_age_in_yr='1')
-    legacy = heat.run(legacy_exe, folder, cfg, 'legacy')
+    # Use equal, temperature-independent capacities to isolate the checkpoint schema.
+    cfg['ic']['porosity_by_mattype'] = '[0.25]'
+    cfg['mat'].update(alpha='[0]', heat_capacity='[1000]', fluid_rho0=cfg['mat']['rho0'],
+                      fluid_heat_capacity='[1000]')
+    old_cfg = copy.deepcopy(cfg)
+    del old_cfg['mat']['fluid_heat_capacity']
+    legacy = heat.run(legacy_exe, folder, old_cfg, 'legacy')
     fresh = heat.run(exe, folder, cfg, 'fresh')
     assert np.ptp(legacy.read_field(0, 'temperature')) > 1
     step = 1
@@ -87,7 +93,7 @@ def initial_temperature_checks(exe, folder, dim):
     cfg['mesh'].update(resolution='.25', largest_size='.25', smallest_size='.25')
     cfg['control'].update(has_PT='false', is_quasi_static='false', gravity='0', fixed_dt='.01',
                           has_thermal_diffusion='true', has_thermal_pressurization='true')
-    cfg['ic'].update(temperature_option='4', temp_background='400', weakzone_option='0',
+    cfg['ic'].update(temperature_option='4', temperature_background='400', weakzone_option='0',
                      has_body_force_adjustment='false', isostasy_adjustment_time_in_yr=repr(.025/YEAR2SEC))
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
     cfg['bc'].update(surface_temperature='400', mantle_temperature='400')
@@ -101,6 +107,12 @@ def initial_temperature_checks(exe, folder, dim):
     restart = copy.deepcopy(cfg)
     restart['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
                           restarting_from_frame='0', modelname='conflicting-temperature')
+    for face, legacy in (('z0', 'mantle_temperature'), ('z1', 'surface_temperature')):
+        conflict = copy.deepcopy(restart)
+        conflict['bc'].update({f'tbc_{face}': '1', f'tbc_val_{face}': '410'})
+        expect_exit(exe, folder, f'conflicting-temperature-{face}', conflict, 11,
+                    message=f'Conflicting boundary temperatures in bc.{legacy} and bc.tbc_val_{face}')
+    del restart['bc']['surface_temperature']
     restart['bc'].update(tbc_x0='1', tbc_val_x0='400', tbc_z1='1', tbc_val_z1='410')
     expect_exit(exe, folder, 'conflicting-temperature', restart, 11,
                 message='Intersecting temperature boundaries require equal finite values')
@@ -108,14 +120,14 @@ def initial_temperature_checks(exe, folder, dim):
     cfg['sim']['has_output_during_remeshing'] = 'true'
     cfg['control'].update(has_moving_mesh='true', has_thermal_diffusion='false',
                           has_thermal_pressurization='false', has_hydraulic_diffusion='false')
-    cfg['ic'].update(isostasy_adjustment_time_in_yr='0', temp_anomaly_amplitude='40',
-                     temp_anomaly_xcenter='.5', temp_anomaly_ycenter='.5', temp_anomaly_zcenter='-.5',
-                     temp_anomaly_xsemi_axis='.2', temp_anomaly_ysemi_axis='.2', temp_anomaly_zsemi_axis='.2')
+    cfg['ic'].update(isostasy_adjustment_time_in_yr='0', temperature_anomaly_amplitude='40',
+                     temperature_anomaly_xcenter='.5', temperature_anomaly_ycenter='.5', temperature_anomaly_zcenter='-.5',
+                     temperature_anomaly_xwidth='.2', temperature_anomaly_ywidth='.2', temperature_anomaly_zwidth='.2')
     cfg['mesh'].update(quality_check_step_interval='1', min_quality='.95')
     for option, fixed in ((1, None), (13, 360.)):
         cfg['mesh']['remeshing_option'] = str(option)
         if fixed is not None:
-            cfg['bc'].update(tbc_z0='1', tbc_val_z0=str(fixed))
+            cfg['bc'].update(tbc_z0='1', mantle_temperature=str(fixed))
         model = heat.run(exe, folder, cfg, f'gaussian-remesh-{option}')
         rows = heat.scan_frames(model.modelname)
         pairs = [(a, b) for a, b in zip(rows, rows[1:]) if a['steps'] == b['steps'] > 0]
@@ -129,6 +141,26 @@ def initial_temperature_checks(exe, folder, dim):
             assert np.max(np.abs(bottom-400.)) < 1., bottom
         else:
             np.testing.assert_array_equal(bottom, fixed)
+
+
+def default_boundary_remesh(exe, folder):
+    """Writing the default top boundary preserves legacy bottom recovery."""
+    core = ROOT/'benchmarks-cores'
+    cfg = read_config(core/'test-tiny-long.cfg')
+    cfg['sim'].update(max_steps='20', output_step_interval='1', has_output_during_remeshing='true')
+    cfg['mesh'].update(poly_filename=str(core/'cube.poly'), min_quality='1', quality_check_step_interval='1')
+    implicit = heat.run(exe, folder, cfg, 'implicit-top')
+    cfg['bc'].update(tbc_z1='1', tbc_val_z1=cfg['bc']['surface_temperature'])
+    explicit = heat.run(exe, folder, cfg, 'explicit-top')
+    rows = heat.scan_frames(implicit.modelname)
+    assert [(r['steps'], r['time']) for r in rows] == [
+        (r['steps'], r['time']) for r in heat.scan_frames(explicit.modelname)]
+    assert any(a['steps'] == b['steps'] > 0 for a, b in zip(rows, rows[1:])), rows
+    for row in rows:
+        frame = row['frame']
+        diff = physical_differences(fields(f'{implicit.modelname}.save.{frame:06d}'),
+                                    fields(f'{explicit.modelname}.save.{frame:06d}'))
+        assert not diff, (frame, diff)
 
 
 def rsf_reference(times, theta0, widths):
@@ -161,7 +193,7 @@ def rsf_case(exe, folder, dim, dt=.005, steps=12, coupled=False, method='pt1'):
     capacity = heat.CAPACITY
     if coupled:
         cfg['control'].update(has_hydraulic_diffusion='true', has_thermal_diffusion='true',
-                              has_fluid_thermal_advection='true', has_thermal_pressurization='true')
+                              has_darcy_heat_advection='true', has_thermal_pressurization='true')
         cfg['ic']['porosity_by_mattype'] = '[.2]'
         cfg['mat'].update(biot_coeff='[.8]',
                           fluid_bulk_modulus='[2.2e9]', hydraulic_perm='[0]',
@@ -236,6 +268,8 @@ def main():
         return
     folder.mkdir(parents=True, exist_ok=False)
     initial_temperature_checks(exe, folder/'initial-temperature', args.ndims)
+    if args.ndims == 2:
+        default_boundary_remesh(exe, folder/'default-temperature-boundary')
     cfg = heat.configuration(args.ndims, 'pt1', .005, 6)
     base = heat.run(exe, folder, cfg)
     reference = heat.analyze(base)

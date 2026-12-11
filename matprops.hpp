@@ -23,7 +23,6 @@ public:
 
     const int rheol_type;
     const int nmat;
-    const bool fluid_thermal_advection;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
     double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
 
@@ -41,7 +40,7 @@ public:
     #pragma acc routine seq
     double cp_fluid(int e) const;
     #pragma acc routine seq
-    double thermal_capacity(int e) const;
+    double vol_heat_capacity(int e) const;
     #pragma acc routine seq
     double k(int e) const;
 
@@ -88,6 +87,7 @@ public:
     #pragma acc routine seq
     const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
     const bool has_partial_saturation;
+    const bool use_saturated_heat_capacity;
     // Partly saturated pores store fluid compressibility only in their water.
     const bool saturation_weighted_storage;
 

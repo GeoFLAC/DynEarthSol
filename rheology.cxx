@@ -457,10 +457,10 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
     return std::sqrt(0.5*squared);
 }
 
-// Recover only the irreversible increment with the inverse of the Hooke law
-// actually used by this branch. dpp is a stress shift, not elastic strain.
-// The start tensor is taken after reversible thermal expansion. Work uses
-// the pressure conjugate to plastic pore volume over this interval.
+// Approximate saturated plastic dissipation by midpoint stress work plus
+// pressure work on plastic pore volume (Coussy, 2004, Ch. 8). Recover the
+// irreversible increment by inverting the return's elastic law after the
+// reversible thermal expansion and excluding the pressure stress shift.
 #pragma acc routine seq
 static double plastic_heat(double bulk, double shear, const double *start,
                            ConstTensorAccessor final, const double *de, double dpp,
@@ -494,8 +494,9 @@ static double plastic_heat(double bulk, double shear, const double *start,
         -heat <= 64 * std::numeric_limits<double>::epsilon() * magnitude ? 0 : heat;
 }
 
-// Maxwell uses a centered viscous strain increment. Memoryless flow uses
-// its instantaneous deviatoric rate instead; neither dissipates bulk work.
+// Newtonian dissipation is deviatoric stress contracted with viscous strain
+// rate. The Maxwell dashpot uses the centered stress and memoryless flow
+// uses the instantaneous deviatoric rate.
 #pragma acc routine seq
 static double viscous_heat(double viscosity, double dt, ConstTensorAccessor rate,
                            const double *start, ConstTensorAccessor final,
@@ -2554,7 +2555,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 heat = plastic_heat(var.mat->bulkm(e), var.mat->shearm(e), heat_start, s,
                                     de, dpp, heat_has_syy, heat_syy_start, syy,
                                     plastic_work_pressure);
-            (*var.shear_heat)[e] = heat / var.dt;
+            (*var.shear_heating_rate)[e] = heat / var.dt;
         }
         if (param.control.is_using_mixed_stress) {
             const double new_trace = use_stressyy ? trace(s) + syy : trace(s);

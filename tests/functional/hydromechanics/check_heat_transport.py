@@ -60,10 +60,10 @@ def study(exe,out,spacings,steps,porosity,restart,*,check_convergence=False):
             cfg['mesh'].update(xlength='1',ylength=str(2*h),zlength=str(2*h),resolution=str(h),meshing_elem_shape='1')
             cfg['control'].update(has_PT='false',is_quasi_static='true',inertial_scaling='1e6',
                 use_global_velocity_scaling='false',has_moving_mesh='false',gravity='0',damping_option='0',
-                fixed_dt=repr(duration/count),has_thermal_diffusion='true',has_fluid_thermal_advection='true',
+                fixed_dt=repr(duration/count),has_thermal_diffusion='true',has_darcy_heat_advection='true',
                 has_poroelastic_pressure_feedback='false')
-            cfg['ic'].update(has_body_force_adjustment='false',temperature_option='4',temp_background='273.15',
-                             temp_anomaly_amplitude='0',pore_pressure_option='1')
+            cfg['ic'].update(has_body_force_adjustment='false',temperature_option='4',temperature_background='273.15',
+                             temperature_anomaly_amplitude='0',pore_pressure_option='1')
             reset_boundaries(cfg['bc'], vbc='1', hbc='0', tbc='0')
             cfg['bc'].update(hbc_x0='2',hbc_x1='2',hbc_val_x0='2',hbc_val_x1='1',
                 tbc_x0='1',tbc_val_x0='274.15',stress_bc_z1='0',stress_val_z1='0')

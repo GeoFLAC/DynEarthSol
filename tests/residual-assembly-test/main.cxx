@@ -814,8 +814,8 @@ static void test_material_trials() {
                        *friction=f.friction, *state=f.state;
             auto* heat = new double_vec(ne,7.);
             auto* pending_heat = new double_vec(ne,17.);
-            m->var.shear_heat = heat;
-            m->var.pending_heat = pending_heat;
+            m->var.shear_heating_rate = heat;
+            m->var.pending_shear_heat = pending_heat;
             m->param.control.has_shear_heating = true;
             auto& p=m->param.mat;
             auto* baseline=new MechanicalState(ne);
@@ -1056,7 +1056,7 @@ static void test_material_trials() {
                         check("rollback delta_plstrain exact",after->delta_plstrain[e]==baseline->delta_plstrain[e],1);
                         check("rollback dyn_fric_coeff exact",after->dyn_fric_coeff[e]==baseline->dyn_fric_coeff[e],1);
                         check("rollback state_variable exact",after->state_variable[e]==baseline->state_variable[e],1);
-                        check("rollback heating power exact",after->shear_heat[e]==baseline->shear_heat[e],1);
+                        check("rollback heating power exact",after->shear_heating_rate[e]==baseline->shear_heating_rate[e],1);
                         check("failed PT does not deposit heat",(*pending_heat)[e],17);
                     }
                     for(int n=0;n<nn;++n) {
@@ -1143,8 +1143,8 @@ static void test_shear_heat_work() {
         MaterialFixture f(MatProps::rh_maxwell, 0.6);
         Fixture& m = *f.m;
         double_vec power(m.var.nelem, 0), pending(m.var.nelem, 0);
-        m.var.shear_heat = &power;
-        m.var.pending_heat = &pending;
+        m.var.shear_heating_rate = &power;
+        m.var.pending_shear_heat = &pending;
         m.param.control.has_shear_heating = true;
         m.param.control.use_global_velocity_scaling = true;
         m.var.motion_dt = 0.25*m.var.dt;
@@ -1153,7 +1153,9 @@ static void test_shear_heat_work() {
         m.pressure_increment.assign(m.var.nnode, 0);
         for (int e = 0; e < m.var.nelem; ++e) m.stress[e][NDIMS] = shear;
         f.update(false);
-        accumulate_shear_heat(m.var);
+        ShearHeatReport report;
+        accumulate_shear_heat(m.var, report);
+        check("positive Maxwell work has no omitted heat", report.omitted_energy, 0);
         for (int e = 0; e < m.var.nelem; ++e) {
             // With no imposed strain, a Maxwell element converts its lost
             // elastic shear energy to heat.
@@ -1173,7 +1175,7 @@ static void test_shear_heat_work() {
         m.param.mat.failure_pressure_coeff = {1};
         f.set_material();
         double_vec power(m.var.nelem, 0), pending_content(m.var.nelem, 0);
-        m.var.shear_heat = &power;
+        m.var.shear_heating_rate = &power;
         m.var.pending_plastic_pore_content = &pending_content;
         const double initial[3] = {-1.8e6, -0.4e6, -1e6};
         f.set_principal(initial);
@@ -1199,11 +1201,13 @@ static void test_shear_heat_work() {
                   pending_content[e], (1-alpha)*volume_strain);
         }
         double_vec pending_heat(m.var.nelem, 1);
-        m.var.pending_heat = &pending_heat;
+        m.var.pending_shear_heat = &pending_heat;
         power[0] = -1;
-        accumulate_shear_heat(m.var);
+        ShearHeatReport report;
+        accumulate_shear_heat(m.var, report);
         check("negative plastic work deposits no heat", pending_heat[0], 1);
         check("accepted shear heating is nonnegative", power[0], 0);
+        check("negative plastic work reports omitted heat", report.omitted_energy, m.var.dt*m.volume[0]);
     }
 }
 
@@ -2411,7 +2415,7 @@ static void test_thermal_subcycling() {
     double_vec pending(m->volume);
     m->param.control.has_thermal_diffusion = false;
     m->param.control.has_shear_heating = true;
-    m->var.pending_heat = &pending;
+    m->var.pending_shear_heat = &pending;
     m->param.bc.surface_temperature = 280;
     flags[0] = BOUNDZ1;
     source.assign(ne,2);
@@ -2419,14 +2423,16 @@ static void test_thermal_subcycling() {
     update_temperature(m->param,m->var,m->temperature,m->tmp_result);
     #pragma acc wait
     for (double t : m->temperature) check("source-only heating adds just the pending heat",t,274);
-    m->param.bc.custom_temperature_boundary = true;
+    m->param.bc.tbc_value[iboundz1] = 281;
+    m->param.bc.has_nondefault_temperature_boundary = true;
     update_temperature(m->param,m->var,m->temperature,m->tmp_result);
     #pragma acc wait
-    check("source-only heating honors a configured surface temperature",m->temperature[0],280);
-    m->param.bc.custom_temperature_boundary = false;
+    check("source-only heating honors a configured surface temperature",m->temperature[0],281);
+    m->param.bc.tbc_value[iboundz1] = std::numeric_limits<double>::quiet_NaN();
+    m->param.bc.has_nondefault_temperature_boundary = false;
     flags[0] = 0;
     source.assign(ne,0);
-    m->var.pending_heat = nullptr;
+    m->var.pending_shear_heat = nullptr;
     m->param.control.has_shear_heating = false;
     m->param.control.has_thermal_diffusion = true;
     m->param.control.has_thermal_pressurization = true;
@@ -2465,7 +2471,7 @@ static void test_thermal_subcycling() {
         check("oversized fixed conduction step is subcycled",m->temperature[n],
               273+decay*(n == 0 ? -NDIMS : 1));
 
-    m->param.control.has_fluid_thermal_advection = true;
+    m->param.control.has_darcy_heat_advection = true;
     reset_material(*m);
     for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
     update_temperature(m->param, m->var, m->temperature, m->tmp_result);
@@ -2516,7 +2522,7 @@ static void test_heat_remap() {
         const conn_t old_connectivity(m->connectivity);
         double_vec energy(m->var.nelem,0);
         energy[0] = 2; energy[1] = 7;
-        m->var.pending_heat = &energy;
+        m->var.pending_shear_heat = &energy;
         ContentRemap remap(m->param,m->var);
         m->var.nelem = 1;
         m->connectivity.resize(1);
@@ -2532,7 +2538,7 @@ static void test_heat_remap() {
         check("pending heat uses current cell count",energy.size(),1);
         const double retained = mode == 0 ? 2 : (mode == 1 ? 2*std::pow(.5,NDIMS) : 0);
         check("removed material does not return its heat",energy[0],retained);
-        m->var.pending_heat = nullptr;
+        m->var.pending_shear_heat = nullptr;
         delete m;
     }
 }
@@ -2639,17 +2645,30 @@ static void test_fluid_heat_transport() {
     p.grain_compressibility={0}; p.fluid_rho0={1200}; p.fluid_heat_capacity={4000};
     p.fluid_alpha={0}; p.hydraulic_perm={1e-12}; p.fluid_visc={1e-3};
     m->param.control.has_hydraulic_diffusion=true;
-    m->param.control.has_fluid_thermal_advection=true;
+    m->param.control.has_thermal_diffusion = true;
     reset_material(*m);
     compute_mass(m->param,m->var,.01,volume_n,mass,capacity,hmass,ymass,m->tmp_result);
     #pragma acc wait
     const double cv=.8*2500*1000+.2*1200*4000;
-    check("rock/water thermal capacity",m->var.mat->thermal_capacity(0)/cv,1);
+    check("rock/water thermal capacity without Darcy heat advection",m->var.mat->vol_heat_capacity(0)/cv,1);
     double total_volume=0;
     for(double v:m->volume) total_volume+=v;
     double total_capacity=0;
     for(double v:capacity) total_capacity+=v;
     check("assembled mixed thermal mass",total_capacity/(cv*total_volume),1);
+    m->pressure.assign(nn, 0);
+    sources.assign(ne, 2.);
+    m->var.dt = .01;
+    for (bool advect : {false, true}) {
+        m->param.control.has_darcy_heat_advection = advect;
+        m->temperature.assign(nn, 300.);
+        update_temperature(m->param, m->var, m->temperature, m->tmp_result);
+        #pragma acc wait
+        for (double t : m->temperature)
+            check("zero-flow radiogenic heating uses the solid mass",t,300.+.01*.8*2500*2/cv);
+    }
+    sources.assign(ne, 0.);
+    m->param.control.has_thermal_diffusion = false;
     for(double gravity : {0.,10.}) {
         m->param.control.gravity=gravity;
         for(int n=0;n<nn;++n) {
@@ -2690,7 +2709,7 @@ static void test_fluid_heat_transport() {
     m->param.bc.surface_temperature=300;
     m->param.bc.mantle_temperature=400;
     m->param.control.gravity=10;
-    m->param.control.has_fluid_thermal_buoyancy=true;
+    m->param.control.has_darcy_thermal_buoyancy=true;
     p.fluid_alpha={.001};
     reset_material(*m);
     for (bool fixed_ends : {false,true}) {
@@ -2730,16 +2749,19 @@ static void test_fluid_heat_transport() {
     compute_mass(m->param,m->var,.01,volume_n,mass,capacity,hmass,ymass,m->tmp_result);
     const double_vec initial=m->temperature;
     m->var.dt=1;
-    m->param.control.has_fluid_thermal_advection=false;
+    m->param.control.has_darcy_heat_advection=false;
     update_temperature(m->param,m->var,m->temperature,m->tmp_result);
     #pragma acc wait
     const double_vec conduction=m->temperature;
     m->temperature=initial;
-    m->param.control.has_fluid_thermal_advection=true;
+    m->param.control.has_darcy_heat_advection=true;
     update_temperature(m->param,m->var,m->temperature,m->tmp_result);
     #pragma acc wait
     for (int n=0;n<nn;++n)
         check("zero-flow heat operator on obtuse elements",m->temperature[n],conduction[n]);
+    m->param.ic.porosity = {0.};
+    reset_material(*m);
+    check("nonporous element retains the solid heat capacity",m->var.mat->vol_heat_capacity(0),2500*1000);
     delete m->var.mat;delete m;
 }
 

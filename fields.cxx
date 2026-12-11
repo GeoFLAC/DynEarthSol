@@ -17,13 +17,13 @@ static void allocate_source_fields(const Param &param, Variables &var)
 {
     const int n = var.nnode;
     delete var.fluid_point_source;
-    var.fluid_point_source = param.injection.enabled ? new double_vec(n,0) : nullptr;
+    var.fluid_point_source = param.fluid_point_sources.enabled ? new double_vec(n,0) : nullptr;
     delete var.heat_source;
-    var.heat_source = param.heat_injection.enabled ? new double_vec(n,0) : nullptr;
-    delete var.inflow_rate;
-    delete var.inflow_heat;
-    var.inflow_rate = param.injection.temperature.empty() ? nullptr : new double_vec(n,0);
-    var.inflow_heat = param.injection.temperature.empty() ? nullptr : new double_vec(n,0);
+    var.heat_source = param.heat_point_sources.enabled ? new double_vec(n,0) : nullptr;
+    delete var.injected_volume_rate;
+    delete var.injected_heat_rate;
+    var.injected_volume_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
+    var.injected_heat_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
 }
 
 void allocate_variables(const Param &param, Variables& var)
@@ -45,8 +45,8 @@ void allocate_variables(const Param &param, Variables& var)
     if (param.control.has_thermal_pressurization)
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
-        var.shear_heat = new double_vec(e, 0);
-        var.pending_heat = new double_vec(e, 0);
+        var.shear_heating_rate = new double_vec(e, 0);
+        var.pending_shear_heat = new double_vec(e, 0);
     }
 
     {
@@ -184,7 +184,8 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
         }
     for (int i = 0; i < NODES_PER_ELEM; ++i)
         for (int j = i+1; j < NODES_PER_ELEM; ++j) {
-            // Clip positive couplings, but by no more than advection adds.
+            // Low-order graph diffusion (Kuzmin and Turek, 2002), limited to
+            // the positive coupling added by advection.
             const double diffusion = std::max(0.0, std::min(std::max(a[i][j], a[j][i]),
                                                             std::max(c[i], c[j])));
             a[i][j] -= diffusion; a[j][i] -= diffusion;
@@ -196,12 +197,12 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
 #pragma acc routine seq
 bool prescribed_temperature(const Param &param, const Variables &var, int n, double &value)
 {
-    if (!param.bc.custom_temperature_boundary && !param.control.has_thermal_diffusion &&
-        !param.control.has_fluid_thermal_advection) return false;
-    const uint flags[6] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
-    for (int i = 0; i < 6; ++i)
-        if (param.bc.tbc[i] == 1 && ((*var.bcflag)[n] & flags[i])) {
-            value = thermal_boundary_value(param,i);
+    if (!param.bc.has_nondefault_temperature_boundary && !param.control.has_thermal_diffusion &&
+        !param.control.has_darcy_heat_advection) return false;
+    const uint flags = (*var.bcflag)[n];
+    for (int i = 0; i < nbdrytypes_hydro; ++i)
+        if (param.bc.tbc[i] == 1 && (flags & (1u << i))) {
+            value = thermal_boundary_value(param, i);
             return true;
         }
     return false;
@@ -209,13 +210,13 @@ bool prescribed_temperature(const Param &param, const Variables &var, int n, dou
 
 void validate_temperature_bcs(const Param &param, const Variables &var, double_vec *temperature)
 {
-    if (!param.bc.custom_temperature_boundary) return;
-    const uint flags[6] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
+    if (!param.bc.has_nondefault_temperature_boundary) return;
     for (int n = 0; n < var.nnode; ++n) {
+        const uint flags = (*var.bcflag)[n];
         bool fixed = false;
         double value = 0;
-        for (int i = 0; i < 6; ++i) {
-            if (param.bc.tbc[i] != 1 || !((*var.bcflag)[n] & flags[i])) continue;
+        for (int i = 0; i < nbdrytypes_hydro; ++i) {
+            if (param.bc.tbc[i] != 1 || !(flags & (1u << i))) continue;
             const double next = thermal_boundary_value(param, i);
             if (!std::isfinite(next) || (fixed && std::abs(next-value) > 1e-12*std::max(1.0, std::abs(value))))
                 die(EXIT_CONFIG_VALUE, "Intersecting temperature boundaries require equal finite values.");
@@ -261,13 +262,13 @@ static double inflow_capacity(const Param &param)
 static void assemble_inflow(const Param &param, const Variables &var, double start, double stop,
                             bool peak_rate = false)
 {
-    const Injection &source = param.injection;
+    const Injection &source = param.fluid_point_sources;
     double_vec injecting(source.num_points);
     for (int p = 0; p < source.num_points; ++p) {
         injecting[p] = source.rate[p] > 0 ? 1.0 : 0.0;
     }
-    assemble_point_sources(source, var.fluid_points, var, var.time, start, stop, *var.inflow_rate, nullptr, &injecting, peak_rate,
-                           peak_rate ? nullptr : var.inflow_heat, peak_rate ? nullptr : &source.temperature);
+    assemble_point_sources(source, var.fluid_points, var, var.time, start, stop, *var.injected_volume_rate, nullptr, &injecting, peak_rate,
+                           peak_rate ? nullptr : var.injected_heat_rate, peak_rate ? nullptr : &source.temperature);
 }
 
 static double temperature_step_limit(const Param &param, const Variables &var, elem_cache &work,
@@ -284,7 +285,7 @@ static double temperature_step_limit(const Param &param, const Variables &var, e
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) deviceptr(prepared)
     for (int e = 0; e < mpi_ee; ++e) {
-        if (param.control.has_fluid_thermal_advection) {
+        if (param.control.has_darcy_heat_advection) {
             double a[NODES_PER_ELEM][NODES_PER_ELEM];
             thermal_transport_operator(param, var, e, a);
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -313,9 +314,9 @@ static double temperature_step_limit(const Param &param, const Variables &var, e
     // Ghost elements take their rows from the ranks that own them.
     mpi_sync(var, work, MpiEntity::Element, NODES_PER_ELEM);
     // Injected fluid relaxes the node towards its temperature at rate rho_f c_f Q_n.
-    const double capacity = var.inflow_rate ? inflow_capacity(param) : 0.0;
+    const double capacity = var.injected_volume_rate ? inflow_capacity(param) : 0.0;
     return nodal_step_limit(var, work, *var.tmass, std::numeric_limits<double>::max(),
-                            var.inflow_rate, capacity);
+                            var.injected_volume_rate, capacity);
 }
 
 double nodal_step_limit(const Variables &var, const elem_cache &work, const double_vec &mass,
@@ -347,15 +348,16 @@ static void temperature_step(const Param &param, const Variables &var,
 {
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-    if (param.heat_injection.enabled) {
-        assemble_point_sources(param.heat_injection,var.heat_points,var,var.time,time-dt,time,*var.heat_source);
-        check_point_source_nodes(param, var, param.heat_injection, var.heat_points, *var.heat_source, true,
+    if (param.heat_point_sources.enabled) {
+        assemble_point_sources(param.heat_point_sources, var.heat_points, var, var.time,
+                               time - dt, time, *var.heat_source);
+        check_point_source_nodes(param, var, param.heat_point_sources, var.heat_points, *var.heat_source, true,
                                  "A heat point source reaches a fixed-temperature node or nonpositive heat capacity.");
     }
-    const double capacity = var.inflow_rate ? inflow_capacity(param) : 0.0;
-    if (var.inflow_rate) {
+    const double capacity = var.injected_volume_rate ? inflow_capacity(param) : 0.0;
+    if (var.injected_volume_rate) {
         assemble_inflow(param, var, time-dt, time);
-        check_point_source_nodes(param, var, param.injection, var.fluid_points, *var.inflow_rate, false,
+        check_point_source_nodes(param, var, param.fluid_point_sources, var.fluid_points, *var.injected_volume_rate, false,
                                  "Fluid injected at a temperature reaches a fixed-temperature node.");
     }
     PROFILE_RANGE(__FUNCTION__);
@@ -372,33 +374,33 @@ static void temperature_step(const Param &param, const Variables &var,
 
             ConstConnAccessor conn = (*var.connectivity)[e];
             ElemCacheAccessor tr = tmp_result[e];
-            const bool transport_heat = param.control.has_thermal_diffusion || param.control.has_fluid_thermal_advection;
+            const bool transport_heat = param.control.has_thermal_diffusion || param.control.has_darcy_heat_advection;
             double rh = transport_heat ?
                 (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM : 0;
-            if (param.control.has_fluid_thermal_advection) rh *= 1-var.mat->phi(e);
+            if (var.mat->use_saturated_heat_capacity) rh *= 1-var.mat->phi(e);
             // Integrate the previous accepted energy, not its old power times
             // this step's possibly different dt. Each substep consumes its share.
-            if (var.pending_heat) rh += (*var.pending_heat)[e] / (NODES_PER_ELEM * var.dt);
+            if (var.pending_shear_heat) rh += (*var.pending_shear_heat)[e] / (NODES_PER_ELEM * var.dt);
             if (!transport_heat) {
                 for (int i = 0; i < NODES_PER_ELEM; ++i) tr[i] = -rh;
                 continue;
             }
             double transport[NODES_PER_ELEM][NODES_PER_ELEM];
-            if (param.control.has_fluid_thermal_advection && !prepared)
+            if (param.control.has_darcy_heat_advection && !prepared)
                 thermal_transport_operator(param, var, e, transport);
-            const double kv = !param.control.has_fluid_thermal_advection && param.control.has_thermal_diffusion
+            const double kv = !param.control.has_darcy_heat_advection && param.control.has_thermal_diffusion
                 ? var.mat->k(e)*(*var.volume)[e] : 0;
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-            if (!param.control.has_fluid_thermal_advection)
+            if (!param.control.has_darcy_heat_advection)
                 get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
 #else
             double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-            if (!param.control.has_fluid_thermal_advection)
+            if (!param.control.has_darcy_heat_advection)
                 get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
             for (int i=0; i<NODES_PER_ELEM; ++i) {
-                if (param.control.has_fluid_thermal_advection) {
+                if (param.control.has_darcy_heat_advection) {
                     double value = -rh;
                     for (int j = 0; j < NODES_PER_ELEM; ++j) {
                         const double entry = prepared ? prepared[e].row[i][j] : transport[i][j];
@@ -461,10 +463,10 @@ static void temperature_step(const Param &param, const Variables &var,
                     const int* lpatch = var.support.local(n);
                     for (int k=0; k<npatch; ++k)
                         tdot += tmp_result[patch[k]][lpatch[k]];
-                    if (param.heat_injection.enabled) tdot -= (*var.heat_source)[n];
+                    if (param.heat_point_sources.enabled) tdot -= (*var.heat_source)[n];
                     // Injected enthalpy relative to the node: rho_f c_f (sum Q T_in - T sum Q).
-                    if (var.inflow_rate)
-                        tdot -= capacity * ((*var.inflow_heat)[n] - temperature[n] * (*var.inflow_rate)[n]);
+                    if (var.injected_volume_rate)
+                        tdot -= capacity * ((*var.injected_heat_rate)[n] - temperature[n] * (*var.injected_volume_rate)[n]);
                     temperature[n] -= dt * tdot / (*var.tmass)[n];
                 }
             }
@@ -487,10 +489,10 @@ void update_temperature(const Param &param, const Variables &var,
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
     int steps = 1;
-    const bool advect_heat = param.control.has_fluid_thermal_advection;
+    const bool advect_heat = param.control.has_darcy_heat_advection;
     const bool check_fixed_conduction = param.control.has_thermal_diffusion && param.control.fixed_dt > 0 &&
-        (param.control.has_thermal_pressurization || var.pending_heat || param.heat_injection.enabled ||
-         param.bc.custom_temperature_boundary);
+        (param.control.has_thermal_pressurization || var.pending_shear_heat || param.heat_point_sources.enabled ||
+         param.bc.has_nondefault_temperature_boundary);
     // With buoyancy off, the pressure and geometry fix the transport operator
     // for this entire thermal update.
     std::unique_ptr<ThermalOperator[]> operators;
@@ -498,7 +500,7 @@ void update_temperature(const Param &param, const Variables &var,
         operators.reset(new ThermalOperator[mpi_element_end(var)]);
     if (advect_heat || check_fixed_conduction) {
         // A short inflow pulse can be faster than its whole-step mean.
-        if (var.inflow_rate) assemble_inflow(param, var, -var.dt, 0, true);
+        if (var.injected_volume_rate) assemble_inflow(param, var, -var.dt, 0, true);
         if (advect_heat || var.mat->thermal_step_limit == 0)
             var.mat->thermal_step_limit = temperature_step_limit(param, var, work, operators.get());
         // Within the bound, dt times every conduction eigenvalue is at most one,
@@ -514,40 +516,50 @@ void update_temperature(const Param &param, const Variables &var,
         temperature_step(param, var, temperature, work, dt,
             -(steps-i-1)*dt, operators.get());
     }
-    if (operators || var.pending_heat) {
+    if (operators || var.pending_shear_heat) {
         #pragma acc wait
     }
-    if (var.pending_heat) std::fill(var.pending_heat->begin(), var.pending_heat->end(), 0.0);
+    if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(), var.pending_shear_heat->end(), 0.0);
 }
 
-void accumulate_shear_heat(const Variables &var)
+void ShearHeatReport::warn(int step)
 {
-    if (!var.pending_heat) return;
+    if (count == 0) return;
+    std::fprintf(stderr, "Warning: through step %d, %zu element updates had negative plastic work "
+                 "(minimum %.17g J/m^3, omitted energy %.17g %s).\n",
+                 step, count, minimum, omitted_energy, NDIMS == 2 ? "J/m" : "J");
+    *this = {};
+    reported = true;
+}
+
+void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
+{
+    if (!var.pending_shear_heat) return;
     #pragma acc wait
     int invalid = 0;
     int negative = 0;
-    double minimum = 0;
+    double minimum = 0, omitted_energy = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
+    #pragma omp parallel for default(none) shared(var) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
     for (int e = 0; e < var.nelem; ++e) {
-        const double power = (*var.shear_heat)[e];
+        const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;
-        negative += density < 0 && std::isfinite(density);
-        minimum = std::min(minimum, density);
-        // The thermal equation receives dissipated energy. Keep a signed work
-        // diagnostic for accepted returns that violate that interpretation.
         const double energy = density * (*var.volume)[e];
-        if (power < 0) (*var.shear_heat)[e] = 0;
-        if (energy > 0) (*var.pending_heat)[e] += energy;
-        if (!(std::isfinite(energy) && std::isfinite((*var.pending_heat)[e]))) invalid = 1;
+        if (power < 0) {
+            ++negative;
+            minimum = std::min(minimum, density);
+            omitted_energy -= energy;
+            (*var.shear_heating_rate)[e] = 0;
+        }
+        if (energy > 0) (*var.pending_shear_heat)[e] += energy;
+        if (!(std::isfinite(energy) && std::isfinite((*var.pending_shear_heat)[e]))) invalid = 1;
     }
     if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
-    if (negative)
-        std::fprintf(stderr, "Warning: step %d has negative plastic work in %d elements "
-                     "(minimum %.17g J/m^3). These elements contribute zero shear heat.\n",
-                     var.steps, negative, minimum);
+    report.count += negative;
+    report.minimum = std::min(report.minimum, minimum);
+    report.omitted_energy += omitted_energy;
 }
 
 void update_strain_rate(const Variables& var, tensor_t& strain_rate)

@@ -794,6 +794,7 @@ struct PressureElement {
     HydraulicHead head;
 };
 
+// Linear thermoporoelastic fluid content (McTigue, 1986), reduced at fixed stress when requested.
 #pragma acc routine seq
 static double thermal_content_coefficient(const MatProps &mat, int e, bool reduced)
 {
@@ -956,10 +957,10 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
 
     // Use the same signed supply rate for both source types over the substep.
     const bool has_wells = param.bc.num_wells > 0;
-    const bool has_points = param.injection.enabled;
+    const bool has_points = param.fluid_point_sources.enabled;
     PointSourceBalance point_balance;
     if (has_points)
-        assemble_point_sources(param.injection,var.fluid_points,var,var.time,start,stop,
+        assemble_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,start,stop,
                                *var.fluid_point_source,&point_balance);
     const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
     double boundary_value[nbdrytypes_hydro] = {};
@@ -1360,13 +1361,13 @@ double unsaturated_remap_offset(const Variables &var, PressureFaces faces, const
 
 ContentRemap::ContentRemap(const Param &param, const Variables &var)
 {
-    if (!param.control.has_hydraulic_diffusion && !var.pending_heat) return;
+    if (!param.control.has_hydraulic_diffusion && !var.pending_shear_heat) return;
     #pragma acc wait
-    if (var.pending_heat) {
+    if (var.pending_shear_heat) {
         heat_density.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
-            heat_density[e] = (*var.pending_heat)[e]/(*var.volume)[e];
-            heat_total += (*var.pending_heat)[e];
+            heat_density[e] = (*var.pending_shear_heat)[e]/(*var.volume)[e];
+            heat_total += (*var.pending_shear_heat)[e];
         }
     }
     if (!param.control.has_hydraulic_diffusion) return;
@@ -1557,7 +1558,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
 {
     #pragma acc wait
     if (!heat_density.empty()) {
-        *var.pending_heat = mapped_heat;
+        *var.pending_shear_heat = mapped_heat;
         double retained = 0;
         for (double energy : mapped_heat) retained += energy;
         std::printf("    Pending heat remap: retained/removed [J] = %.17g %.17g\n",retained,heat_total-retained);

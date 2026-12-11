@@ -5018,8 +5018,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
 
-    validate_temperature_bcs(param, var, var.temperature);
-
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
 
@@ -5065,7 +5063,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (param.mesh.remeshing_option==1 ||
             param.mesh.remeshing_option==13) {
             /* Reset coord0 of the bottom nodes */
-            const bool reset_bottom_temperature = !param.bc.custom_temperature_boundary &&
+            const bool reset_bottom_temperature = param.bc.tbc[iboundz0] == 0 &&
                 param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
@@ -5107,6 +5105,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }
     }
     #pragma acc wait
+
+    validate_temperature_bcs(param, var, var.temperature);
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.

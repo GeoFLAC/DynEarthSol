@@ -157,11 +157,11 @@ SourcePositions source_positions(const Variables &var)
 SourcePositions configured_source_positions(const Param &param)
 {
     SourcePositions at;
-    const Injection &injection = param.injection;
+    const Injection &injection = param.fluid_point_sources;
     at.fluid.resize(std::size_t(injection.num_points)*NDIMS);
     for (int p = 0; p < injection.num_points; ++p)
         point_position(injection, p, &at.fluid[p*NDIMS]);
-    const Injection &heat = param.heat_injection;
+    const Injection &heat = param.heat_point_sources;
     at.heat.resize(std::size_t(heat.num_points)*NDIMS);
     for (int p = 0; p < heat.num_points; ++p)
         point_position(heat, p, &at.heat[p*NDIMS]);
@@ -181,8 +181,8 @@ SourcePositions configured_source_positions(const Param &param)
 void place_sources(const Param &param, Variables &var, const SourcePositions *at)
 {
     #pragma acc wait
-    place_point_sources(param.injection, var, var.fluid_points, at ? &at->fluid : nullptr);
-    place_point_sources(param.heat_injection, var, var.heat_points, at ? &at->heat : nullptr, false);
+    place_point_sources(param.fluid_point_sources, var, var.fluid_points, at ? &at->fluid : nullptr);
+    place_point_sources(param.heat_point_sources, var, var.heat_points, at ? &at->heat : nullptr, false);
     place_well_screens(param, var, at ? &at->wells : nullptr);
     assemble_well_source(param, var);
 }

@@ -70,7 +70,7 @@ inline double hydraulic_temperature_change(const Variables &var, int e)
 #pragma acc routine seq
 inline bool hydraulic_buoyancy(const Param &param)
 {
-    return param.control.has_fluid_thermal_buoyancy;
+    return param.control.has_darcy_thermal_buoyancy;
 }
 
 struct HydraulicHead {

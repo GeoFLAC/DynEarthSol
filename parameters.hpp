@@ -259,8 +259,8 @@ struct Control {
 
     bool is_quasi_static;
     bool has_thermal_diffusion;
-    bool has_fluid_thermal_advection;
-    bool has_fluid_thermal_buoyancy = false;
+    bool has_darcy_heat_advection;
+    bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
@@ -327,12 +327,12 @@ enum HydraulicBoundaryType {
 struct BC {
     double surface_temperature;
     double mantle_temperature;
-    int tbc[6] = {0, 0, 0, 0, 0, 1};
-    double tbc_value[6] = {
+    int tbc[nbdrytypes_hydro] = {0, 0, 0, 0, 0, 1};
+    double tbc_value[nbdrytypes_hydro] = {
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
-    bool custom_temperature_boundary = false;
+    bool has_nondefault_temperature_boundary = false;
 
 
     double winkler_delta_rho;
@@ -506,9 +506,9 @@ struct IC {
     bool gwb_fault_is_gaussian;   // weakzone_option 936: Gaussian across a fault, sigma weakzone_standard_deviation
 
     int temperature_option;
-    double temp_background, temp_anomaly_amplitude;
-    double temp_anomaly_xcenter, temp_anomaly_ycenter, temp_anomaly_zcenter;
-    double temp_anomaly_xsemi_axis, temp_anomaly_ysemi_axis, temp_anomaly_zsemi_axis;
+    double temperature_background, temperature_anomaly_amplitude;
+    double temperature_anomaly_xcenter, temperature_anomaly_ycenter, temperature_anomaly_zcenter;
+    double temperature_anomaly_xwidth, temperature_anomaly_ywidth, temperature_anomaly_zwidth;
     std::string Temp_filename;
     std::string Nodes_filename;
     std::string Connectivity_filename;
@@ -777,7 +777,7 @@ struct Injection {
 };
 
 struct Param {
-    Injection injection, heat_injection;
+    Injection fluid_point_sources, heat_point_sources;
     Sim sim;
     Monitor monitor;
     Mesh mesh;
@@ -1022,7 +1022,7 @@ struct Variables {
     double_vec *heat_source = nullptr;
     // Fluid injected at a prescribed temperature: injected volume rate and its
     // temperature-weighted sum per node, for the injected enthalpy.
-    double_vec *inflow_rate = nullptr, *inflow_heat = nullptr;
+    double_vec *injected_volume_rate = nullptr, *injected_heat_rate = nullptr;
     double time;
     double last_remesh_time; // Deborah-number timescale for the remesh stress blend
     double dt;
@@ -1126,8 +1126,8 @@ struct Variables {
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
     double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
-    double_vec *shear_heat = nullptr; // accepted nonelastic power density (W/m^3)
-    double_vec *pending_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
+    double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
+    double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
     double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)
     PointSourceOwners fluid_points, heat_points;
     WellPieces well_pieces;

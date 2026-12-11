@@ -68,7 +68,7 @@ def config(h, dt, fluid_bulk, outputs):
     cfg = cc.config(h, 1.0, 0.0, steps[-1], dt, 1)
     cfg['sim'].update(modelname='elder', output_step_interval=str(interval))
     cfg['mesh'].update(meshing_option='90', poly_filename='elder.poly', xlength=str(WIDTH))
-    cfg['ic'].update(temperature_option='4', temp_background=repr(cc.T_TOP), temp_anomaly_amplitude='0')
+    cfg['ic'].update(temperature_option='4', temperature_background=repr(cc.T_TOP), temperature_anomaly_amplitude='0')
     cfg['bc'].update(tbc_z0='1', tbc_val_z0=repr(cc.T_TOP + cc.DT), tbc_z1='1', tbc_val_z1=repr(cc.T_TOP),
                      tbc_x0='0', tbc_x1='0', vbc_n0='1', vbc_val_n0='0')
     cfg['mat'].update(hydraulic_perm=f'[{k!r}]', fluid_bulk_modulus=f'[{fluid_bulk!r}]')
