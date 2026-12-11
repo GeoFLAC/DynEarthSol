@@ -10,9 +10,14 @@
 #include "H5Spublic.h"
 #include "array2d.hpp"
 
-// Layout revision of the frame files: each file's "revision" attribute, which a restart
-// checks. Bump it whenever the layout changes.
+// Layout revision of the frame files: each file's "revision" attribute, which the readers
+// and a restart check. Bump it whenever the layout changes.
 #define FILE_REVISION 5
+// Revision of the data that a restart reads, within one FILE_REVISION: each file's
+// "restart_revision" attribute, which only a restart checks. Bump it when a restart reads a
+// new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
+// 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
+#define RESTART_REVISION 1
 
 struct BuildInfo;
 struct CpuInfo;

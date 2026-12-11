@@ -657,10 +657,11 @@ def largest_difference(old, new):
 
 
 # What the current build adds to its checkpoints: the boundary normals that a restart keeps,
-# the velocity conditions in force, and the speed used for timestep and mass scaling.
+# the velocity conditions in force, and the boundary and surface speeds that the time step
+# and the mass scaling read.
 RECORD = ('boundary condition controls version', 'boundary condition control count',
           'boundary condition controls')
-ADDED_FIELDS = ('boundary normals', 'max_vbc_val') + RECORD
+ADDED_FIELDS = ('boundary normals', 'max_vbc_val', 'max_surf_vel') + RECORD
 
 
 def field_name(key):

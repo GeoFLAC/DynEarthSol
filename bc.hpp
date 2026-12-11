@@ -44,7 +44,11 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel);
 void apply_platen_force(const Param& param, const Variables& var, array_t& force);
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
+// save_surface_element_volumes(var, *var.volume_old) goes before the surface move and
+// restore_top_volumes after correct_surface_element, which reads the saved volumes:
+// surface_processes and the MPI surface steps.
 void save_surface_element_volumes(const Variables& var, double_vec& volume);
+void restore_top_volumes(const Variables& var, double_vec& volume);
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume,
                              tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
 // Moves the top nodes by this step's surface process and accumulates what the
@@ -52,7 +56,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 // compute_surface_dh(), this step's change of each top node (surfinfo.dh), then
 // apply_surface_dh(), which moves the top nodes and accumulates.
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
-                               SurfaceInfo& surfinfo, double_vec* volume_before = nullptr);
+                               SurfaceInfo& surfinfo);
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord);
 void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
