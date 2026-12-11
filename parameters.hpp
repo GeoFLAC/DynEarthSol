@@ -688,6 +688,47 @@ struct Monitor {
     bool output_state_variable;
 };
 
+// One rectangular patch (a segment in 2D, per unit strike length).
+struct SlipPatch {
+    double center[NDIMS];   // in m
+    double strike, dip, rake;
+    double length;          // along strike, in m; in 2D it only sizes a moment's slip
+    double width;           // down dip, in m
+    double slip;            // in m
+    double moment;          // if > 0 (in N m), slip = moment / (band's mean shear modulus x length x width)
+};
+
+// Prescribed fault slip, applied as an eigenstrain in a band of elements around each
+// patch (prescribed_slip.hpp). Coordinates: x east, y north, z up; angles in degrees.
+struct Source {
+    int slip_option;
+    double slip_start_time_in_yr;
+    double slip_duration_in_yr;
+    // The two times above in s, each rounded once when the input is read, so that
+    // a compiler cannot fuse the conversion into a later subtraction.
+    double slip_start_time;
+    double slip_duration;
+    double band_halfwidth;      // in mesh.resolution
+
+    // slip_option 1: one rectangular patch (a segment in 2D)
+    double_vec patch_center;    // [x, y, z] (2D: [x, z]), in m
+    double patch_strike;        // also the mechanism of slip_option 2
+    double patch_dip;
+    double patch_rake;
+    double patch_length;        // along strike, in m; 3D only
+    double patch_width;         // down dip, in m
+    double patch_slip;          // in m
+
+    // slip_option 2: the patch a magnitude implies, through a scaling relation
+    double magnitude;           // moment magnitude Mw
+    double_vec hypocenter;      // [x, y, z] (2D: [x, z]), in m
+    int scaling_relation_option;
+
+    // slip_option 3: a table of patches, e.g. from a finite-fault inversion
+    std::string subfault_filename;
+    std::vector<SlipPatch> subfaults;
+};
+
 struct PointCloud {
     const array_t &data;
 
@@ -724,6 +765,7 @@ struct Param {
     Mat mat;
     Markers markers;
     Debug debug;
+    Source source;
 };
 
 // The averaged fields of one step, as a frame writes them (Output), which a remesh carries to
@@ -1078,6 +1120,12 @@ struct Variables {
     // Valid only after an accepted PT solve and until remeshing.
     bool PT_force_residual_valid = false;
     tensor_t *strain_rate = nullptr, *strain = nullptr, *stress = nullptr;
+    // Total eigenstrain of the prescribed slip, per element, selected from the cfg and the
+    // mesh of the ramp's first step. Null outside the ramp and after a remesh, then rebuilt
+    // by prepare_prescribed_slip() at the next step that applies slip; checkpointed while
+    // the ramp runs, so a restart continues with the same band.
+    tensor_t *slip_eigenstrain = nullptr;
+    double slip_step_increment = 0;  // fraction of the prescribed slip in the current physical step
     elem_cache *tmp_result = nullptr;
     double_vec *etmp = nullptr;
     int_vec *etmp_int = nullptr;

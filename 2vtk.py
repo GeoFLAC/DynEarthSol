@@ -106,7 +106,7 @@ import h5py
 from scipy import spatial
 from numpy.linalg  import eigh
 from fractions import Fraction
-from Dynearthsol import Dynearthsol, marker_filename
+from Dynearthsol import Dynearthsol, marker_filename, YEAR2SEC
 
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.
@@ -342,7 +342,7 @@ def process_single_frame(args):
     nnode = des.nnode_list[i]
     nelem = des.nelem_list[i]
     step = des.steps[i]
-    time_in_yr = des.time[i] / (365.2425 * 86400)
+    time_in_yr = des.time[i] / YEAR2SEC
 
     des.read_header(frame)
     suffix = '{0:0=6}'.format(frame)

@@ -122,9 +122,9 @@ endif
 ## $(call needs_rpath,<dir>) -- <dir>, or empty when the loader searches it anyway.
 ## The linker and the loader search an rpath before a compiler wrapper's own
 ## directories, so /usr/lib64 as one gives an MPI's libraries the system copies of
-## what they depend on. LOADER_LIB_DIRS is glibc's "system search path", which
-## differs between distributions; empty (musl, macOS) gives every directory an rpath.
-LOADER_LIB_DIRS := $(subst :, ,$(shell LD_DEBUG=libs LD_PRELOAD=libdes-none.so /bin/sh -c : 2>&1 \
+## what they depend on. LOADER_LIB_DIRS is glibc's "system search path", read without
+## LD_LIBRARY_PATH (it hides system directories); empty (musl, macOS): all get an rpath.
+LOADER_LIB_DIRS := $(subst :, ,$(shell LD_LIBRARY_PATH= LD_DEBUG=libs LD_PRELOAD=libdes-none.so /bin/sh -c : 2>&1 \
 	| sed -n 's/.*search path=\(.*\)(system search path).*/\1/p' | head -1))
 needs_rpath = $(if $(filter-out $(LOADER_LIB_DIRS),$(abspath $(1))),$(1))
 
@@ -637,6 +637,7 @@ SRCS =	\
 	nn-interpolation.cxx \
 	output.cxx \
 	phasechanges.cxx \
+	prescribed_slip.cxx \
 	pseudo_transient.cxx \
 	remeshing.cxx \
 	rheology.cxx \
@@ -684,6 +685,7 @@ INCS =	\
 	parameters.hpp \
 	phasechanges.hpp \
 	point_sources.hpp \
+	prescribed_slip.hpp \
 	profile_range.hpp \
 	pseudo_transient.hpp \
 	remesh-scratch.hpp \

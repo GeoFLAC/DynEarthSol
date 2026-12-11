@@ -123,7 +123,7 @@ def main():
     assert steps(out, 'avgwait') == [0, 500, 1000, 1300], steps(out, 'avgwait')
     full_window(out, 'avgwait', 3)
 
-    year = 365.2425 * 86400
+    year = 365.2422 * 86400
     run(exe, src, out, 'avgtime', max_time_in_yr=97, **avg)
     run(exe, src, out, 'avgtimewait', max_time_in_yr=97, **wait)
     run(exe, src, out, 'plaintime', max_time_in_yr=97)
