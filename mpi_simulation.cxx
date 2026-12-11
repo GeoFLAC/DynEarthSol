@@ -499,6 +499,9 @@ const char* op_name(MpiOp op) {
         OP_NAME(InitialPT);
         OP_NAME(Surface);
         OP_NAME(SurfaceTopography);
+#ifndef THREED
+        OP_NAME(SurfaceTimeStep);
+#endif
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
         OP_NAME(PrescribedSlip);
@@ -615,6 +618,7 @@ struct MpiSimulation::Impl {
     mpi_host_vector<unsigned char> bytes;
     mpi_host_vector<double> send, recv, scatter, reduced;
     mpi_host_vector<int> reduced_int, send_int, recv_int;
+    mpi_host_vector<long long> reduced_long;
     int_vec counts, offsets, queries_n, queries_e;
     array_t average_coord;
     tensor_t average_strain, average_stress;
@@ -1004,7 +1008,8 @@ struct MpiSimulation::Impl {
 #ifdef THREED
         return true;
 #else
-        if (param.control.surface_process_option != 1) return true;
+        // Each owned node has all its incident facets. Only the 2D box stencil needs x neighbors.
+        if (param.control.surface_process_option != 1 || param.mesh.geometry_option != 0) return true;
         const int_vec& top = *master->surfinfo.top_nodes;
         int_vec owner(master->nnode, 0);
         for (int r=0; r<size; ++r)
@@ -1037,29 +1042,10 @@ struct MpiSimulation::Impl {
 #ifdef THREED
         const int nsurf = surf.etop;
 #else
-        const int nsurf = std::max(surf.ntop - 1, 0);
+        const int nsurf = param.mesh.geometry_option == 0 ? std::max(surf.ntop - 1, 0) : 0;
 #endif
         surface_etmp.resize(nsurf);
         surface_terms.resize(nsurf, false);
-    }
-
-    // A rank sees only part of a ghost top node's facets: ghosts take this step's dh from their owners.
-    void share_surface_dh() {
-        Variables& var = local;
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int i=0; i<var.surfinfo.ntop; ++i)
-            (*var.ntmp)[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
-        #pragma acc wait
-        exchange(MpiEntity::Node, {{var.ntmp->data(), 1}});
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int i=0; i<var.surfinfo.ntop; ++i)
-            (*var.surfinfo.dh)[i] = (*var.ntmp)[(*var.surfinfo.top_nodes)[i]];
     }
 
     // Onto root, the surface accumulators SurfaceTopography leaves on the ranks: dhacc and this
@@ -1205,7 +1191,7 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::Coordinate:
-            update_coordinate(var, *var.coord);
+            update_coordinate(param, var, *var.coord);
             exchange(MpiEntity::Node, {{var.coord->data(), NDIMS}});
             break;
         case MpiOp::Rotation:
@@ -1234,6 +1220,12 @@ struct MpiSimulation::Impl {
                 master->global_dt_min = var.global_dt_min;
             }
             break;
+#ifndef THREED
+        case MpiOp::SurfaceTimeStep:
+            scalar = radial_surface_dt_limit(param, var);
+            allreduce(&scalar, 1, MPI_DOUBLE, MPI_MIN, reduced);
+            break;
+#endif
         case MpiOp::Residual:
             scalar = calculate_residual_force(var, *var.force_residual);
             if (rank == 0) master->l2_residual = scalar;
@@ -1266,18 +1258,22 @@ struct MpiSimulation::Impl {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment
                 // (2D) holds only ghost top nodes and has nothing to diffuse over.
+                double_vec* etmp = var.etmp;
+                elem_cache* terms = var.tmp_result;
                 if (!surface_etmp.empty()) {
-                    double_vec* etmp = var.etmp;
-                    elem_cache* terms = var.tmp_result;
                     var.etmp = &surface_etmp;
                     var.tmp_result = &surface_terms;
-                    compute_surface_dh(param, var, *var.coord);
-                    #pragma acc wait
-                    var.etmp = etmp;
-                    var.tmp_result = terms;
                 }
-                share_surface_dh();
-                apply_surface_dh(var, *var.coord, var.surfinfo);
+                if (param.mesh.geometry_option != 0)
+                    update_surface_topography(param, var, *var.coord, var.surfinfo, true);
+                else {
+                    if (!surface_etmp.empty())
+                        compute_surface_dh(param, var, *var.coord);
+                    share_surface_dh(var);
+                    apply_surface_dh(param, var, *var.coord, var.surfinfo);
+                }
+                var.etmp = etmp;
+                var.tmp_result = terms;
                 allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;
@@ -1394,6 +1390,9 @@ struct MpiSimulation::Impl {
         case MpiOp::Average:
         case MpiOp::Metrics:
         case MpiOp::TimeStep:
+#ifndef THREED
+        case MpiOp::SurfaceTimeStep:
+#endif
         case MpiOp::Residual:
         case MpiOp::Report:
             break;
@@ -1773,6 +1772,10 @@ int MpiSimulation::sum(int value) {
     MPI_Allreduce(&value, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     impl_->communication_s += MPI_Wtime() - start;
     return total;
+}
+
+void MpiSimulation::sum(long long* data, int count) {
+    impl_->allreduce(data, count, MPI_LONG_LONG, MPI_SUM, impl_->reduced_long);
 }
 
 void MpiSimulation::maximum(int* data, int count) {

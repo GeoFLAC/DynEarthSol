@@ -104,7 +104,8 @@ public:
     // phase_change_option 3: Z = topo.zeff(x), below the CURRENT free surface, so a rigid
     // vertical motion of the whole mesh does not change it, and P is the pressure that
     // mat.phase_change_pressure_option selects. xzeff is the marker's coordinate with its last
-    // axis replaced by Z: its position in the serpentinization grid's (x, zeff) space.
+    // axis replaced by Z. In 2D spherical geometry its horizontal coordinate is
+    // the wrapped arc from the configured midpoint, independent of the current profile cut.
     #pragma acc routine seq
     void get_ZPT(const Param& param, const Variables& var, int m, const SurfaceTopo& topo,
                  double &Z, double &P, double &T, double (&xzeff)[NDIMS]) const;

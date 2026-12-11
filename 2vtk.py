@@ -104,6 +104,8 @@ os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
 
 import h5py
 from scipy import spatial
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import breadth_first_order
 from numpy.linalg  import eigh
 from fractions import Fraction
 from Dynearthsol import Dynearthsol, marker_filename, YEAR2SEC
@@ -190,6 +192,16 @@ if npmajor < 1 or (npmajor == 1 and npminor < 8):
     eigh_vectorized = False
 
 
+MELT_3D = '-melt takes the depth below a 2D surface; a 3D spherical run has none.'
+
+
+def read_elevation(des, frame):
+    try:
+        return des.read_field(frame, 'elevation')
+    except KeyError:
+        return None
+
+
 def averaged_name(des, frame, name):
     '''"<name> averaged" where the frame holds it with rows, else name. Frames of earlier builds
     hold empty ones after a restart that had opened no averaging window yet.'''
@@ -198,7 +210,9 @@ def averaged_name(des, frame, name):
         return averaged if averaged in f and f[averaged].shape[0] > 0 else name
 
 
-def calculate_derived_data(des, frame):
+def calculate_derived_data(des, frame, *, elevation=...):
+    if elevation is ...:
+        elevation = read_elevation(des, frame)
     point_data = {}
     cell_data = {}
     
@@ -212,6 +226,17 @@ def calculate_derived_data(des, frame):
     disp[:,0:des.ndims] = coord - coord0
     point_data['total displacement'] = (disp, 3)
     
+    if elevation is not None:
+        # Radial height and the initial angular position in degrees.
+        r = np.linalg.norm(coord, axis=1)
+        r0 = np.linalg.norm(coord0, axis=1)
+        point_data['horizon'] = (elevation - r + r0, 1)
+        if des.ndims == 2:
+            point_data['location_angle'] = (np.degrees(angle_from_z(coord0)), 1)
+        else:
+            point_data['longitude'] = (np.degrees(np.arctan2(coord0[:,1], coord0[:,0])), 1)
+            point_data['latitude'] = (np.degrees(np.arctan2(coord0[:,2], np.hypot(coord0[:,0], coord0[:,1]))), 1)
+
     # Element-based
     # Strain Rate: the averaged one, as for the stress below
     strain_rate = des.read_field(frame, averaged_name(des, frame, 'strain-rate'))
@@ -255,14 +280,38 @@ def calculate_derived_data(des, frame):
 
         melting = np.zeros(sI.shape)
 
-        # find surface
         bcflag = des.read_field(frame, 'bcflag')
-        filter = Filter()
-        surfx, surfz = filter.node(coord[:,0],coord[:,1],bcflag)
-        orders = np.argsort(surfx)
-        surface = np.vstack((surfx[orders],surfz[orders]))
-        
-        depth = np.interp(ecoord[:,0], surface[0], surface[1]) - ecoord[:,1]
+        if elevation is None:
+            # find surface
+            filter = Filter()
+            surfx, surfz = filter.node(coord[:,0],coord[:,1],bcflag)
+            orders = np.argsort(surfx)
+            surface = np.vstack((surfx[orders],surfz[orders]))
+
+            depth = np.interp(ecoord[:,0], surface[0], surface[1]) - ecoord[:,1]
+        elif des.ndims == 3:
+            raise ValueError(MELT_3D)
+        else:
+            # the depth along the radius below the top (BOUNDZ1) at the same angle, around a full
+            # annulus periodically. A sector's angles run on through its mesh from an end of the
+            # top, so an element past the top's ends (under a slanting wall) takes the end on its
+            # own side.
+            radius = np.median(r - elevation)
+            top = (bcflag & 32) != 0
+            ends = top_arc(connectivity, top)[1]
+            full = len(ends) == 0
+            if full:
+                node_angle, elem_angle = angle_from_z(coord), angle_from_z(ecoord)
+            elif len(ends) == 2:
+                node_angle = unwrapped_angles(coord, connectivity, ends[0])
+                near = node_angle[connectivity].mean(axis=1)
+                elem_angle = near + np.remainder(angle_from_z(ecoord) - near + np.pi, 2*np.pi) - np.pi
+            else:
+                raise ValueError('the top of frame %d has %d ends, not 0 or 2' % (frame, len(ends)))
+            orders = np.argsort(node_angle[top])
+            surf = np.interp(elem_angle, node_angle[top][orders], elevation[top][orders],
+                             period=2*np.pi if full else None)
+            depth = surf - (np.linalg.norm(ecoord, axis=1) - radius)
         pressure = depth * 9.8 * 2900.
         
         melting[:] = -1000
@@ -272,16 +321,58 @@ def calculate_derived_data(des, frame):
         
     return point_data, cell_data
 
-def column_fields(des, frame):
+def angle_from_z(x):
+    '''The angle of each 2D point x from +z toward +x, in radians.'''
+    return np.arctan2(x[:,0], x[:,1])
+
+
+def element_edges(connectivity):
+    '''The three edges of each 2D element, as node pairs.'''
+    return connectivity.astype(np.int64)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+
+
+def top_arc(connectivity, top):
+    '''The top's boundary edges in a 2D mesh (on one element, both nodes on the top) and the
+    nodes on one such edge: none around a full annulus, an open arc's two ends in a sector.'''
+    nnode = len(top)
+    pairs = np.sort(element_edges(connectivity), axis=1)
+    keys, count = np.unique(pairs[:, 0] * nnode + pairs[:, 1], return_counts=True)
+    edges = np.c_[keys // nnode, keys % nnode][count == 1]
+    edges = edges[top[edges].all(axis=1)]
+    ends = np.flatnonzero(np.bincount(edges.ravel(), minlength=nnode) == 1)
+    return edges, ends
+
+
+def unwrapped_angles(coord, connectivity, root):
+    '''Each node's angle (from +z toward +x) carried on from root along the mesh's edges without
+    a jump: for a 2D mesh that does not go around the centre, as a sector's does not.'''
+    nnode = len(coord)
+    theta = angle_from_z(coord)
+    pairs = element_edges(connectivity)
+    graph = coo_matrix((np.ones(len(pairs)), (pairs[:,0], pairs[:,1])), shape=(nnode, nnode))
+    _, parent = breadth_first_order(graph.tocsr(), root, directed=False,
+                                    return_predecessors=True)
+    parent[parent < 0] = root   # the root, and any node no element uses
+    # the turn from each node's parent, summed up to the root by pointer jumping
+    turn = np.remainder(theta - theta[parent] + np.pi, 2*np.pi) - np.pi
+    up = parent
+    while (up != root).any():
+        turn, up = turn + turn[up], up[up]
+    return theta[root] + turn
+
+
+def column_fields(des, frame, *, spherical):
     '''The derived fields that are one column of a frame array, as DES writes them: the
     initial position (horizon, location_x, location_y) and, with output_tensor_components,
     each tensor component. {name: (source array, column)}. A strain-rate or stress component
     is a column of the averaged tensor where the frame holds one (averaged_name()).'''
     if frame != getattr(des, '_header_frame', None):
         des.read_header(frame)
-    fields = {'horizon': ('coord0', des.ndims - 1), 'location_x': ('coord0', 0)}
-    if des.ndims == 3:
-        fields['location_y'] = ('coord0', 1)
+    fields = {}
+    if not spherical:
+        fields.update(horizon=('coord0', des.ndims - 1), location_x=('coord0', 0))
+        if des.ndims == 3:
+            fields['location_y'] = ('coord0', 1)
     if output_tensor_components:
         for name in ('strain', 'strain-rate', 'stress'):
             for d, c in enumerate(des.component_names):
@@ -292,7 +383,7 @@ def column_fields(des, frame):
 def frame_derived_fields(des, frame):
     '''The derived fields that DES wrote into the frame (sim.derived_fields), as
     (point_data, cell_data) of {name: (values, components)}.'''
-    point_names = ('horizon', 'location_x', 'location_y')
+    point_names = ('horizon', 'location_x', 'location_y', 'location_angle', 'longitude', 'latitude')
     cell_names = ['strain I', 'strain II', 'strain-rate II log10', 'stress I', 'stress II',
                   'effective viscosity', 's1', 's3', 'heat flux']
     if frame != getattr(des, '_header_frame', None):
@@ -311,16 +402,16 @@ def frame_derived_fields(des, frame):
     return found
 
 
-def derived_data(des, frame):
+def derived_data(des, frame, *, elevation):
     '''The calculated fields of a .vtu: this script's, and the ones DES wrote into the frame,
     which win over this script's of the same name unless -o.'''
-    point_data, cell_data = calculate_derived_data(des, frame)
+    point_data, cell_data = calculate_derived_data(des, frame, elevation=elevation)
     for data, held in zip((point_data, cell_data), frame_derived_fields(des, frame)):
         for name, value in held.items():
             if not (overwrite_frame_fields and name in data):
                 data[name] = value
     # A column field the frame does not hold: the column itself.
-    for name, (src, column) in column_fields(des, frame).items():
+    for name, (src, column) in column_fields(des, frame, spherical=elevation is not None).items():
         data = point_data if src == 'coord0' else cell_data
         if name not in data:
             data[name] = (des.read_field(frame, src)[:, column], 1)
@@ -369,8 +460,8 @@ def process_single_frame(args):
             # reports this once across all workers and selected frame ranges.
             pt_residual_missing = True
         
-        # Calculate derived data, with the fields DES wrote into the frame
-        point_data, cell_data = derived_data(des, frame)
+        elevation = read_elevation(des, frame)
+        point_data, cell_data = derived_data(des, frame, elevation=elevation)
 
         # Write Point Data
         for name, (data, comps) in point_data.items():
@@ -408,6 +499,8 @@ def process_single_frame(args):
         '''
 
         convert_field(des, frame, 'temperature', fvtu)
+        if elevation is not None:
+            vtk_dataarray(fvtu, elevation, 'elevation')
         convert_field(des, frame, 'bcflag', fvtu)
         #convert_field(des, frame, 'mass', fvtu)
         #convert_field(des, frame, 'tmass', fvtu)
@@ -572,7 +665,8 @@ def process_vtkhdf_update(args):
                 f[link_name] = h5py.SoftLink(path)
 
             # Calculate derived data; a field DES wrote stays unless -o
-            point_data, cell_data = calculate_derived_data(des, frame)
+            elevation = read_elevation(des, frame)
+            point_data, cell_data = calculate_derived_data(des, frame, elevation=elevation)
             held_point, held_cell = ({}, {}) if overwrite_frame_fields else \
                 frame_derived_fields(des, frame)
 
@@ -588,7 +682,7 @@ def process_vtkhdf_update(args):
 
             # A column field is a virtual dataset of its column, in the source's group, as DES
             # writes it; one that the frame holds stays, also with -o.
-            for name, (src, column) in column_fields(des, frame).items():
+            for name, (src, column) in column_fields(des, frame, spherical=elevation is not None).items():
                 grid = next('/VTKHDF/grid/' + g + '/' for g in ('PointData', 'CellData')
                             if src in f['/VTKHDF/grid/' + g])
                 if name in f[grid]:
@@ -785,6 +879,17 @@ def main(modelname, start, end, delta):
         end = len(frames)
 
     selected = series[start:end:delta]
+    # -melt takes the depth below a 2D surface: any selected 3D frame that carries the elevation
+    # (a spherical run's) stops the command here, before a worker converts or updates a frame
+    if output_melting:
+        for d, i in selected:
+            if d.ndims != 3:
+                continue
+            with h5py.File(d.get_fn(d.frames[i]), 'r') as save:
+                if 'elevation' not in save:
+                    continue
+            print('Error: ' + MELT_3D, file=sys.stderr)
+            sys.exit(1)
     # a parent's files go under its own name, to be linked or listed as ours, unless -copy
     # writes them under ours; -u updates every frame in its own file whatever the name
     def own_prefix(d):

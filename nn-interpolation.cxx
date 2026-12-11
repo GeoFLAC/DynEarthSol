@@ -7,6 +7,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "barycentric-fn.hpp"
+#include "geometry.hpp"
 #include "mesh.hpp"
 #include "utils.hpp"
 #include "knn.hpp"
@@ -17,26 +18,62 @@
 
 namespace {
 
+    void interpolation_centers(const array_t &coord, const conn_t &connectivity,
+                               array_t &points, bool is_surface, double radius)
+    {
+        const int n = points.size();
+        const bool flat_surface = is_surface && radius == 0.0;
+        const int ncomponents = flat_surface ? NDIMS - 1 : NDIMS;
+        for (int d = 0; d < ncomponents; ++d)
+            average_nodal_to_elem(coord.component_const(d), connectivity,
+                                  n, points.component(d), is_surface);
+        if (flat_surface) points.zero_component(NDIMS - 1);
+
+        // Spherical neighbours are ordered by angular distance, independent of height.
+        if (radius > 0.0) {
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(points) firstprivate(n, radius)
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int i = 0; i < n; ++i) put_at_radius(radius, points[i]);
+        }
+        #pragma acc wait
+    }
+
+    #pragma acc routine seq
+    bool same_facet(ConstArrayIndirectAccessor a, ConstArrayIndirectAccessor b)
+    {
+        // Centroids on the same ray can belong to different facets.
+        for (int i = 0; i < NODES_PER_FACET; ++i) {
+            bool found = false;
+            for (int j = 0; j < NODES_PER_FACET; ++j) {
+                bool equal = true;
+                for (int d = 0; d < NDIMS; ++d)
+                    equal = equal && a[i][d] == b[j][d];
+                if (equal) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
     void find_nearest_neighbor(const Variables &var, KNN &kdtree,
+                               const array_t &old_coord, const conn_t &old_connectivity,
                                int_vec &idx, int_vec &is_changed,
                                int_vec &idx_changed, int_vec &changed,
-                               bool is_surface)
+                               bool is_surface, double radius)
     {
         PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         double eps = 1e-15;
         int nqueries = is_surface ? var.bfacets[iboundz1]->size() : var.nelem;
-        int ncomponents = is_surface ? NDIMS-1 : NDIMS;
         conn_t *connectivity = is_surface ? var.connectivity_surface : var.connectivity;
 
         array_t queries(nqueries);
-
-        for (int d= 0; d < ncomponents; d++)
-            average_nodal_to_elem(var.coord->component_const(d), *connectivity, nqueries, queries.component(d), is_surface);
-
-        if (is_surface) queries.zero_component(NDIMS-1);
-
-        #pragma acc wait
+        interpolation_centers(*var.coord, *connectivity, queries, is_surface, radius);
 
         {
             printf(is_surface ? "    Top surface:      "
@@ -48,12 +85,18 @@ namespace {
         neighbor* neighbors = kdtree.search(queries, nqueries, 1, false);
 
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(neighbors,idx,is_changed,nqueries,eps)
+        #pragma omp parallel for default(none) shared(var, connectivity, old_coord, old_connectivity, \
+            neighbors, idx, is_changed, nqueries, eps) firstprivate(radius)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
         for (int i=0; i<nqueries; i++) {
-            idx[i] = int(neighbors[i].idx);
-            is_changed[i] = (neighbors[i].dist2 < eps) ? 0 : 1;
+            const int e = int(neighbors[i].idx);
+            idx[i] = e;
+            bool same = neighbors[i].dist2 < eps;
+            if (same && radius > 0.0)
+                same = same_facet(var.coord->view_const((*connectivity)[i]),
+                                  old_coord.view_const(old_connectivity[e]));
+            is_changed[i] = same ? 0 : 1;
         }
 
         int nchanged = 0;
@@ -76,7 +119,7 @@ namespace {
                               ratio_t &ratios_vec,
                               double_vec &empty_vec,
                               int_vec &changed,
-                              bool is_surface)
+                              bool is_surface, double radius)
     {
         PROFILE_RANGE_DETAIL(__FUNCTION__);
         const int neta0 = is_surface ? 20 : 10; // larger neta0, more accurate mapping
@@ -190,7 +233,7 @@ namespace {
 
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, ptr_conn, nnode_cell, start, end, \
-                sample_eta, nsample, queries, changed)
+                sample_eta, nsample, queries, changed) firstprivate(radius)
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i=start; i<end; i++) {
@@ -205,6 +248,7 @@ namespace {
                         for (int n=0; n<nnode_cell; n++)
                             x[d] += coord[n][d] * sample_eta[j][n];
                     }
+                    if (radius > 0.0) put_at_radius(radius, x);
                 }
             }
 
@@ -214,7 +258,7 @@ namespace {
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, bary, is_changed, \
                 elems_vec, ratios_vec, empty_vec, sample_eta, \
-                nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el)
+                nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el, radius)
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
             for (int i=start; i<end; i++) {
@@ -282,14 +326,11 @@ namespace {
                 }
 
                 if (elem_size == 1) {
-                    // This happens when the part of the new element inside the old mesh lies
-                    // in one old element (any rest is new material outside the old mesh).
-                    // Mark the element as unchanged instead to keep the result
-                    // of nearest neighbor interpolation. The ancestor is recorded only for
-                    // RemeshScratch::split_parent: inject_field skips is_changed <= 0.
                     elems_vec[i][0] = elem_keys[0];
                     ratios_vec[i][0] = 1.0;
-                    is_changed[e] = -1;
+                    // A facet with a closer angular centroid need not cover the target.
+                    // Use the covering facet for spherical surface fields.
+                    if (radius == 0.0) is_changed[e] = -1;
                     continue;
                 }
 
@@ -308,7 +349,7 @@ namespace {
     }
 
 
-    void prepare_interpolation(Variables &var,
+    void prepare_interpolation(const Param& param, Variables &var,
                                const Barycentric_transformation &bary,
                                const array_t &old_coord,
                                const conn_t &old_connectivity,
@@ -328,17 +369,9 @@ namespace {
 #ifdef NPROF_DETAIL
         nvtxRangePush("create kdtree for old elements");
 #endif
-        int ncomponents = is_surface ? NDIMS-1 : NDIMS;
-
+        const double radius = is_surface ? top_radius(param) : 0.0;
         array_t points(old_npoint);
-
-        for (int d= 0; d < ncomponents; d++)
-            average_nodal_to_elem(old_coord.component_const(d), old_connectivity,
-                                  old_npoint, points.component(d), is_surface);
-
-        if (is_surface) points.zero_component(NDIMS-1);
-
-        #pragma acc wait
+        interpolation_centers(old_coord, old_connectivity, points, is_surface, radius);
 
 #if defined(ACC) && !defined(USEMPI)
         array_t point_tmp(1);
@@ -354,9 +387,11 @@ namespace {
         nvtxRangePop();
 #endif
 
-        find_nearest_neighbor(var, kdtree, idx, is_changed, idx_changed, changed, is_surface);
+        find_nearest_neighbor(var, kdtree, old_coord, old_connectivity,
+                              idx, is_changed, idx_changed, changed, is_surface, radius);
 
-        find_acm_elem_ratios(var, bary, is_changed, kdtree, old_npoint, elems_vec, ratios_vec, empty_vec, changed, is_surface);
+        find_acm_elem_ratios(var, bary, is_changed, kdtree, old_npoint,
+                             elems_vec, ratios_vec, empty_vec, changed, is_surface, radius);
 
     }
 
@@ -636,7 +671,7 @@ namespace {
 } // anonymous namespace
 
 
-void nearest_neighbor_interpolation(Variables &var,
+void nearest_neighbor_interpolation(const Param& param, Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
@@ -667,7 +702,7 @@ void nearest_neighbor_interpolation(Variables &var,
         ratio_t ratios_vec;
         double_vec empty_vec; // radio between old element and boundary empty
 
-        prepare_interpolation(var, bary, old_coord, old_connectivity, \
+        prepare_interpolation(param, var, bary, old_coord, old_connectivity, \
                 idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
 
         // rs.split_parent, so the replenisher assigns a one-ancestor element its parent's

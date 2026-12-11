@@ -15,6 +15,8 @@
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "bc.hpp"
+#include "geometry.hpp"
+#include "mmg_utils.hpp"
 
 
 static void declare_point_source(opt::Registry &cfg, const char *section,
@@ -276,7 +278,58 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.ylength", opt::value<double>(&p.mesh.ylength)->required(),
          "Length of y (in meters), for 3D only")
         ("mesh.zlength", opt::value<double>(&p.mesh.zlength)->required(),
-         "Length of z (in meters)")
+         "Length of z (in meters). With mesh.geometry_option = 1, the shell thickness below "
+         "mesh.outer_radius.")
+
+        ("mesh.geometry_option", opt::value<int>(&p.mesh.geometry_option)->default_value(0),
+         "Shape of the domain.\n"
+         "0: box, x in [0, xlength], z in [-zlength, 0] (and y in [0, ylength] in 3D).\n"
+         "1: spherical, centred at the origin, with the top surface at radius mesh.outer_radius "
+         "and mesh.zlength the shell thickness. In 2D an annulus in the x-z plane, or the sector "
+         "of it between mesh.angle_min and mesh.angle_max. In 3D the chunk between mesh.lon_min, "
+         "mesh.lon_max, mesh.lat_min and mesh.lat_max (z toward the north pole, x toward longitude "
+         "0); its longitude walls are slant boundaries n0 and n1 and its latitude walls the y0 "
+         "(south) and y1 (north) sides; or, with mesh.chunk_option 1, a chunk bounded by four "
+         "great circles, and with 2 the full shell. Gravity points to the centre; mesh.xlength and "
+         "mesh.ylength do not shape the domain but for mesh.chunk_option 1. mesh.meshing_option 1 "
+         "generates the domain; 90 and 91 read a .poly file in the same centred coordinates.\n")
+        ("mesh.outer_radius", opt::value<double>(&p.mesh.outer_radius)->default_value(6371e3),
+         "Radius of the top (reference) surface with mesh.geometry_option = 1 (in meters). "
+         "Depth is measured from it.")
+        ("mesh.angle_min", opt::value<double>(&p.mesh.angle_min)->default_value(-10),
+         "First angular bound of a 2D mesh.geometry_option = 1 domain (in degrees, measured from "
+         "+z toward +x). Its side wall is slant boundary n0 (bc.vbc_n0).")
+        ("mesh.angle_max", opt::value<double>(&p.mesh.angle_max)->default_value(10),
+         "Second angular bound, as mesh.angle_min; its side wall is slant boundary n1 (bc.vbc_n1). "
+         "angle_max - angle_min = 360 makes a full annulus, which has no side wall.")
+        ("mesh.lon_min", opt::value<double>(&p.mesh.lon_min)->default_value(-10),
+         "Western longitude of a 3D mesh.geometry_option = 1 chunk (in degrees); its wall is "
+         "slant boundary n0 (bc.vbc_n0).")
+        ("mesh.lon_max", opt::value<double>(&p.mesh.lon_max)->default_value(10),
+         "Eastern longitude of the chunk (in degrees); its wall is slant boundary n1 (bc.vbc_n1).")
+        ("mesh.lat_min", opt::value<double>(&p.mesh.lat_min)->default_value(-10),
+         "Southern latitude of the chunk (in degrees); its wall is the y0 side (bc.vbc_y0).")
+        ("mesh.lat_max", opt::value<double>(&p.mesh.lat_max)->default_value(10),
+         "Northern latitude of the chunk (in degrees); its wall is the y1 side (bc.vbc_y1).")
+        ("mesh.chunk_option", opt::value<int>(&p.mesh.chunk_option)->default_value(0),
+         "Shape of a 3D mesh.geometry_option = 1 chunk.\n"
+         "0: between mesh.lon_min, lon_max, lat_min and lat_max.\n"
+         "1: bounded by four great circles, centred at mesh.chunk_center_lon and "
+         "chunk_center_lat. Its center lines, along its x and y axes, are mesh.xlength and "
+         "mesh.ylength long at mesh.outer_radius, and its y axis points to mesh.chunk_azimuth. A "
+         "point at angles a and b from the centre along the two axes lies on c + tan(a) x + tan(b) "
+         "y (c, x, y unit vectors), so the walls at a = +-xlength / (2 outer_radius) and b = "
+         "+-ylength / (2 outer_radius) are planes through the centre of the Earth: slant boundaries "
+         "n0 (-x), n1 (+x), n2 (-y) and n3 (+y).\n"
+         "2: the full shell, without walls. Both spheres are cubed spheres, nodes about "
+         "mesh.resolution apart on the outer one.")
+        ("mesh.chunk_center_lon", opt::value<double>(&p.mesh.chunk_center_lon)->default_value(0),
+         "Longitude of the centre of a mesh.chunk_option 1 chunk (in degrees).")
+        ("mesh.chunk_center_lat", opt::value<double>(&p.mesh.chunk_center_lat)->default_value(0),
+         "Latitude of the centre of a mesh.chunk_option 1 chunk (in degrees).")
+        ("mesh.chunk_azimuth", opt::value<double>(&p.mesh.chunk_azimuth)->default_value(0),
+         "Azimuth of the y axis of a mesh.chunk_option 1 chunk at its centre (in degrees, clockwise "
+         "from north); its x axis points 90 degrees clockwise from it.")
 
         ("mesh.resolution", opt::value<double>(&p.mesh.resolution)->required(),
          "Spatial resolution (in meters)")
@@ -309,11 +362,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Set <= 0 to disable the cap (Triangle default: unlimited).")
         // for 3D only
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
-         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), 3D only. "
+         "TetGen minimum dihedral angle of the initial mesh (degrees), for 3D only. "
          "Must be finite. With mesh.max_ratio > 0, the angle must be in [0, 45).")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
-         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. A finite nonpositive "
-         "value turns the bound off. A positive value must be finite and at least 1.2.")
+         "TetGen maximum circumradius to shortest edge ratio of the initial mesh, for 3D only. "
+         "A finite nonpositive value turns the bound off. A positive value must be finite and "
+         "at least 1.2.")
 
         // for meshing_option = 2 only
         /* read the value as string, then parse as two numbers later */
@@ -350,12 +404,15 @@ static void declare_parameters(opt::Registry &cfg,
          "How to deal with the boundaries during remeshing?\n"
          " 0: no modification on any boundary.\n"
          " 1: move all bottom nodes to initial depth and delete the side-wall nodes left just "
-         "above or below it; other boundaries are intact.\n"
+         "above or below it; other boundaries are intact. In a sector or a 3D chunk "
+         "(mesh.geometry_option 1) the bottom nodes go back onto the bottom arc or sphere along "
+         "their radii.\n"
          "12: move all x0 (left) wall nodes to the x of the wall's top corner and delete the "
          "nodes left outside, other boundaries are intact. For a wall pushed over a fixed bottom "
          "with its push tapered toward it (vbc_x0 = 3 with bottom_shear_zone_thickness), whose "
          "foot lags its top. 2D only on an unstructured mesh (meshing_elem_shape = 0); a uniform "
-         "mesh treats it as 0.\n"
+         "mesh treats it as 0. In a sector (mesh.geometry_option 1) the n0 wall is made radial "
+         "through its top corner instead.\n"
          "13: move all bottom and side-wall nodes (left/right; also front/back in 3D) to initial "
          "dimensions, and give material entering through a side wall the structure recorded at that "
          "wall (its side profile). A wall receives while its nodes drift inward between remeshes (by "
@@ -376,7 +433,13 @@ static void declare_parameters(opt::Registry &cfg,
          "restored-wall elements refined to ~resolution, whatever use_mmg_init says (in 3D under "
          "mattype_option 0 this can move a regional-attribute boundary inside the wall band), and "
          "every remesh caps the size target at every restored-wall node at resolution (see "
-         "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give.\n"
+         "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give. In "
+         "a 2D sector (mesh.geometry_option 1) of at most 180 degrees the walls are n0 and n1, "
+         "restored onto their radial lines at angle_min and angle_max, and in a 3D great-circle "
+         "chunk (mesh.chunk_option 1) n0 to n3, restored onto their planes through the centre "
+         "(along-strike positions are arcs from the chunk's centre line); depths are taken along "
+         "the radius, and a wall's vbc is inflow when its held normal velocity (outward positive) "
+         "is negative.\n"
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
@@ -434,6 +497,18 @@ static void declare_parameters(opt::Registry &cfg,
          "field exists, except on a top-surface node or a region boundary ('[weakzone]' log lines). "
          "0 disables all three; otherwise must be finite and > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
+        ("mesh.mmg_remesh_pin_surface", opt::value<bool>(&p.mesh.mmg_remesh_pin_surface)->default_value(true),
+         "yes (default): conservative MMG remeshing keeps every quiet top node and every bottom "
+         "node where it is, and size recovery (mmg_remesh_size_recovery_ratio) skips the elements "
+         "on the top, so a free surface's topography is not re-tessellated at each remesh. no: MMG "
+         "may move the top and bottom nodes that lie on no other boundary and size recovery may "
+         "coarsen the elements on the top; corners on side walls stay pinned. Use it where nodes "
+         "slide along the top or bottom and crowd there, as under a free-slip sphere in mantle "
+         "convection: pinned, the crowded elements cannot be rebuilt and every quality check "
+         "remeshes again. With mesh.geometry_option 1, a boundary held at zero radial velocity "
+         "that lies on a sphere, and the bottom under remeshing_option 1 or 13, go back on "
+         "their spheres after a remesh either way; any other moved surface keeps MMG's, within "
+         "mmg_hausd_factor * resolution of the old one.")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
          "During remeshing the element stress is a Deborah-number-weighted blend of "
@@ -465,13 +540,12 @@ static void declare_parameters(opt::Registry &cfg,
          "walls. MMG3D does not bound its top-surface edge swaps between pinned nodes by this "
          "distance.\n")
         ("mesh.mmg_init_coarsening_factor", opt::value<double>(&p.mesh.mmg_init_coarsening_factor)->default_value(10.0),
-         "Coarsening factor for the two-stage TetGen+MMG init mesh. TetGen creates a mesh "
-         "with element volumes scaled by factor^NDIMS; MMG then refines to target resolution. "
-         "Higher values = smaller coarse mesh = faster TetGen but more MMG work. At least 1. "
-         "Default: 10.")
+         "Coarsening factor for the initial mesh before MMG adaptation. Triangle and TetGen "
+         "scale element size by factor^NDIMS. A great-circle chunk increases its initial edge "
+         "length by the factor, subject to the shell's geometry. At least 1. Default: 10.")
         ("mesh.use_mmg_init", opt::value<bool>(&p.mesh.use_mmg_init)->default_value(false),
-         "Use two-stage TetGen+MMG initialization? "
-         "Set to yes for metric-aware refinement; no (default) uses plain triangle/tetgen init "
+         "Adapt the initial mesh with MMG? "
+         "Set to yes for metric-aware refinement; no (default) uses the generated mesh "
          "(MMG still refines its restored walls under remeshing_option 13 and, on a moving mesh, "
          "its weak zone: see mmg_remesh_size_recovery_ratio). Under "
          "mattype_option 0, which reads the regional attributes as mattypes, a boundary between "
@@ -604,7 +678,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.surface_process_option", opt::value<int>(&p.control.surface_process_option)->default_value(0),
          "What kind of surface processes? 0: no surface processes. "
-         "1: using simple diffusion to modify surface topography. "
+         "1: using simple diffusion to modify surface topography (with mesh.geometry_option 1, of the "
+         "elevation over the curved surface, moving the top nodes along their radii). "
          "11: using GoSPL landscape evolution model. "
          "101: custom function. "
          "102: diffusion plus terrigenous and, when their rates are positive, hemipelagic and pelagic "
@@ -724,14 +799,20 @@ static void declare_parameters(opt::Registry &cfg,
          "Surface temperature (in Kelvin)")
         ("bc.mantle_temperature", opt::value<double>(&p.bc.mantle_temperature)->default_value(1600),
          "Mantle temperature (in Kelvin)")
+        ("bc.has_bottom_temperature", opt::value<bool>(&p.bc.has_bottom_temperature)->default_value(false),
+         "Hold the bottom boundary (z0; with mesh.geometry_option 1, the inner arc or sphere) at "
+         "bc.mantle_temperature? Off: no heat flows through it, but mesh.remeshing_option 1 and "
+         "13, which rebuild the bottom, set its nodes to the initial field's highest temperature.")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
          "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
-         "code becomes 0, and letters must give the normal as f.")
+         "code becomes 0, and letters must give the normal as f. With mesh.geometry_option 1 it is "
+         "off unless set, and acts along the radius.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
         ("bc.has_elastic_foundation", opt::value<bool>(&p.bc.has_elastic_foundation)->default_value(false),
-         "Using elastic foundation for the bottom boundary?")
+         "Using elastic foundation for the bottom boundary? It pulls each bottom node back by its "
+         "vertical displacement, along the radius with mesh.geometry_option 1.")
         ("bc.elastic_foundation_constant", opt::value<double>(&p.bc.elastic_foundation_constant)->default_value(1e11),
          "Elastic constant for elastic foundation.")
 
@@ -904,11 +985,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Ratio of vbc_val_y1 at each time of the y1 period table (3D only), as for x0")
 
         ("bc.vbc_z0", opt::value<std::string>(&p.bc.vbc_text[iboundz0])->default_value("0"),
-         "Type of boundary condition for the bottom side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-z, +x, -y), in 2D (-z, +x)")
+         "Type of boundary condition for the bottom side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-z, +x, -y), in 2D (-z, +x). With mesh.geometry_option 1, free, fixed at rest, or code 1 (letters v then f): the velocity along each node's radius, its tangents free")
         ("bc.vbc_z1", opt::value<std::string>(&p.bc.vbc_text[iboundz1])->default_value("0"),
          "Velocity boundary condition for the top side: an integer code or one letter per component "
          "of the frame (+z, +x, +y), in 2D (+z, +x). Code 8 is a rigid frictionless platen with "
-         "one shared vertical velocity. Load it with bc.stress_bc_z1.")
+         "one shared vertical velocity. Load it with bc.stress_bc_z1. "
+         "In a spherical domain, the top is free, fixed at rest, or radial-only (code 1).")
         ("bc.vbc_val_z0", opt::list()->scalar_too()->default_value("0"),
          "Value of boundary condition for the bottom side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_z1", opt::list()->scalar_too()->default_value("0"),
@@ -953,7 +1035,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.bottom_shear_zone_thickness", opt::value<double>(&p.bc.bottom_shear_zone_thickness)->default_value(0.),
          "Thickness of the bottom shear zone for ndims = 2 and bc.vbc_x0 = 3 or an x0 normal held by "
          "letters, in m: the x0 wall velocity tapers linearly to 0 from this height above the bottom "
-         "down to the bottom. 0 disables it.")
+         "down to the bottom. In a sector (mesh.geometry_option 1) the n0 wall tapers instead, under "
+         "bc.vbc_n0 = 3 or an n0 normal held by letters, with the height measured radially. "
+         "0 disables it.")
         ;
 
     cfg.add_options()
@@ -980,7 +1064,10 @@ static void declare_parameters(opt::Registry &cfg,
          "3: Gaussian distribution point weak zone with specified center location and standard deviation.\n"
          "4: multiple planar segments; each segment uses the same parameters as option 1 but given as '[v0, v1, ...]' arrays.\n"
          "936: the fault features of the Geodynamic World Builder world ic.gwb_filename (needs a build with "
-         "usegwb=1): weakzone_plstrain in the elements whose centroid lies in one.\n")
+         "usegwb=1): weakzone_plstrain in the elements whose centroid lies in one.\n"
+         "In a 2D sector (mesh.geometry_option 1) the options other than 936 take x as the distance "
+         "along the top surface from angle_min, the arc's length for mesh.xlength, and z as the "
+         "elevation.\n")
         ("ic.is_restarting_weakzone", opt::value<bool>(&p.ic.is_restarting_weakzone)->default_value(false),
          "Create a new weakzone when restarting?")
         ("ic.weakzone_plstrain", opt::value<double>(&p.ic.weakzone_plstrain)->default_value(0.1),
@@ -1104,7 +1191,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Geodynamic World Builder world (.wb) for ic.temperature_option, ic.mattype_option "
          "and/or ic.weakzone_option 936. It is queried at each node, marker and element "
          "centroid of the initial mesh at depth -z; a 2D DES model needs a world with a cross "
-         "section, x running along it.")
+         "section, x running along it. In a 2D sector (mesh.geometry_option 1) a spherical world, "
+         "of radius mesh.outer_radius, takes the angle from angle_min along its cross section and "
+         "the depth below outer_radius (GWB takes that angle within 180 degrees, so the sector "
+         "can span at most 180); a cartesian world is laid over the arc, x being the "
+         "distance along the top surface from angle_min. A 3D chunk takes a spherical world, "
+         "which reads its points as they are (z toward the north pole, x toward longitude 0).")
         ("ic.gwb_fault_is_gaussian", opt::value<bool>(&p.ic.gwb_fault_is_gaussian)->default_value(false),
          "For ic.weakzone_option 936. no: every element in a GWB fault gets weakzone_plstrain. "
          "yes: an element in a fault gets weakzone_plstrain * exp(-d^2 / (2 sigma^2)), d being "
@@ -1193,7 +1285,9 @@ static void declare_parameters(opt::Registry &cfg,
          "hydrous mantle->mantle (Grove 2009), and "
          "sediment->sedimentary rock->metasediment->schist (compaction uses geoflac's unsourced thresholds, "
          "the next step Montanez & Crossey 2017, the last Wei 2004).\n"
-         "101: custom phase changes (custom_phase_change() in phasechanges.cxx).")
+         "101: custom phase changes (custom_phase_change() in phasechanges.cxx).\n"
+         "A 2D sector (mesh.geometry_option 1) takes 0 and 3, whose depths and serpentinization grid "
+         "follow the top surface.")
         ("mat.phase_change_pressure_option", opt::value<int>(&p.mat.phase_change_pressure_option)->default_value(0),
          "The pressure the mat.phase_change_option 3 rules read (options 1 and 101 always use ref_pressure()).\n"
          "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
@@ -1773,6 +1867,7 @@ static void check_mpi_support(const Param& p)
     struct Checked { const char* name; int value; int first, last; };
     const Checked options[] = {
         {"control.damping_option", p.control.damping_option, 0, 4},
+        {"mesh.geometry_option", p.mesh.geometry_option, 0, 1},
         {"control.PT_option", p.control.PT_option, 0, 1},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
         {"slip_source.slip_option", p.source.slip_option, 0, 3},
@@ -2224,6 +2319,23 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             "unstructured mesh (mesh.meshing_elem_shape = 0).");
 #endif
 
+
+    // With mesh.geometry_option = 1, defaults that act along z or on a box are off unless the
+    // cfg sets them. This precedes the Winkler block, which would reset bc.vbc_z0.
+    if (p.mesh.geometry_option != 0) {
+        if (p.bc.has_winkler_foundation && vm.defaulted("bc.has_winkler_foundation")) {
+            p.bc.has_winkler_foundation = 0;
+            std::cerr << "Warning: mesh.geometry_option = 1, Winkler foundation is turned off.\n";
+        }
+        if (p.bc.has_water_loading && vm.defaulted("bc.has_water_loading")) {
+            p.bc.has_water_loading = 0;
+            std::cerr << "Warning: mesh.geometry_option = 1, water loading is turned off.\n";
+        }
+        if (p.ic.weakzone_option != 0 && vm.defaulted("ic.weakzone_option")) {
+            p.ic.weakzone_option = 0;
+            std::cerr << "Warning: mesh.geometry_option = 1, ic.weakzone_option is set to 0.\n";
+        }
+    }
 
     //
     // bc
@@ -2916,6 +3028,287 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
             }
         }
+    }
+
+    //
+    // spherical geometry
+    //
+    if (p.mesh.chunk_option != 0 && (NDIMS == 2 || p.mesh.geometry_option == 0))
+        die(EXIT_CONFIG_VALUE, "mesh.chunk_option shapes a 3D mesh.geometry_option = 1 chunk only.");
+    if (p.mesh.geometry_option != 0) {
+        if (p.mesh.geometry_option != 1)
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option must be 0 (box) or 1 (spherical).");
+        // Every number that shapes the domain is finite, and every angle within two turns of 0,
+        // where the rounding of its radians stays far below any node spacing.
+        const struct { const char *name; double value; bool angle; } shape[] = {
+            {"mesh.outer_radius", p.mesh.outer_radius, false},
+            {"mesh.zlength", p.mesh.zlength, false},
+            {"mesh.resolution", p.mesh.resolution, false},
+#ifdef THREED
+            {"mesh.lon_min", p.mesh.lon_min, true}, {"mesh.lon_max", p.mesh.lon_max, true},
+            {"mesh.lat_min", p.mesh.lat_min, true}, {"mesh.lat_max", p.mesh.lat_max, true},
+            {"mesh.chunk_center_lon", p.mesh.chunk_center_lon, true},
+            {"mesh.chunk_center_lat", p.mesh.chunk_center_lat, true},
+            {"mesh.chunk_azimuth", p.mesh.chunk_azimuth, true},
+#else
+            {"mesh.angle_min", p.mesh.angle_min, true}, {"mesh.angle_max", p.mesh.angle_max, true},
+#endif
+        };
+        for (const auto &s : shape)
+            if (!(std::fabs(s.value) <= (s.angle ? 720 : std::numeric_limits<double>::max()))) {
+                std::cerr << "Error: mesh.geometry_option = 1 needs " << s.name
+                          << (s.angle ? " within two turns of 0 (-720 to 720 degrees)" : " finite")
+                          << "; it is " << s.value << ".\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+        if (!(p.mesh.resolution > 0))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.resolution > 0.");
+        // the generators coarsen their spacing by it for MMG to refine; a restart reads its mesh
+        if (!p.sim.is_restarting && p.mesh.use_mmg_init &&
+            !(p.mesh.mmg_init_coarsening_factor > 0 &&
+              p.mesh.mmg_init_coarsening_factor <= std::numeric_limits<double>::max()))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 with mesh.use_mmg_init needs a finite "
+                "mesh.mmg_init_coarsening_factor > 0.");
+        if (!(p.mesh.zlength > 0 && p.mesh.outer_radius > p.mesh.zlength))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.outer_radius > "
+                "mesh.zlength > 0 (mesh.zlength is the shell thickness).");
+#ifdef THREED
+        if (p.mesh.chunk_option == 1) {
+            // each half-width below 90 degrees, where tan() runs out
+            const double half = 0.5 * std::max(p.mesh.xlength, p.mesh.ylength) / p.mesh.outer_radius;
+            if (!(p.mesh.xlength > 0 && p.mesh.ylength > 0 && half < 0.5 * M_PI))
+                die(EXIT_CONFIG_VALUE, "mesh.chunk_option = 1 needs 0 < mesh.xlength, mesh.ylength "
+                    "< pi * mesh.outer_radius.");
+            if (!(std::fabs(p.mesh.chunk_center_lat) <= 90))
+                die(EXIT_CONFIG_VALUE, "mesh.chunk_option = 1 needs -90 <= mesh.chunk_center_lat "
+                    "<= 90.");
+        }
+        else if (p.mesh.chunk_option == 0) {
+            // A lon/lat chunk reaching a pole has no generator (the full shell is chunk_option 2).
+            if (!(p.mesh.lat_min > -90 && p.mesh.lat_min < p.mesh.lat_max && p.mesh.lat_max < 90))
+                die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs -90 < mesh.lat_min < "
+                    "mesh.lat_max < 90.");
+            const double lon_span = p.mesh.lon_max - p.mesh.lon_min;
+            if (!(lon_span > 0 && lon_span < 360))
+                die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 in 3D needs 0 < mesh.lon_max - "
+                    "mesh.lon_min < 360.");
+        }
+        else if (p.mesh.chunk_option != 2)
+            die(EXIT_CONFIG_VALUE, "mesh.chunk_option must be 0, 1 or 2.");
+        // A moving mesh whose remeshed edges would sag past sphere_sag_limit is refused here, so
+        // a restart is refused as a fresh start is (use_mmg_init is checked on its own mesh).
+        if (p.control.has_moving_mesh) {
+            const Mesh &m = p.mesh;
+            const double ro = m.outer_radius, ri = ro - m.zlength;
+            // the largest angle between two points of the domain, and the angle across its
+            // narrower side (a shell bounds neither)
+            double diag = M_PI, narrow = M_PI;
+            if (m.meshing_option == 1 && m.chunk_option == 1) {
+                diag = 2 * std::atan(std::hypot(std::tan(0.5 * m.xlength / ro),
+                                                std::tan(0.5 * m.ylength / ro)));
+                narrow = std::min(m.xlength, m.ylength) / ro;
+            }
+            else if (m.meshing_option == 1 && m.chunk_option == 0) {
+                // longitudes apart by the span, up to half a turn; latitudes at the edges, or an
+                // edge and the latitude facing it across the axis
+                const double lat[2] = {m.lat_min * DEG2RAD, m.lat_max * DEG2RAD};
+                const double c = std::cos(std::min((m.lon_max - m.lon_min) * DEG2RAD, M_PI));
+                double cos_diag = 1;
+                for (double a : lat) {
+                    for (double b : lat)
+                        cos_diag = std::min(cos_diag, std::sin(a) * std::sin(b) +
+                                                      std::cos(a) * std::cos(b) * c);
+                    const double b = std::atan2(-std::sin(a), -std::cos(a) * c);
+                    if (b >= lat[0] && b <= lat[1])
+                        cos_diag = std::min(cos_diag, -std::hypot(std::sin(a), std::cos(a) * c));
+                }
+                diag = std::acos(std::max(-1.0, cos_diag));
+                // its latitude span, or its longitude span along its longest parallel
+                const double widest = (lat[0] <= 0 && lat[1] >= 0) ? 1 :
+                                      std::max(std::cos(lat[0]), std::cos(lat[1]));
+                narrow = std::min(lat[1] - lat[0],
+                                  std::min((m.lon_max - m.lon_min) * DEG2RAD, M_PI) * widest);
+            }
+            const double limit = sphere_sag_limit(m);
+            // the sag on a sphere of radius r of a chord len long, its angle capped by diag and cap
+            auto sag = [&](double len, double r, double cap = M_PI) {
+                const double a = std::min({2 * std::asin(std::min(1.0, 0.5 * len / r)), diag, cap});
+                return chord_sag(r, a);
+            };
+            // on the top: below it the remesh holds MMG's targets to each sphere's sphere_edge_cap
+            const double by_res = sag(m.resolution, ro);
+            if (by_res > limit) {
+                std::cerr << "Error: mesh.resolution " << m.resolution << " is too coarse to remesh "
+                          << "(control.has_moving_mesh) a shell " << m.zlength << " thick: the chord "
+                          << "of an edge that long sags by " << by_res << ", past a tenth of an "
+                          << "element's height across the shell, " << limit << ". Use a "
+                          << "finer mesh.resolution, or control.has_moving_mesh = no.\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+            // MMG's edges reach mmg_edge_stretch() times its hmin, at most diag or the diagonal of
+            // a square across the narrower side (an estimate); none may sag past the limit.
+            const double hmin = mmg_hmin(m);
+            const double room = std::sqrt(2.0) * narrow;
+            const double by_mmg = std::max(sag(mmg_edge_stretch() * hmin, ro, room),
+                                           sag(mmg_edge_stretch() * hmin, ri, room));
+            if (by_mmg > limit) {
+                std::cerr << "Error: MMG's smallest element size, " << hmin << " (from "
+                          << "mesh.smallest_size, mesh.resolution and "
+                          << "mesh.mmg_remesh_defensive_tiny_ratio), lets a remesh draw edges on the "
+                          << "spheres whose chord sags by " << by_mmg << ", past a tenth of an "
+                          << "element's height across the shell, " << limit << ". Use a "
+                          << "smaller mesh.smallest_size or a finer mesh.resolution, or "
+                          << "control.has_moving_mesh = no.\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+        }
+        // MMG's refinement of the initial mesh moves the boundary within its Hausdorff distance:
+        // a generated mesh is checked against its spheres afterwards (mesh.cxx
+        // require_mmg_init_in_shell), an imported one has nothing to be checked against.
+        if (p.mesh.use_mmg_init && !p.sim.is_restarting &&
+            (p.mesh.meshing_option == 90 || p.mesh.meshing_option == 91))
+            die(EXIT_CONFIG_VALUE, "mesh.use_mmg_init lets MMG move a spherical .poly's boundary, "
+                "which cannot then be checked: use mesh.use_mmg_init = no with mesh.meshing_option "
+                "90 or 91.");
+#else
+        const double span = sector_span(p.mesh);
+        if (!(span > 0 && span <= 360))
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs 0 < mesh.angle_max - "
+                "mesh.angle_min <= 360.");
+        // option 13's wall coordinate (side_wall_coord) holds in a sector of at most 180 degrees
+        if (p.mesh.remeshing_option == 13 && span > 180)
+            die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 13 restores the n0 and n1 walls of a "
+                "sector of at most 180 degrees (mesh.angle_max - mesh.angle_min).");
+        if (p.mesh.remeshing_option == 12 && span >= 360)
+            die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 12 restores the n0 wall, which a full "
+                "annulus does not have.");
+        if (p.control.surface_process_option != 0 && span >= 360)
+            die(EXIT_CONFIG_VALUE, "control.surface_process_option diffuses between the two ends of "
+                "the surface, which a full annulus does not have.");
+#endif
+        // flatten_bottom (options 1, 13) stops a remesh that finds a top node within
+        // smallest_size^(1/NDIMS) * resolution of the bottom: warn of a thinner shell.
+        const int restore = p.mesh.remeshing_option;
+        if (p.control.has_moving_mesh && (restore == 1 || restore == 13)) {
+            const double neck = remesh_min_edge(p.mesh);
+            if (p.mesh.zlength < neck)
+                std::cerr << "Warning: the shell, " << p.mesh.zlength << " thick, is thinner than "
+                          << "smallest_size^(1/NDIMS) * resolution, " << neck << ": "
+                          << "mesh.remeshing_option " << restore << " stops the run as necked "
+                          << "through at a remesh that finds a top node less than that above the "
+                          << "bottom. A finer mesh.resolution, a smaller mesh.smallest_size, or "
+                          << "mesh.remeshing_option 0 avoids that.\n";
+        }
+        if (p.mesh.meshing_option != 1 && p.mesh.meshing_option != 90 &&
+            p.mesh.meshing_option != 91)
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 takes mesh.meshing_option 1, 90 or 91.");
+        if (p.mesh.meshing_elem_shape != 0)
+            die(EXIT_CONFIG_VALUE, "mesh.geometry_option = 1 needs mesh.meshing_elem_shape = 0.");
+
+        // Global components are not radial and tangential on a curved boundary: there "free" and
+        // "fixed at rest" mean the same, by codes or by letters (read from the side table), and a
+        // held normal (code 1, or v then f) is the radial velocity.
+        auto free_side = [](const SideBC &s) {
+            for (int d=0; d<NDIMS; ++d)
+                if (s.type[d] != 'f') return false;
+            return s.stress_axis < 0;
+        };
+        // the normal held, along each node's radius (bc.cxx radial_normal)
+        auto radial = [](const SideBC &s) {
+            for (int d=1; d<NDIMS; ++d)
+                if (s.type[d] != 'f') return false;
+            return s.type[0] == 'v' && s.stress_axis < 0;
+        };
+        const SideBC *side = p.bc.side;
+        const double never = std::numeric_limits<double>::max();
+
+        // These read "up" as +z or the box's walls and bottom plane: refuse them rather than run
+        // them in the wrong frame.
+        struct { bool used; const char *what; } const box_only[] = {
+            {p.control.surface_process_option != 0 && p.control.surface_process_option != 1,
+             "control.surface_process_option other than 0 or 1"},
+            // The others flatten the bottom or restore box walls (remesh() keeps the sector in
+            // 2D with MMG).
+#ifdef THREED
+            // MMG3D keeps a chunk's curved top and bottom; 1 restores the bottom sphere, 13 also
+            // a great-circle chunk's walls (sector_side_walls)
+            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
+             !(p.mesh.remeshing_option == 13 && p.mesh.chunk_option == 1),
+             "mesh.remeshing_option other than 0 or 1 in 3D, or 13 in a great-circle chunk"},
+#else
+            {p.mesh.remeshing_option != 0 && p.mesh.remeshing_option != 1 &&
+             p.mesh.remeshing_option != 12 && p.mesh.remeshing_option != 13,
+             "mesh.remeshing_option other than 0, 1, 12 or 13"},
+#endif
+            {p.bc.has_water_loading, "bc.has_water_loading"},
+            {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr > 0"},
+            // 936: gwb.cxx places the points in the world (world_point); 90 interpolates a field
+            // given on its own mesh in global coordinates. ic.cxx lays 2D weak zones over the arc.
+#ifdef THREED
+            {p.ic.weakzone_option != 0 && p.ic.weakzone_option != 936,
+             "ic.weakzone_option other than 0 or 936"},
+#endif
+            {p.ic.temperature_option > 2 && p.ic.temperature_option != 90 &&
+             p.ic.temperature_option != 936,
+             "ic.temperature_option other than 0, 1, 2, 90 or 936"},
+            {p.ic.mattype_option > 1 && p.ic.mattype_option != 936,
+             "ic.mattype_option other than 0, 1 or 936"},
+#ifdef THREED
+            {p.mat.phase_change_option != 0, "mat.phase_change_option != 0"},
+#else
+            // option 3 reads the depth and the serpentinization grid along the surface
+            {p.mat.phase_change_option != 0 && p.mat.phase_change_option != 3,
+             "mat.phase_change_option other than 0 or 3"},
+#endif
+            // 11 and 13 take the horizontal in the global x-y plane, which holds the normals of a
+            // generated lon/lat chunk's meridian walls n0 and n1 only
+            {p.bc.side[iboundn2].horizontal_normal || p.bc.side[iboundn3].horizontal_normal ||
+             ((p.bc.side[iboundn0].horizontal_normal || p.bc.side[iboundn1].horizontal_normal) &&
+              !(NDIMS == 3 && p.mesh.chunk_option == 0 && p.mesh.meshing_option == 1)),
+             "bc.vbc_n0 to bc.vbc_n3 codes 11 or 13 (other than on the n0 and n1 of a generated "
+             "lon/lat chunk)"},
+#ifdef THREED
+            // not supported on a full shell's closed surface
+            {p.mesh.chunk_option == 2 && p.control.surface_process_option != 0,
+             "control.surface_process_option in a full shell (mesh.chunk_option 2)"},
+            {p.mesh.chunk_option == 2 && (p.ic.weakzone_option == 936 ||
+                                          p.ic.temperature_option == 936 ||
+                                          p.ic.mattype_option == 936),
+             "ic options 936 (Geodynamic World Builder) in a full shell (mesh.chunk_option 2)"},
+#endif
+            {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion"},
+            {p.bc.vbc_z1 == 8, "bc.vbc_z1 = 8 (rigid platen)"},
+            {p.source.slip_option != 0, "slip_source.slip_option"},
+            // PT holds each node's constraints, not the rigid turn that apply_vbcs takes out of
+            // a domain whose spheres hold no tangential velocity (free or code 1, or released)
+            {p.control.has_PT &&
+             is_closed_domain(p.mesh) &&
+             !(at_rest(side[iboundz0]) && side[iboundz0].release_time == never) &&
+             !(at_rest(side[iboundz1]) && side[iboundz1].release_time == never),
+             "control.has_PT in a full annulus or shell whose spheres can both slide"},
+            {!free_side(side[iboundz0]) && !at_rest(side[iboundz0]) && !radial(side[iboundz0]),
+             "bc.vbc_z0 or bc.stress_bc_z0 other than free, fixed at rest or holding the radial "
+             "velocity only"},
+            {!free_side(side[iboundz1]) && !at_rest(side[iboundz1]) && !radial(side[iboundz1]),
+             "bc.vbc_z1 or bc.stress_bc_z1 other than free, fixed at rest or holding the radial "
+             "velocity only"},
+#ifdef THREED
+            // A free latitude wall of a lon/lat chunk would take the box's lithostatic support.
+            {p.mesh.chunk_option == 0 && !at_rest(side[iboundy0]),
+             "bc.vbc_y0 or bc.stress_bc_y0 other than fixed at rest (the lat_min wall)"},
+            {p.mesh.chunk_option == 0 && !at_rest(side[iboundy1]),
+             "bc.vbc_y1 or bc.stress_bc_y1 other than fixed at rest (the lat_max wall)"},
+#endif
+        };
+        for (const auto &b : box_only)
+            if (b.used) {
+                std::cerr << "Error: " << b.what << " is not available with mesh.geometry_option = 1.\n";
+                die(EXIT_CONFIG_VALUE);
+            }
+
+        // No height change from zero diffusivity, so a free-slip top keeps its radius.
+        if (p.control.surface_process_option == 1 && p.control.surface_diffusivity == 0)
+            p.control.surface_process_option = 0;
     }
 
     //
