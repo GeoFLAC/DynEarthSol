@@ -323,6 +323,12 @@ ElementPressure partial_element_pressure(const Variables &var, int e, const doub
                                          const double_vec &dp, bool increment, bool equivalent,
                                          bool residual);
 
+// Bulk density of element e with its pores filled to the element mean
+// saturation, for gravity and the inertial mass. Defined out of line, so that
+// the saturated density stays inline in the element loops.
+#pragma acc routine seq
+double partial_bulk_density(const Variables &var, int e);
+
 // The hydraulic residual and constitutive increment use opposite signs.
 // Keep each subtraction order, including the saturated raw-pressure path.
 #pragma acc routine seq

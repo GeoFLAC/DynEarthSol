@@ -271,6 +271,13 @@ ElementPressure partial_element_pressure(const Variables &var, int e, const doub
     return value;
 }
 
+double partial_bulk_density(const Variables &var, int e)
+{
+    return hydraulic_bulk_density(*var.mat, e,
+                                  element_mean_saturation(*var.mat, (*var.elemmarkers)[e],
+                                                          (*var.connectivity)[e], *var.ppressure));
+}
+
 void allocate_hydraulic_state(Variables &var)
 {
     var.hmass = new double_vec(var.nnode);

@@ -1922,10 +1922,8 @@ void compute_mass(const Param &param, const Variables &var,
                 rho = var.mat->bulkm(e) / (speed * speed);
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.
-                const double sat = var.mat->has_partial_saturation
-                    ? element_mean_saturation(*var.mat, (*var.elemmarkers)[e],
-                                              (*var.connectivity)[e], *var.ppressure) : 1;
-                rho = hydraulic_bulk_density(*var.mat, e, sat);
+                rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
+                                                      : hydraulic_bulk_density(*var.mat, e);
             } else {
                 rho = var.mat->rho(e);
             }
