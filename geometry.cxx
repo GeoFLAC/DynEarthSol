@@ -1638,9 +1638,12 @@ double compute_dt(const Param& param, Variables& var)
     int nan_elem_count = 0;
 
 #ifndef ACC
+    const auto& ratios = param.mat.ti_viscosity_ratios;
+    const bool uses_ti = !param.mat.ti_stiffness.empty() || !ratios.empty();
+    const double min_ratio = ratios.empty() ? 1.0 : *std::min_element(ratios.begin(), ratios.end());
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,min_ratio)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
@@ -1712,8 +1715,17 @@ double compute_dt(const Param& param, Variables& var)
             minh = 2 * (*var.volume)[e] / maxl;
         }
 #endif
-        dt_maxwell = std::min(dt_maxwell,
-                              0.5 * var.mat->visc_min / (1e-40 + var.mat->shearm(e)));
+#ifndef ACC
+        const double ti_modulus = uses_ti ? var.mat->ti_stiffness_bound(e) : 0;
+        if (uses_ti) {
+            if (param.mat.rheol_type == MatProps::rh_maxwell) {
+                // The largest relaxation rate is bounded by ||C|| / (2 eta_min).
+                dt_maxwell = std::min(dt_maxwell, min_ratio * var.mat->visc_min / ti_modulus);
+            }
+        } else
+#endif
+            dt_maxwell = std::min(dt_maxwell,
+                                  0.5 * var.mat->visc_min / (1e-40 + var.mat->shearm(e)));
         if (rsf_dtheta_max > 0) {
             const double rate =
                 2.0 * minh * current_strain_rate_invariant(var, e);
@@ -1728,12 +1740,13 @@ double compute_dt(const Param& param, Variables& var)
         }
         if (param.control.has_thermal_diffusion)
             dt_diffusion = std::min(dt_diffusion,
-                                    0.5 * minh * minh / var.mat->therm_diff_max);
+                0.5 * minh * minh / (var.mat->therm_diff_max * var.mat->thermal_shape_at(e).bound));
         
         const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e) : 0;
         const double diffusivity = hydraulic
-            ? hydraulic_mobility(*var.mat, e) / hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
+            ? var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) /
+              hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
         hydro_diffusivity = std::max(hydro_diffusivity, diffusivity);
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
@@ -1741,6 +1754,9 @@ double compute_dt(const Param& param, Variables& var)
 
         if (hydraulic && hydraulic_strain_form(param)) {
             double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
+#ifndef ACC
+            if (uses_ti) modulus = ti_modulus;
+#endif
             if (!drained_wave_limit) {
                 const double alpha = var.mat->alpha_biot(e);
                 modulus += alpha*alpha / inverse_biot;
@@ -1768,9 +1784,19 @@ double compute_dt(const Param& param, Variables& var)
         }
 
         // Find global min delta t to meet CFL condition
-        global_dt_min = std::min(
-            global_dt_min,
-            minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
+#ifndef ACC
+        if (uses_ti) {
+            const double pseudo_speed = std::max(var.max_vbc_val, param.control.characteristic_speed)
+                * param.control.inertial_scaling;
+            const double speed = param.control.is_quasi_static
+                ? pseudo_speed * std::sqrt(ti_modulus / var.mat->bulkm(e))
+                : std::sqrt(ti_modulus / dry_density);
+            global_dt_min = std::min(global_dt_min, minh / speed / 5.0);
+        } else
+#endif
+            global_dt_min = std::min(
+                global_dt_min,
+                minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
     #pragma acc wait
@@ -1851,6 +1877,10 @@ double compute_dt(const Param& param, Variables& var)
         0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
     }
 
+#ifndef ACC
+    if (uses_ti)
+        dt_elastic = std::min(dt_elastic, global_dt_min);
+#endif
     // The step is the smallest of the limits, times dt_fraction.
     const double dt_hydro_diffusion = hydro_diffusivity > 0
         ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();

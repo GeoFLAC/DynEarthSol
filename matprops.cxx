@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 #include "constants.hpp"
 #include "utils.hpp"
@@ -223,9 +224,263 @@ static const double_vec& table_or_empty(const double_vec *table)
 }
 
 
+DiffusionShape::DiffusionShape()
+{
+    for (int i = 0; i < NDIMS; ++i) matrix[i][i] = 1;
+}
+
+DiffusionShape::DiffusionShape(const double_vec &components) : DiffusionShape()
+{
+    if (components.empty()) return;
+    const int slot[3][3] = {{0,3,4}, {3,1,5}, {4,5,2}};
+    for (int i = 0; i < NDIMS; ++i) {
+        const int a = (NDIMS == 2 && i == 1) ? 2 : i;
+        for (int j = 0; j < NDIMS; ++j) {
+            const int b = (NDIMS == 2 && j == 1) ? 2 : j;
+            matrix[i][j] = components[slot[a][b]];
+        }
+    }
+    update_bound();
+}
+
+void DiffusionShape::update_bound()
+{
+    bound = 0;
+    anisotropic = false;
+    for (int i = 0; i < NDIMS; ++i) {
+        double row = 0;
+        for (int j = 0; j < NDIMS; ++j) {
+            const double value = matrix[i][j];
+            row += std::abs(value);
+            anisotropic |= value != double(i == j);
+        }
+        bound = std::max(bound, row);
+    }
+}
+
+bool DiffusionShape::is_positive_definite() const
+{
+    if (!anisotropic) return true;
+    if (!(bound > 0 && std::isfinite(bound))) return false;
+    double lower[NDIMS][NDIMS] = {};
+    for (int i = 0; i < NDIMS; ++i)
+        for (int j = 0; j <= i; ++j) {
+            double pivot = matrix[i][j] / bound;
+            for (int k = 0; k < j; ++k) pivot -= lower[i][k] * lower[j][k];
+            if (i == j) {
+                if (!(pivot > 0)) return false;
+                lower[i][j] = std::sqrt(pivot);
+            } else {
+                lower[i][j] = pivot / lower[j][j];
+            }
+        }
+    return true;
+}
+
+#ifndef ACC
+namespace {
+template<std::size_t N> using Vector = std::array<double, N>;
+template<std::size_t N> using Matrix = std::array<Vector<N>, N>;
+
+template<std::size_t N>
+Matrix<N> cholesky(const Matrix<N>& a)
+{
+    Matrix<N> lower{};
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j <= i; ++j) {
+            double pivot = a[i][j];
+            for (std::size_t k = 0; k < j; ++k) pivot -= lower[i][k] * lower[j][k];
+            if (i == j && !(pivot > 0 && std::isfinite(pivot)))
+                die(EXIT_CONFIG_VALUE, "A material tensor is not numerically positive definite.");
+            lower[i][j] = i == j ? std::sqrt(pivot) : pivot / lower[j][j];
+        }
+    return lower;
+}
+
+template<std::size_t N>
+Vector<N> solve_cholesky(const Matrix<N>& lower, Vector<N> rhs)
+{
+    for (std::size_t i = 0; i < N; ++i) {
+        for (std::size_t j = 0; j < i; ++j) rhs[i] -= lower[i][j] * rhs[j];
+        rhs[i] /= lower[i][i];
+    }
+    for (std::size_t i = N; i-- > 0;) {
+        for (std::size_t j = i + 1; j < N; ++j) rhs[i] -= lower[j][i] * rhs[j];
+        rhs[i] /= lower[i][i];
+    }
+    return rhs;
+}
+
+template<std::size_t N>
+Matrix<N> inverse_spd(const Matrix<N>& matrix)
+{
+    const auto lower = cholesky(matrix);
+    Matrix<N> inverse{};
+    for (std::size_t j = 0; j < N; ++j) {
+        Vector<N> unit{};
+        unit[j] = 1;
+        const auto column = solve_cholesky(lower, unit);
+        for (std::size_t i = j; i < N; ++i) inverse[i][j] = inverse[j][i] = column[i];
+    }
+    return inverse;
+}
+
+template<std::size_t N>
+void add_scaled(Matrix<N>& target, double factor, const Matrix<N>& source)
+{
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j) target[i][j] += factor * source[i][j];
+}
+
+template<std::size_t N>
+double matrix_bound(const Matrix<N>& a)
+{
+    double bound = 0;
+    for (const auto& row : a) {
+        double sum = 0;
+        for (double value : row) sum += std::abs(value);
+        bound = std::max(bound, sum);
+    }
+    return bound;
+}
+
+Matrix<NDIMS> diffusion_matrix(const DiffusionShape& shape)
+{
+    Matrix<NDIMS> matrix;
+    for (int i = 0; i < NDIMS; ++i)
+        std::copy_n(shape.matrix[i], NDIMS, matrix[i].begin());
+    return matrix;
+}
+
+DiffusionShape diffusion_shape(const Matrix<NDIMS>& matrix)
+{
+    DiffusionShape shape;
+    for (int i = 0; i < NDIMS; ++i)
+        std::copy(matrix[i].begin(), matrix[i].end(), shape.matrix[i]);
+    shape.update_bound();
+    return shape;
+}
+
+constexpr double sqrt2 = 1.4142135623730950488;
+constexpr Vector<6> identity = {1, 1, 1, 0, 0, 0};
+
+// Modal projectors on a Kelvin basis (normal, then sqrt(2)-weighted shear).
+// The TI stiffness and fluidity use the same material frame.
+void ti_operators(const double* axis, const TIStiffness& c, const double* ratios,
+                  Matrix<6>& stiffness, Matrix<6>& fluidity)
+{
+    constexpr int first[] = {0, 1, 2, 0, 0, 1};
+    constexpr int second[] = {0, 1, 2, 1, 2, 2};
+    Vector<6> axial, plane, axial_dev;
+    for (int i = 0; i < 6; ++i) {
+        axial[i] = axis[first[i]] * axis[second[i]] * (i < 3 ? 1 : sqrt2);
+        plane[i] = identity[i] - axial[i];
+        axial_dev[i] = axial[i] - 0.5 * plane[i];
+    }
+    for (int j = 0; j < 6; ++j) {
+        double u[3]{};
+        u[first[j]] = axis[second[j]] / (j < 3 ? 1 : sqrt2);
+        u[second[j]] = axis[first[j]] / (j < 3 ? 1 : sqrt2);
+        for (int d = 0; d < 3; ++d) u[d] -= axial[j] * axis[d];
+        for (int i = j; i < 6; ++i) {
+            const int a = first[i], b = second[i];
+            const double cross = (axis[a] * u[b] + u[a] * axis[b]) * (i < 3 ? 1 : sqrt2);
+            const double tangent = double(i == j) - cross - axial[i]*axial[j] - 0.5*plane[i]*plane[j];
+            const double extension = axial_dev[i] * axial_dev[j] * (2.0/3.0);
+            stiffness[i][j] = stiffness[j][i] =
+                (c.a - c.n) * plane[i]*plane[j] + c.c * axial[i]*axial[j] +
+                c.f * (plane[i]*axial[j] + axial[i]*plane[j]) + 2*c.l*cross + 2*c.n*tangent;
+            fluidity[i][j] = fluidity[j][i] = 0.5 *
+                (cross/ratios[0] + tangent/ratios[1] + extension/ratios[2]);
+        }
+    }
+}
+} // namespace
+
+void MatProps::initialize_material_tensors(const Param& p)
+{
+    const Mat& mat = p.mat;
+    for (const auto& components : mat.permeability_tensors)
+        material_resistance.push_back(diffusion_shape(inverse_spd(diffusion_matrix(DiffusionShape(components)))));
+    for (const auto& components : mat.thermal_tensors)
+        material_thermal_shapes.emplace_back(components);
+    material_ti = (!mat.ti_axes.empty() || mat.ti_viscosity_ratios.size() > 3) &&
+                  (!ti_materials.empty() || !mat.ti_viscosity_ratios.empty());
+    if (!material_ti) return;
+    has_ti_bulk = p.control.has_hydraulic_diffusion && !ti_materials.empty();
+    isotropic_dashpot = mat.ti_viscosity_ratios.empty();
+    if (!ti_materials.empty()) material_stiffness.resize(nmat);
+    if (rheol_type == rh_maxwell) material_fluidity.resize(nmat);
+    const double unit_ratios[] = {1, 1, 1};
+    for (int m = 0; m < nmat; ++m) {
+        Matrix<6> stiffness, fluidity;
+        const auto* ratios = isotropic_dashpot ? unit_ratios
+            : mat.ti_viscosity_ratios.data() + (mat.ti_viscosity_ratios.size() == 3 ? 0 : 3*m);
+        ti_operators(mat.material_ti_axis(m), ti_materials.empty() ? TIStiffness{} : ti_materials[m],
+                     ratios, stiffness, fluidity);
+        if (!material_stiffness.empty()) material_stiffness[m] = stiffness;
+        if (!material_fluidity.empty()) material_fluidity[m] = fluidity;
+    }
+}
+
+void MatProps::refresh_material_tensors(int nelem)
+{
+    if (material_ti) {
+        elastic_operator.resize(nelem);
+        material_stiffness_bound.resize(nelem);
+    }
+    if (!material_resistance.empty()) permeability_cache.assign(nelem, DiffusionShape());
+    if (!material_thermal_shapes.empty()) thermal_cache.assign(nelem, DiffusionShape());
+    if (!material_ti && permeability_cache.empty() && thermal_cache.empty()) return;
+
+    #pragma omp parallel for default(none) firstprivate(nelem)
+    for (int e = 0; e < nelem; ++e) {
+        const auto& counts = elemmarkers[e];
+        const int total = std::accumulate(counts.begin(), counts.end(), 0);
+        Matrix<6> stiffness{};
+        Matrix<NDIMS> resistance{}, conduction{};
+        const double k_hyd = permeability_cache.empty() ? 0 : perm(e);
+        const double k_th = thermal_cache.empty() ? 0 : k(e);
+        for (int m = 0; m < nmat; ++m) {
+            const double w = total ? static_cast<double>(counts[m]) / total : double(m == 0);
+            if (w == 0) continue;
+            if (!material_stiffness.empty()) add_scaled(stiffness, w, material_stiffness[m]);
+            if (k_hyd > 0)
+                add_scaled(resistance, w * (k_hyd / param_at(hydraulic_perm, m)),
+                           diffusion_matrix(material_resistance[m]));
+            if (k_th > 0)
+                add_scaled(conduction, w * (param_at(therm_cond, m) / k_th),
+                           diffusion_matrix(material_thermal_shapes[m]));
+        }
+        if (k_hyd > 0) permeability_cache[e] = diffusion_shape(inverse_spd(resistance));
+        if (k_th > 0) thermal_cache[e] = diffusion_shape(conduction);
+        if (!material_ti) continue;
+
+        if (material_stiffness.empty()) {
+            Matrix<6> unused;
+            const double vertical[] = {0, 0, 1}, unit_ratios[] = {1, 1, 1};
+            ti_operators(vertical, ti_stiffness(e), unit_ratios, stiffness, unused);
+        }
+        material_stiffness_bound[e] = matrix_bound(stiffness);
+        elastic_operator[e] = rheol_type == rh_maxwell ? inverse_spd(stiffness) : stiffness;
+        if (has_ti_bulk) {
+            const auto normal = rheol_type == rh_maxwell
+                ? Vector<6>{elastic_operator[e][0][0] + elastic_operator[e][0][1] + elastic_operator[e][0][2],
+                            elastic_operator[e][1][0] + elastic_operator[e][1][1] + elastic_operator[e][1][2],
+                            elastic_operator[e][2][0] + elastic_operator[e][2][1] + elastic_operator[e][2][2]}
+                : solve_cholesky(cholesky(stiffness), identity);
+            cache_props[std::size_t(e)*MP_STRIDE + MPC_BULKM] = 1 / (normal[0] + normal[1] + normal[2]);
+        }
+    }
+}
+#endif
+
 MatProps::MatProps(const Param& p, const Variables& var) :
   rheol_type(p.mat.rheol_type),
   nmat(p.mat.nmat),
+  permeability_shape(p.mat.permeability_tensor),
+  thermal_shape(p.mat.thermal_conductivity_tensor),
+  has_thermal_tensor(thermal_shape.anisotropic || !p.mat.thermal_tensors.empty()),
   has_partial_saturation(std::any_of(p.mat.pore_saturation_option.begin(), p.mat.pore_saturation_option.end(),
                             [](int m) { return m != saturation_full; })),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
@@ -249,6 +504,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     alpha = p.mat.alpha;
     bulk_modulus = p.mat.bulk_modulus;
     shear_modulus = p.mat.shear_modulus;
+    ti_materials = p.mat.ti_stiffness;
     visc_exponent = p.mat.visc_exponent;
     visc_coefficient = p.mat.visc_coefficient;
     visc_activation_energy = p.mat.visc_activation_energy;
@@ -316,6 +572,9 @@ MatProps::MatProps(const Param& p, const Variables& var) :
         }
     }
 
+#ifndef ACC
+    initialize_material_tensors(p);
+#endif
     refresh_elem_cache();
 }
 
@@ -369,6 +628,32 @@ bool MatProps::refresh_elem_cache()
         c[MPC_BETA_FLUID] = 1.0 / harmonic_mean(fluid_bulk_modulus, elemmarkers[e],
             has_nonporous_material ? &porosity0 : nullptr);
     }
+    if (!ti_materials.empty()
+#ifndef ACC
+        && !material_ti
+#endif
+        ) {
+        ti_cache.resize(nelem);
+        for (int e = 0; e < nelem; ++e) {
+            const auto& counts = elemmarkers[e];
+            const int total = std::accumulate(counts.begin(), counts.end(), 0);
+            TIStiffness mean{};
+            for (int m = 0; m < nmat; ++m) {
+                const double w = total ? static_cast<double>(counts[m]) / total
+                                       : static_cast<double>(m == 0);
+                const auto& t = ti_materials[m];
+                mean.a += w * t.a;
+                mean.c += w * t.c;
+                mean.l += w * t.l;
+                mean.n += w * t.n;
+                mean.f += w * t.f;
+            }
+            ti_cache[e] = mean;
+        }
+    }
+#ifndef ACC
+    refresh_material_tensors(nelem);
+#endif
     return true;
 }
 
@@ -399,8 +684,24 @@ double MatProps::shearm(int e) const
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_SHEARM];
 }
 
+TIStiffness MatProps::ti_stiffness(int e) const
+{
+    if (!ti_cache.empty()) return ti_cache[e];
+    const double g = shearm(e);
+    const double lambda = bulkm(e) - 2.0 / 3.0 * g;
+    const double normal = lambda + 2 * g;
+    return {normal, normal, g, g, lambda};
+}
 
-double MatProps::visc(int e) const
+double MatProps::ti_stiffness_bound(int e) const
+{
+#ifndef ACC
+    if (material_ti) return material_stiffness_bound[e];
+#endif
+    return ti_stiffness(e).upper_bound();
+}
+
+MatProps::CreepState MatProps::creep_state(int e) const
 {
     const double min_strain_rate = 1e-30;
 
@@ -419,8 +720,20 @@ double MatProps::visc(int e) const
     double edot = second_invariant(strain_rate[e]);
     // min strain rate to prevent viscosity -> inf
     edot = std::max(edot, min_strain_rate);
+    return {T, pressure, edot};
+}
 
-    // viscosity law from Chen and Morgan, JGR, 1990
+double MatProps::material_visc(int m, CreepState state) const
+{
+    // Viscosity law from Chen and Morgan (1990, JGR).
+    return 0.25 * pow_safe(log_table, state.rate, visc_pow_edot[m]) * visc_coef_term[m]
+         * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * state.pressure)
+         / (visc_nR[m] * state.temperature)) * 1e6;
+}
+
+double MatProps::visc(int e) const
+{
+    const auto state = creep_state(e);
     double result = 0;
     int n = 0;
 
@@ -430,10 +743,7 @@ double MatProps::visc(int e) const
         const int marker_count = elemmarkers[e][m];
         if (marker_count == 0) continue;
 
-        double visc0 = 0.25 * pow_safe(log_table,edot, visc_pow_edot[m]) * visc_coef_term[m]
-            * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * pressure)
-            / (visc_nR[m] * T)) * 1e6;
-        result += marker_count / visc0;
+        result += marker_count / material_visc(m, state);
         n += marker_count;
     }
 
@@ -444,6 +754,63 @@ double MatProps::visc(int e) const
 
     return visc;
 }
+
+#ifndef ACC
+std::array<double, 6> MatProps::ti_stress_increment(int e, const std::array<double, 6>& strain,
+    const std::array<double, 6>& old, double dt, double pressure_shift, double& viscosity) const
+{
+    const auto& elastic = elastic_operator[e];
+    Vector<6> rhs{};
+    if (rheol_type != rh_maxwell) {
+        for (int i = 0; i < 6; ++i) {
+            rhs[i] = pressure_shift * identity[i];
+            for (int j = 0; j < 6; ++j) rhs[i] += elastic[i][j] * strain[j];
+        }
+        return rhs;
+    }
+
+    Matrix<6> fluidity{};
+    if (isotropic_dashpot) {
+        viscosity = visc(e);
+        add_scaled(fluidity, 1 / viscosity, material_fluidity.front());
+    } else {
+        const auto state = creep_state(e);
+        const auto& counts = elemmarkers[e];
+        const int total = std::accumulate(counts.begin(), counts.end(), 0);
+        double reference = std::numeric_limits<double>::infinity(), weight_sum = 0;
+        for (int m = 0; m < nmat; ++m) {
+            const double fraction = total ? static_cast<double>(counts[m]) / total : double(m == 0);
+            if (fraction == 0) continue;
+            const double eta = std::max(material_visc(m, state), std::numeric_limits<double>::denorm_min());
+            // Normalize the fluidities relative to the smallest viscosity before
+            // applying the limits of the scalar harmonic mixture.
+            if (eta < reference) {
+                const double rescale = eta / reference;
+                weight_sum *= rescale;
+                for (auto& row : fluidity)
+                    for (double& value : row) value *= rescale;
+                reference = eta;
+            }
+            const double weight = fraction * (eta == reference ? 1 : reference / eta);
+            weight_sum += weight;
+            add_scaled(fluidity, weight, material_fluidity[m]);
+        }
+        viscosity = std::clamp(reference / weight_sum, visc_min, visc_max);
+        for (auto& row : fluidity)
+            for (double& value : row) value = (value / weight_sum) / viscosity;
+    }
+
+    // (C^-1 + dt M/2) dS = dE - dt M S_old + C^-1 dP I.
+    Matrix<6> system = elastic;
+    add_scaled(system, 0.5 * dt, fluidity);
+    for (int i = 0; i < 6; ++i) {
+        rhs[i] = strain[i];
+        for (int j = 0; j < 6; ++j)
+            rhs[i] += pressure_shift * elastic[i][j] * identity[j] - dt * fluidity[i][j] * old[j];
+    }
+    return solve_cholesky(cholesky(system), rhs);
+}
+#endif
 
 
 // Dynamic friction coefficient from the static friction angle and the rate

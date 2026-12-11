@@ -1,6 +1,9 @@
 #ifndef DYNEARTHSOL3D_PARAMETERS_HPP
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -526,6 +529,32 @@ struct IC {
     double_vec initial_stress;
 };
 
+struct TIStiffness {
+    double a, c, l, n, f; // Love coefficients in Pa, with the symmetry axis along local z.
+
+    double upper_bound() const
+    {
+        // Row-sum bound of the symmetric stiffness on an orthonormal tensor basis.
+        const double coupling = std::sqrt(2.0) * std::abs(f);
+        return std::max({2 * (a - n) + coupling, c + coupling, 2 * l, 2 * n});
+    }
+
+    double hydrostatic_bulk_modulus() const
+    {
+        // Inverse of the volumetric strain per unit hydrostatic stress.
+        const double scale = upper_bound();
+        const double plane = (a - n) / scale, axis = c / scale, cross = f / scale;
+        return scale * ((plane*axis - cross*cross) / (plane + axis - 2*cross));
+    }
+
+    double uniaxial_modulus(double axis_projection) const
+    {
+        const double axial = axis_projection * axis_projection;
+        const double plane = 1 - axial;
+        return a * plane * plane + c * axial * axial + (2*f + 4*l) * plane * axial;
+    }
+};
+
 struct Mat {
     int rheol_type;
     int phase_change_option;
@@ -569,6 +598,10 @@ struct Mat {
 
     double_vec bulk_modulus;
     double_vec shear_modulus;
+    std::vector<TIStiffness> ti_stiffness;
+    double ti_axis[3] = {0, 0, 1};
+    std::vector<std::array<double, 3>> ti_axes;
+    double_vec ti_viscosity_ratios;
 
     double_vec visc_exponent;
     double_vec visc_coefficient;
@@ -577,6 +610,8 @@ struct Mat {
 
     double_vec heat_capacity;
     double_vec therm_cond;
+    double_vec thermal_conductivity_tensor; // Dimensionless shape: xx, yy, zz, xy, xz, yz.
+    std::vector<double_vec> thermal_tensors;
     double_vec radiogenic_heat_prod;
 
     // plastic parameters
@@ -587,6 +622,11 @@ struct Mat {
 
     // hydraulic parameters
     double_vec hydraulic_perm;
+    double_vec permeability_tensor; // Dimensionless shape in the same Cartesian order.
+    std::vector<double_vec> permeability_tensors;
+
+    const double* material_ti_axis(int m) const
+    { return ti_axes.empty() ? ti_axis : ti_axes[m].data(); }
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus

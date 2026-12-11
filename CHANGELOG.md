@@ -17,6 +17,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
+  conductivity can be anisotropic with independent coefficients for each
+  material. TI inputs share a fixed symmetry axis within each material and
+  can specify a different axis for each material.
 - A side's velocity boundary condition can be given as letters, one per
   component of the side's frame (outward normal, then two tangents): `v` holds
   the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one

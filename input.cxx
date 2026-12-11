@@ -1178,6 +1178,21 @@ static void declare_parameters(opt::Registry &cfg,
          "(short '-rsf' aliases are also accepted)")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
          "Use plane-strain constitutive updates in 2D (elastic and elasto-plastic paths).\n")
+        ("mat.ti_axis", opt::list(),
+         "TI axis [x,y,z] shared by all materials or one triplet per material (default [0,0,1]).")
+        ("mat.ti_stiffness", opt::list(),
+         "Five TI stiffnesses in Pa per material [C11,C33,C44,C66,C13,...]. Omit for isotropic elasticity.")
+        ("mat.ti_viscosity_ratios", opt::list(),
+         "Maxwell viscosity multipliers [axis-containing shear, in-plane shear, axis extension]. "
+         "Use one triplet for all materials or one per material. Omit for isotropic viscosity.")
+        ("mat.permeability_tensor", opt::list(),
+         "Dimensionless Darcy permeability shape [xx,yy,zz,xy,xz,yz], or [in-plane,axis] for TI.")
+        ("mat.thermal_conductivity_tensor", opt::list(),
+         "Dimensionless Fourier conductivity shape [xx,yy,zz,xy,xz,yz], or [in-plane,axis] for TI.")
+        ("mat.permeability_tensor_by_material", opt::list(),
+         "One Darcy permeability shape per material, all using the two- or six-component format.")
+        ("mat.thermal_conductivity_tensor_by_material", opt::list(),
+         "One Fourier conductivity shape per material, all using the two- or six-component format.")
 
         ("mat.phase_change_option", opt::value<int>(&p.mat.phase_change_option)->default_value(0),
          "What kind of phase changes?\n"
@@ -1580,6 +1595,133 @@ static void get_numbers(const opt::Registry &vm, const char *name,
     }
 }
 
+
+static double_vec diffusion_shape(const char *name, const double* entries, bool ti, const double* axis)
+{
+    double_vec components;
+    if (ti) {
+        const double plane = entries[0], axial = entries[1];
+        if (!(plane > 0 && axial > 0 && std::isfinite(plane) && std::isfinite(axial)))
+            die_error(EXIT_CONFIG_VALUE, name, " requires positive finite TI multipliers.");
+        const double contrast = axial - plane;
+        const double x = axis[0], y = axis[1], z = axis[2];
+        components = {plane + contrast*x*x, plane + contrast*y*y, plane + contrast*z*z,
+                      contrast*x*y, contrast*x*z, contrast*y*z};
+    } else {
+        components.assign(entries, entries + 6);
+    }
+    if (!std::all_of(components.begin(), components.end(), [](double x) { return std::isfinite(x); }) ||
+        !DiffusionShape(components).is_positive_definite())
+        die_error(EXIT_CONFIG_VALUE, name, " must be finite and positive definite in the modeled dimensions.");
+    return components;
+}
+
+static void read_diffusion_shapes(const opt::Registry& vm, const char *shared_key,
+                                  const char *material_key, const Mat &mat,
+                                  double_vec &shared, std::vector<double_vec> &materials)
+{
+    const bool per_material = vm.count(material_key);
+    if (per_material && vm.count(shared_key))
+        die_error(EXIT_CONFIG_VALUE, "Specify only one of ", shared_key, " and ", material_key, ".");
+    const char* key = per_material ? material_key : shared_key;
+    if (!vm.count(key)) return;
+    const int count = per_material ? mat.nmat : 1;
+    double_vec entries;
+    const bool ti = !read_numbers(vm.str(key), entries, 2 * count);
+    if (!ti)
+        get_numbers(vm, key, entries, 6 * count, "two TI or six Cartesian factors per shape");
+    if (!per_material && (!ti || mat.ti_axes.empty())) {
+        shared = diffusion_shape(key, entries.data(), ti, mat.ti_axis);
+        return;
+    }
+#ifdef ACC
+    die_error(EXIT_CONFIG_VALUE, key, " with material-specific shapes or TI axes requires a CPU executable.");
+#endif
+    const int width = ti ? 2 : 6;
+    for (int m = 0; m < mat.nmat; ++m)
+        materials.push_back(diffusion_shape(key, entries.data() + (per_material ? m * width : 0),
+                                            ti, mat.material_ti_axis(m)));
+}
+
+static void read_anisotropy(const opt::Registry& vm, Param& p)
+{
+    const bool elasticity = vm.count("mat.ti_stiffness") != 0;
+    const bool viscosity = vm.count("mat.ti_viscosity_ratios") != 0;
+    if (vm.count("mat.ti_axis")) {
+        if (!elasticity && !viscosity && !vm.count("mat.permeability_tensor") &&
+            !vm.count("mat.thermal_conductivity_tensor") &&
+            !vm.count("mat.permeability_tensor_by_material") &&
+            !vm.count("mat.thermal_conductivity_tensor_by_material"))
+            die(EXIT_CONFIG_VALUE, "mat.ti_axis requires a mechanical or transport anisotropy option.");
+        double_vec a;
+        if (read_numbers(vm.str("mat.ti_axis"), a, 3))
+            get_numbers(vm, "mat.ti_axis", a, 3 * p.mat.nmat, "x, y, z per material");
+        for (std::size_t i = 0; i < a.size(); i += 3) {
+            const double norm = std::hypot(a[i], a[i+1], a[i+2]);
+            if (!(norm > 0 && std::isfinite(norm)))
+                die(EXIT_CONFIG_VALUE, "mat.ti_axis must be nonzero and finite.");
+#ifndef THREED
+            if (a[i+1] != 0) die(EXIT_CONFIG_VALUE, "2D TI requires the axis to lie in the x-z plane.");
+#endif
+            const std::array<double, 3> unit = {a[i]/norm, a[i+1]/norm, a[i+2]/norm};
+            if (a.size() == 3) std::copy(unit.begin(), unit.end(), p.mat.ti_axis);
+            else p.mat.ti_axes.push_back(unit);
+        }
+    }
+    read_diffusion_shapes(vm, "mat.permeability_tensor", "mat.permeability_tensor_by_material",
+                          p.mat, p.mat.permeability_tensor, p.mat.permeability_tensors);
+    read_diffusion_shapes(vm, "mat.thermal_conductivity_tensor", "mat.thermal_conductivity_tensor_by_material",
+                          p.mat, p.mat.thermal_conductivity_tensor, p.mat.thermal_tensors);
+    if (!elasticity && !viscosity) return;
+#if defined(ACC) || defined(USEMPI)
+    die(EXIT_CONFIG_VALUE, "TI rheology requires a non-MPI CPU executable.");
+#endif
+    const bool maxwell = p.mat.rheol_type == MatProps::rh_maxwell;
+    if (!maxwell && (p.mat.rheol_type != MatProps::rh_elastic || viscosity))
+        die(EXIT_CONFIG_VALUE, "TI stiffness requires elastic or maxwell rheology. TI viscosity requires maxwell.");
+    if (maxwell && !(p.mat.visc_min > 0 && std::isfinite(p.mat.visc_max)))
+        die(EXIT_CONFIG_VALUE, "TI Maxwell rheology requires finite positive viscosity limits.");
+    if (p.control.has_PT || p.control.use_global_velocity_scaling)
+        die(EXIT_CONFIG_VALUE, "TI rheology requires explicit mechanics without global velocity scaling.");
+    if (p.control.is_using_mixed_stress)
+        die(EXIT_CONFIG_VALUE, "TI rheology requires mixed stress to be off.");
+    if (p.control.has_hydraulic_diffusion && !p.control.has_poroelastic_pressure_feedback)
+        die(EXIT_CONFIG_VALUE, "TI rheology with hydraulics requires strain-coupled Biot pressure feedback.");
+#ifndef THREED
+    if (!p.mat.is_plane_strain)
+        die(EXIT_CONFIG_VALUE, "2D TI rheology requires mat.is_plane_strain = yes.");
+#endif
+    if (elasticity) {
+        double_vec values;
+        get_numbers(vm, "mat.ti_stiffness", values, 5 * p.mat.nmat, "five coefficients per material");
+        for (int m = 0; m < p.mat.nmat; ++m) {
+            const double* x = &values[5 * m];
+            const TIStiffness c{x[0], x[1], x[2], x[3], x[4]};
+            if (!std::all_of(x, x + 5, [](double v) { return std::isfinite(v); }) ||
+                !(c.a > c.n && c.c > 0 && c.l > 0 && c.n > 0 &&
+                  std::abs(c.f) / std::sqrt(c.c) < std::sqrt(c.a - c.n) &&
+                  std::isfinite(c.upper_bound())))
+                die_error(EXIT_CONFIG_VALUE, "TI stiffness must have positive elastic energy for material ", m, ".");
+            p.mat.ti_stiffness.push_back(c);
+            if (p.control.has_hydraulic_diffusion)
+                p.mat.bulk_modulus[m] = c.hydrostatic_bulk_modulus();
+        }
+    }
+    if (viscosity) {
+        if (read_numbers(vm.str("mat.ti_viscosity_ratios"), p.mat.ti_viscosity_ratios, 3))
+            get_numbers(vm, "mat.ti_viscosity_ratios", p.mat.ti_viscosity_ratios, 3 * p.mat.nmat,
+                        "two shears and axial extension per material");
+        for (double ratio : p.mat.ti_viscosity_ratios)
+            if (!(ratio > 0 && ratio * p.mat.visc_min > 0 && std::isfinite(ratio * p.mat.visc_max)))
+                die(EXIT_CONFIG_VALUE, "TI viscosity ratios must produce finite positive mode viscosities.");
+    }
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const double k = p.mat.bulk_modulus[m];
+        const double g = p.mat.shear_modulus[m];
+        if (!(k > 0 && std::isfinite(k)) || (!elasticity && !(g > 0 && std::isfinite(g))))
+            die(EXIT_CONFIG_VALUE, "TI rheology requires a positive bulk_modulus and positive isotropic shear_modulus when used.");
+    }
+}
 
 // Read n coordinates per point. In 2D z_list() names the vertical list so
 // callers can handle the monitor's legacy coordinate alias.
@@ -2776,6 +2918,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);
+        read_anisotropy(vm, p);
 
         get_numbers(vm, "mat.visc_exponent", p.mat.visc_exponent, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.visc_coefficient", p.mat.visc_coefficient, p.mat.nmat, nmat_key, true);
@@ -2784,6 +2927,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
         get_numbers(vm, "mat.heat_capacity", p.mat.heat_capacity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.therm_cond", p.mat.therm_cond, p.mat.nmat, nmat_key, true);
+        if (!p.mat.thermal_conductivity_tensor.empty() || !p.mat.thermal_tensors.empty())
+            for (double k : p.mat.therm_cond)
+                if (!(k >= 0 && std::isfinite(k)))
+                    die(EXIT_CONFIG_VALUE, "Tensor heat conduction requires finite nonnegative thermal conductivity.");
         get_numbers(vm, "mat.radiogenic_heat_prod", p.mat.radiogenic_heat_prod, p.mat.nmat, nmat_key, true);
 
         get_numbers(vm, "mat.pls0", p.mat.pls0, p.mat.nmat, nmat_key, true);
@@ -2895,6 +3042,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             if (active && !p.control.has_hydraulic_diffusion)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
+            if (active && (!p.mat.ti_stiffness.empty() || !p.mat.ti_viscosity_ratios.empty() ||
+                           !p.mat.permeability_tensor.empty() || !p.mat.permeability_tensors.empty()))
+                die(EXIT_CONFIG_VALUE,
+                    "TI rheology and permeability tensors require fully saturated pores.");
             const int storage = p.mat.pore_saturation_storage_option;
             if (storage != 0 && storage != 1)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");

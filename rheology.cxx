@@ -442,6 +442,154 @@ static void viscous(double bulkm, double viscosity, double total_dv,
     }
 }
 
+#ifndef ACC
+// Rows are material axes expressed in model coordinates. A TI law is independent
+// of the choice of tangents around its symmetry axis.
+static void ti_frame(const double axis[3], double local[3][3], double global[3][3])
+{
+    const double x = axis[0], y = axis[1], z = axis[2];
+    const bool use_z = std::abs(z) < 0.5;
+    const double length = use_z ? std::hypot(x, y) : std::hypot(x, z);
+    local[0][0] = (use_z ? -y : z) / length;
+    local[0][1] = use_z ? x / length : 0;
+    local[0][2] = use_z ? 0 : -x / length;
+    local[1][0] = y * local[0][2] - z * local[0][1];
+    local[1][1] = z * local[0][0] - x * local[0][2];
+    local[1][2] = x * local[0][1] - y * local[0][0];
+    for (int i = 0; i < 3; ++i) local[2][i] = axis[i];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            global[i][j] = local[j][i];
+}
+
+template<typename T>
+static void ti_unpack(T tensor, double syy, double full[3][3])
+{
+#ifdef THREED
+    (void)syy;
+    const int component[3][3] = {{0,3,4}, {3,1,5}, {4,5,2}};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            full[i][j] = tensor[component[i][j]];
+#else
+    full[0][0] = tensor[0];
+    full[1][1] = syy;
+    full[2][2] = tensor[1];
+    full[0][2] = full[2][0] = tensor[2];
+    full[0][1] = full[1][0] = full[1][2] = full[2][1] = 0;
+#endif
+}
+
+static void ti_rotate(const double frame[3][3], const double in[3][3], double out[3][3])
+{
+    double left[3][3]{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k)
+                left[i][j] += frame[i][k] * in[k][j];
+    for (int i = 0; i < 3; ++i)
+        for (int j = i; j < 3; ++j) {
+            double value = 0;
+            for (int k = 0; k < 3; ++k)
+                value += left[i][k] * frame[j][k];
+            out[i][j] = out[j][i] = value;
+        }
+}
+
+static void ti_stress(const TIStiffness& c, const double to_local[3][3],
+                      const double to_global[3][3], const double* de,
+                      double dt, const double mode_eta[3], double bulk_shift,
+                      TensorAccessor stress, double& syy)
+{
+    double full[3][3], strain[3][3], old[3][3];
+    ti_unpack(de, 0, full);
+    ti_rotate(to_local, full, strain);
+    ti_unpack(stress, syy, full);
+    ti_rotate(to_local, full, old);
+
+    const double half_sum = 0.5 * (strain[0][0] + strain[1][1]);
+    double mean = 0.5 * (old[0][0] + old[1][1]);
+    double axial = old[2][2];
+    double difference = 0.5 * (old[0][0] - old[1][1]);
+    double xy = old[0][1], xz = old[0][2], yz = old[1][2];
+    const double dmean = 2 * (c.a - c.n) * half_sum + c.f * strain[2][2] + bulk_shift;
+    const double daxial = 2 * c.f * half_sum + c.c * strain[2][2] + bulk_shift;
+    const double ddifference = c.n * (strain[0][0] - strain[1][1]);
+    const double dxy = 2 * c.n * strain[0][1];
+    const double dxz = 2 * c.l * strain[0][2];
+    const double dyz = 2 * c.l * strain[1][2];
+
+    if (mode_eta) {
+        const double along_axis = (0.5 * dt) / mode_eta[0] * c.l;
+        const double in_plane = (0.5 * dt) / mode_eta[1] * c.n;
+        const double extension = (dt / 6) / mode_eta[2];
+        const double normal_mean = c.f - (c.a - c.n);
+        const double normal_axial = c.c - c.f;
+        // The incompressible axial dashpot has rank one on the two normal modes.
+        // Applying its midpoint rate preserves coupling to the mean stress.
+        const double creep = extension * (2 * (axial - mean) + daxial - dmean) /
+            (1 + extension * (normal_axial - normal_mean));
+        mean += dmean - normal_mean * creep;
+        axial += daxial - normal_axial * creep;
+        difference = ((1 - in_plane) * difference + ddifference) / (1 + in_plane);
+        xy = ((1 - in_plane) * xy + dxy) / (1 + in_plane);
+        xz = ((1 - along_axis) * xz + dxz) / (1 + along_axis);
+        yz = ((1 - along_axis) * yz + dyz) / (1 + along_axis);
+    } else {
+        mean += dmean;
+        axial += daxial;
+        difference += ddifference;
+        xy += dxy;
+        xz += dxz;
+        yz += dyz;
+    }
+
+    const double local[3][3] = {
+        {mean + difference, xy, xz},
+        {xy, mean - difference, yz},
+        {xz, yz, axial},
+    };
+    ti_rotate(to_global, local, full);
+    stress[0] = full[0][0];
+#ifdef THREED
+    stress[1] = full[1][1];
+    stress[2] = full[2][2];
+    stress[3] = full[0][1];
+    stress[4] = full[0][2];
+    stress[5] = full[1][2];
+#else
+    syy = full[1][1];
+    stress[1] = full[2][2];
+    stress[2] = full[0][2];
+#endif
+}
+
+template<typename T>
+static std::array<double, 6> kelvin_components(T tensor, double syy)
+{
+    constexpr double sqrt2 = 1.4142135623730950488;
+    double full[3][3];
+    ti_unpack(tensor, syy, full);
+    return {full[0][0], full[1][1], full[2][2],
+            sqrt2*full[0][1], sqrt2*full[0][2], sqrt2*full[1][2]};
+}
+
+static void apply_kelvin_increment(TensorAccessor s, double& syy, const std::array<double, 6>& ds)
+{
+    constexpr double inv_sqrt2 = 0.7071067811865475244;
+    s[0] += ds[0];
+#ifdef THREED
+    s[1] += ds[1];
+    s[2] += ds[2];
+    for (int i = 3; i < 6; ++i) s[i] += inv_sqrt2*ds[i];
+#else
+    syy += ds[1];
+    s[1] += ds[2];
+    s[2] += inv_sqrt2*ds[4];
+#endif
+}
+#endif
+
 // The stored plastic history is also the independent variable of hardening.
 #pragma acc routine seq
 static double plastic_increment(const double plastic[3], bool plane_strain)
@@ -2100,6 +2248,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     // stress is equilibrated.
     const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
         ? var.slip_step_increment : 0.0;
+#ifndef ACC
+    const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
+    double to_local[3][3], to_global[3][3];
+    if (uses_ti) ti_frame(param.mat.ti_axis, to_local, to_global);
+#endif
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;
@@ -2108,9 +2261,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, ppressure, dppressure, \
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
-        strain_rate, dyn_fric_coeff, state_variable) \
+        strain_rate, dyn_fric_coeff, state_variable, to_local, to_global) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, maxwell_material, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt, slip_fraction) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, uses_ti) \
+        firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
@@ -2216,6 +2370,31 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // mesh by the nearest-neighbour remap at each remesh, growing a spurious nonzero halo
         // that diffuses out of the yielding zones. Resetting to 0 makes it a true per-step rate.
         delta_plstrain[e] = 0.;
+
+#ifndef ACC
+        if (uses_ti) {
+            const double bulk_shift = maxwell_material && param.mat.ti_stiffness.empty()
+                ? var.mat->bulkm(e) * (maxwell_dv - trace(de)) : 0;
+            if (var.mat->has_material_ti()) {
+                const auto increment = var.mat->ti_stress_increment(
+                    e, kelvin_components(de, 0), kelvin_components(s, syy),
+                    strain_dt, bulk_shift + dpp, viscosity[e]);
+                apply_kelvin_increment(s, syy, increment);
+                continue;
+            }
+            const auto c = var.mat->ti_stiffness(e);
+            if (maxwell_material) {
+                viscosity[e] = var.mat->visc(e);
+                double eta[3] = {viscosity[e], viscosity[e], viscosity[e]};
+                for (std::size_t i = 0; i < param.mat.ti_viscosity_ratios.size(); ++i)
+                    eta[i] *= param.mat.ti_viscosity_ratios[i];
+                ti_stress(c, to_local, to_global, de, strain_dt, eta, bulk_shift + dpp, s, syy);
+            } else {
+                ti_stress(c, to_local, to_global, de, strain_dt, nullptr, dpp, s, syy);
+            }
+            continue;
+        }
+#endif
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:

@@ -2514,6 +2514,225 @@ static void test_activation_volume() {
     }
 }
 
+static void test_directional_transport()
+{
+    std::printf("[rotated Darcy and Fourier transport]\n");
+    MaterialFixture f(MatProps::rh_elastic, 0.8);
+    auto& m = *f.m;
+    const int nn = m.var.nnode, ne = m.var.nelem;
+    const int z = NDIMS - 1;
+    auto& p = m.param.mat;
+    // I + 3*n*n^T for the unit axis n = (0.6, 0, 0.8).
+    p.permeability_tensor = p.thermal_conductivity_tensor = {2.08, 1, 2.92, 0, 1.44, 0};
+    p.fluid_rho0 = {1200};
+    p.hydraulic_perm = p.fluid_visc = {1e-3};
+    f.set_material();
+    m.param.control.gravity = 10;
+    double_vec mass(nn, 1), rate(nn, 0), old_mean(ne, 0), source(ne, 0);
+    uint_vec flags(nn, 0);
+    m.var.hmass = m.var.tmass = &mass;
+    m.var.bcflag = &flags;
+    m.var.radiogenic_source = &source;
+    m.var.dt = 0.01;
+    for (int n = 0; n < nn; ++n) {
+        const double profile = 2*m.coord[n][0] + 3*m.coord[n][z];
+        m.pressure[n] = 2e5 + profile - 12000*m.coord[n][z];
+        m.temperature[n] = 300 + profile;
+    }
+    const double_vec initial_temperature = m.temperature;
+    update_pore_pressure(m.param, m.var, m.pressure, m.pressure_increment,
+                         rate, m.tmp_result, m.stress, old_mean);
+    update_temperature(m.param, m.var, m.temperature, m.tmp_result);
+    #pragma acc wait
+    const double scale = m.var.dt * m.volume[0];
+    check("Darcy cross-axis residual x", m.pressure_increment[1], scale * 8.48);
+    check("Darcy cross-axis residual z", m.pressure_increment[z+1], scale * 11.64);
+    double heat_change = 0, fluid_change = 0;
+    for (int n = 0; n < nn; ++n) {
+        const double change = initial_temperature[n] - m.temperature[n];
+        check("Fourier and Darcy transport use the same tensor projection", change, m.pressure_increment[n]);
+        heat_change += change;
+        fluid_change += m.pressure_increment[n];
+    }
+    check("insulated thermal energy balance", heat_change, 0);
+    check("sealed fluid balance", fluid_change, 0);
+
+    // A single explicit step of this size would increase the temperature variance.
+    m.var.dt = 4;
+    m.temperature = initial_temperature;
+    update_temperature(m.param, m.var, m.temperature, m.tmp_result);
+    #pragma acc wait
+    double e0 = 0, e1 = 0;
+    heat_change = 0;
+    for (int n = 0; n < nn; ++n) {
+        e0 += std::pow(initial_temperature[n] - 300, 2);
+        e1 += std::pow(m.temperature[n] - 300, 2);
+        heat_change += m.temperature[n] - initial_temperature[n];
+    }
+    check("anisotropic thermal subcycling dissipates temperature variance", e1 < e0, 1);
+    check("subcycled heat conservation", heat_change, 0);
+}
+
+#ifndef ACC
+static void test_transverse_isotropy()
+{
+    std::printf("[fixed-axis TI elastic and Maxwell response]\n");
+    const TIStiffness c{160, 200, 60, 75, 70};
+    const int z = NDIMS - 1;
+    const int xz = NDIMS == 2 ? 2 : 4;
+    const auto set_dry = [&](MaterialFixture& f) {
+        f.m->param.control.has_hydraulic_diffusion = false;
+        f.m->param.control.is_using_mixed_stress = false;
+        f.m->param.mat.ti_stiffness = {c};
+    };
+    for (double sign : {-1., 1.}) {
+        MaterialFixture f(MatProps::rh_elastic, 0.);
+        set_dry(f);
+        auto& p = f.m->param.mat;
+        p.ti_axis[0] = p.ti_axis[2] = sign / std::sqrt(2.);
+        f.set_material();
+        for (int e = 0; e < f.m->var.nelem; ++e)
+            f.m->strain_rate[e][xz] = 1.0;
+        f.update();
+        // At 45 degrees the imposed shear is a normal extension/compression pair.
+        check("tilted TI elastic shear", f.m->stress[0][xz],
+              0.5 * (c.a + c.c - 2 * c.f) * f.m->var.dt);
+    }
+
+    MaterialFixture elastic_f(MatProps::rh_elastic, 0.);
+    set_dry(elastic_f);
+    elastic_f.set_material();
+    for (int e = 0; e < elastic_f.m->var.nelem; ++e) {
+        elastic_f.m->strain_rate[e][0] = 1;
+        (*elastic_f.div)[e] = 1;
+    }
+    elastic_f.update();
+    const double dt = elastic_f.m->var.dt;
+    check("TI C11 normal stress", elastic_f.m->stress[0][0], c.a * dt);
+    check("TI C13 axial stress", elastic_f.m->stress[0][z], c.f * dt);
+    check("TI C12 transverse stress",
+          NDIMS == 2 ? (*elastic_f.yy)[0] : elastic_f.m->stress[0][1],
+          (c.a - 2 * c.n) * dt);
+
+    MaterialFixture maxwell_f(MatProps::rh_maxwell, 0.);
+    set_dry(maxwell_f);
+    auto& p = maxwell_f.m->param.mat;
+    p.visc_min = p.visc_max = 100;
+    p.ti_viscosity_ratios = {0.25, 0.5, 2};
+    maxwell_f.set_material();
+    for (int e = 0; e < maxwell_f.m->var.nelem; ++e) {
+        auto s = maxwell_f.m->stress[e];
+        s[0] = -30;
+#ifdef THREED
+        s[1] = -70;
+        s[3] = 10;
+#else
+        (*maxwell_f.yy)[e] = -70;
+#endif
+        s[z] = 100;
+        s[xz] = 20;
+    }
+    maxwell_f.update();
+    const auto factor = [dt](double rate) {
+        const double q = 0.5 * dt * rate;
+        return (1 - q) / (1 + q);
+    };
+    const double transverse_rate = c.n / 50;
+    const double extension_modulus = c.a - c.n + c.c - 2 * c.f;
+    const double axial_difference = 150 * factor(extension_modulus / (3 * 200.));
+    const double normal_change = (150 - axial_difference) / extension_modulus;
+    const double mean = -50 - (c.f - (c.a - c.n)) * normal_change;
+    const double transverse = 20 * factor(transverse_rate);
+    check("TI axis-containing shear relaxation", maxwell_f.m->stress[0][xz], 20 * factor(c.l / 25));
+    check("TI axial relaxation with normal coupling", maxwell_f.m->stress[0][z], mean + axial_difference);
+    check("TI transverse normal relaxation", maxwell_f.m->stress[0][0], mean + transverse);
+    check("TI transverse normal reaction",
+          NDIMS == 2 ? (*maxwell_f.yy)[0] : maxwell_f.m->stress[0][1], mean - transverse);
+#ifdef THREED
+    check("TI transverse shear relaxation", maxwell_f.m->stress[0][3], 10 * factor(transverse_rate));
+#endif
+
+    MaterialFixture coupled(MatProps::rh_elastic, 0.8);
+    coupled.m->param.control.has_poroelastic_pressure_feedback = true;
+    coupled.m->param.control.is_using_mixed_stress = false;
+    coupled.m->param.mat.ti_stiffness = {c};
+    coupled.set_material();
+    coupled.update();
+    for (int d = 0; d < NSTR; ++d)
+        check("TI elastic Biot pressure shift", coupled.m->stress[0][d], d < NDIMS ? -8 : 0);
+#ifndef THREED
+    check("TI plane-strain Biot pressure shift", (*coupled.yy)[0], -8);
+#endif
+}
+
+static void test_material_anisotropy()
+{
+    std::printf("[material-specific anisotropy]\n");
+    MaterialFixture f(MatProps::rh_maxwell, 0.);
+    auto& m = *f.m;
+    auto& p = m.param.mat;
+    m.param.control.is_using_mixed_stress = false;
+    p.nmat = 2;
+    m.markers[0] = {4, 0};
+    m.markers[1] = {1, 3};
+    m.param.ic.porosity = {0.2, 0.2};
+    p.ti_axes = {{0, 0, 1}, {1, 0, 0}};
+    p.ti_stiffness = {{160, 200, 60, 75, 70}, {110, 280, 40, 50, 45}};
+    p.visc_exponent = p.visc_coefficient = {1, 1};
+    p.visc_activation_energy = p.visc_activation_volume = {0, 0};
+    p.visc_min = p.visc_max = 100;
+    p.ti_viscosity_ratios = {0.25, 1, 2, 0.5, 1, 2};
+    p.hydraulic_perm = p.therm_cond = {2, 8};
+    p.permeability_tensors = p.thermal_tensors = {{2, 2, 6, 0, 0, 0}, {5, 1, 1, 0, 0, 0}};
+    f.set_material();
+
+    const int z = NDIMS - 1, xz = NDIMS == 2 ? 2 : 4;
+    for (int e = 0; e < m.var.nelem; ++e) m.stress[e][xz] = 20;
+    f.update();
+    const double mixed_rate = (0.25*60 + 0.75*40) * (0.25/25 + 0.75/50);
+    const double q = 0.5*m.var.dt*mixed_rate;
+    check("two-material Maxwell relaxation", m.stress[1][xz], 20*(1-q)/(1+q));
+
+    p.rheol_type = MatProps::rh_elastic;
+    f.set_material();
+    for (int e = 0; e < m.var.nelem; ++e) {
+        m.stress[e][xz] = 0;
+        m.strain_rate[e][0] = 1;
+        (*f.div)[e] = 1;
+    }
+    f.update();
+    check("single material in a multi-axis model", m.stress[0][0], 160*m.var.dt);
+    check("rotated material stiffness averaged in model coordinates",
+          m.stress[1][0], (0.25*160 + 0.75*280)*m.var.dt);
+
+    tensor_t slip(m.var.nelem, 0.);
+    m.var.slip_eigenstrain = &slip;
+    m.var.slip_step_increment = 0.25;
+    for (int e = 0; e < m.var.nelem; ++e) {
+        slip[e][xz] = 0.02;
+        m.strain_rate[e][0] = 0;
+        (*f.div)[e] = 0;
+    }
+    f.update();
+    check("prescribed slip subtracts from material-specific TI strain",
+          m.stress[1][xz], -0.25*0.02*2*(0.25*60 + 0.75*40));
+
+    double grad[NDIMS]{}, flux[NDIMS];
+    grad[0] = 2; grad[z] = 3;
+    const MatProps& mat = *m.var.mat;
+    mat.thermal_shape_at(1).apply(grad, mat.k(1), flux);
+    check("material-specific Fourier x", flux[0], 2*(0.25*4 + 0.75*40));
+    check("material-specific Fourier z", flux[z], 3*(0.25*12 + 0.75*8));
+    mat.permeability_shape_at(1).apply(grad, mat.perm(1), flux);
+    check("material-specific Darcy x", flux[0], 2/(0.25/4 + 0.75/40));
+    check("material-specific Darcy z", flux[z], 3/(0.25/12 + 0.75/8));
+    m.markers[1] = {0, 4};
+    m.var.mat->refresh_elem_cache();
+    mat.permeability_shape_at(1).apply(grad, mat.perm(1), flux);
+    check("Darcy tensor follows marker counts", flux[0], 2*40);
+}
+#endif
+
 int main(int argc, char** argv) {
     if(argc==2 && (std::strcmp(argv[1],"--reject-mc-return")==0 ||
                    std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0)) {
@@ -2536,6 +2755,11 @@ int main(int argc, char** argv) {
     test_pt_norm();
     test_material_trials();
     test_activation_volume();
+    test_directional_transport();
+#ifndef ACC
+    test_transverse_isotropy();
+    test_material_anisotropy();
+#endif
     for(int option : {0,1}) {
         return_mapping_option=option;
         std::printf("[control.iterative_return_mapping_option = %d]\n",option);

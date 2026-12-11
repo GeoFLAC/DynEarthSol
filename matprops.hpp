@@ -14,6 +14,47 @@ double ref_pressure(const Param& param, double z);
 double initial_porosity(const IC &ic, const int_vec &marker_counts);
 void initialize_porosity(const Param &param, Variables &var);
 
+// Cartesian shape shared by Darcy and Fourier transport. The magnitude is the
+// element's scalar material coefficient.
+struct DiffusionShape {
+    DiffusionShape();
+    explicit DiffusionShape(const double_vec &components);
+    bool is_positive_definite() const;
+    void update_bound();
+
+    double matrix[NDIMS][NDIMS] = {};
+    double bound = 1;
+    bool anisotropic = false;
+
+    #pragma acc routine seq
+    void apply(const double *gradient, double scale, double *flux) const
+    {
+        for (int d = 0; d < NDIMS; ++d) {
+            if (!anisotropic) {
+                flux[d] = scale * gradient[d];
+            } else {
+                double sum = 0;
+                for (int k = 0; k < NDIMS; ++k) sum += matrix[d][k] * gradient[k];
+                flux[d] = scale * sum;
+            }
+        }
+    }
+
+    #pragma acc routine seq
+    double row_sum(const double g[NDIMS][NODES_PER_ELEM], int i) const
+    {
+        double gradient[NDIMS], projected[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) gradient[d] = g[d][i];
+        apply(gradient, 1, projected);
+        double row = 0;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            double a = 0;
+            for (int d = 0; d < NDIMS; ++d) a += projected[d] * g[d][j];
+            row += std::abs(a);
+        }
+        return row;
+    }
+};
 
 class MatProps
 {
@@ -23,7 +64,27 @@ public:
 
     const int rheol_type;
     const int nmat;
+    const DiffusionShape permeability_shape, thermal_shape;
+    const bool has_thermal_tensor;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
+
+    #pragma acc routine seq
+    const DiffusionShape& permeability_shape_at(int e) const
+    {
+#ifndef ACC
+        if (!permeability_cache.empty()) return permeability_cache[e];
+#endif
+        return permeability_shape;
+    }
+
+    #pragma acc routine seq
+    const DiffusionShape& thermal_shape_at(int e) const
+    {
+#ifndef ACC
+        if (!thermal_cache.empty()) return thermal_cache[e];
+#endif
+        return thermal_shape;
+    }
 
     #pragma acc routine seq
     double bulkm(int e) const;
@@ -31,6 +92,14 @@ public:
     double shearm(int e) const;
     #pragma acc routine seq
     double visc(int e) const;
+    TIStiffness ti_stiffness(int e) const;
+    double ti_stiffness_bound(int e) const;
+
+#ifndef ACC
+    bool has_material_ti() const { return material_ti; }
+    std::array<double, 6> ti_stress_increment(int e, const std::array<double, 6>& strain,
+        const std::array<double, 6>& stress, double dt, double pressure_shift, double& viscosity) const;
+#endif
 
     #pragma acc routine seq
     double rho(int e) const;
@@ -209,6 +278,22 @@ private:
 
     double_vec rho0, alpha;
     double_vec bulk_modulus, shear_modulus;
+    std::vector<TIStiffness> ti_materials, ti_cache;
+#ifndef ACC
+    using KelvinMatrix = std::array<std::array<double, 6>, 6>;
+    std::vector<KelvinMatrix> material_stiffness, material_fluidity, elastic_operator;
+    std::vector<DiffusionShape> material_resistance, material_thermal_shapes;
+    std::vector<DiffusionShape> permeability_cache, thermal_cache;
+    double_vec material_stiffness_bound;
+    bool material_ti = false, has_ti_bulk = false, isotropic_dashpot = false;
+    void initialize_material_tensors(const Param& p);
+    void refresh_material_tensors(int nelem);
+#endif
+    struct CreepState { double temperature, pressure, rate; };
+    #pragma acc routine seq
+    CreepState creep_state(int e) const;
+    #pragma acc routine seq
+    double material_visc(int m, CreepState state) const;
     double_vec visc_exponent, visc_coefficient, visc_activation_energy;
     double_vec visc_activation_volume;
 

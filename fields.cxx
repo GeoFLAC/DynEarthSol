@@ -130,18 +130,15 @@ void reallocate_variables(const Param& param, Variables& var)
 }
 
 
-void update_temperature(const Param &param, const Variables &var,
-                        double_vec &temperature, elem_cache &tmp_result)
+static void temperature_step(const Param &param, const Variables &var,
+                             double_vec &temperature, elem_cache &tmp_result, double dt)
 {
-#ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
-#endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt)
 #endif
     {
 #ifndef ACC
@@ -155,6 +152,23 @@ void update_temperature(const Param &param, const Variables &var,
             ElemCacheAccessor tr = tmp_result[e];
             double kv = var.mat->k(e) *  (*var.volume)[e]; // thermal conductivity * volume
             double rh = (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM;
+            const auto& shape = var.mat->thermal_shape_at(e);
+            if (shape.anisotropic) {
+                double g[NDIMS][NODES_PER_ELEM], gradient[NDIMS] = {}, flux[NDIMS];
+                get_shape_gradients(var, e, g);
+                const double t0 = temperature[conn[0]];
+                for (int j = 1; j < NODES_PER_ELEM; ++j) {
+                    const double delta = temperature[conn[j]] - t0;
+                    for (int d = 0; d < NDIMS; ++d) gradient[d] += g[d][j] * delta;
+                }
+                shape.apply(gradient, kv, flux);
+                for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                    double diffusion = 0;
+                    for (int d = 0; d < NDIMS; ++d) diffusion += g[d][i] * flux[d];
+                    tr[i] = diffusion - rh;
+                }
+                continue;
+            }
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
@@ -202,7 +216,7 @@ void update_temperature(const Param &param, const Variables &var,
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows,dt)
             for(int row=0;row<rows.count;++row) {
                 const int n=rows.ids?rows.ids[row]:row;
                 // Prescribed temperature at the top and zero normal heat flux on the other boundaries.
@@ -217,10 +231,44 @@ void update_temperature(const Param &param, const Variables &var,
                     const int* lpatch = var.support.local(n);
                     for (int k=0; k<npatch; ++k)
                         tdot += tmp_result[patch[k]][lpatch[k]];
-                    temperature[n] -= var.dt * tdot / (*var.tmass)[n];
+                    temperature[n] -= dt * tdot / (*var.tmass)[n];
                 }
             }
         }
+    }
+}
+
+void update_temperature(const Param &param, const Variables &var,
+                        double_vec &temperature, elem_cache &work)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
+#endif
+    int steps = 1;
+    if (var.mat->has_thermal_tensor) {
+        // Bound forward Euler on the current mesh, including a prescribed dt.
+        #pragma acc wait
+        const int mpi_ee = mpi_element_end(var);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var,work) firstprivate(mpi_ee)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee)
+        for (int e = 0; e < mpi_ee; ++e) {
+            double g[NDIMS][NODES_PER_ELEM];
+            get_shape_gradients(var, e, g);
+            const double kv = var.mat->k(e) * (*var.volume)[e];
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                work[e][i] = kv * var.mat->thermal_shape_at(e).row_sum(g, i);
+        }
+        mpi_sync(var, work, MpiEntity::Element, NODES_PER_ELEM);
+        const double limit = nodal_step_limit(var, work, *var.tmass, std::numeric_limits<double>::max());
+        if (0.5 * var.dt > limit)
+            steps = explicit_substeps(var.dt, limit, "Thermal timestep needs too many explicit substeps.");
+    }
+    const double dt = var.dt / steps;
+    for (int step = 0; step < steps; ++step) {
+        if (step > 0) mpi_sync(var, temperature, MpiEntity::Node);
+        temperature_step(param, var, temperature, work, dt);
     }
 }
 
