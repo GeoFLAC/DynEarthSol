@@ -12,6 +12,7 @@
 #include "ic-read-temp.hpp"
 #include "gwb.hpp"
 #include "ic.hpp"
+#include "geometry.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -353,14 +354,14 @@ void set_homogeneous_initial_stress(const Param &param, const Variables &var,
 // check the depth of the mesh itself.
 void check_prem_depth(const Param &param, const Variables &var)
 {
-    double zmin = 0;
+    double depth = 0;
     for (int i = 0; i < var.nnode; ++i)
-        zmin = std::min(zmin, (*var.coord)[i][NDIMS-1]);
-    if (-zmin > prem_max_depth) {
+        depth = std::max(depth, -elevation(param, (*var.coord)[i]));
+    if (depth > prem_max_depth) {
         std::ostringstream msg;
         msg << std::setprecision(10) << "control.ref_pressure_option " << param.control.ref_pressure_option
             << " takes the PREM table, which ends at " << prem_max_depth << " m depth, but the mesh reaches "
-            << -zmin << " m. Use a shallower mesh or control.ref_pressure_option 0.";
+            << depth << " m. Use a shallower mesh or control.ref_pressure_option 0.";
         die(EXIT_CONFIG_VALUE, msg.str().c_str());
     }
 }
@@ -392,11 +393,14 @@ void initial_stress_state(const Param &param, const Variables &var,
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e=0; e<var.nelem; ++e) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
-        double zcenter = 0;
+        double center[NDIMS] = {};
         for (int i=0; i<NODES_PER_ELEM; ++i) {
-            zcenter += coord[i][NDIMS-1];
+            for (int d=0; d<NDIMS; ++d)
+                center[d] += coord[i][d];
         }
-        zcenter /= NODES_PER_ELEM;
+        for (int d=0; d<NDIMS; ++d)
+            center[d] /= NODES_PER_ELEM;
+        const double zcenter = elevation(param, center);
 
         double p = ref_pressure(param, zcenter);
         if (param.control.ref_pressure_option == 1 ||
@@ -514,6 +518,15 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         return;
     }
 
+    // In a 2D sector the zone is laid out as in a box over the arc: x is the distance along the top
+    // surface from the angle_min side, xlength that arc's length, and z the elevation.
+    const bool sector = NDIMS == 2 && param.mesh.geometry_option != 0;
+    const double half_arc = 0.5 * sector_span(param.mesh) * DEG2RAD * param.mesh.outer_radius;
+    const double xlength = sector ? 2 * half_arc : param.mesh.xlength;
+    // A full annulus has no ends: each point is also tried one circumference along and takes the
+    // larger value, that of its nearest image for a Gaussian zone across angle_min.
+    const int nimage = is_full_annulus(param.mesh) ? 1 : 0;
+
     Zone *weakzone;
     Value *weakvalue;
 
@@ -526,7 +539,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         break;
     case 1:
         // a planar weak zone, cut through top center
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
 #endif
@@ -546,7 +559,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
     case 2:
         // a ellipsoidal weak zone
         double semi_axis[NDIMS];
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
         semi_axis[0] = param.ic.weakzone_xsemi_axis;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
@@ -559,7 +572,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         break;
     case 3:
         // a Gaussian distribution point weak zone
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
 #endif
@@ -572,7 +585,7 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         // In any xz cross-section: same geometry as case 1 (azimuth + inclination + halfwidth).
         // In map view: fault x-position is shifted by A*exp(-(y-y0)^2/(2*sigma^2)),
         // producing a Gaussian bulge along strike.
-        weakzone_center[0] = param.ic.weakzone_xcenter * param.mesh.xlength;
+        weakzone_center[0] = param.ic.weakzone_xcenter * xlength;
 #ifdef THREED
         weakzone_center[1] = param.ic.weakzone_ycenter * param.mesh.ylength;
 #endif
@@ -599,13 +612,13 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         const int n = param.ic.weakzone_num_segments;
         double_vec xc(n), zc(n);
         for (int i = 0; i < n; ++i) {
-            xc[i] = param.ic.weakzone_segments_xcenter[i] * param.mesh.xlength;
+            xc[i] = param.ic.weakzone_segments_xcenter[i] * xlength;
             zc[i] = -param.ic.weakzone_segments_zcenter[i] * param.mesh.zlength;
         }
         double_vec xmin_seg(n), xmax_seg(n);
         for (int i = 0; i < n; ++i) {
-            xmin_seg[i] = param.ic.weakzone_segments_x_min[i] * param.mesh.xlength;
-            xmax_seg[i] = param.ic.weakzone_segments_x_max[i] * param.mesh.xlength;
+            xmin_seg[i] = param.ic.weakzone_segments_x_min[i] * xlength;
+            xmax_seg[i] = param.ic.weakzone_segments_x_max[i] * xlength;
         }
         double_vec zmin_seg(n), zmax_seg(n);
         for (int i = 0; i < n; ++i) {
@@ -657,9 +670,27 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         for (int d=0; d<NDIMS; ++d) {
             center[d] /= NODES_PER_ELEM;
         }
+        if (sector) {
+            const double x = half_arc +
+                             along_surface(param.mesh.outer_radius, middle_angle(param), center);
+            center[NDIMS-1] = elevation(param, center);
+            center[0] = x;
+        }
 
-        if (weakzone->contains(center))
-            plstrain[e] = param.ic.weakzone_plstrain * weakvalue->contains(center);
+        bool in_zone = false;
+        double value = 0;
+        for (int k=-nimage; k<=nimage; ++k) {
+            double p[NDIMS];
+            for (int d=0; d<NDIMS; ++d) p[d] = center[d];
+            p[0] += k * xlength;
+            if (weakzone->contains(p)) {
+                const double v = weakvalue->contains(p);
+                if (!in_zone || v > value) value = v;
+                in_zone = true;
+            }
+        }
+        if (in_zone)
+            plstrain[e] = param.ic.weakzone_plstrain * value;
     }
 
     delete weakzone;
@@ -862,7 +893,7 @@ void initial_temperature(const Param &param, const Variables &var,
             const double diffusivity = mat.k(0) / mat.rho(0) / mat.cp(0); // thermal diffusivity of 0th element
 
             for (int i=0; i<var.nnode; ++i) {
-                double w = -(*var.coord)[i][NDIMS-1] / std::sqrt(4 * diffusivity * age);
+                double w = -elevation(param, (*var.coord)[i]) / std::sqrt(4 * diffusivity * age);
                 temperature[i] = param.bc.surface_temperature +
                     (param.bc.mantle_temperature - param.bc.surface_temperature) * std::erf(w);
             }
@@ -894,7 +925,7 @@ void initial_temperature(const Param &param, const Variables &var,
             const double tau_d = hl*hl / (pi*pi*diff_m);
 
             for (int i=0; i<var.nnode; ++i) {
-                double y = -(*var.coord)[i][NDIMS-1];
+                double y = -elevation(param, (*var.coord)[i]);
                 double tss;
                 // steady state part
                 if (y <= hc)
@@ -972,7 +1003,7 @@ void initial_temperature(const Param &param, const Variables &var,
             }
 
             for (int i=0; i<var.nnode; ++i) {
-                double y = -(*var.coord)[i][NDIMS-1];
+                double y = -elevation(param, (*var.coord)[i]);
                 bool is_layer = false;
                 for (int j=0;j<nlayer;j++) {
                     if (y >= layer_bdy[j] && y < layer_bdy[j+1]) {
@@ -996,13 +1027,15 @@ void initial_temperature(const Param &param, const Variables &var,
             // init rediogenic source in element
             for (int e=0; e<var.nelem; ++e) {
                 ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
-                double zcenter = 0;
+                double center[NDIMS] = {};
                 for (int j=0; j<NODES_PER_ELEM; ++j) {
-                    zcenter += coord[j][NDIMS-1];
+                    for (int d=0; d<NDIMS; ++d)
+                        center[d] += coord[j][d];
                 }
-                zcenter /= NODES_PER_ELEM;
+                for (int d=0; d<NDIMS; ++d)
+                    center[d] /= NODES_PER_ELEM;
 
-                double y = -zcenter;
+                double y = -elevation(param, center);
                 bool is_layer = false;
                 for (int k=0;k<nlayer;k++) {
                     if (y >= layer_bdy[k] && y < layer_bdy[k+1]) {
@@ -1040,6 +1073,11 @@ void initial_temperature(const Param &param, const Variables &var,
         std::cout << "Error: unknown ic.temperature option: " << param.ic.temperature_option << '\n';
         die(EXIT_CONFIG_VALUE);
     }
+
+    // A held bottom starts at its value, which the profiles above need not reach there.
+    if (param.bc.has_bottom_temperature)
+        for (int i=0; i<var.nnode; ++i)
+            if ((*var.bcflag)[i] & BOUNDZ0) temperature[i] = param.bc.mantle_temperature;
 
     double max_temp = 0.0;
     for (int i=0; i<var.nnode; ++i)

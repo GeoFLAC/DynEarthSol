@@ -1,4 +1,5 @@
 #include "barycentric-fn.hpp"
+#include "geometry.hpp"
 
 
 Barycentric_transformation::Barycentric_transformation(const array_t &coord,
@@ -66,11 +67,13 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
 }
 
 
-Barycentric_transformation::Barycentric_transformation(const array_t &coord,
+Barycentric_transformation::Barycentric_transformation(const Mesh &mesh,
+                                                       const array_t &coord,
                                                        const conn_t &conn_surface,
-                                                       const double_vec &area,
-                                                       const bool is_surface)
-    : coeff_(conn_surface.size()), nelem_(conn_surface.size()) ,elem_dim_(NDIMS-1)
+                                                       const double_vec &area)
+    : coeff_(conn_surface.size()), nelem_(conn_surface.size()),
+      elem_dim_(mesh.geometry_option == 1 ? NDIMS : NDIMS - 1),
+      radial_(mesh.geometry_option == 1)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
@@ -88,11 +91,33 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
 #ifdef THREED
         int n2 = conn_surface[e][2];
         ConstArrayAccessor c = coord[n2];
-
-        compute_coeff2d(a, b, c, area[e], coeff_[e]);
-#else
-        compute_coeff1d(a, b, area[e], coeff_[e]);
 #endif
+        if (radial_) {
+            // The facet and the origin form a simplex. Opposite the origin,
+            // the facet's barycentric weights are proportional along each ray.
+            double normal[NDIMS];
+            facet_area_normal(coord.view_const(conn_surface[e]), normal);
+            double radial_measure = 0.0;
+            for (int d = 0; d < NDIMS; ++d) radial_measure += normal[d] * a[d];
+            if (radial_measure == 0.0) {
+                // A facet through the origin has no angular area.
+                for (int k = 0; k < NODES_PER_ELEM * NDIMS; ++k) coeff_[e][k] = 0.0;
+                continue;
+            }
+            const double origin[NDIMS] = {};
+            const ConstArrayAccessor o(origin, 1);
+#ifdef THREED
+            compute_coeff3d(a, b, c, o, -radial_measure / NDIMS, coeff_[e]);
+#else
+            compute_coeff2d(a, b, o, radial_measure / NDIMS, coeff_[e]);
+#endif
+        } else {
+#ifdef THREED
+            compute_coeff2d(a, b, c, area[e], coeff_[e]);
+#else
+            compute_coeff1d(a, b, area[e], coeff_[e]);
+#endif
+        }
     }
 }
 
@@ -166,6 +191,16 @@ bool Barycentric_transformation::is_inside_elem(ConstArrayAccessor point, int el
 
 bool Barycentric_transformation::is_inside(const double *r) const
 {
+    if (radial_) {
+        // Normalizing by the sum would give the weights at the ray/facet hit.
+        const double tolerance = NDIMS == 3 ? 5e-11 : 1e-12;
+        double sum = 0.0;
+        for (int i = 0; i < NDIMS; ++i) sum += r[i];
+        if (!(sum > 0.0)) return false;
+        for (int i = 0; i < NDIMS; ++i)
+            if (r[i] < -tolerance * sum) return false;
+        return true;
+    }
     // Guarded for the same reason as transform() above: in 2D `r` is a double[2].
 #ifdef THREED
     if (elem_dim_ == 3) {

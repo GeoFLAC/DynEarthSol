@@ -51,10 +51,10 @@ const double sizefactor = 0.118;
 #else
 const double sizefactor = 0.433;
 #endif
+constexpr double relative_roundoff = 8 * std::numeric_limits<double>::epsilon();
 
 // Size floors from mesh.smallest_size, in mesh units: every remesh size test built on
-// smallest_size reads them here, except MMG's edge floor: mmg_adapt (mmg_utils.cxx) derives
-// MMG's hmin/hmax itself, hmin raised by mmg_remesh_defensive_tiny_ratio. Keep the two in step.
+// smallest_size reads them here, except MMG's edge floor, mmg_hmin (mmg_utils.hpp).
 struct RefineFloors {
     double hmin;          // trigger edge length  = smallest_size^(1/NDIMS) * resolution
     double smallest_vol;  // min element measure  = smallest_size * sizefactor * resolution^NDIMS
@@ -63,7 +63,7 @@ struct RefineFloors {
 RefineFloors refine_floors(const Mesh &m)
 {
     RefineFloors f;
-    f.hmin         = std::pow(m.smallest_size, 1.0/NDIMS) * m.resolution;
+    f.hmin         = remesh_min_edge(m);
     f.smallest_vol = m.smallest_size * sizefactor * std::pow(m.resolution, NDIMS);
     f.min_dist     = std::pow(m.smallest_size * sizefactor, 1.0/NDIMS) * m.resolution;
     return f;
@@ -130,29 +130,36 @@ bool is_corner(uint flag)
 }
 
 
-void flatten_bottom(const uint_vec &old_bcflag, double *qcoord,
+// bottom is an elevation (geometry.hpp): z in a box, where radius is 0, and |x| - radius in a
+// sector, whose bottom nodes go back onto the arc along their radii.
+void flatten_bottom(const uint_vec &old_bcflag, double *qcoord, double radius,
                     double bottom, int_vec &points_to_delete, const RefineFloors &floors)
 {
     // find old nodes that are on or close to the bottom boundary
 
     for (std::size_t i=0; i<old_bcflag.size(); ++i) {
         uint flag = old_bcflag[i];
+        double *p = qcoord + i*NDIMS;
+        const double z = elevation(radius, p);
         if (is_bottom(flag)) {
             // restore edge nodes to initial depth
-            qcoord[i*NDIMS + NDIMS-1] = bottom;
+            if (radius == 0)
+                p[NDIMS-1] = bottom;
+            else
+                put_at_radius(radius + bottom, p);
         }
-        else if (flag & BOUNDZ1 && qcoord[i*NDIMS + NDIMS-1] < bottom + floors.hmin) {
+        else if (flag & BOUNDZ1 && z < bottom + floors.hmin) {
             // A top node within hmin of (or below) the restored bottom: the domain has necked
             // through. Stop: MMG could keep tiny elements there and remesh at every quality check,
             // and within min_dist the collapse would weld the free surface onto the floor (NaN).
-            std::cerr << "Error: top-surface node " << i << " (z = "
-                      << qcoord[i*NDIMS + NDIMS-1] << ") is within " << floors.hmin
+            std::cerr << "Error: top-surface node " << i << " (elevation "
+                      << z << ") is within " << floors.hmin
                       << " m (smallest_size^(1/NDIMS) * resolution) of, or below, the bottom"
-                      << " boundary (z = " << bottom << ").\n       The model domain has necked "
-                      "through; the mesh can no longer represent the model. Stopping.\n";
+                      << " boundary (elevation " << bottom << ").\n       The model domain has "
+                      "necked through; the mesh can no longer represent the model. Stopping.\n";
             die(EXIT_MESH_QUALITY);   // terminal physical state reached in the mesh-repair path
         }
-        else if (qcoord[i*NDIMS + NDIMS-1] < bottom + floors.min_dist) {
+        else if (z < bottom + floors.min_dist) {
             // Delete every non-bottom node within min_dist of (or below) the bottom: an interior
             // one inverts its elements once the bottom snaps back up, a side-wall one below the
             // corner degenerates the corner elements. The MMG collapse removes it.
@@ -223,6 +230,156 @@ double flatten_x0_corner(const uint_vec &old_bcflag, double *qcoord,
     return plane;
 }
 
+// What collapse_outside_nodes tests in a 2D sector or a 3D chunk (mesh.geometry_option 1): the
+// bottom arc or sphere and the first nwall side walls by their outward unit normals (n0 and n1,
+// half lines from the origin, in a sector; n0 to n3, which option 13 restores, in a great-circle
+// chunk) and in 2D the angle the sector leaves open (gap, radians; 0 for a full annulus).
+struct SectorLines {
+    double bottom_radius;
+    int nwall;
+    double wall[NSIDEWALL][NDIMS];
+#ifndef THREED
+    double gap;
+#endif
+};
+
+#ifdef THREED
+int project_chunk_wall_node(double *p, uint flag, const double (*wall)[NDIMS],
+                            double bottom_radius)
+{
+    int on[NSIDEWALL], non = 0;
+    for (int t=0; t<NSIDEWALL; ++t)
+        if (flag & (BOUNDN0 << t)) on[non++] = t;
+    if (non == 1) {
+        const double *m = wall[on[0]];
+        const double d = m[0]*p[0] + m[1]*p[1] + m[2]*p[2];
+        for (int k=0; k<NDIMS; ++k) p[k] -= d * m[k];
+    }
+    else if (non == 2) {
+        const double *a = wall[on[0]], *b = wall[on[1]];
+        double l[NDIMS] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+        const double ln = std::sqrt(l[0]*l[0] + l[1]*l[1] + l[2]*l[2]);
+        const double d = (l[0]*p[0] + l[1]*p[1] + l[2]*p[2]) / (ln * ln);
+        for (int k=0; k<NDIMS; ++k) p[k] = d * l[k];
+    }
+    if (non > 0 && (flag & BOUNDZ0)) put_at_radius(bottom_radius, p);
+    return non;
+}
+
+// remeshing_option 13 in a great-circle chunk: put the nodes of side wall t (flag BOUNDN0 << t)
+// onto its plane through the sphere's centre, of outward unit normal wall[t]; a node on two walls
+// onto their common radial line; and a wall node also on the bottom onto the bottom sphere of
+// radius bottom_radius, along its radius (which keeps it on the planes). Trim the material
+// cut by each restored wall, keeping the merge band within the distance the wall moved.
+void flatten_chunk_walls(const uint_vec &old_bcflag, double *qcoord, const double (*wall)[NDIMS],
+                         double bottom_radius, double outer_radius, int_vec &points_to_delete,
+                         double min_dist)
+{
+    const double rounding = relative_roundoff * outer_radius;
+    double trim[NSIDEWALL] = {};
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        const double *p = qcoord + i*NDIMS;
+        for (int t=0; t<NSIDEWALL; ++t)
+            if (old_bcflag[i] & (BOUNDN0 << t)) {
+                const double *m = wall[t];
+                trim[t] = std::max(trim[t], m[0]*p[0] + m[1]*p[1] + m[2]*p[2]);
+            }
+    }
+    for (double &x : trim) x = std::min(min_dist, x);
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        double *p = qcoord + i*NDIMS;
+        project_chunk_wall_node(p, old_bcflag[i], wall, bottom_radius);
+        for (int t=0; t<NSIDEWALL; ++t) {
+            const double *m = wall[t];
+            if (!(old_bcflag[i] & (BOUNDN0 << t)) &&
+                m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > rounding - trim[t]) {
+                points_to_delete.push_back(i);
+                break;
+            }
+        }
+    }
+}
+#endif
+
+#ifndef THREED
+// Whether p is past, or within min_dist of, a radial wall of a 2D sector: the half line from the
+// origin normal to n, its outward unit normal, along sense (n turned a quarter, clockwise for n0,
+// +1, and counterclockwise for n1, -1). The angle from the wall into the sector is taken with its
+// cut in the middle of the gap, so a sector wider than 180 degrees keeps the part of itself past
+// the wall's whole line, behind the origin.
+bool near_radial_wall(const double n[NDIMS], int sense, double gap, const double *p,
+                      double min_dist)
+{
+    const double inward = -(n[0]*p[0] + n[1]*p[1]);   // distance from the wall's line, inward
+    double angle = std::atan2(inward, sense * (n[1]*p[0] - n[0]*p[1]));
+    if (angle < -gap / 2) angle += 2 * M_PI;
+    return angle < M_PI / 2 && inward < min_dist;
+}
+
+// Put the nodes of a sector's radial wall (flag; n0 with sense 1, n1 with -1) onto the line through
+// the origin of outward unit normal m, and mark the other nodes left outside, within min_dist of
+// it or past it, as flatten_x0 marks them; gap is the angle the sector leaves open. With
+// bottom_radius > 0 (the bottom is restored too) the wall's bottom corner goes onto the bottom arc
+// along the line, where the two meet.
+void flatten_radial_wall(const uint_vec &old_bcflag, double *qcoord, uint flag, const double *m,
+                         int sense, double gap, int_vec &points_to_delete, double min_dist,
+                         double bottom_radius = 0)
+{
+    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
+        double *p = qcoord + i*NDIMS;
+        const double d = m[0]*p[0] + m[1]*p[1];
+        if (old_bcflag[i] & flag) {
+            p[0] -= d * m[0];
+            p[1] -= d * m[1];
+            if (bottom_radius > 0 && (old_bcflag[i] & BOUNDZ0)) put_at_radius(bottom_radius, p);
+        }
+        else if (near_radial_wall(m, sense, gap, p, min_dist))
+            points_to_delete.push_back(i);
+    }
+}
+
+// remeshing_option 12 in a sector: make the n0 wall radial again through its top corner (n0 and
+// top), as flatten_x0_corner makes the x0 wall vertical. normal holds n0's outward normal and
+// returns that of the new wall. Nodes left outside, within min_dist of the new wall or past it,
+// are marked as flatten_x0 marks them; gap is the angle the sector leaves open.
+void flatten_n0_corner(const uint_vec &old_bcflag, double *qcoord, double gap,
+                       int_vec &points_to_delete, double min_dist, double *normal)
+{
+    int corner = -1;
+    for (std::size_t i=0; i<old_bcflag.size(); ++i)
+        if ((old_bcflag[i] & BOUNDN0) && (old_bcflag[i] & BOUNDZ1)) {
+            corner = i;
+            break;
+        }
+    if (corner < 0)
+        die(EXIT_INTERNAL_ASSERT, "flatten_n0_corner: the n0 wall has no top-corner node");
+    const double *c = qcoord + corner*NDIMS;
+    const double r = std::sqrt(c[0]*c[0] + c[1]*c[1]);
+    double m[NDIMS] = {c[1] / r, -c[0] / r};   // normal to the radius through the corner
+    if (m[0]*normal[0] + m[1]*normal[1] < 0) {
+        m[0] = -m[0];
+        m[1] = -m[1];
+    }
+    normal[0] = m[0];
+    normal[1] = m[1];
+    std::cout << "      [flatten] n0 wall restored to radial at "
+              << std::atan2(c[0], c[1]) * 180 / M_PI << " degrees.\n";
+    flatten_radial_wall(old_bcflag, qcoord, BOUNDN0, m, 1, gap, points_to_delete, min_dist);
+}
+
+// A 2D sector's walls as var.bnormals has them, the gap it leaves open and its bottom arc.
+SectorLines sector_lines_of(const Param &param, const Variables &var)
+{
+    SectorLines l{};
+    l.gap = 2 * M_PI - sector_span(param.mesh) * DEG2RAD;
+    l.nwall = (l.gap > 0) ? NSIDEWALL : 0;
+    for (int t=0; t<NSIDEWALL; ++t)
+        for (int d=0; d<NDIMS; ++d) l.wall[t][d] = (*var.bnormals)[iboundn0 + t][d];
+    l.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+    return l;
+}
+#endif
+
 void flatten_y1(const uint_vec &old_bcflag, double *qcoord,
                 double side, int_vec &points_to_delete, double min_dist)
 {
@@ -265,8 +422,8 @@ SideInflowState side_inflow_state(const Param &param, double time_in_yr, int nno
     for (int n = 0; n < nnode; ++n) {
         const uint f = bcflag[n];
         for (int t = 0; t < NSIDEWALL; ++t) {
-            if (!(f & SIDEWALL_FLAG[t])) continue;
-            const double c = coord[n][SIDEWALL_AXIS[t]];
+            if (!(f & side_wall_flag(param.mesh, t))) continue;
+            const double c = side_wall_coord(param.mesh, t, coord[n]);
             s.pos_in[t]  = (t % 2 == 0) ? std::max(s.pos_in[t], c)  : std::min(s.pos_in[t], c);
             s.pos_out[t] = (t % 2 == 0) ? std::min(s.pos_out[t], c) : std::max(s.pos_out[t], c);
         }
@@ -279,9 +436,9 @@ SideInflowState side_inflow_state(const Param &param, double time_in_yr, int nno
     const double tol = std::min(1e-3, param.mesh.max_boundary_distortion) * param.mesh.resolution;
     for (int t = 0; t < NSIDEWALL; ++t) {
         const double plane = side_wall_plane(param.mesh, t);
-        const double tol_t = side_wall_vbc_is_inflow(param.bc, t, time_in_yr) ? 0. : tol;
+        const double tol_t = side_wall_vbc_is_inflow(param, t, time_in_yr) ? 0. : tol;
         s.in[t] = (t % 2 == 0) ? (s.pos_in[t] > plane + tol_t) : (s.pos_in[t] < plane - tol_t);
-        const double tol_o = side_wall_vbc_is_outflow(param.bc, t, time_in_yr) ? 0. : tol;
+        const double tol_o = side_wall_vbc_is_outflow(param, t, time_in_yr) ? 0. : tol;
         s.out[t] = (t % 2 == 0) ? (s.pos_out[t] < plane - tol_o) : (s.pos_out[t] > plane + tol_o);
     }
     return s;
@@ -1113,7 +1270,7 @@ double packed_elem_quality(const double *coord, const int *elem)
 }
 
 
-// Shared by check_mesh_tangle() and the bottom-fold repair in optimize_mesh_2d().
+// Shared by check_mesh_tangle() and the 2D bottom-fold repair.
 namespace {
 
 // The tolerance of the fold test: an element's signed measure counts only beyond
@@ -1121,7 +1278,7 @@ namespace {
 // 1e-9 (not tuned) ignores noise and leaves anything flatter to the tiny/quality triggers.
 double tangle_rel() { return 1e-9; }
 
-// The fold test of check_mesh_tangle(), shared with the bottom-fold repair in optimize_mesh_2d()
+// The fold test of check_mesh_tangle(), shared with the 2D bottom-fold repair
 // so both read one predicate: the first element wound against the majority orientation, counting
 // only elements beyond their tolerance, or -1. measure(e, m, tol) gives element e's signed
 // measure and tangle_rel() * its longest edge^NDIMS.
@@ -1308,16 +1465,29 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
     // RESTORED side walls (remeshing_option 13): clamp the metric at every restored wall node to
     // resolution, for the reason refine_initial_side_walls gives.
     if (param.mesh.remeshing_option == 13) {
-        uint side_bits = BOUNDX0 | BOUNDX1;
-#ifdef THREED
-        side_bits |= BOUNDY0 | BOUNDY1;
-#endif
+        uint side_bits = 0;
+        for (int t = 0; t < NSIDEWALL; ++t) side_bits |= side_wall_flag(param.mesh, t);
         double res = param.mesh.resolution;
         #pragma omp parallel for default(none) shared(var, metric, side_bits, res)
         for (int n = 0; n < var.nnode; n++)
             if ((*var.bcflag)[n] & side_bits)
                 metric[n] = std::min(metric[n], res);
     }
+#ifdef THREED
+    // SPHERES (mesh.geometry_option 1): clamp the metric on the top and on the bottom to each
+    // sphere's sphere_edge_cap; only a shell thin for its resolution reaches it. MMG raises
+    // targets to its smallest size, which validate_parameters checks against the same limit.
+    if (param.mesh.geometry_option == 1) {
+        const Mesh &m = param.mesh;
+        const double cap_top = sphere_edge_cap(m, m.outer_radius);
+        const double cap_bottom = sphere_edge_cap(m, m.outer_radius - m.zlength);
+        #pragma omp parallel for default(none) shared(var, metric) firstprivate(cap_top, cap_bottom)
+        for (int n = 0; n < var.nnode; n++) {
+            if ((*var.bcflag)[n] & BOUNDZ1) metric[n] = std::min(metric[n], cap_top);
+            if ((*var.bcflag)[n] & BOUNDZ0) metric[n] = std::min(metric[n], cap_bottom);
+        }
+    }
+#endif
 }
 
 // ============================================================================
@@ -1498,9 +1668,15 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
     }
 #endif
 
+    const bool pin = param.mesh.mmg_remesh_pin_surface;
     for (int n = 0; n < nnode; ++n) {
         const uint f = (*var.bcflag)[n];
         if (!f) continue;
+        // Let MMG redistribute nodes crowded by tangential flow.
+        if (!pin && ((f & BOUND_ANY) == BOUNDZ1 || (f & BOUND_ANY) == BOUNDZ0)) {
+            free_node(m, n, 3);
+            continue;
+        }
         // Quiet lid nodes stay pinned: no flatten_* restores the free surface, a collapse removes
         // top nodes only in R7's region, and R1 frees a broken surface element's nodes. Freed,
         // they let MMG re-tessellate the whole top row at every remesh (field diffusion, topography
@@ -1541,7 +1717,7 @@ void rule_side_strip(const Param &param, const Variables &var, const conn_t &con
     // The band of the OUTWARD sides alone (a subset of band_elem), for their off-wall nodes.
     uint out_bits = 0;
     for (int t = 0; t < NSIDEWALL; ++t)
-        if ((side_bits & SIDEWALL_FLAG[t]) && sis.out[t]) out_bits |= SIDEWALL_FLAG[t];
+        if ((side_bits & side_wall_flag(param.mesh, t)) && sis.out[t]) out_bits |= side_wall_flag(param.mesh, t);
     std::vector<char> out_elem(nelem, 0);
     if (out_bits) {
         std::vector<char> out_node(nnode, 0);
@@ -1583,8 +1759,8 @@ void rule_side_strip(const Param &param, const Variables &var, const conn_t &con
         std::cout << "      [unfreeze] side strip:";
         const char *sep = " ";
         for (int t = 0; t < NSIDEWALL; ++t) {
-            if (!(side_bits & SIDEWALL_FLAG[t])) continue;
-            std::cout << sep << SIDEWALL_NAME[t];
+            if (!(side_bits & side_wall_flag(param.mesh, t))) continue;
+            std::cout << sep << side_wall_name(param.mesh, t);
             if (sis.in[t]) std::cout << " receiving";
             if (sis.out[t])
                 std::cout << (sis.in[t] ? " and" : "") << " drifted "
@@ -1827,7 +2003,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
         const bool fossil_fine = (esize[e] * ratio < ach);   // finer than envelope -> coarsen
         const bool oversized   = r5_oversized(esize[e], tgt);  // >= 2x its target -> split
         if (!fossil_fine && !oversized) continue;             // within the legal size band
-        if (is_top_elem[e]) { ++n_top_skipped; continue; }
+        if (is_top_elem[e] && param.mesh.mmg_remesh_pin_surface) { ++n_top_skipped; continue; }
         if (fixed_band_elem[e]) { ++n_fixed_skipped; continue; }  // wall + 4 rings of a fixed side
         bool on_interface = (elem_mat[e] < 0);
         for (int i = 0; i < NODES_PER_ELEM && !on_interface; ++i) {
@@ -1839,9 +2015,13 @@ void rule_size_recovery(const Param &param, const Variables &var,
         if (on_interface) { ++n_mat_skipped; continue; }
         if (m.elem_grade[e] != ELEM_FREE) { if (fossil_fine) ++n_freed; else ++n_oversized; }
         m.elem_grade[e] = ELEM_FREE;
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            if (!((*var.bcflag)[conn[i]] & clamp_side_bits) && !((*var.bcflag)[conn[i]] & BOUNDZ0))
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const uint f = (*var.bcflag)[conn[i]];
+            const bool pinned_bottom = (f & BOUNDZ0) &&
+                (param.mesh.mmg_remesh_pin_surface || (f & BOUND_ANY) != BOUNDZ0);
+            if (!(f & clamp_side_bits) && !pinned_bottom)
                 free_node(m, conn[i], 5);
+        }
     }
     const bool verbose = param.mesh.meshing_verbosity >= 0;
     if ((n_freed || n_oversized || n_top_skipped || n_mat_skipped || n_fixed_skipped) && verbose)
@@ -1855,6 +2035,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
 
 // R1-R5 on the OLD mesh; mark_quiet_required adds R6/R7 and derives MMG's required arrays.
 FreezeMask compute_active_mask(const Param &param, const Variables &var,
+                               const SideInflowState &sis,
                                const array_t &coord, const conn_t &connectivity,
                                int nnode, int nelem)
 {
@@ -1874,14 +2055,12 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     m.counts.n_r1_free = count_grade(ELEM_FREE);
 
     // Restored-wall masks (option 13); SideInflowState says which rule reads each.
-    SideInflowState sis;
     uint  clamp_side_bits = 0, fixed_side_bits = 0, strip_side_bits = 0;
     if (param.mesh.remeshing_option == 13) {
-        sis = side_inflow_state(param, var.time / YEAR2SEC, nnode, coord, *var.bcflag);
         for (int t = 0; t < NSIDEWALL; ++t) {
-            clamp_side_bits |= SIDEWALL_FLAG[t];
-            if (!sis.in[t]) fixed_side_bits |= SIDEWALL_FLAG[t];
-            if (sis.in[t] || sis.out[t]) strip_side_bits |= SIDEWALL_FLAG[t];
+            clamp_side_bits |= side_wall_flag(param.mesh, t);
+            if (!sis.in[t]) fixed_side_bits |= side_wall_flag(param.mesh, t);
+            if (sis.in[t] || sis.out[t]) strip_side_bits |= side_wall_flag(param.mesh, t);
         }
     }
 
@@ -2084,7 +2263,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
 // The collapse path (remap non-null) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
-void mark_quiet_required(const Param &param, const Variables &var,
+void mark_quiet_required(const Param &param, const Variables &var, const SideInflowState &side_inflow,
                          const array_t &old_coord, const conn_t &old_connectivity,
                          int mnode, int melem,
                          const int *mconn,   // mnode/melem mesh, 0-based row-major (conn_t is SoA)
@@ -2097,7 +2276,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
     const int old_nelem = old_connectivity.size();
 
     // (1) R1-R5 on the OLD mesh (var's fields match old ids exactly).
-    FreezeMask m = compute_active_mask(param, var, old_coord, old_connectivity,
+    FreezeMask m = compute_active_mask(param, var, side_inflow, old_coord, old_connectivity,
                                        old_nnode, old_nelem);
 
     int n_req_node = 0, n_req_elem = 0;
@@ -2383,8 +2562,7 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
 double mmg_metric_floor(const Mesh &m)
 {
     const double r = m.mmg_remesh_defensive_tiny_ratio;
-    return std::min(refine_floors(m).hmin * std::pow(r, 2.0 / NDIMS),
-                    std::pow(m.largest_size, 1.0 / NDIMS) * m.resolution);
+    return std::min(refine_floors(m).hmin * std::pow(r, 2.0 / NDIMS), mmg_hmax(m));
 }
 
 // esize[e] = the edge of an equilateral element of e's volume; target[n] = min over n's elements
@@ -2477,12 +2655,12 @@ static double majority_reference(int nelem, const Pristine &pristine, const Meas
 // means the dropped element was a fold, not a sliver on a wall: stop, or with `fold` append the
 // face (new ids) and leave the outputs incomplete for the caller to repair.
 template <typename Remap>
-static void rebuild_collapsed_segments(int nseg, const int *segment, const int *segflag,
+static bool rebuild_collapsed_segments(int nseg, const int *segment, const int *segflag,
                                        const Remap &remap, int ne, const int_vec &nconn,
                                        const int_vec &new_to_old_node, const uint_vec &bcflag,
                                        const double_vec &ncoord,
                                        int_vec &nsegment, int_vec &nsegflag, int &ns,
-                                       bool verbose, int_vec *fold = nullptr)
+                                       bool verbose, int_vec *fold = nullptr, bool require_manifold = false)
 {
     // faces of the surviving elements: sorted node set -> {owner count, the owner's node order}
     using Facet = std::array<int, NODES_PER_FACET>;
@@ -2494,7 +2672,7 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
             key = v;
             std::sort(key.begin(), key.end());
             auto &fc = faces[key];
-            ++fc.first;
+            if (++fc.first > 2 && require_manifold) return false;
             fc.second = v;
         }
 
@@ -2508,7 +2686,7 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
             v[k] = remap(segment[s*NODES_PER_FACET + k]);
             for (int j = 0; j < k; ++j) if (v[j] == v[k]) degenerate = true;
         }
-        if (degenerate) continue;
+        if (degenerate || (require_manifold && segflag[s] == 0)) continue;
         if (segflag[s] != 0) {
             Facet key;
             std::copy(v, v + NODES_PER_FACET, key.begin());
@@ -2538,10 +2716,11 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
         ++ns;
         ++n_exposed;
     }
-    if (fold && !fold->empty()) return;   // the caller repairs the fold and redoes the collapse
+    if (fold && !fold->empty()) return false;
     if ((n_orphan || n_exposed) && verbose)
         std::cout << "      [collapse] boundary: dropped " << n_orphan << " orphan segment(s), flagged "
                   << n_exposed << " exposed face(s).\n";
+    return true;
 }
 
 // Remove material that moved OUTSIDE a restored boundary: each node s in `pts` (past, or within
@@ -2551,7 +2730,7 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
 // returns the old ids of each dropped folded element's surviving nodes; the outputs are incomplete.
 static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &crossed,
                                   int nnode, int nelem, int nseg,
-                                  const double *coord, const uint_vec &bcflag,
+                                  const double *coord, const uint_vec &bcflag, uint preserved_walls,
                                   const int *conn, const int *segment, const int *segflag,
                                   const double_vec &metric,
                                   double_vec &ncoord, int_vec &nconn,
@@ -2570,6 +2749,10 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
         return n;
     };
 
+    // Merging onto a node off an unrestored wall would pull a labelled facet off that wall.
+    auto preserves_walls = [&](int s, int m) {
+        return (bcflag[s] & preserved_walls & ~bcflag[m]) == 0;
+    };
     auto dist2 = [&](int s, int m) {
         double d2 = 0.0;
         for (int d = 0; d < NDIMS; ++d) { double dd = coord[s*NDIMS+d] - coord[m*NDIMS+d]; d2 += dd*dd; }
@@ -2631,7 +2814,7 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
                 for (int b = 0; b < NODES_PER_ELEM; ++b) {
                     int m = resolve(el[b]);
                     if (m == s || crossed[m]) continue;          // never onto an outside node
-                    if (is_boundary(bcflag[m]) && (bcflag[m] & crossed[s])) {  // on a crossed plane
+                    if ((bcflag[m] & crossed[s]) && preserves_walls(s, m)) {  // on a crossed plane
                         double d2 = dist2(s, m);
                         nearest[s] = std::min(nearest[s], d2);
                         if (d2 < best[s] && keeps_orientation(s, m)) { best[s] = d2; tgt[s] = m; }
@@ -2662,7 +2845,7 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
             if (!alive(s) || !crossed[s]) continue;
             double best = std::numeric_limits<double>::max(), nearest = best; int tg = -1;
             for (int m = 0; m < nnode; ++m) {
-                if (!alive(m) || crossed[m] || !is_boundary(bcflag[m]) || !(bcflag[m] & crossed[s]))
+                if (!alive(m) || crossed[m] || !(bcflag[m] & crossed[s]) || !preserves_walls(s, m))
                     continue;
                 double d2 = dist2(s, m);
                 nearest = std::min(nearest, d2);
@@ -2714,7 +2897,8 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
                 for (int m = 0; m < nnode; ++m) {
                     if (m == s || !alive(m) || live_deg[m] == 0) continue;   // target must be well-connected
                     // keep boundary continuity: a boundary node merges only onto a node sharing a plane.
-                    if (is_boundary(sflag) && !(is_boundary(bcflag[m]) && (bcflag[m] & sflag))) continue;
+                    if (is_boundary(sflag) && !(bcflag[m] & sflag)) continue;
+                    if (!preserves_walls(s, m)) continue;
                     double d2 = dist2(s, m);
                     if (d2 < best) { best = d2; tg = m; }
                 }
@@ -2796,14 +2980,14 @@ static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &c
 // leave it inverted, dropping it exposes faces on no single boundary. Each redo also marks the
 // nodes off the bottom of every fold element that has a bottom node after the merges: at least one
 // more node per redo, so it ends.
-// A fold the marking cannot remove still stops (die_collapse_fold): one with no bottom node left,
-// or whose only unmarked nodes are on the top or on two side walls. `pts` returns with the marked
-// nodes appended, for R7 and RemeshScratch::affected_old_node.
-void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
+// Return -1 after rebuilding a mesh, or an old node of the unresolved fold.
+// Append the marked nodes for R7 and RemeshScratch::affected_old_node.
+int collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
                             const double *coord, const uint_vec &bcflag,
                             const int *conn, const int *segment, const int *segflag,
                             const double_vec &metric,
                             double zlen, double xlen, double ylen, double min_dist, double x0plane,
+                            const SectorLines *sector,
                             double_vec &ncoord, int_vec &nconn,
                             int_vec &nsegment, int_vec &nsegflag, double_vec &nmetric,
                             int_vec &new_to_old_node, int_vec &new_to_old_elem,
@@ -2813,6 +2997,26 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
     auto planes_near = [&](int s) {
         const double *p = coord + s*NDIMS;
         uint c = 0;
+#ifndef THREED
+        if (sector) {   // its side walls from the origin and its bottom arc
+            const SectorLines &l = *sector;
+            for (int t=0; t<l.nwall; ++t)
+                if (near_radial_wall(l.wall[t], t == 0 ? 1 : -1, l.gap, p, min_dist))
+                    c |= BOUNDN0 << t;
+            if (std::sqrt(p[0]*p[0] + p[1]*p[1]) < l.bottom_radius + min_dist) c |= BOUNDZ0;
+            return c;
+        }
+#else
+        if (sector) {   // a chunk: its bottom sphere, and the walls option 13 restores
+            if (std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]) < sector->bottom_radius + min_dist)
+                c |= BOUNDZ0;
+            for (int t=0; t<sector->nwall; ++t) {
+                const double *m = sector->wall[t];
+                if (m[0]*p[0] + m[1]*p[1] + m[2]*p[2] > -min_dist) c |= BOUNDN0 << t;
+            }
+            return c;
+        }
+#endif
         if (p[0]       <  x0plane + min_dist) c |= BOUNDX0;
         if (p[0]       >  xlen - min_dist) c |= BOUNDX1;
 #ifdef THREED
@@ -2829,12 +3033,18 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
         if (!crossed[s])
             die(EXIT_INTERNAL_ASSERT, "collapse_outside_nodes: marked node crossed no plane");
     }
+    uint preserved_walls = 0;
+#ifdef THREED
+    if (sector && sector->nwall == 0)
+        preserved_walls = BOUND_ANY & ~(BOUNDZ0 | BOUNDZ1);
+#endif
     for (;;) {
         int_vec fold;
-        collapse_outside_pass(pts, crossed, nnode, nelem, nseg, coord, bcflag, conn, segment, segflag,
+        collapse_outside_pass(pts, crossed, nnode, nelem, nseg, coord, bcflag, preserved_walls,
+                              conn, segment, segflag,
                               metric, ncoord, nconn, nsegment, nsegflag, nmetric,
                               new_to_old_node, new_to_old_elem, nn, ne, ns, fold, verbose);
-        if (fold.empty()) return;
+        if (fold.empty()) return -1;
         int added = 0;
         for (std::size_t i = 0; i < fold.size(); i += NODES_PER_ELEM) {
             const int *el = &fold[i];
@@ -2854,7 +3064,7 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
                 ++added;
             }
         }
-        if (!added) die_collapse_fold(coord + fold[0]*NDIMS);
+        if (!added) return fold[0];
         if (verbose)
             std::cout << "      [collapse] fold: marking " << added << " node(s) of dropped flat/inverted "
                          "element(s) above the restored bottom as outside too; redoing the collapse.\n";
@@ -3045,6 +3255,33 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
     for (int n = 0; n < nnode; ++n) {
         const double *p = coord + (std::size_t)n * NDIMS;
         const double h = scalar[n];
+        if (sector_side_walls(mesh)) {
+            // M = I / h^2 + sum u u^T (1/(h ratio)^2 - 1/h^2) over the receiving walls' normals u,
+            // made orthogonal first at a chunk edge (non-orthogonal terms can leave M indefinite)
+            double u[NDIMS][NDIMS];
+            int nu = 0;
+            for (int t = 0; t < NSIDEWALL && nu < 2; ++t) {
+                const double c = side_wall_coord(mesh, t, p);
+                const bool on_wall = (t % 2 == 0) ? (c < tol) : (c > -tol);
+                if (!sis.in[t] || !on_wall) continue;
+                sector_wall_normal(mesh, t, u[nu]);
+                if (nu == 0) ++nu;
+                else add_to_basis(u, nu, u[nu]);
+            }
+            // The wall-normal length h*ratio stops at MMG's hmax, where MMG caps it, and not below
+            // h: a longer one leaves across - along within along's rounding and M singular.
+            const double hn = std::max(h, std::min(h * ratio, mmg_hmax(mesh)));
+            const double along = 1.0/(h*h), across = 1.0/(hn*hn);
+            double *m = &aniso[(std::size_t)n * NT];
+            int k = 0;   // the upper triangle, row by row: (11,12,22), (11,12,13,22,23,33)
+            for (int i = 0; i < NDIMS; ++i)
+                for (int j = i; j < NDIMS; ++j) {
+                    double v = (i == j) ? along : 0.;
+                    for (int q = 0; q < nu; ++q) v += (across - along) * u[q][i]*u[q][j];
+                    m[k++] = v;
+                }
+            continue;
+        }
         double hax[NDIMS];                 // per-axis target; default isotropic (non-wall nodes)
         for (int d = 0; d < NDIMS; ++d) hax[d] = h;
         for (int t = 0; t < NSIDEWALL; ++t) {
@@ -3068,156 +3305,7 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
 }
 
 
-#ifdef THREED
-void optimize_mesh(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
-{
-    const RefineFloors floors = refine_floors(param.mesh);
-    const double min_dist = floors.min_dist;
-
-    // create a copy of original_coord and original_segment
-    double_vec qcoord_vec;
-    int_vec qconn_vec, qsegment_vec, qconn_to_mmg_vec, qsegment_to_mmg_vec, qsegflag_vec;
-
-    original_coord.pack_to(qcoord_vec);
-    original_connectivity.pack_to(qconn_vec);
-    original_segment.pack_to(qsegment_vec);
-    original_connectivity.pack_to(qconn_to_mmg_vec);
-    original_segment.pack_to(qsegment_to_mmg_vec);
-    original_segflag.pack_to(qsegflag_vec);
-
-    double *qcoord = qcoord_vec.data();
-    int *qconn = qconn_vec.data();
-    int *qsegment = qsegment_vec.data();
-    int *qconn_to_mmg = qconn_to_mmg_vec.data();
-    int *qsegment_to_mmg = qsegment_to_mmg_vec.data();
-    int *qsegflag = qsegflag_vec.data();
-
-    int old_nnode = original_coord.size();
-    int old_nelem = original_connectivity.size();
-    int old_nseg = original_segment.size();
-
-    // copy
-    double_vec old_volume(*var.volume);
-    uint_vec old_bcflag(*var.bcflag);
-    int_vec old_bnodes[nbdrytypes];
-    for (int i=0; i<nbdrytypes; ++i) {
-        old_bnodes[i] = *(var.bnodes[i]);
-    }
-
-    int_vec points_to_delete;
-    double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
-
-    /* choosing which way to remesh the boundary */
-    switch (param.mesh.remeshing_option) {
-    case 0:
-        // DO NOT change the boundary
-        break;
-    case 1:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        break;
-    case 13:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
-        flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
-        break;
-    default:
-        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
-    }
-
-    // --- Prepare the mesh + metric handed to MMG ---------------------------------
-    // Compute the nodal metric (target element size) on the current mesh.
-    compute_metric_field(param, var, *var.ntmp, *var.etmp, *var.refined_elem_size_n,
-                         original_coord, original_connectivity);
-
-    // By default MMG adapts the current mesh in place.
-    int   mnode = old_nnode, melem = old_nelem, mseg = old_nseg;
-    double *mcoord   = qcoord;
-    int    *mconn1   = qconn_to_mmg;      // 0-indexed; mmg_adapt 1-indexes internally
-    int    *mseg1    = qsegment_to_mmg;   // 0-indexed; mmg_adapt 1-indexes internally
-    int    *msegflag = qsegflag;
-    double *mmetric  = (*var.ntmp).data();
-
-    // Material outside a restored boundary (below the bottom; with option 13 past a side wall too)
-    // would leave inverted elements MMG cannot adapt: collapse_outside_nodes removes it first.
-    double_vec c_coord, c_metric;
-    int_vec c_conn, c_seg, c_segflag;
-    int_vec c_new_to_old_node, c_new_to_old_elem;   // collapse renumbering maps (new id -> old id)
-    // flatten_* marked nodes past or within min_dist of a restored plane
-    bool outside_material = !points_to_delete.empty();
-    bool collapse_needed = outside_material;
-    const bool verbose = param.mesh.meshing_verbosity >= 0;
-    if (outside_material) {
-        if (verbose)
-            std::cout << "      [collapse] material past, or within " << min_dist
-                      << " m of, a restored boundary; collapsing it onto the boundary plane "
-                         "before MMG (collapse path).\n";
-        int cn = 0, ce = 0, cs = 0;
-        collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
-                               qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
-                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane,
-                               c_coord, c_conn, c_seg, c_segflag, c_metric,
-                               c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
-        mnode = cn; melem = ce; mseg = cs;
-        mcoord = c_coord.data();
-        mconn1 = c_conn.data();
-        mseg1 = c_seg.data();
-        msegflag = c_segflag.data();
-        mmetric = c_metric.data();
-    }
-
-    // The freeze masks and the gated MMG run: FREEZE / REQUIRED POLICY.
-    std::vector<char> flatten_broken =
-        detect_flatten_broken(param, affected_old_node, original_coord, qcoord, qconn,
-                              old_nnode, old_nelem, points_to_delete);
-    std::vector<char> req_node, req_elem, split_node;
-    CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
-    mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
-                        flatten_broken, collapse_needed ? &remap : nullptr,
-                        req_node, req_elem, split_node);
-    const char *rn = req_node.data();
-    const char *re = req_elem.data();
-
-    // Optional anisotropic wall metric (nullptr => scalar path). Built from the post-collapse
-    // metric/coords handed to MMG; the gate never rescales the metric, so once is valid for all retries.
-    double_vec wall_aniso;
-    const double *mmetric_aniso = nullptr;
-    if (param.mesh.remeshing_option == 13 && param.mesh.mmg_aniso_wall_ratio > 0.0) {
-        SideInflowState sis = side_inflow_state(param, var.time / YEAR2SEC, old_nnode,
-                                                original_coord, old_bcflag);
-        build_wall_anisotropic_metric(param, sis, mnode, mcoord, mmetric, min_dist, wall_aniso);
-        mmetric_aniso = wall_aniso.data();
-    }
-
-    MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, nullptr, 0, split_node.data() };
-    MMGOutput mmg_out;
-    mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
-
-    var.nnode = mmg_out.nnode;
-    var.nelem = mmg_out.nelem;
-    var.nseg  = mmg_out.nseg;
-
-    array_t   new_coord(var.nnode);
-    conn_t    new_connectivity(var.nelem);
-    segment_t new_segment(var.nseg);
-    segflag_t new_segflag(var.nseg);
-    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
-    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
-    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
-    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
-    *var.coord = std::move(new_coord);
-    *var.connectivity = std::move(new_connectivity);
-    *var.segment = std::move(new_segment);
-    *var.segflag = std::move(new_segflag);
-}
-
-#else
+#ifndef THREED
 
 namespace {
 
@@ -3240,9 +3328,10 @@ int majority_sign(const double *xz, const int *conn, int ne)
 // upward to preserve clearance above the restored bottom. The signed area is
 // linear in the lifted coordinate. Return the number of nodes lifted (0: nothing
 // inverted), or -1 if a triangle cannot be unfolded or the pass limit is reached.
+// In a sector (radius > 0, as for elevation()) up is along the radius.
 // TODO: Remove this fallback when bc.has_winkler_bottom_restore replaces it.
 int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, int ns,
-                   double &max_lift)
+                   double radius, double &max_lift)
 {
     const double FRAC = 0.05;      // target measure / longest edge^2: a sliver MMG can improve; untuned
     const int MAX_PASSES = 10;     // a lift inverts at most a few neighbours; untuned
@@ -3266,20 +3355,35 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
                 }
             // The least upward lift among the interior nodes that unfolds e.
             int best = -1;
-            double best_dz = std::numeric_limits<double>::max();
+            double best_dz = std::numeric_limits<double>::max(), best_up[2] = {0, 1};
             for (int i = 0; i < 3; ++i) {
                 const int n = conn[3*e+i];
                 if (on_boundary[n]) continue;
                 // d(measure)/dz of node n: x of the node after next minus x of the next one
-                // (tri_measure's cofactor), times s for the majority orientation.
+                // (tri_measure's cofactor), times s for the majority orientation; along the
+                // radius, with d(measure)/dx too.
                 const double *p = &xz[conn[3*e+(i+1)%3]*2], *q = &xz[conn[3*e+(i+2)%3]*2];
-                const double g = s * (q[0] - p[0]);
+                double g = s * (q[0] - p[0]), up[2] = {0, 1};
+                if (radius != 0) {
+                    const double r = std::hypot(xz[n*2], xz[n*2+1]);
+                    up[0] = xz[n*2] / r;
+                    up[1] = xz[n*2+1] / r;
+                    g = s * ((q[0] - p[0]) * up[1] + (p[1] - q[1]) * up[0]);
+                }
                 if (g <= 0.0) continue;   // lifting n would not unfold e
                 const double dz = (FRAC * edge2 - m) / g;
-                if (dz < best_dz) { best_dz = dz; best = n; }
+                if (dz < best_dz) {
+                    best_dz = dz;
+                    best = n;
+                    best_up[0] = up[0];
+                    best_up[1] = up[1];
+                }
             }
             if (best < 0) return -1;
-            xz[best*2+1] += best_dz;
+            if (radius == 0)
+                xz[best*2+1] += best_dz;
+            else
+                for (int d = 0; d < 2; ++d) xz[best*2+d] += best_dz * best_up[d];
             lifted[best] = 1;
             max_lift = std::max(max_lift, best_dz);
         }
@@ -3293,47 +3397,504 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
 }
 
 } // anonymous namespace
+#endif
 
-void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
+// Evaluate the nodal radial field on the angular mesh. A ray hit on
+// the unscaled Cartesian facet would add chord sag to the elevation.
+template <class Point, class Node, class Flag, class Height>
+void transfer_top_radii(const Mesh &mesh, int nnode, int nseg,
+                        Point point, Node node, Flag flag, Height height,
+                        double *coord, int_vec &remaining, bool extend)
 {
+    int_vec surface_id(nnode, -1), nodes;
+    int nfacet = 0;
+    for (int s = 0; s < nseg; ++s) {
+        if (!(flag(s) & BOUNDZ1)) continue;
+        ++nfacet;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = node(s, j);
+            if (surface_id[n] >= 0) continue;
+            surface_id[n] = nodes.size();
+            nodes.push_back(n);
+        }
+    }
+    if (!nfacet) return;
+
+    array_t direction(nodes.size());
+    double_vec radius(nodes.size());
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const int n = nodes[i];
+        const auto x = point(n);
+        double r2 = 0.0;
+        for (int d = 0; d < NDIMS; ++d) r2 += x[d] * x[d];
+        const double r = std::sqrt(r2);
+        for (int d = 0; d < NDIMS; ++d) direction[i][d] = x[d] / r;
+        radius[i] = height(n, r);
+    }
+
+    conn_t facets(nfacet);
+    array_t centers(nfacet);
+    double cap_distance2 = 0.0;
+    int f = 0;
+    for (int s = 0; s < nseg; ++s) {
+        if (!(flag(s) & BOUNDZ1)) continue;
+        double center[NDIMS] = {};
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = surface_id[node(s, j)];
+            facets[f][j] = n;
+            for (int d = 0; d < NDIMS; ++d) center[d] += direction[n][d];
+        }
+        const double length = std::sqrt(std::inner_product(center, center+NDIMS, center, 0.0));
+        for (int d = 0; d < NDIMS; ++d)
+            centers[f][d] = length > relative_roundoff ? center[d] / length : direction[facets[f][0]][d];
+        // A cap smaller than a hemisphere contains the cone of its vertices.
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const auto u = direction[facets[f][j]];
+            double cosine = 0.0;
+            for (int d = 0; d < NDIMS; ++d) cosine += u[d] * centers[f][d];
+            cap_distance2 = std::max(cap_distance2, cosine > 0 ? 2*(1-cosine) : 4);
+        }
+        ++f;
+    }
+
+    const double_vec unused_area;
+    const Barycentric_transformation surface(mesh, direction, facets, unused_area);
+    #pragma acc wait
+    const PointCloud cloud(centers);
+    const NANOKDTree tree(NDIMS, cloud);
+    std::vector<nanoflann::ResultItem<NANOKDTree::IndexType, double>> matches;
+    auto move_radially = [](double *x, const double *u, double r, double step) {
+        if (std::abs(step) > relative_roundoff * r)
+            for (int d = 0; d < NDIMS; ++d) x[d] += step * u[d];
+    };
+    auto unresolved = remaining.begin();
+    for (int n : remaining) {
+        double *x = coord + std::size_t(n)*NDIMS;
+        const double r = std::sqrt(std::inner_product(x, x+NDIMS, x, 0.0));
+        double u[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) u[d] = x[d] / r;
+        tree.radiusSearch(u, cap_distance2 + relative_roundoff, matches);
+        bool found = false;
+        double step = 0.0;
+        // A deformed top can cross one ray more than once. Use the radius
+        // nearest to the new node to stay on its branch of the surface.
+        for (const auto &neighbor : matches) {
+            const int face = static_cast<int>(neighbor.first);
+            double w[NDIMS];
+            surface.transform(u, face, w);
+            if (!surface.is_inside(w)) continue;
+            double total = 0.0, delta = 0.0;
+            for (int j = 0; j < NODES_PER_FACET; ++j) {
+                total += w[j];
+                delta += w[j] * (radius[facets[face][j]] - r);
+            }
+            const double candidate = delta / total;
+            if (!found || std::abs(candidate) < std::abs(step)) step = candidate;
+            found = true;
+            if (std::abs(step) <= relative_roundoff * r) break;
+        }
+        if (found) move_radially(x, u, r, step);
+        else *unresolved++ = n;
+    }
+    remaining.erase(unresolved, remaining.end());
+    if (!extend || remaining.empty()) return;
+
+    // MMG can move a curved side's top edge outside the old angular surface.
+    // Extend the nodal radius from the closest point of its boundary.
+    using Edge = std::array<int, NODES_PER_FACET - 1>;
+    std::vector<Edge> edges;
+    edges.reserve(std::size_t(nfacet)*NODES_PER_FACET);
+    for (int f = 0; f < nfacet; ++f) {
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            Edge edge;
+            for (int k = 0; k < NODES_PER_FACET - 1; ++k)
+                edge[k] = facets[f][(j+k)%NODES_PER_FACET];
+            std::sort(edge.begin(), edge.end());
+            edges.push_back(edge);
+        }
+    }
+    std::sort(edges.begin(), edges.end());
+    auto rim = edges.begin();
+    for (auto first = edges.begin(); first != edges.end();) {
+        auto last = std::upper_bound(first, edges.end(), *first);
+        if (last - first == 1) *rim++ = *first;
+        first = last;
+    }
+    edges.erase(rim, edges.end());
+    if (edges.empty()) return;
+
+    for (int n : remaining) {
+        double *x = coord + std::size_t(n)*NDIMS;
+        const double r = std::sqrt(std::inner_product(x, x+NDIMS, x, 0.0));
+        double u[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) u[d] = x[d] / r;
+        double best = std::numeric_limits<double>::max();
+        double dr = 0.0;
+        for (const Edge &edge : edges) {
+            const auto a = direction[edge[0]];
+            double q[NDIMS], height = radius[edge[0]];
+#ifdef THREED
+            const auto b = direction[edge[1]];
+            // Project the ray onto the arc's plane in the orthogonal
+            // directions a+b and b-a, then clamp its chord parameter.
+            double sum2 = 0.0, diff2 = 0.0, along_sum = 0.0, along_diff = 0.0;
+            for (int d = 0; d < NDIMS; ++d) {
+                const double sum = a[d] + b[d], diff = b[d] - a[d];
+                sum2 += sum*sum;
+                diff2 += diff*diff;
+                along_sum += u[d]*sum;
+                along_diff += u[d]*diff;
+            }
+            const double t = (along_sum > 0.0 && diff2 > 0.0)
+                ? std::clamp(0.5 + along_diff*sum2 / (2.0*along_sum*diff2), 0.0, 1.0)
+                : (along_diff > 0.0 ? 1.0 : 0.0);
+            for (int d = 0; d < NDIMS; ++d) q[d] = (1.0-t)*a[d] + t*b[d];
+            const double length = std::sqrt(std::inner_product(q, q+NDIMS, q, 0.0));
+            if (length == 0.0) continue;
+            for (int d = 0; d < NDIMS; ++d) q[d] /= length;
+            height += t * (radius[edge[1]] - height);
+#else
+            for (int d = 0; d < NDIMS; ++d) q[d] = a[d];
+#endif
+            double distance = 0.0;
+            for (int d = 0; d < NDIMS; ++d) {
+                const double delta = q[d] - u[d];
+                distance += delta*delta;
+            }
+            const double step = height - r;
+            if (distance < best || (distance == best && std::abs(step) < std::abs(dr))) {
+                best = distance;
+                dr = step;
+            }
+        }
+        move_radially(x, u, r, dr);
+    }
+}
+
+// MMG already represents a plane exactly. Angular interpolation of
+// its nodal radii would bend it.
+bool fit_top_plane(const array_t &coord, const int_vec &top, double normal[NDIMS])
+{
+    if (top.size() < NDIMS) return false;
+    const int first = top.front();
+    const auto anchor = coord[first];
+    int far = first;
+    double span2 = 0.0;
+    for (int n : top) {
+        const double separation = dist2(anchor, coord[n]);
+        if (separation > span2) {
+            span2 = separation;
+            far = n;
+        }
+    }
+    if (span2 == 0.0) return false;
+
+    // Use widely separated vertices so a small facet cannot amplify roundoff
+    // in the normal used across the whole top.
+    int support[NDIMS] = {first, far};
+    double normal2 = span2;
+#ifdef THREED
+    normal2 = 0.0;
+    for (int n : top) {
+        support[2] = n;
+        double cross[NDIMS];
+        facet_area_normal(coord.view_const(support), cross);
+        const double area2 = std::inner_product(cross, cross+NDIMS, cross, 0.0);
+        if (area2 > normal2) {
+            normal2 = area2;
+            std::copy(cross, cross+NDIMS, normal);
+        }
+    }
+    if (normal2 == 0.0) return false;
+#else
+    facet_area_normal(coord.view_const(support), normal);
+#endif
+    double anchor2 = 0.0;
+    for (int d = 0; d < NDIMS; ++d) anchor2 += anchor[d] * anchor[d];
+    const double tol = relative_roundoff * (std::sqrt(anchor2) + std::sqrt(span2)) *
+                       std::sqrt(normal2);
+    for (int n : top) {
+        const auto point = coord[n];
+        double distance = 0.0;
+        for (int d = 0; d < NDIMS; ++d) distance += (point[d] - anchor[d]) * normal[d];
+        if (std::abs(distance) > tol) return false;
+    }
+    return true;
+}
+
+// Intersect the restored rays with the old plane before MMG adapts the
+// mesh. Moving along a ray keeps each node on its radial side walls.
+bool restore_top_plane(double *coord, int nnode, const int *segments, const int *flags,
+                       int nseg, ConstArrayAccessor anchor, const double normal[NDIMS])
+{
+    double plane = 0.0;
+    for (int d = 0; d < NDIMS; ++d) plane += anchor[d] * normal[d];
+    if (plane == 0.0) return false;
+    const double tol = relative_roundoff * std::abs(plane);
+
+    std::vector<char> visited(nnode, 0);
+    std::vector<std::pair<int, double>> changes;
+    for (int s = 0; s < nseg; ++s) {
+        if (!(static_cast<uint>(flags[s]) & BOUNDZ1)) continue;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = segments[s*NODES_PER_FACET+j];
+            if (visited[n]) continue;
+            visited[n] = 1;
+            const double *x = coord + std::size_t(n)*NDIMS;
+            double at = 0.0;
+            for (int d = 0; d < NDIMS; ++d) at += x[d] * normal[d];
+            if (std::abs(plane - at) <= tol) continue;
+            const double scale = plane / at;
+            if (!(scale > 0.0) || !std::isfinite(scale)) return false;
+            changes.emplace_back(n, scale);
+        }
+    }
+    // A plane can only be extended when it meets every new ray in front
+    // of the origin. Apply the changes together after checking that.
+    for (const auto &change : changes) {
+        double *x = coord + std::size_t(change.first)*NDIMS;
+        for (int d = 0; d < NDIMS; ++d) x[d] *= change.second;
+    }
+    return true;
+}
+
+bool positive_measure(const double *coord, const int *elem)
+{
+    const double measure = signed_elem_measure(coord, elem);
+    return measure > 0.0 && std::isfinite(measure);
+}
+
+#ifdef THREED
+void put_held_top_at_radius(const uint_vec &flags, double *coord, uint moving_walls, double radius)
+{
+    if (radius <= 0) return;
+    for (std::size_t n=0; n<flags.size(); ++n)
+        if ((flags[n] & BOUNDZ1) && !(flags[n] & moving_walls))
+            put_at_radius(radius, coord + n * NDIMS);
+}
+
+// On a radial wall, material squeezed onto the plane can disappear without
+// merging distinct vertices. Reuse only a closed, positively oriented mesh.
+bool project_outside_chunk(const Mesh &mesh, const SectorLines &sector, double *coord,
+                           int nnode, int nelem, int nseg, const uint_vec &bcflag,
+                           const int *conn, const int *segment, const int *segflag,
+                           const double_vec &metric, const array_t &old_coord,
+                           ConstArrayAccessor anchor, const double *normal, bool transfer_relief,
+                           uint moving_walls, double held_top, int_vec &affected,
+                           double_vec &ncoord, int_vec &nconn, int_vec &nsegment,
+                           int_vec &nsegflag, double_vec &nmetric,
+                           int_vec &new_to_old_node, int_vec &new_to_old_elem,
+                           int &nn, int &ne, int &ns)
+{
+    constexpr uint sides = BOUNDN0 | BOUNDN1 | BOUNDN2 | BOUNDN3;
+    const double tol = relative_roundoff * mesh.outer_radius;
+    const auto outside_walls = [&](const double *p) {
+        uint flags = 0;
+        for (int t = 0; t < sector.nwall; ++t) {
+            const double *w = sector.wall[t];
+            if (w[0]*p[0] + w[1]*p[1] + w[2]*p[2] > tol)
+                flags |= BOUNDN0 << t;
+        }
+        return flags;
+    };
+    uint_vec flag(bcflag);
+    affected.clear();
+    for (int n = 0; n < nnode; ++n) {
+        double *p = coord + (std::size_t)n * NDIMS;
+        flag[n] |= outside_walls(p);
+        if (flag[n] != bcflag[n]) {
+            if (project_chunk_wall_node(p, flag[n], sector.wall, sector.bottom_radius) > 2)
+                return false;
+            affected.push_back(n);
+        }
+    }
+    put_held_top_at_radius(flag, coord, moving_walls, held_top);
+    if (normal && !restore_top_plane(coord, nnode, segment, segflag, nseg, anchor, normal))
+        return false;
+    if (transfer_relief && !normal) {
+        // Correct the moved top while its adjacent tetrahedra still span
+        // the full original layers. MMG adapts to this surface.
+        int_vec moved_top;
+        for (int n = 0; n < nnode; ++n) {
+            if (!(flag[n] & BOUNDZ1) || (flag[n] & moving_walls)) continue;
+            const double *p = coord + std::size_t(n)*NDIMS;
+            const auto old = old_coord[n];
+            if (p[0] != old[0] || p[1] != old[1] || p[2] != old[2])
+                moved_top.push_back(n);
+        }
+        if (!moved_top.empty())
+            transfer_top_radii(mesh, nnode, nseg, [&](int n) { return old_coord[n]; },
+                              [&](int s, int j) { return segment[s*NODES_PER_FACET+j]; },
+                              [&](int s) { return static_cast<uint>(segflag[s]); },
+                              [](int, double r) { return r; }, coord, moved_top, true);
+    }
+
+    int_vec node_map(nnode, -1);
+    nconn.clear();
+    new_to_old_elem.clear();
+    for (int e = 0; e < nelem; ++e) {
+        const int *el = conn + (std::size_t)e * NODES_PER_ELEM;
+        uint common = sides;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) common &= flag[el[j]];
+        if (common) continue;
+        if (!positive_measure(coord, el)) return false;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            nconn.push_back(el[j]);
+            node_map[el[j]] = 0;
+        }
+        new_to_old_elem.push_back(e);
+    }
+    if (new_to_old_elem.empty()) return false;
+    ncoord.clear();
+    nmetric.clear();
+    new_to_old_node.clear();
+    for (int n = 0; n < nnode; ++n) {
+        if (node_map[n] < 0) {
+            if (flag[n] == bcflag[n]) affected.push_back(n);
+            continue;
+        }
+        node_map[n] = new_to_old_node.size();
+        new_to_old_node.push_back(n);
+        const double *p = coord + (std::size_t)n * NDIMS;
+        if (std::sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]) < sector.bottom_radius - tol)
+            return false;
+        if (outside_walls(p)) return false;
+        for (int j = 0; j < NDIMS; ++j) ncoord.push_back(p[j]);
+        nmetric.push_back(metric[n]);
+    }
+    for (int &n : nconn) n = node_map[n];
+    int_vec fold;
+    // Boundary reconstruction expects each original vertex to have a map;
+    // give an orphan its own negative id so its faces cannot match any survivor.
+    auto remap = [&](int n) { return node_map[n] < 0 ? -1-n : node_map[n]; };
+    nn = new_to_old_node.size();
+    ne = new_to_old_elem.size();
+    if (!rebuild_collapsed_segments(nseg, segment, segflag, remap, ne, nconn,
+                                     new_to_old_node, flag, ncoord, nsegment, nsegflag, ns,
+                                     false, &fold, true)) return false;
+
+    std::map<std::array<int, 2>, int> edge_count;
+    for (int s = 0; s < ns; ++s)
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int a = nsegment[s*NODES_PER_FACET+j];
+            const int b = nsegment[s*NODES_PER_FACET+(j+1)%NODES_PER_FACET];
+            ++edge_count[{{std::min(a,b), std::max(a,b)}}];
+        }
+    return !edge_count.empty() && std::all_of(edge_count.begin(), edge_count.end(),
+                                              [](const auto &edge) { return edge.second == 2; });
+}
+#endif
+
+void restore_top_relief(const Mesh &mesh, const array_t &old_coord, const segment_t &old_seg,
+                        const segflag_t &old_flags, uint moving, const MMGInput &in,
+                        const int_vec &new_to_old, MMGOutput &out, bool prepared_angles, bool cut_walls)
+{
+    uint_vec flags(out.nnode, 0U);
+    for (int s = 0; s < out.nseg; ++s) {
+        const uint flag = static_cast<uint>(out.segflag[s]) & (BOUNDZ1 | moving);
+        if (!flag) continue;
+        for (int j = 0; j < NODES_PER_FACET; ++j) flags[out.seg[s*NODES_PER_FACET+j]] |= flag;
+    }
+    int_vec remaining;
+    for (int n = 0; n < out.nnode; ++n)
+        if ((flags[n] & BOUNDZ1) && !(flags[n] & moving)) remaining.push_back(n);
+    if (remaining.empty()) return;
+
+    // In a trimmed mesh, MMG has already adapted to the corrected top.
+    // Keep that surface if a radial adjustment would invert its tetrahedra.
+    std::vector<std::pair<int, std::array<double, NDIMS>>> previous_top;
+    if (cut_walls) {
+        previous_top.reserve(remaining.size());
+        for (int n : remaining) {
+            auto &saved = previous_top.emplace_back();
+            saved.first = n;
+            std::copy_n(out.coord.data() + std::size_t(n)*NDIMS, NDIMS, saved.second.begin());
+        }
+    }
+    const bool use_prepared = prepared_angles && !cut_walls;
+    double_vec old_radius;
+    if (use_prepared) old_radius.resize(old_coord.size(), 0.0);
+    transfer_top_radii(mesh, old_coord.size(), old_seg.size(),
+        [&](int n) { return old_coord[n]; },
+        [&](int s, int j) { return old_seg[s][j]; },
+        [&](int s) { return static_cast<uint>(old_flags[s][0]); },
+        [&](int n, double r) {
+            if (use_prepared) old_radius[n] = r;
+            return r;
+        }, out.coord.data(), remaining, !use_prepared);
+    if (cut_walls) {
+        for (int e = 0; e < out.nelem; ++e) {
+            const int *el = out.conn.data() + std::size_t(e)*NODES_PER_ELEM;
+            bool touches_top = false;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) touches_top |= (flags[el[j]] & BOUNDZ1) != 0;
+            if (!touches_top || positive_measure(out.coord.data(), el)) continue;
+            for (const auto &[n, x] : previous_top)
+                std::copy(x.begin(), x.end(), out.coord.data() + std::size_t(n)*NDIMS);
+            break;
+        }
+        return;
+    }
+    if (!use_prepared || remaining.empty()) return;
+
+    // A restored wall can extend beyond the old angular surface. Use the
+    // prepared angles and the pre-restoration heights there.
+    transfer_top_radii(mesh, in.nnode, in.nseg,
+        [&](int n) { return ConstArrayAccessor(in.coord + std::size_t(n)*NDIMS, 1); },
+        [&](int s, int j) { return in.seg[s*NODES_PER_FACET+j]; },
+        [&](int s) { return static_cast<uint>(in.segflag[s]); },
+        [&](int n, double) {
+            const int old = new_to_old.empty() ? n : new_to_old[n];
+            double &r = old_radius[old];
+            if (r == 0.0) {
+                double r2 = 0.0;
+                for (int d = 0; d < NDIMS; ++d) r2 += old_coord[old][d] * old_coord[old][d];
+                r = std::sqrt(r2);
+            }
+            return r;
+        }, out.coord.data(), remaining, true);
+}
+
+enum class ChunkWallCut { none, uncut, collapse, project, keep_caps };
+
+ChunkWallCut optimize_mesh(const Param &param, Variables &var, const SideInflowState &side_inflow,
+                   const array_t &original_coord, const conn_t &original_connectivity,
+                   const segment_t &original_segment, const segflag_t &original_segflag,
+                   std::vector<char> &affected_old_node, bool transfer_relief, uint moving_walls,
+                   ChunkWallCut wall_cut, [[maybe_unused]] double held_top)
+{
+    const bool project_wall_cut = wall_cut == ChunkWallCut::project || wall_cut == ChunkWallCut::keep_caps;
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
 
-    // create a copy of original_coord and original_segment
     double_vec qcoord_vec;
-    int_vec qconn_vec, qsegment_vec, qconn_to_mmg_vec, qsegment_to_mmg_vec, qsegflag_vec;
+    int_vec qconn_vec, qsegment_vec, qsegflag_vec;
 
     original_coord.pack_to(qcoord_vec);
     original_connectivity.pack_to(qconn_vec);
     original_segment.pack_to(qsegment_vec);
-    original_connectivity.pack_to(qconn_to_mmg_vec);
-    original_segment.pack_to(qsegment_to_mmg_vec);
     original_segflag.pack_to(qsegflag_vec);
 
     double *qcoord = qcoord_vec.data();
-    int *qconn = qconn_vec.data();
-    int *qsegment = qsegment_vec.data();
-    int *qconn_to_mmg = qconn_to_mmg_vec.data();
-    int *qsegment_to_mmg = qsegment_to_mmg_vec.data();
-    int *qsegflag = qsegflag_vec.data();
+    const int *qconn = qconn_vec.data();
+    const int *qsegment = qsegment_vec.data();
+    const int *qsegflag = qsegflag_vec.data();
 
     int old_nnode = original_coord.size();
     int old_nelem = original_connectivity.size();
     int old_nseg = original_segment.size();
 
-    // copy
-    double_vec old_volume(*var.volume);
-    uint_vec old_bcflag(*var.bcflag);
-    int_vec old_bnodes[nbdrytypes];
-    for (int i=0; i<nbdrytypes; ++i) {
-        old_bnodes[i] = *(var.bnodes[i]);
-    }
+    const uint_vec &old_bcflag = *var.bcflag;
 
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
+    SectorLines sector_lines{};
+    const SectorLines *sector = nullptr;
+#ifdef THREED
+    if (param.mesh.geometry_option == 1) {
+        sector_lines.bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+        sector = &sector_lines;
+    }
+#endif
 
     /* choosing which way to remesh the boundary */
     switch (param.mesh.remeshing_option) {
@@ -3341,18 +3902,56 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         // DO NOT change the boundary
         break;
     case 1:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
+#ifndef THREED
+        if (param.mesh.geometry_option == 1) {
+            sector_lines = sector_lines_of(param, var);
+            sector = &sector_lines;
+        }
+#endif
         break;
+#ifndef THREED
     case 12:
-        x0plane = flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
+        if (param.mesh.geometry_option == 1) {
+            sector_lines = sector_lines_of(param, var);
+            flatten_n0_corner(old_bcflag, qcoord, sector_lines.gap, points_to_delete, min_dist,
+                              sector_lines.wall[0]);
+            sector = &sector_lines;
+        }
+        else
+            x0plane = flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
         break;
+#endif
     case 13:
-        // restore the bottom AND both side walls to their initial planes
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+        flatten_bottom(old_bcflag, qcoord, top_radius(param), -param.mesh.zlength,
                        points_to_delete, floors);
-        flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
+        if (sector_side_walls(param.mesh)) {
+#ifdef THREED
+            sector_lines.nwall = NSIDEWALL;
+            for (int t=0; t<NSIDEWALL; ++t)
+                sector_wall_normal(param.mesh, t, sector_lines.wall[t]);
+            flatten_chunk_walls(old_bcflag, qcoord, sector_lines.wall, sector_lines.bottom_radius,
+                                param.mesh.outer_radius, points_to_delete, min_dist);
+#else
+            sector_lines = sector_lines_of(param, var);
+            flatten_radial_wall(old_bcflag, qcoord, BOUNDN0, sector_lines.wall[0], 1,
+                                sector_lines.gap, points_to_delete, min_dist,
+                                sector_lines.bottom_radius);
+            flatten_radial_wall(old_bcflag, qcoord, BOUNDN1, sector_lines.wall[1], -1,
+                                sector_lines.gap, points_to_delete, min_dist,
+                                sector_lines.bottom_radius);
+            sector = &sector_lines;
+#endif
+        }
+        else {
+            flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
+            flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
+#ifdef THREED
+            flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
+            flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
+#endif
+        }
         break;
     default:
         die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
@@ -3366,9 +3965,9 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     // By default MMG adapts the current mesh in place.
     int   mnode = old_nnode, melem = old_nelem, mseg = old_nseg;
     double *mcoord   = qcoord;
-    int    *mconn1   = qconn_to_mmg;      // 0-indexed; mmg_adapt 1-indexes internally
-    int    *mseg1    = qsegment_to_mmg;   // 0-indexed; mmg_adapt 1-indexes internally
-    int    *msegflag = qsegflag;
+    const int *mconn = qconn;
+    const int *mseg_nodes = qsegment;
+    const int *msegflag = qsegflag;
     double *mmetric  = (*var.ntmp).data();
 
     // Material outside a restored boundary (below the bottom; with option 13 past a side wall too)
@@ -3379,25 +3978,57 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     // flatten_* marked nodes past or within min_dist of a restored plane
     bool outside_material = !points_to_delete.empty();
     bool collapse_needed = outside_material;
+    bool cut_walls = false;
+    const int_vec &old_top = *var.bnodes[iboundz1];
+    double normal[NDIMS];
+    const bool planar = transfer_relief && fit_top_plane(original_coord, old_top, normal);
     const bool verbose = param.mesh.meshing_verbosity >= 0;
     if (outside_material) {
-        if (verbose)
+        if (verbose && !project_wall_cut)
             std::cout << "      [collapse] material past, or within " << min_dist
                       << " m of, a restored boundary; collapsing it onto the boundary plane "
                          "before MMG (collapse path).\n";
         int cn = 0, ce = 0, cs = 0;
-        collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
+        const int fold = project_wall_cut ? 0
+            : collapse_outside_nodes(points_to_delete, old_nnode, old_nelem, old_nseg,
                                qcoord, old_bcflag, qconn, qsegment, qsegflag, *var.ntmp,
-                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane,
+                               param.mesh.zlength, param.mesh.xlength, param.mesh.ylength, min_dist, x0plane, sector,
                                c_coord, c_conn, c_seg, c_segflag, c_metric,
                                c_new_to_old_node, c_new_to_old_elem, cn, ce, cs, verbose);
+        if (fold >= 0) {
+#ifdef THREED
+            if (sector && sector->nwall > 0) {
+                double fold_coord[NDIMS];
+                std::copy_n(qcoord + (std::size_t)fold * NDIMS, NDIMS, fold_coord);
+                const auto anchor = planar ? original_coord[old_top.front()] : ConstArrayAccessor(nullptr, 0);
+                cut_walls = project_outside_chunk(param.mesh, *sector, qcoord,
+                            old_nnode, old_nelem, old_nseg, old_bcflag, qconn, qsegment, qsegflag,
+                            *var.ntmp, original_coord, anchor, planar ? normal : nullptr,
+                            transfer_relief, moving_walls, wall_cut == ChunkWallCut::keep_caps ? held_top : 0,
+                            points_to_delete, c_coord, c_conn, c_seg, c_segflag, c_metric,
+                            c_new_to_old_node, c_new_to_old_elem, cn, ce, cs);
+                if (!cut_walls) {
+                    if (project_wall_cut)
+                        die(EXIT_MESH_QUALITY, "The restored chunk walls did not form a closed, oriented mesh.");
+                    die_collapse_fold(fold_coord);
+                }
+                if (verbose)
+                    std::cout << "      [collapse] projected exterior nodes onto the restored chunk walls.\n";
+            } else
+#endif
+                die_collapse_fold(qcoord + (std::size_t)fold * NDIMS);
+        }
         mnode = cn; melem = ce; mseg = cs;
         mcoord = c_coord.data();
-        mconn1 = c_conn.data();
-        mseg1 = c_seg.data();
+        mconn = c_conn.data();
+        mseg_nodes = c_seg.data();
         msegflag = c_segflag.data();
         mmetric = c_metric.data();
     }
+#ifdef THREED
+    else if (wall_cut == ChunkWallCut::keep_caps)
+        put_held_top_at_radius(old_bcflag, qcoord, moving_walls, held_top);
+#else
     // Then, on either path, collapse_short_boundary_segments_2d; on the collapse path it runs on
     // that output, so the two renumberings compose (new -> old id).
     {
@@ -3408,7 +4039,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
             c_bcflag.assign(mnode, 0);
             for (int s = 0; s < mseg; ++s)
                 for (int k = 0; k < NODES_PER_FACET; ++k)
-                    c_bcflag[mseg1[s*NODES_PER_FACET + k]] |= static_cast<uint>(msegflag[s]);
+                    c_bcflag[mseg_nodes[s*NODES_PER_FACET + k]] |= static_cast<uint>(msegflag[s]);
         }
         double_vec s_coord, s_metric;
         int_vec s_conn, s_seg, s_segflag, s_new_to_old_node, s_new_to_old_elem, removed;
@@ -3416,7 +4047,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         // Collapse at hmin, not at the metric floor: the more aggressive collapse perturbed the
         // hausd-constrained surface and produced more bad outputs.
         int n_surf = collapse_short_boundary_segments_2d(mnode, melem, mseg, mcoord,
-                         outside_material ? c_bcflag : old_bcflag, mconn1, mseg1, msegflag,
+                         outside_material ? c_bcflag : old_bcflag, mconn, mseg_nodes, msegflag,
                          outside_material ? c_metric : *var.ntmp, floors.hmin,
                          s_coord, s_conn, s_seg, s_segflag, s_metric,
                          s_new_to_old_node, s_new_to_old_elem, removed, sn, se, ss, verbose);
@@ -3434,8 +4065,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
             c_new_to_old_node.swap(s_new_to_old_node); c_new_to_old_elem.swap(s_new_to_old_elem);
             mnode = sn; melem = se; mseg = ss;
             mcoord = c_coord.data();
-            mconn1 = c_conn.data();
-            mseg1 = c_seg.data();
+            mconn = c_conn.data();
+            mseg_nodes = c_seg.data();
             msegflag = c_segflag.data();
             mmetric = c_metric.data();
             for (int n : removed) points_to_delete.push_back(n);   // for RemeshScratch::affected_old_node and R7
@@ -3443,13 +4074,21 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         }
     }
 
+#endif
+    const int option = param.mesh.remeshing_option;
+    const bool prepared_angles = collapse_needed || option == 12 || option == 13;
+    if (planar && prepared_angles && !cut_walls)
+        restore_top_plane(mcoord, mnode, mseg_nodes, msegflag, mseg,
+                          original_coord[old_top.front()], normal);
+
     // The freeze masks and the gated MMG run: FREEZE / REQUIRED POLICY.
     std::vector<char> flatten_broken =
         detect_flatten_broken(param, affected_old_node, original_coord, qcoord, qconn,
                               old_nnode, old_nelem, points_to_delete);
     std::vector<char> req_node, req_elem, split_node;
     CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
-    mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
+    mark_quiet_required(param, var, side_inflow, original_coord, original_connectivity,
+                        mnode, melem, mconn,
                         flatten_broken, collapse_needed ? &remap : nullptr,
                         req_node, req_elem, split_node);
     const char *rn = req_node.data();
@@ -3460,25 +4099,25 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     double_vec wall_aniso;
     const double *mmetric_aniso = nullptr;
     if (param.mesh.remeshing_option == 13 && param.mesh.mmg_aniso_wall_ratio > 0.0) {
-        SideInflowState sis = side_inflow_state(param, var.time / YEAR2SEC, old_nnode,
-                                                original_coord, old_bcflag);
-        build_wall_anisotropic_metric(param, sis, mnode, mcoord, mmetric, min_dist, wall_aniso);
+        build_wall_anisotropic_metric(param, side_inflow, mnode, mcoord, mmetric, min_dist,
+                                      wall_aniso);
         mmetric_aniso = wall_aniso.data();
     }
 
+    const int *ie_ptr = nullptr;
+    int n_ie = 0;
+#ifndef THREED
     // Front tracking (option 13): required interface edges at a receiving wall that did not also
     // drift outward (an outward band frees its interface nodes, rule_side_strip, which a required
     // edge would pin). The collapse path drops an edge whose endpoint was collapsed away.
     std::vector<int> iface_edges;
-    const int *ie_ptr = nullptr; int n_ie = 0;
     std::vector<double> aug_coord, aug_metric;   // augmented mmg-input mesh (interface pre-subdivision)
     std::vector<int>    aug_conn;                // kept alive through the quality-gate retries below
     if (param.mesh.remeshing_option == 13) {
-        SideInflowState sis_ie = side_inflow_state(param, var.time / YEAR2SEC, old_nnode,
-                                                   original_coord, old_bcflag);
         uint inflow_bits = 0;
         for (int t = 0; t < NSIDEWALL; ++t)
-            if (sis_ie.in[t] && !sis_ie.out[t]) inflow_bits |= SIDEWALL_FLAG[t];
+            if (side_inflow.in[t] && !side_inflow.out[t])
+                inflow_bits |= side_wall_flag(param.mesh, t);
         iface_edges = build_interface_req_edges(var, original_connectivity, old_nnode, old_nelem, inflow_bits);
         if (collapse_needed && !iface_edges.empty()) {
             std::vector<int> old_to_new(old_nnode, -1);
@@ -3496,7 +4135,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         if (!iface_edges.empty()) {
             const int mnode0 = mnode;
             aug_coord.assign(mcoord, mcoord + (std::size_t)mnode*NDIMS);
-            aug_conn.assign(mconn1, mconn1 + (std::size_t)melem*NODES_PER_ELEM);
+            aug_conn.assign(mconn, mconn + (std::size_t)melem*NODES_PER_ELEM);
             aug_metric.assign(mmetric, mmetric + mnode);
             int nn = mnode, ne = melem;
             presubdivide_interface_edges(aug_coord, aug_conn, aug_metric, req_node, req_elem,
@@ -3512,7 +4151,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                 }
                 split_node.resize(nn, 0);   // a new midpoint is no SPLIT element's node
                 mnode = nn; melem = ne;
-                mcoord = aug_coord.data(); mconn1 = aug_conn.data(); mmetric = aug_metric.data();
+                mcoord = aug_coord.data(); mconn = aug_conn.data(); mmetric = aug_metric.data();
                 rn = req_node.data(); re = req_elem.data();
             }
         }
@@ -3524,10 +4163,15 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         }
     }
 
-    MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data() };
+#endif
+    MMGInput mmg_in{mnode, melem, mseg, mcoord, mconn, mseg_nodes, msegflag, mmetric,
+                    rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data()};
+    if (wall_cut == ChunkWallCut::keep_caps)
+        mmg_in.required_boundary = BOUNDZ0 | BOUNDZ1;
     MMGOutput mmg_out;
     mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
-    // Use the same fold test as check_mesh_tangle() before calling lift_to_unfold().
+#ifndef THREED
+    // Use the same fold test as check_mesh_tangle() before retrying with lifted inputs.
     auto out_measure = [&](int e, double &m, double &tol) {
         const double *x = mmg_out.coord.data();
         const int *cn = &mmg_out.conn[3*e];
@@ -3542,7 +4186,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     };
     if (first_folded_element(mmg_out.nelem, out_measure) >= 0) {
         double max_lift;
-        const int nlifted = lift_to_unfold(mcoord, mconn1, mnode, melem, mseg1, mseg, max_lift);
+        const int nlifted = lift_to_unfold(mcoord, mconn, mnode, melem, mseg_nodes, mseg,
+                                           top_radius(param), max_lift);
         if (nlifted > 0) {
             std::cout << "      [fold] MMG returned a folded mesh; lifted " << nlifted
                       << " interior node(s) of the inverted input triangle(s), by up to "
@@ -3554,6 +4199,13 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                       << (nlifted == 0 ? "the input has no inverted triangle"
                                        : "no interior node lift unfolds the input, or the "
                                          "passes ran out") << ".\n";
+    }
+
+#endif
+
+    if (transfer_relief && !planar) {
+        restore_top_relief(param.mesh, original_coord, original_segment, original_segflag,
+                           moving_walls, mmg_in, c_new_to_old_node, mmg_out, prepared_angles, cut_walls);
     }
 
     var.nnode = mmg_out.nnode;
@@ -3572,8 +4224,19 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     *var.connectivity = std::move(new_connectivity);
     *var.segment = std::move(new_segment);
     *var.segflag = std::move(new_segflag);
+#ifdef THREED
+    if (sector && sector->nwall > 0) {
+        if (wall_cut == ChunkWallCut::keep_caps) return wall_cut;
+        if (!outside_material) return ChunkWallCut::uncut;
+        return cut_walls ? ChunkWallCut::project : ChunkWallCut::collapse;
+    }
+#else
+    // The sector wall normal follows the radius through its restored top corner.
+    if (sector)
+        for (int d=0; d<NDIMS; ++d) (*var.bnormals)[iboundn0][d] = sector_lines.wall[0][d];
+#endif
+    return ChunkWallCut::none;
 }
-#endif  // end of if THREED
 
 } // anonymous namespace
 
@@ -3687,12 +4350,12 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
         double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
         int far = INT_MAX;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, bottom, dist) reduction(min:far)
+        #pragma omp parallel for default(none) shared(param, var, bottom, dist) reduction(min:far)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:far) async
         for (int i=0; i<var.nnode; ++i) {
             if (is_bottom((*var.bcflag)[i]) && i < far) {
-                double z = (*var.coord)[i][NDIMS-1];
+                double z = elevation(param, (*var.coord)[i]);
                 if (std::fabs(z - bottom) > dist) far = i;
             }
         }
@@ -3701,17 +4364,38 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
             {
                 const int i = far;
                 {
-                    double z = (*var.coord)[i][NDIMS-1];
+                    double z = elevation(param, (*var.coord)[i]);
                     index = i;
-                    std::cout << "    Node #" << i << " is too far from the bottom: z = " << z
-                              << " (plane z = " << bottom << ", limit +-" << dist << ")\n";
+                    std::cout << "    Node #" << i << " is too far from the bottom: elevation " << z
+                              << " (bottom " << bottom << ", limit +-" << dist << ")\n";
                     return 2;
                 }
             }
         }
     }
     // check if any side node is too far away from the side
-    if (param.mesh.remeshing_option == 13) {
+    if (param.mesh.remeshing_option == 13 && sector_side_walls(param.mesh)) {
+        // a 2D sector's radial walls n0 and n1, a great-circle chunk's planes n0 to n3, on the host
+        index = -1;
+        const double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
+        for (int i=0; i<var.nnode && index < 0; ++i) {
+            const uint f = (*var.bcflag)[i];
+            for (int t = 0; t < NSIDEWALL; ++t) {
+                if (!(f & side_wall_flag(param.mesh, t))) continue;
+                const double c = side_wall_coord(param.mesh, t, (*var.coord)[i]);
+                if (std::fabs(c) > dist) {
+                    index = i;
+                    std::cout << "    Node #" << i << " is too far from the "
+                              << side_wall_name(param.mesh, t) << " side: " << c
+                              << " m from its " << (NDIMS == 2 ? "radial line" : "plane")
+                              << " (limit +-" << dist << ")\n";
+                    break;
+                }
+            }
+        }
+        if (index >= 0) return 2;
+    }
+    else if (param.mesh.remeshing_option == 13) {
         index = -1;
         double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
         double xlen = param.mesh.xlength;
@@ -3809,48 +4493,56 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
     return 0;
 }
 
+void signed_measure_tol(const array_t &coord, const conn_t &connectivity, int e, double rel,
+                        double &m, double &tol)
+{
+    const auto &cn = connectivity[e];
+    double maxedge2 = 0.0;
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        for (int j = 0; j < i; ++j) {
+            double d2 = 0.0;
+            for (int k = 0; k < NDIMS; ++k) { double dd = coord[cn[i]][k] - coord[cn[j]][k]; d2 += dd*dd; }
+            if (d2 > maxedge2) maxedge2 = d2;
+        }
+#ifdef THREED
+    double bx=coord[cn[1]][0]-coord[cn[0]][0], by=coord[cn[1]][1]-coord[cn[0]][1], bz=coord[cn[1]][2]-coord[cn[0]][2];
+    double cx=coord[cn[2]][0]-coord[cn[0]][0], cy=coord[cn[2]][1]-coord[cn[0]][1], cz=coord[cn[2]][2]-coord[cn[0]][2];
+    double dx=coord[cn[3]][0]-coord[cn[0]][0], dy=coord[cn[3]][1]-coord[cn[0]][1], dz=coord[cn[3]][2]-coord[cn[0]][2];
+    m = bx*(cy*dz-cz*dy) - by*(cx*dz-cz*dx) + bz*(cx*dy-cy*dx);
+    tol = rel * maxedge2 * std::sqrt(maxedge2);   // measure ~ length^3
+#else
+    double ax=coord[cn[0]][0], ay=coord[cn[0]][1];
+    m = (coord[cn[1]][0]-ax)*(coord[cn[2]][1]-ay) - (coord[cn[2]][0]-ax)*(coord[cn[1]][1]-ay);
+    tol = rel * maxedge2;                          // measure ~ length^2
+#endif
+}
+
+int first_folded_element(const array_t &coord, const conn_t &connectivity, int nelem)
+{
+    return first_folded_element(nelem, [&](int e, double &m, double &tol) {
+        signed_measure_tol(coord, connectivity, e, tangle_rel(), m, tol);
+    });
+}
+
+// Stops the run (EXIT_MESH_QUALITY) at a tangled mesh, printing the offending geometry; `when`
+// labels the call. (1) A folded element: signed measure against the mesh's dominant sign, as nodes
+// moved after meshing (put_on_spheres) or before a remesh (flatten_*) can leave one. (2) In 2D, two
+// of the first nseg boundary segments that share no node and cross: MMG does not split such a
+// crossing.
 static double tangle_orient2d(const double *a, const double *b, const double *c)
 {
     return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
 }
-
-// Fail-fast guard against a TANGLED mesh, a self-collapsed free surface no remesh can repair: (1) a
-// FOLDED element, signed measure opposite to the mesh's dominant sign (only after a uniform mesher:
-// Triangle/TetGen orient every element alike, and MMG reorients an inverted one); (2, 2D only) two
-// boundary segments that share no node and cross, which MMG does not split. Prints the offending
-// geometry and dies with the mesh error code; `when` labels the call site.
 void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &connectivity,
                        int nelem, const segment_t &segment, const segflag_t &segflag, int nseg)
 {
-    // Signed measure of element e (2x area in 2D / 6x volume in 3D) and its tolerance.
     const double REL = tangle_rel();
-    auto elem_measure = [&](int e, double &m, double &tol) {
-        const auto &cn = connectivity[e];
-        double maxedge2 = 0.0;
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            for (int j = 0; j < i; ++j) {
-                double d2 = 0.0;
-                for (int k = 0; k < NDIMS; ++k) { double dd = coord[cn[i]][k] - coord[cn[j]][k]; d2 += dd*dd; }
-                if (d2 > maxedge2) maxedge2 = d2;
-            }
-#ifdef THREED
-        double bx=coord[cn[1]][0]-coord[cn[0]][0], by=coord[cn[1]][1]-coord[cn[0]][1], bz=coord[cn[1]][2]-coord[cn[0]][2];
-        double cx=coord[cn[2]][0]-coord[cn[0]][0], cy=coord[cn[2]][1]-coord[cn[0]][1], cz=coord[cn[2]][2]-coord[cn[0]][2];
-        double dx=coord[cn[3]][0]-coord[cn[0]][0], dy=coord[cn[3]][1]-coord[cn[0]][1], dz=coord[cn[3]][2]-coord[cn[0]][2];
-        m = bx*(cy*dz-cz*dy) - by*(cx*dz-cz*dx) + bz*(cx*dy-cy*dx);
-        tol = REL * maxedge2 * std::sqrt(maxedge2);   // measure ~ length^3
-#else
-        double ax=coord[cn[0]][0], ay=coord[cn[0]][1];
-        m = (coord[cn[1]][0]-ax)*(coord[cn[2]][1]-ay) - (coord[cn[2]][0]-ax)*(coord[cn[1]][1]-ay);
-        tol = REL * maxedge2;                          // measure ~ length^2
-#endif
-    };
 
     // (1) folded element -- opposite orientation to the mesh's dominant sign.
     {
-        const int e = first_folded_element(nelem, elem_measure);
+        const int e = first_folded_element(coord, connectivity, nelem);
         if (e >= 0) {
-            double m, tol; elem_measure(e, m, tol);
+            double m, tol; signed_measure_tol(coord, connectivity, e, REL, m, tol);
             const auto &cn = connectivity[e];
             std::cerr << "Error: tangled mesh (" << when << "): element #" << e
                       << " is folded (signed measure = " << m << ", opposite the mesh's orientation). ";
@@ -3902,21 +4594,24 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
 #endif
 }
 
-// Top point of restored side wall t (SIDEWALL_* order): the highest z of its nodes, or
-// -numeric_limits<double>::max() for a wall without nodes. A device reduction, async so that it
-// runs after the pending kernels: update_mesh calls it every step, and a host scan would migrate
-// coord and bcflag each time. max is order-independent.
-double side_wall_top_z(const Variables &var, int t)
+// Top point of restored side wall t (SIDEWALL_* order): the highest elevation of its nodes (z in a
+// box), or -numeric_limits<double>::max() for a wall without nodes. A device reduction, async so
+// that it runs after the pending kernels: update_mesh calls it every step, and a host scan would
+// migrate coord and bcflag each time. max is order-independent.
+double side_wall_top_z(const Param &param, const Variables &var, int t)
 {
-    uint flag = SIDEWALL_FLAG[t];
+    uint flag = side_wall_flag(param.mesh, t);
+    const double radius = top_radius(param);
     double top_z = -std::numeric_limits<double>::max();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(flag) reduction(max:top_z)
+    #pragma omp parallel for default(none) shared(var) firstprivate(flag, radius) reduction(max:top_z)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(flag) reduction(max:top_z) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(flag, radius) reduction(max:top_z) async
     for (int n = 0; n < var.nnode; ++n) {
         if (!((*var.bcflag)[n] & flag)) continue;
-        const double z = (*var.coord)[n][NDIMS-1];
+        double x[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) x[d] = (*var.coord)[n][d];
+        const double z = elevation(radius, x);
         if (z > top_z) top_z = z;
     }
     #pragma acc wait
@@ -3930,13 +4625,13 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 {
     #pragma acc wait   // init_elem_size_n, temperature and coord0 come from async kernels
     for (int si = 0; si < NSIDEWALL; ++si) {
-        if (!(side_bits & SIDEWALL_FLAG[si])) continue;   // only the requested (incoming) sides
-        const uint F = SIDEWALL_FLAG[si];
+        if (!(side_bits & side_wall_flag(param.mesh, si))) continue;   // only the requested (incoming) sides
+        const uint F = side_wall_flag(param.mesh, si);
         SideProfile &prof = var.side_profile[si];
         prof.clear_column();   // a re-detection continues the wall's entry reference
 
         // top point of this side = highest node on the wall (clear_column reset top_rise to 0)
-        const double top_z = side_wall_top_z(var, si);
+        const double top_z = side_wall_top_z(param, var, si);
 
         // wall nodes sorted top -> bottom (ties -- a constant-depth row in 3D -- broken by
         // the remaining coordinates for a deterministic order)
@@ -3946,8 +4641,8 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
                 wnode.push_back(n);
         if (wnode.size() < 2) continue;
         std::sort(wnode.begin(), wnode.end(), [&](int a, int b) {
-            double da = top_z - (*var.coord)[a][NDIMS-1];
-            double db = top_z - (*var.coord)[b][NDIMS-1];
+            double da = top_z - elevation(param, (*var.coord)[a]);
+            double db = top_z - elevation(param, (*var.coord)[b]);
             if (da != db) return da < db;
             for (int d = 0; d < NDIMS-1; ++d)
                 if ((*var.coord)[a][d] != (*var.coord)[b][d])
@@ -3958,7 +4653,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
         // wall elements (see SideProfile), ascending; e2l maps global -> local profile index
         std::vector<int> welem;
 #ifdef THREED
-        for (const auto &ef : *var.bfacets[SIDEWALL_BDRY[si]])
+        for (const auto &ef : *var.bfacets[side_wall_bdry(param.mesh, si)])
             welem.push_back(ef.first);
 #else
         for (int n : wnode) {
@@ -3978,12 +4673,12 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
         prof.node_support_idx.push_back(0);
 #endif
         for (int n : wnode) {
-            prof.node_reldepth.push_back(top_z - (*var.coord)[n][NDIMS-1]);
-            prof.node_coord0_z.push_back((*var.coord0)[n][NDIMS-1]);
+            prof.node_reldepth.push_back(top_z - elevation(param, (*var.coord)[n]));
+            prof.node_coord0_z.push_back(elevation(param, (*var.coord0)[n]));
             prof.node_temperature.push_back((*var.temperature)[n]);
             prof.node_init_elem_size.push_back((*var.init_elem_size_n)[n]);
 #ifdef THREED
-            prof.node_strike.push_back(side_wall_strike((*var.coord)[n], si));
+            prof.node_strike.push_back(side_wall_strike(param.mesh, (*var.coord)[n], si));
 #else
             const int npatch = var.support.size(n);
             const int* patch = var.support.patch(n);
@@ -3997,7 +4692,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
         {
             int_vec n2l(var.nnode, -1);
             for (std::size_t k = 0; k < wnode.size(); ++k) n2l[wnode[k]] = static_cast<int>(k);
-            for (const auto &ef : *var.bfacets[SIDEWALL_BDRY[si]]) {
+            for (const auto &ef : *var.bfacets[side_wall_bdry(param.mesh, si)]) {
                 ConstConnAccessor conn = (*var.connectivity)[ef.first];
                 for (int k = 0; k < NODES_PER_FACET; ++k) {
                     const int l = n2l[conn[NODE_OF_FACET[ef.second][k]]];
@@ -4016,7 +4711,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
             ConstConnAccessor conn = (*var.connectivity)[e];
             double cz = 0;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
-                cz += (*var.coord)[conn[i]][NDIMS-1];
+                cz += elevation(param, (*var.coord)[conn[i]]);
             cz /= NODES_PER_ELEM;
 #ifndef THREED
             prof.elem_reldepth.push_back(top_z - cz);
@@ -4033,7 +4728,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 
         // log the layering top -> bottom (3D: over the whole face), consecutive repeats collapsed
         std::sort(col.begin(), col.end());
-        std::cout << "  Incoming profile at side " << SIDEWALL_NAME[si]
+        std::cout << "  Incoming profile at side " << side_wall_name(param.mesh, si)
                   << " (top z=" << top_z << "): " << prof.nnode() << " nodes, "
                   << prof.nelem() << " elements, T "
                   << prof.node_temperature.front() << " -> "
@@ -4355,6 +5050,62 @@ void side_profile_index_elems(SideProfile &p)
 
 namespace {
 
+#ifndef THREED
+// The point of a 2D sector at side_wall_coord w from wall t and elevation e, into p.
+template <class P>
+void side_wall_point(const Mesh &mesh, int t, double w, double e, P &&p)
+{
+    const double r = mesh.outer_radius + e;
+    const double s = std::max(-1.0, std::min(1.0, (t == 0 ? w : -w) / r));
+    const double a = t == 0 ? mesh.angle_min * DEG2RAD + std::asin(s)
+                            : mesh.angle_max * DEG2RAD - std::asin(s);
+    p[0] = r * std::sin(a);
+    p[NDIMS-1] = r * std::cos(a);
+}
+#else
+// coord0 of a node in the band of one or two walls of a great-circle chunk (wall[a] >= 0, a = 0
+// for n0/n1, 1 for n2/n3): out[a] outward from the wall's plane, at radius r, and otherwise where
+// q is (its coord0 as the displacement of its nearest old node gives it): on one plane, along q's
+// part in the plane; on two, on q's side of the line they leave.
+template <class P>
+void chunk_band_point(const Mesh &mesh, const int wall[2], const double out[2], double r,
+                      const double q[NDIMS], P &&p)
+{
+    double m[2][NDIMS], sig[2];
+    int nw = 0;
+    for (int a = 0; a < 2; ++a)
+        if (wall[a] >= 0) {
+            sector_wall_normal(mesh, wall[a], m[nw]);
+            sig[nw++] = out[a];
+        }
+    double base[NDIMS], dir[NDIMS];
+    if (nw == 1) {
+        const double mq = m[0][0]*q[0] + m[0][1]*q[1] + m[0][2]*q[2];
+        for (int d = 0; d < NDIMS; ++d) {
+            base[d] = sig[0] * m[0][d];
+            dir[d] = q[d] - mq * m[0][d];
+        }
+    }
+    else {
+        const double k = m[0][0]*m[1][0] + m[0][1]*m[1][1] + m[0][2]*m[1][2];
+        const double alpha = (sig[0] - k * sig[1]) / (1 - k*k);
+        const double beta = (sig[1] - k * sig[0]) / (1 - k*k);
+        dir[0] = m[0][1]*m[1][2] - m[0][2]*m[1][1];
+        dir[1] = m[0][2]*m[1][0] - m[0][0]*m[1][2];
+        dir[2] = m[0][0]*m[1][1] - m[0][1]*m[1][0];
+        const double side = dir[0]*q[0] + dir[1]*q[1] + dir[2]*q[2] < 0 ? -1 : 1;
+        for (int d = 0; d < NDIMS; ++d) {
+            base[d] = alpha * m[0][d] + beta * m[1][d];
+            dir[d] *= side;
+        }
+    }
+    const double len = std::sqrt(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]);
+    const double b2 = base[0]*base[0] + base[1]*base[1] + base[2]*base[2];
+    const double lambda = std::sqrt(std::max(0.0, r*r - b2)) / len;
+    for (int d = 0; d < NDIMS; ++d) p[d] = base[d] + lambda * dir[d];
+}
+#endif
+
 // The node of n's element patch (var.support) nearest n over the first nd coordinates, among
 // those use(p) accepts, n itself never; -1 if use accepts none.
 template <class Use>
@@ -4408,8 +5159,20 @@ void restore_side_fields(const Param &param, Variables &var,
 
     // in-band tolerance = the flatten_* deletion distance (min_dist)
     const double tol = refine_floors(param.mesh).min_dist;
+    const bool sector = sector_side_walls(param.mesh);
     int count_n = 0, count_e = 0;   // distinct: two 3D walls' bands can overlap
     std::vector<char> node_done(var.nnode, 0), elem_done(var.nelem, 0);
+#ifdef THREED
+    // a great-circle chunk's band nodes: the wall whose band set them (two slots: n0/n1, n2/n3),
+    // their outward distance from its plane and their coord0's radius, for chunk_band_point
+    int_vec band_wall;
+    double_vec band_out, band_r;
+    if (sector) {
+        band_wall.assign(2 * var.nnode, -1);
+        band_out.assign(2 * var.nnode, 0.);
+        band_r.assign(var.nnode, 0.);
+    }
+#endif
     for (int t = 0; t < NSIDEWALL; ++t) {
         if (!sis.in[t]) continue;   // no incoming material at this side
         SideProfile &prof = var.side_profile[t];
@@ -4422,23 +5185,57 @@ void restore_side_fields(const Param &param, Variables &var,
         const double entry = plane + prof.wall_shift;   // wall-normal Lagrangian entry reference
 
         // column top (SideProfile)
-        const double top_z = side_wall_top_z(var, t);
+        const double top_z = side_wall_top_z(param, var, t);
         if (top_z == -std::numeric_limits<double>::max())   // option 13 rebuilds every wall
             die(EXIT_INTERNAL_ASSERT, "restore_side_fields: receiving wall without nodes");
         const double ref_z = top_z - prof.top_rise;
 
+        // Incoming: a node outside the old mesh, or any node of an oblique wall held moving in
+        // (location cannot tell microns from round-off) but a bottom corner held or tapered to 0.
+        const bool held_in = sector && side_wall_vbc_is_inflow(param, t, var.time / YEAR2SEC);
+        const uint wall_flag = held_in ? side_wall_flag(param.mesh, t) : 0;
+        const SideBC &side = param.bc.side[iboundn0 + t];
+        const double thickness = param.bc.bottom_shear_zone_thickness;
+        const bool tapered = side.taper && thickness > 0;
+        const bool corner_held = at_rest(param.bc.side[iboundz0]) || tapered;
+#ifndef THREED
+        const double zmin = tapered ? lowest_elevation(param, var) : 0.;
+#endif
+        auto incoming = [&](int n) {
+            const uint f = (*var.bcflag)[n];
+            return node_outside[n] || ((f & wall_flag) && !(corner_held && (f & BOUNDZ0)));
+        };
+
         SideProfileAt at;
         for (int n = 0; n < var.nnode; ++n) {
-            if (!node_outside[n]) continue;
-            const double c = (*var.coord)[n][axis];
+            if (!incoming(n)) continue;
+            const double c = side_wall_coord(param.mesh, t, (*var.coord)[n]);
             const bool in_band = lower ? (c <= old_in + tol) : (c >= old_in - tol);
             if (!in_band) continue;
             // above the column top (rel < 0): clamped onto the profile top (side_profile_locate)
-            const double rel = ref_z - (*var.coord)[n][NDIMS-1];
-            side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
+            const double rel = ref_z - elevation(param, (*var.coord)[n]);
+            side_profile_locate(prof, side_wall_strike(param.mesh, (*var.coord)[n], t), rel, at);
             (*var.temperature)[n] = side_profile_value(at, prof.node_temperature);
-            (*var.coord0)[n][axis] = entry;
-            (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
+#ifdef THREED
+            if (sector) {   // put together after every band (chunk_band_point)
+                band_wall[2*n + axis] = t;
+                band_out[2*n + axis] = lower ? -entry : entry;
+                band_r[n] = param.mesh.outer_radius + side_profile_value(at, prof.node_coord0_z);
+            }
+#else
+            if (sector) {
+                // a tapered n0 came in by its wall shift tapered as its velocity is (bottom_taper)
+                const double dz = elevation(param, (*var.coord)[n]) - zmin;
+                const double shift = tapered ? bottom_taper(prof.wall_shift, dz, thickness)
+                                             : prof.wall_shift;
+                side_wall_point(param.mesh, t, plane + shift,
+                                side_profile_value(at, prof.node_coord0_z), (*var.coord0)[n]);
+            }
+#endif
+            else {
+                (*var.coord0)[n][axis] = entry;
+                (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
+            }
             (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
             (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n];   // pristine: unrefined
             if (!node_done[n]) ++count_n;
@@ -4449,9 +5246,9 @@ void restore_side_fields(const Param &param, Variables &var,
         // not move inward there, e.g. a depth-varying velocity zero at its depth) still holds the
         // remapped value. A band node gets the same value again.
         for (int n = 0; n < var.nnode; ++n) {
-            if (!((*var.bcflag)[n] & SIDEWALL_FLAG[t])) continue;
-            const double rel = ref_z - (*var.coord)[n][NDIMS-1];
-            side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
+            if (!((*var.bcflag)[n] & side_wall_flag(param.mesh, t))) continue;
+            const double rel = ref_z - elevation(param, (*var.coord)[n]);
+            side_profile_locate(prof, side_wall_strike(param.mesh, (*var.coord)[n], t), rel, at);
             const double old_init = (*var.init_elem_size_n)[n];
             (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
             // the same refined fraction of the re-pinned base: 1 for the band set above
@@ -4466,15 +5263,18 @@ void restore_side_fields(const Param &param, Variables &var,
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 int n = conn[i];
                 if (node_outside[n]) any_outside = true;
-                cw += (*var.coord)[n][axis];
-                cs += side_wall_strike((*var.coord)[n], t);
-                cz += (*var.coord)[n][NDIMS-1];
+                cw += side_wall_coord(param.mesh, t, (*var.coord)[n]);
+                cs += side_wall_strike(param.mesh, (*var.coord)[n], t);
+                cz += elevation(param, (*var.coord)[n]);
             }
             if (!any_outside) continue;
             cw /= NODES_PER_ELEM;
             cs /= NODES_PER_ELEM;
             cz /= NODES_PER_ELEM;
-            const bool in_band = lower ? (cw <= old_in + tol) : (cw >= old_in - tol);
+            // A box takes the strip within the deletion distance; a sector or chunk only elements
+            // centred past the old wall, mostly new material (old rock keeps its strain).
+            const double etol = sector ? 0. : tol;
+            const bool in_band = lower ? (cw <= old_in + etol) : (cw >= old_in - etol);
             if (!in_band) continue;
             // pristine incoming material: no accumulated strain
             (*var.plstrain)[e] = 0.;
@@ -4493,8 +5293,37 @@ void restore_side_fields(const Param &param, Variables &var,
     // off. Take the displacement (coord - coord0) of the nearest connected node inside the old mesh.
     // A 2D band sets every horizontal component.
     const char all_horizontal = (1 << (NDIMS-1)) - 1;   // node_done if bands set every one
-    auto inside_old = [&node_outside](int p) { return !node_outside[p]; };
+    // (a band node can be inside the old mesh on a sector's or chunk's receiving wall: not a source)
+    auto inside_old = [&node_outside, &node_done](int p) { return !node_outside[p] && !node_done[p]; };
     int n_strike = 0, count_strike = 0;
+#ifdef THREED
+    // A chunk's band sets no component on its own: every band node takes its wall distance(s) and
+    // radius from the bands, the rest (its strike) from that displacement too.
+    if (sector)
+        for (int n = 0; n < var.nnode; ++n) {
+            if (!node_done[n]) continue;
+            ++n_strike;
+            uint other_walls = (*var.bcflag)[n] & (BOUNDN0 | BOUNDN1 | BOUNDN2 | BOUNDN3);
+            for (int a=0; a<2; ++a)
+                if (band_wall[2*n+a] >= 0)
+                    other_walls &= ~(BOUNDN0 << band_wall[2*n+a]);
+            // At an edge, take the displacement from material on the adjoining wall
+            // when the patch reaches it. An interior donor can carry an unrelated strike shift.
+            int m = nearest_patch_node(var, n, NDIMS, [&](int p) {
+                return inside_old(p) && ((*var.bcflag)[p] & other_walls) == other_walls;
+            });
+            if (m < 0 && other_walls)
+                m = nearest_patch_node(var, n, NDIMS, inside_old);
+            double q[NDIMS];
+            for (int d = 0; d < NDIMS; ++d)
+                q[d] = (m < 0) ? (*var.coord0)[n][d]
+                               : (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
+            if (m >= 0) ++count_strike;
+            chunk_band_point(param.mesh, &band_wall[2*n], &band_out[2*n], band_r[n], q,
+                             (*var.coord0)[n]);
+        }
+    else
+#endif
     for (int n = 0; n < var.nnode; ++n) {
         if (!node_done[n] || node_done[n] == all_horizontal) continue;
         ++n_strike;
@@ -4516,34 +5345,46 @@ void restore_side_fields(const Param &param, Variables &var,
     // a smooth field is off only by its change over that distance, and update_temperature
     // re-imposes the top temperature. The other outside nodes (mid-wall, interior) keep the copy,
     // with a warning.
-    auto not_copy = [&node_outside, &node_done](int p) { return !node_outside[p] || node_done[p]; };
+    auto not_copy = [&node_outside, &node_done](int p) { return node_outside[p] != 1 || node_done[p]; };
     auto top_source = [&var, &not_copy](int p) { return ((*var.bcflag)[p] & BOUNDZ1) && not_copy(p); };
     auto above_floor = [&var, &not_copy](int p) { return !((*var.bcflag)[p] & BOUNDZ0) && not_copy(p); };
     int n_top = 0, count_top = 0, n_bot = 0, count_bot = 0, n_other = 0;
+    // In a sector or great-circle chunk, nearest over every coordinate, and every component from
+    // the displacement, the top node then taking the source's vertical reference along its radius.
+    const int nd = sector ? NDIMS : NDIMS-1;
     for (int n = 0; n < var.nnode; ++n) {
-        if (!node_outside[n] || node_done[n]) continue;
+        if (node_outside[n] != 1 || node_done[n]) continue;   // 2: interpolated, not a copy
         const uint f = (*var.bcflag)[n];
         const bool top = f & BOUNDZ1;
         bool wall_bottom = false;
         if (!top && (f & BOUNDZ0))
             for (int t = 0; t < NSIDEWALL; ++t)
-                if (f & SIDEWALL_FLAG[t]) wall_bottom = true;
+                if (f & side_wall_flag(param.mesh, t)) wall_bottom = true;
         int m;
         if (top) {
             ++n_top;
-            m = nearest_patch_node(var, n, NDIMS-1, top_source);
+            m = nearest_patch_node(var, n, nd, top_source);
         } else if (wall_bottom) {
             ++n_bot;
-            m = nearest_patch_node(var, n, NDIMS-1, above_floor);
+            m = nearest_patch_node(var, n, nd, above_floor);
         } else {
             if (!(f & BOUNDZ0)) ++n_other;
             continue;
         }
         if (m < 0) continue;   // keeps the copy; the log below counts it
-        for (int d = 0; d < NDIMS-1; ++d)
+        for (int d = 0; d < nd; ++d)
             (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        if (top) ++count_top;
-        else ++count_bot;
+        if (top) {
+            // A sector's top goes back onto the radius of the copied node's reference; a box's
+            // top takes its datum from the old surface in barycentric_node_interpolation.
+            if (sector) {
+                const double scale = (param.mesh.outer_radius + elevation(param, (*var.coord0)[m])) /
+                                     (param.mesh.outer_radius + elevation(param, (*var.coord0)[n]));
+                for (int d = 0; d < NDIMS; ++d) (*var.coord0)[n][d] *= scale;
+            }
+            ++count_top;
+        } else
+            ++count_bot;
     }
 
     if (param.mesh.meshing_verbosity >= 0) {
@@ -4554,14 +5395,14 @@ void restore_side_fields(const Param &param, Variables &var,
             const char *sep = " ";
             for (int t = 0; t < NSIDEWALL; ++t) {
                 if (!sis.in[t]) continue;
-                std::cout << sep << SIDEWALL_NAME[t];
+                std::cout << sep << side_wall_name(param.mesh, t);
                 sep = ", ";
             }
             std::cout << "; wall shift";
             sep = " ";
             for (int t = 0; t < NSIDEWALL; ++t) {
                 if (!sis.in[t]) continue;
-                std::cout << sep << SIDEWALL_NAME[t] << ' ' << var.side_profile[t].wall_shift;
+                std::cout << sep << side_wall_name(param.mesh, t) << ' ' << var.side_profile[t].wall_shift;
                 sep = ", ";
             }
             std::cout << " m; top rise";
@@ -4615,11 +5456,15 @@ void side_profile_division_depths(const SideProfile &prof, double tol, double_ve
     }
 }
 
-// True if moving node n by dz along z leaves every element around it with a positive measure and
-// quality >= min(its quality before, min_quality), in bad_mesh_quality's scale. var.support still
-// describes the old mesh (the nodal remap reads it), so the elements are scanned.
+// True if moving node n by dz up (along z; along the radius in a sector) leaves every element
+// around it with a positive measure and quality >= min(its quality before, min_quality), in
+// bad_mesh_quality's scale. var.support still describes the old mesh (the nodal remap reads it), so
+// the elements are scanned.
 bool snap_keeps_quality(const Param &param, const Variables &var, int n, double dz)
 {
+    double up[NDIMS], x[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) x[d] = (*var.coord)[n][d];
+    up_direction(param, x, up);
     double xyz[NODES_PER_ELEM*NDIMS];
     int loc[NODES_PER_ELEM];
     for (int i = 0; i < NODES_PER_ELEM; ++i) loc[i] = i;
@@ -4631,7 +5476,7 @@ bool snap_keeps_quality(const Param &param, const Variables &var, int n, double 
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             for (int d = 0; d < NDIMS; ++d) xyz[i*NDIMS + d] = (*var.coord)[conn[i]][d];
         double q0 = packed_elem_quality(xyz, loc);
-        xyz[k*NDIMS + NDIMS-1] += dz;
+        for (int d = 0; d < NDIMS; ++d) xyz[k*NDIMS + d] += dz * up[d];
         double q1 = packed_elem_quality(xyz, loc);
         if (q1 <= 0.0 || q1 < std::min(q0, param.mesh.min_quality)) return false;
     }
@@ -4663,25 +5508,25 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
         // column top
         int_vec wnode;
         for (int n = 0; n < var.nnode; ++n) {
-            if (!((*var.bcflag)[n] & SIDEWALL_FLAG[t])) continue;
+            if (!((*var.bcflag)[n] & side_wall_flag(param.mesh, t))) continue;
             if ((*var.bcflag)[n] & (BOUNDZ0 | BOUNDZ1)) continue;
             wnode.push_back(n);
         }
         if (wnode.empty()) continue;
-        const double ref_z = side_wall_top_z(var, t) - prof.top_rise;
+        const double ref_z = side_wall_top_z(param, var, t) - prof.top_rise;
 
         // distinct depth levels of ALL wall nodes (corners included -- they bound the
         // movable nodes' gaps), for the half-gap move limit
         double_vec levels;
         for (int n = 0; n < var.nnode; ++n)
-            if ((*var.bcflag)[n] & SIDEWALL_FLAG[t])
-                levels.push_back(ref_z - (*var.coord)[n][NDIMS-1]);
+            if ((*var.bcflag)[n] & side_wall_flag(param.mesh, t))
+                levels.push_back(ref_z - elevation(param, (*var.coord)[n]));
         std::sort(levels.begin(), levels.end());
         levels.erase(std::unique(levels.begin(), levels.end(),
                                  [&](double a, double b) { return b - a < depth_tol; }),
                      levels.end());
         for (int n : wnode) {
-            double rel = ref_z - (*var.coord)[n][NDIMS-1];
+            double rel = ref_z - elevation(param, (*var.coord)[n]);
             // nearest division
             double best = div[0];
             for (double d : div)
@@ -4696,7 +5541,12 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
             if (lo != levels.begin())   gap = std::min(gap, rel - *(lo - 1));
             if (std::abs(dz) > 0.49 * gap) continue;     // out of reach -- next remesh
             if (!snap_keeps_quality(param, var, n, -dz)) { ++deferred; continue; }   // next remesh
-            (*var.coord)[n][NDIMS-1] -= dz;              // deeper rel = smaller z
+            // deeper rel = lower: along -z, or inward along the radius, which keeps the node on
+            // its radial wall
+            double up[NDIMS], x[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) x[d] = (*var.coord)[n][d];
+            up_direction(param, x, up);
+            for (int d = 0; d < NDIMS; ++d) (*var.coord)[n][d] -= dz * up[d];
             ++count;
         }
     }
@@ -4726,6 +5576,52 @@ struct OldMesh {
         segflag(std::move(*var.segflag))
     {}
 };
+
+constexpr double sphere_rel_tol = 1e-9;
+
+// The radius shared by a held boundary's nodes within the relative tolerance, or 0 if they
+// have relief. Leave out the boundary's nodes on the walls in skip.
+// For each such n wall, wall_r takes the one radius its nodes on the boundary share, or 0: a plane
+// moved along its normal carries the points it shares with a sphere onto another sphere.
+double old_sphere_radius(const OldMesh &old, uint flag, uint skip, double wall_r[nbdrytypes],
+                         double rel_tol = sphere_rel_tol)
+{
+    std::vector<uint> at(old.coord.size(), 0);
+    for (std::size_t s = 0; s < old.segment.size(); ++s) {
+        const uint w = static_cast<uint>(old.segflag[s][0]) & skip;
+        if (w)
+            for (int j = 0; j < NODES_PER_FACET; ++j) at[old.segment[s][j]] |= w;
+    }
+    const double big = std::numeric_limits<double>::max();
+    double rmin = big, rmax = 0, wmin[nbdrytypes], wmax[nbdrytypes];
+    for (int b = 0; b < nbdrytypes; ++b) { wmin[b] = big; wmax[b] = 0; }
+    for (std::size_t s = 0; s < old.segment.size(); ++s) {
+        if (!(static_cast<uint>(old.segflag[s][0]) & flag)) continue;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = old.segment[s][j];
+            const uint walls = at[n];
+            if (walls & flag) continue;
+            at[n] |= flag;
+            double r2 = 0;
+            for (int d = 0; d < NDIMS; ++d) r2 += old.coord[n][d] * old.coord[n][d];
+            const double r = std::sqrt(r2);
+            if (!walls) {
+                rmin = std::min(rmin, r);
+                rmax = std::max(rmax, r);
+                continue;
+            }
+            for (int b = 0; b < nbdrytypes; ++b) {
+                if (!(walls & (1U << b))) continue;
+                wmin[b] = std::min(wmin[b], r);
+                wmax[b] = std::max(wmax[b], r);
+            }
+        }
+    }
+    for (int b = 0; b < nbdrytypes; ++b)
+        wall_r[b] = (b >= iboundn0 && b <= iboundn3 && wmax[b] > 0 &&
+                     wmax[b] - wmin[b] <= rel_tol * wmax[b]) ? 0.5 * (wmin[b] + wmax[b]) : 0;
+    return (rmax > 0 && rmax - rmin <= rel_tol * rmax) ? 0.5 * (rmin + rmax) : 0;
+}
 
 } // anonymous namespace
 
@@ -4762,25 +5658,22 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
+    // The wall rules and field restoration use the same pre-remesh geometry.
     SideInflowState side_inflow;
-    // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
-    // wall neither receives (side_inflow_state) nor has an inflow vbc; LATE-DETECT a wall with no
-    // profile once it receives, whatever its vbc (a time-varying vbc, or a vbc or remeshing_option
-    // changed at restart).
     if (param.mesh.remeshing_option == 13) {
         const double t_now = var.time / YEAR2SEC;
         side_inflow = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
         uint late = 0;
         for (int t = 0; t < NSIDEWALL; ++t) {
             // Use prescribed inflow even if the accepted velocity is stationary.
-            const bool inflow_bc = side_wall_vbc_is_inflow(param.bc, t, t_now);
+            const bool inflow_bc = side_wall_vbc_is_inflow(param, t, t_now);
             SideProfile &prof = var.side_profile[t];
             if (!side_inflow.in[t] && !inflow_bc && !prof.empty()) {
                 prof.clear_column();
-                std::cout << "  Erased the side profile at " << SIDEWALL_NAME[t]
+                std::cout << "  Erased the side profile at " << side_wall_name(param.mesh, t)
                           << " (no longer receiving material).\n";
             }
-            if (side_inflow.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
+            if (side_inflow.in[t] && prof.empty()) late |= side_wall_flag(param.mesh, t);
         }
         if (late)
             detect_side_profile(param, var, late);
@@ -4797,12 +5690,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     double_vec old_surface_area(var.surfinfo.etop);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,old_surface_area)
+    #pragma omp parallel for default(none) shared(param,var,old_surface_area)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
-        old_surface_area[i] = compute_area_facet(coord);
+        old_surface_area[i] = compute_area_facet(param, coord);
     }
 
     // convert value field to average field
@@ -4888,40 +5781,93 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         const int old_nseg  = old.segment.size();
         const char *remesh_engine = "?";
 
+        const uint restored = (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13)
+                            ? BOUNDZ0 : 0;
+        const uint held = held_spheres(param, var.time) & ~restored;
+        const bool spherical = param.mesh.geometry_option == 1;
+        const uint moving = spherical ? walls_moving_nodes(param, var) : 0;
+        double wall_r[2][nbdrytypes] = {};   // on the bottom, on the top
+        // The diffusing top can change shape. Allow accumulated coordinate
+        // roundoff up to the usual sphere tolerance.
+        const double top_tol = param.control.surface_process_option
+            ? std::min(sphere_rel_tol, relative_roundoff * (var.steps + 1.0))
+            : sphere_rel_tol;
+        const double r_top =
+            (held & BOUNDZ1) ? old_sphere_radius(old, BOUNDZ1, moving, wall_r[1], top_tol) : 0;
+        const bool transfer_relief = spherical && r_top == 0;
+
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-#ifdef THREED
+        const auto adapt = [&](ChunkWallCut wall_cut) {
+            return optimize_mesh(param, var, side_inflow, old.coord, old.connectivity, old.segment,
+                                 old.segflag, rs.affected_old_node, transfer_relief, moving, wall_cut, r_top);
+        };
+        [[maybe_unused]] ChunkWallCut wall_cut = ChunkWallCut::none;
         if (param.mesh.meshing_elem_shape == 0) {
             remesh_engine = "MMG";
-            optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                    old.segment, old.segflag, rs.affected_old_node);
+            wall_cut = adapt(ChunkWallCut::none);
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
-                    old.segment, old.segflag);
+                                       old.segment, old.segflag);
+#ifndef THREED
+        } else if (param.mesh.meshing_elem_shape == 2) {
+            remesh_engine = "uniform equilateral";
+            new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
+                                           old.segment, old.segflag);
+#endif
         } else {
             die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
                       param.mesh.meshing_elem_shape);
         }
-#else  // if 2d
-        if (param.mesh.meshing_elem_shape == 0) {
-            remesh_engine = "MMG";
-            optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
-                old.segment, old.segflag, rs.affected_old_node);
-        } else if (param.mesh.meshing_elem_shape == 1) {
-            remesh_engine = "uniform regular";
-            new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
-                old.segment, old.segflag);
-        } else if (param.mesh.meshing_elem_shape == 2) {
-            remesh_engine = "uniform equilateral";
-            new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
-                old.segment, old.segflag);
-        } else {
-            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
-                      param.mesh.meshing_elem_shape);
-        }        
+
+        // the bottom options 1 and 13 restored, and each held boundary that lay on a sphere,
+        // back on their spheres (put_on_spheres, old_sphere_radius); one with relief keeps it
+        bool mesh_checked = false;
+        if (spherical) {
+            const double r_bottom =
+                (held & BOUNDZ0) ? old_sphere_radius(old, BOUNDZ0, moving, wall_r[0]) : 0;
+            const uint snap = (r_top > 0 ? BOUNDZ1 : 0) | (r_bottom > 0 ? BOUNDZ0 : 0);
+            const auto restore_spheres = [&] {
+                if (restored) put_on_spheres(param, var, restored);
+                if (snap)
+                    put_on_spheres(param, var, snap, r_top, r_bottom, moving, var.bnormals, wall_r);
+            };
+            restore_spheres();
+#ifdef THREED
+            while (wall_cut == ChunkWallCut::collapse || wall_cut == ChunkWallCut::project ||
+                   wall_cut == ChunkWallCut::uncut) {
+                if (first_folded_element(*var.coord, *var.connectivity, var.nelem) < 0) {
+                    mesh_checked = true;
+                    break;
+                }
+                const auto retry = wall_cut == ChunkWallCut::collapse ? ChunkWallCut::project
+                                                                     : ChunkWallCut::keep_caps;
+                // Keep the prepared top and bottom faces if restoring their geometry
+                // after MMG would otherwise fold the mesh.
+                if (param.mesh.meshing_verbosity >= 0)
+                    std::cout << "      [collapse] retrying with "
+                              << (retry == ChunkWallCut::project ? "projected walls" : "fixed spherical facets")
+                              << " after sphere restoration folded the mesh.\n";
+                {
+                    OldMesh rejected(var);
+                }
+                var.nnode = old_nnode;
+                var.nelem = old_nelem;
+                var.nseg = old_nseg;
+                rs.affected_old_node.assign(old_nnode, 0);
+                wall_cut = adapt(retry);
+                restore_spheres();
+            }
+            // MMG's sizes can run past what validate_parameters checks: check the spheres before
+            // the fields are interpolated onto the mesh
+            require_shell_on_spheres(param, var, r_top,
+                                     restored ? param.mesh.outer_radius - param.mesh.zlength
+                                              : r_bottom,
+                                     "a remesh", "Use a finer mesh.resolution.");
 #endif
+        }
 
         // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.
         int old_ntop_facets = 0;
@@ -4934,8 +5880,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                   << ", elements " << old_nelem << " -> " << var.nelem
                   << ", top surface facets " << old_ntop_facets << " -> " << new_ntop_facets << "\n";
         // Fail fast on a tangled mesh before interpolating onto it.
-        check_mesh_tangle("post-remesh", *var.coord, *var.connectivity, var.nelem,
-                          *var.segment, *var.segflag, var.nseg);
+        if (!mesh_checked)
+            check_mesh_tangle("post-remesh", *var.coord, *var.connectivity, var.nelem,
+                              *var.segment, *var.segflag, var.nseg);
         // Drain all async GPU work before freeing/reallocating temporary arrays.
         // This gives CUDA a sync point to reclaim migrated managed-memory pages.
         #pragma acc wait
@@ -4962,6 +5909,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         for (int i=0; i<nbdrytypes; ++i)
             var.bfacets[i]->clear();
         create_boundary_facets(var);
+        // A sector's n0 wall may have turned (remeshing_option 12): the edge table is rebuilt.
+        if (param.mesh.geometry_option == 1 && param.mesh.remeshing_option == 12)
+            create_boundary_edges(param, var, var.edge_vec, var.edge_slot);
 
 #ifndef THREED
         // before the field/marker remap (see relocate_wall_division_nodes)
@@ -4973,12 +5923,13 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
 
             // interpolating fields defined on elements
-            nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
+            nearest_neighbor_interpolation(param, var, bary, old.coord, old.connectivity, rs);
 
-            Barycentric_transformation bary_surface(old.coord, old.connectivity_surface, old_surface_area, true);
+            Barycentric_transformation bary_surface(param.mesh, old.coord, old.connectivity_surface,
+                                                    old_surface_area);
 
             // interpolating fields defined on surface elements
-            nearest_neighbor_interpolation(var, bary_surface, old.coord, old.connectivity_surface,
+            nearest_neighbor_interpolation(param, var, bary_surface, old.coord, old.connectivity_surface,
                                            rs, true);
 
             // interpolating fields defined on nodes
@@ -5029,7 +5980,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     create_top_elems(var);
 
-    update_surface_info(var, var.surfinfo);
+    update_surface_info(param, var, var.surfinfo);
 
     {
         SurfaceTopo topo_new;
@@ -5038,6 +5989,22 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_stress_from_ref(param, var, topo_new, rs, var.stress, stressyy);
         if (averages)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
+    }
+
+    // Apply prescribed temperatures before the new mesh's density and heat capacity are used.
+    for (int ib=iboundz0; ib<=iboundz1; ++ib) {
+        const bool bottom = ib == iboundz0;
+        if (!(bottom ? param.bc.has_bottom_temperature : param.control.has_thermal_diffusion))
+            continue;
+        const int count = static_cast<int>(var.bnodes[ib]->size());
+        const double temperature = bottom ? param.bc.mantle_temperature : param.bc.surface_temperature;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(ib, count, temperature)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(ib, count, temperature)
+        for (int i=0; i<count; ++i)
+            (*var.temperature)[(*var.bnodes[ib])[i]] = temperature;
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
@@ -5052,12 +6019,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     double_vec surface_area(var.surfinfo.etop);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,surface_area)
+    #pragma omp parallel for default(none) shared(param,var,surface_area)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
-        surface_area[i] = compute_area_facet(coord);
+        surface_area[i] = compute_area_facet(param, coord);
     }
 
     // convert value field back to portional field for nn interpolation
@@ -5084,17 +6051,21 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         if (param.mesh.remeshing_option==1 ||
             param.mesh.remeshing_option==13) {
-            /* Reset coord0 of the bottom nodes */
+            /* Reset coord0 of the bottom nodes: onto the bottom, along the radius in a sector */
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+            const double radius = top_radius(param);
+            const bool reset_temperature = !param.bc.has_bottom_temperature;
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, var, nbot)
+            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(radius, reset_temperature)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_temperature)
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
-                (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                // Reest temperature of the bottom nodes to mantle temperature
-                (*var.temperature)[n] = var.bottom_temperature;
+                if (radius == 0)
+                    (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+                else
+                    put_at_radius(radius - param.mesh.zlength, (*var.coord0)[n]);
+                if (reset_temperature) (*var.temperature)[n] = var.bottom_temperature;
             }
         }
 
@@ -5103,25 +6074,34 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
         // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
         // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
+        // With radial walls all components come from the displacement, then coord0 goes back onto
+        // the bottom along its radius.
         if (param.mesh.remeshing_option==13) {
             int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
             auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
+            uint walls = 0;
+            for (int t = 0; t < NSIDEWALL; ++t) walls |= side_wall_flag(param.mesh, t);
+            const bool sector = sector_side_walls(param.mesh);
+            const int nd = sector ? NDIMS : NDIMS-1;
+            const double bottom_radius = param.mesh.outer_radius - param.mesh.zlength;
+            if (sector) {
+                // The radial projection above writes the same components as this host loop.
+                #pragma acc wait
+            }
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(var, nbot13, above_floor)
+            #pragma omp parallel for default(none) shared(var, nbot13, above_floor) \
+                firstprivate(walls, sector, nd, bottom_radius)
 #endif
             for (int i=0; i<nbot13; ++i) {
                 const int n = (*var.bnodes[iboundz0])[i];
                 const uint f = (*var.bcflag)[n];
-                if (is_x0(f) || is_x1(f)
-#ifdef THREED
-                    || is_y0(f) || is_y1(f)
-#endif
-                   ) continue;                       // on a side wall: see above
-                const int m = nearest_patch_node(var, n, NDIMS-1, above_floor);
+                if (f & walls) continue;             // on a side wall: see above
+                const int m = nearest_patch_node(var, n, nd, above_floor);
                 if (m < 0) continue;
-                for (int d=0; d<NDIMS-1; ++d)
+                for (int d=0; d<nd; ++d)
                     (*var.coord0)[n][d] =
                         (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
+                if (sector) put_at_radius(bottom_radius, (*var.coord0)[n]);
             }
         }
     }

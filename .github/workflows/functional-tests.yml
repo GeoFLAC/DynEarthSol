@@ -12,7 +12,6 @@ on:
       - '.zenodo.json'
       - 'CITATION.cff'
       - '*.md'
-      - '*.py'
   pull_request:
     branches: [ "master" ]
     paths-ignore:
@@ -21,11 +20,8 @@ on:
       - '.zenodo.json'
       - 'CITATION.cff'
       - '*.md'
-      - '*.py'
 
 jobs:
-  # Two jobs, one per dimension, each on its own runner with its own build. They take about
-  # the same time, so a run takes about half as long as one job with both builds.
   tests-2d:
     name: 2D build and tests
     runs-on: ubuntu-latest
@@ -153,7 +149,8 @@ jobs:
         python-version: '3.10'
         
     - name: Install Python dependencies
-      run: python -m pip install --upgrade pip numpy h5py
+      # The spherical output checks run 2vtk.py, which imports scipy.
+      run: python -m pip install --upgrade pip numpy scipy h5py
 
     - name: get hdf5
       run: |
@@ -186,6 +183,13 @@ jobs:
 
     - name: test that bad 3d mesh settings are rejected
       run: python3 bad_input/check_bad_input.py --only-3d --exe3d ../../dynearthsol3d
+
+    - name: make 2d for the spherical checks
+      working-directory: .
+      run: make -j ndims=2 opt=2 openmp=1
+
+    - name: test spherical sectors and chunks
+      run: python3 sph/check_sph.py --exe ../../dynearthsol2d --exe3d ../../dynearthsol3d
 
     - name: make 3d opt=-1
       working-directory: .

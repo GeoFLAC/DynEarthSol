@@ -216,10 +216,35 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
     const unsigned selected = param.sim.derived_fields;
 
     if (selected & derived_initial_position) {
-        for (int d = 0; d < NDIMS; ++d)
-            bin.write_column_alias("coord0", NDIMS, d,
-                                   d == NDIMS-1 ? "horizon" : d == 0 ? "location_x" : "location_y",
-                                   var.nnode, false);
+        if (param.mesh.geometry_option == 0) {
+            for (int d = 0; d < NDIMS; ++d)
+                bin.write_column_alias("coord0", NDIMS, d,
+                                       d == NDIMS-1 ? "horizon" : d == 0 ? "location_x" : "location_y",
+                                       var.nnode, false);
+        }
+        else {
+            double_vec horizon(var.nnode), angle(var.nnode);
+#ifdef THREED
+            double_vec latitude(var.nnode);
+#endif
+            for (int n = 0; n < var.nnode; ++n) {
+                const auto x0 = (*var.coord0)[n];
+                horizon[n] = elevation(param, x0);
+#ifdef THREED
+                angle[n] = std::atan2(x0[1], x0[0]) / DEG2RAD;
+                latitude[n] = std::atan2(x0[2], std::hypot(x0[0], x0[1])) / DEG2RAD;
+#else
+                angle[n] = std::atan2(x0[0], x0[1]) / DEG2RAD;
+#endif
+            }
+            bin.write_point_array(horizon, "horizon");
+#ifdef THREED
+            bin.write_point_array(angle, "longitude");
+            bin.write_point_array(latitude, "latitude");
+#else
+            bin.write_point_array(angle, "location_angle");
+#endif
+        }
     }
 
     const auto first = [](const tensor_t& t) {
@@ -447,6 +472,21 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     bin.write_point_vec_array(displacement, "displacement");
 
     bin.write_point_array(*var.coord0, "coord0");
+
+    if (param_.mesh.geometry_option != 0) {
+        // Up is along the radius: each node's height above mesh.outer_radius.
+        const double radius = top_radius(param_);
+        double_vec elev(var.nnode);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, elev) firstprivate(radius)
+#endif
+        for (int n=0; n<var.nnode; ++n) {
+            double x[NDIMS];
+            for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[n][d];
+            elev[n] = elevation(radius, x);
+        }
+        bin.write_point_array(elev, "elevation");
+    }
 
     bin.write_point_array(*var.bcflag, "bcflag");
 
@@ -700,6 +740,32 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
+    // The geometry the mesh and the fields are in, which a restart has to keep; a box writes
+    // none, which a restart reads as a box.
+    if (param_.mesh.geometry_option != 0) {
+        bin.write_scalar(param_.mesh.geometry_option, "geometry option");
+        bin.write_scalar(param_.mesh.outer_radius, "outer radius");
+        bin.write_scalar(param_.mesh.zlength, "shell thickness");
+#ifndef THREED
+        bin.write_scalar(param_.mesh.angle_min, "angle min");
+        bin.write_scalar(param_.mesh.angle_max, "angle max");
+#else
+        bin.write_scalar(param_.mesh.chunk_option, "chunk option");
+        if (param_.mesh.chunk_option == 1) {
+            bin.write_scalar(param_.mesh.chunk_center_lon, "chunk center lon");
+            bin.write_scalar(param_.mesh.chunk_center_lat, "chunk center lat");
+            bin.write_scalar(param_.mesh.chunk_azimuth, "chunk azimuth");
+            bin.write_scalar(param_.mesh.xlength, "chunk xlength");
+            bin.write_scalar(param_.mesh.ylength, "chunk ylength");
+        }
+        else if (param_.mesh.chunk_option == 0) {   // a full shell (2) has no bounds
+            bin.write_scalar(param_.mesh.lon_min, "lon min");
+            bin.write_scalar(param_.mesh.lon_max, "lon max");
+            bin.write_scalar(param_.mesh.lat_min, "lat min");
+            bin.write_scalar(param_.mesh.lat_max, "lat max");
+        }
+#endif
+    }
     {
         // The boundary normals of the starting mesh, which a restart keeps.
         double_vec normals(nbdrytypes * NDIMS);
@@ -717,7 +783,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
             bin.write_scalar(1, "rigid top platen");
     }
     const double_vec controls = dt_controls(param_);
-    bin.write_scalar(1, "dt controls version");
+    bin.write_scalar(2, "dt controls version");
     bin.write_aux_array(controls, "dt controls");
     const MonitorCheckpoint monitor = monitor_checkpoint(param_, var);
     write_material_points(bin, "monitor", monitor.elements, monitor.weights, &monitor.positions);
@@ -773,9 +839,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");
     bin.write_point_array(*var.init_elem_size_n, "init_elem_size_n");
     bin.write_point_array(*var.refined_elem_size_n, "refined_elem_size_n");
-    // The last surface-process dh: a PT-loop remesh in the first step after a restart reads it (R3,
-    // compute_metric_field) before surface_processes refreshes it. Per node: a restart re-sorts
-    // surfinfo.top_nodes by x.
+    // The last surface-process dh: a PT-loop remesh after a restart uses it before the next
+    // update. Store by mesh node so the restart can rebuild surfinfo.top_nodes.
     {
         double_vec dh_n(var.nnode, 0.0);
         for (int i = 0; i < var.surfinfo.ntop; ++i)

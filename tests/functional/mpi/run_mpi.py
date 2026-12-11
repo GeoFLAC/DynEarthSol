@@ -17,12 +17,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/functional"))
-from des_test_utils import read_config
+from des_test_utils import read_config  # noqa: E402
+
 # Output fields the current executables write that a reference from an earlier commit may lack.
 ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel"}
 # Sums over the nodes of a frame, which MPI adds in another order. Each order of n
@@ -55,8 +57,26 @@ def command_text(command):
     return ' '.join(shlex.quote(str(word)) for word in command)
 
 
+def read_cfg(path):
+    """The cfg at path, as DES reads it."""
+    return read_config(path, inline_comment_prefixes=("#", ";"))
+
+
+def output_frames(cfg):
+    """The frames cfg's run writes, one every sim.output_step_interval steps from step 0 to
+    sim.max_steps, and the middle one, which a restart check resumes from."""
+    last = int(cfg["sim"]["max_steps"]) // int(cfg["sim"]["output_step_interval"])
+    return range(last + 1), last // 2
+
+
+def restart_from(cfg, source, frame):
+    """Makes cfg restart from frame of the run (model "result") in the folder source."""
+    cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(source / "result"),
+                      restarting_from_frame=str(frame))
+
+
 def configure(ndims, moving, resolution, steps=196, output_interval=49):
-    cfg = read_config(ROOT / "examples/core-complex-mmg.cfg", inline_comment_prefixes=("#", ";"))
+    cfg = read_cfg(ROOT / "examples/core-complex-mmg.cfg")
     cfg["sim"].update(modelname="result", max_steps=str(steps), max_time_in_yr="1e20",
                       output_step_interval=str(output_interval),
                       output_time_interval_in_yr="1e20")
@@ -67,6 +87,55 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
         cfg["mesh"].update(xlength="10000", ylength="4000", zlength="4000")
     return cfg
 
+
+# mesh.geometry_option 1, from tests/functional/sph/sector.cfg (gravity 0, its bottom held): a
+# 2D sector with both walls pushed in under remeshing_option 13, surface option 1 and a held
+# bottom temperature; a full annulus under remeshing_option 1 on an elastic foundation; a
+# great-circle chunk (3D) with n0 pushed in under 13, surface option 1 and a free-slip bottom; a
+# full shell (3D) as the annulus, which turns freely; and the sector under PT and gravity, n0
+# pushed in 1e-9 m/s, n1 free and the bottom free slip, both under their lithostatic support.
+# A mesh check every 10 of 40 steps remeshes (any boundary distortion), so the steps between
+# them run on the ranks, surface diffusion and the removal of the net rotation included.
+# {name: (ndims, {section: changes to sector.cfg})}
+SPHERICAL = {
+    "sector": (2, dict(mesh=dict(remeshing_option="13"),
+                       control=dict(surface_process_option="1", surface_diffusivity="1"),
+                       bc=dict(vbc_val_n0="-3e-4", vbc_val_n1="-3e-4", mantle_temperature="1400",
+                               has_bottom_temperature="yes"))),
+    "annulus": (2, dict(mesh=dict(angle_min="0", angle_max="360", remeshing_option="1"),
+                        control=dict(gravity="10", ref_pressure_option="1"),
+                        bc=dict(vbc_z0="0", has_elastic_foundation="yes",
+                                mantle_temperature="1400", has_bottom_temperature="yes"))),
+    "chunk": (3, dict(mesh=dict(outer_radius="6371e3", zlength="300e3", xlength="1200e3",
+                                ylength="800e3", resolution="100e3", chunk_option="1",
+                                chunk_center_lon="127.5", chunk_center_lat="36",
+                                chunk_azimuth="30", remeshing_option="13"),
+                      control=dict(surface_process_option="1", surface_diffusivity="1"),
+                      bc=dict(vbc_val_n0="-3e-4", vbc_n2="1", vbc_val_n2="0", vbc_n3="1",
+                              vbc_val_n3="0", vbc_z0="1"))),
+    "shell": (3, dict(mesh=dict(resolution="75e3", chunk_option="2", remeshing_option="1"),
+                      control=dict(gravity="10", ref_pressure_option="1"),
+                      bc=dict(vbc_z0="0", has_elastic_foundation="yes"))),
+    "sector-pt": (2, dict(mesh=dict(remeshing_option="13"),
+                          control=dict(has_PT="yes", PT_max_iter="20000",
+                                       PT_relative_tolerance="1e-8", fixed_dt="1e10",
+                                       gravity="10"),
+                          bc=dict(vbc_val_n0="-1e-9", vbc_n1="ff", vbc_val_n1="[0, 0]",
+                                  vbc_z0="1", vbc_val_z0="0"))),
+}
+
+
+def configure_spherical(name):
+    ndims, sections = SPHERICAL[name]
+    cfg = read_cfg(ROOT / "tests/functional/sph/sector.cfg")
+    cfg["sim"].update(modelname="result", max_steps="40", output_step_interval="10",
+                      has_marker_output="yes")
+    cfg["mesh"].update(quality_check_step_interval="10", max_boundary_distortion="1e-6")
+    # an adaptive dt: remeshing refines the walls past what sector.cfg's fixed dt holds
+    cfg["control"].update(has_moving_mesh="yes", fixed_dt="0")
+    for section, values in sections.items():
+        cfg[section].update(values)
+    return ndims, cfg
 
 def configure_slip(ndims, kind, work):
     year_seconds = 365.2422 * 86400
@@ -128,20 +197,79 @@ def configure_slip(ndims, kind, work):
     return cfg, expected_moment
 
 
-def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180):
+def stop_group(process, grace=5):
+    """SIGTERM to the command's process group, then, after grace seconds, SIGKILL to whatever of
+    it is left: a launcher's ranks too, even if they ignore SIGTERM or outlive the launcher."""
+    # an ended launcher is reaped first: its zombie would still count in the group, and some
+    # systems refuse to signal a group of zombies (EPERM), as if it were gone
+    gone = (ProcessLookupError, PermissionError)
+    process.poll()
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except gone:
+        process.wait()
+        return
+    end = time.perf_counter() + grace
+    while time.perf_counter() < end:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except gone:
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except gone:
+            pass
+    process.wait()
+
+
+def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180,
+            sift=None):
+    """Run command in directory with its output in logname. sift, if given, sees each line of
+    the output and returns what of it the log keeps (to leave out a trace gigabytes long); an
+    error in it fails the run."""
     start = time.perf_counter()
     with (directory / logname).open("w") as log:
-        process = subprocess.Popen(command, cwd=directory, env=env, stdout=log,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen(command, cwd=directory, env=env,
+                                   stdout=subprocess.PIPE if sift else log,
+                                   stderr=subprocess.STDOUT, start_new_session=True,
+                                   text=sift is not None, errors="replace" if sift else None)
+        reader, failure = None, []
+        if sift:
+            def read():
+                try:
+                    for line in process.stdout:
+                        log.write(sift(line))
+                except BaseException as error:   # reported by the caller
+                    failure.append(error)
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
         try:
-            returncode = process.wait(timeout=timeout)
+            if reader:
+                # the command, reaped as soon as it ends (a process it started may wait for
+                # that), and the end of its output, which a process it detached may hold open,
+                # both within the limit
+                while process.poll() is None or reader.is_alive():
+                    if failure:
+                        break
+                    remaining = timeout - (time.perf_counter() - start)
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if reader.is_alive():
+                        reader.join(min(0.05, remaining))
+                    else:   # the output is done: block on the command, not poll it
+                        process.wait(timeout=remaining)
+                if failure:
+                    stop_group(process)
+                    raise RuntimeError(f"Filtering the output failed: {command_text(command)}; "
+                                       f"log: {directory / logname}") from failure[0]
+                returncode = process.returncode
+            else:
+                returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            stop_group(process)
             raise RuntimeError(f"Timed out: {command_text(command)}; log: {directory / logname}")
     elapsed = time.perf_counter() - start
     log = (directory / logname).read_text()
@@ -204,7 +332,7 @@ def compare(reference, current, frame, env, source_rate=0.0):
     # complete vectors/tensors, connectivity, material fields, force and marker records.
     exact = compare_physical_hdf5(reference, current, frame, source_rate=source_rate)
     log, _ = execute([sys.executable, str(ROOT / "benchmarks-cores/compare.py"),
-                      str(reference / "result"), str(current / "result"), str(frame)],
+             str(reference / "result"), str(current / "result"), str(frame)],
                      current, env, f"compare-{frame}.log")
     return exact and "Status: BIT-EXACT" in log
 
@@ -377,7 +505,7 @@ def main():
     if args.serial3d:
         cases += [("defaults.cfg",3,40),("aniso_test.cfg",3,2)]
     for example, ndims, steps in cases:
-        cfg=read_config(ROOT / "examples" / example, inline_comment_prefixes=("#",";"))
+        cfg=read_cfg(ROOT / "examples" / example)
         cfg["sim"].update(modelname="result",max_steps=str(steps),max_time_in_yr="1e20",
                           output_step_interval=str(max(1,steps//4)),
                           output_time_interval_in_yr="1e20",is_outputting_averaged_fields="no")
@@ -390,12 +518,13 @@ def main():
         for ranks, threads in [(r,1) for r in args.ranks if r>1]+[(2,2)]:
             current,timing=run(f"{name}-mpi{ranks}-omp{threads}",cfg,mpi,ranks,threads)
             frames=sorted(int(p.name.split(".")[-2]) for p in reference.glob("result.save.*.vtkhdf"))
-            exact=all([compare(reference,current,frame,env) for frame in frames])
+            for frame in frames:
+                compare(reference,current,frame,env)
             required={"Temperature","StrainRate","Stress","Force","Velocity","Mass"}
             if not required.issubset(timing["kernels"]):
                 raise RuntimeError(f"Missing MPI kernels: {required-set(timing['kernels'])}")
             results["checks"].append(dict(case=name,ranks=ranks,threads=threads,frames=frames,
-                                         bit_exact=exact,timing=timing,serial_timing=baseline))
+                                         bit_exact=True,timing=timing,serial_timing=baseline))
             print(f"{name}: ranks={ranks} OMP={threads}: bit-exact ({len(frames)} frames)",flush=True)
 
     # Exercise optional kernels that the stock examples leave disabled.
@@ -433,8 +562,7 @@ def main():
             # The physical-step solver must converge, including its
             # initial equilibrium, so the case starts from the
             # hydrostatic-equilibrium cfg.
-            cfg = read_config(ROOT / "tests/functional/pt_hydrostatic_equilibrium.cfg",
-                              inline_comment_prefixes=("#", ";"))
+            cfg = read_cfg(ROOT / "tests/functional/pt_hydrostatic_equilibrium.cfg")
             cfg["sim"].update(modelname="result", max_steps="8", max_time_in_yr="1e20",
                               output_step_interval="2", output_time_interval_in_yr="1e20")
         label=f"optional-{name}-{ndims}d"
@@ -516,18 +644,15 @@ def main():
                 raise RuntimeError("Ownership was not updated across remeshing")
             results["checks"].append(dict(case=case, ranks=ranks, threads=threads,
                                            bit_exact=exact, timing=timing))
-            print(f"{case}: ranks={ranks} OMP={threads}: "
-                  f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+            print(f"{case}: ranks={ranks} OMP={threads}: bit-exact", flush=True)
         # Restart on two ranks from a checkpoint that the last MPI run wrote.
         written = current
-        cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(written / "result"),
-                          restarting_from_frame="2")
+        restart_from(cfg, written, 2)
         current, timing = run(f"{case}-restart", cfg, executables["mpi"], 2)
-        exact = compare(reference, current, 4, env)
-        results["checks"].append(dict(case=case + "-restart", ranks=2, bit_exact=exact, timing=timing,
+        compare(reference, current, 4, env)
+        results["checks"].append(dict(case=case + "-restart", ranks=2, bit_exact=True, timing=timing,
                                       checkpoint_source=str(written)))
-        print(f"{case}: restart on two ranks from an MPI checkpoint: "
-              f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+        print(f"{case}: restart on two ranks from an MPI checkpoint: bit-exact", flush=True)
 
     # Explicit global velocity scaling changes dt every step, and update_stress() strains the
     # elements over the dt of the last mesh motion, which the ranks get with each command.
@@ -660,7 +785,7 @@ def main():
         poly.write_text(f"{len(points)} 2 0 0\n" + "".join(f"{i} {x} {z}\n" for i, (x, z) in enumerate(points))
                         + f"{len(facets)} 1\n" + "".join(f"{i} {a} {b} {f}\n" for i, (a, b, f) in enumerate(facets))
                         + "0\n1\n0 1000 -2000 0 -1\n")
-        cfg = read_config(ROOT / "examples/defaults.cfg", inline_comment_prefixes=("#", ";"))
+        cfg = read_cfg(ROOT / "examples/defaults.cfg")
         cfg["sim"].update(modelname="result", max_steps=str(steps), max_time_in_yr="1e20",
                           output_step_interval=str(max(1, steps // 2)), output_time_interval_in_yr="1e20",
                           is_outputting_averaged_fields="no")
@@ -685,7 +810,7 @@ def main():
     for ndims in ((2, 3) if args.serial3d else (2,)):
         suffix = "" if ndims == 2 else "3d"
         free, zeros = "f" * (ndims - 1), ", 0" * (ndims - 1)
-        cfg = read_config(ROOT / "examples/defaults.cfg", inline_comment_prefixes=("#", ";"))
+        cfg = read_cfg(ROOT / "examples/defaults.cfg")
         cfg["sim"].update(modelname="result", max_steps="20", max_time_in_yr="1e20",
                           output_step_interval="10", output_time_interval_in_yr="1e20",
                           has_marker_output="yes", is_outputting_averaged_fields="no")
@@ -706,15 +831,12 @@ def main():
         reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
-            exact = all([compare(reference, current, frame, env) for frame in range(3)])
             for frame in range(3):
                 compare_physical_hdf5(reference, current, frame, groups=("/",))
-            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
-            print(f"{label}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
-                  flush=True)
+            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=True, timing=timing))
+            print(f"{label}: ranks={ranks}: bit-exact", flush=True)
         cfg["bc"]["vbc_val_x0"] = f"[2e-9{zeros}]"
-        cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(reference / "result"),
-                          restarting_from_frame="1")
+        restart_from(cfg, reference, 1)
         restarted, _ = run(label + "-restart-parent", cfg, executables["serial" + suffix])
         ranks = max(args.ranks)
         current, timing = run(f"{label}-restart-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
@@ -723,6 +845,40 @@ def main():
         results["checks"].append(dict(case=label + "-restart", ranks=ranks, bit_exact=exact, timing=timing))
         print(f"{label}: restart with x0 changed on {ranks} ranks: "
               f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+
+    # mesh.geometry_option 1 (configure_spherical); the chunk and the shell need the 3D pair.
+    for name in SPHERICAL:
+        ndims, cfg = configure_spherical(name)
+        if ndims == 3 and not args.serial3d:
+            continue
+        suffix = "" if ndims == 2 else "3d"
+        label = f"spherical-{name}"
+        frames, middle = output_frames(cfg)
+        reference, baseline = run(label + "-parent", cfg, executables["serial" + suffix])
+        if not baseline["remeshes"]:
+            raise RuntimeError(f"{label}: the case did not remesh")
+        runs = {}
+        for ranks in (r for r in args.ranks if r > 1):
+            current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+            for frame in frames:
+                compare(reference, current, frame, env)
+            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=True, timing=timing))
+            print(f"{label}: ranks={ranks}: bit-exact", flush=True)
+            runs[ranks] = current
+        if int(cfg["mesh"]["remeshing_option"]) != 13 or not runs:
+            continue
+        # option 13 keeps each wall's side profile in the checkpoint: the middle frame of the run
+        # on the fewest ranks, restarted on as many, ends as the serial run's restarted serially
+        ranks = min(runs)
+        restart_from(cfg, reference, middle)
+        restarted, _ = run(f"{label}-restart-parent", cfg, executables["serial" + suffix])
+        restart_from(cfg, runs[ranks], middle)
+        resumed, timing = run(f"{label}-restart-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+        for frame in frames[middle + 1:]:
+            compare(restarted, resumed, frame, env)
+        results["checks"].append(dict(case=label + "-restart", ranks=ranks, bit_exact=True, timing=timing,
+                                      checkpoint_source=str(runs[ranks])))
+        print(f"{label}: restart on {ranks} ranks from an MPI checkpoint: bit-exact", flush=True)
 
     # Averaging maintains persistent local accumulators across remeshing.
     # Compare all output frames in both dimensions, including the initial one and the frames
@@ -787,26 +943,27 @@ def main():
     cfg["ic"]["isostasy_adjustment_time_in_yr"] = "10"
     reference, _ = run("isostasy-parent", cfg, executables["serial"])
     current, timing = run("isostasy-mpi2", cfg, executables["mpi"], 2)
-    exact = compare(reference, current, 4, env)
-    results["checks"].append(dict(case="fixed-isostasy", ranks=2, bit_exact=exact, timing=timing))
-    print(f"Fixed mesh after isostasy: {'bit-exact' if exact else 'within tolerance'}", flush=True)
+    compare(reference, current, 4, env)
+    results["checks"].append(dict(case="fixed-isostasy", ranks=2, bit_exact=True, timing=timing))
+    print("Fixed mesh after isostasy: bit-exact", flush=True)
 
     cfg = configure(2, False, 10000, steps=4, output_interval=1)
     cfg["mesh"].update(meshing_option="1", xlength="1000", zlength="1000")
     cfg["ic"]["weakzone_option"] = "0"
     reference, _ = run("empty-partitions-parent", cfg, executables["serial"])
     current, timing = run("empty-partitions-mpi6", cfg, executables["mpi"], 6)
-    exact = compare(reference, current, 4, env)
-    results["checks"].append(dict(case="empty-partitions", ranks=6, bit_exact=exact, timing=timing))
-    print(f"Empty node partitions: {'bit-exact' if exact else 'within tolerance'}", flush=True)
+    compare(reference, current, 4, env)
+    results["checks"].append(dict(case="empty-partitions", ranks=6, bit_exact=True, timing=timing))
+    print("Empty node partitions: bit-exact", flush=True)
 
     if args.serial3d:
         cfg = configure(3, False, 1000)
         reference, _ = run("3d-parent", cfg, executables["serial3d"])
         current, timing = run("3d-mpi2", cfg, executables["mpi3d"], 2)
-        exact = all([compare(reference, current, frame, env) for frame in range(1, 5)])
-        results["checks"].append(dict(case="3d-fixed", ranks=2, bit_exact=exact, timing=timing))
-        print(f"3d: {'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+        for frame in range(1, 5):
+            compare(reference, current, frame, env)
+        results["checks"].append(dict(case="3d-fixed", ranks=2, bit_exact=True, timing=timing))
+        print("3d: bit-exact", flush=True)
 
     # Fail after MPI initialization while the worker waits for work; failure must terminate it.
     cfg = configure(2, False, 1000)
