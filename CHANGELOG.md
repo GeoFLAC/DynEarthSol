@@ -76,6 +76,24 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A rigid frictionless top platen (`bc.vbc_z1=8`) and normal surface stress
   on arbitrary facets (`bc.stress_bc_*=4`) support Mandel and Cryer
   consolidation benchmarks.
+- Groundwater heat advection uses the Darcy flux and a mixed fluid and solid
+  heat capacity. Darcy heat advection subcycles the thermal update. Conduction
+  uses one update per physical step, with substeps for coupled thermal runs
+  whose prescribed timestep exceeds the explicit conduction bound. In
+  `[heat_source]`, a positive `num_points` enables the `point_*` inputs.
+  Coordinates are in metres. Positive rates or amounts supply heat and
+  negative values remove it.
+- Thermal pressurization couples pore fluid and solid expansion to the
+  pressure update. Enable Boussinesq Darcy buoyancy with
+  `control.has_fluid_thermal_buoyancy` (default off). The timestep controls
+  checkpoint schema records the thermal advection and buoyancy flags.
+  Version 1 checkpoints load with both flags disabled in the saved controls.
+- `control.has_shear_heating` accumulates accepted viscous, plastic and
+  frictional work for the next thermal solve. Viscous heat uses the same
+  interval as the constitutive update. Plastic pressure work uses the Biot
+  coefficient. Checkpoints and remeshing carry
+  pending heat with the mechanical state. Eh Tan co-authored the shear-heating
+  design ([#88](https://github.com/GeoFLAC/DynEarthSol/pull/88)).
 - The `[fluid_source]` section configures wells and point sources. Positive
   rates inject and negative rates extract. Point sources support signed
   rates or total amounts and exact partial-step schedules. Contributions at

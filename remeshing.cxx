@@ -5018,6 +5018,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
 
+    validate_temperature_bcs(param, var, var.temperature);
+
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
 
@@ -5063,16 +5065,17 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (param.mesh.remeshing_option==1 ||
             param.mesh.remeshing_option==13) {
             /* Reset coord0 of the bottom nodes */
+            const bool reset_bottom_temperature = !param.bc.custom_temperature_boundary &&
+                param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, var, nbot)
+            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                // Reset the bottom nodes to the bottom's initial maximum (initial_temperature)
-                (*var.temperature)[n] = var.bottom_temperature;
+                if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
             }
         }
 

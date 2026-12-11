@@ -49,7 +49,7 @@ bool compute_point_shape_weights(const Variables &var, int e,
 }
 
 double injection_rate_for_step(const Injection& injection, double origin,
-                               double step_start, double step_end, int point_id)
+                               double step_start, double step_end, int point_id, bool peak_rate)
 {
     const double source_start = injection.start_time[point_id];
     const double source_end = injection.end_time[point_id];
@@ -57,7 +57,8 @@ double injection_rate_for_step(const Injection& injection, double origin,
         std::min(step_end, source_end - origin) - std::max(step_start, source_start - origin);
     if (!(overlap > 0.0)) return 0.0;
 
-    return injection.rate[point_id] * (overlap / (step_end - step_start));
+    const double rate = injection.rate[point_id];
+    return peak_rate ? rate : rate * (overlap / (step_end - step_start));
 }
 
 bool source_totals_match(long double actual, long double expected,
@@ -111,7 +112,7 @@ void owner_positions(const Variables &var, const PointSourceOwners &owners, doub
 } // namespace
 
 void place_point_sources(const Injection &injection, const Variables &var,
-                         PointSourceOwners &owners, const double_vec *positions)
+                         PointSourceOwners &owners, const double_vec *positions, bool porous_only)
 {
     owners.element.clear();
     owners.weight.clear();
@@ -127,7 +128,7 @@ void place_point_sources(const Injection &injection, const Variables &var,
                 point_source_error(EXIT_RUNTIME_NAN, p, q, var, "has a non-finite coordinate");
         }
         for (int e = 0; e < var.nelem; ++e) {
-            if (var.mat && !hydraulic_element(*var.mat, e)) continue;
+            if (porous_only && var.mat && !hydraulic_element(*var.mat, e)) continue;
             double weights[NODES_PER_ELEM];
             if (!compute_point_shape_weights(var, e, q, weights)) continue;
             // Shared faces can have several candidates. Element order is
@@ -138,7 +139,8 @@ void place_point_sources(const Injection &injection, const Variables &var,
         }
         if (owners.element[p] < 0)
             point_source_error(EXIT_RUNTIME_LOOKUP, p, q, var,
-                               "could not be mapped into a porous element of the current mesh");
+                               porous_only ? "could not be mapped into a porous element of the current mesh"
+                                           : "could not be mapped into the current mesh");
     }
 }
 
@@ -147,6 +149,7 @@ SourcePositions source_positions(const Variables &var)
     #pragma acc wait
     SourcePositions at;
     owner_positions(var, var.fluid_points, at.fluid);
+    owner_positions(var, var.heat_points, at.heat);
     well_screen_positions(var, at.wells);
     return at;
 }
@@ -158,6 +161,10 @@ SourcePositions configured_source_positions(const Param &param)
     at.fluid.resize(std::size_t(injection.num_points)*NDIMS);
     for (int p = 0; p < injection.num_points; ++p)
         point_position(injection, p, &at.fluid[p*NDIMS]);
+    const Injection &heat = param.heat_injection;
+    at.heat.resize(std::size_t(heat.num_points)*NDIMS);
+    for (int p = 0; p < heat.num_points; ++p)
+        point_position(heat, p, &at.heat[p*NDIMS]);
     const BC &bc = param.bc;
     at.wells.reserve(std::size_t(bc.num_wells)*(NDIMS+1));
     for (int w = 0; w < bc.num_wells; ++w) {
@@ -175,6 +182,7 @@ void place_sources(const Param &param, Variables &var, const SourcePositions *at
 {
     #pragma acc wait
     place_point_sources(param.injection, var, var.fluid_points, at ? &at->fluid : nullptr);
+    place_point_sources(param.heat_injection, var, var.heat_points, at ? &at->heat : nullptr, false);
     place_well_screens(param, var, at ? &at->wells : nullptr);
     assemble_well_source(param, var);
 }
@@ -186,21 +194,23 @@ void PointSourceBalance::check() const
             "Point-source nodal total does not equal the requested active rate.");
 }
 
-void assemble_point_sources(const Injection &injection, const PointSourceOwners &owners,
-                            const Variables &var, double origin, double start, double stop,
-                            double_vec &source,
-                            PointSourceBalance *balance)
+static void add_requested_rate(PointSourceBalance &balance, double rate)
 {
-    // The previous substep can still be reading this derived source array.
-    // Finish device work before any host rewrite or current-mesh lookup.
-    #pragma acc wait
-    std::fill(source.begin(),source.end(),0.0);
-    if (!injection.enabled) {
-        if (balance) *balance = {};
-        return;
-    }
-    if (source.size() != static_cast<std::size_t>(var.nnode))
-        die(EXIT_INTERNAL_ASSERT,"Point-source vector size does not match the current mesh node count.");
+    balance.requested += rate;
+    balance.magnitude += std::abs(rate);
+    if (rate != 0) balance.contributions += NODES_PER_ELEM;
+}
+
+// Visit each current-mesh contribution once. The rate has volume/time units
+// for fluid sources and energy/time units for heat sources.
+using PointSourceSink = void (*)(int point, int node, double rate, void *context);
+static void deposit_point_sources(const Injection &injection, const PointSourceOwners &owners,
+                                  const Variables &var, double origin, double start, double stop,
+                                  PointSourceSink sink, void *context,
+                                  const double_vec *scale, bool peak_rate,
+                                  PointSourceBalance *totals = nullptr, const double_vec *point_weight = nullptr)
+{
+    if (!injection.enabled) return;
     if (!std::isfinite(origin) || !std::isfinite(stop - start) || !(stop > start)) {
         die(EXIT_RUNTIME_NAN,
             "Point-source integration interval must be finite and positive.");
@@ -208,14 +218,15 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
     if (owners.element.size() != std::size_t(injection.num_points))
         die(EXIT_INTERNAL_ASSERT, "Point sources were not placed in the mesh.");
 
-    PointSourceBalance totals;
-    // Each rank integrates the requested rate, even when it does not hold the source element.
     for (int p = 0; p < injection.num_points; ++p) {
-        const double source_rate = injection_rate_for_step(injection, origin, start, stop, p);
-        totals.requested += source_rate;
-        totals.magnitude += std::abs(source_rate);
+        const double source_rate = (scale ? (*scale)[p] : 1.0) *
+            injection_rate_for_step(injection, origin, start, stop, p, peak_rate);
+        // Every rank accounts for the requested rate before filtering ownership.
+        if (totals) {
+            add_requested_rate(totals[0], source_rate);
+            if (point_weight) add_requested_rate(totals[1], source_rate * (*point_weight)[p]);
+        }
         if (source_rate == 0) continue;
-        totals.contributions += NODES_PER_ELEM;
 
         // The owner is an element of the whole mesh; a compute rank holds it
         // as an owned or ghost element, or not at all.
@@ -232,9 +243,7 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
         long double distributed_rate = 0.0L;
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const double contribution = source_rate * mapped_weights[i];
-            source[conn[i]] += contribution;
-            if (!std::isfinite(source[conn[i]]))
-                die(EXIT_RUNTIME_NAN,"Point source overflowed a nodal source value.");
+            sink(p,conn[i],contribution,context);
             distributed_rate += static_cast<long double>(contribution);
         }
 
@@ -247,17 +256,64 @@ void assemble_point_sources(const Injection &injection, const PointSourceOwners 
                                "did not conserve its requested nodal source total");
         }
     }
+}
 
-    // Owned nodes only: each node is counted once over the ranks.
-    for (int n = 0; n < mpi_node_end(var); ++n)
-        totals.assembled += static_cast<long double>(source[n]);
-    if (balance) {
-        *balance = totals;
+namespace {
+struct PointSourceAssembly {
+    double_vec &source;
+    double_vec *weighted;
+    const double_vec *point_weight;
+};
+
+void add_point_source(int point, int node, double rate, void *context)
+{
+    auto &assembly = *static_cast<PointSourceAssembly *>(context);
+    assembly.source[node] += rate;
+    if (!std::isfinite(assembly.source[node]))
+        die(EXIT_RUNTIME_NAN,"Point source overflowed a nodal source value.");
+    if (assembly.weighted) {
+        auto &value = (*assembly.weighted)[node];
+        value += rate * (*assembly.point_weight)[point];
+        if (!std::isfinite(value))
+            die(EXIT_RUNTIME_NAN,"Point source overflowed a weighted nodal source value.");
+    }
+}
+} // namespace
+
+void assemble_point_sources(const Injection &injection, const PointSourceOwners &owners,
+                            const Variables &var, double origin, double start, double stop, double_vec &source,
+                            PointSourceBalance *balance, const double_vec *scale, bool peak_rate,
+                            double_vec *weighted, const double_vec *point_weight)
+{
+    #pragma acc wait
+    if ((weighted == nullptr) != (point_weight == nullptr) || weighted == &source ||
+        (weighted && (weighted->size() != source.size() ||
+                      point_weight->size() != static_cast<std::size_t>(injection.num_points))))
+        die(EXIT_INTERNAL_ASSERT,"Weighted point source requires distinct matching output and point-weight arrays.");
+    std::fill(source.begin(),source.end(),0.0);
+    if (weighted) std::fill(weighted->begin(),weighted->end(),0.0);
+    if (!injection.enabled) {
+        if (balance) *balance = {};
         return;
     }
+    if (source.size() != static_cast<std::size_t>(var.nnode))
+        die(EXIT_INTERNAL_ASSERT,"Point-source vector size does not match the current mesh node count.");
+    PointSourceAssembly assembly{source,weighted,point_weight};
+    PointSourceBalance totals[2];
+    deposit_point_sources(injection,owners,var,origin,start,stop,add_point_source,&assembly,
+                          scale,peak_rate,totals,point_weight);
+    for (int n = 0; n < mpi_node_end(var); ++n) {
+        totals[0].assembled += source[n];
+        if (weighted) totals[1].assembled += (*weighted)[n];
+    }
+    if (balance) *balance = totals[0];
+    const int first = balance ? 1 : 0, count = weighted ? 2 : 1;
 #ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel())
-        totals.assembled = var.mpi->sum(static_cast<double>(totals.assembled));
+    if (first < count && var.mpi && var.mpi->in_kernel()) {
+        double sums[] = {static_cast<double>(totals[0].assembled), static_cast<double>(totals[1].assembled)};
+        var.mpi->sum(sums+first, count-first);
+        for (int field = first; field < count; ++field) totals[field].assembled = sums[field];
+    }
 #endif
-    totals.check();
+    for (int field = first; field < count; ++field) totals[field].check();
 }

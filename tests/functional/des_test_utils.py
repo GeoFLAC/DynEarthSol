@@ -69,7 +69,7 @@ def checkpoint_arrays(path, names):
     return data
 
 
-def edit_checkpoint(path, replace=None, rename=None):
+def edit_checkpoint(path, replace=None, rename=None, *, drop=()):
     """Edit a save or checkpoint in place: set the datasets in replace
     (name -> value, or a function of the current array) and move those in rename (name -> new
     name). A virtual dataset is written through to the part of its source it maps, such as the
@@ -89,6 +89,8 @@ def edit_checkpoint(path, replace=None, rename=None):
             dataset[...] = value
         for name, new in (rename or {}).items():
             stream.move(name, new)
+        for name in drop:
+            del stream[name]
 
 
 def record_name(key):

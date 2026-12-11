@@ -109,6 +109,23 @@ term, unchanged; the corrected content grows with pressure at the rate
 added and prescribed-pressure contributions. Pressure correction preserves the
 Bishop effective stress.
 
+For thermal coupling, `check_mctigue.py`, `check_heat_transport.py`,
+`check_injection_temperature.py` and `check_elder.py` check the finest run
+against their analytical or grid references. The Ogata–Banks driver also
+checks boundedness and, with `--restart`, exact restart.
+`check_injection_energy.py` checks integrated heat for both the pulse and
+doublet inputs. The doublet reports the first-step heat deficit separately
+because advection uses the Darcy flux at the start of each physical step.
+Use `[heat_source]` for direct heat addition or removal.
+`check_point_sources.py` checks the signed `point_rate` and
+`point_total_amount` budgets, material-following locations and restart.
+`check_heat_restart.py` accepts a
+version 1 executable via `--legacy-executable` to check ordinary wet
+conduction and resume a nonzero-step checkpoint. Enable Boussinesq buoyancy
+with `control.has_fluid_thermal_buoyancy`. The default conduction path uses
+one update per physical step. Coupled thermal runs split a prescribed step
+if it exceeds the explicit conduction bound.
+
 The [multi-well Theis benchmark](https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/groundwater-flow/theis-wells)
 records the small-strain superposition limits, acceptance budgets and
 measured results. In `fluid balance`, the third entry is net extraction

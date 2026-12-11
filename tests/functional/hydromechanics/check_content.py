@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Integrate saturated constant-property content independently of its residual.
 
-Save every accepted step of a fixed mesh with uniform properties and no wells.
+Save every accepted step of a fixed mesh
+with uniform properties, no thermal pressurization and no wells.
 The initial pending PT increment comes from the run or its source checkpoint.
 --measure reports the content defect without asserting a bound.
 """
@@ -28,6 +29,7 @@ def analyze(config, until=None):
     assert cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     assert not cfg.getboolean('control', 'has_moving_mesh', fallback=True)
 
+    assert not cfg.getboolean('control', 'has_thermal_pressurization', fallback=False)
     assert not any(json.loads(cfg.get('mat', 'pore_saturation_option', fallback='[0]')))
 
     def uniform(values, name):

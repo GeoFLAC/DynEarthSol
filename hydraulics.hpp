@@ -3,6 +3,7 @@
 
 #include "parameters.hpp"
 #include "matprops.hpp"
+#include "fields.hpp"
 
 // phi*fluid + (alpha - phi)*solid: a fluid and a grain property weighted by
 // the pore fraction and the rest of the Biot coefficient.
@@ -52,10 +53,61 @@ inline double hydraulic_fluid_storage(const MatProps &mat, int e)
     return mat.phi0(e) * mat.beta_fluid(e);
 }
 
+// Temperature baseline belongs to the physical step, not to constitutive trials.
+#pragma acc routine seq
+inline double hydraulic_temperature_change(const Variables &var, int e)
+{
+    if (!var.old_temperature) return 0;
+    double change = 0;
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = (*var.connectivity)[e][i];
+        change += ((*var.temperature)[n]-(*var.old_temperature)[n])/NODES_PER_ELEM;
+    }
+    return change;
+}
+
+// Temperature changes the fluid weight when heat is transported.
+#pragma acc routine seq
+inline bool hydraulic_buoyancy(const Param &param)
+{
+    return param.control.has_fluid_thermal_buoyancy;
+}
+
+struct HydraulicHead {
+    double weight, buoy, slope, departure;
+    bool buoyant;
+};
+
+// The prescribed conduction profile is a potential. The departure from that
+// profile supplies the remaining Boussinesq drive.
+#pragma acc routine seq
+inline HydraulicHead hydraulic_head(const Param &param, const Variables &var, int e)
+{
+    HydraulicHead head{};
+    head.weight = var.mat->rho_fluid_reference(e) * param.control.gravity;
+    if (!hydraulic_buoyancy(param) || head.weight == 0) return head;
+    const double alpha = var.mat->alpha_fluid(e);
+    if (alpha == 0) return head;
+    head.buoyant = true;
+    head.buoy = alpha * head.weight;
+    if (param.bc.tbc[iboundz0] == 1 && param.bc.tbc[iboundz1] == 1)
+        head.slope = (thermal_boundary_value(param, iboundz0) - thermal_boundary_value(param, iboundz1)) /
+                     param.mesh.zlength;
+    double excess = 0;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = (*var.connectivity)[e][j];
+        const double z = (*var.coord)[n][NDIMS-1];
+        excess += (*var.temperature)[n] - (param.bc.surface_temperature - head.slope*z);
+    }
+    head.departure = head.buoy * excess / NODES_PER_ELEM;
+    return head;
+}
+
 // The P1 shape gradients sum to zero, so only potential differences drive flow.
 #pragma acc routine seq
 inline void hydraulic_drive(const Variables &var, const double_vec &pressure, int e,
-                            const double grad[NDIMS][NODES_PER_ELEM], double weight, double drive[NDIMS])
+                            const double grad[NDIMS][NODES_PER_ELEM], const HydraulicHead &head,
+                            double drive[NDIMS])
 {
     const ConstConnAccessor conn = (*var.connectivity)[e];
     const double p0 = pressure[conn[0]];
@@ -63,9 +115,12 @@ inline void hydraulic_drive(const Variables &var, const double_vec &pressure, in
     for (int d = 0; d < NDIMS; ++d) drive[d] = 0;
     for (int j = 1; j < NODES_PER_ELEM; ++j) {
         const int n = conn[j];
-        const double difference = (pressure[n] - p0) + weight*((*var.coord)[n][NDIMS-1] - z0);
+        const double z = (*var.coord)[n][NDIMS-1];
+        double difference = (pressure[n] - p0) + head.weight*(z - z0);
+        if (head.buoyant) difference += 0.5*head.buoy*head.slope*(z - z0)*(z + z0);
         for (int d = 0; d < NDIMS; ++d) drive[d] += grad[d][j] * difference;
     }
+    if (head.buoyant) drive[NDIMS-1] -= head.departure;
 }
 
 // Additional fixed-stress storage, in 1/Pa.
@@ -363,6 +418,11 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var);
 // After nodal remapping, reset derived assembly data without replacing the
 // transferred pressure or pending increment.
 void reset_hydraulic_assembly(const Param &param, Variables &var);
+// Physical Darcy volume flux (m/s); relative permeability and gravity conventions
+// match pressure assembly. Reuse caller-owned gradients when supplied.
+#pragma acc routine seq
+void hydraulic_element_flux(const Param &param, const Variables &var, int e, double *q,
+                            const double (*gradient)[NODES_PER_ELEM] = nullptr);
 // Fix the well screens in the material of the whole mesh (var.well_pieces): the
 // configured vertical screens, or, after a remesh, the previous pieces from the
 // positions of their ends (2*NDIMS per piece, see well_screen_positions).
@@ -373,7 +433,7 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 // The pieces move with the mesh, so it changes only when they are placed.
 void assemble_well_source(const Param &param, const Variables &var);
 
-// Exact overlap supplies the fluid inventory for a storage-weighted correction.
+// Exact-overlap transfer of fluid inventories and pending shear energy.
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
@@ -388,6 +448,8 @@ private:
     double total = 0.0;
     double magnitude[2] = {};
     double mapped[2] = {};
+    double_vec heat_density, mapped_heat;
+    double heat_total = 0;
 };
 
 // Hydraulic state changes belong to initialization or accepted physical steps;

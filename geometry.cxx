@@ -1580,7 +1580,9 @@ double_vec dt_controls(const Param& param)
             c.characteristic_speed, static_cast<double>(c.use_global_velocity_scaling),
             static_cast<double>(c.mass_scaling_reference_speed), c.rsf_dtheta_max,
             static_cast<double>(c.has_thermal_diffusion),
-            static_cast<double>(c.has_hydraulic_diffusion)};
+            static_cast<double>(c.has_hydraulic_diffusion),
+            static_cast<double>(c.has_fluid_thermal_advection),
+            static_cast<double>(c.has_fluid_thermal_buoyancy)};
 }
 
 double compute_dt(const Param& param, Variables& var)
@@ -1619,6 +1621,7 @@ double compute_dt(const Param& param, Variables& var)
     double hydro_wave_length = std::numeric_limits<double>::max();
     double hydro_wave_floor = std::numeric_limits<double>::max();
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
+    double dt_thermal_advection = std::numeric_limits<double>::max();
     double minl = std::numeric_limits<double>::max();
     const bool uses_rsf_state_step_limit =
         (param.mat.rheol_type & MatProps::rh_rsf) &&
@@ -1638,12 +1641,12 @@ double compute_dt(const Param& param, Variables& var)
     int nan_elem_count = 0;
 
 #ifndef ACC
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -1739,6 +1742,16 @@ double compute_dt(const Param& param, Variables& var)
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
 
+        if (hydraulic && param.control.has_fluid_thermal_advection) {
+            double q[NDIMS], norm = 0;
+            hydraulic_element_flux(param, var, e, q);
+            for (int d = 0; d < NDIMS; ++d) norm += q[d]*q[d];
+            const double speed = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+                std::sqrt(norm)/var.mat->thermal_capacity(e);
+            if (speed > 0)
+                dt_thermal_advection = std::min(dt_thermal_advection, 0.5*minh/speed);
+        }
+
         if (hydraulic && hydraulic_strain_form(param)) {
             double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
             if (!drained_wave_limit) {
@@ -1779,11 +1792,11 @@ double compute_dt(const Param& param, Variables& var)
     if (var.mpi && var.mpi->in_kernel()) {
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
-                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor};
+                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection};
             var.mpi->minimum(limits, std::size(limits));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; dt_hydro_wave=limits[5];
-            hydro_wave_length=limits[6]; hydro_wave_floor=limits[7];
+            hydro_wave_length=limits[6]; hydro_wave_floor=limits[7]; dt_thermal_advection=limits[8];
         }
         double maxima[] = {global_max_vem, hydro_diffusivity};
         var.mpi->maximum(maxima, fixed_step ? 1 : 2);
@@ -1855,7 +1868,7 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_diffusion = hydro_diffusivity > 0
         ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_diffusion, dt_hydro_wave}) *
+                          dt_diffusion, dt_hydro_diffusion, dt_hydro_wave, dt_thermal_advection}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
@@ -1896,6 +1909,7 @@ void compute_mass(const Param &param, const Variables &var,
 
     const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
     if (hydraulic) var.mat->hydro_step_limit = 0;
+    var.mat->thermal_step_limit = 0;
     constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
 #ifndef ACC
@@ -1929,8 +1943,8 @@ void compute_mass(const Param &param, const Variables &var,
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
-            const double tm = param.control.has_thermal_diffusion
-                ? var.mat->rho(e) * var.mat->cp(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
+            const double tm = has_temperature_transport(param)
+                ? var.mat->thermal_capacity(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
             if (hydraulic) {
                 if (hydraulic_element(*var.mat, e)) {
                     const double storage = hydraulic_storage(param, *var.mat, e);
@@ -1990,7 +2004,7 @@ void compute_mass(const Param &param, const Variables &var,
                     ConstElemCacheAccessor tr = tmp_result[patch[i]];
                     volume_n[n] += tr[0];
                     mass[n] += tr[1];
-                    if (param.control.has_thermal_diffusion)
+                    if (has_temperature_transport(param))
                         tmass[n] += tr[2];
                     if (hydraulic) hmass[n] += tr[hydraulic_mass_slot];
                     ymass[n] += tr[3];
