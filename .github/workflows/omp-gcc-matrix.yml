@@ -25,6 +25,7 @@ on:
       - '.github/workflows/scripts/acc-syntax-check.sh'
       - '.github/workflows/ci-image.yml'
       - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -87,6 +88,10 @@ jobs:
       # In a container the workspace belongs to the runner's user, not root.
       - name: Fix git safe directory
         run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
 
       - name: make 2d openmp
         run: make -j4 ndims=2 opt=2 openmp=1

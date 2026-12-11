@@ -46,6 +46,10 @@ jobs:
     - name: Fix git safe directory
       run: git config --global --add safe.directory '*'
 
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
+
     - name: Build gospl_extensions
       run: |
         git clone https://github.com/GeoFLAC/gospl_extensions.git $HOME/opt/gospl_extensions

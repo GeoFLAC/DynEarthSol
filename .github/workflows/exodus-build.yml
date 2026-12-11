@@ -44,6 +44,10 @@ jobs:
     # In a container the workspace belongs to the runner's user, not root.
     - name: Fix git safe directory
       run: git config --global --add safe.directory '*'
+
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
     - name: make 3d
       run: make ndims=3 useexo=1 EXO_INCLUDE=/opt/seacas/include EXO_LIB_DIR=/opt/seacas/lib
 

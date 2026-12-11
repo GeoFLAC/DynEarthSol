@@ -24,6 +24,7 @@ on:
       - '.github/workflows/scripts/install-debian-deps.sh'
       - '.github/workflows/ci-image.yml'
       - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -74,6 +75,11 @@ jobs:
       - name: Fix git safe directory
         run: git config --global --add safe.directory '*'
 
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+          compiler: clang
+
       - name: clang version
         run: clang++ --version
 
@@ -99,6 +105,10 @@ jobs:
       # In a container the workspace belongs to the runner's user, not root.
       - name: Fix git safe directory
         run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
 
       - name: build MPI as C++17
         run: |

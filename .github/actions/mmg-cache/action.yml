@@ -1,0 +1,43 @@
+name: MMG build cache
+description: >-
+  Restore mmg/build, which `make` builds from the mmg submodule (about 30 s), and save it
+  at the end of the job when the key missed. Use it after actions/checkout with the
+  submodules, in a job that runs in the ci-env image; the image's path is the same in
+  every job, which the Makefile's check of the configured path needs.
+inputs:
+  image:
+    description: The image the job runs in. Its tag names the compilers and cmake.
+    required: true
+  compiler:
+    description: The compiler family that builds MMG; the Makefile takes it from CXX.
+    default: gcc
+runs:
+  using: composite
+  steps:
+    - name: MMG cache key
+      id: key
+      shell: bash
+      # The key holds what decides the build: the image, the compiler, the mmg submodule
+      # commit and the Makefile lines that set up and build MMG. Not the whole Makefile,
+      # which changes far more often.
+      run: |
+        set -euo pipefail
+        case '${{ inputs.compiler }}' in gcc|clang) ;; *)
+          echo "::error::compiler must be gcc or clang, not '${{ inputs.compiler }}'"; exit 1;; esac
+        # A restored mmg/build in an empty mmg/ stops `make` from cloning the submodule.
+        [ -f mmg/CMakeLists.txt ] || {
+          echo "::error::mmg is not checked out: use actions/checkout with submodules before mmg-cache"; exit 1; }
+        mmg=$(git rev-parse HEAD:mmg)
+        vars=$(sed -n '/^## MMG, built from the mmg submodule/,/^ifeq (\$(usegwb), 1)/p' Makefile)
+        recipe=$(sed -n '/^prepare:/,/^build:/p' Makefile)
+        grep -q 'MMG_CC = gcc' <<< "$vars" || {
+          echo "::error::the Makefile's MMG block moved: update .github/actions/mmg-cache"; exit 1; }
+        grep -q 'cmake -G' <<< "$recipe" && grep -q 'libmmg2d_a' <<< "$recipe" || {
+          echo "::error::the Makefile's prepare recipe moved: update .github/actions/mmg-cache"; exit 1; }
+        lines=$(printf '%s\n%s\n' "$vars" "$recipe" | sha256sum | cut -c1-12)
+        echo "key=mmg-${{ inputs.image }}-${{ inputs.compiler }}-${mmg:0:12}-$lines" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache@v4
+      with:
+        path: mmg/build
+        key: ${{ steps.key.outputs.key }}
