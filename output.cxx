@@ -377,7 +377,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             ConstConnAccessor conn = (*var.connectivity)[e];
             const int_vec &markers = (*var.elemmarkers)[e];
             double se, s;
-            const double kr = element_mean_relative_permeability(*var.mat, markers, conn, *var.ppressure, &se, &s);
+            const double kr = element_mean_relative_permeability(*var.mat, markers, conn, PressureLaws{*var.ppressure}, &se, &s);
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;

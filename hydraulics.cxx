@@ -755,7 +755,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
                           const tensor_t &stress, const double_vec &old_mean_stress,
                           double dt, double start, double stop, PressureFaces faces,
                           const PressureElement *prepared, const uint *porous_tags,
-                          const std::vector<FluxFacet> &facets)
+                          const std::vector<FluxFacet> &facets, double *law_table)
 {
     PROFILE_RANGE(__FUNCTION__);
 
@@ -767,12 +767,32 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
     const bool mean_stress = hydraulic_mean_stress_source(param);
     const bool bishop_term = !fixed_stress_strain && has_bishop_correction(param, var);
     const int mpi_ee = mpi_element_end(var), mpi_ne = mpi_node_end(var);
+    const int nmat = var.mat->nmat, nnode = var.nnode;
+    double *const kr_table = law_table;
+    double *const se_table = law_table && feedback ? law_table + std::size_t(nnode) * nmat : nullptr;
+
+    if (has_partial_saturation) {
+        // Each material's kr, and Se with pressure feedback, at every node of
+        // the local mesh, evaluated once per substep for all of its elements.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, ppressure) firstprivate(kr_table, se_table, nmat, nnode)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(kr_table, se_table) firstprivate(nmat, nnode) async
+        for (int n = 0; n < nnode; ++n) {
+            for (int m = 0; m < nmat; ++m) {
+                const int i = n * nmat + m;
+                kr_table[i] = var.mat->porous_material(m)
+                    ? relative_permeability(var.mat->saturation_law(m), ppressure[n], se_table ? se_table + i : nullptr)
+                    : 1;
+            }
+        }
+    }
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, ppressure, tmp_result, stress, old_mean_stress, param) \
-        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared, has_partial_saturation, weighted_storage, bishop_term, feedback) reduction(+:source)
+        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared, has_partial_saturation, weighted_storage, bishop_term, feedback, kr_table, se_table, nmat) reduction(+:source)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, has_partial_saturation, weighted_storage, bishop_term, feedback) reduction(+:source) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared, kr_table, se_table) firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, has_partial_saturation, weighted_storage, bishop_term, feedback, nmat) reduction(+:source) async
     for (int e = 0; e < mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         ElemCacheAccessor tr = tmp_result[e];
@@ -792,7 +812,8 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         if (has_partial_saturation) {
             double chi = 1;
             const double kr = element_mean_relative_permeability(*var.mat, (*var.elemmarkers)[e], conn,
-                                                                 ppressure, feedback ? &chi : nullptr);
+                                                                 TableLaws{kr_table, se_table, nmat},
+                                                                 feedback ? &chi : nullptr);
             const double volume = (*var.volume)[e];
             kv_pressure = hydraulic_mobility(*var.mat, e) * kr * volume;
             if (chi != 1) pe *= chi;
@@ -1008,6 +1029,11 @@ void update_pore_pressure(const Param &param, const Variables &var,
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
     std::unique_ptr<PressureElement[]> coefficients;
     std::vector<FluxFacet> flux;
+    // Per-node table of pressure_step(): kr, then Se with pressure feedback.
+    std::unique_ptr<double[]> law_table;
+    if (var.mat->has_partial_saturation)
+        law_table.reset(new double[std::size_t(var.nnode) * var.mat->nmat *
+                                   (param.control.has_poroelastic_pressure_feedback ? 2 : 1)]);
     if (steps > 1) {
         const int nelem = mpi_element_end(var);
         coefficients.reset(new PressureElement[nelem]);
@@ -1036,7 +1062,7 @@ void update_pore_pressure(const Param &param, const Variables &var,
         if (i > 0) mpi_sync(var, p, MpiEntity::Node);
         const double stop = -(steps - i - 1)*dt;
         pressure_step(param, var, p, dp, rate, work, stress, old_stress, dt, start, stop, faces,
-                      coefficients.get(), porous_tags, flux);
+                      coefficients.get(), porous_tags, flux, law_table.get());
         start = stop;
     }
 }

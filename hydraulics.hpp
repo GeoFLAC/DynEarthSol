@@ -139,18 +139,44 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
     return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * phi * sat;
 }
 
-// Relative permeability of an element's materials at pressure p. A mixed
-// element takes the marker-weighted harmonic mean of k_m*kr_m over that of
-// k_m, the mean MatProps::perm() takes, so its materials pass water in series
-// as they do when saturated; the ratio is exactly 1 where every law is
-// saturated. effective and sat, if given, receive the pore-volume means of
+// Relative permeability kr_m of material m at node n and, when se is given,
+// its effective saturation Se_m, from the nodal pressure.
+struct PressureLaws {
+    const double_vec &p;
+    #pragma acc routine seq
+    double operator()(int n, int, const SaturationLaw &r, double *se) const
+    {
+        return relative_permeability(r, p[n], se);
+    }
+};
+
+// The same values from a table of every material at every node, row n*nmat
+// + m: kr, and Se when the table holds it.
+struct TableLaws {
+    const double *kr, *se;
+    int nmat;
+    #pragma acc routine seq
+    double operator()(int n, int m, const SaturationLaw &, double *s) const
+    {
+        if (s) *s = se[n * nmat + m];
+        return kr[n * nmat + m];
+    }
+};
+
+// Relative permeability of an element's materials at node n, with laws
+// giving each material's kr_m and Se_m there. A mixed element takes the
+// marker-weighted harmonic mean of k_m*kr_m over that of k_m, the mean
+// MatProps::perm() takes, so its materials pass water in series as they do
+// when saturated; the ratio is exactly 1 where every law is saturated.
+// effective and sat, if given, receive the pore-volume means of
 // element_effective_saturation().
 #pragma acc routine seq
-inline double element_relative_permeability(const MatProps &mat, const int_vec &markers, double p,
-                                            double *effective = nullptr, double *sat = nullptr)
+template <class Laws>
+inline double element_relative_permeability(const MatProps &mat, const int_vec &markers, const Laws &laws,
+                                            int n, double *effective = nullptr, double *sat = nullptr)
 {
     if (mat.nmat == 1 && mat.porous_material(0) && !effective && !sat)
-        return relative_permeability(mat.saturation_law(0), p);
+        return laws(n, 0, mat.saturation_law(0), nullptr);
     double kr = 0, se = 0, s = 0, pores = 0;
     // Sums of n_m/(k_m*kr_m) and n_m/k_m over the present permeable materials.
     double resistance = 0, saturated_resistance = 0;
@@ -160,7 +186,7 @@ inline double element_relative_permeability(const MatProps &mat, const int_vec &
         const bool porous = mat.porous_material(m);
         const SaturationLaw &r = mat.saturation_law(m);
         double se_m = 1;
-        const double kr_m = porous ? relative_permeability(r, p, effective || sat ? &se_m : nullptr) : 1;
+        const double kr_m = porous ? laws(n, m, r, effective || sat ? &se_m : nullptr) : 1;
         if (mat.nmat == 1) {
             kr = kr_m;
         } else {
@@ -256,14 +282,15 @@ inline double element_mean_saturation(const MatProps &mat, const int_vec &marker
 }
 
 #pragma acc routine seq
+template <class Laws>
 inline double element_mean_relative_permeability(const MatProps &mat, const int_vec &markers,
-                              ConstConnAccessor conn, const double_vec &p,
+                              ConstConnAccessor conn, const Laws &laws,
                               double *se_mean = nullptr, double *sat_mean = nullptr)
 {
     double kr = 0, se = 0, s = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         double se_j, s_j;
-        kr += element_relative_permeability(mat, markers, p[conn[j]], se_mean ? &se_j : nullptr,
+        kr += element_relative_permeability(mat, markers, laws, conn[j], se_mean ? &se_j : nullptr,
                          sat_mean ? &s_j : nullptr);
         if (se_mean) se += se_j;
         if (sat_mean) s += s_j;
