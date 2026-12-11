@@ -3,9 +3,9 @@
 
 A field linear in the coordinates comes back at every node of a box, whatever the order of the
 nodes of an input element, and a missing, malformed or mismatched input stops the run with its
-exit code. --exe3d adds the tetrahedra of a 3D box.
+exit code. Use --exe for 2D, --exe3d for 3D, or both.
 
-Usage: check_external_temperature.py --exe ../../dynearthsol2d [--exe3d ../../dynearthsol3d]
+Usage: check_external_temperature.py [--exe ../../dynearthsol2d] [--exe3d ../../dynearthsol3d]
 """
 import argparse
 import itertools
@@ -333,11 +333,14 @@ def check_3d(folder, exe):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    ap.add_argument('--exe', required=True, help='a 2D build')
+    ap.add_argument('--exe', help='a 2D build')
     ap.add_argument('--exe3d', help='a 3D build')
     a = ap.parse_args()
+    if not (a.exe or a.exe3d):
+        ap.error('supply --exe, --exe3d, or both')
     with tempfile.TemporaryDirectory() as tmp:
-        check_2d(Path(tmp), Path(a.exe).resolve())
+        if a.exe:
+            check_2d(Path(tmp), Path(a.exe).resolve())
         if a.exe3d:
             check_3d(Path(tmp), Path(a.exe3d).resolve())
     print('%d failed' % len(failures))
