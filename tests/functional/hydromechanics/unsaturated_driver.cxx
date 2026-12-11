@@ -54,7 +54,7 @@ int main()
             double dse;
             const double se = effective_saturation(r, p, &dse);
             std::printf("%.17g %.17g %.17g %.17g %.17g\n", se, dse,
-                        saturation(r, p), relative_permeability(r, p), equivalent_pore_pressure(r, p));
+                        saturation(r, p), relative_permeability(r, p), se * p);
         } else if (cmd == "pinv") {
             const SaturationLaw r = read_law(std::cin);
             std::printf("%.17g\n", pressure_of_effective_saturation(r, num(std::cin)));

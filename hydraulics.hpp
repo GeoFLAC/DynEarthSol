@@ -244,16 +244,14 @@ inline double hydraulic_storage_floor_ratio(const Param &param, const MatProps &
 // the body force, the Darcy flux, the pressure step and the output.
 #pragma acc routine seq
 inline double element_mean_saturation(const MatProps &mat, const int_vec &markers,
-                                      ConstConnAccessor conn, const double_vec &p,
-                                      double *se_mean = nullptr)
+                                      ConstConnAccessor conn, const double_vec &p)
 {
-    double s = 0, se = 0;
+    double s = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         double sat;
-        se += element_effective_saturation(mat, markers, p[conn[j]], &sat);
+        element_effective_saturation(mat, markers, p[conn[j]], &sat);
         s += sat;
     }
-    if (se_mean) *se_mean = se / NODES_PER_ELEM;
     return s / NODES_PER_ELEM;
 }
 

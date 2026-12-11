@@ -146,7 +146,7 @@ void evaluate_all(const std::vector<double> &pv, bool serial, std::vector<double
             o[5*j+1] = dse;
             o[5*j+2] = saturation(r, x);
             o[5*j+3] = relative_permeability(r, x);
-            o[5*j+4] = equivalent_pore_pressure(r, x);
+            o[5*j+4] = o[5*j] * x;
         }
         return;
     }
@@ -163,7 +163,7 @@ void evaluate_all(const std::vector<double> &pv, bool serial, std::vector<double
         o[5*j+1] = dse;
         o[5*j+2] = saturation(r, x);
         o[5*j+3] = relative_permeability(r, x);
-        o[5*j+4] = equivalent_pore_pressure(r, x);
+        o[5*j+4] = o[5*j] * x;
     }
 }
 

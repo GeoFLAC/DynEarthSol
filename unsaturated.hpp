@@ -115,14 +115,6 @@ inline double pressure_of_effective_saturation(const SaturationLaw &r, double se
     }
 }
 
-// Bishop equivalent pore pressure pi = Se*p (chi = Se), so that
-// sigma' = sigma + alpha_B*pi. Equal to p when saturated.
-#pragma acc routine seq
-inline double equivalent_pore_pressure(const SaturationLaw &r, double p)
-{
-    return effective_saturation(r, p) * p;
-}
-
 // A node's lumped content is
 //     M(p) = hmass*p + sum_k w_k*S_k(p) - sum_k f_k*(1 - S_k(p))*p.
 // Entry k is one (patch element, material) pair: w_k = f*V*phi/NODES_PER_ELEM
