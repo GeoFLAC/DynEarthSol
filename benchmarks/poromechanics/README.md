@@ -93,6 +93,17 @@ python3 tests/functional/hydromechanics/check_unsaturated_drainage.py ./dynearth
 ```
 
 `check_unsaturated_column.py` checks accuracy and fluid balance.
+`check_plastic_content.py --pore-coupling` checks a sealed, dilatant
+saturated column with Biot coefficient 0.6 and failure pressure coefficient 1.
+In the fluid content increment, `mat.biot_coeff` weights the elastic
+volume change and `mat.failure_pressure_coeff` weights the plastic volume
+change. The latter also multiplies the interval's midpoint pressure in the
+plastic work. The pressure step consumes the plastic contribution after
+the PT solve or in the next explicit step. The accepted contribution and
+any pending increment are saved across restart and transferred by overlap
+at remeshing. Resolved negative work in an accepted return is reported
+with its minimum value and contributes zero heat.
+
 `check_saturated_limit.py` runs PT, explicit and remeshed cases with
 pore saturation laws in their saturated range and again without them; every
 saved field must match bit for bit.

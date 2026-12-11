@@ -79,6 +79,16 @@ void allocate_variables(const Param &param, Variables& var)
     var.strain_rate = new tensor_t(e, 0);
 
     var.mat = new MatProps(param, var);
+    if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
+        (param.mat.rheol_type & MatProps::rh_plastic) && !var.mat->has_partial_saturation) {
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            if (param.ic.porosity[m] > 0 && param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m]) {
+                var.plastic_pore_content = new double_vec(e, 0);
+                var.pending_plastic_pore_content = new double_vec(e, 0);
+                break;
+            }
+        }
+    }
 
     var.tmp_result = new elem_cache(e);
     var.etmp = new double_vec(e);
@@ -215,6 +225,28 @@ void validate_temperature_bcs(const Param &param, const Variables &var, double_v
     }
 }
 
+// Stops when an assembled point source reaches a fixed-temperature node or,
+// with check_capacity, a node without positive heat capacity. A point deposits
+// only on the nodes of its owner element.
+static void check_point_source_nodes(const Param &param, const Variables &var,
+                                     const Injection &injection, const PointSourceOwners &owners,
+                                     const double_vec &source, bool check_capacity, const char *message)
+{
+    for (int p = 0; p < injection.num_points; ++p) {
+        const int e = mpi_local_element(var, owners.element[p]);
+        if (e < 0) continue;
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const int n = conn[i];
+            double prescribed = 0;
+            if (source[n] != 0 &&
+                (prescribed_temperature(param, var, n, prescribed) ||
+                 (check_capacity && !((*var.tmass)[n] > 0 && std::isfinite((*var.tmass)[n])))))
+                die(EXIT_RUNTIME_LOOKUP, message);
+        }
+    }
+}
+
 // Volumetric heat capacity of the injected fluid, from the reference material.
 static double inflow_capacity(const Param &param)
 {
@@ -317,22 +349,14 @@ static void temperature_step(const Param &param, const Variables &var,
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
     if (param.heat_injection.enabled) {
         assemble_point_sources(param.heat_injection,var.heat_points,var,var.time,time-dt,time,*var.heat_source);
-        for (int n=0; n<var.nnode; ++n) {
-            double prescribed = 0;
-            if ((*var.heat_source)[n] != 0 &&
-                (prescribed_temperature(param,var,n,prescribed) ||
-                 !((*var.tmass)[n]>0 && std::isfinite((*var.tmass)[n]))))
-                die(EXIT_RUNTIME_LOOKUP, "A heat point source reaches a fixed-temperature node or nonpositive heat capacity.");
-        }
+        check_point_source_nodes(param, var, param.heat_injection, var.heat_points, *var.heat_source, true,
+                                 "A heat point source reaches a fixed-temperature node or nonpositive heat capacity.");
     }
     const double capacity = var.inflow_rate ? inflow_capacity(param) : 0.0;
     if (var.inflow_rate) {
         assemble_inflow(param, var, time-dt, time);
-        for (int n=0; n<var.nnode; ++n) {
-            double prescribed = 0;
-            if ((*var.inflow_rate)[n] != 0 && prescribed_temperature(param,var,n,prescribed))
-                die(EXIT_RUNTIME_LOOKUP, "Fluid injected at a temperature reaches a fixed-temperature node.");
-        }
+        check_point_source_nodes(param, var, param.injection, var.fluid_points, *var.inflow_rate, false,
+                                 "Fluid injected at a temperature reaches a fixed-temperature node.");
     }
     PROFILE_RANGE(__FUNCTION__);
 #ifndef ACC
@@ -477,9 +501,9 @@ void update_temperature(const Param &param, const Variables &var,
         if (var.inflow_rate) assemble_inflow(param, var, -var.dt, 0, true);
         if (advect_heat || var.mat->thermal_step_limit == 0)
             var.mat->thermal_step_limit = temperature_step_limit(param, var, work, operators.get());
-        // Conduction is dissipative. A fixed step inside the full Euler bound
-        // can use one update. Substeps use the bound's safety margin.
-        if (advect_heat || 0.5*var.dt > var.mat->thermal_step_limit)
+        // Within the bound, dt times every conduction eigenvalue is at most one,
+        // so no mode changes sign. A larger fixed step is split into substeps.
+        if (advect_heat || var.dt > var.mat->thermal_step_limit)
             steps = explicit_substeps(var.dt, var.mat->thermal_step_limit,
                                       "Thermal timestep needs too many explicit substeps.");
     }
@@ -501,16 +525,29 @@ void accumulate_shear_heat(const Variables &var)
     if (!var.pending_heat) return;
     #pragma acc wait
     int invalid = 0;
+    int negative = 0;
+    double minimum = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(|:invalid)
+    #pragma omp parallel for default(none) shared(var) reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
     for (int e = 0; e < var.nelem; ++e) {
-        const double energy = (*var.shear_heat)[e] * var.dt * (*var.volume)[e];
-        (*var.pending_heat)[e] += energy;
-        if (!(energy >= 0 && std::isfinite((*var.pending_heat)[e]))) invalid = 1;
+        const double power = (*var.shear_heat)[e];
+        const double density = power * var.dt;
+        negative += density < 0 && std::isfinite(density);
+        minimum = std::min(minimum, density);
+        // The thermal equation receives dissipated energy. Keep a signed work
+        // diagnostic for accepted returns that violate that interpretation.
+        const double energy = density * (*var.volume)[e];
+        if (power < 0) (*var.shear_heat)[e] = 0;
+        if (energy > 0) (*var.pending_heat)[e] += energy;
+        if (!(std::isfinite(energy) && std::isfinite((*var.pending_heat)[e]))) invalid = 1;
     }
-    if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite or negative accepted shear heat.");
+    if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
+    if (negative)
+        std::fprintf(stderr, "Warning: step %d has negative plastic work in %d elements "
+                     "(minimum %.17g J/m^3). These elements contribute zero shear heat.\n",
+                     var.steps, negative, minimum);
 }
 
 void update_strain_rate(const Variables& var, tensor_t& strain_rate)

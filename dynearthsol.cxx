@@ -585,6 +585,27 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.strain, "strain");
         bin.read_array(*var.stress, "stress");
         bin.read_array(*var.plstrain, "plastic strain");
+        const bool plastic_content = bin.has_array("plastic pore content");
+        const bool plastic_pending = bin.has_array("pending plastic pore content");
+        if (plastic_content || plastic_pending) {
+            if (!(plastic_content && plastic_pending) ||
+                bin.rows("plastic pore content") != var.nelem ||
+                bin.rows("pending plastic pore content") != var.nelem)
+                die(EXIT_IO_RESTART, "Incomplete plastic pore content checkpoint.");
+            double_vec content(var.nelem), pending(var.nelem);
+            bin.read_array(content, "plastic pore content");
+            bin.read_array(pending, "pending plastic pore content");
+            for (int e = 0; e < var.nelem; ++e) {
+                if (!(std::isfinite(content[e]) && std::isfinite(pending[e])))
+                    die(EXIT_IO_RESTART, "Non-finite plastic pore content checkpoint.");
+                if (!var.plastic_pore_content && (content[e] != 0 || pending[e] != 0))
+                    die(EXIT_IO_RESTART, "Restart parameters do not support the saved plastic pore content.");
+            }
+            if (var.plastic_pore_content) {
+                var.plastic_pore_content->swap(content);
+                var.pending_plastic_pore_content->swap(pending);
+            }
+        }
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
         read_prescribed_slip_checkpoint(param, var, bin);

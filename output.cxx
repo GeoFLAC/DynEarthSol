@@ -396,6 +396,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     }
 
     bin.write_cell_array(*var.plstrain, "plastic strain");
+    if (var.plastic_pore_content) {
+        bin.write_cell_array(*var.plastic_pore_content, "plastic pore content");
+        bin.write_cell_array(*var.pending_plastic_pore_content, "pending plastic pore content");
+    }
 
     // The step's own values and the window's averages; a restart reads the increment, not this
     // rate. A fatal-error frame of init() may come before the step's dt; its rate is not finite.

@@ -840,6 +840,8 @@ static void pressure_element(const Param &param, const Variables &var, int e,
     } else if (param.control.has_poroelastic_pressure_feedback) {
         // Match the volume rate used by the anti-locking constitutive update.
         coef.source = alpha * (*var.edvoldt)[e] * volume / NODES_PER_ELEM;
+        if (var.pending_plastic_pore_content)
+            coef.source += (*var.pending_plastic_pore_content)[e] * volume / (NODES_PER_ELEM * var.dt);
     }
     if (fixed_stress_strain) {
         const double buffer = hydraulic_fixed_stress_lag(*var.mat, e) * tr[pressure_d_slot] * volume /
@@ -1173,6 +1175,18 @@ void update_pore_pressure(const Param &param, const Variables &var,
                       coefficients.get(), porous_tags, flux, law_table.get());
         start = stop;
     }
+    if (var.pending_plastic_pore_content) {
+        const int nelem = mpi_element_end(var);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
+        for (int e = 0; e < nelem; ++e) {
+            if (!hydraulic_element(*var.mat, e)) continue;
+            (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
+            (*var.pending_plastic_pore_content)[e] = 0;
+        }
+    }
 }
 
 
@@ -1190,9 +1204,11 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
 {
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     const double volumetric_strain = feedback ? trace((*var.strain)[e]) : 0;
+    double strain_content = feedback ? var.mat->alpha_biot(e)*volumetric_strain : 0;
+    if (var.plastic_pore_content) strain_content += (*var.plastic_pore_content)[e];
     return {feedback ? hydraulic_inverse_biot_modulus(*var.mat,e) : hydraulic_storage(param,*var.mat,e),
             feedback && !hydraulic_strain_form(param) ? hydraulic_fixed_stress_lag(*var.mat,e) : 0,
-            feedback ? var.mat->alpha_biot(e)*volumetric_strain : 0,
+            strain_content,
             volumetric_strain, var.mat->has_partial_saturation && hydraulic_element(*var.mat,e) ? var.mat->phi(e) : 0,
             var.mat->saturation_weighted_storage && hydraulic_element(*var.mat,e) ? hydraulic_fluid_storage(*var.mat,e) : 0,
             param.control.has_thermal_pressurization && hydraulic_element(*var.mat,e)
@@ -1394,6 +1410,14 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     const bool transfer_porosity = !old_porosity.empty();
     if (!hydraulic && !transfer_porosity && heat_density.empty()) return;
     const bool transfer_strain = !old_volumetric_strain.empty();
+    const bool transfer_plastic = var.plastic_pore_content != nullptr;
+    double_vec old_plastic, old_pending_plastic;
+    if (transfer_plastic) {
+        old_plastic.swap(*var.plastic_pore_content);
+        old_pending_plastic.swap(*var.pending_plastic_pore_content);
+        var.plastic_pore_content->resize(var.nelem);
+        var.pending_plastic_pore_content->resize(var.nelem);
+    }
     const bool mixed = std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
                        param.ic.porosity.end();
     // Centroid of a simplex and the radius about it that encloses the simplex.
@@ -1470,16 +1494,21 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             (!mixed || initial_porosity(param.ic, (*var.elemmarkers)[e]) > 0);
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
         double covered_volume = 0, pore_volume = 0, strain_adjustment = 0;
+        double plastic_content = 0, pending_plastic_content = 0;
         for (const auto &candidate : candidates) {
             const int old = candidate.first;
             const SimplexOverlap overlap = simplex_overlap(old_coordinate.view_const(old_connectivity[old]),coordinate);
             if (overlap.volume == 0) continue;
-            if (transfer_porosity || transfer_element_strain)
+            if (transfer_porosity || transfer_element_strain || transfer_plastic)
                 covered_volume += overlap.volume;
             if (transfer_porosity)
                 pore_volume += overlap.volume * old_porosity[old];
             if (transfer_element_strain)
                 strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
+            if (transfer_plastic) {
+                plastic_content += overlap.volume * old_plastic[old];
+                pending_plastic_content += overlap.volume * old_pending_plastic[old];
+            }
             if (!heat_density.empty()) mapped_heat[e] += overlap.volume*heat_density[old];
             if (!hydraulic) continue;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -1490,6 +1519,11 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 }
         }
         const double uncovered = std::max(volume - covered_volume, 0.0);
+        if (transfer_plastic) {
+            const double weight = covered_volume + uncovered;
+            (*var.plastic_pore_content)[e] = plastic_content / weight;
+            (*var.pending_plastic_pore_content)[e] = pending_plastic_content / weight;
+        }
         if (transfer_porosity) {
             if (covered_volume - volume > 1e-9 * volume)
                 die(EXIT_MESH_QUALITY, "Overlapping donor cells in porosity remapping.");

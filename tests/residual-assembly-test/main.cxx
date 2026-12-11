@@ -1168,11 +1168,13 @@ static void test_shear_heat_work() {
         set_mc_material(f, 10);
         Fixture& m = *f.m;
         m.param.control.has_hydraulic_diffusion = true;
+        m.param.control.has_poroelastic_pressure_feedback = true;
         m.param.control.has_shear_heating = true;
         m.param.mat.failure_pressure_coeff = {1};
         f.set_material();
-        double_vec power(m.var.nelem, 0);
+        double_vec power(m.var.nelem, 0), pending_content(m.var.nelem, 0);
         m.var.shear_heat = &power;
+        m.var.pending_plastic_pore_content = &pending_content;
         const double initial[3] = {-1.8e6, -0.4e6, -1e6};
         f.set_principal(initial);
         m.pressure.assign(m.var.nnode, new_p);
@@ -1189,11 +1191,19 @@ static void test_shear_heat_work() {
             compliance_plastic(m.param, trial, final, plastic);
             const double volume_strain = plastic[0] + plastic[1] + plastic[2];
             check("plastic heat fixture dilates", volume_strain > 1e-7, 1);
-            double work = alpha*0.5*(old_p + new_p)*volume_strain;
+            double work = 0.5*(old_p + new_p)*volume_strain;
             for (int d = 0; d < 3; ++d) work += 0.5*(initial[d]+final[d])*plastic[d];
             check("plastic heat fixture dissipates work", work > 0, 1);
-            check("dilatant plastic heat uses Biot pressure work", power[e]*m.var.dt, work);
+            check("dilatant plastic heat uses plastic pressure work", power[e]*m.var.dt, work);
+            check("plastic pore content corrects the Biot volume increment",
+                  pending_content[e], (1-alpha)*volume_strain);
         }
+        double_vec pending_heat(m.var.nelem, 1);
+        m.var.pending_heat = &pending_heat;
+        power[0] = -1;
+        accumulate_shear_heat(m.var);
+        check("negative plastic work deposits no heat", pending_heat[0], 1);
+        check("accepted shear heating is nonnegative", power[0], 0);
     }
 }
 
@@ -2425,7 +2435,7 @@ static void test_thermal_subcycling() {
     // lumped heat eigenvector with eigenvalue (NDIMS+1)^2.
     const double lambda = NODES_PER_ELEM * NODES_PER_ELEM;
     const double bound = 1.0 / (2 * NDIMS * NODES_PER_ELEM);
-    m->var.dt = 1.5 * bound;
+    m->var.dt = 0.9 * bound;
     m->param.control.fixed_dt = m->var.dt;
     for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
     update_temperature(m->param,m->var,m->temperature,m->tmp_result);
@@ -2433,6 +2443,16 @@ static void test_thermal_subcycling() {
     for (int n=0; n<nn; ++n)
         check("pressurization leaves conduction at one Euler step",
               m->temperature[n],273+(1-lambda*m->var.dt)*(n == 0 ? -NDIMS : 1));
+
+    // One update would reverse this mode in 2D (lambda*dt = 1.125).
+    m->var.dt = 1.5 * bound;
+    m->param.control.fixed_dt = m->var.dt;
+    for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    for (int n=0; n<nn; ++n)
+        check("fixed conduction step above the bound is split",
+              m->temperature[n],273+std::pow(1-lambda*m->var.dt/2,2)*(n == 0 ? -NDIMS : 1));
 
     const double subcycled_dt = 3.5 * bound;
     const double decay = std::pow(1-lambda*subcycled_dt/4,4);

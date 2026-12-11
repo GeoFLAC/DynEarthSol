@@ -79,7 +79,13 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Groundwater heat advection uses the Darcy flux and a mixed fluid and solid
   heat capacity. Darcy heat advection subcycles the thermal update. Conduction
   uses one update per physical step, with substeps for coupled thermal runs
-  whose prescribed timestep exceeds the explicit conduction bound. In
+  whose prescribed timestep exceeds the explicit conduction bound. With
+  Darcy heat advection on, conduction also uses the mixed capacity
+  (1 - phi) rho c + phi rho_f c_f, and radiogenic heat is weighted by
+  1 - phi. Advection uses the form rho_f c_f q . grad T with the reference
+  fluid capacity, so heat carried by a change of stored fluid content is
+  not accounted for; the energy balance is exact while the content of each
+  element stays constant. In
   `[heat_source]`, a positive `num_points` enables the `point_*` inputs.
   Coordinates are in metres. Positive rates or amounts supply heat and
   negative values remove it.
@@ -90,8 +96,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   Version 1 checkpoints load with both flags disabled in the saved controls.
 - `control.has_shear_heating` accumulates accepted viscous, plastic and
   frictional work for the next thermal solve. Viscous heat uses the same
-  interval as the constitutive update. Plastic pressure work uses the Biot
-  coefficient. Checkpoints and remeshing carry
+  interval as the constitutive update. With saturated poroelastic feedback,
+  plastic pressure work uses `mat.failure_pressure_coeff`. Negative work of an
+  accepted return is reported and adds no heat. Checkpoints and remeshing carry
   pending heat with the mechanical state. Eh Tan co-authored the shear-heating
   design ([#88](https://github.com/GeoFLAC/DynEarthSol/pull/88)).
 - The `[fluid_source]` section configures wells and point sources. Positive
@@ -357,6 +364,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   for the weight of pore pressure. It defaults to 1 (Terzaghi effective
   stress). For a nonunit `mat.biot_coeff`, specify the same failure
   coefficient to recover Biot-weighted strength.
+- With poroelastic feedback, the plastic volume change of a saturated return
+  enters the fluid content with `mat.failure_pressure_coeff` instead of
+  `mat.biot_coeff`. Restart and remeshing carry this content. Pressure
+  results change for plastic hydraulic runs whose two coefficients differ,
+  such as `mat.biot_coeff < 1` with the default failure coefficient of 1.
 
 - **Breaking.** Remove the experimental `control.has_hydration_processes` and
   `control.hydration_migration_speed`, with the hydrous marker set they enabled;

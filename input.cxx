@@ -678,8 +678,8 @@ static void declare_parameters(opt::Registry &cfg,
          "physical thermal update, independently of changes in timestep; initial PT equilibration "
          "does not generate heat. All computed nonelastic work is converted (unit heat fraction).")
         ("control.has_fluid_thermal_advection", opt::value<bool>(&p.control.has_fluid_thermal_advection)->default_value(false),
-         "Transport heat with Darcy flow using combined rock/water heat capacity; requires hydraulics. "
-         "Radiogenic heat is weighted by the solid volume fraction.")
+         "Transport heat with Darcy flow; requires hydraulics. Conduction then also uses the combined "
+         "rock/water heat capacity, and radiogenic heat is weighted by the solid volume fraction.")
         ("control.has_fluid_thermal_buoyancy", opt::value<bool>(&p.control.has_fluid_thermal_buoyancy)->default_value(false),
          "Use Boussinesq fluid density in Darcy gravity and hydrostatic initialization; requires hydraulics.")
         ("control.has_poroelastic_pressure_feedback", opt::value<bool>(&p.control.has_poroelastic_pressure_feedback)->default_value(true),
@@ -1438,7 +1438,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.biot_coeff", opt::list()->default_value("[1.0]"),
          "Biot-Willis coefficient '[d0, d1, ...]'. Optional alternative to specifying bulk_modulus_s.")
         ("mat.failure_pressure_coeff", opt::list()->default_value("[1.0]"),
-         "Pore-pressure coefficient for the yield law '[d0, d1, ...]' (no unit). One gives Terzaghi effective stress.")
+         "Dimensionless pore-pressure coefficient for yield '[d0, d1, ...]'. One gives Terzaghi effective stress. "
+         "With saturated poroelastic feedback it also weights the plastic volume change in the fluid content and shear work.")
         ("mat.bulk_modulus_s", opt::list(),
          "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
         ("mat.pore_saturation_option", opt::list()->default_value("[0]"),

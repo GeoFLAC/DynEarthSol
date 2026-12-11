@@ -1123,6 +1123,8 @@ struct Variables {
     double_vec *porosity = nullptr; // pore volume fraction in each element
     double_vec *ppressure = nullptr; // pore pressure
     double_vec *dppressure = nullptr; // delta pore pressure
+    double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
+    double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heat = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)

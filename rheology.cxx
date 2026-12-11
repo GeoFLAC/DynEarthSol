@@ -460,7 +460,7 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
 // Recover only the irreversible increment with the inverse of the Hooke law
 // actually used by this branch. dpp is a stress shift, not elastic strain.
 // The start tensor is taken after reversible thermal expansion. Work uses
-// effective stress, including the mean Bishop pressure over this interval.
+// the pressure conjugate to plastic pore volume over this interval.
 #pragma acc routine seq
 static double plastic_heat(double bulk, double shear, const double *start,
                            ConstTensorAccessor final, const double *de, double dpp,
@@ -472,21 +472,26 @@ static double plastic_heat(double bulk, double shear, const double *start,
     const double ratio = lambda / (trace_dim * lambda + 2 * shear);
     const double t0 = trace(start) + (has_syy ? syy_start : 0);
     const double t1 = trace(final) - NDIMS*dpp + (has_syy ? syy_final-dpp : 0);
-    double heat = 0;
+    double heat = 0, magnitude = 0;
     for (int d = 0; d < NSTR; ++d) {
         const bool normal = d < NDIMS;
         const double change = final[d] - start[d] - (normal ? dpp : 0);
         const double elastic = (change - (normal ? ratio*(t1-t0) : 0)) / (2*shear);
         const double work = 0.5*(start[d]+final[d]) + (normal ? work_pressure : 0);
-        heat += (normal ? 1 : 2) * work * (de[d]-elastic);
+        const double contribution = (normal ? 1 : 2) * work * (de[d]-elastic);
+        heat += contribution;
+        magnitude += std::fabs(contribution);
     }
     if (has_syy) {
         const double elastic = (syy_final-dpp-syy_start-ratio*(t1-t0)) / (2*shear);
-        heat -= (0.5*(syy_start+syy_final)+work_pressure) * elastic;
+        const double contribution = (0.5*(syy_start+syy_final)+work_pressure) * elastic;
+        heat -= contribution;
+        magnitude += std::fabs(contribution);
     }
-    // Individual normal components are not dissipation: pressure contributions
-    // cancel only in the sum. Never clamp each contribution separately.
-    return heat < 0 ? 0 : heat;
+    // Suppress cancellation at roundoff. The physical-step commit handles
+    // resolved negative work after the constitutive return is accepted.
+    return heat < 0 && std::isfinite(magnitude) &&
+        -heat <= 64 * std::numeric_limits<double>::epsilon() * magnitude ? 0 : heat;
 }
 
 // Maxwell uses a centered viscous strain increment. Memoryless flow uses
@@ -2182,6 +2187,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         double dpp = 0.0;
         double pore_pressure_shift = 0;
         double plastic_work_pressure = 0;
+        double plastic_pore_coefficient = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
         const bool porous = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const bool coupled = has_hydraulic_diffusion && porous;
@@ -2193,10 +2199,16 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
             dpp = pressure.equivalent_increment * alpha;
-            pore_pressure_shift = pressure.equivalent * (strength ? var.mat->failure_pressure_coeff(e) : alpha);
-            // The pressure work is conjugate to the Biot fluid-content increment.
-            if (shear_heating && strength && coupled)
-                plastic_work_pressure = alpha * pressure.equivalent + 0.5*dpp;
+            const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
+            pore_pressure_shift = pressure.equivalent * failure;
+            if (coupled && var.pending_plastic_pore_content)
+                plastic_pore_coefficient = failure - alpha;
+            if (shear_heating && strength && coupled) {
+                const double coefficient = param.control.has_poroelastic_pressure_feedback &&
+                    !var.mat->has_partial_saturation ? failure : alpha;
+                plastic_work_pressure = coefficient * pressure.equivalent +
+                    0.5 * (coefficient * pressure.equivalent_increment);
+            }
         }
 
         // No vz in 2D: compute_slip_rate2 takes the vertical component as its second
@@ -2231,6 +2243,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (var.mat->is_plane_strain) syy -= thermal;
         }
 
+        const double pore_start_trace = plastic_pore_coefficient != 0
+            ? trace(s) + (var.mat->is_plane_strain ? syy : 0) : 0;
         double heat_start[NSTR];
         const double heat_syy_start = syy;
         if (shear_heating)
@@ -2522,12 +2536,21 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 //            std::exit(1);
             break;
         }
+        const bool yielded = delta_plstrain[e] > 0;
+        if (yielded && plastic_pore_coefficient != 0) {
+            const int dim = var.mat->is_plane_strain ? 3 : NDIMS;
+            const double shear = var.mat->shearm(e);
+            const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
+            const double final_trace = trace(s) + (var.mat->is_plane_strain ? syy : 0);
+            const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
+            (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * (trace(de) - elastic_volume);
+        }
         if (shear_heating) {
             double heat = 0;
             if (param.mat.rheol_type == MatProps::rh_viscous || heat_maxwell)
                 heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,
                                     heat_maxwell, heat_has_syy, heat_syy_start, syy);
-            else if (var.mat->rheol_type & MatProps::rh_plastic)
+            else if (yielded)
                 heat = plastic_heat(var.mat->bulkm(e), var.mat->shearm(e), heat_start, s,
                                     de, dpp, heat_has_syy, heat_syy_start, syy,
                                     plastic_work_pressure);
