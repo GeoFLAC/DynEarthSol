@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/functional"))
 from des_test_utils import read_config
 # Output fields the current executables write that a reference from an earlier commit may lack.
-ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val"}
+ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel"}
 # Sums over the nodes of a frame, which MPI adds in another order. Each order of n
 # terms is within (n - 1) eps/2 of their summed sizes from the exact sum (Higham,
 # Accuracy and Stability of Numerical Algorithms, 2nd ed., sec. 4.2), so two orders

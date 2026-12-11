@@ -328,10 +328,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
     std::cout << "Initializing mesh and field data from a checkpoint frame...\n";
 
-    char filename_save[256];
-    std::snprintf(filename_save, 255, "%s.save.%06d.vtkhdf",
-                  param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
-    HDF5Input bin(filename_save);
+    const std::string filename_save = frame_filename(param.sim.restarting_from_modelname, "save",
+                                                     param.sim.restarting_from_frame);
+    HDF5Input bin(filename_save.c_str());
     std::cout << "  Reading " << filename_save << "...\n";
 
     // The step and the mesh sizes come from the frame, which holds them as every frame of
@@ -379,17 +378,16 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // (sim.has_separate_marker_file of the run that wrote it).
     std::unique_ptr<HDF5Input> marker_file;
     if (!bin.has_array("markerset.nmarkers")) {
-        char filename[256];
-        std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf",
-                      param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
-        std::FILE *exists = std::fopen(filename, "r");
+        const std::string filename = frame_filename(param.sim.restarting_from_modelname, "marker",
+                                                    param.sim.restarting_from_frame);
+        std::FILE *exists = std::fopen(filename.c_str(), "r");
         if (exists == nullptr)
             die_error(EXIT_IO_RESTART, filename_save, " holds no markers, and its marker file ",
                       filename, " is missing. A run with sim.has_marker_output = no writes neither, "
                       "so it cannot restart.");
         std::fclose(exists);
         std::cout << "  Reading the markers from " << filename << "...\n";
-        marker_file = std::make_unique<HDF5Input>(filename);
+        marker_file = std::make_unique<HDF5Input>(filename.c_str());
         // A marker file of another step holds markers of another mesh.
         int marker_steps;
         marker_file->read_scalar(marker_steps, "steps");
@@ -606,7 +604,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.initial_equilibrium_done = var.steps > 0;
             }
         }
-        // previous-step volume for volumetric strain rate.
+        // The previous step's volume, for the volumetric strain rate; a top element's also
+        // holds its growth by the surface move.
         bin.read_array(*var.volume_old, "volume_old");
 
         bin.read_array(*var.surfinfo.edvacc_surf, "dv surface acc");
@@ -649,6 +648,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             for (int i = 0; i < var.surfinfo.ntop; ++i)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
+        bin.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
     }

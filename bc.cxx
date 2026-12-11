@@ -2085,6 +2085,9 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
     }
 }
 
+// Writes each top element's volume at the present coordinates into VOLUME. Before the
+// surface move, volume_old holds it for correct_surface_element: volume_old is free for
+// this, as update_mesh swaps it into volume, which compute_volume fills.
 void save_surface_element_volumes(const Variables& var, double_vec& volume)
 {
 #ifndef ACC
@@ -2097,60 +2100,103 @@ void save_surface_element_volumes(const Variables& var, double_vec& volume)
     }
 }
 
+// update_mesh swaps volume into volume_old next. The volume carried by correct_surface_element
+// makes the rheology's dv = volume/volume_old - 1 the mechanical change alone; the volume
+// after the move would make dv zero and freeze the mean stress of the top elements.
+void restore_top_volumes(const Variables& var, double_vec& volume)
+{
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, volume)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int i=0; i<var.ntop_elems; i++) {
+        const int e = (*var.top_elems)[i];
+        volume[e] = (*var.volume_old)[e];
+    }
+    #pragma acc wait   // update_mesh swaps the pointers that these kernels read
+}
+
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const bool hydraulic = param.control.has_hydraulic_diffusion;
-    const bool plane_strain = hydraulic && param.mat.is_plane_strain;
+    const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
     const bool lagged = !hydraulic_strain_form(param);
     const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
     const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
+    const bool water_load = param.bc.has_water_loading;
+    const double sea_level = param.control.surf_base_level;
+    const double water_weight = param.bc.sea_water_density * param.control.gravity;
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(var, volume, stress, strain, strain_rate, plstrain) \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     water_load, sea_level, water_weight)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi)
+        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     water_load, sea_level, water_weight)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
         double new_volumes = compute_volume(coord1);
-        double rdv =  new_volumes / volume[e];
+        // The growth by the surface move alone (volume_old holds the volume before it);
+        // volume_old then carries the previous volume, scaled by that growth.
+        double rdv =  new_volumes / (*var.volume_old)[e];
+        (*var.volume_old)[e] = volume[e] * rdv;
         volume[e] = new_volumes;
         // Only volume added by the surface process contributes new pores.
         double added = 0;
         if (mix_porosity) {
-            const double growth = hydraulic ? rdv : new_volumes / (*var.etmp)[e];
-            if (growth > 1) {
-                added = (growth - 1) / growth;
+            if (rdv > 1) {
+                added = (rdv - 1) / rdv;
                 double& phi = (*var.porosity)[e];
                 if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
             }
         }
         if (rdv <= 1.0) continue;
 
-        // Dilute the element history when sedimentation adds volume.
+        // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
+        // settles unsheared and unstrained at the load of the surface: an isotropic stress
+        // -load. Its stress, strain and plastic strain become the volume averages of the two.
+        // A viscous element rebuilds its stress from its strain in each step, so there the load
+        // lasts only as the pore load of a porous element.
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
-        if (plane_strain && porous) (*var.stressyy)[e] /= rdv;
+        (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
         for (int j=0;j<NSTR;j++) {
             stress[e][j] /= rdv;
             strain[e][j] /= rdv;
             strain_rate[e][j] /= rdv;
         }
+        double load = 0;
         if (viscous && porous) {
-            // Viscous skeleton stress dilutes with strain and strain rate.
-            // The pore load uses the retained pressure at the mechanical time.
+            // The pore load, with the retained equivalent pore pressure at the mechanical time.
             const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
                                                    lagged, true);
-            const double shift = var.mat->alpha_biot(e) * (p.equivalent + p.equivalent_increment) * added;
-            for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
-            if (plane_strain) (*var.stressyy)[e] -= shift;
+            load = var.mat->alpha_biot(e) * (p.equivalent + p.equivalent_increment);
         }
+        else if (water_load) {
+            // The water load at the element's top, as the top boundary carries it; every top
+            // element has a node on the top boundary.
+            double top = 0;
+            int ntop = 0;
+            #pragma acc loop seq
+            for (int k=0; k<NODES_PER_ELEM; k++) {
+                const int n = (*var.connectivity)[e][k];
+                if ((*var.bcflag)[n] & BOUNDZ1) {
+                    top += (*var.coord)[n][NDIMS-1];
+                    ntop++;
+                }
+            }
+            load = water_weight * std::max(sea_level - top / ntop, 0.0);
+        }
+        const double shift = load * ((rdv - 1) / rdv);   // the deposited share carries -load
+        for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
+        if (plane_strain) (*var.stressyy)[e] -= shift;
     }
 
 }
@@ -2257,7 +2303,7 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
 }
 
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
-                               SurfaceInfo& surfinfo, double_vec* volume_before)
+                               SurfaceInfo& surfinfo)
 {
     compute_surface_dh(param, var, coord);
     if (param.control.surface_process_option == 0) {
@@ -2265,7 +2311,6 @@ void update_surface_topography(const Param& param, const Variables& var, array_t
         surfinfo.max_surf_vel = 0;
         return;
     }
-    if (volume_before) save_surface_element_volumes(var, *volume_before);
     apply_surface_dh(var, coord, surfinfo);
 }
 
@@ -2282,36 +2327,34 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     const bool topography_active = param.control.surface_process_option != 0;
     const bool hydraulic = param.control.has_hydraulic_diffusion;
-    // Measure pore-volume mixing from the geometry just before deposition.
-    // Biot storage already accounts for material dilatation.
-    double_vec* volume_before = hydraulic ? &volume : (var.porosity ? var.etmp : nullptr);
-    update_surface_topography(param, var, coord, surfinfo, volume_before);
+    const bool marker_step = var.steps != 0 &&
+                             var.steps % param.mesh.quality_check_step_interval == 0;
+    // Without a surface process no top node moves and the correction changes nothing, but on a
+    // marker step it puts the volume at the present coordinates in volume for the marker updates.
+    const bool correct = topography_active || marker_step;
+    if (correct) save_surface_element_volumes(var, *var.volume_old);
+    update_surface_topography(param, var, coord, surfinfo);
 
-    if (!hydraulic || topography_active)
-        correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);
+    if (correct) correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);
 
     // The main loop rebuilds the serpentinization grid on marker maintenance steps.
-    if (var.steps != 0 && var.steps % param.mesh.quality_check_step_interval == 0) {
-        const bool need_current_volume = hydraulic && !topography_active;
+    if (marker_step) {
+        const bool skip_idle = hydraulic && !topography_active;
         double_vec& dhacc = *surfinfo.dhacc;
         double_vec& edvacc = *surfinfo.edvacc_surf;
         // Material motion preserves marker weights. A restart can carry pending
         // surface displacement and deposition even with surface processes off.
-        const bool move_markers = !need_current_volume ||
+        const bool move_markers = !skip_idle ||
             std::any_of(surfinfo.top_nodes->begin(), surfinfo.top_nodes->end(),
                         [&dhacc](int n) { return dhacc[n] != 0.; });
-        const bool deposit_markers = !need_current_volume ||
+        const bool deposit_markers = !skip_idle ||
             std::any_of(edvacc.begin(), edvacc.end(), [](double dv) { return dv != 0.; });
-        if (need_current_volume && (move_markers || deposit_markers)) {
-            save_surface_element_volumes(var, *var.etmp);
-            if (!move_markers) {
-                // Deposition reads the new volumes on the host.
-                #pragma acc wait
-            }
+        if (deposit_markers && !move_markers) {
+            // Deposition reads the new volumes on the host.
+            #pragma acc wait
         }
-        const double_vec& marker_volume = need_current_volume ? *var.etmp : volume;
         if (move_markers) {
-            markersets[0]->correct_surface_marker(param, var, marker_volume, dhacc,
+            markersets[0]->correct_surface_marker(param, var, volume, dhacc,
                                                   elemmarkers, markers_in_elem);
 
 #ifndef ACC
@@ -2322,7 +2365,7 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
                 (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
         }
         if (deposit_markers)
-            markersets[0]->set_surface_marker(param, var, marker_volume, param.mat.mattype_sediment,
+            markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                              edvacc, elemmarkers, markers_in_elem);
     }
 
@@ -2344,6 +2387,9 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     }
 #endif
+
+    // Last: the marker updates above read the volume after the move.
+    if (correct) restore_top_volumes(var, volume);
 
 
 

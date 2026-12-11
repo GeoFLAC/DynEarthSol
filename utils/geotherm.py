@@ -6,7 +6,7 @@ from scipy.special import erf
 import matplotlib.pyplot as plt
 
 def half_space_cooling_T(z, T0, Tm,  age_in_myrs, alpha):
-    myrs2sec = 86400 * 365.2425e6
+    myrs2sec = 86400 * 365.2422e6
 
     T = T0 + (Tm - T0) * erf(z /
             sqrt(4 * alpha * age_in_myrs * myrs2sec) )

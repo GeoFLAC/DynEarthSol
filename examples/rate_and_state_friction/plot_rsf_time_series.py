@@ -17,7 +17,7 @@ from typing import Dict, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 
-YEAR_IN_SECONDS = 365.25 * 24.0 * 3600.0
+YEAR_IN_SECONDS = 365.2422 * 24.0 * 3600.0
 VEL_LOG_MIN = 1e-12
 
 
