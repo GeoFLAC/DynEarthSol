@@ -131,12 +131,14 @@ inline double hydraulic_diffusivity(const Param &param, const MatProps &mat, int
 
 // Bulk density with the pores filled to saturation sat. Gravity and the
 // physical mass pass the element saturation, the wave-speed limit the residual
-// saturation.
+// saturation. phi*sat is formed first, so full pores give the operands of the
+// saturated density and the same result where the sum is fused into a
+// multiply-add.
 #pragma acc routine seq
 inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
 {
     const double phi = mat.phi(e);
-    return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * phi * sat;
+    return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * (phi * sat);
 }
 
 // Relative permeability kr_m of material m at node n and, when se is given,
