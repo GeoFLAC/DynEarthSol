@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/functional"))
 from des_test_utils import read_config
 # Output fields the current executables write that a reference from an earlier commit may lack.
-ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val"}
+ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel"}
 # Sums over the nodes of a frame, which MPI adds in another order. Each order of n
 # terms is within (n - 1) eps/2 of their summed sizes from the exact sum (Higham,
 # Accuracy and Stability of Numerical Algorithms, 2nd ed., sec. 4.2), so two orders
@@ -33,6 +33,21 @@ ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val"}
 # in a step (source_rate times dt) stands in for it: sources of opposite rate cancel
 # in every entry. Every other dataset, the fields included, must still match exactly.
 NODE_SUMS = {"fluid balance"}
+SLIP_CASES = {
+    "step": (40, 10),
+    "ramp": (40, 10),
+    "magnitude": (1, 1),
+    "subfaults": (5, 1),
+    "pulse-boundary": (3, 1),
+    "wide-scale": (1, 1),
+}
+SLIP_BAND_FRAMES = {
+    "step": (False,) * 5,
+    "ramp": (False, True, True, False, False),
+    "subfaults": (False, True, True, True, True, False),
+    "pulse-boundary": (False, False, True, False),
+}
+SLIP_RIGIDITY = 30e9
 
 
 def command_text(command):
@@ -51,6 +66,66 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     if ndims != 2:
         cfg["mesh"].update(xlength="10000", ylength="4000", zlength="4000")
     return cfg
+
+
+def configure_slip(ndims, kind, work):
+    year_seconds = 365.2422 * 86400
+    steps, interval = SLIP_CASES[kind]
+    cfg = configure(ndims, kind == "ramp", 1000, steps=steps, output_interval=interval)
+    if kind == "wide-scale":
+        cfg["mesh"].update(meshing_option="1", xlength="0.25", ylength="0.25", zlength="0.25",
+                           resolution="0.25")
+    length, width, depth = (float(cfg["mesh"][k]) for k in ("xlength", "ylength", "zlength"))
+    center = [length / 2, width / 2, -depth / 2] if ndims == 3 else [length / 2, -depth / 2]
+    cfg["slip_source"] = dict(slip_option="1", slip_start_time_in_yr="0",
+                         slip_duration_in_yr="0",
+                         band_halfwidth="1.0", patch_center=str(center),
+                         patch_strike="0", patch_dip="45", patch_rake="90",
+                         patch_length=str(width / 2), patch_width=str(depth / 2),
+                         patch_slip="1.0")
+    expected_moment = None
+    if kind != "step":
+        cfg["control"]["fixed_dt"] = "6e6"
+    if kind == "ramp":
+        cfg["slip_source"].update(slip_start_time_in_yr="0.1", slip_duration_in_yr="4.5")
+    if kind in ("magnitude", "subfaults", "pulse-boundary", "wide-scale"):
+        # In the limit dt << h / c, particle motion and objective rotation are
+        # negligible while the prescribed ramp still applies its full increment.
+        cfg["control"].update(gravity="0", surface_process_option="0",
+                              is_quasi_static="no", inertial_scaling="1", fixed_dt="1e-6")
+        cfg["bc"].update(vbc_val_x0="0", vbc_val_x1="0")
+        cfg["ic"]["weakzone_option"] = "0"
+        cfg["mat"].update(rheology_type="elastic", shear_modulus=f"[{SLIP_RIGIDITY}]")
+    if kind in ("magnitude", "pulse-boundary"):
+        magnitude = 4.5
+        cfg["slip_source"].update(slip_option="2", magnitude=str(magnitude), hypocenter=str(center))
+        for key in ("patch_center", "patch_length", "patch_width", "patch_slip"):
+            del cfg["slip_source"][key]
+        expected_moment = 10**(1.5 * magnitude + 9.1)
+        if ndims == 2:
+            # Plane strain reports moment per unit strike length. Use the Wells and
+            # Coppersmith reverse-fault rupture length in metres (table 2A).
+            expected_moment /= 1e3 * 10**(-2.42 + 0.58 * magnitude)
+    if kind == "pulse-boundary":
+        dt = 0.01
+        # Reconstructing the start of step 3 gives a time one ULP below step 2's end.
+        cfg['control']['fixed_dt'] = repr(dt)
+        cfg['slip_source']['slip_start_time_in_yr'] = repr((dt + dt + dt - dt) / year_seconds)
+    if kind == "wide-scale":
+        cfg["control"]["fixed_dt"] = "1e-12"
+        length, width = ("1e154", "1e154") if ndims == 3 else ("1", "1e308")
+        cfg["slip_source"].update(patch_length=length, patch_width=width, patch_slip="1e-310")
+        expected_moment = SLIP_RIGIDITY * 0.01
+    if kind == "subfaults":
+        table = work / f"slip-{kind}-{ndims}d.txt"
+        patch_length, patch_width = width / 2, depth / 2
+        table.write_text(f"{center[0]} {width / 2} {-depth / 2} 0 45 90 1 {patch_length} {patch_width}\n"
+                         f"{center[0] + 500} {width / 2} {-depth / 2} 0 45 90 0.5 {patch_length} {patch_width}\n")
+        cfg["slip_source"] = dict(slip_option="3", subfault_filename=str(table),
+                             slip_start_time_in_yr=str(0.5e-6 / year_seconds),
+                             slip_duration_in_yr=str(3e-6 / year_seconds))
+        expected_moment = SLIP_RIGIDITY * patch_width * 1.5 * (patch_length if ndims == 3 else 1)
+    return cfg, expected_moment
 
 
 def execute(command, directory, env, logname="run.log", expected_failure=False, timeout=180):
@@ -134,6 +209,102 @@ def compare(reference, current, frame, env, source_rate=0.0):
     return exact and "Status: BIT-EXACT" in log
 
 
+def check_slip_source(directory, ndims, frames, source, rigidity, expected_moment, *, kind=None):
+    """Check integrated moment and applied elastic strain on a fixed, homogeneous mesh."""
+    import h5py
+    import numpy as np
+
+    band_frame = next((i for i, active in enumerate(SLIP_BAND_FRAMES.get(kind, ())) if active), 1)
+    with h5py.File(directory / f"result.save.{band_frame:06d}.vtkhdf", "r") as output:
+        band = output["Checkpoint/prescribed slip eigenstrain"][()]
+        volume = output["Checkpoint/volume_old"][()]
+    tensor_norm = np.sqrt(np.sum(band[:, :ndims]**2, axis=1)
+                          + 2 * np.sum(band[:, ndims:]**2, axis=1))
+    moment = np.sqrt(2) * rigidity * (volume @ tensor_norm)
+    np.testing.assert_allclose(moment, expected_moment, rtol=1e-12, atol=0)
+
+    with h5py.File(directory / "result.save.000000.vtkhdf", "r") as initial:
+        initial_elastic = initial["strain"][()] - initial["stress"][()] / (2 * rigidity)
+    start = float(source["slip_start_time_in_yr"])
+    duration = float(source["slip_duration_in_yr"])
+    for frame in frames:
+        with h5py.File(directory / f"result.save.{frame:06d}.vtkhdf", "r") as output:
+            time = output["time_yr"][0]
+            applied = output["strain"][()] - output["stress"][()] / (2 * rigidity) - initial_elastic
+        # Remove the isotropic stress term, which is unrelated to shear eigenstrain.
+        applied[:, :ndims] -= applied[:, :ndims].mean(axis=1, keepdims=True)
+        fraction = np.clip((time - start) / duration, 0, 1) if duration else float(time > start)
+        if kind == "pulse-boundary":
+            # With finite dt, stress rotation perturbs the tensor components. The
+            # projection onto the band measures the cumulative pulse amplitude.
+            amplitude = np.vdot(applied, band) / np.vdot(band, band)
+            np.testing.assert_allclose(amplitude, fraction, rtol=2e-6, atol=1e-12)
+        else:
+            np.testing.assert_allclose(applied, fraction * band, rtol=1e-10,
+                                       atol=1e-12 * np.max(np.abs(band)))
+    return moment
+
+
+def check_slip_band_frames(directory, expected):
+    import h5py
+
+    for frame, present in enumerate(expected):
+        with h5py.File(directory / f"result.save.{frame:06d}.vtkhdf", "r") as output:
+            if ("prescribed slip eigenstrain" in output["Checkpoint"]) != present:
+                raise RuntimeError(f"Unexpected slip band state in {directory.name}, frame {frame}")
+
+
+def check_slip_ramp_clock(ndims, work, run, executable, ranks=None, *, method="explicit"):
+    from shutil import copyfile
+
+    import h5py
+    import numpy as np
+
+    year = 365.2422 * 86400
+    time = 1e14
+    dt = float(np.spacing(time))
+    name = f"slip-ramp-clock-{ndims}d-{method}-" + ("serial" if ranks is None else f"mpi{ranks}")
+    cfg, _ = configure_slip(ndims, "pulse-boundary", work)
+    cfg["control"].update(has_PT="yes" if method == "pt" else "no", PT_option="1",
+                          has_thermal_diffusion="no", has_hydraulic_diffusion="no", fixed_dt=repr(time))
+    cfg["sim"]["max_steps"] = "1"
+    cfg["slip_source"].update(slip_start_time_in_yr=repr(time / year), slip_duration_in_yr=repr(1.25 * dt / year))
+    seed, _ = run(name + "-seed", cfg, executable, ranks)
+    with h5py.File(seed / "result.save.000001.vtkhdf") as saved:
+        assert saved["time_sec"][0] == time
+        initial = saved["strain"][()] - saved["stress"][()] / (2 * SLIP_RIGIDITY)
+    cfg["control"]["fixed_dt"] = repr(dt)
+    cfg["sim"].update(max_steps="3", is_restarting="yes", restarting_from_frame="1",
+                      restarting_from_modelname=str(seed / "result"))
+    reference, _ = run(name, cfg, executable, ranks)
+    with h5py.File(reference / "result.save.000002.vtkhdf") as saved:
+        assert int(saved["Checkpoint/prescribed slip source size"][0]) > 0
+        band = saved["Checkpoint/prescribed slip eigenstrain"][()]
+    for step, fraction in ((2, 0.8), (3, 1)):
+        with h5py.File(reference / f"result.save.{step:06d}.vtkhdf") as saved:
+            assert saved["time_sec"][0] == time + (step - 1) * dt
+            applied = saved["strain"][()] - saved["stress"][()] / (2 * SLIP_RIGIDITY) - initial
+        applied[:, :ndims] -= applied[:, :ndims].mean(axis=1, keepdims=True)
+        np.testing.assert_allclose(np.vdot(applied, band) / np.vdot(band, band), fraction,
+                                   rtol=2e-6, atol=1e-12)
+    cfg["sim"].update(restarting_from_frame="2", restarting_from_modelname=str(reference / "result"))
+    resumed, _ = run(name + "-resumed", cfg, executable, ranks)
+    compare_physical_hdf5(reference, resumed, 3)
+    if method == "explicit":
+        invalid = work / (name + "-invalid-band")
+        invalid.mkdir()
+        filename = "result.save.000002.vtkhdf"
+        copyfile(reference / filename, invalid / filename)
+        with h5py.File(invalid / filename, "r+") as saved:
+            saved["Checkpoint/prescribed slip eigenstrain"][0, 0] = np.inf
+        cfg["sim"].update(max_steps="2", restarting_from_modelname=str(invalid / "result"))
+        rejected, _ = run(name + "-invalid-restart", cfg, executable, ranks, expected_failure=True)
+        log = (rejected / "run.log").read_text()
+        assert "[DES exit 22]" in log and "nonfinite prescribed slip eigenstrain" in log
+        assert not list(rejected.glob("*.vtkhdf"))
+    return reference
+
+
 def metrics(log, elapsed):
     data = {"wall_with_launcher_s": elapsed}
     # The simulation timer excludes MPI initialization and launcher startup.
@@ -186,7 +357,7 @@ def main():
     results = {"comparison": "All VTKHDF and Checkpoint datasets exact and finite; walltime_sec and frame id excluded",
                "executables": {k: str(v) for k, v in executables.items()}, "checks": []}
 
-    def run(name, cfg, exe, ranks=None, threads=1):
+    def run(name, cfg, exe, ranks=None, threads=1, *, expected_failure=False):
         directory = work / name
         directory.mkdir()
         with (directory / "model.cfg").open("w") as f:
@@ -195,7 +366,7 @@ def main():
         if ranks is not None:
             command = launcher + ["-n", str(ranks)] + command
         run_env = dict(env, OMP_NUM_THREADS=str(threads))
-        log, elapsed = execute(command, directory, run_env)
+        log, elapsed = execute(command, directory, run_env, expected_failure=expected_failure)
         return directory, metrics(log, elapsed)
 
     # Keep example geometry, materials and physics. Only cap run duration and
@@ -385,6 +556,94 @@ def main():
         results["checks"].append(dict(case="gvs", ranks=ranks, bit_exact=exact, timing=timing))
         print(f"gvs: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
               flush=True)
+
+    # Prescribed slip: root selects the band on its whole mesh and the ranks get their rows. A
+    # step of slip builds the band at the first step and frees it at the next. The finite ramp
+    # crosses remeshes and an MPI checkpoint, then frees the band before the last output.
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        for kind, (steps, interval) in SLIP_CASES.items():
+            cfg, expected_moment = configure_slip(ndims, kind, work)
+            name = f"slip-{kind}-{ndims}d"
+            frames = range(1, steps // interval + 1)
+            serial = executables["serial" if ndims == 2 else "serial3d"]
+            mpi = executables["mpi" if ndims == 2 else "mpi3d"]
+            reference, baseline = run(f"{name}-parent", cfg, serial)
+            builds = (reference / "run.log").read_text().count("Prescribed slip: eigenstrain band")
+            if not builds or (kind == "ramp" and not baseline["remeshes"]):
+                raise RuntimeError(f"{name}: the serial run built no band or did not remesh")
+            if kind in SLIP_BAND_FRAMES:
+                check_slip_band_frames(reference, SLIP_BAND_FRAMES[kind])
+            if expected_moment is not None:
+                moment = check_slip_source(reference, ndims, frames, cfg["slip_source"], SLIP_RIGIDITY,
+                                           expected_moment, kind=kind)
+                print(f"{name}: moment {moment:.8e}, integrated elastic response verified", flush=True)
+            for ranks in (r for r in args.ranks if r > 1):
+                current, timing = run(f"{name}-mpi{ranks}", cfg, mpi, ranks)
+                if (current / "run.log").read_text().count("Prescribed slip: eigenstrain band") != builds:
+                    raise RuntimeError(f"{name}: ranks={ranks} built the band a different number of times")
+                if "PrescribedSlip" not in timing["kernels"]:
+                    raise RuntimeError(f"{name}: ranks={ranks} never ran the PrescribedSlip operation")
+                exact = all(compare(reference, current, frame, env) for frame in frames)
+                compare_physical_hdf5(reference, current, 0)
+                results["checks"].append(dict(case=name, ranks=ranks, bit_exact=exact, timing=timing))
+                print(f"{name}: ranks={ranks}: {'bit-exact' if exact else 'within regression tolerance'}",
+                      flush=True)
+            if kind == "ramp":
+                written = current
+                cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(written / "result"),
+                                  restarting_from_frame="2")
+                current, timing = run(f"{name}-restart", cfg, mpi, 2)
+                exact = compare(reference, current, 4, env)
+                results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=exact,
+                                              timing=timing, checkpoint_source=str(written)))
+                print(f"{name}: restart on two ranks from an MPI checkpoint inside the ramp: "
+                      f"{'bit-exact' if exact else 'within regression tolerance'}", flush=True)
+            if kind == "subfaults":
+                table = Path(cfg["slip_source"]["subfault_filename"])
+                cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(reference / "result"),
+                                  restarting_from_frame="2")
+                equivalent = work / f"{name}-equivalent.txt"
+                equivalent.write_text("# Same source in a new file\n" + table.read_text())
+                cfg["slip_source"]["subfault_filename"] = str(equivalent)
+                resumed, timing = run(f"{name}-restart", cfg, mpi, 2)
+                for frame in range(3, steps + 1):
+                    compare_physical_hdf5(reference, resumed, frame)
+                results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=True, timing=timing))
+
+                changed = work / f"{name}-changed.txt"
+                rows = [line.split() for line in table.read_text().splitlines()]
+                rows[0][6] = "2"
+                changed.write_text("".join(" ".join(row) + "\n" for row in rows))
+                cfg["slip_source"]["subfault_filename"] = str(changed)
+                for difference in ("amplitude", "disabled"):
+                    if difference == "disabled":
+                        cfg["slip_source"]["slip_option"] = "0"
+                    rejected, _ = run(f"{name}-restart-{difference}", cfg, mpi, 2, expected_failure=True)
+                    log = (rejected / "run.log").read_text()
+                    if ("[DES exit 22]" not in log or
+                            "Cannot change the prescribed slip source during an active ramp" not in log):
+                        raise RuntimeError(f"{name}: {difference} restart did not report a source mismatch")
+                print(f"{name}: equivalent source restarts exactly; changed and disabled sources are rejected",
+                      flush=True)
+
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        serial = executables["serial" if ndims == 2 else "serial3d"]
+        mpi = executables["mpi" if ndims == 2 else "mpi3d"]
+        for method in ("explicit", "pt"):
+            name = f"slip-ramp-clock-{ndims}d-{method}"
+            reference = check_slip_ramp_clock(ndims, work, run, serial, method=method)
+            current = check_slip_ramp_clock(ndims, work, run, mpi, 2, method=method)
+            if method == "pt":
+                from run_pt_mpi import compare_outputs
+
+                comparison = compare_outputs(reference, current, rtol=1e-8, atol=1e-12)
+            else:
+                for frame in (2, 3):
+                    compare_physical_hdf5(reference, current, frame)
+                comparison = dict(bit_exact=True)
+            results["checks"].append(dict(case=name, ranks=2, **comparison))
+            verdict = "bit-exact" if comparison["bit_exact"] else "within PT tolerance"
+            print(f"{name}: partial and final slip, restart bit-exact, MPI fields {verdict}", flush=True)
 
     # Surface option 1 runs on the ranks between mesh checks, so the 3D checkpoints written
     # between them hold surface accumulators collected from the ranks.

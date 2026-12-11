@@ -45,4 +45,12 @@ jobs:
         make; make install
     - name: make 3d
       run: make ndims=3 useexo=1
-    
+
+    # The build reads no mesh. A wrong node number in the import stops this run at startup,
+    # with exit 61.
+    - name: run the exodus example for 10 steps
+      working-directory: examples
+      run: |
+        sed 's/^#max_steps = .*/max_steps = 10/' kenner_and_segall.cfg > exo-10-steps.cfg
+        grep -qx 'max_steps = 10' exo-10-steps.cfg
+        OMP_NUM_THREADS=2 ../dynearthsol3d exo-10-steps.cfg

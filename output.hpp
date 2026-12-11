@@ -95,5 +95,8 @@ public:
 
 };
 
+// "<modelname>.<kind>.NNNNNN.vtkhdf": kind is "save" for a frame, "marker" for its marker file.
+std::string frame_filename(const std::string& modelname, const char *kind, int frame);
+
 
 #endif

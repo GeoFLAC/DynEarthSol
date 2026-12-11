@@ -33,6 +33,7 @@
 #include "mpi_simulation.hpp"
 #include "output.hpp"
 #include "phasechanges.hpp"
+#include "prescribed_slip.hpp"
 #include "pseudo_transient.hpp"
 #include "remeshing.hpp"
 #include "rheology.hpp"
@@ -329,10 +330,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
     std::cout << "Initializing mesh and field data from a checkpoint frame...\n";
 
-    char filename_save[256];
-    std::snprintf(filename_save, 255, "%s.save.%06d.vtkhdf",
-                  param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
-    HDF5Input bin(filename_save);
+    const std::string filename_save = frame_filename(param.sim.restarting_from_modelname, "save",
+                                                     param.sim.restarting_from_frame);
+    HDF5Input bin(filename_save.c_str());
     std::cout << "  Reading " << filename_save << "...\n";
 
     // The step and the mesh sizes come from the frame, which holds them as every frame of
@@ -380,17 +380,16 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // (sim.has_separate_marker_file of the run that wrote it).
     std::unique_ptr<HDF5Input> marker_file;
     if (!bin.has_array("markerset.nmarkers")) {
-        char filename[256];
-        std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf",
-                      param.sim.restarting_from_modelname.c_str(), param.sim.restarting_from_frame);
-        std::FILE *exists = std::fopen(filename, "r");
+        const std::string filename = frame_filename(param.sim.restarting_from_modelname, "marker",
+                                                    param.sim.restarting_from_frame);
+        std::FILE *exists = std::fopen(filename.c_str(), "r");
         if (exists == nullptr)
             die_error(EXIT_IO_RESTART, filename_save, " holds no markers, and its marker file ",
                       filename, " is missing. A run with sim.has_marker_output = no writes neither, "
                       "so it cannot restart.");
         std::fclose(exists);
         std::cout << "  Reading the markers from " << filename << "...\n";
-        marker_file = std::make_unique<HDF5Input>(filename);
+        marker_file = std::make_unique<HDF5Input>(filename.c_str());
         // A marker file of another step holds markers of another mesh.
         int marker_steps;
         marker_file->read_scalar(marker_steps, "steps");
@@ -600,6 +599,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.plstrain, "plastic strain");
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
+        read_prescribed_slip_checkpoint(param, var, bin);
         bin.read_array(*var.radiogenic_source, "radiogenic source");
         bin.read_array(*var.ppressure, "pore pressure");
         if (param.control.has_hydraulic_diffusion) {
@@ -625,7 +625,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.initial_equilibrium_done = var.steps > 0;
             }
         }
-        // previous-step volume for volumetric strain rate.
+        // The previous step's volume, for the volumetric strain rate; a top element's also
+        // holds its growth by the surface move.
         bin.read_array(*var.volume_old, "volume_old");
 
         bin.read_array(*var.surfinfo.edvacc_surf, "dv surface acc");
@@ -668,6 +669,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             for (int i = 0; i < var.surfinfo.ntop; ++i)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
+        bin.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
     }
@@ -1349,6 +1351,7 @@ int main(int argc, const char* argv[])
 #ifdef NPROF_DETAIL
         nvtxRangePush("kernel");
 #endif
+        const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
         if (param.control.has_thermal_diffusion)
@@ -1356,6 +1359,11 @@ int main(int argc, const char* argv[])
 
         if (param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
+
+        // Before the mechanics, whose update_stress() reads the eigenstrain, and after
+        // refresh_elem_cache(), whose shear moduli the band's moment report reads.
+        if (param.source.slip_option != 0)
+            prepare_prescribed_slip(param, var, step_start_time);
 
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var));

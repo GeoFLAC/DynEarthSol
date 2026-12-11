@@ -15,6 +15,7 @@
 #include "matprops.hpp"
 #include "hydraulics.hpp"
 #include "output.hpp"
+#include "prescribed_slip.hpp"
 #include "mpi_simulation.hpp"
 #include "monitor.hpp"
 #include "point_sources.hpp"
@@ -296,6 +297,14 @@ std::uint64_t new_frame_id()
 } // anonymous namespace
 
 
+std::string frame_filename(const std::string& modelname, const char *kind, int frame)
+{
+    char number[16];  // "-2147483648" is 11 characters
+    std::snprintf(number, sizeof(number), "%06d", frame);
+    return modelname + '.' + kind + '.' + number + ".vtkhdf";
+}
+
+
 void Output::_write(const Variables& var, bool is_checkpoint, bool disable_averaging,
                     CheckpointStage stage)
 {
@@ -328,9 +337,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     const bool alias_averages = !use_held && is_checkpoint &&
                                 param_.sim.is_outputting_averaged_fields && average_interval > 1;
 
-    char filename[256];
-    std::snprintf(filename, 255, "%s.save.%06d.vtkhdf", modelname.c_str(), frame);
-    HDF5Output bin(filename, hdf5_compression_level,
+    const std::string filename = frame_filename(modelname, "save", frame);
+    HDF5Output bin(filename.c_str(), hdf5_compression_level,
                    may_overwrite_ && (frame == start_frame_));
 
     // The frame's metadata, written alike into the frame and its marker file.
@@ -446,11 +454,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         write_checkpoint_arrays(bin, var, stage);
 
     const bool backup = may_overwrite_ && (frame == start_frame_);
-    std::snprintf(filename, 255, "%s.marker.%06d.vtkhdf", modelname.c_str(), frame);
+    const std::string marker_filename = frame_filename(modelname, "marker", frame);
     if (!(has_marker_output && param_.sim.has_separate_marker_file)) {
         // A marker file that an earlier run left under this name is not of this frame.
-        if (backup) rename_to_old_backup(filename);
-        else std::remove(filename);
+        if (backup) rename_to_old_backup(marker_filename.c_str());
+        else std::remove(marker_filename.c_str());
     }
     if (has_marker_output) {
         const auto write_markers = [&var](HDF5Output& out) {
@@ -460,7 +468,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             }
         };
         if (param_.sim.has_separate_marker_file) {
-            HDF5Output marker_bin(filename, hdf5_compression_level, backup);
+            HDF5Output marker_bin(marker_filename.c_str(), hdf5_compression_level, backup);
             write_markers(marker_bin);
             // The grid's sizes, of the type the frame's grid block holds them in.
             marker_bin.write_fieldData(long(var.nnode), "nnode");
@@ -743,6 +751,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(*var.fluid_balance, "fluid balance");
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
+    write_prescribed_slip_checkpoint(param_, var, bin);
     if (param_.control.has_PT) {
         if (param_.control.PT_use_running_scale) {
             bin.write_scalar(var.PT_initial_residual_max, "PT initial residual maximum");
@@ -782,6 +791,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
             dh_n[(*var.surfinfo.top_nodes)[i]] = (*var.surfinfo.dh)[i];
         bin.write_point_array(dh_n, "surface dh");
     }
+    // compute_dt reads it, and a restart can call compute_dt (a resumed remesh, changed dt
+    // controls) before surface_processes sets it again.
+    bin.write_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
 
     // Restored side-wall columns (remeshing_option 13, SideProfile): side_prof_sizes = {nnode,
     // nelem, 2D node-support size / 3D facet count}, NSIDEWALL each, then the per-wall arrays.

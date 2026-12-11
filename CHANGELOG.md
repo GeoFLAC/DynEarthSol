@@ -195,6 +195,18 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
   compatibility*, up to three times, when every failed job failed because no
   runner took it or its container pull failed ([#164]).
+- Prescribed fault slip, `[slip_source]` section: `slip_source.slip_option = 1` puts the
+  slip of one rectangular patch (a segment in 2D) set by `slip_source.patch_*` into
+  the band of elements within `slip_source.band_halfwidth` of it, as an eigenstrain
+  ramped over `slip_source.slip_duration_in_yr`. The band's moment is exact on any
+  mesh, and the log reports it. Off by default ([#172]).
+- `slip_source.slip_option = 2` builds the patch from an earthquake's moment
+  magnitude, hypocenter and mechanism, sized by Wells and Coppersmith (1994);
+  `slip_source.slip_option = 3` reads a table of patches, which
+  `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
+  `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
+  half-space solution: within 2% at a 1 km mesh. CPU and GPU MPI builds
+  support all prescribed-slip options ([#172]).
 - `sim.has_separate_marker_file = yes` writes each frame's markers to
   `modelname.marker.NNNNNN.vtkhdf`, with the frame's time, step and provenance;
   a restart reads either layout and stops with exit 22 on a marker file of
@@ -398,6 +410,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   and DES writes no `.chkpt` files; frames are larger. DES restarts
   only from frames of this layout (revision 5): convert an older checkpoint
   with `utils/convert_checkpoint.py` ([#165]).
+- **Breaking.** Frames hold the surface-process speed that the time step
+  reads, and their revision is 5.1: a `restart_revision` attribute beside
+  `revision`. A frame written before this restarts only after
+  `utils/convert_checkpoint.py`; a direct restart stops with exit 22 ([#181]).
 - **Breaking.** `sim.checkpoint_frame_interval` and `sim.has_initial_checkpoint`
   are retired; a config file that sets them stops at input ([#165]).
 - **Breaking.** `plastic strain-rate` is the step's plastic strain rate in 1/s,
@@ -485,6 +501,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
 
+- The *macOS build* workflow runs on a self-hosted macOS runner of the
+  repository when one is online and idle, else on `macos-latest`; a pull
+  request from a fork always runs on `macos-latest` ([#181]).
+- The *macOS build* workflow checks a short 3D run with remeshing for memory
+  leaks with Apple's `leaks` tool ([#181]).
+
 ### Fixed
 
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
@@ -532,6 +554,21 @@ For a release, the full auto-generated list of merged pull requests is in its
   TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
   six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
   of 8.7e-5 ([#169]).
+- Prescribed slip computes each increment from the actual step endpoints so
+  a pulse at a floating-point step boundary is applied once ([#172]).
+- Prescribed slip compares elapsed time with the ramp duration to preserve
+  partial increments when the absolute end time rounds down ([#172]).
+- Reject nonfinite eigenstrain when resuming an active prescribed-slip ramp ([#172]).
+- Normalize representable prescribed-slip eigenstrain components when the area
+  to band volume ratio exceeds the floating-point range ([#172]).
+- MPI sends only the eigenstrain field when building a prescribed-slip band.
+  Each rank releases its copy when the source ends ([#172]).
+- A restart during an active prescribed-slip ramp rejects changed source values
+  when the checkpoint contains the original inputs ([#172]).
+- Prescribed slip rejects nonfinite source parameters and subfault rows that do
+  not contain exactly nine finite values ([#172]).
+- Prescribed slip checks that patch area, potency, moment and eigenstrain are
+  representable before applying them to the stress update ([#172]).
 - `mat.visc_activation_volume` lowered the viscosity under compression: the
   creep law added V times the mean stress, negative in compression, to the
   activation energy. It now adds P·V with P the pressure, positive in compression.
@@ -567,6 +604,19 @@ For a release, the full auto-generated list of merged pull requests is in its
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
   rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
+- Elements at the top surface follow their own volume change again, as before
+  2.0.0 ([#25]): the mean stress of `maxwell`, `elasto-visco-plastic` and
+  `elasto-visco-plastic-rsf` did not, and without hydraulic diffusion a top
+  element that grew lost stress and strain in every step, for every rheology. In
+  plane strain, a grown element's out-of-plane stress now shrinks with the rest
+  of its stress. Under `bc.has_water_loading` (the default), the deposited share
+  of a grown element below `control.surf_base_level` takes the water pressure at
+  its top as its stress, where it took zero, in every rheology but `viscous`:
+  10 m of sediment 4 km deep sank a 1 km elastic column 5 times too far. Results
+  change in those three rheologies wherever the top deforms, except in the porous
+  elements of a hydraulic run, without hydraulic diffusion in the others where a
+  top element grows, and under water loading where one grows below sea level
+  ([#181]).
 
 - Fixed-property saturated remeshing preserves global linear Biot excess
   content and its pending pressure buffer separately. Geometric domain
@@ -830,8 +880,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - OpenACC builds by nvc++ 26.5: a pseudo-transient run no longer stops with
   CUDA error 700, and the GPU MPI build compiles with CUDA 13 ([#152]).
 - A build with the system HDF5 of Fedora or RHEL no longer records `/usr/lib64`
-  as an rpath, so an MPI that ships its own libraries links against them
-  ([#152]).
+  as an rpath, so an MPI that ships its own libraries links against them, also
+  when `LD_LIBRARY_PATH` names a system directory ([#152], [#181]).
 - Under `mpirun`, each line that an MPI executable writes to stderr reaches the
   log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
   output ([#163]).
@@ -848,6 +898,16 @@ For a release, the full auto-generated list of merged pull requests is in its
   mesh check writes its regular frames on the next mesh checks;
   `sim.output_step_interval = 0` writes no frames by step, as when unset, also
   with `control.use_global_velocity_scaling`, which stopped with SIGFPE ([#165]).
+- A restart from a frame at a mesh-quality check continues bit-exactly also when
+  surface processes move the top faster than the side walls; it took another dt
+  ([#181]).
+- A model name that gives a frame path of 255 characters or more runs and
+  restarts. The frame and marker file names were cut, so the frames got a wrong
+  name or the run stopped with exit 20 ([#181]).
+- A run from an ExodusII mesh (`mesh.meshing_option = 95`) no longer stops at
+  startup with `0-th segment is not on any element`, exit 61 ([#181]).
+- `2vtk.py` writes the time of a `.vtu` in years of 365.2422 days, as DES
+  does; it used 365.2425 days, which is 0.1 yr off at 126 kyr ([#181]).
 
 ### Removed
 
@@ -1053,4 +1113,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
+[#172]: https://github.com/GeoFLAC/DynEarthSol/pull/172
 [#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174
+[#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181

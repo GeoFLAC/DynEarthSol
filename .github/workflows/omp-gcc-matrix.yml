@@ -6,6 +6,8 @@ permissions:
 # Two gates for OpenMP pragma correctness:
 #   1. compile-matrix: g++ 8-15 hard-error on default(none) data-sharing
 #      violations, whose rules changed across versions (gcc 8 vs 9+).
+#      g++ 15 also parses the code inside `#ifdef ACC`
+#      (scripts/acc-syntax-check.sh).
 #   2. thread-count-check: 1-thread vs 4-thread runs compared with
 #      compare.py, which tolerates reduction round-off (<1e-8) but fails
 #      on race-sized divergence or NaN.
@@ -20,6 +22,7 @@ on:
       - 'Makefile'
       - '.github/workflows/omp-gcc-matrix.yml'
       - '.github/workflows/scripts/install-debian-deps.sh'
+      - '.github/workflows/scripts/acc-syntax-check.sh'
   workflow_dispatch:
 
 concurrency:
@@ -56,6 +59,11 @@ jobs:
 
       - name: make 3d openmp
         run: make -j4 ndims=3 opt=2 openmp=1
+
+      # One version is enough: the check is for what nvc++ does not report.
+      - name: parse the OpenACC code
+        if: matrix.gcc == 15
+        run: bash .github/workflows/scripts/acc-syntax-check.sh opt=2 openmp=1
 
   thread-count-check:
     runs-on: ubuntu-latest
