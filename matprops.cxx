@@ -433,7 +433,7 @@ void MatProps::refresh_material_tensors(int nelem)
     if (!material_thermal_shapes.empty()) thermal_cache.assign(nelem, DiffusionShape());
     if (!material_ti && permeability_cache.empty() && thermal_cache.empty()) return;
 
-    #pragma omp parallel for default(none) shared(identity) firstprivate(nelem)
+    #pragma omp parallel for default(none) firstprivate(nelem)
     for (int e = 0; e < nelem; ++e) {
         const auto& counts = elemmarkers[e];
         const int total = std::accumulate(counts.begin(), counts.end(), 0);
@@ -468,7 +468,7 @@ void MatProps::refresh_material_tensors(int nelem)
                 ? Vector<6>{elastic_operator[e][0][0] + elastic_operator[e][0][1] + elastic_operator[e][0][2],
                             elastic_operator[e][1][0] + elastic_operator[e][1][1] + elastic_operator[e][1][2],
                             elastic_operator[e][2][0] + elastic_operator[e][2][1] + elastic_operator[e][2][2]}
-                : solve_cholesky(cholesky(stiffness), identity);
+                : solve_cholesky(cholesky(stiffness), Vector<6>{1, 1, 1});
             cache_props[std::size_t(e)*MP_STRIDE + MPC_BULKM] = 1 / (normal[0] + normal[1] + normal[2]);
         }
     }
