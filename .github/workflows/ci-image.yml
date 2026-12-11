@@ -94,12 +94,37 @@ jobs:
           # own schedule must not rebuild an existing tag.
           REBUILD: ${{ github.event_name == 'schedule' && github.workflow == 'CI image' }}
           LATEST: ${{ inputs.latest && github.event_name == 'push' && github.ref_name == 'master' }}
+          CONTEXT: ${{ inputs.context }}
         run: |
           # A missing file must stop the run, not hash cat's empty output.
           set -o pipefail
           # Locally: cat <the files> | sha256sum | cut -c1-12
           # shellcheck disable=SC2086 # FILES is a list of paths
           tag=$(cat $FILES | sha256sum | cut -c1-12)
+          # With the repository as context, a file that a COPY or ADD takes but
+          # the tag does not hash would change the image while its tag stays.
+          if [[ -n "$CONTEXT" ]]; then
+            dockerfile=${FILES%% *}
+            # One line each, shell form: the sources are the words between the
+            # instruction (and its --flags) and the destination.
+            sources=$(awk '/^(COPY|ADD)[ \t]/ && !/--from=/ {
+                if ($0 ~ /\\$/ || $0 ~ /\[/) { print "UNPARSED:" NR; next }
+                for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' "$dockerfile")
+            set -f  # a wildcard source stays a word, and fails the check below
+            for src in $sources; do
+              if [[ "$src" == UNPARSED:* ]]; then
+                echo "::error::$dockerfile line ${src#UNPARSED:}: write the COPY or ADD on one line in shell form, so that resolve can check its sources."
+                exit 1
+              fi
+              path=${CONTEXT%/}/$src
+              path=${path#./}
+              if [[ " $FILES " != *" $path "* ]]; then
+                echo "::error::$dockerfile takes $src from the context, but the tag does not hash it: add $path to the files input."
+                exit 1
+              fi
+            done
+            set +f
+          fi
           image="ghcr.io/${OWNER,,}/dynearthsol/$NAME:$tag"
           if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
             exists=true
