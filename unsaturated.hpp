@@ -135,20 +135,25 @@ inline double equivalent_pore_pressure(const SaturationLaw &r, double p)
 // skipped, so they never set the saturation threshold.
 
 // Pore content sum_k [w_k*(1 - Sr_k)*Se_k(x) - f_k*(1 - S_k(x))*x] and,
-// optionally, its x-derivative.
+// optionally, its x-derivative. law(k) returns a reference that stays valid
+// for the call; consecutive entries of one law share its Se(x) evaluation.
 #pragma acc routine seq
 template <class Patch>
 inline double pore_content(const Patch &patch, double x, double *slope = nullptr)
 {
     double c = 0, dc = 0;
+    const SaturationLaw *last = nullptr;
+    double se = 0, dse = 0;
     for (int k = 0; k < patch.size(); ++k) {
         const SaturationLaw &r = patch.law(k);
         if (r.model == saturation_full) continue;
         const double weight = patch.weight(k);
         if (weight == 0) continue;
         const double w = weight * (1 - r.sr);
-        double dse = 0;
-        const double se = effective_saturation(r, x, slope ? &dse : nullptr);
+        if (&r != last) {
+            se = effective_saturation(r, x, slope ? &dse : nullptr);
+            last = &r;
+        }
         c += w * se;
         if (slope) dc += w * dse;
         const double fluid = patch.fluid(k);

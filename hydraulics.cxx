@@ -175,6 +175,12 @@ const int fluid_slot = NODES_PER_ELEM + 1;
 const int pressure_d_slot = NODES_PER_ELEM + 2;
 const int equivalent_e_slot = NODES_PER_ELEM + 3;
 
+// With partial saturation, the fixed-stress term that the saturation does not
+// scale: the buffer L*D*V/(N*dt) when the source is the strain rate, else L
+// for the Bishop correction. A saturated run folds the buffer into the source.
+const int coupling_slot = NODES_PER_ELEM + 4;
+static_assert(coupling_slot < NODES_PER_ELEM*3, "the element scratch holds every slot");
+
 // Saturation laws in the fixed-stress branch with pressure feedback.
 inline bool has_bishop_correction(const Param &param, const Variables &var)
 {
@@ -203,7 +209,7 @@ void pressure_increments(const Variables &var, const double_vec &ppressure, cons
     for (int e = 0; e < owned; ++e) {
         const auto value = element_pressure<true>(var,e,ppressure,dppressure,true,false);
         work[e][pressure_d_slot] = value.increment;
-        work[e][equivalent_e_slot] = value.equivalent_increment;
+        if (var.mat->has_partial_saturation) work[e][equivalent_e_slot] = value.equivalent_increment;
     }
 }
 
@@ -661,22 +667,23 @@ void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& 
 
 struct PressureElement {
     double grad[NDIMS][NODES_PER_ELEM];
-    double mobility, volume, weight, source, buffer, lag, pore_weight, fluid_weight;
+    double mobility_volume, weight, source;
 };
 
 // Coefficients held fixed while pressure advances over one mechanical step.
+// With partial saturation the element's pore and fluid weights and its
+// coupling term go to its scratch slots, which keep them over the substeps.
 #pragma acc routine seq
 static void pressure_element(const Param &param, const Variables &var, int e,
                              const tensor_t &stress, const double_vec &old_mean_stress,
-                             ConstElemCacheAccessor tr, bool mean_stress, bool fixed_stress_strain,
+                             ElemCacheAccessor tr, bool mean_stress, bool fixed_stress_strain,
                              PressureElement &coef)
 {
     const double volume = (*var.volume)[e];
     const double alpha = var.mat->alpha_biot(e);
-    coef.mobility = hydraulic_mobility(*var.mat, e);
-    coef.volume = volume;
-    coef.pore_weight = coef.fluid_weight = 0;
-    if (var.mat->has_partial_saturation) {
+    const bool partial = var.mat->has_partial_saturation;
+    coef.mobility_volume = hydraulic_mobility(*var.mat, e) * volume;
+    if (partial) {
         // Pore volume per node, per unit of a material's markers times its
         // reference porosity; see element_effective_saturation(). The fluid
         // weight shares the fluid storage of the pores the same way.
@@ -684,11 +691,9 @@ static void pressure_element(const Param &param, const Variables &var, int e,
         double pores = 0;
         for (int m = 0; m < var.mat->nmat; ++m)
             pores += markers[m] * var.mat->pore_share(m);
-        if (pores > 0) {
-            coef.pore_weight = volume * var.mat->phi(e) / (NODES_PER_ELEM * pores);
-            if (var.mat->saturation_weighted_storage)
-                coef.fluid_weight = volume * hydraulic_fluid_storage(*var.mat, e) / (NODES_PER_ELEM * pores);
-        }
+        tr[pore_slot] = pores > 0 ? volume * var.mat->phi(e) / (NODES_PER_ELEM * pores) : 0;
+        if (var.mat->saturation_weighted_storage)
+            tr[fluid_slot] = pores > 0 ? volume * hydraulic_fluid_storage(*var.mat, e) / (NODES_PER_ELEM * pores) : 0;
     }
     coef.weight = var.mat->rho_fluid_reference(e) * param.control.gravity;
     coef.source = 0;
@@ -700,10 +705,14 @@ static void pressure_element(const Param &param, const Variables &var, int e,
         // Match the volume rate used by the anti-locking constitutive update.
         coef.source = alpha * (*var.edvoldt)[e] * volume / NODES_PER_ELEM;
     }
-    coef.lag = fixed_stress_strain || has_bishop_correction(param, var)
-        ? hydraulic_fixed_stress_lag(*var.mat, e) : 0;
-    coef.buffer = fixed_stress_strain ? coef.lag * tr[pressure_d_slot] * volume /
-                  (NODES_PER_ELEM * var.dt) : 0;
+    if (fixed_stress_strain) {
+        const double buffer = hydraulic_fixed_stress_lag(*var.mat, e) * tr[pressure_d_slot] * volume /
+                              (NODES_PER_ELEM * var.dt);
+        if (partial) tr[coupling_slot] = buffer;
+        else coef.source -= buffer;
+    } else if (has_bishop_correction(param, var)) {
+        tr[coupling_slot] = hydraulic_fixed_stress_lag(*var.mat, e);
+    }
     get_shape_gradients(var, e, coef.grad);
 }
 
@@ -750,23 +759,22 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
                              tmp_result[e], mean_stress, fixed_stress_strain, local);
         const PressureElement &coef = prepared ? prepared[e] : local;
         double pe = coef.source;
-        double mobility = coef.mobility;
-        double chi = 1;
+        double kv_pressure = coef.mobility_volume;
         if (has_partial_saturation) {
-            const int_vec &markers = (*var.elemmarkers)[e];
-            mobility *= element_mean_relative_permeability(*var.mat, markers, conn, ppressure, feedback ? &chi : nullptr);
+            double chi = 1;
+            const double kr = element_mean_relative_permeability(*var.mat, (*var.elemmarkers)[e], conn,
+                                                                 ppressure, feedback ? &chi : nullptr);
+            const double volume = (*var.volume)[e];
+            kv_pressure = hydraulic_mobility(*var.mat, e) * kr * volume;
             if (chi != 1) pe *= chi;
-            tr[pore_slot] = coef.pore_weight;
-            if (weighted_storage) tr[fluid_slot] = coef.fluid_weight;
+            if (fixed_stress_strain)
+                pe -= tr[coupling_slot];
+            else if (bishop_term) {
+                const double correction = chi * tr[equivalent_e_slot] - tr[pressure_d_slot];
+                if (correction != 0)
+                    pe += tr[coupling_slot] * correction * volume / NODES_PER_ELEM / var.dt;
+            }
         }
-        if (fixed_stress_strain)
-            pe -= coef.buffer;
-        else if (bishop_term) {
-            const double correction = chi * tr[equivalent_e_slot] - tr[pressure_d_slot];
-            if (correction != 0)
-                pe += coef.lag * correction * coef.volume / NODES_PER_ELEM / var.dt;
-        }
-        const double kv_pressure = mobility * coef.volume;
         source += pe * NODES_PER_ELEM * dt;
         // One potential gradient and flux per element, shared by its nodes.
         double drive[NDIMS], flux[NDIMS];
