@@ -1747,7 +1747,12 @@ double compute_dt(const Param& param, Variables& var)
             }
             // Use the same CFL safety factor (1/5) as global_dt_min below.
             if (!param.control.is_quasi_static) {
-                const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e));
+                // Pores at residual saturation give the lowest density, and the
+                // saturated undrained modulus bounds a partly saturated one, so
+                // this speed bounds that of every saturation.
+                const double sat = var.mat->has_partial_saturation
+                    ? element_residual_saturation(*var.mat, (*var.elemmarkers)[e]) : 1;
+                const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e, sat));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));
             } else {
                 // rho_fict = K/(S*v)^2. Divide this length by S*v after
@@ -1915,9 +1920,12 @@ void compute_mass(const Param &param, const Variables &var,
                                std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
                     : pseudo_speed;
                 rho = var.mat->bulkm(e) / (speed * speed);
+            } else if (param.control.has_hydraulic_diffusion) {
+                // The density gravity loads: pores filled to the element saturation.
+                rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
+                                                      : hydraulic_bulk_density(*var.mat, e);
             } else {
-                rho = param.control.has_hydraulic_diffusion
-                    ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+                rho = var.mat->rho(e);
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;

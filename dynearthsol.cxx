@@ -184,7 +184,7 @@ void init(const Param& param, Variables& var)
                 if (!hydraulic_element(*var.mat, e)) continue;
                 const auto pressure = element_pressure<false>(var, e, *var.ppressure,
                                                               *var.dppressure, false, true);
-                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.mean;
+                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.equivalent;
                 const double normal_strain = effective / var.mat->bulkm(e) / NDIMS;
                 for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] = normal_strain;
             }
@@ -1349,9 +1349,15 @@ int main(int argc, const char* argv[])
             update_strain_rate(var, *var.strain_rate);
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
-            if (hydraulic_strain_form(param))
+            if (hydraulic_strain_form(param)) {
                 update_pore_pressure(param, var, *var.ppressure, *var.dppressure,
                     *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
+                // The physical mass of partly saturated pores follows the
+                // pressure that update_force() weighs by gravity.
+                if (!param.control.is_quasi_static && var.mat->has_partial_saturation)
+                    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
+                                 *var.tmass, *var.hmass, *var.ymass, *var.tmp_result, false);
+            }
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
                 *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
                 *var.strain_rate,
@@ -1384,7 +1390,10 @@ int main(int argc, const char* argv[])
             // Before update_mesh(): its compute_mass() then sees the converted
             // composition, for the next step and for a restart from this step,
             // which rebuilds the masses from it.
+            int_vec2D before;
+            if (var.mat->has_partial_saturation) before = *var.elemmarkers;
             phase_changes(param, var);
+            if (var.mat->has_partial_saturation) check_saturation_phase_change(var, before);
 #ifdef USEMPI
             if (!var.mpi || !var.mpi->distributed())
 #endif

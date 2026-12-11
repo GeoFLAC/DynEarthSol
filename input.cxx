@@ -1135,7 +1135,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.undrained_uniaxial_load", opt::value<double>(&p.ic.undrained_uniaxial_load)->default_value(0.0),
          "Compressive uniaxial load in Pa for pore_pressure_option=0. Initializes the uniform "
          "undrained pressure increment of a laterally confined column using a reference material. "
-         "Set a top traction to load the solid.")
+         "Set a top traction to load the solid. With a pore saturation law, every loaded node must stay "
+         "at or above the air entry pressure.")
         ("ic.excess_pore_pressure", opt::value<double>()->default_value(0.0),
          "Legacy alias for ic.undrained_uniaxial_load.")
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
@@ -1381,6 +1382,28 @@ static void declare_parameters(opt::Registry &cfg,
          "Pore-pressure coefficient for the yield law '[d0, d1, ...]' (no unit). One gives Terzaghi effective stress.")
         ("mat.bulk_modulus_s", opt::list(),
          "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
+        ("mat.pore_saturation_option", opt::list()->default_value("[0]"),
+         "Pore saturation law of the materials '[m0, m1, ...]', with suction s = -p "
+         "and relative permeability kr: 0 saturated; 1 van Genuchten-Mualem, "
+         "Se = (1 + (alpha*s)^n)^(-m), m = 1 - 1/n, kr = Se^(1/2)*(1 - (1 - Se^(1/m))^m)^2; "
+         "2 Brooks-Corey-Burdine, Se = (alpha*s)^(-n) above the air-entry suction 1/alpha, "
+         "kr = Se^(3 + 2/n); 3 Gardner, Se = kr = exp(-alpha*s), one alpha for both. "
+         "Saturation S = Sr + (1 - Sr)*Se. A phase change must join materials that hold "
+         "the same saturation at the pressure where it occurs.")
+        ("mat.pore_saturation_alpha", opt::list()->default_value("[1e-4]"),
+         "Pore saturation alpha of the materials '[d0, d1, ...]' (1/Pa). An alpha per metre "
+         "of pressure head converts as alpha/(rho_f*g).")
+        ("mat.pore_saturation_n", opt::list()->default_value("[2]"),
+         "Pore saturation exponent '[d0, d1, ...]': van Genuchten n > 1, "
+         "or the Brooks-Corey pore-size index > 0. Unused by Gardner.")
+        ("mat.pore_saturation_residual", opt::list()->default_value("[0]"),
+         "Residual saturation of the materials '[d0, d1, ...]', 0 <= Sr < 1.")
+        ("mat.pore_saturation_storage_option", opt::value<int>(&p.mat.pore_saturation_storage_option)->default_value(0),
+         "Fluid storage of partly saturated pores: 0 keeps the saturated phi0/K_f at every saturation; "
+         "1 (experimental) weights it by the saturation S, so the content is "
+         "(alpha - phi0)/K_s*p + phi*S + phi0/K_f*S*p plus the fixed-stress terms. Option 1 needs "
+         "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
+         "shrinks by the smallest ratio of that storage, with the fixed-stress term, to the saturated one.")
         // for rate-and-state friction
         ("mat.direct_a", opt::list()->default_value("[0.020]"),
          "rate-and-state friction parameter a '[d0, d1, d2, ...]' (-)")
@@ -1786,6 +1809,9 @@ static void check_mpi_support(const Param& p)
                       option.last, ".");
         }
     }
+    // Pore pressure, saturated or partly saturated, wells, fluid point sources
+    // and hydraulic boundaries run distributed. The coupled models below
+    // advance fields that only the serial kernels update.
     const int stress_bc[] = {p.bc.stress_bc_x0, p.bc.stress_bc_x1, p.bc.stress_bc_y0,
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
@@ -1796,7 +1822,7 @@ static void check_mpi_support(const Param& p)
     for (const Feature& feature : features) {
         if (feature.used) {
             std::cerr << "Error: " << feature.name << " has not been checked with MPI; "
-                      << "run it with the serial or GPU executable.\n";
+                      << "use a build without MPI.\n";
             die(EXIT_CONFIG_VALUE);
         }
     }
@@ -2384,6 +2410,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.ic.undrained_uniaxial_load = vm.as<double>("ic.excess_pore_pressure");
         }
 
+        if (!std::isfinite(p.ic.hydrostatic_head))
+            die(EXIT_CONFIG_VALUE, "ic.hydrostatic_head must be finite.");
         if (p.ic.initial_stress_option != 0 &&
             p.ic.initial_stress_option != 1) {
             die(EXIT_CONFIG_VALUE,
@@ -2838,6 +2866,50 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 if (!(phi <= alpha && alpha <= 1 && std::isfinite(beta_s))) {
                     std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
                     die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < porosity <= biot_coeff <= 1 and finite grain compressibility.");
+                }
+            }
+        }
+        get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_alpha", p.mat.pore_saturation_alpha, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_n", p.mat.pore_saturation_n, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_residual", p.mat.pore_saturation_residual, p.mat.nmat, nmat_key, true);
+        {
+            bool active = false;
+            for (int m = 0; m < p.mat.nmat; ++m) {
+                const int model = p.mat.pore_saturation_option[m];
+                if (model < 0 || model > 3)
+                    die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option must be 0, 1, 2 or 3.");
+                if (model == 0) continue;
+                active = true;
+                const double a = p.mat.pore_saturation_alpha[m], n = p.mat.pore_saturation_n[m];
+                const double sr = p.mat.pore_saturation_residual[m];
+                if (!(a > 0 && std::isfinite(a)) || !(sr >= 0 && sr < 1) ||
+                    (model == 1 && !(n > 1 && std::isfinite(n))) ||
+                    (model == 2 && !(n > 0 && std::isfinite(n))) ||
+                    !(p.ic.porosity[m] > 0)) {
+                    std::cerr << "Invalid pore saturation properties for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE,
+                        "Pore saturation laws require finite alpha > 0, 0 <= pore_saturation_residual < 1, "
+                        "porosity > 0, and pore_saturation_n > 1 (van Genuchten) or > 0 (Brooks-Corey).");
+                }
+            }
+            if (active && !p.control.has_hydraulic_diffusion)
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
+            const int storage = p.mat.pore_saturation_storage_option;
+            if (storage != 0 && storage != 1)
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
+            // With option 1 the content slope of a node at residual saturation
+            // keeps this storage, which must stay positive.
+            for (int m = 0; active && storage == 1 && m < p.mat.nmat; ++m) {
+                if (p.mat.pore_saturation_option[m] == 0) continue;
+                const double phi = p.ic.porosity[m];
+                const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
+                                     phi * p.mat.pore_saturation_residual[m] / p.mat.fluid_bulk_modulus[m];
+                if (!(floor > 0)) {
+                    std::cerr << "Invalid pore saturation storage for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE,
+                        "mat.pore_saturation_storage_option = 1 requires (biot_coeff - porosity)/bulk_modulus_s "
+                        "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
                 }
             }
         }

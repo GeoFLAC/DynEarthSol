@@ -88,6 +88,22 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
+- Richards transport uses the pore saturation law selected by
+  `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
+  Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
+  `_residual`; output adds `pore saturation` and `effective pore saturation`.
+  Saturation enters Bishop effective stress and the partly saturated bulk
+  weight. `ic.hydrostatic_head` sets the initial hydrostatic water table.
+  Remeshing conserves water content, which is the saturated Biot content where
+  every node is wet, and reports domain exchange and prescribed-pressure
+  reactions. In a mixed element, each material holds water in proportion to
+  its pore volume, and the materials pass water in series. With physical
+  inertia (`control.is_quasi_static = no`), the nodal mass carries the pore
+  water at the current saturation. A run stops when a phase change would alter
+  the saturation at a node's pressure, or when an undrained initial load
+  leaves a node below a saturation law's air-entry pressure. The experimental
+  `mat.pore_saturation_storage_option = 1` keeps the fluid storage of the
+  pores only in their water. Partly saturated flow runs under MPI.
 
 - Vertical rate-controlled wells in `[fluid_source]` share one period table
   that scales every rate. Screens and point sources move with the
@@ -102,6 +118,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Analytical comparisons report pressure and settlement for 2D/3D Terzaghi
   consolidation. Two-well checks verify small-strain superposition and
   scheduled-volume closure. See `benchmarks/poromechanics/README.md`.
+
+- Infiltration, Bishop stress and gravity drainage checks enforce pressure,
+  settlement and fluid balance error limits against independent reference
+  solutions. With `--check-convergence`, the Bishop column and drainage
+  checks also refine the mesh and the timestep separately. Pore saturation
+  laws in their saturated range must reproduce saturated flow bit for bit.
 
 - Independent Theis analytical benchmark reference for pumping, injection,
   rate changes and shut-in, with standalone checks requiring NumPy/SciPy.
