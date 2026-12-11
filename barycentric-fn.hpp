@@ -24,6 +24,7 @@ class Barycentric_transformation {
     array_t element_origin_;   // populated for element-local interpolation
     int nelem_;
     int elem_dim_;
+    bool radial_ = false;
 
 public:
 
@@ -38,10 +39,9 @@ public:
                                const array_t &coord,
                                const conn_t &connectivity,
                                const double_vec &volume);
-    Barycentric_transformation(const array_t &coord,
-                               const conn_t&conn_surface,
-                               const double_vec &volume,
-                               const bool is_surface);
+    Barycentric_transformation(const Mesh &mesh, const array_t &coord,
+                               const conn_t &conn_surface,
+                               const double_vec &area);
     Barycentric_transformation(ConstArrayIndirectAccessor coord,
                                const double volume);
     ~Barycentric_transformation();

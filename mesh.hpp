@@ -14,7 +14,7 @@ void create_surface_connectivity(Variables& var);
 int_vec top_facet_ids(const Variables& var);
 void create_top_elems(Variables& var);
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
-void update_surface_info(const Variables& var, SurfaceInfo& surfinfo);
+void update_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
 // From surfinfo.top_nodes, ntop and var.connectivity_surface: the top-node numbering, each
 // top facet's element and top nodes, and each top node's facets. The caller allocates
 // surfinfo.top_facet_elems and elem_and_nodes for the top facets.
@@ -24,6 +24,13 @@ void create_neighbor(Variables& var);
 void create_elemmarkers(const Param&, Variables&);
 void create_markers(const Param&, Variables&);
 void create_new_mesh(const Param&, Variables&);
+#ifdef THREED
+void require_shell_on_spheres(const Param &param, const Variables &var, double r_top,
+                              double r_bottom, const char *what, const char *advice);
+#endif
+void put_on_spheres(const Param &param, Variables &var, uint flags, double r_top = 0,
+                    double r_bottom = 0, uint skip = 0, const array_t *wall_normals = nullptr,
+                    const double (*wall_radius)[nbdrytypes] = nullptr);
 void create_equilateral_elem(const Variables& var, int_vec &connectivity);
 void create_equilateral_segments(const Variables& var, int_vec &segments, int_vec &segflags);
 template <typename T_in, typename T_out>
@@ -222,10 +229,11 @@ public:
 
     // True iff every horizontal component of p lies within the dominant
     // `cell`'s wet-crust extent widened by margin, [lo - margin, hi + margin].
+    // With a positive period, use the first coordinate's image nearest the extent.
     // Only for has_xext_data() grids, where every dominant cell has an extent
     // (serialize() asserts it, deserialize() reads one per dominant id).
     #pragma acc routine seq
-    bool dominant_xext_ok(int cell, const double* p, double margin) const;
+    bool dominant_xext_ok(int cell, const double* p, double margin, double period) const;
 
     // --- Per-marker build-time cell label ---
     //
