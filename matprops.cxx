@@ -433,7 +433,7 @@ void MatProps::refresh_material_tensors(int nelem)
     if (!material_thermal_shapes.empty()) thermal_cache.assign(nelem, DiffusionShape());
     if (!material_ti && permeability_cache.empty() && thermal_cache.empty()) return;
 
-    #pragma omp parallel for default(none) firstprivate(nelem)
+    #pragma omp parallel for default(none) shared(identity) firstprivate(nelem)
     for (int e = 0; e < nelem; ++e) {
         const auto& counts = elemmarkers[e];
         const int total = std::accumulate(counts.begin(), counts.end(), 0);
