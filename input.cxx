@@ -11,6 +11,7 @@
 #include "options.hpp"
 #include "parameters.hpp"
 #include "matprops.hpp"
+#include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "bc.hpp"
@@ -1405,6 +1406,56 @@ static void declare_parameters(opt::Registry &cfg,
     Dolomite (CaMg(CO₃)₂) 90 GPa
     Amphibole (e.g., Hornblende) 80-90 GPa
     */
+    cfg.add_options()
+        ("slip_source.slip_option", opt::value<int>(&p.source.slip_option)->default_value(0),
+         "Prescribed fault slip, applied as an eigenstrain in a band of elements around the fault.\n"
+         "0: none.\n"
+         "1: one rectangular patch (a segment in 2D) set by the slip_source.patch_* parameters.\n"
+         "2: one patch from an earthquake: slip_source.magnitude, slip_source.hypocenter and the mechanism\n"
+         "   slip_source.patch_strike/dip/rake; slip_source.scaling_relation_option sizes it, and the slip\n"
+         "   gives the moment with the band's shear modulus.\n"
+         "3: the patches listed in slip_source.subfault_filename (utils/slip_source.py writes one\n"
+         "   from a finite-fault model).\n"
+         "Coordinates: x east, y north, z up. In 2D only in-plane dip slip can be prescribed.")
+        ("slip_source.slip_start_time_in_yr", opt::value<double>(&p.source.slip_start_time_in_yr)->default_value(0),
+         "Time when the slip starts (in years, >= 0).")
+        ("slip_source.slip_duration_in_yr", opt::value<double>(&p.source.slip_duration_in_yr)->default_value(0),
+         "Duration of the linear ramp of the slip (in years). 0: all of it in the first step after the start.")
+        ("slip_source.band_halfwidth", opt::value<double>(&p.source.band_halfwidth)->default_value(1.0),
+         "Half-width of the band of elements that carries the slip, as multiples of mesh.resolution. "
+         "The elements whose centroids lie this close to the patch plane are selected, and the "
+         "eigenstrain is scaled by their total volume, so the moment does not depend on the mesh.")
+        ("slip_source.patch_center", opt::list()->default_value("[]"),
+         "Center of the patch '[x, y, z]' (2D: '[x, z]'), in meters; z is negative below the surface.")
+        ("slip_source.patch_strike", opt::value<double>(&p.source.patch_strike)->default_value(0),
+         "Strike of the patch (in degrees, clockwise from north, the +y direction). "
+         "In 2D, 0 dips toward +x and 180 toward -x.")
+        ("slip_source.patch_dip", opt::value<double>(&p.source.patch_dip)->default_value(90),
+         "Dip of the patch (in degrees from the horizontal, in (0, 90]).")
+        ("slip_source.patch_rake", opt::value<double>(&p.source.patch_rake)->default_value(0),
+         "Rake of the slip (in degrees, Aki and Richards: 0 left-lateral, 90 thrust, -90 normal). "
+         "In 2D it must be 90 or -90.")
+        ("slip_source.patch_length", opt::value<double>(&p.source.patch_length)->default_value(0),
+         "Length of the patch along strike (in meters). 3D only.")
+        ("slip_source.patch_width", opt::value<double>(&p.source.patch_width)->default_value(0),
+         "Width of the patch down dip (in meters).")
+        ("slip_source.patch_slip", opt::value<double>(&p.source.patch_slip)->default_value(0),
+         "Slip of the hanging wall relative to the footwall (in meters).")
+        ("slip_source.magnitude", opt::value<double>(&p.source.magnitude)->default_value(0),
+         "Moment magnitude Mw of the earthquake (slip_option 2).")
+        ("slip_source.hypocenter", opt::list()->default_value("[]"),
+         "Hypocenter '[x, y, z]' (2D: '[x, z]'), in meters (slip_option 2). The patch is centered "
+         "on it, or moved down dip until its top edge is at z = 0 if it would reach above.")
+        ("slip_source.scaling_relation_option", opt::value<int>(&p.source.scaling_relation_option)->default_value(1),
+         "Size of the patch of slip_option 2 from the magnitude.\n"
+         "1: Wells and Coppersmith (1994, table 2A): subsurface rupture length and down-dip width "
+         "for strike-slip, reverse or normal faulting, by the rake.")
+        ("slip_source.subfault_filename", opt::value<std::string>(&p.source.subfault_filename)->default_value(""),
+         "Table of patches (slip_option 3): one per line, 'x y z strike dip rake slip length width' "
+         "in meters and degrees, (x, y, z) the patch center in the model; '#' starts a comment. "
+         "In 2D y and length are ignored.")
+        ;
+
     /* These parameters will enable additional debugging output. DO NOT document these parameters
        in defaults.cfg. */
     cfg.add_options()
@@ -1724,6 +1775,7 @@ static void check_mpi_support(const Param& p)
         {"control.damping_option", p.control.damping_option, 0, 4},
         {"control.PT_option", p.control.PT_option, 0, 1},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
+        {"slip_source.slip_option", p.source.slip_option, 0, 3},
     };
     for (const Checked& option : options) {
         if (option.value < option.first || option.value > option.last) {
@@ -2863,6 +2915,83 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "(material index ", m, ").");
                 }
             }
+        }
+    }
+
+    //
+    // source
+    //
+    {
+        const auto finite_positive = [](double value) { return std::isfinite(value) && value > 0; };
+        const auto finite = [](double value) { return std::isfinite(value); };
+        if (p.source.slip_option < 0 || p.source.slip_option > 3) {
+            die(EXIT_CONFIG_VALUE, "slip_source.slip_option must be 0, 1, 2 or 3.");
+        }
+        p.source.slip_start_time = p.source.slip_start_time_in_yr * YEAR2SEC;
+        p.source.slip_duration = p.source.slip_duration_in_yr * YEAR2SEC;
+        if (p.source.slip_option != 0) {
+            if (p.mat.rheol_type == MatProps::rh_viscous) {
+                die(EXIT_CONFIG_VALUE, "slip_source.slip_option needs a rheology with elasticity; "
+                    "a viscous material has no elastic strain for the slip to load.");
+            }
+            const double end_time = p.source.slip_start_time + p.source.slip_duration;
+            if (!std::isfinite(end_time) || p.source.slip_start_time_in_yr < 0 ||
+                p.source.slip_duration_in_yr < 0) {
+                die(EXIT_CONFIG_VALUE, "slip_source.slip_start_time_in_yr and slip_source.slip_duration_in_yr "
+                    "must be finite, non-negative and have a finite end time in seconds.");
+            }
+            if (!finite_positive(p.source.band_halfwidth) ||
+                !finite_positive(p.source.band_halfwidth * p.mesh.resolution)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.band_halfwidth must give a finite, positive width in metres.");
+            }
+        }
+        if (p.source.slip_option == 1) {
+            get_numbers(vm, "slip_source.patch_center", p.source.patch_center, NDIMS,
+                        "the number of dimensions");
+#ifdef THREED
+            if (!finite_positive(p.source.patch_length)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_length must be finite and > 0.");
+            }
+#endif
+            if (!finite_positive(p.source.patch_width) || !finite_positive(p.source.patch_slip)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_width and slip_source.patch_slip must be finite and > 0.");
+            }
+            if (!representable_slip_potency(p.source.patch_length, p.source.patch_width, p.source.patch_slip))
+                die(EXIT_CONFIG_VALUE, "source patch dimensions and slip must give a finite, positive area and slip potency.");
+            if (!std::all_of(p.source.patch_center.begin(), p.source.patch_center.end(), finite))
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_center coordinates must be finite.");
+        }
+        if (p.source.slip_option == 2) {
+            get_numbers(vm, "slip_source.hypocenter", p.source.hypocenter, NDIMS,
+                        "the number of dimensions");
+            if (!finite_positive(p.source.magnitude)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.magnitude must be finite and > 0.");
+            }
+            if (!std::all_of(p.source.hypocenter.begin(), p.source.hypocenter.end(), finite))
+                die(EXIT_CONFIG_VALUE, "slip_source.hypocenter coordinates must be finite.");
+            if (p.source.scaling_relation_option != 1) {
+                die(EXIT_CONFIG_VALUE, "slip_source.scaling_relation_option must be 1.");
+            }
+        }
+        if (p.source.slip_option == 3) {
+            if (p.source.subfault_filename.empty()) {
+                die(EXIT_CONFIG_VALUE, "slip_source.subfault_filename must be given.");
+            }
+            p.source.subfaults = read_subfault_table(p.source.subfault_filename);
+        }
+        if (p.source.slip_option == 1 || p.source.slip_option == 2) {
+            if (!std::isfinite(p.source.patch_strike) || !std::isfinite(p.source.patch_rake))
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_strike and slip_source.patch_rake must be finite.");
+            if (!(p.source.patch_dip > 0 && p.source.patch_dip <= 90)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_dip must be in (0, 90].");
+            }
+#ifndef THREED
+            if (!slip_patch_is_in_plane(p.source.patch_strike, p.source.patch_dip,
+                                        p.source.patch_rake)) {
+                die(EXIT_CONFIG_VALUE, "In 2D, slip_source.patch_strike must be 0 or 180 and "
+                    "slip_source.patch_rake 90 or -90 (in-plane dip slip).");
+            }
+#endif
         }
     }
 

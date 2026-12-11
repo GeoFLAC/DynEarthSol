@@ -15,6 +15,7 @@
 #include "matprops.hpp"
 #include "hydraulics.hpp"
 #include "output.hpp"
+#include "prescribed_slip.hpp"
 #include "mpi_simulation.hpp"
 #include "monitor.hpp"
 #include "point_sources.hpp"
@@ -741,6 +742,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(*var.fluid_balance, "fluid balance");
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
+    write_prescribed_slip_checkpoint(param_, var, bin);
     if (param_.control.has_PT) {
         if (param_.control.PT_use_running_scale) {
             bin.write_scalar(var.PT_initial_residual_max, "PT initial residual maximum");

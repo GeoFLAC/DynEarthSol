@@ -35,6 +35,7 @@
 #include "mesh.hpp"
 #include "output.hpp"
 #include "phasechanges.hpp"
+#include "prescribed_slip.hpp"
 #include "remeshing.hpp"
 #include "rheology.hpp"
 #include "runtime_info.hpp"
@@ -500,6 +501,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(SurfaceTopography);
         OP_NAME(Remesh);
         OP_NAME(PhaseChange);
+        OP_NAME(PrescribedSlip);
         OP_NAME(Collect);
         OP_NAME(Geometry);
         OP_NAME(Boundary);
@@ -517,8 +519,8 @@ const char* op_name(MpiOp op) {
 // Management operations run on root's global mesh, not in compact kernels.
 bool management(MpiOp op) {
     return op == MpiOp::State || op == MpiOp::Remesh || op == MpiOp::Surface || op == MpiOp::PhaseChange ||
-           op == MpiOp::Report || op == MpiOp::Collect || op == MpiOp::Geometry ||
-           op == MpiOp::Boundary || op == MpiOp::Sample;
+           op == MpiOp::PrescribedSlip || op == MpiOp::Report || op == MpiOp::Collect ||
+           op == MpiOp::Geometry || op == MpiOp::Boundary || op == MpiOp::Sample;
 }
 
 // Mesh checks and requested surface reports run the surface processes on root's whole
@@ -810,10 +812,11 @@ struct MpiSimulation::Impl {
         }
     }
 
-    // Send root's surface rows back to every rank that holds them.
-    void scatter_surface(bool nodes, const Fields& from, const Fields& to) {
+    // Send root's selected fields to every rank that holds their rows.
+    void scatter_rows(bool nodes, bool surface, const Fields& from, const Fields& to) {
         #pragma acc wait
         const auto& local_rows = nodes ? part.surface_nodes : part.surface_elements;
+        const int nrows = surface ? local_rows.size() : (nodes ? local.nnode : local.nelem);
         if (rank == 0) {
             counts.assign(size, 0);
             offsets.assign(size, 0);
@@ -823,25 +826,40 @@ struct MpiSimulation::Impl {
             std::size_t rows_before = 0;
             for (int r=0; r<size; ++r) {
                 const auto& partition = parts[r];
-                const auto& rows = nodes ? partition.surface_nodes : partition.surface_elements;
                 const auto& ids = nodes ? partition.nodes : partition.elements;
+                const int_vec* rows = &ids;
                 int_vec global_rows;
-                for (int i : rows) global_rows.push_back(ids[i]);
-                pack(from, global_rows, send);
-                counts[r] = count(global_rows.size());
+                if (surface) {
+                    const auto& selected = nodes ? partition.surface_nodes : partition.surface_elements;
+                    for (int i : selected) global_rows.push_back(ids[i]);
+                    rows = &global_rows;
+                }
+                pack(from, *rows, send);
+                counts[r] = count(rows->size());
                 offsets[r] = count(rows_before);
-                rows_before += global_rows.size();
+                rows_before += rows->size();
                 scatter.insert(scatter.end(), send.begin(), send.end());
                 if (r) root_bytes += send.size() * sizeof(double);
             }
         }
-        recv.resize(std::size_t(local_rows.size()) * to.columns);
+        recv.resize(std::size_t(nrows) * to.columns);
         const MpiRows row(to.columns);
         double start = MPI_Wtime();
-        MPI_Scatterv(scatter.data(), counts.data(), offsets.data(), row.type(), recv.data(), int(local_rows.size()),
+        MPI_Scatterv(scatter.data(), counts.data(), offsets.data(), row.type(), recv.data(), nrows,
                      row.type(), 0, MPI_COMM_WORLD);
         communication_s += MPI_Wtime() - start;
-        unpack(to, local_rows.data(), local_rows.size(), recv.data());
+        if (surface) {
+            unpack(to, local_rows.data(), nrows, recv.data());
+        } else if (nrows) {
+            // The full partition is packed in compact row order, column by column.
+            std::size_t offset = 0;
+            for (int i=0; i<to.nfields; ++i) {
+                const auto& field = to.list[i];
+                const std::size_t entries = std::size_t(nrows) * field.columns;
+                std::copy_n(recv.data() + offset, entries, field.data);
+                offset += entries;
+            }
+        }
     }
 
     void full() {
@@ -899,7 +917,7 @@ struct MpiSimulation::Impl {
             counts.assign(size, 0);
             offsets.assign(size, 0);
             send_int.clear();
-            // As in scatter_surface(), ghost rows go to every rank that holds them.
+            // Ghost rows go to every rank that holds them.
             std::size_t rows_before = 0;
             for (int r=0; r<size; ++r) {
                 const auto& elements = parts[r].elements;
@@ -1167,6 +1185,7 @@ struct MpiSimulation::Impl {
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
             break;
         case MpiOp::Stress:
+            var.slip_step_increment = arg;
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure, *var.viscosity, *var.strain,
                           *var.plstrain, *var.delta_plstrain, *var.strain_rate, *var.ppressure, *var.dppressure,
                           *var.vel, *var.dyn_fric_coeff, *var.state_variable);
@@ -1221,6 +1240,7 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::PhysicalPT:
         case MpiOp::InitialPT:
+            var.slip_step_increment = arg;
             pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) : run_physical_step_pt(param, var);
             if (rank == 0) {
                 master->l2_residual = var.l2_residual;
@@ -1241,7 +1261,7 @@ struct MpiSimulation::Impl {
                     AccOffloadScope host(false);
                     update_surface_topography(param, *master, *master->coord, master->surfinfo);
                 }
-                scatter_surface(true, root_coord, local_coord);
+                scatter_rows(true, true, root_coord, local_coord);
             } else {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment
@@ -1284,8 +1304,8 @@ struct MpiSimulation::Impl {
                     root_node_fields = surface_node_fields(*master);
                     root_element_fields = surface_element_fields(*master);
                 }
-                scatter_surface(true, root_node_fields, surface_node_fields(var));
-                scatter_surface(false, root_element_fields, surface_element_fields(var));
+                scatter_rows(true, true, root_node_fields, surface_node_fields(var));
+                scatter_rows(false, true, root_element_fields, surface_element_fields(var));
             }
             break;
         }
@@ -1300,6 +1320,28 @@ struct MpiSimulation::Impl {
             if (rank == 0) phase_changes(param, *master);
             scatter_elemmarkers();
             break;
+        case MpiOp::PrescribedSlip: {
+            const bool build = arg != 0;
+            if (build) geometry();
+            if (rank == 0) update_prescribed_slip_band(param, *master, build);
+            if (build) {
+                // Band construction reads the current geometry and root's material cache.
+                var.slip_eigenstrain = new tensor_t(var.nelem);
+                Fields root_band, local_band;
+                if (rank == 0) root_band.add(master->slip_eigenstrain);
+                local_band.add(var.slip_eigenstrain);
+                scatter_rows(false, false, root_band, local_band);
+#ifdef ACC
+                prefetch_managed(var.slip_eigenstrain->data(), std::size_t(var.nelem) * NSTR * sizeof(double));
+                mpi_cuda_check(cudaDeviceSynchronize());
+#endif
+            } else {
+                delete var.slip_eigenstrain;
+                var.slip_eigenstrain = nullptr;
+            }
+            if (root_version == version) root_version = version + 1;
+            break;
+        }
         case MpiOp::Collect:
             full();
             if (arg != 0) collect_averages();

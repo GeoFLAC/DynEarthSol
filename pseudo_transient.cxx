@@ -486,7 +486,8 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial)
 PTResult run_physical_step_pt(const Param& param, Variables& var)
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::PhysicalPT, var)) return var.mpi->pt_result();
+    if (var.mpi && var.mpi->dispatch(MpiOp::PhysicalPT, var, var.slip_step_increment))
+        return var.mpi->pt_result();
 #endif
     return solve_pt(param, var, false);
 }
