@@ -79,8 +79,9 @@ At 1 km, continuing the same 3D strike-slip run from 20,000 to 40,000 steps
 changes the best-fit scale from 0.98813 to 0.98815. The surface displacement
 changes by 0.018% in relative L2. Integrating twice the xy component of total
 strain minus elastic strain over the band gives 1.99999993 × 10⁸ m³ at both
-times, compared with the prescribed 2 × 10⁸ m³. The remaining scale difference
-persists after relaxation with the prescribed potency.
+times, compared with the prescribed 2 × 10⁸ m³. An independent finite-element
+solve using the same band, mesh, and stress averaging reproduces the 0.9881
+ratio, attributing the difference to the discretized band at this resolution.
 
 CI also runs `tests/functional/check_slip_surface.py`. The 2D thrust's
 free-surface displacement is compared with the finite-width line dislocation

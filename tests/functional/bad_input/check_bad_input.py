@@ -187,9 +187,9 @@ REJECTED = [
      replace("remeshing_option = 0", "remeshing_option = 2"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
     ("remeshing_option 11",
      replace("remeshing_option = 0", "remeshing_option = 11"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
-    ("a key repeated through the fault source section alias",
-     append("[source]\nslip_option = 0\n[slip_source]\nslip_option = 0\n"),
-     EXIT_CONFIG_VALUE, "option 'slip_source.slip_option' cannot be specified more than once"),
+    ("unreleased fault source section name",
+     append("[source]\nslip_option = 0"),
+     EXIT_CONFIG_VALUE, "unrecognised option 'source.slip_option'"),
 ]
 
 

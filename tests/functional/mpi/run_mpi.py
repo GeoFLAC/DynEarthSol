@@ -588,11 +588,8 @@ def main():
                                   restarting_from_frame="2")
                 equivalent = work / f"{name}-equivalent.txt"
                 equivalent.write_text("# Same source in a new file\n" + table.read_text())
-                legacy = read_config()
-                legacy.read_dict({("source" if section == "slip_source" else section): cfg[section]
-                                  for section in cfg.sections()})
-                legacy["source"]["subfault_filename"] = str(equivalent)
-                resumed, timing = run(f"{name}-restart", legacy, mpi, 2)
+                cfg["slip_source"]["subfault_filename"] = str(equivalent)
+                resumed, timing = run(f"{name}-restart", cfg, mpi, 2)
                 for frame in range(3, steps + 1):
                     compare_physical_hdf5(reference, resumed, frame)
                 results["checks"].append(dict(case=name + "-restart", ranks=2, bit_exact=True, timing=timing))

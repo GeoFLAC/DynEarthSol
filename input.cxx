@@ -1455,7 +1455,6 @@ static void declare_parameters(opt::Registry &cfg,
          "in meters and degrees, (x, y, z) the patch center in the model; '#' starts a comment. "
          "In 2D y and length are ignored.")
         ;
-    cfg.alias_section("slip_source", "source");
 
     /* These parameters will enable additional debugging output. DO NOT document these parameters
        in defaults.cfg. */
