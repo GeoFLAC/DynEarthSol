@@ -12,7 +12,8 @@ Usage: check_unsaturated_column.py EXECUTABLE OUTPUT_DIRECTORY [--ndims 3]
   with resolution.
 - steady: van Genuchten and Brooks-Corey columns reach the exact steady
   profile for a top flux. Storage does not enter the steady state, so a
-  compressible pore fluid shortens the explicit run.
+  compressible pore fluid shortens the explicit run. In 2D the van Genuchten
+  column also runs with saturation-weighted storage.
 - modes (2D): the 5 cm transient without PT (dynamic relaxation,
   inertial_scaling 1e5, with and without global velocity scaling) matches the
   PT result. The transport does not depend on how mechanics reaches
@@ -144,9 +145,11 @@ def steady(exe, out, ndims):
     Genuchten and at about first order for Brooks-Corey, whose air-entry kink
     limits it. In 3D the short steps at 2.5 cm would make 2e6 s of explicit
     run too long, so one 5 cm run must stay within 6% of the profile range.
-    The 5 cm van Genuchten column also runs with the fluid storage weighted
-    by saturation (mat.pore_saturation_storage_option = 1), which changes
-    the approach but not the steady profile, and must close its balance.
+    In 2D the 5 cm van Genuchten column also runs with the fluid storage
+    weighted by saturation (mat.pore_saturation_storage_option = 1), which
+    changes the approach but not the steady profile, and must close its
+    balance. The smaller storage shortens the explicit substeps, so the 3D
+    run would exceed the per-run time limit.
     """
     laws = {'van_genuchten': (SaturationLaw('van_genuchten', 1 / 2e3, 2.0, 0.1), 3.0),
             'brooks_corey': (SaturationLaw('brooks_corey', 1 / 1e3, 1.5, 0.05), 1.5)}
@@ -157,7 +160,7 @@ def steady(exe, out, ndims):
         # profile.
         dt = 300.0 if ndims == 2 else 120.0
         runs = [(res, 0) for res in ((0.05, 0.025) if ndims == 2 else (0.05,))]
-        if name == 'van_genuchten':
+        if name == 'van_genuchten' and ndims == 2:
             runs.append((0.05, 1))
         pressures = {}
         for res, storage in runs:
