@@ -8,14 +8,10 @@ permissions:
 # The build jobs run in nvhpc-build-env:<tag>, where <tag> is a hash of the
 # files the image is built from (job ci-image). A pull request that changes them
 # builds and runs its own tag, and the tag of every other branch stays as it
-# was; :latest is pushed from master only, for a pull by hand.
+# was. Master needs no run: its tag is the merged pull request's.
 on:
-  # One push filter covers both branch sets (GitHub allows one per event). On
-  # master only ci-image runs: it builds master's tag when it is missing and
-  # moves :latest to it.
   push:
     branches:
-      - "master"
       - "**gpu**"
       - "**GPU**"
       - "**cuda**"
@@ -56,10 +52,9 @@ jobs:
           REPO: ${{ github.repository }}
           BRANCH: ${{ github.ref_name }}
         run: |
-          # A push to a branch with an open PR: the PR's run covers it. A fork's PR
-          # can have a head branch named master, so master never skips.
+          # A push to a branch with an open PR: the PR's run covers it.
           skip=false
-          if [[ "$EVENT" == "push" && "$BRANCH" != "master" ]]; then
+          if [[ "$EVENT" == "push" ]]; then
             PR_COUNT=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number | jq length)
             if [[ "$PR_COUNT" -gt 0 ]]; then
               echo "Open PR found. Skipping this push CI."
@@ -78,7 +73,6 @@ jobs:
       # The Dockerfile and the files of its COPY line.
       files: docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
       context: .
-      latest: true
     permissions:
       contents: read
       packages: write
@@ -86,8 +80,6 @@ jobs:
   nvc-build:
     # A skipped ci-image (a push that an open PR covers) skips this job too.
     needs: ci-image
-    # Master pushes build only the image.
-    if: ${{ !(github.event_name == 'push' && github.ref_name == 'master') }}
     runs-on: ubuntu-latest
 
     strategy:

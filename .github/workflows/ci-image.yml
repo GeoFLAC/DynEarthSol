@@ -33,10 +33,6 @@ on:
           The build context. Default empty: an empty directory, so that a COPY
           from the repository fails the build.
         type: string
-      latest:
-        description: On a push to master, also point <name>:latest at the tag.
-        type: boolean
-        default: false
     outputs:
       image:
         description: The image reference, ghcr.io/<owner>/dynearthsol/<name>:<tag>
@@ -71,7 +67,6 @@ jobs:
     outputs:
       image: ${{ steps.resolve.outputs.image }}
       build: ${{ steps.resolve.outputs.build }}
-      latest: ${{ steps.resolve.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -93,7 +88,6 @@ jobs:
           # github.workflow names the caller in a called workflow: a caller's
           # own schedule must not rebuild an existing tag.
           REBUILD: ${{ github.event_name == 'schedule' && github.workflow == 'CI image' }}
-          LATEST: ${{ inputs.latest && github.event_name == 'push' && github.ref_name == 'master' }}
           CONTEXT: ${{ inputs.context }}
         run: |
           # A missing file must stop the run, not hash cat's empty output.
@@ -146,21 +140,18 @@ jobs:
           {
             echo "image=$image"
             echo "build=$build"
-            echo "latest=${LATEST:-false}"
           } >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
     # resolve has stopped a run that cannot push a missing tag.
-    if: needs.resolve.outputs.build == 'true' || needs.resolve.outputs.latest == 'true'
+    if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ${{ needs.resolve.outputs.image }}
-      BUILD: ${{ needs.resolve.outputs.build }}
-      LATEST: ${{ needs.resolve.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -174,7 +165,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build context, Dockerfile, tags and cache reference
+      - name: Build context, Dockerfile and cache reference
         id: names
         env:
           CONTEXT: ${{ inputs.context }}
@@ -187,21 +178,14 @@ jobs:
             echo "context=$CONTEXT"
             echo "file=${FILES%% *}"
             echo "cache=${IMAGE%:*}:buildcache"
-            echo "tags<<EOF"
-            echo "$IMAGE"
-            if [[ "$LATEST" == true ]]; then
-              echo "${IMAGE%:*}:latest"
-            fi
-            echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
       - name: Build and push the image
-        if: env.BUILD == 'true'
         uses: docker/build-push-action@v5
         with:
           context: ${{ steps.names.outputs.context }}
           file: ${{ steps.names.outputs.file }}
-          tags: ${{ steps.names.outputs.tags }}
+          tags: ${{ env.IMAGE }}
           no-cache: ${{ github.event_name == 'schedule' }}
 
           # zstd layers decompress far faster than gzip, which is most of what
@@ -213,7 +197,3 @@ jobs:
 
           cache-from: type=registry,ref=${{ steps.names.outputs.cache }}
           cache-to: type=registry,ref=${{ steps.names.outputs.cache }},mode=max,compression=zstd
-
-      - name: Point :latest at the tag
-        if: env.BUILD != 'true' && env.LATEST == 'true'
-        run: docker buildx imagetools create --tag "${IMAGE%:*}:latest" "$IMAGE"
