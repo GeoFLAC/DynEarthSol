@@ -410,6 +410,9 @@ make openacc=1 GPU_CC=90
 
 # Running DES
 
+`mesh.geometry_option = 1` runs [spherical domains](doc/spherical.md): 2D sectors and
+annuli, 3D chunks and the full shell, with gravity toward the centre.
+
 The experimental [MPI backends](doc/mpi.md) use spatial partitions, compact
 local meshes and neighbor halo exchanges. They rebuild ownership after every MMG
 remesh. Rank zero retains a global mesh for MMG, marker management and output.

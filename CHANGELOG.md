@@ -17,6 +17,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.geometry_option = 1` runs spherical domains centred at the origin, with gravity
+  toward the centre: a 2D sector or full annulus, or a 3D longitude-latitude chunk,
+  great-circle chunk or full shell (`mesh.chunk_option`). Code 1 on a sphere is free slip,
+  and saves carry each node's `elevation`; see `doc/spherical.md`.
+- `mesh.mmg_remesh_pin_surface = no` lets conservative MMG remeshing move the
+  top and bottom nodes that lie on no other boundary and coarsen the elements
+  on the top, for flows that crowd nodes along a free-slip sphere; corners on
+  side walls stay pinned. The default `yes` keeps the old behaviour.
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -572,6 +580,23 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Surface diffusion in a moving 2D sector uses its boundary edges through
+  angle wrapping and restart. Adaptive timesteps also honor the projected
+  surface diffusion limit. Diffusion subdivides the step if the advected
+  surface needs a shorter interval. The depth profile follows the current arc.
+- Adaptive surface diffusion in a 3D chunk takes shorter substeps when the
+  top triangles deform and reduce the stable interval.
+- A spherical free-slip boundary retains its radius during mechanical
+  advection while its radial velocity is held at zero. Surface diffusion
+  changes the free-slip top after advection. A top that remains spherical
+  keeps that shape through remeshing. Zero diffusivity uses the inactive
+  surface path, including on restart.
+- Spherical GPU remeshing with option 13 finishes projecting the bottom
+  reference coordinates before the host updates them from the adjoining mesh.
+- The time step is bounded by the explicit surface diffusion
+  (`surface_process_option` 1 and 102), so a high surface diffusivity no
+  longer makes the top blow up; at the default diffusivity the bound is far
+  above the usual time step.
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
