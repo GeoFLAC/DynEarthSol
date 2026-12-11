@@ -17,6 +17,7 @@ surface at T0 + dT.
 
 Temperature and pressure are compared at the nodes, vertical strain at the
 element layers and the surface heave from the integrated layer strain.
+`--check-convergence` refines the mesh and timestep separately at common saved times.
 
     check_mctigue.py EXECUTABLE OUTPUT [--ndims 2] [--spacings 0.1 0.05 0.025] [--steps 200]
 """
@@ -38,9 +39,13 @@ MAT = dict(bulk=1e9, shear=1e9, biot=.8, porosity=.2, fluid_bulk=2.2e9, grain_bu
 KAPPA = MAT['conductivity']/(MAT['rho']*MAT['cp'])
 REF = McTigue(MAT['bulk'], MAT['shear'], MAT['biot'], MAT['porosity'], MAT['fluid_bulk'], MAT['grain_bulk'],
               MAT['permeability'], MAT['viscosity'], MAT['alpha_solid'], MAT['alpha_fluid'], KAPPA, DT)
+SPATIAL = [(h, 800) for h in (0.1, 0.05, 0.025)]
+TEMPORAL = [(0.025, n) for n in (40, 200, 800)]
+LIMITS = dict(temperature_error=.01, pressure_error=.10, strain_error=.10, heave_error=.05)
 
 
-from des_case import assert_accuracy, digest, layer_strain, provenance, read_config, run_des, write_json
+from des_case import (assert_accuracy, digest, layer_strain, provenance, read_config,
+                      refinement_failures, refinement_report, run_des, write_json)
 
 
 def config(ndims, h, steps, start=None):
@@ -100,40 +105,61 @@ def compare(folder, h):
     return frames, len(coord)
 
 
-def study(exe, out, ndims, spacings, steps):
+def study(exe, out, ndims, spacings, steps, *, check_convergence=False):
     out.mkdir(parents=True, exist_ok=False)
     result = dict(provenance(exe, __file__, out),
-                  ndims=ndims, steps=steps, duration_s=DURATION, material=MAT,
+                  ndims=ndims, duration_s=DURATION, material=MAT,
                   reference=dict(kappa=KAPPA, c=REF.c, gamma=REF.gamma, S=REF.S, dT=DT), cases=[])
-    for h in spacings:
-        folder = out/f'h{h:g}'; folder.mkdir()
-        run_des(exe, folder, 'start', config(ndims, h, steps), timeout=20000)
-        run_des(exe, folder, 'mctigue', config(ndims, h, steps, folder/'start'), timeout=20000)
+    if not check_convergence:
+        result['steps'] = steps
+    paths = dict(spatial=SPATIAL, temporal=TEMPORAL)
+    runs = list(dict.fromkeys(SPATIAL + TEMPORAL)) if check_convergence else [(h, steps) for h in spacings]
+    for h, n in runs:
+        folder = out/(f'h{h:g}-n{n}' if check_convergence else f'h{h:g}')
+        folder.mkdir()
+        run_des(exe, folder, 'start', config(ndims, h, n), timeout=20000)
+        run_des(exe, folder, 'mctigue', config(ndims, h, n, folder/'start'), timeout=20000)
         assert Dynearthsol(str(folder/'mctigue')).ndims == ndims, 'the executable and --ndims disagree'
         frames, nodes = compare(folder, h)
-        item = dict(spacing_m=h, nodes=nodes, frames=frames, input_sha256=digest(folder/'mctigue.cfg'),
+        item = dict(spacing_m=h, steps=n, nodes=nodes, frames=frames, input_sha256=digest(folder/'mctigue.cfg'),
                     **{k: max(f[k] for f in frames) for k in
                        ('temperature_error', 'pressure_error', 'strain_error', 'heave_error')})
         result['cases'].append(item)
         write_json(out/'summary.json', result)
         print(json.dumps({k: v for k, v in item.items() if k != 'frames'}), flush=True)
     assert digest(exe) == result['executable_sha256']
+    if check_convergence:
+        for case in result['cases']:
+            np.testing.assert_allclose([f['time'] for f in case['frames']], DURATION*np.arange(1, 9)/8,
+                                       rtol=1e-11)
+        cases = {(case['spacing_m'], case['steps']): case for case in result['cases']}
+        report = refinement_report(cases, paths, LIMITS)
+        result.update(convergence=report, refinement_paths=paths)
+        write_json(out/'summary.json', result)
+        failures = refinement_failures(report)
+        if failures:
+            raise SystemExit('McTigue errors fail refinement: ' + ', '.join(failures))
     return result
 
 
 def check_accuracy(result):
     finest = min(result['cases'], key=lambda c: c['spacing_m'])
-    assert_accuracy(finest, temperature_error=.01, pressure_error=.10, strain_error=.10, heave_error=.05)
+    assert_accuracy(finest, **LIMITS)
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('executable', type=Path); p.add_argument('output', type=Path)
     p.add_argument('--ndims', type=int, default=2)
-    p.add_argument('--spacings', type=float, nargs='+', default=[0.1, 0.05, 0.025])
-    p.add_argument('--steps', type=int, default=200)
+    p.add_argument('--spacings', type=float, nargs='+', help='default: 0.1 0.05 0.025')
+    p.add_argument('--steps', type=int, help='default: 200')
     p.add_argument('--measure', action='store_true', help='report errors for an exploratory run')
+    p.add_argument('--check-convergence', action='store_true', help='run the fixed refinement regression')
     a = p.parse_args()
-    result = study(a.executable.resolve(), a.output.resolve(), a.ndims, a.spacings, a.steps)
-    if not a.measure:
+    if a.check_convergence and (a.spacings is not None or a.steps is not None or a.measure):
+        p.error('--check-convergence uses the standard spacings and steps, without --measure')
+    result = study(a.executable.resolve(), a.output.resolve(), a.ndims,
+                   a.spacings or [0.1, 0.05, 0.025], 200 if a.steps is None else a.steps,
+                   check_convergence=a.check_convergence)
+    if not (a.measure or a.check_convergence):
         check_accuracy(result)

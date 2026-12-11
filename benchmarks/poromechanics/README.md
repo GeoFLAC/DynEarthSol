@@ -113,6 +113,9 @@ For thermal coupling, `check_mctigue.py`, `check_heat_transport.py`,
 `check_injection_temperature.py` and `check_elder.py` check the finest run
 against their analytical or grid references. The Ogata–Banks driver also
 checks boundedness and, with `--restart`, exact restart.
+Use `--check-convergence` with McTigue or Ogata–Banks to refine the mesh
+and timestep separately. Each path compares at common saved times and
+requires errors to fall until they meet the applicable error budget.
 `check_injection_energy.py` checks integrated heat for both the pulse and
 doublet inputs. The doublet reports the first-step heat deficit separately
 because advection uses the Darcy flux at the start of each physical step.
