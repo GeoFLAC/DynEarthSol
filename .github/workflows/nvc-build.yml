@@ -6,13 +6,13 @@ permissions:
   packages: read
 
 # The build jobs run in nvhpc-build-env:<tag>, where <tag> is a hash of the
-# files the image is built from (job resolve). A pull request that changes them
+# files the image is built from (job ci-image). A pull request that changes them
 # builds and runs its own tag, and the tag of every other branch stays as it
 # was; :latest is pushed from master only, for a pull by hand.
 on:
   # One push filter covers both branch sets (GitHub allows one per event). On
-  # master only resolve and build-and-push-image run: they build master's tag
-  # when it is missing and move :latest to it.
+  # master only ci-image runs: it builds master's tag when it is missing and
+  # moves :latest to it.
   push:
     branches:
       - "master"
@@ -68,124 +68,26 @@ jobs:
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
-  resolve:
+  # The image the build jobs run in; see ci-image.yml.
+  ci-image:
     needs: check-duplicate
     if: ${{ needs.check-duplicate.outputs.should_skip != 'true' }}
-    runs-on: ubuntu-latest
-    outputs:
-      image: ${{ steps.resolve.outputs.image }}
-      tag: ${{ steps.resolve.outputs.tag }}
-      exists: ${{ steps.resolve.outputs.exists }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Resolve the image tag
-        id: resolve
-        env:
-          # A fork's pull request runs with a read-only token: it cannot push.
-          CAN_PUSH: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
-        run: |
-          # The files that docker/Dockerfile.cuda builds from (its COPY line).
-          # Locally: sha256sum <these three> | sha256sum | cut -c1-12
-          tag=$(sha256sum docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu \
-                | sha256sum | cut -c1-12)
-          image="ghcr.io/${GITHUB_REPOSITORY,,}/nvhpc-build-env:$tag"
-          if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
-            exists=true
-          elif grep -qiE 'manifest unknown|no such manifest' inspect.err; then
-            exists=false
-          else
-            echo "::error::docker manifest inspect $image failed: $(cat inspect.err)"
-            exit 1
-          fi
-          echo "$image: exists=$exists, can push=$CAN_PUSH"
-          if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
-            echo "::error::The image $image of this pull request's docker/ files does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
-            exit 1
-          fi
-          {
-            echo "image=$image"
-            echo "tag=$tag"
-            echo "exists=$exists"
-          } >> "$GITHUB_OUTPUT"
-
-  build-and-push-image:
-    needs: resolve
-    # A missing tag, or a master push that moves :latest to master's tag.
-    if: |
-      needs.resolve.outputs.exists == 'false' ||
-      (github.event_name == 'push' && github.ref_name == 'master')
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/ci-image.yml
+    with:
+      name: nvhpc-build-env
+      # The Dockerfile and the files of its COPY line.
+      files: docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
+      context: .
+      latest: true
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE: ${{ needs.resolve.outputs.image }}
-      ON_MASTER: ${{ github.event_name == 'push' && github.ref_name == 'master' }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Tags and cache reference
-        id: names
-        run: |
-          {
-            echo "cache=${IMAGE%:*}:buildcache"
-            echo "tags<<EOF"
-            echo "$IMAGE"
-            if [[ "$ON_MASTER" == true ]]; then
-              echo "${IMAGE%:*}:latest"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and push Docker image
-        if: needs.resolve.outputs.exists == 'false'
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./docker/Dockerfile.cuda
-          tags: ${{ steps.names.outputs.tags }}
-
-          # zstd layers decompress far faster than gzip, which is most of what
-          # "Starting job container" spends its time on. It needs OCI media
-          # types, and the provenance attestation is disabled so the pushed tag
-          # stays a plain image manifest for the runner to pull.
-          outputs: type=image,push=true,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
-          provenance: false
-
-          cache-from: type=registry,ref=${{ steps.names.outputs.cache }}
-          cache-to: type=registry,ref=${{ steps.names.outputs.cache }},mode=max,compression=zstd
-
-      - name: Point :latest at master's tag
-        if: needs.resolve.outputs.exists == 'true'
-        run: docker buildx imagetools create --tag "${IMAGE%:*}:latest" "$IMAGE"
 
   nvc-build:
-    needs: [check-duplicate, resolve, build-and-push-image]
-    # build-and-push-image is skipped when the tag exists; master pushes build
-    # only the image.
-    if: |
-      !failure() && !cancelled() &&
-      needs.check-duplicate.outputs.should_skip != 'true' &&
-      !(github.event_name == 'push' && github.ref_name == 'master')
+    # A skipped ci-image (a push that an open PR covers) skips this job too.
+    needs: ci-image
+    # Master pushes build only the image.
+    if: ${{ !(github.event_name == 'push' && github.ref_name == 'master') }}
     runs-on: ubuntu-latest
 
     strategy:
@@ -200,7 +102,7 @@ jobs:
     name: Build ${{ matrix.target_name }}
 
     container:
-      image: ${{ needs.resolve.outputs.image }}
+      image: ${{ needs.ci-image.outputs.image }}
 
     steps:
     - uses: actions/checkout@v4

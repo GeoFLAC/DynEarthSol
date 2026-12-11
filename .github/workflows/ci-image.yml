@@ -1,11 +1,12 @@
 name: CI image
 
-# The image of the Linux CI jobs, ghcr.io/<owner>/dynearthsol/ci-env:<tag>,
-# built from docker/Dockerfile.ci. <owner> is the lowercased repository owner,
-# so a fork's own runs build and use the fork's copy; <tag> is a hash of the
-# Dockerfile, so a pull request that changes it gets its own tag and every
-# other branch keeps theirs. A workflow calls this one first and runs its jobs
-# in the `image` output; the caller's job needs `packages: write` for a build.
+# A CI image, ghcr.io/<owner>/dynearthsol/<name>:<tag>: by default ci-env, the
+# image of the Linux CI jobs, built from docker/Dockerfile.ci. <owner> is the
+# lowercased repository owner, so a fork's own runs build and use the fork's
+# copy; <tag> is a hash of the files the image is built from, so a pull request
+# that changes them gets its own tag and every other branch keeps theirs. A
+# workflow calls this one first and runs its jobs in the `image` output; the
+# caller's job needs `packages: write` for a build.
 #
 # Only push, schedule and same-repository pull_request runs push the image. A
 # fork's pull request whose tag is missing stops in resolve.
@@ -16,9 +17,29 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      # Each default is in `env` below, where this workflow's own events (which
+      # have no inputs) read it too.
+      name:
+        description: The package name under ghcr.io/<owner>/dynearthsol/. Default ci-env.
+        type: string
+      files:
+        description: >-
+          The Dockerfile, then every file it COPYs, separated by spaces; the tag
+          hashes them all. Default docker/Dockerfile.ci.
+        type: string
+      context:
+        description: >-
+          The build context. Default empty: an empty directory, so that a COPY
+          from the repository fails the build.
+        type: string
+      latest:
+        description: On a push to master, also point <name>:latest at the tag.
+        type: boolean
+        default: false
     outputs:
       image:
-        description: The image reference, ghcr.io/<owner>/dynearthsol/ci-env:<tag>
+        description: The image reference, ghcr.io/<owner>/dynearthsol/<name>:<tag>
         value: ${{ jobs.resolve.outputs.image }}
 
   push:
@@ -39,12 +60,17 @@ on:
   schedule:
     - cron: '30 6 * * 1'
 
+env:
+  NAME: ${{ inputs.name || 'ci-env' }}
+  FILES: ${{ inputs.files || 'docker/Dockerfile.ci' }}
+
 jobs:
   resolve:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.resolve.outputs.image }}
-      exists: ${{ steps.resolve.outputs.exists }}
+      build: ${{ steps.resolve.outputs.build }}
+      latest: ${{ steps.resolve.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,10 +88,17 @@ jobs:
           # In a called workflow these name the caller's event. A fork's pull
           # request runs with a read-only token.
           CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          # github.workflow names the caller in a called workflow: a caller's
+          # own schedule must not rebuild an existing tag.
+          REBUILD: ${{ github.event_name == 'schedule' && github.workflow == 'CI image' }}
+          LATEST: ${{ inputs.latest && github.event_name == 'push' && github.ref_name == 'master' }}
         run: |
-          # Locally: sha256sum docker/Dockerfile.ci | cut -c1-12
-          tag=$(sha256sum docker/Dockerfile.ci | cut -c1-12)
-          image="ghcr.io/${OWNER,,}/dynearthsol/ci-env:$tag"
+          # A missing file must stop the run, not hash cat's empty output.
+          set -o pipefail
+          # Locally: cat <the files> | sha256sum | cut -c1-12
+          # shellcheck disable=SC2086 # FILES is a list of paths
+          tag=$(cat $FILES | sha256sum | cut -c1-12)
+          image="ghcr.io/${OWNER,,}/dynearthsol/$NAME:$tag"
           if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
             exists=true
           elif grep -qiE 'manifest unknown|no such manifest' inspect.err; then
@@ -76,28 +109,31 @@ jobs:
           fi
           echo "$image: exists=$exists, can push=$CAN_PUSH"
           if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
-            echo "::error::The image $image of this pull request's docker/Dockerfile.ci does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
+            echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
             exit 1
+          fi
+          build=false
+          if [[ "$exists" == false || "$REBUILD" == true ]]; then
+            build=true
           fi
           {
             echo "image=$image"
-            echo "exists=$exists"
+            echo "build=$build"
+            echo "latest=${LATEST:-false}"
           } >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
-    # resolve has stopped a run that cannot push a missing tag. github.workflow
-    # names the caller in a called workflow: a caller's own schedule must not
-    # rebuild an existing tag.
-    if: |
-      needs.resolve.outputs.exists == 'false' ||
-      (github.event_name == 'schedule' && github.workflow == 'CI image')
+    # resolve has stopped a run that cannot push a missing tag.
+    if: needs.resolve.outputs.build == 'true' || needs.resolve.outputs.latest == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ${{ needs.resolve.outputs.image }}
+      BUILD: ${{ needs.resolve.outputs.build }}
+      LATEST: ${{ needs.resolve.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -111,21 +147,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The tag hashes the Dockerfile alone: an empty context makes any COPY
-      # from the repository fail the build.
-      - name: Empty build context and cache reference
+      - name: Build context, Dockerfile, tags and cache reference
         id: names
+        env:
+          CONTEXT: ${{ inputs.context }}
         run: |
-          mkdir -p "$RUNNER_TEMP/empty-context"
-          echo "context=$RUNNER_TEMP/empty-context" >> "$GITHUB_OUTPUT"
-          echo "cache=${IMAGE%:*}:buildcache" >> "$GITHUB_OUTPUT"
+          if [[ -z "$CONTEXT" ]]; then
+            CONTEXT=$RUNNER_TEMP/empty-context
+            mkdir -p "$CONTEXT"
+          fi
+          {
+            echo "context=$CONTEXT"
+            echo "file=${FILES%% *}"
+            echo "cache=${IMAGE%:*}:buildcache"
+            echo "tags<<EOF"
+            echo "$IMAGE"
+            if [[ "$LATEST" == true ]]; then
+              echo "${IMAGE%:*}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push the image
+        if: env.BUILD == 'true'
         uses: docker/build-push-action@v5
         with:
           context: ${{ steps.names.outputs.context }}
-          file: ./docker/Dockerfile.ci
-          tags: ${{ env.IMAGE }}
+          file: ${{ steps.names.outputs.file }}
+          tags: ${{ steps.names.outputs.tags }}
           no-cache: ${{ github.event_name == 'schedule' }}
 
           # zstd layers decompress far faster than gzip, which is most of what
@@ -137,3 +186,7 @@ jobs:
 
           cache-from: type=registry,ref=${{ steps.names.outputs.cache }}
           cache-to: type=registry,ref=${{ steps.names.outputs.cache }},mode=max,compression=zstd
+
+      - name: Point :latest at the tag
+        if: env.BUILD != 'true' && env.LATEST == 'true'
+        run: docker buildx imagetools create --tag "${IMAGE%:*}:latest" "$IMAGE"
