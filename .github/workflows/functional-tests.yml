@@ -61,6 +61,10 @@ jobs:
     - name: test that the stress of surface elements follows their volume change and growth
       run: python3 surface_volume/check_surface_volume.py ../../dynearthsol2d
 
+    - name: test 2d prescribed-slip surface displacement
+      run: >-
+        python3 check_slip_surface.py ../../dynearthsol2d "$RUNNER_TEMP/slip-surface"
+
     - name: test monitor CSV restart
       run: python3 monitor_restart/run_monitor_restart.py --exe ../../dynearthsol2d --threads 1
 

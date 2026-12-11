@@ -111,6 +111,11 @@ void reallocate_variables(const Param& param, Variables& var)
 
     renew(var.strain_rate, e, 0);
 
+    // The prescribed-slip band belongs to the old mesh; the next step that applies slip
+    // selects it again on this one (prepare_prescribed_slip).
+    delete var.slip_eigenstrain;
+    var.slip_eigenstrain = nullptr;
+
     // var.stress and var.stressyy are NOT reallocated here: the NN interpolation
     // already swapped in remapped copies sized to the new mesh, which
     // spr_node_to_elem reads before overwriting with the SPR average.

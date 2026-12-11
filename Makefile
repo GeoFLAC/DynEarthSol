@@ -637,6 +637,7 @@ SRCS =	\
 	nn-interpolation.cxx \
 	output.cxx \
 	phasechanges.cxx \
+	prescribed_slip.cxx \
 	pseudo_transient.cxx \
 	remeshing.cxx \
 	rheology.cxx \
@@ -684,6 +685,7 @@ INCS =	\
 	parameters.hpp \
 	phasechanges.hpp \
 	point_sources.hpp \
+	prescribed_slip.hpp \
 	profile_range.hpp \
 	pseudo_transient.hpp \
 	remesh-scratch.hpp \
