@@ -14,8 +14,8 @@ double ref_pressure(const Param& param, double z);
 double initial_porosity(const IC &ic, const int_vec &marker_counts);
 void initialize_porosity(const Param &param, Variables &var);
 
-// Cartesian shape shared by Darcy and Fourier transport. The magnitude is the
-// element's scalar material coefficient.
+// Cartesian shape of a Darcy or Fourier conductivity: the element's scalar
+// material coefficient times this symmetric positive-definite matrix.
 struct DiffusionShape {
     DiffusionShape();
     explicit DiffusionShape(const double_vec &components);
@@ -23,7 +23,7 @@ struct DiffusionShape {
     void update_bound();
 
     double matrix[NDIMS][NDIMS] = {};
-    double bound = 1;
+    double bound = 1;  // Largest absolute row sum, which bounds the eigenvalues.
     bool anisotropic = false;
 
     #pragma acc routine seq
@@ -56,35 +56,34 @@ struct DiffusionShape {
     }
 };
 
+// True if two of the Cartesian shapes [xx, yy, zz, xy, xz, yz] differ in the
+// modeled dimensions; in 2D only the x-z plane counts.
+bool shapes_differ(const std::vector<double_vec> &shapes);
+
+using KelvinVector = std::array<double, KELVIN_DIM>;
+// TI rheology and transport shapes that differ between materials, on the host.
+struct MaterialAnisotropy;
+
 class MatProps
 {
 public:
     MatProps(const Param& param, const Variables& var);
+    MatProps(const MatProps&) = delete;
+    MatProps& operator=(const MatProps&) = delete;
     ~MatProps();
 
     const int rheol_type;
     const int nmat;
-    const DiffusionShape permeability_shape, thermal_shape;
-    const bool has_thermal_tensor;
+    // Transport shape shared by all elements; conductivity_shape_at() and
+    // permeability_shape_at() give each element's own.
+    const DiffusionShape permeability_shape, conductivity_shape;
+    const bool has_conductivity_shape;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
 
     #pragma acc routine seq
-    const DiffusionShape& permeability_shape_at(int e) const
-    {
-#ifndef ACC
-        if (!permeability_cache.empty()) return permeability_cache[e];
-#endif
-        return permeability_shape;
-    }
-
+    const DiffusionShape& permeability_shape_at(int e) const;
     #pragma acc routine seq
-    const DiffusionShape& thermal_shape_at(int e) const
-    {
-#ifndef ACC
-        if (!thermal_cache.empty()) return thermal_cache[e];
-#endif
-        return thermal_shape;
-    }
+    const DiffusionShape& conductivity_shape_at(int e) const;
 
     #pragma acc routine seq
     double bulkm(int e) const;
@@ -92,14 +91,14 @@ public:
     double shearm(int e) const;
     #pragma acc routine seq
     double visc(int e) const;
-    TIStiffness ti_stiffness(int e) const;
-    double ti_stiffness_bound(int e) const;
 
-#ifndef ACC
-    bool has_material_ti() const { return material_ti; }
-    std::array<double, 6> ti_stress_increment(int e, const std::array<double, 6>& strain,
-        const std::array<double, 6>& stress, double dt, double pressure_shift, double& viscosity) const;
-#endif
+    // TI rheology on the host. The stiffness bound is a row-sum norm of the
+    // element's stiffness on the Kelvin basis; the minimum viscosity ratio is
+    // over the modes of the element's materials.
+    double ti_stiffness_bound(int e) const;
+    double ti_min_viscosity_ratio(int e) const;
+    KelvinVector ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& stress,
+                                     double dt, double pressure_shift, double& viscosity) const;
 
     #pragma acc routine seq
     double rho(int e) const;
@@ -278,22 +277,16 @@ private:
 
     double_vec rho0, alpha;
     double_vec bulk_modulus, shear_modulus;
-    std::vector<TIStiffness> ti_materials, ti_cache;
-#ifndef ACC
-    using KelvinMatrix = std::array<std::array<double, 6>, 6>;
-    std::vector<KelvinMatrix> material_stiffness, material_fluidity, elastic_operator;
-    std::vector<DiffusionShape> material_resistance, material_thermal_shapes;
-    std::vector<DiffusionShape> permeability_cache, thermal_cache;
-    double_vec material_stiffness_bound;
-    bool material_ti = false, has_ti_bulk = false, isotropic_dashpot = false;
-    void initialize_material_tensors(const Param& p);
-    void refresh_material_tensors(int nelem);
-#endif
+    MaterialAnisotropy *anisotropy = nullptr;  // null without TI rheology or per-material shapes
+    void refresh_anisotropy(int nelem);
     struct CreepState { double temperature, pressure, rate; };
     #pragma acc routine seq
     CreepState creep_state(int e) const;
     #pragma acc routine seq
     double material_visc(int m, CreepState state) const;
+    // Marker mixture of the TI fluidities of element e, on the host.
+    template <class Add, class Scale>
+    double mix_fluidity(int e, Add add, Scale scale) const;
     double_vec visc_exponent, visc_coefficient, visc_activation_energy;
     double_vec visc_activation_volume;
 

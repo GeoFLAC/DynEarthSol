@@ -593,7 +593,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
                                              1.0 / mat.fluid_bulk_modulus[ref], mat.grain_compressibility[ref]);
         const double modulus = mat.ti_stiffness.empty()
             ? mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0
-            : mat.ti_stiffness[ref].uniaxial_modulus(mat.material_ti_axis(ref)[2]);
+            : mat.ti_stiffness[ref].uniaxial_modulus(mat.ti_axes[ref][FULL_NDIMS - 1]);
         if (alpha != 0)
             pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.undrained_uniaxial_load;
     } else if (option == 1) {

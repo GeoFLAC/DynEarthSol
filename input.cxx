@@ -1179,20 +1179,26 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
          "Use plane-strain constitutive updates in 2D (elastic and elasto-plastic paths).\n")
         ("mat.ti_axis", opt::list(),
-         "TI axis [x,y,z] shared by all materials or one triplet per material (default [0,0,1]).")
+         "Transverse-isotropy symmetry axis [x,y,z], one triplet for all materials or one per "
+         "material (default [0,0,1]). It stays fixed in model coordinates as the material deforms or rotates.")
         ("mat.ti_stiffness", opt::list(),
-         "Five TI stiffnesses in Pa per material [C11,C33,C44,C66,C13,...]. Omit for isotropic elasticity.")
+         "Love's TI stiffnesses in Pa [A=C11, C=C33, L=C44, N=C66, F=C13] in the axis frame, one set for all "
+         "materials or one per material. They set bulk_modulus and shear_modulus, which must be omitted.")
         ("mat.ti_viscosity_ratios", opt::list(),
-         "Maxwell viscosity multipliers [axis-containing shear, in-plane shear, axis extension]. "
-         "Use one triplet for all materials or one per material. Omit for isotropic viscosity.")
-        ("mat.permeability_tensor", opt::list(),
-         "Dimensionless Darcy permeability shape [xx,yy,zz,xy,xz,yz], or [in-plane,axis] for TI.")
-        ("mat.thermal_conductivity_tensor", opt::list(),
-         "Dimensionless Fourier conductivity shape [xx,yy,zz,xy,xz,yz], or [in-plane,axis] for TI.")
-        ("mat.permeability_tensor_by_material", opt::list(),
-         "One Darcy permeability shape per material, all using the two- or six-component format.")
-        ("mat.thermal_conductivity_tensor_by_material", opt::list(),
-         "One Fourier conductivity shape per material, all using the two- or six-component format.")
+         "Dimensionless Maxwell viscosity multipliers [axis-containing shear, in-plane shear, axial "
+         "extension], one triplet for all materials or one per material. Omit for isotropic viscosity.")
+        ("mat.ti_permeability_ratios", opt::list(),
+         "Dimensionless multipliers of hydraulic_perm [in-plane, along ti_axis], one pair for all "
+         "materials or one per material.")
+        ("mat.permeability_factor_tensor", opt::list(),
+         "Dimensionless multipliers of hydraulic_perm in model coordinates [xx,yy,zz,xy,xz,yz], one "
+         "tensor for all materials or one per material. Use instead of ti_permeability_ratios.")
+        ("mat.ti_conductivity_ratios", opt::list(),
+         "Dimensionless multipliers of therm_cond [in-plane, along ti_axis], one pair for all "
+         "materials or one per material.")
+        ("mat.conductivity_factor_tensor", opt::list(),
+         "Dimensionless multipliers of therm_cond in model coordinates [xx,yy,zz,xy,xz,yz], one "
+         "tensor for all materials or one per material. Use instead of ti_conductivity_ratios.")
 
         ("mat.phase_change_option", opt::value<int>(&p.mat.phase_change_option)->default_value(0),
          "What kind of phase changes?\n"
@@ -1596,90 +1602,105 @@ static void get_numbers(const opt::Registry &vm, const char *name,
 }
 
 
-static double_vec diffusion_shape(const char *name, const double* entries, bool ti, const double* axis)
+// Read count numbers per material from key: one group for all materials, or
+// one group per material in material ID order.
+static void get_material_groups(const opt::Registry &vm, const char *key, int count, int nmat,
+                                double_vec &values, const char *group_name)
+{
+    if (read_numbers(vm.str(key), values, count) == 0) {
+        values.resize(std::size_t(count) * nmat);
+        for (int m = 1; m < nmat; ++m)
+            std::copy_n(values.begin(), count, values.begin() + std::size_t(m) * count);
+        return;
+    }
+    get_numbers(vm, key, values, count * nmat, group_name);
+}
+
+// Cartesian factors [xx, yy, zz, xy, xz, yz] of one transport law. TI factors
+// [plane, axial] give plane*I + (axial - plane)*n*n^T for the unit axis n.
+static double_vec diffusion_shape(const char *key, const double *entries, const double *axis)
 {
     double_vec components;
-    if (ti) {
+    if (axis) {
         const double plane = entries[0], axial = entries[1];
         if (!(plane > 0 && axial > 0 && std::isfinite(plane) && std::isfinite(axial)))
-            die_error(EXIT_CONFIG_VALUE, name, " requires positive finite TI multipliers.");
+            die_error(EXIT_CONFIG_VALUE, key, " requires positive finite TI multipliers.");
         const double contrast = axial - plane;
         const double x = axis[0], y = axis[1], z = axis[2];
         components = {plane + contrast*x*x, plane + contrast*y*y, plane + contrast*z*z,
                       contrast*x*y, contrast*x*z, contrast*y*z};
     } else {
-        components.assign(entries, entries + 6);
+        components.assign(entries, entries + KELVIN_DIM);
     }
     if (!std::all_of(components.begin(), components.end(), [](double x) { return std::isfinite(x); }) ||
         !DiffusionShape(components).is_positive_definite())
-        die_error(EXIT_CONFIG_VALUE, name, " must be finite and positive definite in the modeled dimensions.");
+        die_error(EXIT_CONFIG_VALUE, key, " must be finite and positive definite in the modeled dimensions.");
     return components;
 }
 
-static void read_diffusion_shapes(const opt::Registry& vm, const char *shared_key,
-                                  const char *material_key, const Mat &mat,
-                                  double_vec &shared, std::vector<double_vec> &materials)
+// One Cartesian shape per material from the TI ratios or the factor tensor of
+// a transport law; without either key the law stays isotropic.
+static void read_transport_shapes(const opt::Registry &vm, const char *ti_key, const char *tensor_key,
+                                  const Mat &mat, std::vector<double_vec> &shapes)
 {
-    const bool per_material = vm.count(material_key);
-    if (per_material && vm.count(shared_key))
-        die_error(EXIT_CONFIG_VALUE, "Specify only one of ", shared_key, " and ", material_key, ".");
-    const char* key = per_material ? material_key : shared_key;
+    const bool ti = vm.count(ti_key) != 0;
+    if (ti && vm.count(tensor_key))
+        die_error(EXIT_CONFIG_VALUE, "Specify only one of ", ti_key, " and ", tensor_key, ".");
+    const char *key = ti ? ti_key : tensor_key;
     if (!vm.count(key)) return;
-    const int count = per_material ? mat.nmat : 1;
+    constexpr int ti_factors = 2;
+    const int width = ti ? ti_factors : KELVIN_DIM;
     double_vec entries;
-    const bool ti = !read_numbers(vm.str(key), entries, 2 * count);
-    if (!ti)
-        get_numbers(vm, key, entries, 6 * count, "two TI or six Cartesian factors per shape");
-    if (!per_material && (!ti || mat.ti_axes.empty())) {
-        shared = diffusion_shape(key, entries.data(), ti, mat.ti_axis);
-        return;
-    }
-#ifdef ACC
-    die_error(EXIT_CONFIG_VALUE, key, " with material-specific shapes or TI axes requires a CPU executable.");
-#endif
-    const int width = ti ? 2 : 6;
+    get_material_groups(vm, key, width, mat.nmat, entries,
+                        ti ? "a pair for all materials or one per material"
+                           : "six for all materials or six per material");
     for (int m = 0; m < mat.nmat; ++m)
-        materials.push_back(diffusion_shape(key, entries.data() + (per_material ? m * width : 0),
-                                            ti, mat.material_ti_axis(m)));
+        shapes.push_back(diffusion_shape(key, &entries[std::size_t(m) * width],
+                                         ti ? mat.ti_axes[m].data() : nullptr));
+#ifdef ACC
+    if (shapes_differ(shapes))
+        die_error(EXIT_CONFIG_VALUE, key, " with shapes that differ between materials requires a CPU executable.");
+#endif
 }
 
-static void read_anisotropy(const opt::Registry& vm, Param& p)
+static void read_anisotropy(const opt::Registry &vm, Param &p)
 {
+    Mat &mat = p.mat;
     const bool elasticity = vm.count("mat.ti_stiffness") != 0;
     const bool viscosity = vm.count("mat.ti_viscosity_ratios") != 0;
-    if (vm.count("mat.ti_axis")) {
-        if (!elasticity && !viscosity && !vm.count("mat.permeability_tensor") &&
-            !vm.count("mat.thermal_conductivity_tensor") &&
-            !vm.count("mat.permeability_tensor_by_material") &&
-            !vm.count("mat.thermal_conductivity_tensor_by_material"))
-            die(EXIT_CONFIG_VALUE, "mat.ti_axis requires a mechanical or transport anisotropy option.");
+    const bool uses_axis = elasticity || viscosity || vm.count("mat.ti_permeability_ratios") ||
+                           vm.count("mat.ti_conductivity_ratios");
+    if (vm.count("mat.ti_axis") && !uses_axis)
+        die(EXIT_CONFIG_VALUE, "mat.ti_axis requires TI stiffness, viscosity, permeability or conductivity ratios.");
+    if (uses_axis) {
         double_vec a;
-        if (read_numbers(vm.str("mat.ti_axis"), a, 3))
-            get_numbers(vm, "mat.ti_axis", a, 3 * p.mat.nmat, "x, y, z per material");
-        for (std::size_t i = 0; i < a.size(); i += 3) {
+        if (vm.count("mat.ti_axis"))
+            get_material_groups(vm, "mat.ti_axis", FULL_NDIMS, mat.nmat, a,
+                                "x, y, z for all materials or for each material");
+        else
+            for (int m = 0; m < mat.nmat; ++m) a.insert(a.end(), {0, 0, 1});
+        for (std::size_t i = 0; i < a.size(); i += FULL_NDIMS) {
             const double norm = std::hypot(a[i], a[i+1], a[i+2]);
             if (!(norm > 0 && std::isfinite(norm)))
                 die(EXIT_CONFIG_VALUE, "mat.ti_axis must be nonzero and finite.");
 #ifndef THREED
             if (a[i+1] != 0) die(EXIT_CONFIG_VALUE, "2D TI requires the axis to lie in the x-z plane.");
 #endif
-            const std::array<double, 3> unit = {a[i]/norm, a[i+1]/norm, a[i+2]/norm};
-            if (a.size() == 3) std::copy(unit.begin(), unit.end(), p.mat.ti_axis);
-            else p.mat.ti_axes.push_back(unit);
+            mat.ti_axes.push_back({a[i]/norm, a[i+1]/norm, a[i+2]/norm});
         }
     }
-    read_diffusion_shapes(vm, "mat.permeability_tensor", "mat.permeability_tensor_by_material",
-                          p.mat, p.mat.permeability_tensor, p.mat.permeability_tensors);
-    read_diffusion_shapes(vm, "mat.thermal_conductivity_tensor", "mat.thermal_conductivity_tensor_by_material",
-                          p.mat, p.mat.thermal_conductivity_tensor, p.mat.thermal_tensors);
+    read_transport_shapes(vm, "mat.ti_permeability_ratios", "mat.permeability_factor_tensor",
+                          mat, mat.permeability_shapes);
+    read_transport_shapes(vm, "mat.ti_conductivity_ratios", "mat.conductivity_factor_tensor",
+                          mat, mat.conductivity_shapes);
     if (!elasticity && !viscosity) return;
 #if defined(ACC) || defined(USEMPI)
     die(EXIT_CONFIG_VALUE, "TI rheology requires a non-MPI CPU executable.");
 #endif
-    const bool maxwell = p.mat.rheol_type == MatProps::rh_maxwell;
-    if (!maxwell && (p.mat.rheol_type != MatProps::rh_elastic || viscosity))
+    const bool maxwell = mat.rheol_type == MatProps::rh_maxwell;
+    if (!maxwell && (mat.rheol_type != MatProps::rh_elastic || viscosity))
         die(EXIT_CONFIG_VALUE, "TI stiffness requires elastic or maxwell rheology. TI viscosity requires maxwell.");
-    if (maxwell && !(p.mat.visc_min > 0 && std::isfinite(p.mat.visc_max)))
+    if (maxwell && !(mat.visc_min > 0 && std::isfinite(mat.visc_max)))
         die(EXIT_CONFIG_VALUE, "TI Maxwell rheology requires finite positive viscosity limits.");
     if (p.control.has_PT || p.control.use_global_velocity_scaling)
         die(EXIT_CONFIG_VALUE, "TI rheology requires explicit mechanics without global velocity scaling.");
@@ -1688,38 +1709,45 @@ static void read_anisotropy(const opt::Registry& vm, Param& p)
     if (p.control.has_hydraulic_diffusion && !p.control.has_poroelastic_pressure_feedback)
         die(EXIT_CONFIG_VALUE, "TI rheology with hydraulics requires strain-coupled Biot pressure feedback.");
 #ifndef THREED
-    if (!p.mat.is_plane_strain)
+    if (!mat.is_plane_strain)
         die(EXIT_CONFIG_VALUE, "2D TI rheology requires mat.is_plane_strain = yes.");
 #endif
     if (elasticity) {
+        if (!vm.defaulted("mat.bulk_modulus") || !vm.defaulted("mat.shear_modulus"))
+            die(EXIT_CONFIG_VALUE, "mat.ti_stiffness sets the elastic moduli: omit mat.bulk_modulus and mat.shear_modulus.");
+        constexpr int love_coefficients = 5;
         double_vec values;
-        get_numbers(vm, "mat.ti_stiffness", values, 5 * p.mat.nmat, "five coefficients per material");
-        for (int m = 0; m < p.mat.nmat; ++m) {
-            const double* x = &values[5 * m];
+        get_material_groups(vm, "mat.ti_stiffness", love_coefficients, mat.nmat, values,
+                            "five for all materials or five per material");
+        for (int m = 0; m < mat.nmat; ++m) {
+            const double *x = &values[std::size_t(m) * love_coefficients];
             const TIStiffness c{x[0], x[1], x[2], x[3], x[4]};
-            if (!std::all_of(x, x + 5, [](double v) { return std::isfinite(v); }) ||
+            // Positive elastic energy of hexagonal symmetry (Mouhat and Coudert, 2014):
+            // C11 > |C12|, C44 > 0 and C13^2 < C33 (C11 + C12) / 2.
+            if (!std::all_of(x, x + love_coefficients, [](double v) { return std::isfinite(v); }) ||
                 !(c.a > c.n && c.c > 0 && c.l > 0 && c.n > 0 &&
-                  std::abs(c.f) / std::sqrt(c.c) < std::sqrt(c.a - c.n) &&
-                  std::isfinite(c.upper_bound())))
+                  std::abs(c.f) / std::sqrt(c.c) < std::sqrt(c.a - c.n)))
                 die_error(EXIT_CONFIG_VALUE, "TI stiffness must have positive elastic energy for material ", m, ".");
-            p.mat.ti_stiffness.push_back(c);
-            if (p.control.has_hydraulic_diffusion)
-                p.mat.bulk_modulus[m] = c.hydrostatic_bulk_modulus();
+            const double k = c.reuss_bulk_modulus(), g = c.reuss_shear_modulus();
+            if (!(k > 0 && std::isfinite(k) && g > 0 && std::isfinite(g)))
+                die_error(EXIT_CONFIG_VALUE, "TI stiffness of material ", m, " exceeds the floating-point range.");
+            mat.ti_stiffness.push_back(c);
+            mat.bulk_modulus[m] = k;
+            mat.shear_modulus[m] = g;
+        }
+    } else {
+        for (int m = 0; m < mat.nmat; ++m) {
+            const double k = mat.bulk_modulus[m], g = mat.shear_modulus[m];
+            if (!(k > 0 && std::isfinite(k) && g > 0 && std::isfinite(g)))
+                die(EXIT_CONFIG_VALUE, "TI viscosity requires a positive finite bulk_modulus and shear_modulus.");
         }
     }
     if (viscosity) {
-        if (read_numbers(vm.str("mat.ti_viscosity_ratios"), p.mat.ti_viscosity_ratios, 3))
-            get_numbers(vm, "mat.ti_viscosity_ratios", p.mat.ti_viscosity_ratios, 3 * p.mat.nmat,
-                        "two shears and axial extension per material");
-        for (double ratio : p.mat.ti_viscosity_ratios)
-            if (!(ratio > 0 && ratio * p.mat.visc_min > 0 && std::isfinite(ratio * p.mat.visc_max)))
+        get_material_groups(vm, "mat.ti_viscosity_ratios", FULL_NDIMS, mat.nmat, mat.ti_viscosity_ratios,
+                            "three for all materials or three per material");
+        for (double ratio : mat.ti_viscosity_ratios)
+            if (!(ratio > 0 && ratio * mat.visc_min > 0 && std::isfinite(ratio * mat.visc_max)))
                 die(EXIT_CONFIG_VALUE, "TI viscosity ratios must produce finite positive mode viscosities.");
-    }
-    for (int m = 0; m < p.mat.nmat; ++m) {
-        const double k = p.mat.bulk_modulus[m];
-        const double g = p.mat.shear_modulus[m];
-        if (!(k > 0 && std::isfinite(k)) || (!elasticity && !(g > 0 && std::isfinite(g))))
-            die(EXIT_CONFIG_VALUE, "TI rheology requires a positive bulk_modulus and positive isotropic shear_modulus when used.");
     }
 }
 
@@ -2927,7 +2955,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
         get_numbers(vm, "mat.heat_capacity", p.mat.heat_capacity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.therm_cond", p.mat.therm_cond, p.mat.nmat, nmat_key, true);
-        if (!p.mat.thermal_conductivity_tensor.empty() || !p.mat.thermal_tensors.empty())
+        if (!p.mat.conductivity_shapes.empty())
             for (double k : p.mat.therm_cond)
                 if (!(k >= 0 && std::isfinite(k)))
                     die(EXIT_CONFIG_VALUE, "Tensor heat conduction requires finite nonnegative thermal conductivity.");
@@ -2994,6 +3022,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     p.mat.hydraulic_perm[m] = 0;
                     continue;
                 }
+                // A TI skeleton has the Biot tensor alpha_ij = delta_ij - C_ijkk / (3 K_s)
+                // (Cheng, 1997), which is the scalar delta_ij only for incompressible grains.
+                if (!p.mat.ti_stiffness.empty() && (has_grain_bulk || alpha != 1))
+                    die(EXIT_CONFIG_VALUE, "TI stiffness with hydraulics requires incompressible grains: "
+                                           "biot_coeff = 1 and no bulk_modulus_s.");
                 double &beta_s = p.mat.grain_compressibility[m];
                 if (has_grain_bulk) {
                     const double ks = grain_bulk[m];
@@ -3043,7 +3076,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (active && !p.control.has_hydraulic_diffusion)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
             if (active && (!p.mat.ti_stiffness.empty() || !p.mat.ti_viscosity_ratios.empty() ||
-                           !p.mat.permeability_tensor.empty() || !p.mat.permeability_tensors.empty()))
+                           !p.mat.permeability_shapes.empty()))
                 die(EXIT_CONFIG_VALUE,
                     "TI rheology and permeability tensors require fully saturated pores.");
             const int storage = p.mat.pore_saturation_storage_option;

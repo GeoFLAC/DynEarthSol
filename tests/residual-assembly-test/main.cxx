@@ -2523,7 +2523,7 @@ static void test_directional_transport()
     const int z = NDIMS - 1;
     auto& p = m.param.mat;
     // I + 3*n*n^T for the unit axis n = (0.6, 0, 0.8).
-    p.permeability_tensor = p.thermal_conductivity_tensor = {2.08, 1, 2.92, 0, 1.44, 0};
+    p.permeability_shapes = p.conductivity_shapes = {{2.08, 1, 2.92, 0, 1.44, 0}};
     p.fluid_rho0 = {1200};
     p.hydraulic_perm = p.fluid_visc = {1e-3};
     f.set_material();
@@ -2571,6 +2571,10 @@ static void test_directional_transport()
     }
     check("anisotropic thermal subcycling dissipates temperature variance", e1 < e0, 1);
     check("subcycled heat conservation", heat_change, 0);
+
+    // 2D keeps the x-z plane of each shape.
+    check("shapes that differ only in yy", shapes_differ({{2, 1, 3, 0, 0.5, 0}, {2, 7, 3, 0, 0.5, 0}}), NDIMS == 3);
+    check("shapes that differ in zz", shapes_differ({{2, 1, 3, 0, 0.5, 0}, {2, 1, 4, 0, 0.5, 0}}), 1);
 }
 
 #ifndef ACC
@@ -2584,12 +2588,13 @@ static void test_transverse_isotropy()
         f.m->param.control.has_hydraulic_diffusion = false;
         f.m->param.control.is_using_mixed_stress = false;
         f.m->param.mat.ti_stiffness = {c};
+        f.m->param.mat.ti_axes = {{0, 0, 1}};
     };
     for (double sign : {-1., 1.}) {
         MaterialFixture f(MatProps::rh_elastic, 0.);
         set_dry(f);
         auto& p = f.m->param.mat;
-        p.ti_axis[0] = p.ti_axis[2] = sign / std::sqrt(2.);
+        p.ti_axes = {{sign / std::sqrt(2.), 0, sign / std::sqrt(2.)}};
         f.set_material();
         for (int e = 0; e < f.m->var.nelem; ++e)
             f.m->strain_rate[e][xz] = 1.0;
@@ -2656,6 +2661,7 @@ static void test_transverse_isotropy()
     coupled.m->param.control.has_poroelastic_pressure_feedback = true;
     coupled.m->param.control.is_using_mixed_stress = false;
     coupled.m->param.mat.ti_stiffness = {c};
+    coupled.m->param.mat.ti_axes = {{0, 0, 1}};
     coupled.set_material();
     coupled.update();
     for (int d = 0; d < NSTR; ++d)
@@ -2663,6 +2669,124 @@ static void test_transverse_isotropy()
 #ifndef THREED
     check("TI plane-strain Biot pressure shift", (*coupled.yy)[0], -8);
 #endif
+}
+
+// Stresses after one update of two materials: material 0 is TI about n,
+// material 1 is isotropic with unit viscosity ratios, so giving it the axis n
+// or another axis leaves it unchanged. Element 1 holds both materials: with n
+// they form one axis group and take the closed form in the axis frame, with
+// another axis they form two groups and take the 6 x 6 solve. The scalar
+// viscosity times the ratios [0.25, 1, 2] and [1, 1, 1], all scaled by
+// ratio_scale, gives the mode viscosities. With unused_ratio, a third material
+// on a third axis with that ratio in every mode has no markers.
+static std::vector<double> ti_two_material_stresses(int model, const double axis[3], double viscosity,
+                                                    double ratio_scale, double unused_ratio = 0)
+{
+    const double n[3] = {0.6, 0, 0.8};
+    const int z = NDIMS - 1, xz = NDIMS == 2 ? 2 : 4;
+    MaterialFixture f(model, 0.);
+    auto& m = *f.m;
+    auto& p = m.param.mat;
+    m.param.control.has_hydraulic_diffusion = false;
+    m.param.control.is_using_mixed_stress = false;
+    p.nmat = 2;
+    m.param.ic.porosity = {0.2, 0.2};
+    for (auto& marks : m.markers) marks = {4, 0};
+    m.markers[1] = {1, 3};
+    p.ti_axes = {{n[0], n[1], n[2]}, {axis[0], axis[1], axis[2]}};
+    p.ti_stiffness = {{160, 200, 60, 75, 70}, {130, 130, 40, 40, 50}};
+    p.visc_exponent = {1, 1};
+    p.visc_coefficient = {1, 4};
+    p.visc_activation_energy = p.visc_activation_volume = {0, 0};
+    p.visc_min = p.visc_max = viscosity;
+    p.ti_viscosity_ratios = {0.25, 1, 2, 1, 1, 1};
+    for (double& ratio : p.ti_viscosity_ratios) ratio *= ratio_scale;
+    if (unused_ratio > 0) {
+        p.nmat = 3;
+        m.param.ic.porosity.push_back(0.2);
+        for (auto& marks : m.markers) marks.push_back(0);
+        p.ti_axes.push_back({1, 0, 0});
+        p.ti_stiffness.push_back({300, 250, 90, 100, 80});
+        p.visc_exponent.push_back(1);
+        p.visc_coefficient.push_back(1);
+        p.visc_activation_energy.push_back(0);
+        p.visc_activation_volume.push_back(0);
+        p.ti_viscosity_ratios.insert(p.ti_viscosity_ratios.end(), 3, unused_ratio);
+    }
+    f.set_material();
+    for (int e = 0; e < m.var.nelem; ++e) {
+        auto s = m.stress[e];
+        s[0] = -30;
+        s[z] = 100;
+        s[xz] = 20;
+        m.strain_rate[e][0] = 1;
+        m.strain_rate[e][z] = -0.4;
+        m.strain_rate[e][xz] = 0.5;
+#ifdef THREED
+        s[1] = -70;
+        s[3] = 10;
+        s[5] = -5;
+        m.strain_rate[e][3] = 0.3;
+        m.strain_rate[e][5] = -0.2;
+#else
+        (*f.yy)[e] = -70;
+#endif
+        (*f.div)[e] = 0.6;
+    }
+    f.update();
+    std::vector<double> result;
+    for (int e = 0; e < m.var.nelem; ++e) {
+        for (int d = 0; d < NSTR; ++d) result.push_back(m.stress[e][d]);
+        result.push_back((*f.yy)[e]);
+    }
+    return result;
+}
+
+static const double ti_axis_n[3] = {0.6, 0, 0.8}, ti_axis_other[3] = {0.8, 0, -0.6};
+
+static void test_ti_solvers_agree()
+{
+    std::printf("[closed-form and 6 x 6 TI updates]\n");
+    for (int model : {MatProps::rh_elastic, MatProps::rh_maxwell}) {
+        const auto closed = ti_two_material_stresses(model, ti_axis_n, 100, 1);
+        const auto coupled = ti_two_material_stresses(model, ti_axis_other, 100, 1);
+        for (std::size_t i = 0; i < closed.size(); ++i)
+            check(model == MatProps::rh_elastic ? "6 x 6 elastic update matches the closed form"
+                                                : "6 x 6 Maxwell update matches the closed form",
+                  coupled[i], closed[i]);
+    }
+}
+
+// The viscosity 2^1023 with ratios scaled by 2^-1026 gives the mode viscosities
+// of the viscosity 1/8 with unit scale, while the reciprocal of each scaled
+// ratio exceeds the largest double. Both updates must give the same stresses.
+// A material without markers leaves the stresses of both updates unchanged,
+// whatever its viscosity ratios.
+static void test_ti_unused_material()
+{
+    std::printf("[TI material without markers]\n");
+    for (const double* axis : {ti_axis_n, ti_axis_other}) {
+        const auto used = ti_two_material_stresses(MatProps::rh_maxwell, axis, 100, 1);
+        for (double unused_ratio : {std::ldexp(1.0, -1060), 1e300}) {
+            const auto with_unused = ti_two_material_stresses(MatProps::rh_maxwell, axis, 100, 1, unused_ratio);
+            for (std::size_t i = 0; i < used.size(); ++i)
+                check(axis == ti_axis_n ? "closed form with an unused material" : "6 x 6 solve with an unused material",
+                      with_unused[i], used[i]);
+        }
+    }
+}
+
+static void test_ti_extreme_viscosity_ratios()
+{
+    std::printf("[TI viscosity ratios below the reciprocal of the largest double]\n");
+    for (const double* axis : {ti_axis_n, ti_axis_other}) {
+        const auto plain = ti_two_material_stresses(MatProps::rh_maxwell, axis, 0.125, 1);
+        const auto scaled = ti_two_material_stresses(MatProps::rh_maxwell, axis, std::ldexp(1.0, 1023),
+                                                     std::ldexp(1.0, -1026));
+        for (std::size_t i = 0; i < plain.size(); ++i)
+            check(axis == ti_axis_n ? "closed form with scaled ratios" : "6 x 6 solve with scaled ratios",
+                  scaled[i], plain[i]);
+    }
 }
 
 static void test_material_anisotropy()
@@ -2683,7 +2807,7 @@ static void test_material_anisotropy()
     p.visc_min = p.visc_max = 100;
     p.ti_viscosity_ratios = {0.25, 1, 2, 0.5, 1, 2};
     p.hydraulic_perm = p.therm_cond = {2, 8};
-    p.permeability_tensors = p.thermal_tensors = {{2, 2, 6, 0, 0, 0}, {5, 1, 1, 0, 0, 0}};
+    p.permeability_shapes = p.conductivity_shapes = {{2, 2, 6, 0, 0, 0}, {5, 1, 1, 0, 0, 0}};
     f.set_material();
 
     const int z = NDIMS - 1, xz = NDIMS == 2 ? 2 : 4;
@@ -2720,7 +2844,7 @@ static void test_material_anisotropy()
     double grad[NDIMS]{}, flux[NDIMS];
     grad[0] = 2; grad[z] = 3;
     const MatProps& mat = *m.var.mat;
-    mat.thermal_shape_at(1).apply(grad, mat.k(1), flux);
+    mat.conductivity_shape_at(1).apply(grad, mat.k(1), flux);
     check("material-specific Fourier x", flux[0], 2*(0.25*4 + 0.75*40));
     check("material-specific Fourier z", flux[z], 3*(0.25*12 + 0.75*8));
     mat.permeability_shape_at(1).apply(grad, mat.perm(1), flux);
@@ -2758,6 +2882,9 @@ int main(int argc, char** argv) {
     test_directional_transport();
 #ifndef ACC
     test_transverse_isotropy();
+    test_ti_solvers_agree();
+    test_ti_extreme_viscosity_ratios();
+    test_ti_unused_material();
     test_material_anisotropy();
 #endif
     for(int option : {0,1}) {

@@ -1,9 +1,7 @@
 #ifndef DYNEARTHSOL3D_PARAMETERS_HPP
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -529,24 +527,25 @@ struct IC {
     double_vec initial_stress;
 };
 
+// Transversely isotropic stiffness in Love's (1927) notation, with the symmetry
+// axis along local z: A = C11 = C22, C = C33, L = C44 = C55, N = C66,
+// F = C13 = C23, all in Pa, and C12 = A - 2N.
 struct TIStiffness {
-    double a, c, l, n, f; // Love coefficients in Pa, with the symmetry axis along local z.
+    double a, c, l, n, f;
 
-    double upper_bound() const
+    // Reuss (1929) averages: the isotropic moduli of the mean compliance. The
+    // bulk modulus is exact under hydrostatic stress.
+    double reuss_bulk_modulus() const
     {
-        // Row-sum bound of the symmetric stiffness on an orthonormal tensor basis.
-        const double coupling = std::sqrt(2.0) * std::abs(f);
-        return std::max({2 * (a - n) + coupling, c + coupling, 2 * l, 2 * n});
+        return ((a - n)*c - f*f) / ((a - n) + c - 2*f);
     }
 
-    double hydrostatic_bulk_modulus() const
+    double reuss_shear_modulus() const
     {
-        // Inverse of the volumetric strain per unit hydrostatic stress.
-        const double scale = upper_bound();
-        const double plane = (a - n) / scale, axis = c / scale, cross = f / scale;
-        return scale * ((plane*axis - cross*cross) / (plane + axis - 2*cross));
+        return 15 / ((c + 4*(a - n) + 4*f) / ((a - n)*c - f*f) + 6/l + 6/n);
     }
 
+    // Normal stiffness along a direction whose cosine with the axis is given.
     double uniaxial_modulus(double axis_projection) const
     {
         const double axial = axis_projection * axis_projection;
@@ -596,11 +595,15 @@ struct Mat {
     double_vec rho0;
     double_vec alpha;
 
+    // With ti_stiffness, the input reader sets both moduli to the Reuss
+    // averages of each material's TI stiffness.
     double_vec bulk_modulus;
     double_vec shear_modulus;
+    // Transverse isotropy, empty for isotropic laws: one unit symmetry axis in
+    // model x, y, z, one Love stiffness and three Maxwell viscosity ratios per
+    // material.
+    std::vector<std::array<double, FULL_NDIMS>> ti_axes;
     std::vector<TIStiffness> ti_stiffness;
-    double ti_axis[3] = {0, 0, 1};
-    std::vector<std::array<double, 3>> ti_axes;
     double_vec ti_viscosity_ratios;
 
     double_vec visc_exponent;
@@ -610,8 +613,9 @@ struct Mat {
 
     double_vec heat_capacity;
     double_vec therm_cond;
-    double_vec thermal_conductivity_tensor; // Dimensionless shape: xx, yy, zz, xy, xz, yz.
-    std::vector<double_vec> thermal_tensors;
+    // Dimensionless factors of therm_cond per material in model coordinates,
+    // [xx, yy, zz, xy, xz, yz]; empty for isotropic conduction.
+    std::vector<double_vec> conductivity_shapes;
     double_vec radiogenic_heat_prod;
 
     // plastic parameters
@@ -622,11 +626,7 @@ struct Mat {
 
     // hydraulic parameters
     double_vec hydraulic_perm;
-    double_vec permeability_tensor; // Dimensionless shape in the same Cartesian order.
-    std::vector<double_vec> permeability_tensors;
-
-    const double* material_ti_axis(int m) const
-    { return ti_axes.empty() ? ti_axis : ti_axes[m].data(); }
+    std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus

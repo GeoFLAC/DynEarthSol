@@ -152,7 +152,7 @@ static void temperature_step(const Param &param, const Variables &var,
             ElemCacheAccessor tr = tmp_result[e];
             double kv = var.mat->k(e) *  (*var.volume)[e]; // thermal conductivity * volume
             double rh = (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM;
-            const auto& shape = var.mat->thermal_shape_at(e);
+            const auto& shape = var.mat->conductivity_shape_at(e);
             if (shape.anisotropic) {
                 double g[NDIMS][NODES_PER_ELEM], gradient[NDIMS] = {}, flux[NDIMS];
                 get_shape_gradients(var, e, g);
@@ -245,7 +245,7 @@ void update_temperature(const Param &param, const Variables &var,
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
     int steps = 1;
-    if (var.mat->has_thermal_tensor) {
+    if (var.mat->has_conductivity_shape) {
         // Bound forward Euler on the current mesh, including a prescribed dt.
         #pragma acc wait
         const int mpi_ee = mpi_element_end(var);
@@ -258,7 +258,7 @@ void update_temperature(const Param &param, const Variables &var,
             get_shape_gradients(var, e, g);
             const double kv = var.mat->k(e) * (*var.volume)[e];
             for (int i = 0; i < NODES_PER_ELEM; ++i)
-                work[e][i] = kv * var.mat->thermal_shape_at(e).row_sum(g, i);
+                work[e][i] = kv * var.mat->conductivity_shape_at(e).row_sum(g, i);
         }
         mpi_sync(var, work, MpiEntity::Element, NODES_PER_ELEM);
         const double limit = nodal_step_limit(var, work, *var.tmass, std::numeric_limits<double>::max());

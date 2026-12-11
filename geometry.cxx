@@ -1638,12 +1638,10 @@ double compute_dt(const Param& param, Variables& var)
     int nan_elem_count = 0;
 
 #ifndef ACC
-    const auto& ratios = param.mat.ti_viscosity_ratios;
-    const bool uses_ti = !param.mat.ti_stiffness.empty() || !ratios.empty();
-    const double min_ratio = ratios.empty() ? 1.0 : *std::min_element(ratios.begin(), ratios.end());
+    const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti,min_ratio)
+        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, global_dt_min) \
@@ -1720,7 +1718,8 @@ double compute_dt(const Param& param, Variables& var)
         if (uses_ti) {
             if (param.mat.rheol_type == MatProps::rh_maxwell) {
                 // The largest relaxation rate is bounded by ||C|| / (2 eta_min).
-                dt_maxwell = std::min(dt_maxwell, min_ratio * var.mat->visc_min / ti_modulus);
+                dt_maxwell = std::min(dt_maxwell,
+                                      var.mat->ti_min_viscosity_ratio(e) * var.mat->visc_min / ti_modulus);
             }
         } else
 #endif
@@ -1740,7 +1739,7 @@ double compute_dt(const Param& param, Variables& var)
         }
         if (param.control.has_thermal_diffusion)
             dt_diffusion = std::min(dt_diffusion,
-                0.5 * minh * minh / (var.mat->therm_diff_max * var.mat->thermal_shape_at(e).bound));
+                0.5 * minh * minh / (var.mat->therm_diff_max * var.mat->conductivity_shape_at(e).bound));
         
         const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e) : 0;
