@@ -266,6 +266,7 @@ void local_archive(MpiState& state, Variables& var) {
     MPI_NODE_ARRAYS(ARCHIVE)
     MPI_ELEMENT_VECTORS(ARCHIVE)
     MPI_ELEMENT_ARRAYS(ARCHIVE)
+    MPI_IMMUTABLE_ELEMENT_TABLES(ARCHIVE)
     ARCHIVE(connectivity)
     ARCHIVE(elemmarkers)
     ARCHIVE(top_elems)
@@ -292,6 +293,7 @@ void release(Variables& var) {
     MPI_NODE_ARRAYS(RELEASE)
     MPI_ELEMENT_VECTORS(RELEASE)
     MPI_ELEMENT_ARRAYS(RELEASE)
+    MPI_IMMUTABLE_ELEMENT_TABLES(RELEASE)
     RELEASE(connectivity)
     RELEASE(elemmarkers)
     RELEASE(bnormals)
@@ -390,6 +392,7 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
 #define SELECT_ELEMENTS(x) select(global.x, var.x, partition.elements);
     MPI_ELEMENT_VECTORS(SELECT_ELEMENTS)
     MPI_ELEMENT_ARRAYS(SELECT_ELEMENTS)
+    MPI_IMMUTABLE_ELEMENT_TABLES(SELECT_ELEMENTS)
     SELECT_ELEMENTS(connectivity)
     SELECT_ELEMENTS(elemmarkers)
 #undef SELECT_ELEMENTS
@@ -717,6 +720,12 @@ struct MpiSimulation::Impl {
                 local.etmp->resize(local.nelem);
                 local.etmp_int->resize(local.nelem);
                 local.tmp_result->resize(local.nelem, false);
+                // The properties weight by the fractions table they are built with, and
+                // the table reaches the ranks at the first remesh that creates it.
+                if (local.mat && local.mat->fractions() != local.material_fractions) {
+                    delete local.mat;
+                    local.mat = nullptr;
+                }
                 if (!local.mat) local.mat = new MatProps(param, local);
                 else local.mat->refresh_elem_cache();
                 local.mpi = master ? master->mpi : local.mpi;
@@ -916,6 +925,41 @@ struct MpiSimulation::Impl {
         gather_rows(false, local_element_fields, root_element_fields);
     }
 
+    // Send root's fractions to every rank holding those cells, ghosts included.
+    void scatter_material_fractions(bool surface_only = false) {
+        const int nmat = param.mat.nmat;
+        const int nlocal = surface_only ? part.surface_elements.size() : local.nelem;
+        recv.resize(std::size_t(nlocal) * nmat);
+        if (rank == 0) {
+            counts.assign(size, 0);
+            offsets.assign(size, 0);
+            send.clear();
+            std::size_t rows_before = 0;
+            for (int r=0; r<size; ++r) {
+                const auto& partition = parts[r];
+                const int nrows = surface_only ? partition.surface_elements.size() : partition.elements.size();
+                for (int i=0; i<nrows; ++i) {
+                    const int e = partition.elements[surface_only ? partition.surface_elements[i] : i];
+                    const auto& fractions = (*master->material_fractions)[e];
+                    send.insert(send.end(), fractions.begin(), fractions.end());
+                }
+                counts[r] = nrows;
+                offsets[r] = count(rows_before);
+                rows_before += nrows;
+                if (r) root_bytes += std::uint64_t(nrows) * nmat * sizeof(double);
+            }
+        }
+        const MpiRows row(nmat, MPI_DOUBLE);
+        const double start = MPI_Wtime();
+        MPI_Scatterv(send.data(), counts.data(), offsets.data(), row.type(), recv.data(),
+                     nlocal, row.type(), 0, MPI_COMM_WORLD);
+        communication_s += MPI_Wtime() - start;
+        for (int i=0; i<nlocal; ++i) {
+            const int e = surface_only ? part.surface_elements[i] : i;
+            std::copy_n(recv.begin() + std::size_t(i) * nmat, nmat, (*local.material_fractions)[e].begin());
+        }
+    }
+
     // Send every rank root's material counts for the elements it holds, ghosts included.
     void scatter_elemmarkers() {
         const int nmat = param.mat.nmat;
@@ -950,6 +994,11 @@ struct MpiSimulation::Impl {
     Fields surface_node_fields(Variables& var) {
         Fields fields;
         fields.add(var.coord);
+        if (var.material_fractions && param.control.surface_process_option == 1 &&
+            param.control.has_hydraulic_diffusion) {
+            fields.add(var.ppressure);
+            fields.add(var.dppressure);
+        }
         return fields;
     }
 
@@ -960,6 +1009,10 @@ struct MpiSimulation::Impl {
         fields.add(var.stress);
         fields.add(var.strain);
         fields.add(var.strain_rate);
+        if (var.material_fractions && param.control.surface_process_option == 1) {
+            fields.add(var.porosity);
+            fields.add(var.stressyy);
+        }
         return fields;
     }
 
@@ -1295,9 +1348,11 @@ struct MpiSimulation::Impl {
             correct_surface();
             break;
         case MpiOp::Surface: {
-            // Option 1 keeps its accumulators on the ranks, so a surface report takes the whole state too.
+            // Between mesh checks, diffusion and deposition touch only the top strip.
+            const bool surface_fractions = var.material_fractions && param.control.surface_process_option == 1 &&
+                !whole_surface_step(param, var);
             bool whole = var.steps % param.mesh.quality_check_step_interval == 0 ||
-                param.control.surface_process_option != 0;
+                (param.control.surface_process_option != 0 && !surface_fractions);
             if (whole) full();
             else boundary();
             if (rank == 0)
@@ -1314,6 +1369,11 @@ struct MpiSimulation::Impl {
                 }
                 scatter_rows(true, true, root_node_fields, surface_node_fields(var));
                 scatter_rows(false, true, root_element_fields, surface_element_fields(var));
+                if (surface_fractions) {
+                    if (rank == 0) master->mat->refresh_elem_cache(master->top_elems);
+                    scatter_material_fractions(true);
+                    var.mat->refresh_elem_cache(var.top_elems);
+                }
             }
             break;
         }
@@ -1323,9 +1383,12 @@ struct MpiSimulation::Impl {
             distribute(true);
             break;
         case MpiOp::PhaseChange:
-            // The rules change marker materials only; every field on the ranks stays current.
+            // The rules change marker materials and, with them, any material volume
+            // fractions; every other field on the ranks stays current.
             phase_inputs();
             if (rank == 0) phase_changes(param, *master);
+            // scatter_elemmarkers() refreshes the ranks' property caches from both.
+            if (local.material_fractions) scatter_material_fractions();
             scatter_elemmarkers();
             break;
         case MpiOp::PrescribedSlip: {
@@ -1658,7 +1721,8 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
     // Keep marker maintenance and requested surface reports on root. On other
     // steps option 1 moves the top nodes on the ranks, or on root when a 2D
     // partition leaves a top node's owner without its neighbors in x, and the
-    // ranks correct their own surface elements.
+    // ranks correct their own surface elements. With material volume fractions
+    // root mixes the deposited material in the surface strip.
     if (op == MpiOp::Surface && !whole_surface_step(impl.param, var)) {
         bool idle = impl.param.control.surface_process_option == 0;
         if (idle) {
@@ -1668,7 +1732,9 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
             // nothing on the ranks, and the next command gives them the zero surface speed.
             return true;
         }
-        else if (impl.param.control.surface_process_option == 1) {
+        else if (impl.param.control.surface_process_option == 1 && !impl.master->material_fractions) {
+            // Root keeps the material volume fractions, so with them deposition
+            // mixes the surface cells there every step.
             op = MpiOp::SurfaceTopography;
         }
     }

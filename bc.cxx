@@ -2126,6 +2126,10 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const bool lagged = !hydraulic_strain_form(param);
     const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
     const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
+    // Deposited solid is mattype_sediment; eroded volume leaves a cell's fractions unchanged.
+    const bool mix_fractions = var.material_fractions && param.control.surface_process_option != 0;
+    const int sediment = param.mat.mattype_sediment;
+    const int nmat = param.mat.nmat;
     const bool water_load = param.bc.has_water_loading;
     const double sea_level = param.control.surf_base_level;
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
@@ -2133,11 +2137,11 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     #pragma omp parallel for default(none) \
         shared(var, volume, stress, strain, strain_rate, plstrain) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
-                     water_load, sea_level, water_weight)
+                     water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
-                     water_load, sea_level, water_weight)
+                     water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<var.ntop_elems; i++) {
         const int e = (*var.top_elems)[i];
 
@@ -2148,13 +2152,26 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         double rdv =  new_volumes / (*var.volume_old)[e];
         (*var.volume_old)[e] = volume[e] * rdv;
         volume[e] = new_volumes;
-        // Only volume added by the surface process contributes new pores.
-        double added = 0;
-        if (mix_porosity) {
-            if (rdv > 1) {
-                added = (rdv - 1) / rdv;
+        // Only volume added by the surface process contributes new pores and sediment.
+        if (rdv > 1 && (mix_porosity || mix_fractions)) {
+            const double added = (rdv - 1) / rdv;
+            const double phi0 = var.porosity ? (*var.porosity)[e] : 0.;
+            if (mix_porosity) {
                 double& phi = (*var.porosity)[e];
                 if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+            }
+            if (mix_fractions) {
+                // Fractions of the solid, which is the whole cell in a dry run, as in
+                // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
+                // solid (1 - sediment_phi) added, per new volume.
+                const double kept = (hydraulic ? 1 - phi0 : 1.) * (1 - added);
+                const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
+                if (kept + deposited > 0) {
+                    double* f = (*var.material_fractions)[e].data();
+                    for (int m=0; m<nmat; ++m)
+                        f[m] *= kept / (kept + deposited);
+                    f[sediment] += deposited / (kept + deposited);
+                }
             }
         }
         if (rdv <= 1.0) continue;

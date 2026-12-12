@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <numeric>
 #ifdef USEMPI
 #include <exception>
 #include <new>
@@ -416,6 +417,24 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
     HDF5Input& marker_bin = marker_file ? *marker_file : bin;
     var.markersets.push_back(new MarkerSet(param, var, marker_bin, std::string("markerset")));
+
+    if (param.mesh.conservative_material_remap && bin.has_array("material volume fractions")) {
+        const std::size_t nmat = param.mat.nmat;
+        double_vec fractions(std::size_t(var.nelem) * nmat);
+        bin.read_array(fractions, "material volume fractions");
+        var.material_fractions = new double_vec2D(var.nelem, double_vec(nmat));
+        for (int e = 0; e < var.nelem; ++e) {
+            auto &values = (*var.material_fractions)[e];
+            std::copy_n(fractions.begin() + std::size_t(e) * nmat, nmat, values.begin());
+            constexpr double tolerance = 1e-12;
+            if (!std::all_of(values.begin(), values.end(), [=](double f) {
+                    return f >= -tolerance && f <= 1. + tolerance;
+                }) || std::fabs(std::accumulate(values.begin(), values.end(), 0.) - 1.) > tolerance)
+                die(EXIT_IO_RESTART, "Invalid material volume fractions in the restart frame.");
+            // Each fraction within the tolerance of [0, 1] is read as its nearest value inside.
+            for (double &f : values) f = std::clamp(f, 0., 1.);
+        }
+    }
 
     if (bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
@@ -957,6 +976,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
 void end(Variables& var) {
     delete var.output;
+    delete var.material_fractions;
 
     for (size_t i=0; i<var.markersets.size(); i++)
         delete var.markersets[i];
@@ -1001,13 +1021,15 @@ static bool update_mesh(const Param& param, Variables& var)
 
     update_element_volumes(var);
 
-    // Surface marker maintenance can change the element composition.
+    // Surface marker maintenance, at a mesh check, and deposition into material
+    // volume fractions, at each step, can change the element composition.
     bool material_changed = false;
-    if (var.steps != 0 && var.steps % param.mesh.quality_check_step_interval == 0) {
+    const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
+    if (var.steps != 0 && (deposits_fractions || var.steps % param.mesh.quality_check_step_interval == 0)) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
-            material_changed = var.mat->refresh_elem_cache();
+            material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
     }
 
     if (param.control.use_global_velocity_scaling) {
@@ -1453,8 +1475,13 @@ int main(int argc, const char* argv[])
             // Before update_mesh(): its compute_mass() then sees the converted
             // composition, for the next step and for a restart from this step,
             // which rebuilds the masses from it.
-            int_vec2D before;
-            if (var.mat->has_partial_saturation) before = *var.elemmarkers;
+            double_vec before;
+            if (var.mat->has_partial_saturation) {
+                before.resize(std::size_t(var.nelem) * var.mat->nmat);
+                for (int e = 0; e < var.nelem; ++e)
+                    for (int m = 0; m < var.mat->nmat; ++m)
+                        before[std::size_t(e) * var.mat->nmat + m] = var.mat->material_weight(e, m);
+            }
             phase_changes(param, var);
             if (var.mat->has_partial_saturation) check_saturation_phase_change(var, before);
 #ifdef USEMPI
