@@ -126,11 +126,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mat.permeability_exponent`. The current porosity and permeability are output.
 - `mat.pore_healing_time` enables recovery of accepted plastic pore dilation.
   The other `mat.pore_healing_*` parameters set its temperature dependence.
-- `control.hydraulic_content_model=1` evolves saturated finite-density water
-  and retained sensible heat. Output reports physical water and the numerical
-  fixed-stress buffer separately. Remeshing and restart carry water, solid mass
-  and heat capacity. Hydrostatic initialization uses the compressible fluid
-  equation of state.
+- `control.hydraulic_content_model=1` evolves finite-density water mass and
+  retained sensible heat. It supports evolving porosity with isothermal
+  retention and saturation-dependent Darcy flow. Output reports physical water
+  and the numerical fixed-stress buffer separately. Remeshing and restart carry
+  water, solid mass and heat capacity. Hydrostatic initialization uses the
+  compressible fluid equation of state.
 - Richards transport uses the pore saturation law selected by
   `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
   Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and

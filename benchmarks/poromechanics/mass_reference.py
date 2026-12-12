@@ -76,16 +76,22 @@ class Transport:
         moving = self.scatter(weight*rho*c.alpha*self.de[:,None])/self.duration
         return mass,mp,mt,moving
 
-    def rates(self, p, t, start, stop, hot=False):
-        local_p, local_t = p[self.conn],t[self.conn]
+    def darcy_fluxes(self, p, t, retention=None):
+        local_p = p[self.conn]
         gradient_p = np.einsum('ejd,ej->ed',self.gradient,local_p)
         q = -self.mobility*gradient_p
+        if retention is not None:
+            q *= retention.kr(local_p).mean(axis=1)[:,None]
         delta = self.gradient[:,:,None,:]-self.gradient[:,None,:,:]
         volume_flux = -self.volume[:,None,None]/self.conn.shape[1]*np.einsum('eijd,ed->eij',delta,q)
         rho = self.density(p,t)[self.conn]
         upwind_rho = np.where(volume_flux>=0,rho[:,:,None],rho[:,None,:])
+        return volume_flux, volume_flux*upwind_rho
+
+    def rates(self, p, t, start, stop, hot=False):
+        local_t = t[self.conn]
+        volume_flux, mass_flux = self.darcy_fluxes(p,t)
         upwind_t = np.where(volume_flux>=0,local_t[:,:,None],local_t[:,None,:])
-        mass_flux = volume_flux*upwind_rho
         mrate = self.scatter(-mass_flux.sum(axis=2))
         conduction = 2*self.volume[:,None,None]*np.einsum('eid,ejd->eij',self.gradient,self.gradient)
         erate = self.scatter(-(self.cell.fluid_heat*mass_flux*upwind_t).sum(axis=2)-

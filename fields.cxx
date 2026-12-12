@@ -100,7 +100,8 @@ void allocate_variables(const Param &param, Variables& var)
 
     var.mat = new MatProps(param, var);
     if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
-        (param.mat.rheol_type & MatProps::rh_plastic) && !var.mat->has_partial_saturation) {
+        (param.mat.rheol_type & MatProps::rh_plastic) &&
+        (!var.mat->has_partial_saturation || var.fluid_split)) {
         for (int m = 0; m < param.mat.nmat; ++m) {
             if (param.ic.porosity[m] > 0 && param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m]) {
                 var.plastic_pore_content = new double_vec(e, 0);
@@ -823,7 +824,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation;
+    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation && !var.fluid_split;
 
     PROFILE_RANGE(__FUNCTION__);
 

@@ -372,8 +372,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
     if (param_.control.has_hydraulic_diffusion && var.mat->has_partial_saturation) {
         double_vec pore_saturation(var.nelem), effective_pore_saturation(var.nelem), relperm(var.nelem), density(var.nelem);
+        const Param &param = param_;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, pore_saturation, effective_pore_saturation, relperm, density)
+        #pragma omp parallel for default(none) shared(param, var, pore_saturation, effective_pore_saturation, relperm, density)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
         for (int e = 0; e < var.nelem; ++e) {
@@ -384,7 +385,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;
-            density[e] = hydraulic_bulk_density(*var.mat, e, s);
+            density[e] = hydraulic_bulk_density(param, var, e, s);
         }
         bin.write_cell_array(pore_saturation, "pore saturation");
         bin.write_cell_array(effective_pore_saturation, "effective pore saturation");

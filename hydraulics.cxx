@@ -1322,6 +1322,7 @@ double effective_fluid_volume(const Param &param, const Variables &var, int e)
 bool valid_fluid(const MatProps &mat, int e, const FluidState &state)
 {
     return biot_porosity_valid(mat,e,state.porosity) &&
+           state.water_fraction >= 0 && std::isfinite(state.water_fraction) &&
            state.density > 0 && std::isfinite(state.density) && state.pressure_slope >= 0 &&
            std::isfinite(state.pressure_slope) && std::isfinite(state.temperature_slope);
 }
@@ -1380,10 +1381,11 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
         const int e = patch[k];
         const auto r = reference[e];
         const auto state = fluid_state(*var.mat,e,p,t,var.fluid_reference_temperature,r[fluid_phi],
-            r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery]);
+            r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery],
+            &(*var.elemmarkers)[e]);
         if (!valid_fluid(*var.mat,e,state)) return std::numeric_limits<double>::quiet_NaN();
         const double weight = r[fluid_volume]*std::exp(fraction*r[fluid_log_volume])/NODES_PER_ELEM;
-        value += weight*state.density*state.porosity;
+        value += weight*state.density*state.water_fraction;
         slope += weight*state.pressure_slope;
         if (thermal_slope) *thermal_slope += weight*state.temperature_slope;
     }
@@ -1422,7 +1424,7 @@ double nodal_fluid_mass(const Param &param, const Variables &var, int n)
 {
     double mp, mt;
     const double mass = current_fluid_content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],mp,mt);
-    if (!(mass > 0 && std::isfinite(mass))) die(EXIT_RUNTIME_NAN,"Invalid saturated fluid content.");
+    if (!(mass >= 0 && std::isfinite(mass))) die(EXIT_RUNTIME_NAN,"Invalid fluid mass.");
     return mass;
 }
 
@@ -1461,9 +1463,14 @@ double_vec hydraulic_reference(const Param &param)
         double(param.control.has_thermal_pressurization),param.mat.fluid_rho0[0],
         param.mat.fluid_bulk_modulus[0],param.mat.fluid_alpha[0],param.mat.fluid_heat_capacity[0],
         double(param.control.has_PT)};
-    for (int m = 0; m < param.mat.nmat; ++m)
+    const auto &retention = param.mat.pore_saturation_option;
+    const bool partial = std::any_of(retention.begin(),retention.end(),[](int model) { return model != 0; });
+    for (int m = 0; m < param.mat.nmat; ++m) {
         law.insert(law.end(),{param.ic.porosity[m],param.mat.biot_coeff[m],
                              param.mat.grain_compressibility[m],param.mat.alpha[m]});
+        if (partial) law.insert(law.end(),{double(retention[m]),param.mat.pore_saturation_alpha[m],
+                                          param.mat.pore_saturation_n[m],param.mat.pore_saturation_residual[m]});
+    }
     return law;
 }
 
@@ -1510,7 +1517,7 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         double slope;
         initial_mass[n] = content(param,var,n,pressure[n],temperature[n],0,slope);
         initial_energy[n] = ((*var.solid_capacity)[n]+var.mat->cp_fluid(0)*initial_mass[n])*temperature[n];
-        if (!(initial_mass[n] > 0 && std::isfinite(initial_mass[n]) && temperature[n] > 0))
+        if (!(initial_mass[n] >= 0 && std::isfinite(initial_mass[n]) && temperature[n] > 0))
             die(EXIT_RUNTIME_NAN,"Invalid finite-density physical-start state.");
         if (!param.control.has_PT) continue;
         const int *patch = var.support.patch(n);
@@ -1768,10 +1775,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             outgoing[n] += source;
             row[n] += var.mat->beta_fluid(e)*source;
             if (!(std::isfinite(rate[n]) && row[n] >= 0 && std::isfinite(row[n]) &&
-                  outgoing[n] >= 0 && std::isfinite(outgoing[n]) && slope >= 0 && std::isfinite(slope) && slope+lag[n] > 0))
+                  outgoing[n] >= 0 && std::isfinite(outgoing[n]) && slope >= 0 && std::isfinite(slope) &&
+                  (slope+lag[n] > 0 || mass[n] == 0)))
                 die(EXIT_RUNTIME_NAN,"Invalid finite-density transport coefficients.");
-            if (row[n] > 0) limit = std::min(limit,.5*(slope+lag[n])/row[n]);
-            if (outgoing[n] > 0) limit = std::min(limit,.5*mass[n]/outgoing[n]);
+            // A zero-mass dry tail has no tangent timestep. The accepted mass
+            // solve below controls its first wetting increment.
+            if (row[n] > 0 && slope+lag[n] > 0) limit = std::min(limit,.5*(slope+lag[n])/row[n]);
+            if (outgoing[n] > 0 && mass[n] > 0) limit = std::min(limit,.5*mass[n]/outgoing[n]);
             if (thermal) {
                 const double t = (*var.temperature)[n], capacity = (*var.solid_capacity)[n]+cf*mass[n];
                 const double tangent = capacity+cf*t*mt*lag[n]/(slope+lag[n]);
@@ -1793,7 +1803,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             for (int j = 0; j < NODES_PER_FACET; ++j) {
                 const int n = nodes[j];
                 const double flux = volume_rate*nodal_fluid_density(var,e,n);
-                if (flux > 0) {
+                if (flux > 0 && mass[n] > 0) {
                     double slope; content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],fraction,slope);
                     limit = std::min({limit,.5*mass[n]/flux,.5*(slope+lag[n])/(var.mat->beta_fluid(e)*flux)});
                 }
@@ -1886,13 +1896,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 double slope;
                 step->candidate_mass[n] = step->content(param,var,n,step->candidate[n],step->candidate_temperature[n],next_fraction,slope);
                 step->candidate_energy[n] = ((*var.solid_capacity)[n]+cf*step->candidate_mass[n])*step->candidate_temperature[n];
-                if (!(std::isfinite(step->candidate[n]) && step->candidate_mass[n] > 0 && std::isfinite(step->candidate_mass[n]) &&
+                if (!(std::isfinite(step->candidate[n]) && step->candidate_mass[n] >= 0 && std::isfinite(step->candidate_mass[n]) &&
                       step->candidate_temperature[n] > 0 && std::isfinite(step->candidate_temperature[n]) &&
                       std::isfinite(step->candidate_energy[n]))) accepted = false;
             }
             if (!accepted) dt *= .5;
         }
-        if (!accepted) die(EXIT_RUNTIME_NAN,"Finite-density transport leaves its positive saturated state; reduce loading or the physical timestep.");
+        if (!accepted) die(EXIT_RUNTIME_NAN,"Finite-density transport leaves its physical state; reduce loading or the physical timestep.");
         for (int n = 0; n < var.nnode; ++n) {
             const double change = dt*(rate[n]+source_rate[n]+boundary_rate[n]);
             target[n] += change;
@@ -2175,10 +2185,7 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e = 0; e < var.nelem; ++e) {
-        const auto conn = (*var.connectivity)[e];
-        double increment = 0;
-        for (int j = 0; j < NODES_PER_ELEM; ++j)
-            increment += (*var.dppressure)[conn[j]]/NODES_PER_ELEM;
+        double increment = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,false).equivalent_increment;
         increment *= var.mat->alpha_biot(e);
         for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;
         const bool plane_strain = NDIMS == 2 && var.mat->is_plane_strain;
@@ -2212,7 +2219,7 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 const int n = (*var.connectivity)[e][j];
                 const auto state = remap_fluid_state(var,e,n,p,t);
-                const double mass = ratio*state.density*state.porosity;
+                const double mass = ratio*state.density*state.water_fraction;
                 const double solid = (*var.solid_mass)[n]/volume[n], capacity = (*var.solid_capacity)[n]/volume[n];
                 const double values[6] = {mass,(*var.fluid_split)[n]/volume[n],solid,capacity,
                     (capacity+var.mat->cp_fluid(e)*mass)*(*var.temperature)[n],
@@ -2507,7 +2514,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = (*var.connectivity)[e][j];
             const auto state = remap_fluid_state(var,e,n,p,t);
-            const double fluid = ratio*state.density*state.porosity;
+            const double fluid = ratio*state.density*state.water_fraction;
             const double solid = ratio*(1-state.porosity)*var.mat->rho(e);
             const double capacity = solid*var.mat->cp(e);
             const double values[6] = {fluid,0,solid,capacity,(capacity+cf*fluid)*(*var.temperature)[n],
@@ -2529,7 +2536,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         free_p[n] = pressure_boundary(n, var, faces, porous_tags) < 0;
         free_t[n] = thermal && !prescribed_temperature(param,var,n,fixed);
         pressures += free_p[n]; temperatures += free_t[n];
-        if (!(target[n][0] > 0 && target[n][2] > 0 && target[n][3] >= 0 &&
+        if (!(target[n][0] >= 0 && target[n][2] > 0 && target[n][3] >= 0 &&
               target[n][4] > 0 && volume[n] > 0))
             die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive physical inventory.");
         (*var.solid_mass)[n] = target[n][2];
@@ -2548,7 +2555,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             const double p = (*var.ppressure)[n]+free_p[n]*dp, t = (*var.temperature)[n]+free_t[n]*dt;
             double mp, mt;
             const double mass = current_fluid_content(param,var,n,p,t,mp,mt);
-            if (!(mass > 0 && std::isfinite(mass) && t > 0 && std::isfinite(t))) return false;
+            if (!(mass >= 0 && std::isfinite(mass) && t > 0 && std::isfinite(t))) return false;
             if (free_p[n]) {
                 mass_residual.add(mass-target[n][0]);
                 jacobian[0][0] += mp;
@@ -2573,7 +2580,8 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         return std::isfinite(residual[0]) && std::isfinite(residual[1]);
     };
     auto norm = [&](const double r[2]) {
-        return std::max(std::fabs(r[0])/mass_tolerance,std::fabs(r[1])/heat_tolerance);
+        const double water = r[0] == 0 ? 0 : std::fabs(r[0])/mass_tolerance;
+        return std::max(water,std::fabs(r[1])/heat_tolerance);
     };
     double dp = 0, dt = 0;
     bool converged = false;

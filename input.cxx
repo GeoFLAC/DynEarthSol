@@ -717,7 +717,8 @@ static void declare_parameters(opt::Registry &cfg,
          "The third entry (index 2) of 'fluid balance' is net extraction by wells and point sources. "
          "Positive values count fluid removed.\n")
         ("control.hydraulic_content_model", opt::value<int>(&p.control.hydraulic_content_model)->default_value(0),
-         "Fluid content: 0 linear Biot (saturated or partly saturated), 1 finite-density saturated mass balance with evolving Biot porosity.")
+         "Fluid content: 0 linear Biot or fixed-porosity Richards, 1 finite-density water mass with evolving Biot porosity. "
+         "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
          "Does the model have Pseudo-transient (PT) loop?\n")
@@ -1468,7 +1469,7 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mat.porosity_model", opt::value<int>(&p.mat.porosity_model)->default_value(0),
          "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
-         "The evolving model uses fully saturated storage (pore_saturation_option=0).")
+         "With a retention law this requires control.hydraulic_content_model=1.")
         ("mat.permeability_model", opt::value<int>(&p.mat.permeability_model)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
          "Models 1 and 2 require mat.porosity_model=1.")
@@ -1523,7 +1524,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.pore_saturation_residual", opt::list()->default_value("[0]"),
          "Residual saturation of the materials '[d0, d1, ...]', 0 <= Sr < 1.")
         ("mat.pore_saturation_storage_option", opt::value<int>(&p.mat.pore_saturation_storage_option)->default_value(0),
-         "Fluid storage of partly saturated pores: 0 keeps the saturated phi0/K_f at every saturation; "
+         "Fluid storage of partly saturated pores with hydraulic_content_model=0: 0 keeps the saturated phi0/K_f at every saturation; "
          "1 (experimental) weights it by the saturation S, so the content is "
          "(alpha - phi0)/K_s*p + phi*S + phi0/K_f*S*p plus the fixed-stress terms. Option 1 needs "
          "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
@@ -3353,7 +3354,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
             // With option 1 the content slope of a node at residual saturation
             // keeps this storage, which must stay positive.
-            for (int m = 0; active && storage == 1 && m < p.mat.nmat; ++m) {
+            for (int m = 0; active && storage == 1 && p.control.hydraulic_content_model == 0 && m < p.mat.nmat; ++m) {
                 if (p.mat.pore_saturation_option[m] == 0) continue;
                 const double phi = p.ic.porosity[m];
                 const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
@@ -3365,14 +3366,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                         "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
                 }
             }
-            // Each of these changes the pore volume or exchanges fluid in ways the
-            // unsaturated content balance does not account for.
             const bool exchange = std::any_of(p.mat.matrix_exchange.begin(), p.mat.matrix_exchange.end(),
                                               [](double h) { return h > 0; });
-            if (active && (p.mat.porosity_model || p.mat.permeability_model ||
-                           p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
-                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support evolving "
-                    "porosity/permeability, thermal coupling or matrix exchange.");
+            if (active && p.mat.porosity_model && p.control.hydraulic_content_model == 0)
+                die(EXIT_CONFIG_VALUE, "Evolving porosity with retention requires control.hydraulic_content_model=1.");
+            if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling or matrix exchange.");
             if (!active && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
                 for (int m = 0; m < p.mat.nmat; ++m) {
                     const double phi = p.ic.porosity[m];

@@ -149,10 +149,14 @@ if it exceeds the explicit conduction bound.
 With evolving porosity and linear Biot content, remeshing
 interpolates pressure and porosity without a global fluid inventory
 constraint. The finite-density model remaps water and sensible heat.
-Both evolving-porosity modes use saturated storage. A retention law with
-evolving porosity needs storage for the joint change of water content
-\(\phi S_w\). In the finite-density model, the accepted increment
-\((b-\alpha)\Delta\varepsilon_v^p\) changes pore volume at frozen pressure
+For evolving porosity with a retention law, set `hydraulic_content_model=1`
+and disable heat transport. The water mass is $V\rho_w\phi S_w$, and relative
+permeability multiplies the current intrinsic permeability. The porosity law
+uses water pressure for grain compression and the stress uses Bishop pressure.
+`check_mass.py --cases unsaturated unsaturated-flux unsaturated-remap` checks
+sealed compression through air entry, a pressure-driven flux, remapping and
+restart. In the finite-density model, the accepted increment
+$(b-\alpha)\Delta\varepsilon_v^p$ changes pore volume at frozen pressure
 and temperature, where \(b\) is `mat.failure_pressure_coeff`. Transport
 uses that updated pore volume to solve for pressure and conserve water.
 Its hydrostatic initialization integrates the exponential density law from

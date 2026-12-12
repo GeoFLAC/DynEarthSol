@@ -25,8 +25,35 @@ inline double pore_weighted(double phi, double alpha, double fluid, double solid
     return phi*fluid+(alpha-phi)*solid;
 }
 
+// Effective saturation Se of an element's materials at pressure p; sat, if
+// given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
+// its marker count times its reference porosity, its share of the pores, so
+// that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
+// so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
+// present law is saturated.
+#pragma acc routine seq
+inline double element_effective_saturation(const MatProps &mat, const int_vec &markers, double p,
+                                            double *sat = nullptr, double *dsat = nullptr)
+{
+    double se = 0, s = 0, ds = 0, pores = 0;
+    for (int m = 0; m < mat.nmat; ++m) {
+        if (markers[m] == 0 || !mat.porous_material(m)) continue;
+        const SaturationLaw &r = mat.saturation_law(m);
+        const double w = markers[m] * mat.pore_share(m);
+        double derivative;
+        const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
+        se += w * se_m;
+        s += w * saturation_of_effective(r, se_m);
+        if (dsat) ds += w * (1 - r.sr) * derivative;
+        pores += w;
+    }
+    if (sat) *sat = pores > 0 ? s / pores : 1;
+    if (dsat) *dsat = pores > 0 ? ds / pores : 0;
+    return pores > 0 ? se / pores : 1;
+}
+
 struct FluidState {
-    double porosity, density;
+    double porosity, density, water_fraction;
     double pressure_slope, temperature_slope; // derivatives of mass per bulk volume
 };
 
@@ -42,7 +69,8 @@ inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
 #pragma acc routine seq
 inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, double t0,
                               double phi, double reference_p, double reference_t,
-                              double volume_strain = 0, double recovery = 0)
+                              double volume_strain = 0, double recovery = 0,
+                              const int_vec *markers = nullptr)
 {
     const double alpha = mat.alpha_biot(e);
     const double beta_s = mat.beta_mineral(e), beta_f = mat.beta_fluid(e);
@@ -51,8 +79,16 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
                              alpha_s*(t-reference_t)+recovery;
     const double next = phi-(alpha-phi)*std::expm1(increment);
     const double density = fluid_density(mat,e,p,t,t0);
-    return {next,density,density*pore_weighted(next,alpha,beta_f,beta_s),
-                        -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
+    FluidState state = {next,density,next,density*pore_weighted(next,alpha,beta_f,beta_s),
+                                       -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
+    if (markers && mat.has_partial_saturation) {
+        double sat, derivative;
+        element_effective_saturation(mat,*markers,p,&sat,&derivative);
+        state.water_fraction *= sat;
+        state.pressure_slope = sat*state.pressure_slope + density*next*derivative;
+        state.temperature_slope *= sat;
+    }
+    return state;
 }
 
 // Compliance for the recorded mean total stress: in-plane mean in 2D,
@@ -245,7 +281,7 @@ inline void fluid_means(const Variables &var, int e, double &p, double &t)
 inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
 {
     return fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
-                       var.fluid_reference_temperature,var.mat->phi(e),p,t);
+                       var.fluid_reference_temperature,var.mat->phi(e),p,t,0,0,&(*var.elemmarkers)[e]);
 }
 
 // Minimum nodal tangent bounds the local undrained modulus. Density cancels
@@ -300,7 +336,7 @@ inline double hydraulic_bulk_density(const Param &param, const Variables &var, i
         const int n = conn[j];
         const auto state = nodal_fluid_state(var,e,n,p,t);
         density += (*var.solid_mass)[n]/(*var.volume_n)[n]+
-                   ratio*state.density*state.porosity/NODES_PER_ELEM;
+                   ratio*state.density*state.water_fraction/NODES_PER_ELEM;
     }
     return density;
 }
@@ -378,29 +414,6 @@ inline double element_relative_permeability(const MatProps &mat, const int_vec &
     if (sat) *sat = s / pores;
     if (mat.nmat == 1) return kr;
     return resistance > 0 ? saturated_resistance / resistance : 0;
-}
-
-// Effective saturation Se of an element's materials at pressure p; sat, if
-// given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
-// its marker count times its reference porosity, its share of the pores, so
-// that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
-// so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
-// present law is saturated.
-#pragma acc routine seq
-inline double element_effective_saturation(const MatProps &mat, const int_vec &markers, double p, double *sat = nullptr)
-{
-    double se = 0, s = 0, pores = 0;
-    for (int m = 0; m < mat.nmat; ++m) {
-        if (markers[m] == 0 || !mat.porous_material(m)) continue;
-        const SaturationLaw &r = mat.saturation_law(m);
-        const double w = markers[m] * mat.pore_share(m);
-        const double se_m = effective_saturation(r, p);
-        se += w * se_m;
-        s += w * saturation_of_effective(r, se_m);
-        pores += w;
-    }
-    if (sat) *sat = pores > 0 ? s / pores : 1;
-    return pores > 0 ? se / pores : 1;
 }
 
 // Lowest saturation an element's materials reach, with the weights of
