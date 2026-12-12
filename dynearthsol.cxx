@@ -1414,8 +1414,13 @@ int main(int argc, const char* argv[])
             // Before update_mesh(): its compute_mass() then sees the converted
             // composition, for the next step and for a restart from this step,
             // which rebuilds the masses from it.
-            int_vec2D before;
-            if (var.mat->has_partial_saturation) before = *var.elemmarkers;
+            double_vec before;
+            if (var.mat->has_partial_saturation) {
+                before.resize(std::size_t(var.nelem) * var.mat->nmat);
+                for (int e = 0; e < var.nelem; ++e)
+                    for (int m = 0; m < var.mat->nmat; ++m)
+                        before[std::size_t(e) * var.mat->nmat + m] = var.mat->material_weight(e, m);
+            }
             phase_changes(param, var);
             if (var.mat->has_partial_saturation) check_saturation_phase_change(var, before);
 #ifdef USEMPI

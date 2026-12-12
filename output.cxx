@@ -376,9 +376,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
         for (int e = 0; e < var.nelem; ++e) {
             ConstConnAccessor conn = (*var.connectivity)[e];
-            const int_vec &markers = (*var.elemmarkers)[e];
             double se, s;
-            const double kr = element_mean_relative_permeability(*var.mat, markers, conn, PressureLaws{*var.ppressure}, &se, &s);
+            const double kr = element_mean_relative_permeability(*var.mat, e, conn, PressureLaws{*var.ppressure}, &se, &s);
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;

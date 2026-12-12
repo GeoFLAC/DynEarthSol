@@ -2944,9 +2944,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             if (active && !p.control.has_hydraulic_diffusion)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
-            if (active && p.mesh.conservative_material_remap)
-                die(EXIT_CONFIG_VALUE,
-                    "mesh.conservative_material_remap requires saturated hydraulics (mat.pore_saturation_option = 0).");
             const int storage = p.mat.pore_saturation_storage_option;
             if (storage != 0 && storage != 1)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");

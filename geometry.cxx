@@ -1750,7 +1750,7 @@ double compute_dt(const Param& param, Variables& var)
                 // saturated undrained modulus bounds a partly saturated one, so
                 // this speed bounds that of every saturation.
                 const double sat = var.mat->has_partial_saturation
-                    ? element_residual_saturation(*var.mat, (*var.elemmarkers)[e]) : 1;
+                    ? element_residual_saturation(*var.mat, e) : 1;
                 const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e, sat));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));
             } else {
