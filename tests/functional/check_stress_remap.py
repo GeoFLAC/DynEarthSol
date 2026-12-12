@@ -12,8 +12,7 @@ from scipy.spatial import cKDTree
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
-from check_temperature_remap import heat_below_floor
-from des_test_utils import (edit_checkpoint, lumped_volumes, read_config, run_des,
+from des_test_utils import (edit_checkpoint, lumped_volumes, read_config, region_budget, run_des,
                             simplex_gradients, simplex_volumes)
 
 RHO = 2600.
@@ -89,9 +88,10 @@ def seed_stress(x, cells, case):
         stress[:, 0] += 15000.*(center[:, 0] - .5)
     elif case.endswith('contact'):
         volume = simplex_volumes(x, cells)
-        uniform = np.full(len(x), 274.)
+        planes = [(x.shape[1]-1, CONTACT, -1.)]
+        zeros = np.zeros_like(x)
         for e in np.flatnonzero((x[cells, -1] < CONTACT).any(axis=1)):
-            measure = heat_below_floor(x, cells[e:e+1], [1e-3], uniform, CONTACT)
+            measure = region_budget((x, cells[e:e+1], [1.], zeros), planes)[0]
             stress[e, 0] -= 30000.*measure/volume[e]
         stress[:, 0] -= 2000.
     else:

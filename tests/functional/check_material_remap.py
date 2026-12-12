@@ -13,8 +13,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'tests/functional/hydromechanics'))
 from Dynearthsol import Dynearthsol, scan_frames
 from check_fluid_remap import inventories
-from check_temperature_remap import heat_below_floor
-from des_test_utils import edit_checkpoint, intersection_simplices, read_config, run_des, simplex_volumes
+from des_test_utils import edit_checkpoint, intersection_simplices, read_config, region_budget, run_des, simplex_volumes
 
 DENSITY = np.array([2600., 3200.])
 
@@ -114,11 +113,11 @@ def check_case(exe, out, dim, case, hydraulic, nmat=2, *, compact_layers=False, 
         expected[inlet] += delta*(1.-inlet_porosity)
         expected_pore += delta*inlet_porosity
     elif delta < 0.:
-        # Unit sensible heat density makes the independent clip integral a volume.
         below = (x[cells, -1] < floor).any(axis=1)
         cut_cells = cells[below]
-        constant = np.full(len(x), 274.)
-        cut = np.array([heat_below_floor(x, cell[None, :], [1e-3], constant, floor)
+        planes = [(x.shape[1]-1, floor, -1.)]
+        zeros = np.zeros_like(x)
+        cut = np.array([region_budget((x, cell[None, :], [1.], zeros), planes)[0]
                         for cell in cut_cells])
         expected -= (cut*(1.-old_phi[below])) @ old_f[below]
         expected_pore -= cut @ old_phi[below]
