@@ -1,7 +1,7 @@
 // Focused tests of real DES routines: force assembly in update_force and its
 // undamped output, PT velocity constraints and residual norm, material trials and
-// Mohr-Coulomb returns, the 3x3 eigensolver, and hydraulic and point-source
-// updates.
+// Mohr-Coulomb returns, the 3x3 eigensolver, and hydraulic, thermal and
+// point-source updates.
 // Modes: -DBASE (5-arg update_force) / -DB0 (6-arg, with the force_undamped output).
 // Mesh: two elements sharing node 0, identical constant stress -> cancellation at node 0.
 // Force cases: cancellation, Neumann traction, damping exclusion, body force.
@@ -58,7 +58,7 @@ struct Fixture {
     elem_cache tmp_result;
     double_vec volume;
     double_vec temperature, pressure, pressure_increment, porosity, lookup;
-    double_vec hydraulic_mass;
+    double_vec thermal_mass, heat_source, old_temperature, hydraulic_mass;
     double_vec volume_rate, balance;
     uint_vec boundary_flags;
     tensor_t strain_rate, strain;
@@ -792,10 +792,10 @@ struct MaterialFixture {
         }
     }
     void set_material() { reset_material(*m); }
-    void update() {
+    void update(bool trial = true) {
         update_stress(m->param,m->var,m->stress,*yy,*dp,*visc,*strain,*pls,*dpls,
                       m->strain_rate,m->pressure,m->pressure_increment,m->vel,
-                      *friction,*state,true);
+                      *friction,*state,trial);
         #pragma acc wait
     }
 };
@@ -812,6 +812,12 @@ static void test_material_trials() {
             tensor_t* strain=f.strain;
             double_vec *yy=f.yy, *dp=f.dp, *visc=f.visc, *pls=f.pls, *dpls=f.dpls,
                        *friction=f.friction, *state=f.state;
+            auto* heat = new double_vec(ne,7.);
+            auto* pending_heat = new double_vec(ne,17.);
+            m->var.shear_heating_rate = heat;
+            m->var.pending_shear_heat = pending_heat;
+            m->param.control.has_shear_heating = true;
+            auto& p=m->param.mat;
             auto* baseline=new MechanicalState(ne);
             baseline->capture(m->var);
             if (model==MatProps::rh_elastic || model==MatProps::rh_ep) {
@@ -829,6 +835,26 @@ static void test_material_trials() {
                     check("initial pending pressure preserved",m->pressure_increment[n],-10);
                 }
             }
+            {
+                MatProps *original_mat = m->var.mat;
+                p.alpha = {1e-5};
+                m->var.mat = new MatProps(m->param,m->var);
+                auto* old_temperature = new double_vec(nn,299.);
+                m->var.old_temperature = old_temperature;
+                baseline->restore(m->var);
+                update_stress(m->param,m->var,m->stress,*yy,*dp,*visc,*strain,*pls,*dpls,
+                              m->strain_rate,m->pressure,m->pressure_increment,m->vel,*friction,*state,true);
+                #pragma acc wait
+                for(int e=0;e<ne;++e) {
+                    check("reversible thermal and pressure shifts do not heat",(*heat)[e],0);
+                    check("thermal trial retains pending energy",(*pending_heat)[e],17);
+                }
+                delete m->var.mat;
+                m->var.mat = original_mat;
+                m->var.old_temperature = nullptr;
+                delete old_temperature;
+                p.alpha = {0};
+            }
             for (int trial=0;trial<5;++trial) {
                 baseline->restore(m->var);
                 update_stress(m->param,m->var,m->stress,*yy,*dp,*visc,*strain,*pls,*dpls,
@@ -842,6 +868,8 @@ static void test_material_trials() {
                     if(NDIMS==2) check("plane strain pressure yy",(*yy)[e],-10*alpha);
                     check("pressure trace",(*dp)[e],-30*alpha);
                     check("plastic history",(*pls)[e],0);
+                    check("pressure-only increment has no shear heat",(*heat)[e],0);
+                    check("constitutive trial retains pending energy",(*pending_heat)[e],17);
                     check("plastic increment",(*dpls)[e],0);
                     check("state unchanged",(*state)[e],10);
                     // Deliberately contaminate every snapshot scalar to check restore.
@@ -929,6 +957,32 @@ static void test_material_trials() {
                 }
             }
 
+            if (model==MatProps::rh_elastic && alpha==0.6) {
+                p.alpha={3e-5};
+                f.set_material();
+                auto& old_temperature=m->old_temperature;
+                old_temperature.assign(nn,290);
+                m->var.old_temperature=&old_temperature;
+                m->pressure_increment.assign(nn,0);
+                for(int trial=0;trial<3;++trial) {
+                    baseline->restore(m->var);
+                    m->strain_rate.resize(ne,0.0);
+                    for(int e=0;e<ne;++e) for(int d=0;d<NSTR;++d) m->strain_rate[e][d]=0;
+                    m->pressure_increment.assign(nn,0);
+                    update_stress(m->param,m->var,m->stress,*yy,*dp,*visc,*strain,*pls,*dpls,
+                                  m->strain_rate,m->pressure,m->pressure_increment,m->vel,*friction,*state,true);
+                    #pragma acc wait
+                    for(int e=0;e<ne;++e) {
+                        for(int d=0;d<NDIMS;++d) check("thermal trial fixed-strain stress",m->stress[e][d],-3e5);
+                        if(NDIMS==2) check("thermal plane-strain out-of-plane stress",(*yy)[e],-3e5);
+                    }
+                }
+                m->var.old_temperature=nullptr; p.alpha={0};
+                f.set_material();
+                baseline->restore(m->var);
+                m->pressure_increment.assign(nn,-10);
+            }
+
             // A real failed solve must restore history after numerical updates,
             // including rejected yielded trials and the pending pressure input.
             if (alpha==0.6) {
@@ -1002,6 +1056,8 @@ static void test_material_trials() {
                         check("rollback delta_plstrain exact",after->delta_plstrain[e]==baseline->delta_plstrain[e],1);
                         check("rollback dyn_fric_coeff exact",after->dyn_fric_coeff[e]==baseline->dyn_fric_coeff[e],1);
                         check("rollback state_variable exact",after->state_variable[e]==baseline->state_variable[e],1);
+                        check("rollback heating power exact",after->shear_heating_rate[e]==baseline->shear_heating_rate[e],1);
+                        check("failed PT does not deposit heat",(*pending_heat)[e],17);
                     }
                     for(int n=0;n<nn;++n) {
                         for(int d=0;d<NDIMS;++d)
@@ -1021,7 +1077,7 @@ static void test_material_trials() {
                 delete after; delete ntmp; delete etmp; delete volume_n;
                 delete flags; delete normals;
             }
-            delete baseline;
+            delete baseline; delete heat; delete pending_heat;
         }
     }
 }
@@ -1079,6 +1135,80 @@ static void set_mc_material(MaterialFixture& f, double dilation) {
     for(int e=0;e<f.m->var.nelem;++e) for(int d=0;d<NSTR;++d) f.m->strain_rate[e][d]=0;
     f.div->assign(f.m->var.nelem,0.);
     f.set_material();
+}
+
+static void test_shear_heat_work() {
+    std::printf("[Accepted viscous and dilatant plastic work]\n");
+    {
+        MaterialFixture f(MatProps::rh_maxwell, 0.6);
+        Fixture& m = *f.m;
+        double_vec power(m.var.nelem, 0), pending(m.var.nelem, 0);
+        m.var.shear_heating_rate = &power;
+        m.var.pending_shear_heat = &pending;
+        m.param.control.has_shear_heating = true;
+        m.param.control.use_global_velocity_scaling = true;
+        m.var.motion_dt = 0.25*m.var.dt;
+        const double zero[3] = {}, shear = 1e6;
+        f.set_principal(zero);
+        m.pressure_increment.assign(m.var.nnode, 0);
+        for (int e = 0; e < m.var.nelem; ++e) m.stress[e][NDIMS] = shear;
+        f.update(false);
+        ShearHeatReport report;
+        accumulate_shear_heat(m.var, report);
+        check("positive Maxwell work has no omitted heat", report.omitted_energy, 0);
+        for (int e = 0; e < m.var.nelem; ++e) {
+            // With no imposed strain, a Maxwell element converts its lost
+            // elastic shear energy to heat.
+            const double final = m.stress[e][NDIMS];
+            const double lost = (shear*shear - final*final)/(2*m.param.mat.shear_modulus[0]);
+            check("Maxwell heat follows its GVS strain interval", pending[e]/m.volume[e], lost);
+        }
+    }
+    {
+        const double alpha = 0.6, old_p = 2e5, new_p = 4e5;
+        MaterialFixture f(MatProps::rh_ep, alpha);
+        set_mc_material(f, 10);
+        Fixture& m = *f.m;
+        m.param.control.has_hydraulic_diffusion = true;
+        m.param.control.has_poroelastic_pressure_feedback = true;
+        m.param.control.has_shear_heating = true;
+        m.param.mat.failure_pressure_coeff = {1};
+        f.set_material();
+        double_vec power(m.var.nelem, 0), pending_content(m.var.nelem, 0);
+        m.var.shear_heating_rate = &power;
+        m.var.pending_plastic_pore_content = &pending_content;
+        const double initial[3] = {-1.8e6, -0.4e6, -1e6};
+        f.set_principal(initial);
+        m.pressure.assign(m.var.nnode, new_p);
+        m.pressure_increment.assign(m.var.nnode, old_p - new_p);
+        f.update(false);
+        for (int e = 0; e < m.var.nelem; ++e) {
+            double final[3] = {m.stress[e][0], m.stress[e][1], (*f.yy)[e]};
+#ifdef THREED
+            final[2] = m.stress[e][2];
+#endif
+            double trial[3], plastic[3];
+            const double elastic_shift = alpha*(old_p - new_p);
+            for (int d = 0; d < 3; ++d) trial[d] = initial[d] + elastic_shift;
+            compliance_plastic(m.param, trial, final, plastic);
+            const double volume_strain = plastic[0] + plastic[1] + plastic[2];
+            check("plastic heat fixture dilates", volume_strain > 1e-7, 1);
+            double work = 0.5*(old_p + new_p)*volume_strain;
+            for (int d = 0; d < 3; ++d) work += 0.5*(initial[d]+final[d])*plastic[d];
+            check("plastic heat fixture dissipates work", work > 0, 1);
+            check("dilatant plastic heat uses plastic pressure work", power[e]*m.var.dt, work);
+            check("plastic pore content corrects the Biot volume increment",
+                  pending_content[e], (1-alpha)*volume_strain);
+        }
+        double_vec pending_heat(m.var.nelem, 1);
+        m.var.pending_shear_heat = &pending_heat;
+        power[0] = -1;
+        ShearHeatReport report;
+        accumulate_shear_heat(m.var, report);
+        check("negative plastic work deposits no heat", pending_heat[0], 1);
+        check("accepted shear heating is nonnegative", power[0], 0);
+        check("negative plastic work reports omitted heat", report.omitted_energy, m.var.dt*m.volume[0]);
+    }
 }
 
 static void check_law_return(MaterialFixture& f, const char* name, const double trial[3],
@@ -2070,6 +2200,52 @@ static void test_darcy_gravity_limit() {
         m->param.control.gravity=0;
     }
     {
+        p.alpha={3e-5}; p.fluid_alpha={2e-4}; p.biot_coeff={0.6};
+        reset_material(*m);
+        auto& old_temperature=m->old_temperature;
+        old_temperature.assign(nn,273);
+        m->var.old_temperature=&old_temperature;
+        m->temperature.assign(nn,283); m->pressure.assign(nn,0);
+        std::fill(mass->begin(),mass->end(),0.0);
+        std::fill(m->stress.data(),m->stress.data()+ne*NSTR,0.0);
+        const double storage=hydraulic_storage(m->param,*m->var.mat,0);
+        for(int e=0;e<ne;++e) for(int j=0;j<NODES_PER_ELEM;++j)
+            (*mass)[m->connectivity[e][j]]+=storage*m->volume[e]/NODES_PER_ELEM;
+        m->var.dt=0.1; m->param.control.gravity=0;
+        update_pore_pressure(m->param,m->var,m->pressure,m->pressure_increment,
+                             *rate,m->tmp_result,m->stress,*old_mean);
+        const double beta=0.2*2e-4+(0.6-0.2)*3e-5;
+        const double thermal=beta-0.6e9*3e-5*hydraulic_mean_stress_compliance(*m->var.mat,0);
+        for(int n=0;n<nn;++n)
+            check("sealed fixed-stress thermal pressure",m->pressure[n],thermal*10/storage);
+        const bool inertia = m->param.control.is_quasi_static;
+        const bool feedback = m->param.control.has_poroelastic_pressure_feedback;
+        m->param.control.has_PT = false;
+        m->param.control.is_quasi_static = false;
+        m->param.control.has_poroelastic_pressure_feedback = false;
+        m->pressure.assign(nn,0);
+        update_pore_pressure(m->param,m->var,m->pressure,m->pressure_increment,
+                             *rate,m->tmp_result,m->stress,*old_mean);
+        for (int n = 0; n < nn; ++n)
+            check("thermal source follows reduced storage with physical inertia",m->pressure[n],thermal*10/storage);
+        m->param.control.has_PT = true;
+        m->param.control.is_quasi_static = inertia;
+        m->param.control.has_poroelastic_pressure_feedback = feedback;
+        auto& balance=m->balance; balance.assign(5,0); m->var.fluid_balance=&balance;
+        m->pressure.assign(nn,0);
+        std::fill(flags->begin(),flags->end(),BOUNDZ1); m->param.bc.hbc_type[iboundz1]=hbc_hold_initial_pressure;
+        update_pore_pressure(m->param,m->var,m->pressure,m->pressure_increment,
+                             *rate,m->tmp_result,m->stress,*old_mean);
+        double volume=0;
+        for(int e=0;e<ne;++e) volume+=m->volume[e];
+        check("drained thermal pressure remains prescribed",m->pressure[0],0);
+        check("drained thermal outflow",balance[3],-thermal*10*volume);
+        m->var.fluid_balance=nullptr;
+        std::fill(flags->begin(),flags->end(),0); m->param.bc.hbc_type[iboundz1]=hbc_no_flow;
+        m->var.old_temperature=nullptr;
+        p.alpha={0}; p.fluid_alpha={0};
+    }
+    {
         const bool feedback=m->param.control.has_poroelastic_pressure_feedback;
         m->param.control.has_poroelastic_pressure_feedback=true;
         p.biot_coeff={.6};
@@ -2206,8 +2382,180 @@ static void test_darcy_gravity_limit() {
     delete m->var.mat; delete flags; delete old_mean; delete rate; delete mass; delete m;
 }
 
+static void test_thermal_subcycling() {
+    std::printf("[Explicit heat eigenmode, conservation and capacity changes]\n");
+    auto* m = new Fixture();
+    build_mesh(*m);
+    const int nn = m->var.nnode, ne = m->var.nelem;
+    bind_fields(*m, 273);
+    auto& source = m->heat_source;
+    auto& capacity = m->thermal_mass;
+    auto& old_temperature = m->old_temperature;
+    auto& flags = m->boundary_flags;
+    source.assign(ne, 0); capacity.resize(nn);
+    old_temperature.assign(nn, 273); flags.assign(nn, 0);
+    m->var.radiogenic_source = &source;
+    m->var.tmass = &capacity;
+    m->var.bcflag = &flags;
+    m->var.old_temperature = &old_temperature;
+    auto& p = m->param.mat;
+    p.nmat=1; p.rheol_type=MatProps::rh_elastic;
+    p.rho0={1}; p.alpha={0}; m->param.ic.porosity={0.2};
+    p.bulk_modulus={1e9}; p.shear_modulus={1e9};
+    p.visc_exponent={1}; p.visc_coefficient={1};
+    p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
+    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={0}; p.grain_compressibility={0};
+    p.fluid_visc={1e-3}; p.fluid_rho0={1}; p.fluid_heat_capacity={1};
+    m->param.control.has_hydraulic_diffusion = true;
+    m->param.control.gravity = 0;
+    reset_material(*m);
+    for (int n=0; n<nn; ++n)
+        capacity[n] = m->volume[0] * (n == 0 ? 2 : 1) / NODES_PER_ELEM;
+
+    double_vec pending(m->volume);
+    m->param.control.has_thermal_diffusion = false;
+    m->param.control.has_shear_heating = true;
+    m->var.pending_shear_heat = &pending;
+    m->param.bc.surface_temperature = 280;
+    flags[0] = BOUNDZ1;
+    source.assign(ne,2);
+    m->var.dt = 0.25;
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    for (double t : m->temperature) check("source-only heating adds just the pending heat",t,274);
+    m->param.bc.tbc_value[iboundz1] = 281;
+    m->param.bc.has_nondefault_temperature_boundary = true;
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    check("source-only heating honors a configured surface temperature",m->temperature[0],281);
+    m->param.bc.tbc_value[iboundz1] = std::numeric_limits<double>::quiet_NaN();
+    m->param.bc.has_nondefault_temperature_boundary = false;
+    flags[0] = 0;
+    source.assign(ne,0);
+    m->var.pending_shear_heat = nullptr;
+    m->param.control.has_shear_heating = false;
+    m->param.control.has_thermal_diffusion = true;
+    m->param.control.has_thermal_pressurization = true;
+
+    // On two reflected unit simplices (-NDIMS,1,...,1) is an exact
+    // lumped heat eigenvector with eigenvalue (NDIMS+1)^2.
+    const double lambda = NODES_PER_ELEM * NODES_PER_ELEM;
+    const double bound = 1.0 / (2 * NDIMS * NODES_PER_ELEM);
+    m->var.dt = 0.9 * bound;
+    m->param.control.fixed_dt = m->var.dt;
+    for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    for (int n=0; n<nn; ++n)
+        check("pressurization leaves conduction at one Euler step",
+              m->temperature[n],273+(1-lambda*m->var.dt)*(n == 0 ? -NDIMS : 1));
+
+    // One update would reverse this mode in 2D (lambda*dt = 1.125).
+    m->var.dt = 1.5 * bound;
+    m->param.control.fixed_dt = m->var.dt;
+    for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    for (int n=0; n<nn; ++n)
+        check("fixed conduction step above the bound is split",
+              m->temperature[n],273+std::pow(1-lambda*m->var.dt/2,2)*(n == 0 ? -NDIMS : 1));
+
+    const double subcycled_dt = 3.5 * bound;
+    const double decay = std::pow(1-lambda*subcycled_dt/4,4);
+    m->var.dt = subcycled_dt;
+    m->param.control.fixed_dt = m->var.dt;
+    for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    for (int n=0; n<nn; ++n)
+        check("oversized fixed conduction step is subcycled",m->temperature[n],
+              273+decay*(n == 0 ? -NDIMS : 1));
+
+    m->param.control.has_darcy_heat_advection = true;
+    reset_material(*m);
+    for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    update_temperature(m->param, m->var, m->temperature, m->tmp_result);
+    #pragma acc wait
+    check("heat row bound", m->var.mat->thermal_step_limit, bound);
+    double heat = 0;
+    for (int n=0; n<nn; ++n) {
+        check("subcycled heat eigenmode", m->temperature[n], 273 + decay*(n == 0 ? -NDIMS : 1));
+        check("thermal pressurization baseline untouched", old_temperature[n], 273);
+        heat += capacity[n] * (m->temperature[n] - 273);
+    }
+    check("insulated heat conservation", heat, 0);
+    double previous_error = 0;
+    for (int steps : {10, 20, 40}) {
+        m->var.dt = 0.01 / steps;
+        for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+        for (int i=0; i<steps; ++i)
+            update_temperature(m->param, m->var, m->temperature, m->tmp_result);
+        #pragma acc wait
+        const double error = std::abs(m->temperature[0] - (273 - NDIMS*std::exp(-lambda*0.01)));
+        if (previous_error > 0) check("heat first-order temporal convergence", previous_error/error > 1.9 && previous_error/error < 2.1, 1);
+        previous_error = error;
+    }
+    // The same invalidation used after remesh/material refresh must rebuild
+    // the capacity-dependent bound; it must not be serialized as history.
+    double_vec volume_n(nn), mass(nn), hmass(nn), ymass(nn);
+    compute_mass(m->param, m->var, 0.01, volume_n, mass, capacity, hmass, ymass, m->tmp_result);
+    #pragma acc wait
+    check("heat cache invalidated by mass assembly", m->var.mat->thermal_step_limit, 0);
+    for (auto& value : capacity) value *= 2;
+    flags[0] = BOUNDZ1;
+    m->param.bc.surface_temperature = 280;
+    m->var.dt = 3.5 * bound;
+    update_temperature(m->param, m->var, m->temperature, m->tmp_result);
+    #pragma acc wait
+    check("heat bound follows changed capacity", m->var.mat->thermal_step_limit, 2*bound);
+    check("subcycled prescribed surface temperature", m->temperature[0], 280);
+    delete m->var.mat;
+    delete m;
+}
+
+static void test_heat_remap() {
+    std::printf("[Pending heat follows retained material]\n");
+    for (int mode = 0; mode < 3; ++mode) {
+        auto *m = new Fixture(); build_mesh(*m);
+        m->param.control.has_hydraulic_diffusion = false;
+        const array_t old_coordinate(m->coord);
+        const conn_t old_connectivity(m->connectivity);
+        double_vec energy(m->var.nelem,0);
+        energy[0] = 2; energy[1] = 7;
+        m->var.pending_shear_heat = &energy;
+        ContentRemap remap(m->param,m->var);
+        m->var.nelem = 1;
+        m->connectivity.resize(1);
+        if (mode == 1)
+            for (int n = 0; n < m->var.nnode; ++n)
+                for (int d = 0; d < NDIMS; ++d) m->coord[n][d] *= .5;
+        if (mode == 2)
+            for (int n = 0; n < m->var.nnode; ++n)
+                for (int d = 0; d < NDIMS; ++d) m->coord[n][d] += 10;
+        m->volume.resize(1);
+        compute_volume(m->coord, m->connectivity, m->volume);
+        ContentRemap::CellTransfer scalar_transfer;
+        int visits = 0;
+        if (mode == 1)
+            scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered) {
+                ++visits;
+                check("pending heat shares covered volume with scalar remapping", covered, m->volume[e]);
+                check("retained target cell has no exterior contribution", uncovered, 0);
+            };
+        remap.transfer(m->param, m->var, old_coordinate, old_connectivity, false, scalar_transfer);
+        double_vec pressure_change;
+        remap.restore(m->param,m->var,pressure_change);
+        check("scalar remapping visits the heated target once", visits, mode == 1 ? 1 : 0);
+        check("pending heat uses current cell count",energy.size(),1);
+        const double retained = mode == 0 ? 2 : (mode == 1 ? 2*std::pow(.5,NDIMS) : 0);
+        check("removed material does not return its heat",energy[0],retained);
+        m->var.pending_shear_heat = nullptr;
+        delete m;
+    }
+}
+
 static void test_strain_pressure(bool scaled = false) {
-    std::printf("[Strain-driven storage and subcycling: %s mass]\n",
+    std::printf("[Strain-driven storage, heating and subcycling: %s mass]\n",
                 scaled ? "scaled" : "physical");
     auto* m = new Fixture(); build_mesh(*m);
     const int nn=m->var.nnode, ne=m->var.nelem;
@@ -2221,6 +2569,7 @@ static void test_strain_pressure(bool scaled = false) {
     p.grain_compressibility={1.0/37e9}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
     p.hydraulic_perm={0}; p.fluid_visc={1e-3};
     m->param.control.has_hydraulic_diffusion=true;
+    m->param.control.has_thermal_pressurization=true;
     m->param.control.is_quasi_static=scaled;
     m->param.control.inertial_scaling=1e5;
     p.visc_min=1e30;
@@ -2228,13 +2577,14 @@ static void test_strain_pressure(bool scaled = false) {
     reset_material(*m);
     double_vec mass(nn),volume_n(nn),tmass(nn),ymass(nn),rate(nn),old_mean(ne,-2e5);
     auto& hmass=m->hydraulic_mass;
+    auto& old_temperature=m->old_temperature;
     auto& vol_rate=m->volume_rate;
     auto& balance=m->balance;
     auto& flags=m->boundary_flags;
-    hmass.resize(nn);
+    hmass.resize(nn); old_temperature.assign(nn,273);
     vol_rate.resize(ne); balance.resize(5); flags.assign(nn,0);
     m->var.hmass=&hmass; m->var.bcflag=&flags; m->var.dt=2;
-    m->var.edvoldt=&vol_rate;
+    m->var.edvoldt=&vol_rate; m->var.old_temperature=&old_temperature;
     m->var.fluid_balance=&balance;
     for(int e=0;e<ne;++e) {
         vol_rate[e]=(e+1)*1e-7;
@@ -2242,11 +2592,13 @@ static void test_strain_pressure(bool scaled = false) {
     }
     compute_mass(m->param,m->var,.01,volume_n,mass,tmass,hmass,ymass,m->tmp_result);
     const double storage=.2/2e9+.4/37e9;
+    const double beta=.2*2e-4+.4*3e-5;
+    const double heat=beta*(m->temperature[0]-273);
     check("physical pressure capacity",hydraulic_storage(m->param,*m->var.mat,0)/storage,1);
     double expected_total=0;
     double_vec nodal_change(nn,0),nodal_volume(nn,0);
     for(int e=0;e<ne;++e) {
-        const double change=-.6*m->var.dt*vol_rate[e]*m->volume[e];
+        const double change=(heat-.6*m->var.dt*vol_rate[e])*m->volume[e];
         expected_total+=change;
         for(int j=0;j<NODES_PER_ELEM;++j) {
             const int n=m->connectivity[e][j];
@@ -2263,7 +2615,7 @@ static void test_strain_pressure(bool scaled = false) {
         #pragma acc wait
         for(int n=0;n<nn;++n) {
             const double dp=nodal_change[n]/(storage*nodal_volume[n]);
-            check("physical pressure strain increment",m->pressure[n],5e4+dp);
+            check("physical pressure strain/heating increment",m->pressure[n],5e4+dp);
             check("raw increment reset and integrated once",m->pressure_increment[n],-dp);
         }
         check("physical fluid content",balance[0]/expected_total,1);
@@ -2284,6 +2636,146 @@ static void test_strain_pressure(bool scaled = false) {
     delete m->var.mat; delete m;
 }
 
+static void test_fluid_heat_transport() {
+    std::printf("[Darcy heat transport, mixed capacity and bounded substeps]\n");
+    auto* m = new Fixture(); build_mesh(*m);
+    const int nn=m->var.nnode, ne=m->var.nelem;
+    bind_fields(*m,300);
+    auto& capacity=m->thermal_mass;
+    auto& sources=m->heat_source;
+    auto& flags=m->boundary_flags;
+    capacity.resize(nn); sources.assign(ne,0); flags.assign(nn,0);
+    double_vec volume_n(nn),mass(nn),hmass(nn),ymass(nn);
+    m->var.tmass=&capacity; m->var.bcflag=&flags; m->var.radiogenic_source=&sources;
+    auto& p=m->param.mat;
+    p.nmat=1; p.rheol_type=MatProps::rh_elastic;
+    p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={.2}; p.biot_coeff={1};
+    p.bulk_modulus={1e9}; p.shear_modulus={1e9};
+    p.visc_exponent={1}; p.visc_coefficient={1};
+    p.heat_capacity={1000}; p.therm_cond={0}; p.fluid_bulk_modulus={2e9};
+    p.grain_compressibility={0}; p.fluid_rho0={1200}; p.fluid_heat_capacity={4000};
+    p.fluid_alpha={0}; p.hydraulic_perm={1e-12}; p.fluid_visc={1e-3};
+    m->param.control.has_hydraulic_diffusion=true;
+    m->param.control.has_thermal_diffusion = true;
+    reset_material(*m);
+    compute_mass(m->param,m->var,.01,volume_n,mass,capacity,hmass,ymass,m->tmp_result);
+    #pragma acc wait
+    const double cv=.8*2500*1000+.2*1200*4000;
+    check("rock/water thermal capacity without Darcy heat advection",m->var.mat->vol_heat_capacity(0)/cv,1);
+    double total_volume=0;
+    for(double v:m->volume) total_volume+=v;
+    double total_capacity=0;
+    for(double v:capacity) total_capacity+=v;
+    check("assembled mixed thermal mass",total_capacity/(cv*total_volume),1);
+    m->pressure.assign(nn, 0);
+    sources.assign(ne, 2.);
+    m->var.dt = .01;
+    for (bool advect : {false, true}) {
+        m->param.control.has_darcy_heat_advection = advect;
+        m->temperature.assign(nn, 300.);
+        update_temperature(m->param, m->var, m->temperature, m->tmp_result);
+        #pragma acc wait
+        for (double t : m->temperature)
+            check("zero-flow radiogenic heating uses the solid mass",t,300.+.01*.8*2500*2/cv);
+    }
+    sources.assign(ne, 0.);
+    m->param.control.has_thermal_diffusion = false;
+    for(double gravity : {0.,10.}) {
+        m->param.control.gravity=gravity;
+        for(int n=0;n<nn;++n) {
+            const auto x=m->coord[n];
+            m->pressure[n]=1e5*x[0]+(2e4-1200*gravity)*x[NDIMS-1];
+            m->temperature[n]=300+2*x[0]+3*x[NDIMS-1];
+        }
+        double expected_q[NDIMS];
+        double gradient[NDIMS]={};gradient[0]=1e5;gradient[NDIMS-1]=2e4;
+        for(int d=0;d<NDIMS;++d) expected_q[d]=-1e-9*gradient[d];
+        for(int e=0;e<ne;++e) {
+            double q[NDIMS];hydraulic_element_flux(m->param,m->var,e,q);
+            for(int d=0;d<NDIMS;++d)
+                check("pressure/gravity physical Darcy flux",q[d],expected_q[d]);
+        }
+        const double_vec before=m->temperature;
+        m->var.dt=.25;
+        update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+        #pragma acc wait
+        double energy=0;
+        for(int n=0;n<nn;++n) energy+=capacity[n]*(m->temperature[n]-before[n]);
+        const double reference=-m->var.dt*1200*4000*(2*expected_q[0]+3*expected_q[NDIMS-1])*total_volume;
+        check("integrated affine heat-advection energy",energy/reference,1);
+        m->temperature.assign(nn,300);
+        m->var.dt=10*m->var.mat->thermal_step_limit;
+        update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+        #pragma acc wait
+        for(double t:m->temperature) check("advection preserves constant temperature",t,300);
+        for(int n=0;n<nn;++n) m->temperature[n]=n%2 ? 320:280;
+        update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+        #pragma acc wait
+        for(double t:m->temperature)
+            check("advection substeps preserve temperature bounds",t>=280-1e-10&&t<=320+1e-10,1);
+    }
+    // An inactive mantle-temperature setting cannot drive uniform, static water.
+    // Also exercise explicit thermal boundary values that differ from defaults.
+    m->param.mesh.zlength=1;
+    m->param.bc.surface_temperature=300;
+    m->param.bc.mantle_temperature=400;
+    m->param.control.gravity=10;
+    m->param.control.has_darcy_thermal_buoyancy=true;
+    p.fluid_alpha={.001};
+    reset_material(*m);
+    for (bool fixed_ends : {false,true}) {
+        m->param.bc.tbc[iboundz0]=m->param.bc.tbc[iboundz1]=fixed_ends ? 1:0;
+        m->param.bc.tbc_value[iboundz0]=360;
+        m->param.bc.tbc_value[iboundz1]=320;
+        const double slope=fixed_ends ? 40:0;
+        const double top=fixed_ends ? 320:300;
+        const double weight=1200*10;
+        for (int n=0;n<nn;++n) {
+            const double z=m->coord[n][NDIMS-1];
+            m->temperature[n]=top-slope*z;
+            m->pressure[n]=-weight*(1-.001*(top-300))*z-.5*weight*.001*slope*z*z;
+        }
+        for (int e=0;e<ne;++e) {
+            double q[NDIMS];
+            hydraulic_element_flux(m->param,m->var,e,q);
+            for (int d=0;d<NDIMS;++d)
+                check(fixed_ends ? "active thermal boundary conduction at rest":
+                                  "inactive thermal boundary hydrostatic rest",q[d]*1e9,0);
+        }
+    }
+
+    // At zero flow, enabling advection must retain the ordinary conduction
+    // operator, including positive off-diagonals on an obtuse simplex. Hold
+    // the mixed thermal mass fixed when comparing the two update paths.
+    p.fluid_alpha={0}; p.therm_cond={10};
+    m->param.control.gravity=0;
+    m->param.control.has_thermal_diffusion=true;
+    m->param.bc.tbc[iboundz0]=m->param.bc.tbc[iboundz1]=0;
+    reset_material(*m);
+    m->pressure.assign(nn,0);
+    for (int n=0;n<nn;++n) {
+        m->coord[n][0]-=1.5*m->coord[n][NDIMS-1];
+        m->temperature[n]=300+2*m->coord[n][0]+3*m->coord[n][NDIMS-1];
+    }
+    compute_mass(m->param,m->var,.01,volume_n,mass,capacity,hmass,ymass,m->tmp_result);
+    const double_vec initial=m->temperature;
+    m->var.dt=1;
+    m->param.control.has_darcy_heat_advection=false;
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    const double_vec conduction=m->temperature;
+    m->temperature=initial;
+    m->param.control.has_darcy_heat_advection=true;
+    update_temperature(m->param,m->var,m->temperature,m->tmp_result);
+    #pragma acc wait
+    for (int n=0;n<nn;++n)
+        check("zero-flow heat operator on obtuse elements",m->temperature[n],conduction[n]);
+    m->param.ic.porosity = {0.};
+    reset_material(*m);
+    check("nonporous element retains the solid heat capacity",m->var.mat->vol_heat_capacity(0),2500*1000);
+    delete m->var.mat;delete m;
+}
+
 static void test_point_sources() {
     std::printf("[Point-source shape weights, signed schedules and intervals]\n");
     auto* m=new Fixture();build_mesh(*m);
@@ -2301,6 +2793,28 @@ static void test_point_sources() {
         const double expected=n==0 ? 2*c+2.8 : n<=NDIMS ? 3*c : -c;
         check("point barycentric rates and shared-node ownership",rate[n],expected);
     }
+    const double_vec inflow={1,0,1}, temperature={300,0,400};
+    assemble_point_sources(source,owners,m->var,0,0,1,rate,nullptr,&inflow,true);
+    for(int n=0;n<m->var.nnode;++n)
+        check("active inlet rate bounds partial source windows",rate[n],
+              n==0 ? 5*c+7 : n<=NDIMS ? 5*c : 0);
+    assemble_point_sources(source,owners,m->var,0,0,1,rate,nullptr,&temperature,true);
+    for(int n=0;n<m->var.nnode;++n)
+        check("temperature-weighted active inlet rate",rate[n],
+              n==0 ? 1500*c+2800 : n<=NDIMS ? 1500*c : 0);
+    source.temperature={300,273,400};
+    double_vec heat(m->var.nnode,0),separate_rate(m->var.nnode,0),separate_heat(m->var.nnode,0);
+    for (bool peak : {false,true}) {
+        assemble_point_sources(source,owners,m->var,0,0,1,separate_rate,nullptr,&inflow,peak);
+        assemble_point_sources(source,owners,m->var,0,0,1,separate_heat,nullptr,&temperature,peak);
+        assemble_point_sources(source,owners,m->var,0,0,1,rate,nullptr,&inflow,peak,&heat,&source.temperature);
+        for(int n=0;n<m->var.nnode;++n) {
+            check("shared point map preserves inlet volume",rate[n],separate_rate[n]);
+            check("shared point map preserves weighted inlet",heat[n],separate_heat[n]);
+        }
+    }
+    assemble_point_sources(source,owners,m->var,0,.81,1.4,rate,nullptr,&inflow,true);
+    for(double v:rate) check("inactive inlets do not constrain heat steps",v,0);
     const double breaks[]={0,.13,.47,.81,1.4};
     for(int i=0;i<4;++i) {
         assemble_point_sources(source,owners,m->var,0,breaks[i],breaks[i+1],rate);
@@ -2525,7 +3039,9 @@ static void test_directional_transport()
     // I + 3*n*n^T for the unit axis n = (0.6, 0, 0.8).
     p.permeability_shapes = p.conductivity_shapes = {{2.08, 1, 2.92, 0, 1.44, 0}};
     p.fluid_rho0 = {1200};
+    p.fluid_heat_capacity = {1};
     p.hydraulic_perm = p.fluid_visc = {1e-3};
+    m.param.control.has_thermal_diffusion = true;
     f.set_material();
     m.param.control.gravity = 10;
     double_vec mass(nn, 1), rate(nn, 0), old_mean(ne, 0), source(ne, 0);
@@ -2540,6 +3056,10 @@ static void test_directional_transport()
         m.temperature[n] = 300 + profile;
     }
     const double_vec initial_temperature = m.temperature;
+    double darcy[NDIMS];
+    hydraulic_element_flux(m.param, m.var, 0, darcy);
+    check("Darcy heat advection uses the cross-axis flux x", darcy[0], -8.48);
+    check("Darcy heat advection uses the cross-axis flux z", darcy[z], -11.64);
     update_pore_pressure(m.param, m.var, m.pressure, m.pressure_increment,
                          rate, m.tmp_result, m.stress, old_mean);
     update_temperature(m.param, m.var, m.temperature, m.tmp_result);
@@ -2556,6 +3076,17 @@ static void test_directional_transport()
     }
     check("insulated thermal energy balance", heat_change, 0);
     check("sealed fluid balance", fluid_change, 0);
+
+    // At hydrostatic pressure the advection operator must reduce to tensor conduction.
+    const double_vec conducted = m.temperature;
+    m.temperature = initial_temperature;
+    m.param.control.has_darcy_heat_advection = true;
+    for (int n = 0; n < nn; ++n) m.pressure[n] = 2e5 - 12000*m.coord[n][z];
+    update_temperature(m.param, m.var, m.temperature, m.tmp_result);
+    #pragma acc wait
+    for (int n = 0; n < nn; ++n)
+        check("zero flow retains tensor conduction with Darcy advection", m.temperature[n], conducted[n]);
+    m.param.control.has_darcy_heat_advection = false;
 
     // A single explicit step of this size would increase the temperature variance.
     m.var.dt = 4;
@@ -2624,6 +3155,11 @@ static void test_transverse_isotropy()
     auto& p = maxwell_f.m->param.mat;
     p.visc_min = p.visc_max = 100;
     p.ti_viscosity_ratios = {0.25, 0.5, 2};
+    auto& model = *maxwell_f.m;
+    double_vec power(model.var.nelem, 0), pending(model.var.nelem, 0);
+    model.var.shear_heating_rate = &power;
+    model.var.pending_shear_heat = &pending;
+    model.param.control.has_shear_heating = true;
     maxwell_f.set_material();
     for (int e = 0; e < maxwell_f.m->var.nelem; ++e) {
         auto s = maxwell_f.m->stress[e];
@@ -2656,6 +3192,24 @@ static void test_transverse_isotropy()
 #ifdef THREED
     check("TI transverse shear relaxation", maxwell_f.m->stress[0][3], 10 * factor(transverse_rate));
 #endif
+    const double axis_mid = 10 * (1 + factor(c.l / 25));
+    const double transverse_mid = 0.5 * (20 + transverse);
+    const double extension_mid = 0.5 * (150 + axial_difference);
+    double power_ref = axis_mid*axis_mid / 25 + transverse_mid*transverse_mid / 50 +
+        extension_mid*extension_mid / (3 * 200);
+#ifdef THREED
+    power_ref += 0.25 * transverse_mid*transverse_mid / 50;
+#endif
+    ShearHeatReport report;
+    accumulate_shear_heat(model.var, report);
+    for (int e = 0; e < model.var.nelem; ++e) {
+        check("TI Maxwell power from the three relaxing modes", power[e], power_ref);
+        check("TI Maxwell work enters the pending heat", pending[e], dt * power_ref * model.volume[e]);
+    }
+    const double spherical[3] = {-1e9, -1e9, -1e9};
+    maxwell_f.set_principal(spherical);
+    maxwell_f.update();
+    for (double value : power) check("spherical stress produces no TI Maxwell heat", value, 0);
 
     MaterialFixture coupled(MatProps::rh_elastic, 0.8);
     coupled.m->param.control.has_poroelastic_pressure_feedback = true;
@@ -2671,7 +3225,7 @@ static void test_transverse_isotropy()
 #endif
 }
 
-// Stresses after one update of two materials: material 0 is TI about n,
+// Stress and viscous power after one update. Material 0 is TI about n,
 // material 1 is isotropic with unit viscosity ratios, so giving it the axis n
 // or another axis leaves it unchanged. Element 1 holds both materials: with n
 // they form one axis group and take the closed form in the axis frame, with
@@ -2679,8 +3233,8 @@ static void test_transverse_isotropy()
 // viscosity times the ratios [0.25, 1, 2] and [1, 1, 1], all scaled by
 // ratio_scale, gives the mode viscosities. With unused_ratio, a third material
 // on a third axis with that ratio in every mode has no markers.
-static std::vector<double> ti_two_material_stresses(int model, const double axis[3], double viscosity,
-                                                    double ratio_scale, double unused_ratio = 0)
+static std::vector<double> ti_two_material_update(int model, const double axis[3], double viscosity,
+                                                  double ratio_scale, double unused_ratio = 0)
 {
     const double n[3] = {0.6, 0, 0.8};
     const int z = NDIMS - 1, xz = NDIMS == 2 ? 2 : 4;
@@ -2689,6 +3243,9 @@ static std::vector<double> ti_two_material_stresses(int model, const double axis
     auto& p = m.param.mat;
     m.param.control.has_hydraulic_diffusion = false;
     m.param.control.is_using_mixed_stress = false;
+    m.param.control.has_shear_heating = true;
+    double_vec power(m.var.nelem, 0);
+    m.var.shear_heating_rate = &power;
     p.nmat = 2;
     m.param.ic.porosity = {0.2, 0.2};
     for (auto& marks : m.markers) marks = {4, 0};
@@ -2738,6 +3295,7 @@ static std::vector<double> ti_two_material_stresses(int model, const double axis
     for (int e = 0; e < m.var.nelem; ++e) {
         for (int d = 0; d < NSTR; ++d) result.push_back(m.stress[e][d]);
         result.push_back((*f.yy)[e]);
+        result.push_back(power[e]);
     }
     return result;
 }
@@ -2748,8 +3306,8 @@ static void test_ti_solvers_agree()
 {
     std::printf("[closed-form and 6 x 6 TI updates]\n");
     for (int model : {MatProps::rh_elastic, MatProps::rh_maxwell}) {
-        const auto closed = ti_two_material_stresses(model, ti_axis_n, 100, 1);
-        const auto coupled = ti_two_material_stresses(model, ti_axis_other, 100, 1);
+        const auto closed = ti_two_material_update(model, ti_axis_n, 100, 1);
+        const auto coupled = ti_two_material_update(model, ti_axis_other, 100, 1);
         for (std::size_t i = 0; i < closed.size(); ++i)
             check(model == MatProps::rh_elastic ? "6 x 6 elastic update matches the closed form"
                                                 : "6 x 6 Maxwell update matches the closed form",
@@ -2763,9 +3321,9 @@ static void test_ti_unused_material()
 {
     std::printf("[TI material without markers]\n");
     for (const double* axis : {ti_axis_n, ti_axis_other}) {
-        const auto used = ti_two_material_stresses(MatProps::rh_maxwell, axis, 100, 1);
+        const auto used = ti_two_material_update(MatProps::rh_maxwell, axis, 100, 1);
         for (double unused_ratio : {std::ldexp(1.0, -1060), 1e300}) {
-            const auto with_unused = ti_two_material_stresses(MatProps::rh_maxwell, axis, 100, 1, unused_ratio);
+            const auto with_unused = ti_two_material_update(MatProps::rh_maxwell, axis, 100, 1, unused_ratio);
             for (std::size_t i = 0; i < used.size(); ++i)
                 check(axis == ti_axis_n ? "closed form with an unused material" : "6 x 6 solve with an unused material",
                       with_unused[i], used[i]);
@@ -2780,9 +3338,9 @@ static void test_ti_extreme_viscosity_ratios()
 {
     std::printf("[TI viscosity ratios below the reciprocal of the largest double]\n");
     for (const double* axis : {ti_axis_n, ti_axis_other}) {
-        const auto plain = ti_two_material_stresses(MatProps::rh_maxwell, axis, 0.125, 1);
-        const auto scaled = ti_two_material_stresses(MatProps::rh_maxwell, axis, std::ldexp(1.0, 1023),
-                                                     std::ldexp(1.0, -1026));
+        const auto plain = ti_two_material_update(MatProps::rh_maxwell, axis, 0.125, 1);
+        const auto scaled = ti_two_material_update(MatProps::rh_maxwell, axis, std::ldexp(1.0, 1023),
+                                                   std::ldexp(1.0, -1026));
         for (std::size_t i = 0; i < plain.size(); ++i)
             check(axis == ti_axis_n ? "closed form with scaled ratios" : "6 x 6 solve with scaled ratios",
                   scaled[i], plain[i]);
@@ -2868,10 +3426,14 @@ int main(int argc, char** argv) {
         test_rejected_jump(std::strcmp(argv[1],"--reject-mc-cap-jump")==0);
         return 1;  // check.sh requires status 54 from update_stress
     }
+    test_heat_remap();
     test_point_sources();
     test_well_screens();
+    test_fluid_heat_transport();
     test_strain_pressure();
     test_strain_pressure(true);
+    test_thermal_subcycling();
+    test_shear_heat_work();
 #ifndef THREED
     test_mixed_stress_trace();
 #endif

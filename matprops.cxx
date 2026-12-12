@@ -523,6 +523,17 @@ KelvinVector local_ti_increment(const TIStiffness& c, const KelvinVector& strain
             (2 * c.l * strain[4] - 2 * axis_shear * old[4]) / (1 + axis_shear),
             (2 * c.l * strain[5] - 2 * axis_shear * old[5]) / (1 + axis_shear)};
 }
+
+// Take normal differences before centering so spherical stress does no work.
+KelvinVector deviatoric_midpoint(const KelvinVector& old, const KelvinVector& increment)
+{
+    const double x = (old[0] - old[1]) + 0.5 * (increment[0] - increment[1]);
+    const double z = (old[2] - old[1]) + 0.5 * (increment[2] - increment[1]);
+    const double mean = x / 3 + z / 3;
+    return {x - mean, -mean, z - mean,
+            old[3] + 0.5 * increment[3], old[4] + 0.5 * increment[4],
+            old[5] + 0.5 * increment[5]};
+}
 } // namespace
 
 // Host data of material anisotropy. The per-material operators are in model
@@ -637,6 +648,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   has_conductivity_shape(conductivity_shape.anisotropic || shapes_differ(p.mat.conductivity_shapes)),
   has_partial_saturation(std::any_of(p.mat.pore_saturation_option.begin(), p.mat.pore_saturation_option.end(),
                             [](int m) { return m != saturation_full; })),
+  use_saturated_heat_capacity(p.control.has_hydraulic_diffusion && !has_partial_saturation),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
@@ -664,6 +676,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     visc_activation_energy = p.mat.visc_activation_energy;
     visc_activation_volume = p.mat.visc_activation_volume;
     heat_capacity = p.mat.heat_capacity;
+    fluid_heat_capacity = p.mat.fluid_heat_capacity;
     therm_cond = p.mat.therm_cond;
     pls0 = p.mat.pls0;
     pls1 = p.mat.pls1;
@@ -862,7 +875,7 @@ MatProps::~MatProps()
 {
     #pragma acc exit data delete(rho0,alpha,bulk_modulus,shear_modulus,visc_exponent)
     #pragma acc exit data delete(visc_coefficient,visc_activation_energy,visc_activation_volume)
-    #pragma acc exit data delete(heat_capacity,therm_cond,pls0,pls1,cohesion0)
+    #pragma acc exit data delete(heat_capacity,fluid_heat_capacity,therm_cond,pls0,pls1,cohesion0)
     #pragma acc exit data delete(friction_angle0,friction_angle1,dilation_angle0,dilation_angle1)
 
     // Deleting hydraulic properties
@@ -1002,13 +1015,16 @@ double MatProps::mix_fluidity(int e, Add add, Scale scale) const
 // each mode viscosity harmonically and takes the closed form in its axis frame.
 // An element that mixes groups solves the 6 x 6 system.
 KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& old,
-                                           double dt, double pressure_shift, double& viscosity) const
+                                           double dt, double pressure_shift, double& viscosity,
+                                           double* viscous_work) const
 {
     const MaterialAnisotropy& a = *anisotropy;
     const int form = a.element_form[e];
+    const bool maxwell = rheol_type == rh_maxwell;
+    if (viscous_work && !maxwell) *viscous_work = 0;
     if (form >= 0) {
         double mode_eta[FULL_NDIMS];
-        if (rheol_type == rh_maxwell) {
+        if (maxwell) {
             double mode_mean[FULL_NDIMS] = {};
             RunningMinimum ratio[FULL_NDIMS];
             viscosity = mix_fluidity(e,
@@ -1022,15 +1038,24 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
                 [&](double factor) { for (double& value : mode_mean) value *= factor; });
             for (int i = 0; i < FULL_NDIMS; ++i) mode_eta[i] = viscosity * ratio[i].reference / mode_mean[i];
         }
+        const KelvinVector local_old = rotate_kelvin(a.to_axis[form], old, false);
         const KelvinVector local = local_ti_increment(
-            a.element_love[e], rotate_kelvin(a.to_axis[form], strain, false),
-            rotate_kelvin(a.to_axis[form], old, false), dt,
-            rheol_type == rh_maxwell ? mode_eta : nullptr, pressure_shift);
+            a.element_love[e], rotate_kelvin(a.to_axis[form], strain, false), local_old,
+            dt, maxwell ? mode_eta : nullptr, pressure_shift);
+        if (viscous_work && maxwell) {
+            // Squared Kelvin projections onto the three dashpot modes.
+            const auto s = deviatoric_midpoint(local_old, local);
+            const double in_plane = s[0] - s[1];
+            const double extension = s[2] - 0.5 * (s[0] + s[1]);
+            *viscous_work = (0.5 * dt / mode_eta[0]) * (s[4]*s[4] + s[5]*s[5]) +
+                           (0.5 * dt / mode_eta[1]) * (0.5*in_plane*in_plane + s[3]*s[3]) +
+                           (dt / 3 / mode_eta[2]) * extension*extension;
+        }
         return rotate_kelvin(a.to_axis[form], local, true);
     }
     const auto& elastic = a.mixed_operator[-1 - form];
     KelvinVector rhs{};
-    if (rheol_type != rh_maxwell) {
+    if (!maxwell) {
         for (int i = 0; i < KELVIN_DIM; ++i) {
             rhs[i] = pressure_shift * identity[i];
             for (int j = 0; j < KELVIN_DIM; ++j) rhs[i] += elastic[i][j] * strain[j];
@@ -1063,7 +1088,21 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
             rhs[i] += pressure_shift * elastic[i][j] * identity[j] -
                 dt_over_eta * fluidity[i][j] * old[j];
     }
-    return solve_cholesky(cholesky(system), rhs);
+    const auto increment = solve_cholesky(cholesky(system), rhs);
+    if (viscous_work) {
+        const auto s = deviatoric_midpoint(old, increment);
+        double quadratic = 0;
+        for (int i = 0; i < KELVIN_DIM; ++i) {
+            double rate = 0;
+            for (int j = 0; j < KELVIN_DIM; ++j) rate += fluidity[i][j] * s[j];
+            quadratic += s[i] * rate;
+        }
+        // The fluidity is positive semidefinite; rounding near its null space
+        // can make the work negative.
+        const double work = dt_over_eta * quadratic;
+        *viscous_work = std::isfinite(work) ? std::max(work, 0.0) : work;
+    }
+    return increment;
 }
 
 
@@ -1519,6 +1558,11 @@ double MatProps::perm(int e) const
     return harmonic_property(hydraulic_perm, e);
 }
 
+double MatProps::alpha_solid(int e) const
+{
+    return arithmetic_mean(alpha, elemmarkers[e]);
+}
+
 double MatProps::alpha_fluid(int e) const
 {
     return arithmetic_property(fluid_alpha, e);
@@ -1539,6 +1583,20 @@ double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &m
                                     const double_vec *porosity)
 {
     return arithmetic_mean(density, marker_counts, porosity);
+}
+
+double MatProps::cp_fluid(int e) const
+{
+    return arithmetic_mean(fluid_heat_capacity, elemmarkers[e]);
+}
+
+double MatProps::vol_heat_capacity(int e) const
+{
+    const double solid = rho(e) * cp(e);
+    if (!use_saturated_heat_capacity) return solid;
+    const double pore = phi(e);
+    if (pore == 0) return solid;
+    return (1-pore)*solid + pore*rho_fluid_reference(e)*cp_fluid(e);
 }
 
 double MatProps::mu_fluid(int e) const
