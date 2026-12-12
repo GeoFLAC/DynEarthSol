@@ -290,55 +290,33 @@ SideInflowState side_inflow_state(const Param &param, double time_in_yr, int nno
 }
 
 
-// use linear interpolation to calculate uniformly distributed 2D curve points
-void interpolate_curve(const Param &param,const array_t &input_points, 
-                               array_t &output_points, int primary_index) {
-    int np = input_points.size();
-    int np_out = output_points.size();
+// Linear interpolation along a 2D polyline: set the secondary coordinate of each output point
+// at its primary coordinate. The input is monotonic in the primary coordinate, ascending or
+// descending, and the output runs in the same direction. A target past an end of the input
+// extrapolates from the end segment.
+void interpolate_curve(const array_t &input_points, array_t &output_points, int primary_index) {
+    const int np = input_points.size();
+    const int np_out = output_points.size();
+    const int secondary_index = 1 - primary_index;
 
-    int secondary_index = 1 - primary_index;
+    // Walk a descending curve from its end, so one ascending scan serves both directions.
+    const bool reverse = input_points[0][primary_index] > input_points[np - 1][primary_index];
+    if (reverse != (output_points[0][primary_index] > output_points[np_out - 1][primary_index]))
+        die(EXIT_INTERNAL_ASSERT,
+            "interpolate_curve: the input and the output run in opposite directions");
+    auto in = [&](int k) { return reverse ? np - 1 - k : k; };
+    auto out = [&](int k) { return reverse ? np_out - 1 - k : k; };
 
-    double min_val = input_points[0][primary_index];
-    double max_val = input_points[(np - 1)][primary_index];
-
-    bool reverse = false;
-    if (min_val > max_val) {
-        std::swap(min_val, max_val);
-        reverse = true;
-    }
-
-    if (primary_index == 1) {
-        switch (param.mesh.remeshing_option)
-        {
-        case 1:
-            min_val = -param.mesh.zlength;
-            break;
-        default:
-            break;
-        }
-    }
-
-    double step = (max_val - min_val) / (np - 1);
-
-    int ind;
     for (int i = 0, j = 0; i < np_out; ++i) {
-        if (reverse)
-            ind = np_out - 1 - i;
-        else
-            ind = i;
-        ;
-        double target = output_points[ind][primary_index];
-
-        while (j < np_out - 2 && target > input_points[(j + 1)][primary_index]) {
+        const double target = output_points[out(i)][primary_index];
+        while (j < np - 2 && target > input_points[in(j + 1)][primary_index])
             j++;
-        }
 
-        double t = (target - input_points[j][primary_index]) /
-                   (input_points[j + 1][primary_index] - input_points[j][primary_index]);
-
-        output_points[ind][secondary_index] = 
-            (1 - t) * input_points[j][secondary_index] + 
-            t * input_points[(j + 1)][secondary_index];
+        const double x0 = input_points[in(j)][primary_index];
+        const double x1 = input_points[in(j + 1)][primary_index];
+        const double t = (target - x0) / (x1 - x0);
+        output_points[out(i)][secondary_index] = (1 - t) * input_points[in(j)][secondary_index]
+                                                 + t * input_points[in(j + 1)][secondary_index];
     }
 }
 
@@ -492,7 +470,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         }
     }
 
-    interpolate_curve(param, inz, outz, 1);
+    interpolate_curve(inz, outz, 1);
     for (int j = 0; j < nz_new; ++j) {
         int inc = j%2;
         int idx;
@@ -522,7 +500,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
             outz[j][1] = j * dz + old_coord[side_right[0]][1] + ddz*j;;
         }
     }
-    interpolate_curve(param, inz, outz, 1);
+    interpolate_curve(inz, outz, 1);
     for (int j = 0; j < nz_new; ++j) {
         int inc = j%2;
         int idx;
@@ -554,7 +532,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         outx_top[i][0] = i * dx + bdy_dx + old_coord[side_top[0]][0];
     outx_top[nx_new-1][0] = old_coord[side_top[var.nx-1]][0];
 
-    interpolate_curve(param, inx_top, outx_top, 0);
+    interpolate_curve(inx_top, outx_top, 0);
     for (int i = 0; i <nx_new; ++i) {
         ArrayAccessor p = (*var.coord)[i];
         p[0] = outx_top[i][0];
@@ -583,7 +561,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         outx_bot[i][0] = (i+(nz_new%2-1)+0.5*(1-nz_new%2)) * dx + bdy_dx + old_coord[side_bottom[0]][0];
     outx_bot[nx_new-nz_new%2][0] = old_coord[side_bottom[var.nx-var.nz%2]][0];
 
-    interpolate_curve(param, inx_bot, outx_bot, 0);
+    interpolate_curve(inx_bot, outx_bot, 0);
     int bot_node0;
     if (nz_new % 2 == 0) {
         // last odd row
@@ -620,14 +598,14 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         outx_top_fine[i][0] = i * dx/2 + bdy_dx + old_coord[side_top[0]][0];
     outx_top_fine[nx_new*2-2][0] = old_coord[side_top[var.nx-1]][0];
 
-    interpolate_curve(param, inx_top, outx_top_fine, 0);
+    interpolate_curve(inx_top, outx_top_fine, 0);
 
     outx_bot_fine[0][0] = old_coord[side_bottom[0]][0];
     for (int i=1; i <nx_new*2-2; ++i)
         outx_bot_fine[i][0] = i * dx/2. + bdy_dx + old_coord[side_bottom[0]][0];
     outx_bot_fine[nx_new*2-2][0] = old_coord[side_bottom[var.nx-var.nz%2]][0];
 
-    interpolate_curve(param, inx_bot, outx_bot_fine, 0);
+    interpolate_curve(inx_bot, outx_bot_fine, 0);
 
     bdy_dz = param.mesh.zlength - (nz_new-2)*dz;
     dz = -param.mesh.resolution * std::sqrt(3.0) / 2.;
@@ -4175,7 +4153,7 @@ void side_profile_locate(const SideProfile &p, double s, double rel, SideProfile
         if (ring >= std::max(p.grid_ns, p.grid_nr)) break;   // every cell searched
     }
     // Every facet is in a cell and a recorded face has one (side_profile_index_elems), so only a
-    // NaN query finds none: under -ffast-math (opt=3) the std::isnan test above is folded away.
+    // NaN query finds none: under -ffinite-math-only the std::isnan test above is folded away.
     if (best < 0)
         die(EXIT_RUNTIME_NAN, "side_profile_locate: no wall facet found for the query point");
     for (int m = 0; m < NODES_PER_FACET; ++m)
@@ -6460,7 +6438,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                // Reest temperature of the bottom nodes to mantle temperature
+                // Reset the bottom nodes to the bottom's initial maximum (initial_temperature)
                 (*var.temperature)[n] = var.bottom_temperature;
             }
         }

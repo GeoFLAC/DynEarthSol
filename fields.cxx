@@ -464,17 +464,18 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation;
 
     PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
         for (int e=mpi_eb; e<mpi_ee;e++) {
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
@@ -489,8 +490,10 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 
             double buoy = 0;
             if (param.control.gravity != 0) {
-                const double density = param.control.has_hydraulic_diffusion
-                    ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+                // Unsaturated pores carry only S of their water weight.
+                const double density = partial ? partial_bulk_density(var, e)
+                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(*var.mat, e)
+                    : var.mat->rho(e);
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 

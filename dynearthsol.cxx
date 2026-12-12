@@ -185,7 +185,7 @@ void init(const Param& param, Variables& var)
                 if (!hydraulic_element(*var.mat, e)) continue;
                 const auto pressure = element_pressure<false>(var, e, *var.ppressure,
                                                               *var.dppressure, false, true);
-                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.mean;
+                const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.equivalent;
                 const double normal_strain = effective / var.mat->bulkm(e) / NDIMS;
                 for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] = normal_strain;
             }
@@ -670,6 +670,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
         bin.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
+        if (!std::isfinite(var.surfinfo.max_surf_vel) || var.surfinfo.max_surf_vel < 0)
+            die(EXIT_IO_RESTART, "Invalid surface speed in checkpoint.");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
     }
@@ -1125,8 +1127,8 @@ int main(int argc, const char* argv[])
 #ifdef USEMPI
     MpiSimulation mpi(param);
     if (!mpi.is_root()) return mpi.worker_loop();
-    try {
 #endif
+    try {
 
     const BuildInfo build = probe_build_info();
     const CpuInfo cpu = probe_cpu_info(wait_policy_from_des);
@@ -1371,9 +1373,15 @@ int main(int argc, const char* argv[])
             update_strain_rate(var, *var.strain_rate);
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);
-            if (hydraulic_strain_form(param))
+            if (hydraulic_strain_form(param)) {
                 update_pore_pressure(param, var, *var.ppressure, *var.dppressure,
                     *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
+                // The physical mass of partly saturated pores follows the
+                // pressure that update_force() weighs by gravity.
+                if (!param.control.is_quasi_static && var.mat->has_partial_saturation)
+                    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
+                                 *var.tmass, *var.hmass, *var.ymass, *var.tmp_result, false);
+            }
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
                 *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
                 *var.strain_rate,
@@ -1406,7 +1414,10 @@ int main(int argc, const char* argv[])
             // Before update_mesh(): its compute_mass() then sees the converted
             // composition, for the next step and for a restart from this step,
             // which rebuilds the masses from it.
+            int_vec2D before;
+            if (var.mat->has_partial_saturation) before = *var.elemmarkers;
             phase_changes(param, var);
+            if (var.mat->has_partial_saturation) check_saturation_phase_change(var, before);
 #ifdef USEMPI
             if (!var.mpi || !var.mpi->distributed())
 #endif
@@ -1611,12 +1622,16 @@ int main(int argc, const char* argv[])
     mpi.report();
 #endif
     return 0;
-#ifdef USEMPI
     } catch (const std::bad_alloc&) {
+#ifdef USEMPI
         die(EXIT_RUNTIME_RESOURCE, "allocation failed on MPI rank zero");
+#else
+        die(EXIT_RUNTIME_RESOURCE, "allocation failed: the run needs more memory than it got");
+#endif
+#ifdef USEMPI
     } catch (const std::exception& error) {
         std::cerr << "MPI rank zero: " << error.what() << '\n';
         die(EXIT_INTERNAL_UNREACHABLE, "exception while MPI workers are active");
-    }
 #endif
+    }
 }

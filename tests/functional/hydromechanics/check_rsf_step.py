@@ -4,7 +4,7 @@
 The material-strength cell (check_pore_strength.py) imposes normal
 extensions +e and -e on every node, so stress follows the constitutive law
 alone: principal shear t = 2 G e until yield, then the Mohr-Coulomb load
-t_y = c cos(phi) + (C - q) sin(phi) at confinement C and Biot-weighted pore pressure q.
+t_y = c cos(phi) + (C - q) sin(phi) at confinement C and equivalent pore pressure q.
 With EP-RSF, tan(phi) = mu follows
 
     mu = mu_0 + a ln(V/V_0) + b ln(V_0 theta/D_c),   d(theta)/dt = 1 - V theta/D_c   (aging law),
