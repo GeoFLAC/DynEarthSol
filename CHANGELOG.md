@@ -41,6 +41,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   and volumetric radiogenic power over old and new cell intersections.
   Newly added volume starts with zero plastic strain and uses its prescribed
   or interpolated heating.
+- Pressure remapping corrects water content and the fixed-stress buffer on
+  separate patches of rebuilt cells and their affected neighbors. Prescribed
+  pressure stays fixed, and each patch reports any unresolved budget error.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
