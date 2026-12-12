@@ -1439,11 +1439,13 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             (!mixed || initial_porosity(param.ic, (*var.elemmarkers)[e]) > 0);
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
         double strain_adjustment = 0;
+        // A cell that one old cell covers takes that cell's dilatation alone.
+        const int whole = covering_donor(overlaps, volume);
         double plastic_content = 0, pending_plastic_content = 0;
         for (const auto &[old, overlap] : overlaps) {
             if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
             if (!hydraulic) continue;
-            if (transfer_element_strain)
+            if (transfer_element_strain && (whole < 0 || old == whole))
                 strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
             if (transfer_plastic) {
                 plastic_content += overlap.volume * old_plastic[old];
@@ -1463,7 +1465,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             (*var.pending_plastic_pore_content)[e] = pending_plastic_content / weight;
         }
         // New material outside the donor mesh contributes zero dilatation.
-        strain_adjustment -= uncovered * strain;
+        if (whole < 0) strain_adjustment -= uncovered * strain;
         if (strain_adjustment != 0) {
             const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
             for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
