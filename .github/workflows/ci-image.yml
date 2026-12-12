@@ -52,11 +52,6 @@ on:
       - 'docker/Dockerfile.ci'
       - '.github/workflows/ci-image.yml'
 
-  # Weekly rebuild of master's tag without the layer cache, for Ubuntu's
-  # security updates.
-  schedule:
-    - cron: '30 6 * * 1'
-
 env:
   NAME: ${{ inputs.name || 'ci-env' }}
   FILES: ${{ inputs.files || 'docker/Dockerfile.ci' }}
@@ -85,9 +80,6 @@ jobs:
           # request runs with a read-only token; a manual run needs write access
           # to the repository.
           CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-          # github.workflow names the caller in a called workflow: a caller's
-          # own schedule must not rebuild an existing tag.
-          REBUILD: ${{ github.event_name == 'schedule' && github.workflow == 'CI image' }}
           CONTEXT: ${{ inputs.context }}
         run: |
           # A missing file must stop the run, not hash cat's empty output.
@@ -133,13 +125,9 @@ jobs:
             echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
             exit 1
           fi
-          build=false
-          if [[ "$exists" == false || "$REBUILD" == true ]]; then
-            build=true
-          fi
           {
             echo "image=$image"
-            echo "build=$build"
+            echo "build=$([[ "$exists" == false ]] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -186,7 +174,6 @@ jobs:
           context: ${{ steps.names.outputs.context }}
           file: ${{ steps.names.outputs.file }}
           tags: ${{ env.IMAGE }}
-          no-cache: ${{ github.event_name == 'schedule' }}
 
           # zstd layers decompress far faster than gzip, which is most of what
           # "Initialize containers" spends its time on. It needs OCI media

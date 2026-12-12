@@ -11,7 +11,29 @@
 # ubuntu:24.04, the multi-arch index digest.
 ARG UBUNTU=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
-FROM ${UBUNTU} AS seacas
+# apt reads the Ubuntu archive as it was at this time (snapshot.ubuntu.com),
+# so the base digest and this date fix every package version, and the tag,
+# a hash of this file, names one package set. To update the packages,
+# change the date.
+ARG SNAPSHOT=20261210T000000Z
+
+FROM ${UBUNTU} AS base
+ARG SNAPSHOT
+
+# snapshot.ubuntu.com is HTTPS only, and the base image has no CA
+# certificates: without them apt ignores the snapshot and reports no error.
+# So ca-certificates comes from the live archive, before the snapshot.
+# amd64 only: the snapshot server has no ports archive (arm64 and others),
+# so a local build on arm64 takes the live archive's versions.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+ && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      echo "APT::Snapshot \"$SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot; \
+    fi \
+ && rm -rf /var/lib/apt/lists/*
+
+FROM base AS seacas
 
 # SEACAS tag v2026-11-12. Only the exodus C library, on Ubuntu's NetCDF and
 # serial HDF5, so libexodus loads the libhdf5 that DES links.
@@ -19,7 +41,7 @@ ARG SEACAS_COMMIT=86638545f4f7a616ecfb10016865a18373c87611
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential cmake git ca-certificates libhdf5-dev libnetcdf-dev \
+      build-essential cmake git libhdf5-dev libnetcdf-dev \
  && rm -rf /var/lib/apt/lists/*
 
 # /usr/lib/<triple>/hdf5/serial is Debian's prefix for its serial HDF5.
@@ -35,16 +57,15 @@ RUN git init -q /src/seacas \
     ../cmake-exodus -DNetCDF_LIBRARY_DIR=/usr/lib/$T \
  && make -j"$(nproc)" && make install
 
-FROM ${UBUNTU}
+FROM base
 
-# upgrade: the base is pinned, so its own packages get Ubuntu's security
-# updates only here, at the weekly rebuild without cache.
+# upgrade: brings the base image's own packages to the snapshot date.
 # python3-dev: the GoSPL build embeds Python. python-is-python3: the jobs call
 # `python`.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential make cmake pkg-config git ca-certificates \
+      build-essential make cmake pkg-config git \
       libhdf5-dev libnetcdf-dev \
       python3 python3-dev python-is-python3 \
       python3-numpy python3-scipy python3-h5py \
