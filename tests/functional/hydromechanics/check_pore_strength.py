@@ -4,7 +4,7 @@
 Normal extensions +e and -e give zero volume change and principal shear
 stress t=2*G*e. At zero dilation the mean stress remains -C. The yield
 load follows directly from the Mohr circle:
-t_y = c*cos(phi) + (C - failure_coeff*p)*sin(phi).
+t_y = c*cos(phi) + (C - failure_coeff*Se*p)*sin(phi).
 All nodes have prescribed velocities; no equilibrium or mesh error can
 obscure the pressure level. EP-RSF is checked in its constant-friction
 limit (a=b=0), independently of state/slip-rate accuracy.
@@ -18,20 +18,25 @@ import sys
 
 import numpy as np
 
+from check_bishop_cell import SaturationLaw
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
-from des_case import digest, file_hashes, read_config, reset_boundaries, run_des, write_json
+from des_case import digest, file_hashes, read_config, reset_boundaries, pore_saturation_options, run_des, write_json
 
 G, COHESION, PHI, STRAIN, STEPS = 1e9, 1e5, np.pi/6, .0005, 64
 CASES = (
     ('dry-effective', 2e5, 0., 1., None),
     ('pressurized', 1e6, 8e5, 1., None),
+    ('suction', 2e5, -2e5, 1., .6),
     ('dry-total', 1e6, 0., 1., None),
     ('default-failure', 1e6, 8e5, .6, None),
     ('custom-failure', 1e6, 8e5, .6, .6),
 )
 
+
+LAW = SaturationLaw('gardner', 1e-5, sr=.1)
 
 def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
     cfg = read_config(ROOT/'tests/functional/pt_hydrostatic_equilibrium.cfg')
@@ -57,13 +62,15 @@ def config(ndims, rheology, confinement, pressure, biot, failure_coeff):
                       direct_a='[0]', evolution_b='[0]', state_var_model='1')
     if failure_coeff is not None:
         cfg['mat']['failure_pressure_coeff'] = f'[{failure_coeff}]'
+    if pressure < 0:
+        cfg["mat"].update(pore_saturation_options(LAW))
     return cfg
 
 
 def compare(folder, ndims, confinement, pressure, failure_coeff):
     model = Dynearthsol(str(folder/'cell'))
     assert model.nnode_list[0] == 2**ndims
-    q = pressure*failure_coeff
+    q = pressure*failure_coeff*(float(LAW.se(pressure)) if pressure < 0 else 1.)
     yield_load = float(COHESION*np.cos(PHI)+(confinement-q)*np.sin(PHI))
     worst, final_load = 0., None
     for row in scan_frames(str(folder/'cell')):

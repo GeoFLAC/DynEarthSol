@@ -93,6 +93,22 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
+- Richards transport uses the pore saturation law selected by
+  `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
+  Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
+  `_residual`; output adds `pore saturation` and `effective pore saturation`.
+  Saturation enters Bishop effective stress and the partly saturated bulk
+  weight. `ic.hydrostatic_head` sets the initial hydrostatic water table.
+  Remeshing conserves water content, which is the saturated Biot content where
+  every node is wet, and reports domain exchange and prescribed-pressure
+  reactions. In a mixed element, each material holds water in proportion to
+  its pore volume, and the materials pass water in series. With physical
+  inertia (`control.is_quasi_static = no`), the nodal mass carries the pore
+  water at the current saturation. A run stops when a phase change would alter
+  the saturation at a node's pressure, or when an undrained initial load
+  leaves a node below a saturation law's air-entry pressure. The experimental
+  `mat.pore_saturation_storage_option = 1` keeps the fluid storage of the
+  pores only in their water. Partly saturated flow runs under MPI.
 
 - Vertical rate-controlled wells in `[fluid_source]` share one period table
   that scales every rate. Screens and point sources move with the
@@ -107,6 +123,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Analytical comparisons report pressure and settlement for 2D/3D Terzaghi
   consolidation. Two-well checks verify small-strain superposition and
   scheduled-volume closure. See `benchmarks/poromechanics/README.md`.
+
+- Infiltration, Bishop stress and gravity drainage checks enforce pressure,
+  settlement and fluid balance error limits against independent reference
+  solutions. With `--check-convergence`, the Bishop column and drainage
+  checks also refine the mesh and the timestep separately. Pore saturation
+  laws in their saturated range must reproduce saturated flow bit for bit.
 
 - Independent Theis analytical benchmark reference for pumping, injection,
   rate changes and shut-in, with standalone checks requiring NumPy/SciPy.
@@ -212,6 +234,18 @@ For a release, the full auto-generated list of merged pull requests is in its
   check that ends a full window, so that every regular frame holds averages.
   The run may then go a window or more past `max_steps` or `max_time_in_yr`
   ([#165]).
+- `ic.temperature_option = 91` interpolates to the nodes a temperature given at
+  the nodes of another mesh: `ic.Nodes_filename` lists its nodes,
+  `ic.Connectivity_filename` its elements (node numbers counted from 0, in
+  either orientation) and `ic.Temp_filename` one temperature per line, in the
+  order of the nodes; blank lines and lines starting with `#` are skipped.
+  A point outside the source mesh uses its nearest node, and a warning gives the
+  number of such points and the largest distance to that node. It
+  stops with exit 12, naming the line, node or element, when a line does not
+  hold the numbers it needs, the temperature file does not hold one
+  temperature per node, a file has no nodes or elements, a node number is out
+  of range, a node is in no element or an element has no area or volume, and
+  with exit 20 when a file does not open ([#167]).
 
 ### Changed
 
@@ -489,6 +523,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
+- **Breaking.** A new run with `ic.temperature_option = 90` stops at startup
+  (exit 11) with a message naming option 91; a restart, which takes its
+  temperatures from the checkpoint, runs. Option 90 paired each line of
+  `ic.Temp_filename`, coordinates and a temperature, with the node within 1 mm;
+  for option 91, write the temperatures alone, one per line in the order of
+  `ic.Nodes_filename` ([#167]).
 
 - The *macOS build* workflow runs on a self-hosted macOS runner of the
   repository when one is online and idle, else on `macos-latest`; a pull
@@ -529,6 +569,18 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Remeshed surface nodes inherit their reference elevation from the closest point on the old
   surface. An initially level surface keeps its datum through repeated remeshing. The reported
   vertical displacement includes any reshaping of the surface by MMG ([#171]).
+- Remeshing options 1 and 13 reset the rebuilt bottom to the bottom's own highest initial
+  temperature. They used the highest initial temperature anywhere, so a hot anomaly away from
+  the bottom (a plume, a weak zone, a GWB slab, a temperature file) heated the bottom at every
+  remesh. A restart from an older checkpoint keeps the old value ([#177]).
+- A remeshed element that covers more than 32 old elements no longer counts part of itself as
+  outside the old mesh, which blended its plastic strain and strain toward 0. Only coarsening
+  by more than 32 times reaches this ([#177]).
+- Remeshing with `mesh.meshing_elem_shape = 2` interpolates a side wall along its whole length
+  instead of extrapolating from its end segments, which bent a straight wall by round-off at the
+  first remesh and more at each remesh after it. The top and the bottom are also correct when
+  the new mesh has fewer nodes across than the old one, and a node past the end of the old
+  boundary no longer reads beyond it ([#177]).
 - Mesh options with a NaN, an infinity or a value the meshers cannot meet are refused at
   input (exit code 11) instead of hanging Triangle or TetGen, stopping MMG (exit 41) or
   remeshing with a silently coarsened, refined or never-triggered mesh: `mesh.smallest_size`
@@ -563,6 +615,21 @@ For a release, the full auto-generated list of merged pull requests is in its
   activation energy. It now adds P·V with P the pressure, positive in compression.
   Results of runs with a nonzero activation volume change; negating
   `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
+- A failed allocation stops a serial run with exit 52 and a message, as it
+  does an MPI run, instead of ending in an uncaught exception ([#167]).
+- In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
+  no longer crashes or turns non-finite at the first remesh ([#167]).
+- `opt=3` builds keep their NaN checks. With `-ffast-math`, g++ and clang drop
+  every `std::isnan` and `std::isfinite` test, so such a build accepted, for
+  example, `control.surface_diffusivity = nan`; the flags now add
+  `-fno-finite-math-only` ([#169]).
+- A checkpoint with a non-finite or negative surface speed stops the restart
+  with exit 22 ([#167]).
+- `control.surface_process_option` 1 and 102 stop at startup (exit 11) when
+  `control.surface_diffusivity` is negative or not finite, as are the 2D
+  ratios `surf_diff_ratio_terrig` and `surf_diff_ratio_marine`, or when the
+  diffusivity times the larger ratio overflows. Such a run finished with exit 0
+  and a growing or non-finite top ([#167]).
 - In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
   and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
   nested inside it in Nsight Systems. Ranges now close with the enclosing scope
@@ -701,14 +768,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   they never read ([#138]).
 - Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
   a few bytes at every step that finds no basin ([#138]).
-- `ic.temperature_option = 90` stops with a message naming the node when a node of
-  `ic.Nodes_filename` has no temperature, or more than one, in `ic.Temp_filename`
-  (within 1 mm). It used to read past its list or shift the temperatures of every
-  later node. A connectivity file whose node numbers are not in `[0, number of nodes)`,
-  such as a 1-based one, is rejected the same way instead of overrunning the heap.
-  So is a row of the temperature or node file that is short of a value, which
-  used to give its node 0 K or the coordinate 0. Blank lines are skipped, including
-  lines of only spaces or tabs and the `\r` of a blank line in a CRLF file ([#138]).
 - A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
   when the first marker is added; it used to write through a null array and
   crash at startup ([#138]).
@@ -1098,10 +1157,12 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
 [#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
+[#167]: https://github.com/GeoFLAC/DynEarthSol/pull/167
 [#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
 [#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
 [#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
 [#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
 [#172]: https://github.com/GeoFLAC/DynEarthSol/pull/172
 [#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174
+[#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181

@@ -330,8 +330,8 @@ python tests/functional/mpi/run_mpi.py \
 The 3D pair is optional. Results, logs, configurations and snapshots are retained
 in a fresh directory. The driver uses the defaults, anisotropy, core-complex,
 core-complex/MMG and subduction examples, capping duration and adjusting output.
-Additional cases cover hybrid MPI/OpenMP, hydraulic diffusion, pseudo-transient
-iterations, thermal-off, repeated remeshing, restart, isostasy, averaged
+Additional cases cover hybrid MPI/OpenMP, hydraulic diffusion, partly saturated
+flow, pseudo-transient iterations, thermal-off, repeated remeshing, restart, isostasy, averaged
 outputs, empty partitions and error termination. At least eight local MPI slots
 are needed for the default rank matrix.
 

@@ -923,8 +923,10 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     if (M > NG_MAX) M = NG_MAX;
     mg = M; mgy = M;
     const double dxg = Lg / (M - 1), dyg = Lyg / (M - 1);
-    const double qnan = std::numeric_limits<double>::quiet_NaN();
-    gh.assign((size_t)M * M, qnan);
+    // which grid points carry a value: a mask, not NaN marks, which -ffinite-math-only may not
+    // tell from numbers
+    gh.assign((size_t)M * M, 0.0);
+    std::vector<char> hit((size_t)M * M, 0);
     // Facets sharing an edge can both cover a grid point, since the barycentric test
     // carries a tolerance, so the value left there is whichever facet wrote it last:
     // an order-dependent result, and the reason this rasterization stays serial.
@@ -956,38 +958,33 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
                 const double l0 = 1.0 - l1 - l2;
                 if (l0 < -1e-6 || l1 < -1e-6 || l2 < -1e-6) continue;
                 gh[(size_t)gi * M + gj] = l0*pz[0] + l1*pz[1] + l2*pz[2];
+                hit[(size_t)gi * M + gj] = 1;
             }
         }
     }
     // Fill grid points the rasterization missed (hull-edge roundoff): nearest valid
     // value along each row, then along each column for fully-missed rows.
+    auto fill = [&](std::size_t k, bool &have, double &last) {
+        if (hit[k]) { last = gh[k]; have = true; }
+        else if (have) { gh[k] = last; hit[k] = 1; }
+    };
     for (int gi = 0; gi < M; ++gi) {
-        double last = qnan;
-        for (int gj = 0; gj < M; ++gj) {
-            double& v = gh[(size_t)gi * M + gj];
-            if (v == v) last = v; else if (last == last) v = last;
-        }
-        last = qnan;
-        for (int gj = M - 1; gj >= 0; --gj) {
-            double& v = gh[(size_t)gi * M + gj];
-            if (v == v) last = v; else if (last == last) v = last;
-        }
+        bool have = false;
+        double last = 0;
+        for (int gj = 0; gj < M; ++gj) fill((size_t)gi * M + gj, have, last);
+        have = false;
+        for (int gj = M - 1; gj >= 0; --gj) fill((size_t)gi * M + gj, have, last);
     }
     for (int gj = 0; gj < M; ++gj) {
-        double last = qnan;
-        for (int gi = 0; gi < M; ++gi) {
-            double& v = gh[(size_t)gi * M + gj];
-            if (v == v) last = v; else if (last == last) v = last;
-        }
-        last = qnan;
-        for (int gi = M - 1; gi >= 0; --gi) {
-            double& v = gh[(size_t)gi * M + gj];
-            if (v == v) last = v; else if (last == last) v = last;
-        }
+        bool have = false;
+        double last = 0;
+        for (int gi = 0; gi < M; ++gi) fill((size_t)gi * M + gj, have, last);
+        have = false;
+        for (int gi = M - 1; gi >= 0; --gi) fill((size_t)gi * M + gj, have, last);
     }
     double hmax = 0.0;
     for (std::size_t i = 0; i < gh.size(); ++i) {
-        if (gh[i] != gh[i]) { gh.clear(); return; }   // no surface data at all: stay off
+        if (!hit[i]) { gh.clear(); return; }   // no surface data at all: stay off
         hmax = std::max(hmax, std::abs(gh[i]));
     }
     on = true;
@@ -1749,7 +1746,12 @@ double compute_dt(const Param& param, Variables& var)
             }
             // Use the same CFL safety factor (1/5) as global_dt_min below.
             if (!param.control.is_quasi_static) {
-                const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e));
+                // Pores at residual saturation give the lowest density, and the
+                // saturated undrained modulus bounds a partly saturated one, so
+                // this speed bounds that of every saturation.
+                const double sat = var.mat->has_partial_saturation
+                    ? element_residual_saturation(*var.mat, (*var.elemmarkers)[e]) : 1;
+                const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e, sat));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));
             } else {
                 // rho_fict = K/(S*v)^2. Divide this length by S*v after
@@ -1917,9 +1919,12 @@ void compute_mass(const Param &param, const Variables &var,
                                std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
                     : pseudo_speed;
                 rho = var.mat->bulkm(e) / (speed * speed);
+            } else if (param.control.has_hydraulic_diffusion) {
+                // The density gravity loads: pores filled to the element saturation.
+                rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
+                                                      : hydraulic_bulk_density(*var.mat, e);
             } else {
-                rho = param.control.has_hydraulic_diffusion
-                    ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+                rho = var.mat->rho(e);
             }
 
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;

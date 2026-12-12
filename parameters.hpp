@@ -597,6 +597,15 @@ struct Mat {
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
     double_vec grain_compressibility = {0.0};  // Inverse solid grain bulk modulus, in 1/Pa.
+    // Pore saturation law: 0 saturated, 1 van Genuchten-Mualem,
+    // 2 Brooks-Corey-Burdine, 3 Gardner
+    int_vec pore_saturation_option;
+    double_vec pore_saturation_alpha;      // 1/Pa
+    double_vec pore_saturation_n;          // van Genuchten n or Brooks-Corey index
+    double_vec pore_saturation_residual;
+    // Fluid storage of partly saturated pores: 0 keeps the saturated
+    // phi0/K_f, 1 (experimental) weights it by the saturation S.
+    int pore_saturation_storage_option = 0;
 
     // rate-and-state friction parameters
     double_vec direct_a;
