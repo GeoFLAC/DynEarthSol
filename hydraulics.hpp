@@ -130,7 +130,8 @@ inline double hydraulic_mobility(const MatProps &mat, int e)
 #pragma acc routine seq
 inline double hydraulic_diffusivity(const Param &param, const MatProps &mat, int e)
 {
-    return hydraulic_element(mat, e) ? hydraulic_mobility(mat, e) / hydraulic_storage(param, mat, e) : 0;
+    return hydraulic_element(mat, e)
+        ? mat.permeability_shape_at(e).bound * hydraulic_mobility(mat, e) / hydraulic_storage(param, mat, e) : 0;
 }
 
 // Bulk density with the pores filled to saturation sat. Gravity and the

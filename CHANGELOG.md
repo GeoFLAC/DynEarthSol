@@ -17,6 +17,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
+  conductivity can be anisotropic with independent coefficients for each
+  material. TI inputs share a fixed symmetry axis within each material and
+  can specify a different axis for each material ([#186]).
 - A side's velocity boundary condition can be given as letters, one per
   component of the side's frame (outward normal, then two tangents): `v` holds
   the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
@@ -1169,3 +1173,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
+[#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
