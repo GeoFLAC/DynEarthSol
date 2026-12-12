@@ -259,13 +259,21 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
         if mode == 'conservative':
             cfg['mesh']['conservative_stress_remap'] = 'true'
         log = run_des(exe if mode == 'conservative' else reference, folder, mode, cfg, timeout=300).stdout
-        held = [int(c) for c in re.findall(r'Stress remap \(.*, (\d+) cells held at them\n', log)]
-        assert len(held) == (steps if mode == 'conservative' else 0), (mode, held)
-        rebuilt = [int(c) for c in re.findall(r'Stress remap cells: (\d+) rebuilt', log)]
-        rigid_rms = [float(c) for c in re.findall(r'removed rigid-mode RMS ([^,]+),', log)]
-        free_nodes = [int(c) for c in re.findall(r'patches with (\d+) free nodes', log)]
-        assert len(rebuilt) == len(rigid_rms) == len(free_nodes) == len(held), (mode, rebuilt)
+        remesh_logs = log.split('Remeshing finished.')[:-1]
+        assert len(remesh_logs) == (0 if mode == 'control' else steps), (mode, len(remesh_logs))
         assert 'not converged' not in log, mode
+        reports = []
+        for remesh_log in remesh_logs:
+            summary = re.findall(r'Stress remap \(.*removed rigid-mode RMS ([^,]+), .* (\d+) cells held at them',
+                                 remesh_log)
+            patch = re.findall(r'Stress remap cells: (\d+) rebuilt.*patches with (\d+) free nodes', remesh_log)
+            assert len(summary) == len(patch) <= (1 if mode == 'conservative' else 0), (mode, remesh_log)
+            if summary:
+                (rigid_rms, held), (rebuilt, free_nodes) = summary[0], patch[0]
+                assert int(rebuilt) > 0
+                reports.append((int(held), int(rebuilt), float(rigid_rms), int(free_nodes)))
+            else:
+                reports.append((0, 0, 0., 0))
         model = Dynearthsol(str(folder/mode))
         assert model.ndims == dim
         rows = scan_frames(model.modelname)
@@ -298,21 +306,24 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
             entry = {'step': step, 'time_s': before['time'], 'mesh_changed': changed,
                      'pre': pre, 'post': post, 'relative_stress_integral_error': rel_integral_error}
             if mode == 'conservative':
+                held, rebuilt, rigid_rms, free_nodes = reports[step-1]
+                if not rebuilt:
+                    assert set(cell_keys(*old[:2])) == set(cell_keys(*new[:2])), (step, case)
                 # The overlap mean keeps the stress integral. Where the remesh rebuilt every cell
                 # or none, so does the force match if every boundary component is prescribed;
                 # cells held at the yield limits change it. A patch of rebuilt cells among kept
                 # cells changes it by the first moment of the force target it matches.
-                entry['cells_at_yield'] = held[step-1]
-                entry['rebuilt_cells'] = rebuilt[step-1]
-                whole = rebuilt[step-1] in (0, len(new[1]))
-                if whole and held[step-1] == 0 and case not in ('free-surface', 'all-free'):
+                entry['cells_at_yield'] = held
+                entry['rebuilt_cells'] = rebuilt
+                whole = rebuilt in (0, len(new[1]))
+                if whole and held == 0 and case not in ('free-surface', 'all-free'):
                     assert rel_integral_error < 1e-9, (step, rel_integral_error)
                 if case in ('yield-affine', 'free-surface'):
                     excess = shear_excess(new[3], dim)
                     assert excess <= YIELD_TOLERANCE, (step, excess)
                     entry['yield_excess'] = excess
                 else:
-                    assert held[step-1] == 0, (case, step, held[step-1])
+                    assert held == 0, (case, step, held)
                 free = free_components(new[0], case)
                 matched = free.any(axis=1)
                 src, w, ambiguous = locate(old[0], old[1], new[0][matched])
@@ -351,10 +362,10 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
                     # moment of its nodal forces: the force target's part along the patch's rigid
                     # motions stays unmatched, and the remap reports it as an RMS over the
                     # patches' free nodes. The printed value carries six significant digits.
-                    reported = rigid_rms[step-1]*np.sqrt(free_nodes[step-1])
+                    reported = rigid_rms*np.sqrt(free_nodes)
                     assert force_error*np.sqrt(len(target)) <= (1 + 1e-5)*reported + tolerance*np.sqrt(len(target)), \
                         (step, force_error*np.sqrt(len(target)), reported)
-                    entry['reported_rigid_force_rms'] = rigid_rms[step-1]
+                    entry['reported_rigid_force_rms'] = rigid_rms
                 entry['nodes_outside_old_mesh'] = int(ambiguous.sum())
                 if case == 'accelerating' and step == 1:
                     expected = np.zeros_like(target)
@@ -366,8 +377,6 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
             if points is not None:
                 masks[mode, step] = mask
             series.append(entry)
-        calls = log.count('Remeshing finished.')
-        assert calls == (0 if mode == 'control' else steps), (mode, calls, steps)
         if mode != 'control':
             assert any(row['mesh_changed'] for row in series), mode
         output[mode] = series
@@ -532,16 +541,32 @@ def check_rigid_platen(exe, reference, folder, dim):
     return dict(target_force_rms=rms(target), target_force_error_rms=error)
 
 
+def check_startup_boundary(exe, folder):
+    cfg = read_config(ROOT/'tests/functional/pt_oblique_restart.cfg')
+    cfg['mesh'].update(conservative_stress_remap='true',
+                       poly_filename=str(ROOT/'tests/functional/pt_oblique_restart.poly'))
+    cfg['control'].update(has_PT='false', has_moving_mesh='false')
+    cfg['sim']['max_steps'] = '0'
+    process = run_des(exe, folder, 'oblique', cfg, check=False)
+    assert process.returncode == 11, process.stdout
+    assert 'requires fully prescribed velocities on angled boundaries' in process.stdout
+    return dict(exit_code=process.returncode)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
     parser.add_argument('reference', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, required=True, choices=(2, 3))
-    parser.add_argument('--case', choices=CASES, required=True)
+    parser.add_argument('--case', choices=(*CASES, 'startup-boundary'), required=True)
     parser.add_argument('--resolution', type=float, default=.25)
     parser.add_argument('--steps', type=int, default=9)
     args = parser.parse_args()
+    if args.case == 'startup-boundary':
+        assert args.ndims == 2
+        print(json.dumps(check_startup_boundary(args.exe, args.output.resolve())))
+        return
     standalone_checks = {'fully-prescribed': check_fully_prescribed,
                          'uniform-pressure': check_uniform_pressure,
                          'platen': check_rigid_platen}

@@ -5560,12 +5560,6 @@ std::vector<char> free_velocity_components(const Param &param, const Variables &
 
 std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var)
 {
-    for (int face = iboundn0; face <= iboundn3; ++face) {
-        const auto &type = param.bc.side[face].type;
-        if (!var.bnodes[face]->empty() &&
-            !std::all_of(std::begin(type), std::end(type), [](char component) { return component == 'v'; }))
-            die(EXIT_CONFIG_VALUE, "Conservative stress remapping requires fully prescribed velocities on angled boundaries.");
-    }
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
 
     auto acceleration = std::make_unique<array_t>(var.nnode, 0.);
@@ -5804,12 +5798,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::vector<char> correct(var.nelem);
     for (int e = 0; e < var.nelem; ++e) correct[e] = rebuilt[e];
-    if (std::none_of(correct.begin(), correct.end(), [](char c) { return c != 0; })) {
-        std::cout << "      Stress remap (0 Newton steps, 0 CG iterations): initial force mismatch RMS 0, "
-                     "final RMS 0, removed rigid-mode RMS 0, 0 cells beyond the yield limits, 0 cells held at them\n"
-                     "      Stress remap cells: 0 rebuilt, in 0 patches with 0 free nodes\n";
-        return;
-    }
+    if (std::none_of(correct.begin(), correct.end(), [](char c) { return c != 0; })) return;
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
 
     const int size = var.nnode * NDIMS;
@@ -6075,6 +6064,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     double regularize = 1e-3;
     constexpr int max_iterations = 2000;
     double_vec r(size, 0.), direction(size, 0.), applied(size, 0.);
+    int cg = 0;
     auto solve = [&](int p, const double_vec &rhs, double_vec &x, double tolerance) {
         const int_vec &cells = patches.cells[p];
         const int ncells = cells.size();
@@ -6101,14 +6091,12 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
             direction[i] = diagonal[i] * r[i];
         }
         double product = dot(p, r, direction), error = dot(p, r, r);
-        int iterations = 0;
-        for (; error > tolerance * tolerance; ++iterations) {
-            if (iterations == max_iterations)
-                die(EXIT_RUNTIME_NONCONVERGENCE, "Conservative stress remapping did not reach the force target.");
+        for (int iterations = 0; error > tolerance * tolerance; ++iterations) {
+            if (iterations == max_iterations) return false;
+            ++cg;
             apply(direction, applied);
             const double curvature = dot(p, direction, applied);
-            if (!(curvature > 0.) || !std::isfinite(curvature))
-                die(EXIT_RUNTIME_NONCONVERGENCE, "Invalid force projection in conservative stress remapping.");
+            if (!(curvature > 0.) || !std::isfinite(curvature)) return false;
             const double step = product / curvature;
             double next = 0.;
             error = 0.;
@@ -6122,10 +6110,9 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
             const double beta = next / product;
             for (int i : dofs[p]) direction[i] = diagonal[i] * r[i] + beta * direction[i];
             product = next;
-            if (!std::isfinite(error))
-                die(EXIT_RUNTIME_NONCONVERGENCE, "Invalid force residual in conservative stress remapping.");
+            if (!std::isfinite(error)) return false;
         }
-        return iterations;
+        return std::isfinite(error);
     };
 
     // Newton steps on patch p from lambda, whose objective and gradient f evaluate gave, until
@@ -6133,15 +6120,17 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     constexpr double relative_tolerance = 1e-10;
     constexpr int max_steps = 50;
     double_vec lambda(size, 0.), f(size, 0.), trial(size, 0.), delta(size, 0.), f_trial(size, 0.);
-    int cg = 0;
-    auto newton = [&](int p, double objective, double tolerance, int &moved, int &steps) {
+    auto newton = [&](int p, double objective, double tolerance, int &moved, int &steps, bool &cg_failed) {
         double norm = std::sqrt(dot(p, f, f));
         const double first = norm;
         for (int k = 0; norm > tolerance; ++k, ++steps) {
             if (k == max_steps) return false;
             // Inexact Newton: a loose solve while the yield limits still change the step.
             const double forcing = moved ? std::min(.1, std::sqrt(norm / first)) * norm : .5 * tolerance;
-            cg += solve(p, f, delta, std::max(forcing, .5 * tolerance));
+            if (!solve(p, f, delta, std::max(forcing, .5 * tolerance))) {
+                cg_failed = true;
+                return false;
+            }
             const double slope = dot(p, f, delta);
             // A step counts when the dual objective rises enough or, where rounding hides that
             // rise, when the force mismatch falls enough.
@@ -6193,7 +6182,8 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
             start[p] = std::sqrt(dot(p, f, f));
             tolerance[p] = relative_tolerance * std::max(std::sqrt(dot(p, r0, r0)), start[p]) + 1e-14 * loads[p];
             moved_first += moved;
-            reached[p] = newton(p, objective, tolerance[p], moved, steps);
+            bool cg_failed = false;
+            reached[p] = newton(p, objective, tolerance[p], moved, steps, cg_failed);
             finish[p] = std::sqrt(dot(p, f, f));
             start2 += start[p] * start[p];
             final2 += finish[p] * finish[p];
@@ -6212,7 +6202,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
 
     // A patch that still misses its force target keeps the smaller mismatch of the multiplier zero
     // and its last Newton step, and reports the mismatch.
-    int unresolved = 0, unresolved_cells = 0;
+    int unresolved = 0, unresolved_cells = 0, cg_fallbacks = 0;
     double unresolved2 = 0.;
     final2 = 0.;
     for (int p = 0; p < int(patches.nodes.size()); ++p) {
@@ -6224,10 +6214,12 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         int moved = 0, steps = 0;
         for (int i : dofs[p]) lambda[i] = 0.;
         regularize = 1e-3;
-        newton(p, evaluate(p, lambda, f, moved), tolerance[p], moved, steps);
+        bool cg_failed = false;
+        newton(p, evaluate(p, lambda, f, moved), tolerance[p], moved, steps, cg_failed);
         evaluate(p, lambda, f, moved);
         double norm = std::sqrt(dot(p, f, f));
-        if (norm > start[p]) {
+        if (cg_failed) ++cg_fallbacks;
+        if (cg_failed || norm > start[p]) {
             for (int i : dofs[p]) lambda[i] = 0.;
             evaluate(p, lambda, f, moved);
             norm = start[p];
@@ -6254,6 +6246,9 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
               << "      Stress remap cells: " << rebuilt_cells << " rebuilt";
     if (rings) std::cout << " and " << ring_cells << " kept within " << rings << " rings of them";
     std::cout << ", in " << patches.nodes.size() << " patches with " << free_nodes << " free nodes\n";
+    if (cg_fallbacks)
+        std::cout << "      Stress remap: CG did not solve " << cg_fallbacks
+                  << " patches. Retained the yield-limited overlap stress there.\n";
     if (unresolved)
         std::cout << "      Stress remap: " << unresolved << " patches (" << unresolved_cells
                   << " cells) did not match their force target within the yield limits; their mismatch RMS "
@@ -6278,6 +6273,18 @@ struct OldMesh {
 };
 
 } // anonymous namespace
+
+void validate_stress_remap_boundaries(const Param &param, const Variables &var)
+{
+    if (!param.mesh.conservative_stress_remap) return;
+    for (int face = iboundn0; face <= iboundn3; ++face) {
+        const auto &type = param.bc.side[face].type;
+        if (!var.bnodes[face]->empty() &&
+            !std::all_of(std::begin(type), std::end(type), [](char component) { return component == 'v'; }))
+            die(EXIT_CONFIG_VALUE, "Conservative stress remapping requires fully prescribed velocities on angled boundaries.");
+    }
+}
+
 
 
 // center_stress_to_ref for the averaged stress: the reference pressure it added to the stress.
@@ -6689,6 +6696,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     for (int i=0; i<nbdrytypes; ++i)
         var.bnodes[i]->clear();
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
 
     create_top_elems(var);
 
