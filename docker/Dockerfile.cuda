@@ -27,13 +27,20 @@ ARG SNAPSHOT
 # snapshot.ubuntu.com is HTTPS only, and the base image has no CA
 # certificates: without them apt ignores the snapshot and reports no error.
 # So ca-certificates comes from the live archive, before the snapshot.
+# The same silent fallback follows a dropped or misspelled setting, so the
+# build stops unless apt's lists come from the snapshot (apt names each
+# list file after its source).
 # amd64 only: the snapshot server has no ports archive (arm64 and others),
 # so a local build on arm64 takes the live archive's versions.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
  && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
-      echo "APT::Snapshot \"$SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot; \
+      echo "APT::Snapshot \"$SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot \
+      && apt-get update \
+      && { ls /var/lib/apt/lists | grep -q '^snapshot\.ubuntu\.com_' \
+           || { echo "apt does not read snapshot.ubuntu.com:" \
+                     "check APT::Snapshot and ca-certificates" >&2; exit 1; }; }; \
     fi \
  && rm -rf /var/lib/apt/lists/*
 
