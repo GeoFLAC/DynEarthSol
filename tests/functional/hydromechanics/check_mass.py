@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""Finite-density water, sensible heat and remap qualification.
+
+The physical inventory M and numerical fixed-stress buffer R are distinct:
+the split closes M+R, while sensible heat is (Cs+cf*M)*T. References use a
+constant-compressibility EOS and Eulerian Biot porosity, with explicit
+reservoir mass/enthalpy reactions and geometric loss/import at remeshing.
+
+    check_mass.py EXECUTABLE OUTPUT [--cases mass heat remap lag shear transport hydrostatic
+                                      unsaturated unsaturated-flux unsaturated-remap]
+"""
+import argparse
+import copy
+from functools import partial
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+import numpy as np
+from scipy.optimize import brentq, root
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(ROOT),str(ROOT/'benchmarks/poromechanics'),str(ROOT/'tests/functional')]
+import check_plastic_content as cell_tests
+import check_fluid_remap as remap_tests
+from mass_reference import Cell, Transport
+from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
+from unsaturated_reference import SaturationLaw
+
+
+from des_case import expect_exit, reset_boundaries, run_des, run_model, write_json
+from des_test_utils import compare_continuation, lumped_volumes, simplex_volumes
+
+def write_summary(output, result):
+    write_json(output/'summary.json', result)
+    return result
+
+
+def configuration():
+    cfg = cell_tests.configuration('pt',0,elastic=True)
+    cfg['sim'].update(max_time_in_yr='1e9',has_marker_output='false')
+    cfg['mesh'].update(xlength='1',ylength='1',zlength='1',resolution='1',smallest_size='1',largest_size='1')
+    cfg['control'].update(hydraulic_content_model='1',has_thermal_diffusion='false',
+                          has_darcy_heat_advection='false',is_using_mixed_stress='false',inertial_scaling='1e5')
+    cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
+    reset_boundaries(cfg['bc'], tbc='0')
+    cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0',
+                     weakzone_option='0',has_body_force_adjustment='false')
+    cfg['ic']['porosity_by_mattype'] = '[0.25]'
+    cfg['mat'].update(porosity_model='1',biot_coeff='[.98]',rho0='[2650]',
+                      bulk_modulus='[2e7]',shear_modulus='[1e7]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
+                      alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',
+                      therm_cond='[0]',hydraulic_perm='[0]')
+    return cfg
+
+
+def hydrostatic_checks(exe, out, timeout=600):
+    out.mkdir()
+    cfg = configuration()
+    rho0, bulk, gravity, alpha, t0, temperature = 1000., 2e5, 10., .0002, 273., 303.
+    cfg['sim'].update(max_steps='3', output_step_interval='1')
+    cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
+    cfg['control'].update(gravity=str(gravity), fixed_dt='.0001')
+    cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='0', temperature_background=str(temperature))
+    cfg['mat'].update(fluid_bulk_modulus=repr([bulk]), fluid_rho0=repr([rho0]),
+                      fluid_alpha=repr([alpha]), hydraulic_perm='[1e-8]')
+    model = run_model(exe, out, cfg, 'column', timeout=timeout)
+    z = model.read_field(0, 'coordinate')[:, -1]
+    weight = rho0*gravity*np.exp(-alpha*(temperature-t0))
+    exact = -bulk*np.log1p(weight*z/bulk)
+    pressure = model.read_field(0, 'pore pressure')
+    np.testing.assert_allclose(pressure, exact, rtol=2e-13, atol=1e-11)
+    assert len(model.frames) == 4
+    drift = max(float(np.max(np.abs(model.read_field(frame, 'pore pressure')-pressure)))
+                for frame in model.frames[1:])
+    assert drift < .002*float(exact.max()), drift
+    return write_summary(out, dict(initial_error_Pa=float(np.max(np.abs(pressure-exact))),
+                                   maximum_step_drift_Pa=drift, analytical_base_Pa=float(exact.max())))
+
+
+def lag_checks(exe, out, timeout=600):
+    out.mkdir(parents=True,exist_ok=False)
+    reference = Cell()
+    reports = []
+    for steps in (1000,2000,4000):
+        folder = out/str(steps);folder.mkdir()
+        cfg = configuration()
+        cfg['sim'].update(max_steps=str(steps),output_step_interval=str(steps//10))
+        cfg['control']['fixed_dt'] = repr(.1/steps)
+        cfg['bc']['vbc_val_z1'] = '-.01'
+        model = run_model(exe,folder,cfg,'column',timeout=timeout)
+        history = []
+        for frame,time in zip(model.frames,model.time):
+            mass = float(model.read_field(frame,'fluid mass').sum())
+            buffer = float(model.read_field(frame,'hydraulic split buffer').sum())
+            pressure = float(model.read_field(frame,'pore pressure').mean())
+            exact = reference.sealed_pressure(273.,-.01*time)
+            assert abs(mass+buffer-reference.initial_mass)<2e-9
+            history.append([time,pressure,exact,mass,buffer,reference.initial_mass])
+        time,pressure,exact,mass,buffer,total = history[-1]
+        error = abs(pressure/exact-1)
+        reports.append(dict(steps=steps,dt=.1/steps,pressure_error=error,
+                            physical_mass_defect_kg=mass-total,numerical_buffer_kg=buffer))
+        np.savetxt(folder/'history.csv',history,delimiter=',',comments='',
+                   header='time_s,p_Pa,exact_p_Pa,M_kg,R_kg,initial_M_kg')
+    errors = [row['pressure_error'] for row in reports]
+    assert all(1.8<errors[i]/errors[i+1]<2.2 for i in range(len(errors)-1)),errors
+    assert errors[-1]<.005,errors
+    return write_summary(out,dict(passed=True,cases=reports,
+        scope='First-order fixed-stress splitting error; exact budget is M+R, not physical M alone'))
+
+
+def unsaturated_checks(exe, out, timeout=600):
+    """Compress a sealed cell through air entry with an independent mass root."""
+    out.mkdir()
+    cell = Cell()
+    alpha, sr, initial_permeability = 2e-4, .1, 1e-15
+    cases = []
+    for option, law, initial, pt in (
+        (1, 'van_genuchten', -200., True),
+        (2, 'brooks_corey', -5005., False),
+        (3, 'gardner', -5., True),
+    ):
+        retention = SaturationLaw(law, alpha, 2., sr)
+        folder = out/law
+        folder.mkdir()
+        cfg = configuration()
+        cfg['sim'].update(max_steps='12', output_step_interval='1', has_marker_output='true')
+        cfg['control'].update(has_PT=str(pt).lower(), is_quasi_static='true', fixed_dt='.01')
+        cfg['bc']['vbc_val_z1'] = '-.01'
+        reset_boundaries(cfg['bc'], hbc='0')
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(initial))
+        cfg['mat'].update(pore_saturation_option=repr([option]), pore_saturation_n='[2]',
+                          pore_saturation_alpha=repr([alpha]), pore_saturation_residual=repr([sr]),
+                          permeability_model='1', hydraulic_perm=repr([initial_permeability]))
+        model = run_model(exe, folder, cfg, 'column', timeout=timeout)
+        bulk = 2e7 + (1e7/3 if model.ndims == 2 else 0)
+        initial_stress = model.read_field(0,'stress')[:,model.ndims-1]
+        def pore_state(p, strain):
+            phi = cell.alpha-(cell.alpha-cell.phi0)*np.exp(-strain-(p-initial)/cell.grain_bulk)
+            saturation = retention.sat(p)
+            return phi, saturation, np.exp(strain)*cell.density(p,273.)*phi*saturation
+
+        initial_mass = pore_state(initial,0.)[2]
+        previous_pressure, previous_strain = initial, 0.
+        max_pressure_error = max_mass_error = 0.
+        history = []
+        for frame,time in zip(model.frames,model.time):
+            strain = -.01*time
+            lag = (np.exp(previous_strain)*cell.density(previous_pressure,273.)*cell.alpha**2/bulk
+                   if pt else 0.)
+            reference = brentq(lambda p: pore_state(p,strain)[2]+lag*(p-previous_pressure)-initial_mass,
+                               initial-1e4, initial+1e6, xtol=1e-10)
+            phi, saturation, mass = pore_state(reference,strain)
+            pressure = model.read_field(frame,'pore pressure')
+            stored = model.read_field(frame,'fluid mass').sum()
+            buffer = model.read_field(frame,'hydraulic split buffer').sum()
+            max_pressure_error = max(max_pressure_error,float(np.max(abs(pressure-reference))))
+            max_mass_error = max(max_mass_error,abs((stored+buffer)/initial_mass-1))
+            np.testing.assert_allclose(model.read_field(frame,'porosity'),phi,rtol=0,atol=3e-13)
+            np.testing.assert_allclose(model.read_field(frame,'pore saturation'),saturation,rtol=0,atol=3e-12)
+            porosity_ratio = phi/cell.phi0
+            permeability = initial_permeability*porosity_ratio**3*((1-cell.phi0)/(1-phi))**2
+            np.testing.assert_allclose(model.read_field(frame,'permeability'),permeability,rtol=3e-11)
+            np.testing.assert_allclose(stored,mass,rtol=3e-12)
+            if not pt:
+                bishop_change = retention.se(reference)*reference-retention.se(initial)*initial
+                stress = initial_stress + (2e7+4e7/3)*strain - cell.alpha*bishop_change
+                np.testing.assert_allclose(model.read_field(frame,'stress')[:,model.ndims-1],
+                                           stress,rtol=0,atol=1e-5)
+            history.append((time,float(pressure.mean()),reference,
+                            float(model.read_field(frame,'pore saturation').mean()),saturation))
+            previous_pressure, previous_strain = reference, strain
+        assert initial < retention.p_sat < previous_pressure and len(model.frames) == 13
+        assert max_pressure_error < 1e-5 and max_mass_error < 3e-12,(max_pressure_error,max_mass_error)
+        cfg['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
+                          restarting_from_frame='6')
+        resumed = run_model(exe, folder, cfg, 'resumed', timeout=timeout)
+        count = compare_continuation(folder,model.modelname,resumed)
+        np.savetxt(folder/'history.csv',history,delimiter=',',comments='',
+                   header='time_s,pressure_Pa,reference_pressure_Pa,saturation,reference_saturation')
+        cases.append(dict(law=law,initial_pressure_Pa=initial,final_pressure_Pa=previous_pressure,
+                          max_pressure_error_Pa=max_pressure_error,relative_mass_error=max_mass_error,
+                          exact_restart_payloads=count))
+        print('PASS',law,max_pressure_error,max_mass_error,flush=True)
+    return write_summary(out,dict(passed=True,cases=cases))
+
+
+def unsaturated_flux_check(exe, out, timeout=600):
+    """Compare one isothermal flow step with independently assembled Darcy mass fluxes."""
+    out.mkdir()
+    cfg = configuration()
+    dt, permeability = 1e-4, 1e-10
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5')
+    cfg['control'].update(has_PT='false', is_quasi_static='true', fixed_dt=repr(dt))
+    reset_boundaries(cfg['bc'], hbc='0')
+    cfg['bc'].update(hbc_x0='2', hbc_val_x0='-6000', hbc_x1='2', hbc_val_x1='-1000')
+    cfg['ic']['pore_pressure_option'] = '1'
+    cfg['mat'].update(hydraulic_perm=repr([permeability]), fluid_visc='[.001]',
+                      pore_saturation_option='[1]', pore_saturation_alpha='[2e-4]',
+                      pore_saturation_n='[2]', pore_saturation_residual='[.1]')
+    model = run_model(exe,out,cfg,'column',timeout=timeout)
+    reference = Transport(model,permeability)
+    retention = SaturationLaw('van_genuchten',2e-4,2.,.1)
+    _, flux = reference.darcy_fluxes(reference.p0,reference.t0,retention)
+    rate = reference.scatter(-flux.sum(axis=2))
+    initial = model.read_field(0,'fluid mass')
+    actual = model.read_field(1,'fluid mass')
+    free = ~reference.fixed
+    assert np.max(abs(rate[free]))*dt > 1e-6
+    np.testing.assert_allclose(actual[free],(initial+dt*rate)[free],atol=2e-10,rtol=0)
+    reaction = np.sum((actual-initial-dt*rate)[reference.fixed])
+    np.testing.assert_allclose(actual.sum()-initial.sum(),reaction,atol=2e-10,rtol=0)
+    return write_summary(out,dict(passed=True,maximum_nodal_mass_error_kg=
+                                  float(np.max(abs(actual[free]-(initial+dt*rate)[free])))))
+
+
+def shear_checks(exe, out, timeout=600):
+    import plastic_heat as plastic
+    out.mkdir(parents=True,exist_ok=False)
+    seed = out/'seed';seed.mkdir()
+    initial = configuration();initial['sim']['max_steps']='0'
+    dimensions = run_model(exe,seed,initial,'column',timeout=timeout).ndims
+    cfg = plastic.configuration(dimensions,'pt1',.0025,40)
+    # The grain modulus follows from biot_coeff and the drained bulk modulus.
+    cfg['mat'].pop('bulk_modulus_s',None)
+    cfg['control'].update(has_hydraulic_diffusion='true',hydraulic_content_model='1',
+                          has_thermal_diffusion='true',has_darcy_heat_advection='true',
+                          has_thermal_pressurization='true',has_poroelastic_pressure_feedback='true')
+    cfg['ic']['porosity_by_mattype'] = '[.25]'
+    cfg['mat'].update(porosity_model='1',hydraulic_perm='[0]',
+                      fluid_rho0='[1000]',fluid_heat_capacity='[4180]')
+    model = plastic.run(exe,out,cfg,timeout=timeout)
+    def inspect(model, initial_energy=None):
+        records = []
+        for frame,time in zip(model.frames,model.time):
+            mass = model.read_field(frame,'fluid mass')
+            temperature = model.read_field(frame,'temperature')
+            energy = float(np.sum((model.read_field(frame,'solid heat capacity')+4180*mass)*temperature))
+            if initial_energy is None:initial_energy=energy
+            expected = float(plastic.work(time))
+            assert abs(energy-initial_energy-expected)<3e-5
+            assert np.max(abs(model.read_field(frame,'pore pressure')))<1e-4
+            assert np.max(abs(model.read_field(frame,'pending shear heat')))==0
+            records.append([time,energy-initial_energy,expected])
+        return records,initial_energy
+    history,initial_energy = inspect(model)
+    restart = copy.deepcopy(cfg)
+    restart['sim'].update(is_restarting='true',restarting_from_modelname=model.modelname,
+                          restarting_from_frame='20',max_steps='40')
+    resumed = plastic.run(exe,out,restart,'resumed',timeout=timeout)
+    exact = compare_continuation(out,model.modelname,resumed)
+    restart['control']['fixed_dt'] = '.005'
+    restart['sim']['max_steps'] = '30'
+    changed = plastic.run(exe,out,restart,'changed',timeout=timeout)
+    inspect(changed,initial_energy)
+    np.savetxt(out/'history.csv',history,delimiter=',',comments='',header='time_s,stored_heat_J,plastic_work_J')
+    return write_summary(out,dict(passed=True,exact_restart_payloads=exact,changed_dt_pass=True))
+
+
+def transport_checks(exe, out, timeout=600):
+    out.mkdir(parents=True,exist_ok=False)
+    seed = out/'seed';seed.mkdir()
+    cfg = configuration();cfg['sim']['max_steps']='0'
+    dim = int(run_model(exe,seed,cfg,'column',timeout=timeout).ndims)
+    permeability = 1e-10
+    def setup(dt, hot, balanced=0.):
+        cfg = configuration()
+        cfg['sim'].update(max_steps='1',output_step_interval='1')
+        cfg['mesh'].update(resolution='.5',smallest_size='.5',largest_size='.5')
+        cfg['control'].update(fixed_dt=repr(dt),has_thermal_diffusion='true',
+                              has_darcy_heat_advection='true',has_thermal_pressurization='true')
+        cfg['bc'].update(hbc_x0='2',hbc_val_x0='20000',hbc_x1='2',hbc_val_x1='80000')
+        cfg['ic'].update(pore_pressure_option='2',pore_pressure_value='50000',temperature_background='298',
+                         temperature_anomaly_amplitude='10',temperature_anomaly_xcenter='.5',temperature_anomaly_ycenter='.5',
+                         temperature_anomaly_zcenter='-.5',temperature_anomaly_xwidth='1',temperature_anomaly_ywidth='1',
+                         temperature_anomaly_zwidth='1')
+        cfg['mat'].update(hydraulic_perm=repr([permeability]),therm_cond='[2]')
+        points = [[.25]*(dim-1)+[-.25],[.75]*(dim-1)+[-.75]]
+        rates, starts, stops = [.001,-.0005],[.13*dt,0.],[.47*dt,dt]
+        if balanced:
+            points += [[.5]*(dim-1)+[-.5]]*2
+            rates += [balanced,-balanced];starts += [0.,0.];stops += [dt,dt]
+        source = dict(num_points=str(len(points)),
+            point_x=json.dumps([p[0] for p in points]),point_z=json.dumps([p[-1] for p in points]),
+            point_rate=json.dumps(rates),point_start_time_in_yr=json.dumps((np.array(starts)/YEAR2SEC).tolist()),
+            point_end_time_in_yr=json.dumps((np.array(stops)/YEAR2SEC).tolist()))
+        if dim==3:source['point_y']=json.dumps([p[1] for p in points])
+        if hot:source['point_temperature']='[333]'
+        cfg['fluid_source']=source
+        return cfg
+    folder = out/'flux';folder.mkdir()
+    model = run_model(exe,folder,setup(1e-5,True),'column',timeout=timeout)
+    reference = Transport(model, permeability)
+    frame = model.frames[-1]
+    p,t = (model.read_field(frame,k) for k in ('pore pressure','temperature'))
+    mass,mp,mt,moving = reference.state(p,t,1.)
+    rm,re = reference.rates(reference.p0,reference.t0,0.,reference.duration,True)
+    m0 = model.read_field(0,'fluid mass')
+    e0 = (reference.cs+4180*m0)*reference.t0
+    predicted_mass = m0+reference.duration*rm
+    predicted_heat = e0+reference.duration*re
+    reservoir = np.where(reference.fixed,mass-predicted_mass,0.)
+    mass_error = float(np.max(np.abs((mass+reference.lag*(p-reference.p0)-predicted_mass)[~reference.fixed])))
+    energy_error = float(np.max(abs((reference.cs+4180*mass)*t-predicted_heat-4180*t*reservoir)))
+    np.testing.assert_allclose(mass,model.read_field(frame,'fluid mass'),rtol=2e-13,atol=2e-11)
+    assert mass_error<2e-10,mass_error
+    assert energy_error<3e-5,energy_error
+    errors = []
+    # Co-located equal inflow/outflow at the local temperature leaves both
+    # physical right-hand sides unchanged, while tightening the CFL bound.
+    for label,balanced in (('subcycle',0.),('refined',200.)):
+        folder = out/label;folder.mkdir()
+        model = run_model(exe,folder,setup(1.,False,balanced),'column',timeout=timeout)
+        reference = Transport(model, permeability)
+        expected_p,expected_t = reference.solve()
+        actual_p,actual_t = (model.read_field(model.frames[-1],k) for k in ('pore pressure','temperature'))
+        error = max(float(np.max(abs(actual_p-expected_p)))/60000.,float(np.max(abs(actual_t-expected_t)))/50.)
+        errors.append(error)
+        np.savetxt(folder/'profile.csv',np.column_stack((reference.x,actual_p,expected_p,actual_t,expected_t)),
+                   delimiter=',',comments='',header=','.join((['x','z'] if dim==2 else ['x','y','z'])+
+                                                           ['p_Pa','reference_p_Pa','T_K','reference_T_K']))
+        assert np.all(np.isfinite(actual_p)) and np.all(actual_t>0)
+    assert errors[0]<.01 and errors[1]<.5*errors[0],errors
+    return write_summary(out,dict(passed=True,flux_mass_error_kg=mass_error,flux_energy_error_J=energy_error,
+        time_errors=errors,scope='Accepted-path spatial transport and explicit CFL refinement; independent Radau reference'))
+
+def mass_checks(exe, out, timeout=600):
+    out.mkdir(parents=True,exist_ok=False)
+    c = cell_tests
+    ref=Cell(reference_temperature=273.)
+    def config(method,drained):
+        cfg=c.configuration(method,0,elastic=True)
+        cfg['sim'].update(max_steps='100',has_marker_output='true')
+        cfg['mesh'].update(resolution='1',smallest_size='1',largest_size='1')
+        cfg['control'].update(hydraulic_content_model='1',fixed_dt='.01',is_using_mixed_stress='false',use_global_velocity_scaling=str(method=='gvs'))
+        cfg['bc'].update(vbc_val_z1='-.01',surface_temperature='273',mantle_temperature='273')
+        if drained:
+            reset_boundaries(cfg['bc'], hbc='2')
+        cfg['mat'].update(porosity_model='1',biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]')
+        cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0')
+        return cfg
+    reports=[]
+    for method,drained,scaling in [('pt',False,1e5),('pt',True,1e5),('explicit',False,1e4),('gvs',False,1e6)]:
+        folder=out/(method+('-drained' if drained else '-sealed'));folder.mkdir();cfg=config(method,drained);cfg['control']['inertial_scaling']=repr(scaling)
+        m=run_model(exe,folder,cfg,'column',timeout=timeout);dim=int(m.ndims);bulk=2e7+(1e7/3 if dim==2 else 0)
+        pprev=0.;epsprev=0.;boundary=0.;worst=0.;budget=0.;history=[]
+        for f,t in zip(m.frames,m.time):
+            pressure=m.read_field(f,'pore pressure');mass=m.read_field(f,'fluid mass').sum();buf=m.read_field(f,'hydraulic split buffer').sum();balance=m.read_field(f,'fluid mass balance');boundary+=balance[3];eps=-.01*t
+            budget=max(budget,abs(mass+buf-ref.initial_mass-boundary))
+            if drained:
+                expected=ref.mass(0,273,eps);worst=max(worst,abs(mass-expected));assert np.max(abs(pressure))==0
+            elif f:
+                lag=ref.density(pprev,273)*math.exp(epsprev)*.98**2/bulk if method=='pt' else 0.
+                expected=brentq(lambda x:ref.mass(x,273,eps)+lag*(x-pprev)-ref.initial_mass,-1e7,1e7,xtol=1e-7)
+                worst=max(worst,float(abs(pressure-expected).max()));pprev=expected;epsprev=eps
+            np.testing.assert_allclose(mass,ref.mass(float(pressure.mean()),273,eps),rtol=2e-13,atol=2e-11)
+            history.append([t,float(pressure.mean()),mass,buf,boundary])
+        assert budget<2e-9,budget
+        assert worst<(1e-8 if drained else 1e-4),worst
+        resume=copy.deepcopy(cfg);resume['sim'].update(is_restarting='true',restarting_from_modelname=m.modelname,restarting_from_frame='50',max_steps='100')
+        resumed=run_model(exe,folder,resume,'resumed',timeout=timeout);count=compare_continuation(folder,m.modelname,resumed)
+        resume['control']['fixed_dt']='.025';resume['sim']['max_steps']='70';changed=run_model(exe,folder,resume,'changed',timeout=timeout)
+        # A changed dt must retain the old extensive buffer without rescaling it.
+        changed_boundary=sum(m.read_field(f,'fluid mass balance')[3] for f in m.frames if f<=50)
+        for f in changed.frames[1:]:
+            changed_boundary+=changed.read_field(f,'fluid mass balance')[3]
+            actual=changed.read_field(f,'fluid mass').sum()+changed.read_field(f,'hydraulic split buffer').sum()
+            assert abs(actual-ref.initial_mass-changed_boundary)<2e-9
+        np.savetxt(folder/'history.csv',history,delimiter=',',comments='',header='time_s,mean_pressure_Pa,fluid_mass_kg,split_buffer_kg,boundary_in_kg')
+        reports.append(dict(method=method,drained=drained,ndims=dim,scaling=scaling,budget_error_kg=float(budget),reference_error=float(worst),exact_restart_payloads=count,changed_dt_mass_pass=True))
+        print('PASS',folder.name,flush=True)
+
+    well_checks = []
+    dt, density = .01, 1000.
+    for name, rate in (('well-injection', 1e-5), ('well-extraction', -1e-5)):
+        folder = out/name
+        folder.mkdir()
+        cfg = configuration()
+        cfg['sim'].update(max_steps='1', output_step_interval='1')
+        cfg['control']['fixed_dt'] = repr(dt)
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
+        cfg['mat']['fluid_rho0'] = repr([density])
+        cfg['fluid_source'] = dict(num_wells='1', well_x='[.5]', well_y='[.5]',
+                                   well_screen_bottom='[-1]', well_screen_top='[0]',
+                                   well_rate=repr([rate]))
+        model = run_model(exe, folder, cfg, 'column', timeout=timeout)
+        initial, final = model.frames
+        mass_change = float(model.read_field(final, 'fluid mass').sum() -
+                            model.read_field(initial, 'fluid mass').sum())
+        split_change = float(model.read_field(final, 'hydraulic split buffer').sum() -
+                             model.read_field(initial, 'hydraulic split buffer').sum())
+        extracted = float(model.read_field(final, 'fluid mass balance')[2])
+        supplied = density*rate*dt
+        np.testing.assert_allclose(extracted, -supplied, rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(mass_change+split_change, supplied, rtol=0, atol=1e-9)
+        well_checks.append(dict(well_rate=rate, supplied_mass=supplied, extracted_mass=extracted,
+                                augmented_mass_change=mass_change+split_change))
+        print('PASS', name, flush=True)
+    # A step change on z1 and a separate ramp on x0 give distinct integrated
+    # fluxes in the two physical steps. The stiff fluid keeps density at rho0.
+    folder = out/'face-periods'
+    folder.mkdir()
+    cfg = configuration()
+    cfg['sim'].update(max_steps='2', output_step_interval='1')
+    cfg['control'].update(fixed_dt=repr(dt), has_PT='false')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
+    cfg['mat'].update(fluid_rho0=repr([density]), fluid_bulk_modulus='[1e20]')
+    shut_in = .5*dt
+    cfg['bc'].update(hbc_x0='3', hbc_val_x0='1e-5', num_hbc_period_x0='2',
+                     hbc_period_x0_time_in_yr=f'[0, {2*dt/YEAR2SEC}]', hbc_period_x0_ratio='[0,1]',
+                     hbc_z1='3', hbc_val_z1='-2e-5', num_hbc_period_z1='3',
+                     hbc_period_z1_time_in_yr=f'[0, {shut_in/YEAR2SEC}, {shut_in/YEAR2SEC}]',
+                     hbc_period_z1_ratio='[1,1,0]')
+    model = run_model(exe, folder, cfg, 'column', timeout=timeout)
+    expected = density*np.array([2e-5*shut_in - 1e-5*dt/4, -1e-5*3*dt/4])
+    supplied = np.array([model.read_field(f,'fluid mass balance')[3] for f in model.frames[1:]])
+    mass = [model.read_field(f,'fluid mass').sum() + model.read_field(f,'hydraulic split buffer').sum()
+            for f in model.frames]
+    np.testing.assert_allclose(supplied, expected, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(np.diff(mass), expected, rtol=0, atol=1e-9)
+    print('PASS face-periods', flush=True)
+    return write_summary(out,dict(passed=True,cases=reports,wells=well_checks,
+                                  face_period_mass_kg=supplied.tolist()))
+
+
+def heat_checks(exe, out, timeout=600):
+    out.mkdir(parents=True,exist_ok=False)
+    c = cell_tests
+    ref=Cell();duration=5.;power=3e7;inlet=323.;volume_rate=.01
+    cfg=c.configuration('pt',0,elastic=True)
+    cfg['sim'].update(max_steps='0',has_marker_output='true',max_time_in_yr='1e9')
+    cfg['mesh'].update(resolution='1',smallest_size='1',largest_size='1')
+    cfg['control'].update(hydraulic_content_model='1',fixed_dt='.05',is_using_mixed_stress='false',
+        has_thermal_diffusion='true',has_darcy_heat_advection='true',has_thermal_pressurization='true')
+    cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
+    reset_boundaries(cfg['bc'], tbc='0')
+    cfg['mat'].update(porosity_model='1',biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
+        rho0='[2650]',alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',therm_cond='[0]')
+    cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0')
+    seed=out/'mesh';seed.mkdir();m=run_model(exe,seed,cfg,'column',timeout=timeout)
+    x,conn=(m.read_field(0,key) for key in ('coordinate','connectivity'));dim=int(m.ndims)
+    vol=simplex_volumes(x,conn);weights=lumped_volumes(x,conn,vol)
+    assert abs(vol.sum()-1)<1e-12
+    num_sources=str(len(x))
+    source_x,source_z=(json.dumps(x[:,axis].tolist()) for axis in (0,-1))
+    source_y=json.dumps(x[:,1].tolist()) if dim==3 else None
+    fluid_rates=json.dumps((volume_rate*weights).tolist())
+    heat_rates=json.dumps((power*weights).tolist())
+    reports=[]
+    for kind in ('drained','sealed','mixing','expanding-mixing'):
+        errors=[]
+        for steps in (100,200):
+            path=out/(kind+'-'+str(steps));path.mkdir();case=copy.deepcopy(cfg)
+            case['sim']['max_steps']=str(steps);case['control']['fixed_dt']=repr(duration/steps)
+            if kind!='sealed':
+                reset_boundaries(case['bc'], hbc='2')
+            if 'mixing' in kind:
+                case['fluid_source']=dict(num_points=num_sources,point_x=source_x,point_z=source_z,
+                    point_rate=fluid_rates,point_temperature=f'[{inlet}]')
+                if dim==3:case['fluid_source']['point_y']=source_y
+                expansion=0 if kind=='mixing' else .0002
+                case['mat']['fluid_alpha']=repr([expansion])
+                cell=Cell(fluid_expansion=expansion)
+            else:
+                case['heat_source']=dict(num_points=num_sources,point_x=source_x,
+                                         point_z=source_z,point_rate=heat_rates)
+                if dim==3:case['heat_source']['point_y']=source_y
+                cell=ref
+            model=run_model(exe,path,case,'column',timeout=timeout)
+            supplied=well=carried=reaction=boundary=0.;worst=0.;pold=0.;told=273.
+            history=[]
+            for f,t in zip(model.frames,model.time):
+                pn=model.read_field(f,'pore pressure');tn=model.read_field(f,'temperature')
+                mass=float(model.read_field(f,'fluid mass').sum());buffer=float(model.read_field(f,'hydraulic split buffer').sum())
+                cs=float(model.read_field(f,'solid heat capacity').sum())
+                ledger=model.read_field(f,'sensible energy balance');water=model.read_field(f,'fluid mass balance')
+                supplied+=ledger[1];well+=ledger[2];carried+=ledger[3];reaction+=ledger[4];boundary+=water[3]
+                energy=float(np.sum((model.read_field(f,'solid heat capacity')+cell.fluid_heat*model.read_field(f,'fluid mass'))*tn))
+                assert abs(energy-cell.energy(0.,273.)-supplied-well-carried-reaction)<2e-5
+                np.testing.assert_allclose(mass,cell.mass(float(pn.mean()),float(tn.mean())),rtol=2e-12)
+                np.testing.assert_allclose(tn,tn.mean(),rtol=0,atol=2e-8)
+                if kind=='sealed' and f:
+                    dt=duration/steps;bulk=2e7+(1e7/3 if dim==2 else 0)
+                    lag=cell.density(pold,told)*.98**2/bulk
+                    target=cell.energy(0.,273.)+power*t
+                    solved=root(lambda v:[(cell.mass(v[0],v[1])+lag*(v[0]-pold)-cell.initial_mass)/cell.initial_mass,
+                        (cell.energy(v[0],v[1])-target)/target],[pold,told])
+                    assert solved.success,solved.message
+                    pold,told=solved.x
+                    worst=max(worst,abs(float(pn.mean())-pold)/1e5,abs(float(tn.mean())-told))
+                if kind=='drained':
+                    expected=brentq(lambda v:cell.drained_heat(v)-power*t,273.,400.,xtol=1e-10)
+                    worst=max(worst,abs(float(tn.mean())-expected))
+                if 'mixing' in kind:
+                    expected=inlet-(inlet-273)*math.exp(-cell.fluid_heat*cell.rho0*volume_rate*t/(cell.solid_capacity+cell.fluid_heat*cell.initial_mass)) if kind=='mixing' else (273. if t==0 else brentq(lambda v:cell.injection_time(v,inlet,volume_rate)-t,273.,inlet-1e-8))
+                    worst=max(worst,abs(float(tn.mean())-expected))
+                history.append([t,float(pn.mean()),float(tn.mean()),mass,buffer,supplied,well,carried,reaction,energy])
+            if kind=='sealed':assert worst<1e-5,worst
+            else:assert worst<.1,worst
+            resume=copy.deepcopy(case);resume['sim'].update(is_restarting='true',restarting_from_modelname=model.modelname,restarting_from_frame=str(steps//2))
+            resumed=run_model(exe,path,resume,'resumed',timeout=timeout)
+            count=compare_continuation(path,model.modelname,resumed)
+            # Changing the prescribed reference boundary must not change the EOS
+            # reference saved with the physical inventory. All actual T BCs are off.
+            boundary_case=copy.deepcopy(resume);boundary_case['bc']['surface_temperature']='303'
+            boundary_model=run_model(exe,path,boundary_case,'boundary',timeout=timeout)
+            for frame in boundary_model.frames[1:]:
+                for field in ('fluid mass','hydraulic split buffer','solid heat capacity','pore pressure','temperature','pending temperature increment'):
+                    np.testing.assert_array_equal(model.read_field(frame,field),boundary_model.read_field(frame,field))
+            incompatible=copy.deepcopy(resume);incompatible['sim']['modelname']='bad-law'
+            incompatible['mat']['fluid_bulk_modulus']='[2e8]'
+            expect_exit(exe,path,'bad-law',incompatible,22,timeout=timeout)
+            np.savetxt(path/'history.csv',history,delimiter=',',comments='',header='time_s,p_Pa,T_K,M_kg,R_kg,Q_J,well_heat_J,boundary_heat_J,thermal_reaction_J,E_J')
+            reports.append(dict(kind=kind,steps=steps,reference_error=worst,exact_restart_payloads=count))
+            errors.append(worst);print('PASS',kind,steps,worst,flush=True)
+        if kind!='sealed':assert errors[1]<.6*errors[0],errors
+    return write_summary(out,dict(passed=True,cases=reports))
+
+
+def remap_checks(exe, out, timeout=600, partly_saturated=False):
+    out.mkdir(parents=True,exist_ok=False)
+    c = remap_tests
+    reports=[]
+    kinds = ('sealed',) if partly_saturated else ('sealed','drained','thermal','explicit','gvs','domain-add','domain-remove')
+    for kind in kinds:
+        folder=out/kind;folder.mkdir();cfg=c.configuration(kind)
+        cfg['control'].update(hydraulic_content_model='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
+        cfg['mat']['porosity_model']='1'
+        reset_boundaries(cfg['bc'], tbc='0')
+        if kind=='thermal':cfg['control'].update(has_thermal_diffusion='true',has_darcy_heat_advection='true')
+        if partly_saturated:
+            cfg['control']['gravity'] = '0'
+            cfg['ic'].update(pore_pressure_option='2',pore_pressure_value='-50000',has_body_force_adjustment='false')
+            cfg['mat'].update(pore_saturation_option='[3]',pore_saturation_alpha='[1e-5]',pore_saturation_residual='[.1]')
+            cfg['bc']['stress_val_z1'] = '-1000'
+        run_des(exe,folder,'input',cfg,timeout=timeout)
+        model=Dynearthsol(str(folder/'flow'));rows=scan_frames(model.modelname)
+        log=(folder/'input.log').read_text()
+        by_frame={row['frame']:row for row in rows};pairs=[];last=None;before=None
+        for event in re.finditer(r'Output #\s*(\d+)|Remeshing starts',log):
+            if event.group(1) is None:
+                before=last
+            else:
+                last=int(event.group(1))
+                if before is not None:
+                    pairs.append((by_frame[before],by_frame[last]));before=None
+        assert pairs
+        masses=re.findall(r'Fluid mass remap: removed/added/boundary \[kg\] = (\S+) (\S+) (\S+); numerical reset \[kg\] = (\S+)',log)
+        heats=re.findall(r'Sensible heat remap: removed/added/carried/reaction \[J\] = (\S+) (\S+) (\S+) (\S+);',log)
+        solids=re.findall(r'Solid remap: removed/added mass \[kg\] = (\S+) (\S+); capacity \[J/K\] = (\S+) (\S+)',log)
+        buffers=re.findall(r'Numerical buffer remap: removed/added/reset \[kg\] = (\S+) (\S+) (\S+)',log)
+        assert len(solids)==len(buffers)==len(masses)==len(heats)==len(pairs),(kind,len(masses),len(pairs))
+        worst=0.;topologies=0
+        def state(frame):
+            mass=model.read_field(frame,'fluid mass');capacity=model.read_field(frame,'solid heat capacity');t=model.read_field(frame,'temperature')
+            return dict(mass=float(mass.sum()),buffer=float(model.read_field(frame,'hydraulic split buffer').sum()),
+                energy=float(np.sum((capacity+4180*mass)*t)),solid=float(model.read_field(frame,'solid mass').sum()),capacity=float(capacity.sum()),
+                cells=model.read_field(frame,'connectivity'),nodes=model.read_field(frame,'coordinate'))
+        for (before,after),mi,ei,si,bi in zip(pairs,masses,heats,solids,buffers):
+            x,y=state(before['frame']),state(after['frame']);removed,added,boundary,reset=map(float,mi);eremoved,eadded,carried,reaction=map(float,ei)
+            if partly_saturated:
+                for row in (before,after):
+                    saturation = model.read_field(row['frame'],'pore saturation')
+                    assert ((saturation > .1) & (saturation < 1)).all()
+            mass_error=abs(y['mass']-x['mass']+removed-added-boundary)/x['mass']
+            heat_error=abs(y['energy']-x['energy']+eremoved-eadded-carried-reaction)/x['energy']
+            assert mass_error<3e-12,(kind,mass_error)
+            assert heat_error<3e-12,(kind,heat_error)
+            sremoved,sadded,cremoved,cadded=map(float,si);bremoved,badded,breset=map(float,bi)
+            assert abs(y['solid']-x['solid']+sremoved-sadded)<3e-12*x['solid']
+            assert abs(y['capacity']-x['capacity']+cremoved-cadded)<3e-12*x['capacity']
+            assert abs(y['buffer']-x['buffer']+bremoved-badded-breset)<1e-9
+            worst=max(worst,mass_error,heat_error)
+            topologies+=not np.array_equal(x['cells'],y['cells']) or not np.array_equal(x['nodes'],y['nodes'])
+        assert topologies
+        exact=0 if kind.startswith('domain') else c.continuation(exe,folder,cfg,rows)
+        reports.append(dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact))
+        print('PASS',kind,worst,exact,flush=True)
+    return write_summary(out,dict(passed=True,cases=reports))
+
+
+def large_remap_check(exe, out, timeout=600):
+    """Remap a uniform closed cube with enough overlap terms to test summation."""
+    cfg = configuration()
+    cfg['sim'].update(max_steps='1', output_step_interval='1', has_output_during_remeshing='true')
+    cfg['mesh'].update(meshing_elem_shape='1', resolution='.05', largest_size='.05', smallest_size='.05',
+                       remeshing_option='1', quality_check_step_interval='1', min_quality='.95')
+    cfg['control'].update(has_PT='false', gravity='0', fixed_dt='.001', has_moving_mesh='true',
+                          has_thermal_diffusion='true', has_darcy_heat_advection='true',
+                          has_thermal_pressurization='true', use_global_velocity_scaling='false')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0', tbc='0')
+    model = run_model(exe, out, cfg, 'cube', timeout=timeout)
+    assert model.ndims == 3
+    rows = scan_frames(model.modelname)
+    assert len([row for row in rows if row['steps'] == 1]) >= 2, rows
+    phi = json.loads(cfg['ic']['porosity_by_mattype'])[0]
+    rho_f = json.loads(cfg['mat']['fluid_rho0'])[0]
+    rho_s = json.loads(cfg['mat']['rho0'])[0]
+    cf = json.loads(cfg['mat']['fluid_heat_capacity'])[0]
+    cs = json.loads(cfg['mat']['heat_capacity'])[0]
+    temperature = float(cfg['ic']['temperature_background'])
+    expected_mass = phi*rho_f
+    expected_heat = ((1-phi)*rho_s*cs+cf*expected_mass)*temperature
+    worst = 0.
+    for row in rows:
+        frame = row['frame']
+        mass = model.read_field(frame,'fluid mass')
+        capacity = model.read_field(frame,'solid heat capacity')
+        t = model.read_field(frame,'temperature')
+        worst = max(worst, abs(math.fsum(mass)/expected_mass-1.),
+                    abs(math.fsum((capacity+cf*mass)*t)/expected_heat-1.))
+    assert worst < 3e-12, worst
+    elements = len(model.read_field(rows[-1]['frame'],'connectivity'))
+    return write_summary(out,dict(passed=True,elements=elements,relative_inventory_defect=worst))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('executable',type=Path)
+    parser.add_argument('output',type=Path)
+    names = ('mass','heat','remap','lag','shear','transport','hydrostatic',
+             'unsaturated','unsaturated-flux','unsaturated-remap')
+    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap'),default=names)
+    parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
+    args = parser.parse_args()
+    if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
+    output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
+    checks = {'mass':mass_checks,'heat':heat_checks,'remap':remap_checks,
+              'large-remap':large_remap_check,'lag':lag_checks,'shear':shear_checks,
+            'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,
+            'unsaturated-flux':unsaturated_flux_check,
+            'unsaturated-remap':partial(remap_checks,partly_saturated=True)}
+    results = {}
+    for name in args.cases:
+        results[name] = checks[name](args.executable.resolve(),output/name,timeout=args.timeout)
+        print('PASS',name,flush=True)
+    write_summary(output,dict(passed=True,checks=results))
+
+
+if __name__ == '__main__':
+    main()

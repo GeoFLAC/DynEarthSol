@@ -192,6 +192,13 @@ void init(const Param& param, Variables& var)
             }
         }
     }
+    if (var.matrix_pressure)
+        for (int e = 0; e < var.nelem; ++e) {
+            double p = 0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                p += (*var.ppressure)[(*var.connectivity)[e][j]] / NODES_PER_ELEM;
+            (*var.matrix_pressure)[e] = p;
+        }
 
     initial_weak_zone(param, var, *var.plstrain);
     *var.plstrain_remesh = *var.plstrain;   // a prescribed weak zone is not R2 growth
@@ -206,6 +213,7 @@ void init(const Param& param, Variables& var)
     for (int e=0; e<var.nelem; ++e)
         (*var.viscosity)[e] = var.mat->visc(e);
 
+    initialize_fluid_content(param,var);
     place_sources(param, var);
     // Mass assembly uses the initialized density and the velocity scale from compute_dt.
     var.dt = compute_dt(param, var);
@@ -248,6 +256,18 @@ static int read_material_points(HDF5Input &bin, const std::string &prefix, int e
     bin.read_array(elements, (prefix + " point elements").c_str());
     bin.read_array(weights, (prefix + " point weights").c_str());
     return count;
+}
+
+// A checkpoint array that the restart cannot do without: stops with `missing` if the
+// checkpoint lacks it, and with `invalid` if an entry fails valid(value, index).
+template <class Input, class Valid>
+static void read_required(Input &bin, double_vec &a, const char *name, const char *missing,
+                          const char *invalid, Valid valid)
+{
+    if (!bin.has_array(name)) die(EXIT_IO_RESTART, missing);
+    bin.read_array(a, name);
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (!valid(a[i], int(i))) die(EXIT_IO_RESTART, invalid);
 }
 
 static void check_source_coordinates(HDF5Input &bin, const char *key, const double_vec &input,
@@ -357,6 +377,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                   "restart from it. Every frame holds it except the frame written at a fatal "
                   "error.");
     }
+
+    int content_model = 0;
+    if (bin.has_array("hydraulic content model"))
+        bin.read_scalar(content_model,"hydraulic content model");
+    if (content_model != param.control.hydraulic_content_model)
+        die(EXIT_IO_RESTART,"Hydraulic content model differs from its checkpoint; numerical and material histories are not interchangeable.");
 
     //
     // Following the same procedure in init()
@@ -639,8 +665,62 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             if (!bin.has_array("pending pore pressure increment"))
                 die(EXIT_IO_RESTART, "Hydraulic checkpoint lacks the pending pressure increment; exact continuation is not recoverable.");
             bin.read_array(*var.dppressure, "pending pore pressure increment");
-            if (bin.has_array("fluid balance"))
+            const auto finite = [](double value, int) { return std::isfinite(value); };
+            if (var.matrix_pressure)
+                read_required(bin, *var.matrix_pressure, "matrix pressure",
+                              "Matrix exchange requires matrix pressure in the checkpoint.",
+                              "Non-finite matrix pressure checkpoint.", finite);
+            if (var.fluid_split) {
+                if (!(bin.has_array("hydraulic coupling version") &&
+                      bin.has_array("hydraulic pressure consumed")))
+                    die(EXIT_IO_RESTART,"Finite-density checkpoint lacks pressure ownership.");
+                int version = 0, consumed = 0;
+                bin.read_scalar(version,"hydraulic coupling version");
+                bin.read_scalar(consumed,"hydraulic pressure consumed");
+                if (version != 2 || (consumed != 0 && consumed != 1) ||
+                    (param.control.has_PT && consumed))
+                    die(EXIT_IO_RESTART,"Incompatible finite-density pressure ownership.");
+                var.fluid_pressure_consumed = consumed;
+                if (!(bin.has_array("fluid reference temperature") &&
+                      bin.has_array("hydraulic reference law")))
+                    die(EXIT_IO_RESTART,"Finite-density checkpoint lacks its reference law.");
+                bin.read_scalar(var.fluid_reference_temperature,"fluid reference temperature");
+                auto reference = hydraulic_reference(param);
+                double_vec saved(reference.size());
+                bin.read_array(saved,"hydraulic reference law");
+                if (saved != reference || !std::isfinite(var.fluid_reference_temperature))
+                    die(EXIT_IO_RESTART,"Finite-density restart requires its saved EOS, porosity law and geometry ownership.");
+                const char *incomplete = "Incomplete finite-density content checkpoint.";
+                const char *invalid = "Invalid finite-density content checkpoint.";
+                read_required(bin, *var.fluid_split, "hydraulic split buffer", incomplete, invalid, finite);
+                read_required(bin, *var.solid_mass, "solid mass", incomplete, invalid,
+                              [](double mass, int) { return mass > 0 && std::isfinite(mass); });
+                read_required(bin, *var.solid_capacity, "solid heat capacity", incomplete, invalid,
+                              [](double capacity, int) { return capacity >= 0 && std::isfinite(capacity); });
+                read_required(bin, *var.pending_temperature, "pending temperature increment",
+                              incomplete, invalid, finite);
+                if (bin.has_array("fluid mass balance"))
+                    bin.read_array(*var.fluid_balance,"fluid mass balance");
+                if (var.energy_balance && bin.has_array("sensible energy balance"))
+                    bin.read_array(*var.energy_balance,"sensible energy balance");
+            } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
+            if (var.pore_strain)
+                read_required(bin, *var.pore_strain, "pore strain",
+                              "Evolving porosity requires pore strain in the checkpoint.",
+                              "Invalid porosity checkpoint state.", [&var](double strain, int e) {
+                                  const double phi = var.mat->phi(e);
+                                  return std::isfinite(strain) &&
+                                      phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e);
+                              });
+            if (var.pore_dilation) {
+                const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
+                read_required(bin, *var.pore_dilation, "pore dilation", missing,
+                              "Invalid recoverable pore dilation checkpoint.",
+                              [](double value, int) { return value >= 0 && std::isfinite(value); });
+                read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
+                              "Invalid plastic pore volume checkpoint.", finite);
+            }
         }
         if (param.control.has_PT) {
             // Optional save diagnostic, not a new checkpoint requirement.
@@ -963,7 +1043,7 @@ void end(Variables& var) {
 }
 
 
-static bool update_mesh(const Param& param, Variables& var)
+static bool update_mesh(const Param& param, Variables& var, bool assemble_mass = true)
 {
     PROFILE_RANGE(__FUNCTION__);
 
@@ -1010,12 +1090,25 @@ static bool update_mesh(const Param& param, Variables& var)
             material_changed = var.mat->refresh_elem_cache();
     }
 
-    if (param.control.use_global_velocity_scaling) {
-        var.dt = compute_dt(param, var);
+    if (assemble_mass) {
+        if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
+        compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
+                     *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    } else if (!param.control.has_PT && (param.control.gravity != 0 || param.control.is_using_mixed_stress)) {
+        // The pressure corrector uses the new nodal volumes for gravity and
+        // mixed stress. The momentum update still uses the start-of-step mass.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+        for (int n = 0; n < var.nnode; ++n) {
+            const int *patch = var.support.patch(n);
+            double volume = 0;
+            for (int i = 0; i < var.support.size(n); ++i)
+                volume += (*var.volume)[patch[i]];
+            (*var.volume_n)[n] = volume;
+        }
     }
-
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-
 
     #pragma acc wait
 
@@ -1331,6 +1424,9 @@ int main(int argc, const char* argv[])
     var.initial_equilibrium_done = true;
     param.ic.has_body_force_adjustment = false;
 
+    if (!param.sim.is_restarting && param.control.hydraulic_content_model == 1)
+        initialize_fluid_content(param,var);
+
     int64_t init_time = get_nanoseconds() - var.func_time.start_time;
     // Initiate already holds the surface processes of an isostasy adjustment.
     var.func_time.surface_time = 0;
@@ -1368,6 +1464,8 @@ int main(int argc, const char* argv[])
     EarthquakeState earthquake;
     ShearHeatReport heat_report;
     init_earthquake_state(param, earthquake);
+    HydraulicStep hydraulic_step;
+    const bool finite_density = param.control.hydraulic_content_model == 1;
 
     std::cout << "Starting simulation...\n";
     std::cout << "  Showing model progress every "
@@ -1391,10 +1489,13 @@ int main(int argc, const char* argv[])
         var.steps ++;
         var.time += var.dt;
         if (var.old_temperature) *var.old_temperature = *var.temperature;
-        if (has_temperature_transport(param))
+        if (has_temperature_transport(param) && !finite_density)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
+        prepare_pore_recovery(var);
+        hydraulic_step.begin(param,var);
+        const bool current_pressure = finite_density && !param.control.has_PT;
 
-        if (param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
+        if (!finite_density && param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
 
         // Before the mechanics, whose update_stress() reads the eigenstrain, and after
@@ -1424,23 +1525,28 @@ int main(int argc, const char* argv[])
                 *var.dyn_fric_coeff, *var.state_variable);
 
             // Nodal Mixed Discretization For Stress
-            if (param.control.is_using_mixed_stress)
+            if (param.control.is_using_mixed_stress && !current_pressure)
                 NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                            param.control.has_hydraulic_diffusion && param.mat.is_plane_strain
                                ? var.stressyy : nullptr, true);
 
-            update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-            update_velocity(var, *var.vel);
-            apply_platen_velocity(param, var, *var.vel);
-            var.l2_residual = calculate_residual_force(var, *var.force_residual);
+            if (!current_pressure || param.control.has_moving_mesh) {
+                update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+                update_velocity(var, *var.vel);
+                apply_platen_velocity(param, var, *var.vel);
+                var.l2_residual = calculate_residual_force(var, *var.force_residual);
+            }
         }
 
         // One physical commit, after acceptance; PT trials never deposit energy.
         accumulate_shear_heat(var, heat_report);
         if (!heat_report.reported) heat_report.warn(var.steps);
 
-        if(param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param))
+        if (param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param) && !finite_density)
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
+
+        if (!finite_density)
+            update_porosity(var);
 
         // The functions of a slow step are expensive and their inputs change
         // slowly, so they run every slow_updates_interval steps.
@@ -1471,22 +1577,49 @@ int main(int argc, const char* argv[])
             (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
+        // Whether this step already chose the next dt from the accepted state.
+        bool dt_chosen = false;
         bool surface_material_changed = false;
-        if (param.control.has_moving_mesh)
-            surface_material_changed = update_mesh(param, var);
-        else if (update_inertia) {
+        if (param.control.has_moving_mesh) {
+            surface_material_changed = update_mesh(param, var, !finite_density);
+            dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
+        }
+        else if (!finite_density && update_inertia) {
             // A fixed mesh still needs the accepted velocity's GVS mass and
             // timestep together; changing only dt leaves stale inertia.
             var.dt = compute_dt(param, var);
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
                          *var.mass, *var.tmass, *var.hmass, *var.ymass,
-                         *var.tmp_result, phase_change_step);
+                         *var.tmp_result, phase_change_step || var.pore_strain);
+            dt_chosen = true;
         }
-        else if (phase_change_step) {
+        else if (!finite_density && (phase_change_step || var.pore_strain)) {
             // A fixed mesh has no update_mesh() to rebuild them.
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
                          *var.mass, *var.tmass, *var.hmass, *var.ymass,
                          *var.tmp_result);
+        }
+        if (var.pore_strain && !finite_density && !dt_chosen) {
+            var.dt = compute_dt(param, var);
+            dt_chosen = true;
+        }
+        if (finite_density) {
+            hydraulic_step.advance(param,var);
+            if (current_pressure) {
+                hydraulic_step.correct_mechanics(param,var);
+                if (param.control.is_using_mixed_stress)
+                    NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                               param.mat.is_plane_strain ? var.stressyy : nullptr, true);
+                update_force(param,var,*var.force,*var.force_residual,*var.tmp_result);
+                update_velocity(var,*var.vel);
+                apply_platen_velocity(param,var,*var.vel);
+                apply_vbcs(param,var,*var.vel);
+                var.l2_residual = calculate_residual_force(var,*var.force_residual);
+            }
+            var.dt = compute_dt(param,var);
+            compute_mass(param,var,var.max_vbc_val,*var.volume_n,*var.mass,*var.tmass,
+                         *var.hmass,*var.ymass,*var.tmp_result);
+            dt_chosen = true;
         }
 
         // Rebuild the serpentinization grid at each quality check. Markers of
@@ -1517,7 +1650,7 @@ int main(int argc, const char* argv[])
         const bool new_ti_limit = surface_material_changed && param.control.fixed_dt == 0 &&
             param.mat.rheol_type == MatProps::rh_maxwell &&
             (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
-        if ((slow_step || new_ti_limit) && !update_inertia)
+        if ((slow_step || new_ti_limit) && !dt_chosen)
             var.dt = compute_dt(param, var);
 
         #pragma acc wait
