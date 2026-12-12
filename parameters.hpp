@@ -197,7 +197,6 @@ struct Mesh {
     int remeshing_option;
     bool conservative_plstrain_remap;
     bool conservative_radiogenic_remap;
-    bool conservative_temperature_remap;
     int remesh_bottom_material;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)

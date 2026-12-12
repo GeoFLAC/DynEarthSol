@@ -392,19 +392,9 @@ static void declare_parameters(opt::Registry &cfg,
          "inherits the interpolated or restored source and the receiving cell density. "
          "Specific heating is recovered using the new density.\n")
 
-        ("mesh.conservative_temperature_remap", opt::value<bool>(&p.mesh.conservative_temperature_remap)->default_value(false),
-         "Experimental bounded correction of interpolated temperature to conserve sensible heat "
-         "relative to 273 K, including heat gained or lost when the domain changes. Added volume "
-         "at a single flat receiving wall with uniform material and temperature uses the wall "
-         "heat capacity and temperature. Other added volume uses the interpolated temperature "
-         "after boundary restoration. Use bounds from overlapping "
-         "cells when feasible and global temperature bounds otherwise. With mat.alpha, the heat "
-         "capacity uses the cell density at the corrected temperature. Remeshing stops if the "
-         "temperature bounds and fixed temperatures are incompatible with the heat budget.\n")
-
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
-         "and 13. Applies to the enabled conservative temperature and radiogenic remaps, using the "
+         "and 13. Applies to the conservative radiogenic remap, using the "
          "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
          "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
          "existing transfer and replenishment rules.\n")

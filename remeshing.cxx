@@ -4709,7 +4709,7 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
 }
 #endif  // !THREED
 
-constexpr double sensible_heat_reference = 273.;  // K
+constexpr double density_reference_temperature = 273.;  // K
 
 using SimplexValues = std::array<double, NODES_PER_ELEM>;
 
@@ -4783,29 +4783,22 @@ struct PrescribedInlet {
     double temperature = 0.;
     std::optional<double> density;
     std::optional<double> radiogenic_power;
-    std::optional<double> sensible_heat;
 };
 
 // Density of one material at a temperature, as MatProps::rho evaluates it:
 // mat.rho0 applies at 273 K and mat.alpha is the volumetric thermal expansivity.
 double material_density(const Param &param, int material, double temperature)
 {
-    return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - sensible_heat_reference));
+    return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - density_reference_temperature));
 }
 
 PrescribedInlet prescribed_inlet(const Param &param, InletPlane plane, int material, double temperature,
                                  bool uniform_temperature, std::optional<double> specific_heating)
 {
-    PrescribedInlet inlet{plane, material, temperature, {}, {}, {}};
+    PrescribedInlet inlet{plane, material, temperature, {}, {}};
     // A uniform inlet temperature, or a material without thermal expansion, fixes the inflow density.
     if (uniform_temperature || param.mat.alpha[material] == 0.)
         inlet.density = material_density(param, material, temperature);
-    if (param.mesh.conservative_temperature_remap && uniform_temperature) {
-        const double capacity = *inlet.density * param.mat.heat_capacity[material];
-        inlet.sensible_heat = capacity * (temperature - sensible_heat_reference);
-        if (!(capacity > 0.) || !std::isfinite(*inlet.sensible_heat))
-            die(EXIT_RUNTIME_NAN, "Temperature inflow requires finite heat and positive heat capacity.");
-    }
     if (param.mesh.conservative_radiogenic_remap && specific_heating && inlet.density) {
         const double density = *inlet.density;
         inlet.radiogenic_power = *specific_heating * density;
@@ -4896,220 +4889,6 @@ std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccesso
         bottom_fraction = simplex_positive_fraction(beyond_inlet_plane(var, conn, *bottom), bottom_moments,
                                                     side ? &inside_side : nullptr);
     return {side_fraction, bottom_fraction};
-}
-
-double volumetric_heat_capacity(const MatProps &mat, int e, double density)
-{
-    const double capacity = density * mat.cp(e);
-    if (!(capacity > 0) || !std::isfinite(capacity))
-        die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite positive volumetric heat capacity.");
-    return capacity;
-}
-
-// Retained heat is in J in 3D, or J per metre out of plane in 2D.
-long double temperature_overlap(const std::vector<CellOverlap> &overlaps,
-                                const conn_t &old_connectivity, const double_vec &old_temperature,
-                                const double_vec &old_capacity, double volume, ShapefnAccessor exterior,
-                                double &lower, double &upper)
-{
-    long double heat = 0;
-    for (int i = 0; i < NODES_PER_ELEM; ++i)
-        exterior[i] = volume / NODES_PER_ELEM;
-    for (const auto &[old, intersection] : overlaps) {
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            exterior[j] -= intersection.target_moment[j];
-            const double t = old_temperature[old_connectivity[old][j]];
-            heat += intersection.donor_moment[j] * old_capacity[old] * (t - sensible_heat_reference);
-            lower = std::min(lower, t);
-            upper = std::max(upper, t);
-        }
-    }
-    for (int i = 0; i < NODES_PER_ELEM; ++i) {
-        if (exterior[i] < -1e-9 * volume)
-            die(EXIT_MESH_QUALITY, "Excess donor shape weight in temperature remapping.");
-        if (exterior[i] < 1e-12 * volume)
-            exterior[i] = 0;
-    }
-    return heat;
-}
-
-void restore_sensible_heat(const Param &param, Variables &var, const shapefn &exterior,
-                           const PrescribedInlet &side, const PrescribedInlet &bottom,
-                           long double target, double lower, double upper,
-                           double_vec &lower_bound, double_vec &upper_bound)
-{
-    auto &temperature = *var.temperature;
-    const bool restore_floor = param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13;
-    for (int n = 0; n < var.nnode; ++n) {
-        const uint bc = (*var.bcflag)[n];
-        if (restore_floor && (bc & BOUNDZ0))
-            temperature[n] = var.bottom_temperature;
-        else if (param.control.has_thermal_diffusion && (bc & BOUNDZ1))
-            temperature[n] = param.bc.surface_temperature;
-        if (!std::isfinite(temperature[n]))
-            die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite nodal temperature.");
-    }
-
-    const auto *bottom_plane = bottom.sensible_heat ? &bottom.plane : nullptr;
-    // The side inlet owns the corner even when its heat uses the fallback.
-    const auto *side_plane = (side.sensible_heat || (bottom_plane && side.material >= 0)) ?
-        &side.plane : nullptr;
-    double_vec weight(var.nnode, 0.);
-    // Lumped heat capacity and heat supplied to added volume use the same initial density.
-    for (int e = 0; e < var.nelem; ++e) {
-        const double capacity = volumetric_heat_capacity(*var.mat, e, var.mat->rho(e));
-        const double volume = (*var.volume)[e];
-        const double lump = capacity * volume / NODES_PER_ELEM;
-        const auto conn = (*var.connectivity)[e];
-        SimplexValues side_moments{}, bottom_moments{}, other_moments;
-        if (side_plane || bottom_plane)
-            inlet_fractions(var, conn, side_plane, bottom_plane,
-                            side.sensible_heat ? &side_moments : nullptr, &bottom_moments);
-        double incoming_lower = std::numeric_limits<double>::infinity();
-        double incoming_upper = -std::numeric_limits<double>::infinity();
-        for (int i = 0; i < NODES_PER_ELEM; ++i) {
-            const int n = conn[i];
-            weight[n] += lump;
-            const double side_volume = volume * side_moments[i];
-            const double bottom_volume = volume * bottom_moments[i];
-            const auto add_inlet = [&](double supplied, const PrescribedInlet &inlet) {
-                if (supplied <= 0.) return;
-                target += *inlet.sensible_heat * supplied;
-                lower_bound[n] = std::min(lower_bound[n], inlet.temperature);
-                upper_bound[n] = std::max(upper_bound[n], inlet.temperature);
-                lower = std::min(lower, inlet.temperature);
-                upper = std::max(upper, inlet.temperature);
-            };
-            add_inlet(side_volume, side);
-            add_inlet(bottom_volume, bottom);
-            // The inlet slabs are outside the old mesh by construction. Roundoff
-            // in the pairwise intersections belongs to the remaining moment.
-            const double other = exterior[e][i] - side_volume - bottom_volume;
-            if (other < -1e-9 * volume)
-                die(EXIT_MESH_QUALITY, "Inlet heat moments exceed the uncovered shape weights.");
-            other_moments[i] = other >= 1e-12 * volume ? other : 0.;
-            if (other_moments[i] > 0.) {
-                target += capacity * other_moments[i] * (temperature[n] - sensible_heat_reference);
-                incoming_lower = std::min(incoming_lower, temperature[n]);
-                incoming_upper = std::max(incoming_upper, temperature[n]);
-            }
-        }
-        if (incoming_lower <= incoming_upper) {
-            lower = std::min(lower, incoming_lower);
-            upper = std::max(upper, incoming_upper);
-            // The exterior P1 field can contribute all its supported nodal values
-            // to a node with nonzero exterior shape integral.
-            for (int i = 0; i < NODES_PER_ELEM; ++i)
-                if (other_moments[i] > 0.) {
-                    const int n = conn[i];
-                    lower_bound[n] = std::min(lower_bound[n], incoming_lower);
-                    upper_bound[n] = std::max(upper_bound[n], incoming_upper);
-                }
-        }
-    }
-
-    const auto fixed_node = [&](int n) {
-        const uint bc = (*var.bcflag)[n];
-        return (restore_floor && (bc & BOUNDZ0)) || (param.control.has_thermal_diffusion && (bc & BOUNDZ1));
-    };
-    long double total_target = target;
-    long double free_capacity = 0, total_capacity = 0;
-    long double local_minimum = 0, local_maximum = 0;
-    bool have_local_bounds = true;
-    for (int n = 0; n < var.nnode; ++n) {
-        total_capacity += weight[n];
-        if (fixed_node(n)) {
-            target -= weight[n] * (temperature[n] - sensible_heat_reference);
-            weight[n] = 0;
-        } else if (weight[n] > 0.) {
-            free_capacity += weight[n];
-            if (lower_bound[n] > upper_bound[n]) {
-                have_local_bounds = false;
-            } else {
-                local_minimum += weight[n] * (lower_bound[n] - sensible_heat_reference);
-                local_maximum += weight[n] * (upper_bound[n] - sensible_heat_reference);
-            }
-        }
-    }
-
-    const double anomaly = std::max(std::fabs(lower - sensible_heat_reference),
-                                    std::fabs(upper - sensible_heat_reference));
-    const long double tolerance = 8 * std::numeric_limits<double>::epsilon() * total_capacity *
-                                  std::max({anomaly, std::fabs(lower), std::fabs(upper)});
-    if (!have_local_bounds || target < local_minimum - tolerance || target > local_maximum + tolerance) {
-        const long double minimum = free_capacity * (lower - sensible_heat_reference);
-        const long double maximum = free_capacity * (upper - sensible_heat_reference);
-        const long double overlap_tolerance = tolerance + 1e-9 * total_capacity * anomaly;
-        if (target < minimum - overlap_tolerance || target > maximum + overlap_tolerance) {
-            std::fprintf(stderr, "Free-node heat target %.17Lg, feasible range [%.17Lg, %.17Lg].\n",
-                         target, minimum, maximum);
-            die(EXIT_CONFIG_VALUE, "Temperature bounds and fixed nodes are incompatible with the remap heat budget.");
-        }
-        if (param.mesh.meshing_verbosity >= 0)
-            std::cout << "    Temperature remap uses global bounds to meet the heat budget.\n";
-        const long double clamped = std::clamp(target, minimum, maximum);
-        total_target += clamped - target;
-        target = clamped;
-        std::fill(lower_bound.begin(), lower_bound.end(), lower);
-        std::fill(upper_bound.begin(), upper_bound.end(), upper);
-    }
-
-    // Lumped heat-capacity least squares with one heat constraint. The multiplier
-    // shifts each free node by the same amount, clipped to its temperature bounds
-    // (continuous quadratic knapsack, Kiwiel 2008). With thermal expansion the
-    // capacities follow the corrected temperature, so the solve repeats with the
-    // updated capacities until the total heat meets the budget; each pass
-    // reduces the residual by about max |alpha (T - 273 K)|.
-    const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
-                                     [](double alpha) { return alpha != 0; });
-    constexpr int max_passes = 50;
-    for (int pass = 0; ; ++pass) {
-        double lo = 0, hi = 0;
-        for (int n = 0; n < var.nnode; ++n)
-            if (weight[n] > 0.) {
-                lo = std::min(lo, lower_bound[n] - temperature[n]);
-                hi = std::max(hi, upper_bound[n] - temperature[n]);
-            }
-        double shift = 0;
-        for (int iter = 0; iter < 64; ++iter) {
-            long double heat = 0;
-            for (int n = 0; n < var.nnode; ++n)
-                if (weight[n] > 0)
-                    heat += weight[n] * (std::clamp(temperature[n] + shift, lower_bound[n], upper_bound[n])
-                                         - sensible_heat_reference);
-            if (std::fabs(heat - target) <= tolerance) break;
-            if (iter == 63)
-                die(EXIT_INTERNAL_ASSERT, "Temperature remapping failed to converge to the feasible heat budget.");
-            if (heat > target) hi = shift;
-            else lo = shift;
-            shift = lo + (hi - lo) / 2;
-        }
-        for (int n = 0; n < var.nnode; ++n)
-            if (weight[n] > 0)
-                temperature[n] = std::clamp(temperature[n] + shift, lower_bound[n], upper_bound[n]);
-        if (!expands) break;
-
-        const double_vec free_weight = weight;
-        std::fill(weight.begin(), weight.end(), 0.);
-        for (int e = 0; e < var.nelem; ++e) {
-            const double lump = volumetric_heat_capacity(*var.mat, e, var.mat->rho(e)) *
-                                (*var.volume)[e] / NODES_PER_ELEM;
-            const auto conn = (*var.connectivity)[e];
-            for (int i = 0; i < NODES_PER_ELEM; ++i) weight[conn[i]] += lump;
-        }
-        long double heat = 0;
-        for (int n = 0; n < var.nnode; ++n)
-            heat += weight[n] * (temperature[n] - sensible_heat_reference);
-        if (std::fabs(heat - total_target) <= tolerance) break;
-        if (pass + 1 == max_passes)
-            die(EXIT_INTERNAL_ASSERT, "Temperature remapping with thermal expansion failed to converge.");
-        target = total_target;
-        for (int n = 0; n < var.nnode; ++n)
-            if (fixed_node(n) || !(free_weight[n] > 0.)) {
-                target -= weight[n] * (temperature[n] - sensible_heat_reference);
-                weight[n] = 0;
-            }
-    }
 }
 
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
@@ -5277,11 +5056,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     PrescribedInlet side_inlet, bottom_inlet;
     double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
-    const bool remap_temperature = param.mesh.conservative_temperature_remap;
-    shapefn temperature_exterior;
-    double_vec temperature_lower_bound, temperature_upper_bound;
-    long double retained_heat = 0;
-    double temperature_lower = 0, temperature_upper = 0;
 
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
@@ -5289,31 +5063,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
     {
-        // Heat and radiogenic power use the same donor density.
-        double_vec old_density;
-        if (param.mesh.conservative_radiogenic_remap || remap_temperature) {
-            old_density.resize(var.nelem);
-            for (int e = 0; e < var.nelem; ++e)
-                old_density[e] = var.mat->rho(e);
-        }
         // The heat equation uses power per volume, rho * H, with H in W/kg.
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
             old_radiogenic_power.resize(var.nelem);
             for (int e = 0; e < var.nelem; ++e)
-                old_radiogenic_power[e] = old_density[e] * (*var.radiogenic_source)[e];
-        }
-        double_vec old_temperature, old_heat_capacity;
-        if (remap_temperature) {
-            old_temperature = *var.temperature;
-            if (!std::all_of(old_temperature.begin(), old_temperature.end(), [](double t) { return std::isfinite(t); }))
-                die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite donor temperature.");
-            const auto limits = std::minmax_element(old_temperature.begin(), old_temperature.end());
-            temperature_lower = *limits.first;
-            temperature_upper = *limits.second;
-            old_heat_capacity.resize(var.nelem);
-            for (int e = 0; e < var.nelem; ++e)
-                old_heat_capacity[e] = volumetric_heat_capacity(*var.mat, e, old_density[e]);
+                old_radiogenic_power[e] = var.mat->rho(e) * (*var.radiogenic_source)[e];
         }
         delete var.mat;
         var.mat = nullptr;
@@ -5328,7 +5083,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        if (remap_temperature || !old_radiogenic_power.empty()) {
+        if (!old_radiogenic_power.empty()) {
             side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
             bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
         }
@@ -5447,13 +5202,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             projected_radiogenic_power.resize(var.nelem);
             radiogenic_uncovered_fraction.resize(var.nelem);
         }
-        if (remap_temperature) {
-            temperature_exterior.resize(var.nelem);
-            temperature_lower_bound.assign(var.nnode, std::numeric_limits<double>::infinity());
-            temperature_upper_bound.assign(var.nnode, -std::numeric_limits<double>::infinity());
-        }
         ContentRemap::CellTransfer transfer_cells;
-        if (rs.old_plstrain || !old_radiogenic_power.empty() || remap_temperature) {
+        if (rs.old_plstrain || !old_radiogenic_power.empty()) {
             const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
@@ -5484,23 +5234,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                     }
                     radiogenic_uncovered_fraction[e] = unassigned / volume;
                 }
-                if (remap_temperature) {
-                    double lower = std::numeric_limits<double>::infinity();
-                    double upper = -std::numeric_limits<double>::infinity();
-                    retained_heat += temperature_overlap(overlaps, old.connectivity, old_temperature,
-                                                         old_heat_capacity, (*var.volume)[e], temperature_exterior[e],
-                                                         lower, upper);
-                    const auto conn = (*var.connectivity)[e];
-                    for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                        const int n = conn[i];
-                        temperature_lower_bound[n] = std::min(temperature_lower_bound[n], lower);
-                        temperature_upper_bound[n] = std::max(temperature_upper_bound[n], upper);
-                    }
-                }
             };
         }
         fluid_remap.transfer(param, var, old.coord, old.connectivity,
-                             remap_temperature, transfer_cells);
+                             false, transfer_cells);
         rs.old_plstrain.reset();
   
         // old is destroyed before exiting this block
@@ -5540,12 +5277,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
 
-    if (remap_temperature) {
-        #pragma acc wait
-        restore_sensible_heat(param, var, temperature_exterior, side_inlet, bottom_inlet, retained_heat,
-                              temperature_lower, temperature_upper,
-                              temperature_lower_bound, temperature_upper_bound);
-    }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
