@@ -310,7 +310,7 @@ inline void hydraulic_flux(const Param &param, const Variables &var, int e,
     double drive[NDIMS];
     hydraulic_drive(var, *var.ppressure, e, g, hydraulic_head(param, var, e), drive);
     if (var.mat->has_partial_saturation)
-        mobility *= element_mean_relative_permeability(*var.mat, (*var.elemmarkers)[e], conn,
+        mobility *= element_mean_relative_permeability(*var.mat, e, conn,
                                                        PressureLaws{*var.ppressure});
     var.mat->permeability_shape_at(e).apply(drive, -mobility, q);
 }

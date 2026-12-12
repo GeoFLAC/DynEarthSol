@@ -1560,7 +1560,7 @@ double MatProps::perm(int e) const
 
 double MatProps::alpha_solid(int e) const
 {
-    return arithmetic_mean(alpha, elemmarkers[e]);
+    return arithmetic_property(alpha, e);
 }
 
 double MatProps::alpha_fluid(int e) const
@@ -1587,7 +1587,7 @@ double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &m
 
 double MatProps::cp_fluid(int e) const
 {
-    return arithmetic_mean(fluid_heat_capacity, elemmarkers[e]);
+    return arithmetic_property(fluid_heat_capacity, e);
 }
 
 double MatProps::vol_heat_capacity(int e) const
