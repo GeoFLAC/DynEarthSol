@@ -2,8 +2,8 @@ name: MMG build cache
 description: >-
   Restore mmg/build, which `make` builds from the mmg submodule (about 30 s), and save it
   at the end of the job when the key missed. Use it after actions/checkout with the
-  submodules, in a job that runs in the ci-env image; the image's path is the same in
-  every job, which the Makefile's check of the configured path needs.
+  submodules, in a job that runs in a CI image (ci-env, nvhpc-build-env); the container's
+  path is the same in every job, which the Makefile's check of the configured path needs.
 inputs:
   image:
     description: The image the job runs in. Its tag names the compilers and cmake.

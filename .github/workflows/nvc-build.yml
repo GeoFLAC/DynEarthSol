@@ -104,6 +104,11 @@ jobs:
     - name: Fix git safe directory
       run: git config --global --add safe.directory '*'
 
+    # With CXX = nvc++, the Makefile builds MMG with gcc: the action's default.
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
+
     - name: set path for nvc (${{ matrix.ndims }}D)
       # No HDF5_*_DIR: the Makefile finds the paths itself.
       run: |
