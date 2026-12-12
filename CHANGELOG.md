@@ -36,6 +36,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
   `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
   lists each side's resulting conditions at startup ([#146]).
+- Experimental `mesh.conservative_plstrain_remap` and
+  `mesh.conservative_radiogenic_remap` transfer accumulated plastic strain
+  and volumetric radiogenic power over old and new cell intersections.
+  Newly added volume starts with zero plastic strain and uses its prescribed
+  or interpolated heating.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

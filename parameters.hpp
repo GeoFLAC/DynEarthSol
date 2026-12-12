@@ -196,6 +196,9 @@ struct Mesh {
     std::string exo_filename;
 
     int remeshing_option;
+    bool conservative_plstrain_remap;
+    bool conservative_radiogenic_remap;
+    int remesh_bottom_material;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
     double mmg_remesh_active_plstrain;

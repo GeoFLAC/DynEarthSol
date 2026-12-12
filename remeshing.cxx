@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -3999,10 +4000,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 #ifndef THREED
             prof.elem_reldepth.push_back(top_z - cz);
 #endif
-            const int_vec &em = (*var.elemmarkers)[e];
-            int mt = 0, best = -1;
-            for (int m = 0; m < (int)em.size(); ++m)
-                if (em[m] > best) { best = em[m]; mt = m; }
+            const int mt = dominant_material((*var.elemmarkers)[e]);
             prof.elem_mattype.push_back(mt);
             prof.elem_radiogenic_source.push_back((*var.radiogenic_source)[e]);
             col.emplace_back(top_z - cz, mt);
@@ -4454,8 +4452,9 @@ void restore_side_fields(const Param &param, Variables &var,
             cz /= NODES_PER_ELEM;
             const bool in_band = lower ? (cw <= old_in + tol) : (cw >= old_in - tol);
             if (!in_band) continue;
-            // pristine incoming material: no accumulated strain
-            (*var.plstrain)[e] = 0.;
+            // Overlap transfer already assigns zero strain to the incoming part of the cell.
+            if (!param.mesh.conservative_plstrain_remap)
+                (*var.plstrain)[e] = 0.;
             (*var.delta_plstrain)[e] = 0.;
             if (averages) averages->plastic_strain_rate[e] = 0.;
             for (int d = 0; d < NSTR; ++d)
@@ -4688,6 +4687,188 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
 }
 #endif  // !THREED
 
+constexpr double density_reference_temperature = 273.;  // K
+
+using SimplexValues = std::array<double, NODES_PER_ELEM>;
+
+// Fraction of a simplex on the positive side of a plane, given the vertices'
+// signed distances. Split at the crossing on an edge joining opposite signs.
+// Child volumes scale with their edge lengths, and each child has one fewer
+// strictly signed vertex. Shape moments, when requested, are divided by the
+// volume of the full simplex and expressed in its original nodal basis.
+// An optional second plane clips each remaining child in its own basis.
+double simplex_positive_fraction(SimplexValues values, SimplexValues *moments = nullptr,
+                                 const SimplexValues *second = nullptr)
+{
+    const auto [lower, upper] = std::minmax_element(values.begin(), values.end());
+    if (*upper <= 0.) {
+        if (moments) moments->fill(0.);
+        return 0.;
+    }
+    if (*lower >= 0.) {
+        if (second) return simplex_positive_fraction(*second, moments);
+        if (moments) moments->fill(1. / NODES_PER_ELEM);
+        return 1.;
+    }
+    const double positive = *upper;
+    const double negative = -*lower;
+    const double span = positive + negative;
+    const double positive_fraction = positive / span;
+    const double negative_fraction = negative / span;
+    const int p = upper - values.begin();
+    const int n = lower - values.begin();
+    SimplexValues child_second;
+    double second_at_edge = 0.;
+    if (second) {
+        child_second = *second;
+        second_at_edge = negative_fraction * (*second)[p] + positive_fraction * (*second)[n];
+        child_second[n] = second_at_edge;
+    }
+    SimplexValues positive_moments, negative_moments;
+    *lower = 0.;
+    const double keep_positive = simplex_positive_fraction(values, moments ? &positive_moments : nullptr,
+                                                           second ? &child_second : nullptr);
+    *lower = -negative;
+    *upper = 0.;
+    if (second) {
+        child_second[n] = (*second)[n];
+        child_second[p] = second_at_edge;
+    }
+    const double keep_negative = simplex_positive_fraction(values, moments ? &negative_moments : nullptr,
+                                                           second ? &child_second : nullptr);
+    if (moments) {
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            (*moments)[i] = positive_fraction * positive_moments[i] + negative_fraction * negative_moments[i];
+        // The edge intersection takes the replaced vertex's place in each
+        // child. Distribute its integral to the two original edge endpoints.
+        const double crossing = positive_fraction * positive_moments[n] +
+                                negative_fraction * negative_moments[p];
+        (*moments)[p] = positive_fraction * positive_moments[p] + negative_fraction * crossing;
+        (*moments)[n] = negative_fraction * negative_moments[n] + positive_fraction * crossing;
+    }
+    return positive_fraction * keep_positive + negative_fraction * keep_negative;
+}
+
+struct InletPlane {
+    int axis = -1;
+    double position = 0.;
+    double sign = -1.;
+};
+
+struct PrescribedInlet {
+    InletPlane plane;
+    int material = -1;
+    double temperature = 0.;
+    std::optional<double> density;
+    std::optional<double> radiogenic_power;
+};
+
+// Density of one material at a temperature, as MatProps::rho evaluates it:
+// mat.rho0 applies at 273 K and mat.alpha is the volumetric thermal expansivity.
+double material_density(const Param &param, int material, double temperature)
+{
+    return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - density_reference_temperature));
+}
+
+PrescribedInlet prescribed_inlet(const Param &param, InletPlane plane, int material, double temperature,
+                                 bool uniform_temperature, std::optional<double> specific_heating)
+{
+    PrescribedInlet inlet{plane, material, temperature, {}, {}};
+    // A uniform inlet temperature, or a material without thermal expansion, fixes the inflow density.
+    if (uniform_temperature || param.mat.alpha[material] == 0.)
+        inlet.density = material_density(param, material, temperature);
+    if (param.mesh.conservative_radiogenic_remap && specific_heating && inlet.density) {
+        const double density = *inlet.density;
+        inlet.radiogenic_power = *specific_heating * density;
+        if (!(density > 0.) || !std::isfinite(density) || !std::isfinite(*inlet.radiogenic_power))
+            die(EXIT_RUNTIME_NAN, "Radiogenic inflow requires finite heating and positive material density.");
+    }
+    return inlet;
+}
+
+template<class T>
+bool uniform_side_values(const std::vector<T> &values, T value)
+{
+    return std::all_of(values.begin(), values.end(), [=](T v) { return v == value; });
+}
+
+// The region beyond a single flat receiving wall with prescribed material.
+PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
+                                      const array_t &old_coord, const SideInflowState &inflow)
+{
+    if (std::count(inflow.in, inflow.in + NSIDEWALL, true) != 1) return {};
+    const int wall = std::find(inflow.in, inflow.in + NSIDEWALL, true) - inflow.in;
+    const auto &profile = var.side_profile[wall];
+    if (profile.empty()) return {};
+    const int material = profile.elem_mattype.front();
+    if (material < 0 || material >= param.mat.nmat)
+        die(EXIT_CONFIG_VALUE, "Conservative inflow requires a valid wall material.");
+    if (!uniform_side_values(profile.elem_mattype, material)) return {};
+
+    const int axis = SIDEWALL_AXIS[wall];
+    const bool lower = wall % 2 == 0;
+    double plane = inflow.pos_in[wall];
+    for (std::size_t n = 0; n < old_coord.size(); ++n)
+        plane = lower ? std::min(plane, old_coord[n][axis]) : std::max(plane, old_coord[n][axis]);
+    if (std::abs(plane - inflow.pos_in[wall]) > 1e-10 * param.mesh.resolution)
+        return {};
+    const double temperature = profile.node_temperature.front();
+    const double heating = profile.elem_radiogenic_source.front();
+    const auto source = uniform_side_values(profile.elem_radiogenic_source, heating) ?
+        std::optional<double>{heating} : std::nullopt;
+    return prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
+                            uniform_side_values(profile.node_temperature, temperature), source);
+}
+
+PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var, const array_t &old_coord)
+{
+    const int material = param.mesh.remesh_bottom_material;
+    if (material < 0 || (param.mesh.remeshing_option != 1 && param.mesh.remeshing_option != 13)) return {};
+    const auto &nodes = *var.bnodes[iboundz0];
+    if (nodes.empty()) return {};
+
+    const int axis = NDIMS - 1;
+    double plane = old_coord[nodes.front()][axis];
+    for (std::size_t n = 0; n < old_coord.size(); ++n)
+        plane = std::min(plane, old_coord[n][axis]);
+    const double tolerance = 1e-10 * param.mesh.resolution;
+    if (plane <= -param.mesh.zlength ||
+        std::any_of(nodes.begin(), nodes.end(), [&](int n) { return old_coord[n][axis] - plane > tolerance; }))
+        return {};
+    return prescribed_inlet(param, {axis, plane, -1.}, material, var.bottom_temperature, true,
+                            param.mat.radiogenic_heat_prod[material]);
+}
+
+SimplexValues beyond_inlet_plane(const Variables &var, ConstConnAccessor conn, const InletPlane &plane)
+{
+    SimplexValues values;
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        values[i] = plane.sign * ((*var.coord)[conn[i]][plane.axis] - plane.position);
+    return values;
+}
+
+// Each region is wholly outside the old mesh. Clip the bottom inlet to
+// the inside of a prescribed side plane to assign the corner only once.
+std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccessor conn,
+                                          const InletPlane *side, const InletPlane *bottom,
+                                          SimplexValues *side_moments = nullptr,
+                                          SimplexValues *bottom_moments = nullptr)
+{
+    double side_fraction = 0., bottom_fraction = 0.;
+    SimplexValues inside_side;
+    if (side) {
+        const auto beyond = beyond_inlet_plane(var, conn, *side);
+        side_fraction = simplex_positive_fraction(beyond, side_moments);
+        if (bottom)
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                inside_side[i] = -beyond[i];
+    }
+    if (bottom)
+        bottom_fraction = simplex_positive_fraction(beyond_inlet_plane(var, conn, *bottom), bottom_moments,
+                                                    side ? &inside_side : nullptr);
+    return {side_fraction, bottom_fraction};
+}
+
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
 struct OldMesh {
     array_t coord;
@@ -4813,6 +4994,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // never touches them.
     // what this remesh's steps pass each other (remesh-scratch.hpp); freed on return
     RemeshScratch rs;
+    rs.conservative_plstrain_remap = param.mesh.conservative_plstrain_remap;
 
     const bool spr_stress = (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
@@ -4850,15 +5032,25 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }
     }
 
+    PrescribedInlet side_inlet, bottom_inlet;
+    double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
+
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
     // recreated (remap_markers, reallocate_variables). reallocate_variables rebuilds it once they
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
-    delete var.mat;
-    var.mat = nullptr;
-
     {
+        // The heat equation uses power per volume, rho * H, with H in W/kg.
+        double_vec old_radiogenic_power;
+        if (param.mesh.conservative_radiogenic_remap) {
+            old_radiogenic_power.resize(var.nelem);
+            for (int e = 0; e < var.nelem; ++e)
+                old_radiogenic_power[e] = var.mat->rho(e) * (*var.radiogenic_source)[e];
+        }
+        delete var.mat;
+        var.mat = nullptr;
+
         OldMesh old(var);
 
         const int old_nnode = old.coord.size();
@@ -4868,6 +5060,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
+
+        if (!old_radiogenic_power.empty()) {
+            side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
+            bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
+        }
 
 #ifdef THREED
         if (param.mesh.meshing_elem_shape == 0) {
@@ -4979,7 +5176,47 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
-        fluid_remap.transfer(param, var, old.coord, old.connectivity);
+        if (!old_radiogenic_power.empty()) {
+            projected_radiogenic_power.resize(var.nelem);
+            radiogenic_uncovered_fraction.resize(var.nelem);
+        }
+        ContentRemap::CellTransfer transfer_cells;
+        if (rs.old_plstrain || !old_radiogenic_power.empty()) {
+            const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
+            const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
+                &side_inlet.plane : nullptr;
+            transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
+                                 double covered, double uncovered) {
+                if (rs.old_plstrain)
+                    (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
+                if (!old_radiogenic_power.empty()) {
+                    const double volume = covered + uncovered;
+                    projected_radiogenic_power[e] = project_cell_average(overlaps, old_radiogenic_power,
+                                                                         covered, uncovered, 0);
+                    double unassigned = uncovered;
+                    if ((uncovered > 0. && side_plane) || bottom_plane) {
+                        const auto conn = (*var.connectivity)[e];
+                        const auto [side, bottom] = inlet_fractions(var, conn, side_plane, bottom_plane);
+                        if (side > 0. && side_inlet.radiogenic_power) {
+                            const double supplied = std::min(uncovered, volume * side);
+                            projected_radiogenic_power[e] += supplied / volume * *side_inlet.radiogenic_power;
+                            unassigned -= supplied;
+                        }
+                        if (bottom > 0.) {
+                            const double supplied = (*var.volume)[e] * bottom;
+                            projected_radiogenic_power[e] += supplied / volume * *bottom_inlet.radiogenic_power;
+                            if (unassigned - supplied < -1e-9 * volume)
+                                die(EXIT_MESH_QUALITY, "Bottom inflow exceeds the uncovered volume.");
+                            unassigned = std::max(0., unassigned - supplied);
+                        }
+                    }
+                    radiogenic_uncovered_fraction[e] = unassigned / volume;
+                }
+            };
+        }
+        fluid_remap.transfer(param, var, old.coord, old.connectivity,
+                             false, transfer_cells);
+        rs.old_plstrain.reset();
   
         // old is destroyed before exiting this block
     }
@@ -5017,6 +5254,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (averages)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
+
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
@@ -5120,6 +5358,17 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
 
     #pragma acc wait
+
+    if (!projected_radiogenic_power.empty()) {
+        // Recover H using the density after all boundary temperatures are restored.
+        for (int e = 0; e < var.nelem; ++e) {
+            const double density = var.mat->rho(e);
+            if (!(density > 0) || !std::isfinite(density))
+                die(EXIT_RUNTIME_NAN, "Radiogenic remapping requires finite positive density.");
+            double &source = (*var.radiogenic_source)[e];
+            source = projected_radiogenic_power[e] / density + radiogenic_uncovered_fraction[e] * source;
+        }
+    }
 
 #ifdef ACC
     if (param.mesh.meshing_verbosity >= 0) {
