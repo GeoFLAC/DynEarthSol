@@ -425,6 +425,17 @@ static void declare_parameters(opt::Registry &cfg,
          "volume at its composition. Under MPI with surface_process_option 1, root then processes "
          "the surface at every step.\n")
 
+        ("mesh.conservative_stress_remap", opt::value<bool>(&p.mesh.conservative_stress_remap)->default_value(false),
+         "Experimental correction of the overlap-weighted stress in a dry explicit run. "
+         "The force target is the interpolated old nodal acceleration times the new nodal mass. "
+         "On free velocity components the solver removes the force residual along allowed rigid "
+         "motions. Newton minimizes the volume-weighted stress change subject to the remaining "
+         "force target and, for plastic rheologies, the Mohr-Coulomb and tension yield limits. "
+         "Rate-and-state strength uses the transferred friction coefficient. Volume outside the "
+         "old mesh starts with the default stress remap. The correction starts on patches of "
+         "rebuilt cells. A patch that misses its force target can add up to three layers of cells "
+         "sharing patch nodes. The log reports any remaining mismatch and the rigid-mode residual.\n")
+
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
          "(frozen) and rebuilds the rest. This key is the plastic-strain increment since the last "
@@ -3111,6 +3122,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
         if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
             die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
+
+        if (p.mesh.conservative_stress_remap && (p.control.has_PT || p.control.has_hydraulic_diffusion))
+            die(EXIT_CONFIG_VALUE, "mesh.conservative_stress_remap requires a dry run without PT.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);

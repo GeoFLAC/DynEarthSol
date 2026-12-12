@@ -50,6 +50,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   added beneath a restored bottom. A phase change moves each converted marker's
   share of its material's volume in its cell, and surface deposition adds
   `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_stress_remap` for dry explicit runs. The
+  correction starts from the overlap-weighted stress and uses the default
+  stress remap outside the old mesh. It matches the force target on free
+  velocity components after removing the force residual along allowed rigid
+  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
+  The correction starts on patches of rebuilt cells and adds up to three
+  layers of neighboring cells where needed. The log reports unresolved
+  force mismatch and the residual along allowed rigid motions.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

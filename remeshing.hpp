@@ -3,6 +3,7 @@
 
 int bad_mesh_quality(const Param&, const Variables&, int&, double&);
 void remesh(const Param&, Variables&, int);
+void validate_stress_remap_boundaries(const Param&, const Variables&);
 void initialize_elem_size_n(const Variables&, double_vec &);
 void detect_side_profile(const Param&, Variables&, uint side_bits);
 double side_wall_top_z(const Variables&, int t);

@@ -577,6 +577,13 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
     delete var.coord0;
     var.coord0 = new_coord0;
 
+    if (rs.stress_remap_acceleration) {
+        auto acceleration = std::make_unique<array_t>(n);
+        interpolate_field(brc, el, old_connectivity, *rs.stress_remap_acceleration, *acceleration, n);
+        #pragma acc wait
+        rs.stress_remap_acceleration = std::move(acceleration);
+    }
+
     rs.stress_n = std::move(new_stress_n);
     rs.stressyy_n = std::move(new_stressyy_n);
 
