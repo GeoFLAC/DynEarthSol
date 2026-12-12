@@ -7,6 +7,8 @@
 # repository. No secrets in ARG or ENV: the image history keeps them.
 #
 #   docker build -t ci-env - < docker/Dockerfile.ci
+#
+# Dockerfile.cuda has the same ARGs and base stage below: keep them so.
 
 # ubuntu:24.04, the multi-arch index digest.
 ARG UBUNTU=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
