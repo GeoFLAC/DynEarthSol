@@ -1026,8 +1026,8 @@ void initial_temperature(const Param &param, const Variables &var,
     case 3:
         radiogenic_heat_and_adiabat(param, var, temperature, radiogenic_source, ms, elemmarkers, markers_in_elem);
         break;
-    case 90:
-        read_external_temperature_from_comsol(param, var, *var.temperature);
+    case 91:
+        read_external_temperature(param, var, *var.temperature);
         break;
     case 936:
         for (int i=0; i<var.nnode; ++i) {

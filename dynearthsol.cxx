@@ -651,6 +651,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 (*var.surfinfo.dh)[i] = dh_n[(*var.surfinfo.top_nodes)[i]];
         }
         bin.read_scalar(var.surfinfo.max_surf_vel, "max_surf_vel");
+        if (!std::isfinite(var.surfinfo.max_surf_vel) || var.surfinfo.max_surf_vel < 0)
+            die(EXIT_IO_RESTART, "Invalid surface speed in checkpoint.");
         if (param.mat.is_plane_strain)
             bin.read_array(*var.stressyy, "stressyy");
     }
@@ -1103,8 +1105,8 @@ int main(int argc, const char* argv[])
 #ifdef USEMPI
     MpiSimulation mpi(param);
     if (!mpi.is_root()) return mpi.worker_loop();
-    try {
 #endif
+    try {
 
     const BuildInfo build = probe_build_info();
     const CpuInfo cpu = probe_cpu_info(wait_policy_from_des);
@@ -1598,12 +1600,16 @@ int main(int argc, const char* argv[])
     mpi.report();
 #endif
     return 0;
-#ifdef USEMPI
     } catch (const std::bad_alloc&) {
+#ifdef USEMPI
         die(EXIT_RUNTIME_RESOURCE, "allocation failed on MPI rank zero");
+#else
+        die(EXIT_RUNTIME_RESOURCE, "allocation failed: the run needs more memory than it got");
+#endif
+#ifdef USEMPI
     } catch (const std::exception& error) {
         std::cerr << "MPI rank zero: " << error.what() << '\n';
         die(EXIT_INTERNAL_UNREACHABLE, "exception while MPI workers are active");
-    }
 #endif
+    }
 }
