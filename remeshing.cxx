@@ -5433,6 +5433,17 @@ FractionInterfaces fraction_interfaces(const array_t &coord, const conn_t &conne
 }
 
 // Add the solid and pore volumes carried by the overlaps and the inlets.
+// The old cell that a new cell of the given volume repeats: that cell covers the new one and the
+// new one covers it, but for rounding at shared faces; or -1.
+int repeated_donor(const std::vector<CellOverlap> &overlaps, double volume,
+                   const array_t &old_coord, const conn_t &old_connectivity)
+{
+    const int whole = covering_donor(overlaps, volume);
+    if (whole < 0) return -1;
+    const double donor_volume = compute_volume(old_coord.view_const(old_connectivity[whole]));
+    return std::fabs(donor_volume - volume) <= 1e-12 * volume ? whole : -1;
+}
+
 std::optional<double> transfer_material_fractions(
     const Param &param, const Variables &var, int e, const double_vec2D &donors,
     const FractionInterfaces &interfaces, const std::vector<CellOverlap> &overlaps,
@@ -5442,6 +5453,13 @@ std::optional<double> transfer_material_fractions(
     auto &fractions = (*var.material_fractions)[e];
     const int nmat = fractions.size();
     const bool hydraulic = param.control.has_hydraulic_diffusion;
+    // A cell that repeats an old cell takes that cell's fractions and porosity.
+    const int whole = repeated_donor(overlaps, (*var.volume)[e], *interfaces.coord, *interfaces.connectivity);
+    if (whole >= 0) {
+        fractions = donors[whole];
+        if (!hydraulic) return std::nullopt;
+        return old_porosity.empty() ? param.ic.porosity.front() : old_porosity[whole];
+    }
     double pore_volume = 0.;
     const auto target = var.coord->view_const((*var.connectivity)[e]);
     HalfSpace half_spaces[MAX_OVERLAP_HALF_SPACES];

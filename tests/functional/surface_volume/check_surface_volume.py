@@ -29,6 +29,9 @@ water load alone, by (rho - rho_w) g D (H + D/2) / M. The same column in plane s
 the out-of-plane stress: the elastic law leaves syy - nu' (sxx + szz), nu' = lambda / (2
 (lambda + G)), unchanged, so only the growth changes it, to the volume average with the
 sediment's -p (1 - 2 nu').
+
+With TI Maxwell rheology, depositing a material with a smaller viscosity ratio
+must shorten the next step even when deposition precedes the usual dt update.
 """
 
 import os
@@ -259,4 +262,39 @@ require(error[worst] <= TOLERANCE * np.abs(expected).max(),
         f"{error[worst]:.3e} Pa from the volume average with the sediment, "
         f"{expected[worst]:.9e} Pa")
 
-print("stress of the surface elements follows their mechanical volume change and growth: PASS")
+def check_ti_deposition_dt(column_text):
+    sediment_ratio = 0.01
+    viscosity = 1e9
+    cfg = edited(column_text, {
+        "max_steps = 20000": "max_steps = 4",
+        "output_step_interval = 20000": "output_step_interval = 1",
+        "has_marker_output = no": "has_marker_output = yes",
+        "quality_check_step_interval = 100000":
+            "quality_check_step_interval = 3\nmeshing_elem_shape = 1",
+        "gravity = 10": "gravity = 0",
+        "fixed_dt = 0.25": "fixed_dt = 0",
+        "pelagic_sedimentation_rate = 2e-3": "pelagic_sedimentation_rate = 100",
+        "rheology_type = elastic": "rheology_type = maxwell",
+        "is_plane_strain = no": "is_plane_strain = yes",
+        "num_materials = 1": "num_materials = 2\nmattype_sediment = 1",
+        "min_viscosity = 1e30": f"min_viscosity = {viscosity:g}",
+        "max_viscosity = 1e30":
+            f"max_viscosity = {viscosity:g}\nti_viscosity_ratios = [1, 1, 1, {sediment_ratio}, 1, 1]",
+    }) + "\n[markers]\nmarkers_per_element = 16\n"
+    with tempfile.TemporaryDirectory(prefix="des-ti-deposition-") as tmp:
+        folder = Path(tmp)
+        (folder / "case.cfg").write_text(cfg)
+        subprocess.run([str(EXE), "case.cfg"], cwd=folder, check=True, stdout=subprocess.DEVNULL,
+                       env=dict(os.environ, OMP_NUM_THREADS="1"))
+        for step, deposited in ((2, False), (3, True)):
+            materials = read(folder / f"column.save.{step:06d}.vtkhdf", "markerset.mattype")
+            require(bool(np.any(materials == 1)) == deposited, f"unexpected sediment markers at step {step}")
+        times = [read(folder / f"column.save.{step:06d}.vtkhdf", "time_sec").item() for step in (2, 3, 4)]
+    # For the isotropic stiffness of this case, the Kelvin row-sum bound is 3K.
+    expected_dt = viscosity / (3 * C_BULK)
+    require(np.allclose(np.diff(times), [expected_dt, sediment_ratio * expected_dt],
+                        rtol=TOLERANCE, atol=0), f"unexpected steps across TI deposition: {np.diff(times)}")
+
+
+check_ti_deposition_dt(column)
+print("surface stress and the TI deposition timestep: PASS")

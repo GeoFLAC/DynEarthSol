@@ -930,7 +930,7 @@ void end(Variables& var) {
 }
 
 
-void update_mesh(const Param& param, Variables& var)
+static bool update_mesh(const Param& param, Variables& var)
 {
     PROFILE_RANGE(__FUNCTION__);
 
@@ -970,12 +970,13 @@ void update_mesh(const Param& param, Variables& var)
 
     // Surface marker maintenance, at a mesh check, and deposition into material
     // volume fractions, at each step, can change the element composition.
+    bool material_changed = false;
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
     if (var.steps != 0 && (deposits_fractions || var.steps % param.mesh.quality_check_step_interval == 0)) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
-            var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
+            material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
     }
 
     if (param.control.use_global_velocity_scaling) {
@@ -987,6 +988,7 @@ void update_mesh(const Param& param, Variables& var)
 
     #pragma acc wait
 
+    return material_changed;
 }
 
 
@@ -1437,8 +1439,9 @@ int main(int argc, const char* argv[])
             (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
+        bool surface_material_changed = false;
         if (param.control.has_moving_mesh)
-            update_mesh(param, var);
+            surface_material_changed = update_mesh(param, var);
         else if (update_inertia) {
             // A fixed mesh still needs the accepted velocity's GVS mass and
             // timestep together; changing only dt leaves stale inertia.
@@ -1478,7 +1481,11 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
-        if (slow_step && !update_inertia)
+        // Sediment can introduce a faster Maxwell mode between slow updates.
+        const bool new_ti_limit = surface_material_changed && param.control.fixed_dt == 0 &&
+            param.mat.rheol_type == MatProps::rh_maxwell &&
+            (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+        if ((slow_step || new_ti_limit) && !update_inertia)
             var.dt = compute_dt(param, var);
 
         #pragma acc wait
