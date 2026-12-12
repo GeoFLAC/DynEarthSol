@@ -2,6 +2,7 @@ name: Exodus build
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:

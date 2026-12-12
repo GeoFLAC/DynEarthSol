@@ -2,6 +2,7 @@ name: GoSPL build
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:

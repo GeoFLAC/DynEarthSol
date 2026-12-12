@@ -2,6 +2,7 @@ name: OMP g++ matrix
 
 permissions:
   contents: read
+  packages: read
 
 # Two gates for OpenMP pragma correctness:
 #   1. compile-matrix: g++ 8-15 hard-error on default(none) data-sharing

@@ -2,6 +2,7 @@ name: MPI tests
 
 permissions:
   contents: read
+  packages: read
 
 # Serial-versus-MPI suite: MMG remeshing, restart, hybrid MPI+OpenMP, empty
 # partitions and root-failure termination. Every saved field of the MPI runs, and

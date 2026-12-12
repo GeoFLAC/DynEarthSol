@@ -6,7 +6,9 @@ name: CI image
 # copy; <tag> is a hash of the files the image is built from, so a pull request
 # that changes them gets its own tag and every other branch keeps theirs. A
 # workflow calls this one first and runs its jobs in the `image` output; the
-# caller's job needs `packages: write` for a build and `actions: read`.
+# caller's job needs `packages: write` for a build and `actions: read`. The jobs
+# that run in the image need `packages: read`: a fork's own run may push it
+# private.
 #
 # Only push, schedule, workflow_dispatch and same-repository pull_request runs
 # push the image. A fork's pull request whose tag is missing stops in resolve.

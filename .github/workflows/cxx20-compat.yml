@@ -2,6 +2,7 @@ name: C++20 compatibility
 
 permissions:
   contents: read
+  packages: read
 
 # The code is C++17 but must also compile as C++20 (CONTRIBUTING.md). Each job
 # builds 2D and 3D with the Makefile's standard switched to C++20 and fails on

@@ -2,6 +2,7 @@ name: Functional tests
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:

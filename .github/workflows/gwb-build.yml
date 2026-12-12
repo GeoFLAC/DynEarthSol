@@ -2,6 +2,7 @@ name: GWB build
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:

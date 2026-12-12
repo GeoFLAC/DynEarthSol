@@ -2,6 +2,7 @@ name: Backward compatibility
 
 permissions:
   contents: read
+  packages: read
 
 # Earlier builds' output must stay usable: DES is built at each of the last five PR merges
 # to master (a choice: it keeps a run at five or six jobs) and runs
