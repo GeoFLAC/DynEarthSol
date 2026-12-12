@@ -440,7 +440,7 @@ void assemble_well_source(const Param &param, const Variables &var);
 
 struct CellOverlap;
 
-// Exact-overlap transfer of fluid inventories and pending shear energy.
+// Exact overlap transfers fluid to pressure correction patches and pending shear energy to cells.
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
@@ -451,14 +451,20 @@ public:
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity, bool integrate_first_moments = false,
                   const CellTransfer &transfer_cells = {});
-    void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
+    void restore(const Param &param, Variables &var, double_vec &pressure_change);
 private:
+    struct CellBudget {
+        double target[2] = {}, magnitude[2] = {}, difference[2] = {};
+        double dilatation = 0;
+        bool changed = true;
+    };
     elem_cache old_content;
+    uchar_vec old_porous;
     double_vec old_volumetric_strain;
     shapefn outside;
+    std::vector<CellBudget> budget;
     double total = 0.0;
-    double magnitude[2] = {};
-    double mapped[2] = {};
+    double mapped = 0.0;
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
 };
