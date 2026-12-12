@@ -28,6 +28,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The image these jobs run in; see ci-image.yml. Its tag fixes every package version, so
+  # the old merges' code keeps building on the same tools when the runner image moves on.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+
   window:
     runs-on: ubuntu-latest
     outputs:
@@ -66,9 +74,14 @@ jobs:
           echo "matrix={\"include\":[${entries%,}]}" | tee -a "$GITHUB_OUTPUT"
 
   old-output:
-    needs: window
-    # a fixed image: the old merges' code must keep building when ubuntu-latest moves on
-    runs-on: ubuntu-26.04
+    needs: [ci-image, window]
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+    # In a container the default shell is sh; the steps use bash, as on the runner.
+    defaults:
+      run:
+        shell: bash -e {0}
     name: output of ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -78,20 +91,21 @@ jobs:
         with:
           fetch-depth: 0
 
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
       - name: check out the merge beside the current tree
         run: git worktree add --detach old ${{ matrix.sha }}
 
-      - name: install HDF5 and cmake (for MMG)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libhdf5-serial-dev make pkg-config cmake
-
       - name: cache key
         id: key
-        # the runner image is in the key: the executables link the image's shared libraries
+        # the image is in the key: the executables link the image's shared libraries
+        env:
+          IMAGE: ${{ needs.ci-image.outputs.image }}
         run: |
           builds="${{ matrix.builds }}"
-          echo "key=compat-exe-$ImageOS-$ImageVersion-${{ matrix.sha }}-${builds// /-}" >> "$GITHUB_OUTPUT"
+          echo "key=compat-exe-$IMAGE-${{ matrix.sha }}-${builds// /-}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v4
         id: cache
@@ -168,24 +182,26 @@ jobs:
           if-no-files-found: error
 
   check:
-    needs: old-output
+    needs: [ci-image, old-output]
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+    # In a container the default shell is sh; the steps use bash, as on the runner.
+    defaults:
+      run:
+        shell: bash -e {0}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - uses: actions/setup-python@v5
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
         with:
-          python-version: '3.10'
-
-      - name: install Python dependencies
-        run: python -m pip install --upgrade pip numpy scipy h5py
-
-      - name: install HDF5 and cmake (for MMG)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libhdf5-serial-dev make pkg-config cmake
+          image: ${{ needs.ci-image.outputs.image }}
 
       - name: make 2d
         run: make -j"$(nproc)" ndims=2 opt=2 openmp=1
