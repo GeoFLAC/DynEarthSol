@@ -1,0 +1,192 @@
+name: CI image
+
+# A CI image, ghcr.io/<owner>/dynearthsol/<name>:<tag>: by default ci-env, the
+# image of the Linux CI jobs, built from docker/Dockerfile.ci. <owner> is the
+# lowercased repository owner, so a fork's own runs build and use the fork's
+# copy; <tag> is a hash of the files the image is built from, so a pull request
+# that changes them gets its own tag and every other branch keeps theirs. A
+# workflow calls this one first and runs its jobs in the `image` output; the
+# caller's job needs `packages: write` for a build and `actions: read`. The jobs
+# that run in the image need `packages: read`: a fork's own run may push it
+# private.
+#
+# Only push, schedule, workflow_dispatch and same-repository pull_request runs
+# push the image. A fork's pull request whose tag is missing stops in resolve.
+
+permissions:
+  contents: read
+  packages: read
+  # resolve reads this workflow's own runs (a caller's job grants it too).
+  actions: read
+
+on:
+  workflow_call:
+    inputs:
+      # Each default is in `env` below, where this workflow's own events (which
+      # have no inputs) read it too.
+      name:
+        description: The package name under ghcr.io/<owner>/dynearthsol/. Default ci-env.
+        type: string
+      files:
+        description: >-
+          The Dockerfile, then every file it COPYs, separated by spaces; the tag
+          hashes them all, and the build context holds only the files after the
+          Dockerfile. Default docker/Dockerfile.ci, with an empty context.
+        type: string
+    outputs:
+      image:
+        description: The image reference, ghcr.io/<owner>/dynearthsol/<name>:<tag>
+        value: ${{ jobs.resolve.outputs.image }}
+
+  push:
+    branches: [ "master" ]
+    paths:
+      - 'docker/Dockerfile.ci'
+      - '.github/workflows/ci-image.yml'
+
+  # Builds a pull request's own tag; the callers' runs of the same pull
+  # request start at the same time and build it too if it is still missing.
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - 'docker/Dockerfile.ci'
+      - '.github/workflows/ci-image.yml'
+
+env:
+  NAME: ${{ inputs.name || 'ci-env' }}
+  FILES: ${{ inputs.files || 'docker/Dockerfile.ci' }}
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve the image tag
+        id: resolve
+        env:
+          OWNER: ${{ github.repository_owner }}
+          # In a called workflow these name the caller's event. A fork's pull
+          # request runs with a read-only token; a manual run needs write access
+          # to the repository.
+          CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          # github.workflow also names the caller in a called workflow.
+          CALLER: ${{ github.workflow != 'CI image' }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A missing file must stop the run. sha256sum names each file, so the
+          # tag changes when a file is renamed or its bytes move to another file.
+          set -o pipefail
+          # Locally: sha256sum <the files> | sha256sum | cut -c1-12
+          # shellcheck disable=SC2086 # FILES is a list of paths
+          tag=$(sha256sum $FILES | sha256sum | cut -c1-12)
+          image="ghcr.io/${OWNER,,}/dynearthsol/$NAME:$tag"
+          inspect() {
+            if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
+              exists=true
+            elif grep -qiE 'manifest unknown|no such manifest' inspect.err; then
+              exists=false
+            else
+              echo "::error::docker manifest inspect $image failed: $(cat inspect.err)"
+              exit 1
+            fi
+          }
+          inspect
+          echo "$image: exists=$exists, can push=$CAN_PUSH"
+          if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
+            echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
+            exit 1
+          fi
+          # A change of Dockerfile.ci starts this workflow's own run and its callers
+          # at once. If each built the missing tag, the tag would end as the last
+          # push and the jobs would pull different images under it; so a caller
+          # waits for the own run of the same event and commit. With none (a
+          # manual run, a push to another branch) or a tag deleted since, it builds.
+          if [[ "$exists" == false && "$CALLER" == true && "$NAME" == ci-env ]]; then
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-image.yml/runs?event=$EVENT&head_sha=$SHA" \
+                    --jq '.workflow_runs[0].id // empty')
+            if [[ -n "$run" ]]; then
+              url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+              echo "Waiting for $url, which builds $image"
+              if ! timeout 30m gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status > /dev/null; then
+                echo "::error::The run that builds $image failed or did not end in 30 min: $url"
+                exit 1
+              fi
+              inspect
+              echo "$image after that run: exists=$exists"
+            fi
+          fi
+          {
+            echo "image=$image"
+            echo "build=$([[ "$exists" == false ]] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    # resolve has stopped a run that cannot push a missing tag.
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The context holds only the hashed files after the Dockerfile, at their
+      # paths, so a COPY of any other file fails the build: no file outside the
+      # tag can change the image.
+      - name: Build context, Dockerfile and cache reference
+        id: names
+        run: |
+          read -ra files <<< "$FILES"
+          context=$RUNNER_TEMP/context
+          mkdir -p "$context"
+          for f in "${files[@]:1}"; do
+            cp --parents "$f" "$context/"
+          done
+          {
+            echo "context=$context"
+            echo "file=${files[0]}"
+            echo "cache=${IMAGE%:*}:buildcache"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ steps.names.outputs.context }}
+          file: ${{ steps.names.outputs.file }}
+          tags: ${{ env.IMAGE }}
+
+          # zstd layers decompress far faster than gzip, which is most of what
+          # "Initialize containers" spends its time on. It needs OCI media
+          # types, and the provenance attestation is disabled so the pushed tag
+          # stays a plain image manifest for the runner to pull.
+          outputs: type=image,push=true,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
+          provenance: false
+
+          cache-from: type=registry,ref=${{ steps.names.outputs.cache }}
+          cache-to: type=registry,ref=${{ steps.names.outputs.cache }},mode=max,compression=zstd

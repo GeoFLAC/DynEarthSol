@@ -2,6 +2,7 @@ name: MPI tests
 
 permissions:
   contents: read
+  packages: read
 
 # Serial-versus-MPI suite: MMG remeshing, restart, hybrid MPI+OpenMP, empty
 # partitions and root-failure termination. Every saved field of the MPI runs, and
@@ -22,6 +23,9 @@ on:
       - 'Makefile'
       - 'tests/functional/mpi/**'
       - '.github/workflows/mpi-tests.yml'
+      - '.github/workflows/ci-image.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -29,20 +33,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
   serial-vs-mpi:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+      # Docker's 64 MB /dev/shm is too small for OpenMPI.
+      options: --shm-size=2g
+    env:
+      # A container job runs as root.
+      OMPI_ALLOW_RUN_AS_ROOT: 1
+      OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: 1
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+
       - name: check that every per-mesh field reaches the compute ranks or is listed
         run: python3 tests/functional/mpi/check_mpi_fields.py
-
-      - name: install MPI, METIS and HDF5
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y openmpi-bin libopenmpi-dev libmetis-dev libhdf5-serial-dev python3-numpy python3-h5py
 
       - name: build serial and MPI executables with HDF5 and MMG
         run: |
