@@ -30,6 +30,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
 
   # Two jobs, one per dimension, each on its own runner with its own build. They take about
   # the same time, so a run takes about half as long as one job with both builds.

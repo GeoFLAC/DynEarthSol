@@ -76,6 +76,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
 
   nvc-build:
     # A skipped ci-image (a push that an open PR covers) skips this job too.

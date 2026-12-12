@@ -6,7 +6,7 @@ name: CI image
 # copy; <tag> is a hash of the files the image is built from, so a pull request
 # that changes them gets its own tag and every other branch keeps theirs. A
 # workflow calls this one first and runs its jobs in the `image` output; the
-# caller's job needs `packages: write` for a build.
+# caller's job needs `packages: write` for a build and `actions: read`.
 #
 # Only push, schedule, workflow_dispatch and same-repository pull_request runs
 # push the image. A fork's pull request whose tag is missing stops in resolve.
@@ -14,6 +14,8 @@ name: CI image
 permissions:
   contents: read
   packages: read
+  # resolve reads this workflow's own runs (a caller's job grants it too).
+  actions: read
 
 on:
   workflow_call:
@@ -81,6 +83,11 @@ jobs:
           # to the repository.
           CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
           CONTEXT: ${{ inputs.context }}
+          # github.workflow also names the caller in a called workflow.
+          CALLER: ${{ github.workflow != 'CI image' }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # A missing file must stop the run, not hash cat's empty output.
           set -o pipefail
@@ -112,18 +119,40 @@ jobs:
             set +f
           fi
           image="ghcr.io/${OWNER,,}/dynearthsol/$NAME:$tag"
-          if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
-            exists=true
-          elif grep -qiE 'manifest unknown|no such manifest' inspect.err; then
-            exists=false
-          else
-            echo "::error::docker manifest inspect $image failed: $(cat inspect.err)"
-            exit 1
-          fi
+          inspect() {
+            if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
+              exists=true
+            elif grep -qiE 'manifest unknown|no such manifest' inspect.err; then
+              exists=false
+            else
+              echo "::error::docker manifest inspect $image failed: $(cat inspect.err)"
+              exit 1
+            fi
+          }
+          inspect
           echo "$image: exists=$exists, can push=$CAN_PUSH"
           if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
             echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
             exit 1
+          fi
+          # A change of Dockerfile.ci starts this workflow's own run and its callers
+          # at once. If each built the missing tag, the tag would end as the last
+          # push and the jobs would pull different images under it; so a caller
+          # waits for the own run of the same event and commit. With none (a
+          # manual run, a push to another branch) or a tag deleted since, it builds.
+          if [[ "$exists" == false && "$CALLER" == true && "$NAME" == ci-env ]]; then
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-image.yml/runs?event=$EVENT&head_sha=$SHA" \
+                    --jq '.workflow_runs[0].id // empty')
+            if [[ -n "$run" ]]; then
+              url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+              echo "Waiting for $url, which builds $image"
+              if ! timeout 30m gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status > /dev/null; then
+                echo "::error::The run that builds $image failed or did not end in 30 min: $url"
+                exit 1
+              fi
+              inspect
+              echo "$image after that run: exists=$exists"
+            fi
           fi
           {
             echo "image=$image"

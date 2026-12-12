@@ -34,6 +34,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
 
   build:
     needs: ci-image

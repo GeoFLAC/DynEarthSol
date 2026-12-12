@@ -39,6 +39,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
 
   compile-matrix:
     strategy:

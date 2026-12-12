@@ -38,6 +38,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
 
   serial-vs-mpi:
     needs: ci-image
