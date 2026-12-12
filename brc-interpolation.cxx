@@ -109,11 +109,8 @@ static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd,
     if (dd < 1e-15) {
         e = nn_elem[0];
         bary.transform(q, e, r);
-        // r should be a permutation of [1, 0, 0]
-        // normalize r to remove round-off error
-        for (int d=0; d<NDIMS; d++)
-            r[d] = (r[d] > 0.9) ? 1 : 0;
-
+        for (int d=0; d<NDIMS; ++d)
+            r[d] = (r[d] > 0.9) ? 1.0 : 0.0;
         return e;
     }
 
@@ -597,23 +594,4 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         rs.avg_stress_n = std::move(new_avg_stress_n);
     }
 
-}
-
-
-void barycentric_node_interpolation_forT(const Variables &var,
-                                         const Barycentric_transformation &bary,
-                                         const array_t &input_coord,
-                                         const conn_t &input_connectivity,
-                                         const Support &input_support,
-					 const double_vec &inputtemperature,
-					 double_vec &outputtemperature)
-{
-    int_vec el(var.nnode);
-    brc_t brc(var.nnode);
-    prepare_interpolation(var, bary, input_coord, input_connectivity, input_support, brc, el,
-                          nullptr, [](int, int, int) {});
-
-    interpolate_field(brc, el, input_connectivity, inputtemperature, outputtemperature, var.nnode);
-
-    #pragma acc wait
 }

@@ -2080,7 +2080,7 @@ static void test_darcy_gravity_limit() {
         reset_material(*m);
         const double storage=hydraulic_inverse_biot_modulus(*m->var.mat,0);
         ContentRemap remap(m->param,m->var);
-        remap.transfer(m->param,m->var,m->coord,m->connectivity,false,{});
+        remap.transfer(m->param,m->var,m->coord,m->connectivity);
         m->pressure.assign(nn,2e5); m->pressure_increment.assign(nn,-500);
         for(int e=0;e<ne;++e) {
             strain[e][0]=.002;
@@ -2099,7 +2099,7 @@ static void test_darcy_gravity_limit() {
                   .6*(2e5-500)/1e5);
         }
         ContentRemap fixed(m->param,m->var);
-        fixed.transfer(m->param,m->var,m->coord,m->connectivity,false,{});
+        fixed.transfer(m->param,m->var,m->coord,m->connectivity);
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
         std::fill(flags->begin(),flags->end(),BOUNDZ1); m->param.bc.hbc_type[iboundz1] = hbc_hold_initial_pressure;
@@ -2116,7 +2116,7 @@ static void test_darcy_gravity_limit() {
         for (int e = 0; e < ne; ++e)
             m->stress[e][0] = -1e6;
         ContentRemap prescribed(m->param,m->var);
-        prescribed.transfer(m->param,m->var,m->coord,m->connectivity,false,{});
+        prescribed.transfer(m->param,m->var,m->coord,m->connectivity);
         prescribed.restore(m->param,m->var,*rate);
         check("remap sets the prescribed pressure exactly",m->pressure[0] == 2e5,1);
         double content_change = 0;
@@ -2142,6 +2142,66 @@ static void test_darcy_gravity_limit() {
         m->param.bc.hbc_type[iboundz1] = hbc_no_flow;
         m->var.strain=nullptr;
         m->param.control.has_poroelastic_pressure_feedback=feedback;
+    }
+    {
+        const double alpha = .6, pore_saturation_alpha = 2e-4;
+        const double target = -5000, interpolated = -1000, pending = -125;
+        const auto bishop = [pore_saturation_alpha](double pressure) {
+            return pressure*std::exp(pore_saturation_alpha*std::min(0.0,pressure));
+        };
+        m->strain.resize(ne,0.0);
+        m->var.strain = &m->strain;
+        p.biot_coeff = {alpha};
+        p.pore_saturation_option = {saturation_gardner};
+        p.pore_saturation_alpha = {pore_saturation_alpha};
+        p.pore_saturation_n = {0};
+        p.pore_saturation_residual = {.1};
+        p.is_plane_strain = NDIMS == 2;
+        double_vec stressyy(ne,0.0);
+        m->var.stressyy = &stressyy;
+        m->param.control.is_quasi_static = false;
+        (*flags)[0] = BOUNDZ1;
+        m->param.bc.hbc_type[iboundz1] = hbc_hold_initial_pressure;
+        reset_material(*m);
+        for (bool feedback : {false,true}) {
+            m->param.control.has_poroelastic_pressure_feedback = feedback;
+            for (bool pt : {true,false}) {
+                m->param.control.has_PT = pt;
+                const double interpolated_pending = feedback && pt ? pending+250 : pending;
+                m->pressure.assign(nn,target);
+                m->pressure_increment.assign(nn,pending);
+                ContentRemap remap(m->param,m->var);
+                remap.transfer(m->param,m->var,m->coord,m->connectivity);
+                for (int n = 1; n < nn; ++n) {
+                    m->pressure[n] = interpolated;
+                    m->pressure_increment[n] = interpolated_pending;
+                }
+                for (int e = 0; e < ne; ++e)
+                    for (int d = 0; d < NSTR; ++d) m->stress[e][d] = 0;
+                stressyy.assign(ne,0.0);
+                remap.restore(m->param,m->var,*rate);
+                check("unsaturated remap preserves Dirichlet pressure",m->pressure[0],target);
+                for (int n = 1; n < nn; ++n) {
+                    check("unsaturated remap restores free-node content",m->pressure[n],target);
+                    check("unsaturated remap restores pending pressure",m->pressure_increment[n],pending);
+                }
+                for (int e = 0; e < ne; ++e) {
+                    double before = 0, after = 0;
+                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                        const int n = m->connectivity[e][j];
+                        const double offset = pt ? (n == 0 ? pending : interpolated_pending) : 0;
+                        before += bishop((n == 0 ? target : interpolated)+offset);
+                        after += bishop(m->pressure[n]+(pt ? m->pressure_increment[n] : 0));
+                    }
+                    for (int d = 0; d < NDIMS; ++d)
+                        check("unsaturated remap preserves effective stress",
+                              m->stress[e][d]+alpha*after/NODES_PER_ELEM,alpha*before/NODES_PER_ELEM);
+                    if (p.is_plane_strain)
+                        check("unsaturated remap preserves transverse effective stress",
+                              stressyy[e]+alpha*after/NODES_PER_ELEM,alpha*before/NODES_PER_ELEM);
+                }
+            }
+        }
     }
     delete m->var.mat; delete flags; delete old_mean; delete rate; delete mass; delete m;
 }

@@ -8,6 +8,14 @@ volume by at most 1e-6, and the moving-domain controls, a rigid translation,
 add or remove the uniform excess content of the swept volume. This does not
 check total retained mass. Sealed viscous cases also check the pending
 fixed-stress contribution at the next physical step.
+
+With --unsaturated, check an independent sealed and drained unsaturated inventory,
+and a Gardner column compacted until its Bishop-weighted dilatation would make
+the content fall with pressure. The remesh correction leaves the strain
+unchanged, so the inventory after it keeps the Bishop weight of the pressure
+before it. --storage-option 1 runs these three cases with the fluid storage
+of the pores weighted by saturation (mat.pore_saturation_storage_option),
+which takes phi0/K_f*(1 - S)*p from the inventory.
 """
 import argparse
 import json
@@ -19,17 +27,27 @@ import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
+sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional'), str(ROOT/'benchmarks/poromechanics')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
+from unsaturated_reference import SaturationLaw
 
 
 from des_case import (biot_materials, initial_porosity, material_properties, mean_stress_modulus, read_config,
-                      reset_boundaries, run_des, run_model, write_json)
+                      reset_boundaries, pore_saturation_options, run_des, run_model, write_json)
 from des_test_utils import (checkpoint_array, checkpoint_arrays, checkpoint_file, edit_checkpoint,
                             fields, lumped_volumes, physical_differences, runtime_key,
                             simplex_gradients, simplex_heights, simplex_volumes)
 
-def configuration(case):
+# Gardner soil of low porosity and high residual saturation. Compacted by
+# more than phi*(1-Sr)/alpha_Biot = 1.25%, its Bishop-weighted dilatation
+# alpha*Se*eps_v falls with pressure faster than its pore water rises.
+COMPACTED_SOIL = SaturationLaw('gardner', 2e-4, sr=0.5)
+
+# bcflag bits of the faces whose hydraulic type 1 or 2 holds or prescribes pressure.
+PRESSURE_FACES = dict(x0=1, x1=2, y0=4, y1=8, z0=16, z1=32)
+
+
+def configuration(case, saturation_law=None):
     cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='flow', max_steps='3', has_marker_output='true',
                       has_output_during_remeshing='true')
@@ -55,6 +73,18 @@ def configuration(case):
                               use_global_velocity_scaling=str(case == 'gvs'))
     if case == 'uncoupled':
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
+    if saturation_law is not None:
+        cfg['mat'].update(pore_saturation_options(saturation_law))
+        cfg['ic']['hydrostatic_head'] = '-4'
+        if case == 'sealed':
+            cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
+    if case == 'compacted':
+        # A 2 m column above the water table, 10-30 kPa of suction, compacted
+        # about 2% by the top load in the first step.
+        cfg['mesh']['zlength'] = '2'
+        cfg['mat']['biot_coeff'] = '[0.8]'
+        cfg['ic'].update(porosity_by_mattype='[0.02]', hydrostatic_head='-3')
+        cfg['bc']['stress_val_z1'] = '-5e5'
     if case.startswith('domain'):
         cfg['sim']['max_steps'] = '1'
         cfg['mesh'].update(xlength='1', ylength='1', zlength='1', resolution='1',
@@ -77,7 +107,16 @@ def configuration(case):
     return cfg
 
 
-def inventories(model, frame, cfg, *, cell_volumes=None):
+def free_pressure_nodes(model, frame, cfg):
+    fixed = sum(bit for face, bit in PRESSURE_FACES.items()
+                if cfg.getint('bc', f'hbc_{face}', fallback=0) in (1, 2))
+    return (model.read_field(frame, 'bcflag').astype(int) & fixed) == 0
+
+
+def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, correction=0.):
+    """Volumes and mobile content of a frame. After an unsaturated remesh,
+    correction is the pressure shift of the free nodes; it leaves the strain
+    unchanged, so the dilatation keeps the Bishop weight from before it."""
     dim = int(model.ndims)
     x, cells = (model.read_field(frame, key) for key in ('coordinate', 'connectivity'))
     volume = simplex_volumes(x, cells) if cell_volumes is None else cell_volumes
@@ -106,11 +145,33 @@ def inventories(model, frame, cfg, *, cell_volumes=None):
     if not feedback:
         storage += alpha**2/mean_stress_modulus(dim, 1/compressibility('bulk_modulus'),
                                                1/compressibility('shear_modulus'))
-    pressure = model.read_field(frame, 'pore pressure')[cells].mean(axis=1)
-    strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
-    mobile = float(volume@(storage*pressure+(alpha*strain if feedback else 0)))
-    return dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
-                max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
+    nodal_pressure = model.read_field(frame, 'pore pressure')[cells]
+    pressure = nodal_pressure.mean(axis=1)
+    content = storage*pressure
+    chi = 1
+    if saturation_law is not None:
+        saturation = saturation_law.sat(nodal_pressure)
+        assert np.any(saturation < 1)
+        content += phi*(saturation.mean(axis=1)-1)
+        if cfg.getint('mat', 'pore_saturation_storage_option', fallback=0) == 1:
+            content -= phi0*compressibility('fluid_bulk_modulus')*((1-saturation)*nodal_pressure).mean(axis=1)
+        free = free_pressure_nodes(model, frame, cfg)[cells]
+        chi = saturation_law.se(nodal_pressure-correction*free).mean(axis=1)
+    if feedback:
+        strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
+        content += alpha*chi*strain
+    mobile = float(volume@content)
+    result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
+                  max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
+    if saturation_law is not None:
+        result['wet'] = bool(np.any(saturation == 1))
+        if feedback:
+            # Slope of the free nodes' content under a uniform pressure shift
+            # if the Bishop weight of the dilatation followed the shift.
+            nodal = np.atleast_1d(storage)[:, None] + \
+                (phi*(1-saturation_law.sr)+alpha*strain)[:, None]*saturation_law.dse(nodal_pressure)
+            result['moving_weight_slope'] = float(np.sum(volume[:, None]/cells.shape[1]*nodal*free))
+    return result
 
 
 def continuation(exe, folder, cfg, rows):
@@ -311,11 +372,12 @@ def effective_stress_remap(exe, folder, dim, method):
                 maximum_effective_stress_error_pa=max(errors))
 
 
-def viscous_bulk_stress_remap(exe, folder, dim, method):
+def viscous_bulk_stress_remap(exe, folder, dim, method, saturation_law=None):
     cfg = stationary_remesh_configuration(dim)
     dt = cfg.getfloat('control', 'fixed_dt')
     pt = method == 'pt'
-    p0 = 4e4
+    # The unsaturated run is at suction, where the equivalent pore pressure is Se*p.
+    p0 = 4e4 if saturation_law is None else -4e4
     cfg['control'].update(has_PT=str(pt).lower(), is_using_mixed_stress='true')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(p0))
     cfg['mat'].update(rheology_type='viscous', is_plane_strain='false',
@@ -326,12 +388,16 @@ def viscous_bulk_stress_remap(exe, folder, dim, method):
             cfg['bc'].update({f'hbc_{side}': '2', f'hbc_val_{side}': repr(p0),
                               f'num_hbc_period_{side}': '3', f'hbc_period_{side}_ratio': '[1, 1, 2]',
                               f'hbc_period_{side}_time_in_yr': json.dumps([0, jump, jump])})
+    if saturation_law is not None:
+        cfg['mat'].update(pore_saturation_options(saturation_law))
     mat = material_properties(cfg)
+    # Mechanical pressure: p0 in both methods, the PT pending increment included.
+    bishop = p0 if saturation_law is None else float(saturation_law.se(p0))*p0
     seed = run_model(exe, folder, cfg, 'seed')
     assert seed.ndims == dim
     x, cells = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
     dilatation = -1e-3 * x[cells, 0].mean(axis=1)
-    total = mat['bulk'] * dilatation - mat['biot'] * p0
+    total = mat['bulk'] * dilatation - mat['biot'] * bishop
 
     def with_normals(field, normal):
         field[:, :dim] = normal[:, None]
@@ -353,13 +419,14 @@ def viscous_bulk_stress_remap(exe, folder, dim, method):
                                     ('strain', 'pore pressure', 'stress'))
         np.testing.assert_allclose(pressure, (2 if pt else 1)*p0, rtol=1e-9, atol=1e-6)
         mean = stress[:, :dim].mean(axis=1)
-        expected = mat['bulk'] * strain[:, :dim].sum(axis=1) - mat['biot'] * p0
+        expected = mat['bulk'] * strain[:, :dim].sum(axis=1) - mat['biot'] * bishop
         counts.append(len(strain))
         errors.append(float(np.max(np.abs(mean - expected))))
     assert counts[0] != counts[1]
     np.testing.assert_allclose(errors, 0., rtol=0, atol=1e-5,
                                err_msg='Viscous mean total stress before and after remeshing (Pa)')
-    return dict(case=f'{method}-viscous-bulk-stress', dimension=dim, cells_before_after=counts,
+    suffix = '' if saturation_law is None else '-unsaturated'
+    return dict(case=f'{method}-viscous-bulk-stress{suffix}', dimension=dim, cells_before_after=counts,
                 mean_stress_errors_pa=errors)
 
 
@@ -602,69 +669,108 @@ def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
                 next_inventory_error=float(abs(defect)))
 
 
+def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
+    """Remesh budget and exact restart of one configuration() case."""
+    folder.mkdir()
+    cfg = configuration(case, law)
+    if storage_option:
+        cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
+    run_des(exe, folder, 'input', cfg)
+    model = Dynearthsol(str(folder/'flow'))
+    dim = int(model.ndims)
+    if ndims is not None:
+        assert dim == ndims
+    rows = scan_frames(model.modelname)
+    pairs = [(a, b) for a, b in zip(rows, rows[1:]) if a['steps'] == b['steps'] and a['time'] == b['time']]
+    remeshes = [(a, b) for a, b in pairs
+                if not np.array_equal(*(model.read_field(r['frame'], 'coordinate') for r in (a, b)))]
+    log = (folder/'input.log').read_text()
+    budgets = [tuple(map(float, m)) for m in re.findall(
+        r'(?:Biot|Unsaturated) content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+); '
+        r'dp \[Pa\] = (\S+);', log)]
+    mobile_changes = [added-removed+reaction for removed, added, reaction, _ in budgets]
+    assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
+    if case in ('porosity', 'stiff-fluid'):
+        assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
+    defects, pore_defects, slopes = [], [], []
+    for i, (a, b) in enumerate(remeshes):
+        before = inventories(model, a['frame'], cfg, saturation_law=law)
+        after = inventories(model, b['frame'], cfg, saturation_law=law, correction=budgets[i][3])
+        if case in ('drained', 'sealed') and law is not None:
+            assert before['wet'], (case, a['frame'])
+        if 'moving_weight_slope' in before:
+            slopes.append(before['moving_weight_slope'])
+        scale = max(abs(before['mobile']), 1e-20)
+        if case == 'domain-prescribed':
+            for row in (a, b):
+                frame = row['frame']
+                z = model.read_field(frame, 'coordinate')[:, -1]
+                pressure = model.read_field(frame, 'pore pressure')
+                np.testing.assert_array_equal(pressure[z == z.min()], 40000)
+        elif case.startswith('domain'):
+            swept = before['mobile']*(after['volume']/before['volume']-1)
+            assert abs(mobile_changes[i]-swept) < 1e-10*scale, (case, a['frame'], mobile_changes[i], swept)
+        else:
+            assert abs(after['volume']/before['volume']-1) < 1e-6, (case, a['frame'], before['volume'], after['volume'])
+        if case in ('porosity', 'stiff-fluid'):
+            pore_defects.append(abs(after['pore_volume']/before['pore_volume']-1))
+            assert pore_defects[-1] < 1e-6, (a['frame'], b['frame'], pore_defects[-1])
+        defect = after['mobile']-before['mobile']-mobile_changes[i]
+        defects.append(abs(defect)/scale)
+        assert defects[-1] < 1e-10, (case, a['frame'], b['frame'], defect)
+    if case == 'compacted':
+        # The remesh reaches a state where the content would fall as the
+        # free pressure rises if the dilatation weight followed it.
+        assert min(slopes) < 0, slopes
+    if case.startswith('domain'):
+        before, after = (inventories(model, r['frame'], cfg, saturation_law=law) for r in remeshes[-1])
+        np.testing.assert_allclose(after['volume']-before['volume'],
+                                  1e-4 if case == 'domain-add' else -1e-4, rtol=1e-7)
+        exact = 0
+    else:
+        exact = continuation(exe, folder, cfg, rows)
+    record = dict(case=case, maximum_relative_remap_defect=max(defects),
+                  exact_restart_payloads=exact, remeshes=len(remeshes))
+    if pore_defects:
+        record['maximum_relative_pore_volume_defect'] = max(pore_defects)
+    if slopes:
+        record['minimum_moving_weight_slope_m3_per_pa'] = min(slopes)
+    return record, dim
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, choices=(2, 3))
+    parser.add_argument('--unsaturated', action='store_true')
+    parser.add_argument('--storage-option', type=int, choices=(0, 1), default=0,
+                        help='mat.pore_saturation_storage_option of the unsaturated remesh cases')
     args = parser.parse_args()
+    if args.storage_option and not args.unsaturated:
+        parser.error('--storage-option needs --unsaturated')
     exe, output = args.executable.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     records = []
-    for case in ('drained', 'sealed', 'explicit', 'gvs',
-                 'uncoupled', 'domain-add', 'domain-remove', 'domain-prescribed', 'porosity', 'stiff-fluid'):
-        folder = output/case
-        folder.mkdir()
-        cfg = configuration(case)
-        run_des(exe, folder, 'input', cfg)
-        model = Dynearthsol(str(folder/'flow'))
-        dim = int(model.ndims)
-        if args.ndims is not None:
-            assert dim == args.ndims
-        rows = scan_frames(model.modelname)
-        pairs = [(a, b) for a, b in zip(rows, rows[1:]) if a['steps'] == b['steps'] and a['time'] == b['time']]
-        remeshes = [(a, b) for a, b in pairs
-                    if not np.array_equal(*(model.read_field(r['frame'], 'coordinate') for r in (a, b)))]
-        log = (folder/'input.log').read_text()
-        mobile_changes = [added-removed+reaction for removed, added, reaction in
-                          (map(float, m) for m in re.findall(
-                              r'Biot content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+);', log))]
-        assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
-        if case in ('porosity', 'stiff-fluid'):
-            assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
-        defects, pore_defects = [], []
-        for i, (a, b) in enumerate(remeshes):
-            before, after = (inventories(model, r['frame'], cfg) for r in (a, b))
-            scale = max(abs(before['mobile']), 1e-20)
-            if case == 'domain-prescribed':
-                for row in (a, b):
-                    frame = row['frame']
-                    z = model.read_field(frame, 'coordinate')[:, -1]
-                    pressure = model.read_field(frame, 'pore pressure')
-                    np.testing.assert_array_equal(pressure[z == z.min()], 40000)
-            elif case.startswith('domain'):
-                swept = before['mobile']*(after['volume']/before['volume']-1)
-                assert abs(mobile_changes[i]-swept) < 1e-10*scale, (case, a['frame'], mobile_changes[i], swept)
-            else:
-                assert abs(after['volume']/before['volume']-1) < 1e-6, (case, a['frame'], before['volume'], after['volume'])
-            if case in ('porosity', 'stiff-fluid'):
-                pore_defects.append(abs(after['pore_volume']/before['pore_volume']-1))
-                assert pore_defects[-1] < 1e-6, (a['frame'], b['frame'], pore_defects[-1])
-            defect = after['mobile']-before['mobile']-mobile_changes[i]
-            defects.append(abs(defect)/scale)
-            assert defects[-1] < 1e-10, (case, a['frame'], b['frame'], defect)
-        if case.startswith('domain'):
-            before, after = (inventories(model, r['frame'], cfg) for r in remeshes[-1])
-            np.testing.assert_allclose(after['volume']-before['volume'],
-                                      1e-4 if case == 'domain-add' else -1e-4, rtol=1e-7)
-            exact = 0
-        else:
-            exact = continuation(exe, folder, cfg, rows)
-        records.append(dict(case=case, maximum_relative_remap_defect=max(defects),
-                            exact_restart_payloads=exact, remeshes=len(remeshes)))
-        if pore_defects:
-            records[-1]['maximum_relative_pore_volume_defect'] = max(pore_defects)
+    saturation_law = SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1) if args.unsaturated else None
+    cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs',
+                                                    'uncoupled', 'domain-add', 'domain-remove',
+                                                    'domain-prescribed', 'porosity', 'stiff-fluid')
+    for case in cases:
+        law = COMPACTED_SOIL if case == 'compacted' else saturation_law
+        record, dim = remap_case(exe, output/case, case, law, args.ndims, args.storage_option)
+        records.append(record)
         print('PASS fluid remap', case, flush=True)
+    if args.storage_option:
+        write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
+        return
+    if saturation_law is not None:
+        for method in ('explicit', 'pt'):
+            case = f'{method}-viscous-bulk-stress-unsaturated'
+            records.append(viscous_bulk_stress_remap(exe, output/case, dim, method, saturation_law))
+            print('PASS fluid remap', case, flush=True)
+        write_json(output/'summary.json', dict(passed=True, cases=records))
+        return
     if dim == 2:
         records.append(depth_boundary_restart(exe, output/'depth-boundary-restart'))
         print('PASS depth-dependent boundary remesh restart', flush=True)

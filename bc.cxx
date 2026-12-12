@@ -2191,10 +2191,10 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         }
         double load = 0;
         if (viscous && porous) {
-            // The pore load, with the retained pressure at the mechanical time.
+            // The pore load, with the retained equivalent pore pressure at the mechanical time.
             const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
                                                    lagged, true);
-            load = var.mat->alpha_biot(e) * (p.mean + p.increment);
+            load = var.mat->alpha_biot(e) * (p.equivalent + p.equivalent_increment);
         }
         else if (water_load) {
             // The water load at the element's top, as the top boundary carries it; every top
