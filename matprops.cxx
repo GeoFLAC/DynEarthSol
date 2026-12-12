@@ -998,7 +998,7 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
     }
 
     KelvinMatrix fluidity{};
-    RunningMinimum ratio;
+    const double min_ratio = a.min_ratio[e];
     const auto scale = [&](double factor) {
         for (auto& row : fluidity)
             for (double& value : row) value *= factor;
@@ -1006,20 +1006,21 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
     viscosity = mix_fluidity(e,
         [&](int m, double weight) {
             const auto& r = a.mode_ratios[m];
-            scale(ratio.update(*std::min_element(r.begin(), r.end())));
             for (int i = 0; i < FULL_NDIMS; ++i)
-                add_scaled(fluidity, weight * ratio.relative(r[i]), a.mode_fluidity[m][i]);
+                add_scaled(fluidity, weight * (min_ratio / r[i]), a.mode_fluidity[m][i]);
         },
         scale);
-    scale(1 / (viscosity * ratio.reference));
 
     // (C^-1 + dt M/2) dS = dE - dt M S_old + C^-1 dP I.
+    // The sum above holds M scaled by the reference mode viscosity.
+    const double dt_over_eta = dt / (viscosity * min_ratio);
     KelvinMatrix system = elastic;
-    add_scaled(system, 0.5 * dt, fluidity);
+    add_scaled(system, 0.5 * dt_over_eta, fluidity);
     for (int i = 0; i < KELVIN_DIM; ++i) {
         rhs[i] = strain[i];
         for (int j = 0; j < KELVIN_DIM; ++j)
-            rhs[i] += pressure_shift * elastic[i][j] * identity[j] - dt * fluidity[i][j] * old[j];
+            rhs[i] += pressure_shift * elastic[i][j] * identity[j] -
+                dt_over_eta * fluidity[i][j] * old[j];
     }
     return solve_cholesky(cholesky(system), rhs);
 }

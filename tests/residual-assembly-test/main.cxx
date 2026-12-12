@@ -2757,9 +2757,6 @@ static void test_ti_solvers_agree()
     }
 }
 
-// The viscosity 2^1023 with ratios scaled by 2^-1026 gives the mode viscosities
-// of the viscosity 1/8 with unit scale, while the reciprocal of each scaled
-// ratio exceeds the largest double. Both updates must give the same stresses.
 // A material without markers leaves the stresses of both updates unchanged,
 // whatever its viscosity ratios.
 static void test_ti_unused_material()
@@ -2776,6 +2773,9 @@ static void test_ti_unused_material()
     }
 }
 
+// The viscosity 2^1023 with ratios scaled by 2^-1026 gives the mode viscosities
+// of the viscosity 1/8 with unit scale, while the reciprocal of each scaled
+// ratio exceeds the largest double. Both updates must give the same stresses.
 static void test_ti_extreme_viscosity_ratios()
 {
     std::printf("[TI viscosity ratios below the reciprocal of the largest double]\n");
