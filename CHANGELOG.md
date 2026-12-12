@@ -95,7 +95,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   Version 1 checkpoints load with both flags disabled in the saved controls.
 - `control.has_shear_heating` accumulates accepted viscous, plastic and
   frictional work for the next thermal solve. Viscous heat uses the same
-  interval as the constitutive update. With saturated poroelastic feedback,
+  interval as the constitutive update and the same mode viscosities for TI
+  Maxwell. With saturated poroelastic feedback,
   plastic pressure work uses `mat.failure_pressure_coeff`. Negative work of an
   accepted return is reported and adds no heat. Checkpoints and remeshing carry
   pending heat with the mechanical state. Eh Tan co-authored the shear-heating

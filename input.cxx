@@ -1765,8 +1765,6 @@ static void read_anisotropy(const opt::Registry &vm, Param &p)
         die(EXIT_CONFIG_VALUE, "TI stiffness requires elastic or maxwell rheology. TI viscosity requires maxwell.");
     if (elasticity && p.control.has_thermal_pressurization)
         die(EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness.");
-    if (maxwell && p.control.has_shear_heating)
-        die(EXIT_CONFIG_VALUE, "Shear heating does not support TI Maxwell rheology.");
     if (maxwell && !(mat.visc_min > 0 && std::isfinite(mat.visc_max)))
         die(EXIT_CONFIG_VALUE, "TI Maxwell rheology requires finite positive viscosity limits.");
     if (p.control.has_PT || p.control.use_global_velocity_scaling)

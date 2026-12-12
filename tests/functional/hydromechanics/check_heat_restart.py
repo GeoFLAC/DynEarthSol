@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check pending plastic heat, aging EP-RSF work and checkpoint guards."""
+"""Check pending shear heat, aging EP-RSF work and checkpoint guards."""
 
 import argparse
 import copy
@@ -42,6 +42,39 @@ def reject(exe, folder, cfg, name, reason):
     cfg = copy.deepcopy(cfg)
     cfg['sim']['modelname'] = name
     expect_exit(exe, folder, name, cfg, 22, message=reason)
+
+
+def ti_maxwell_case(exe, folder, dim):
+    dt, steps = 0.005, 8
+    tau0, viscosity, ratio = 5e7, 1e8, 0.25
+    cfg = heat.configuration(dim, 'explicit', dt, steps)
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0')
+    initial = [0., 0., tau0] if dim == 2 else [0., 0., 0., 0., tau0, 0.]
+    cfg['ic']['initial_stress'] = repr(initial)
+    cfg['mat'].update(rheology_type='maxwell', ti_axis='[0, 0, 1]',
+                      ti_viscosity_ratios=repr([ratio, 0.5, 2]),
+                      min_viscosity=repr(viscosity), max_viscosity=repr(viscosity))
+
+    # With fixed strain the midpoint update relaxes the axis-containing shear
+    # by the factor below. Its lost elastic energy must enter the heat budget.
+    half_step = 0.5 * heat.SHEAR * dt / (viscosity * ratio)
+    factor = (1 - half_step) / (1 + half_step)
+
+    def lost_elastic_energy(time):
+        shear = tau0 * factor**np.rint(time/dt)
+        return (tau0*tau0 - shear*shear) / (2 * heat.SHEAR)
+
+    base = heat.run(exe, folder, cfg)
+    assert base.ndims == dim
+    result = heat.analyze(base, reference=lost_elastic_energy)
+    assert len(result['rows']) == steps + 1 and result['rows'][1]['pending'] > 0
+    restart = copy.deepcopy(cfg)
+    restart['sim'].update(is_restarting='true', restarting_from_modelname=base.modelname,
+                          restarting_from_frame=str(steps//2))
+    resumed = heat.run(exe, folder, restart, 'resumed')
+    result['exact_continuation_payloads'] = heat.continuation(base, resumed)
+    write_json(folder/'summary.json', result)
+    return result
 
 
 def legacy_dt_checkpoint(exe, legacy_exe, folder):
@@ -252,7 +285,9 @@ def main():
     parser.add_argument('executable', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, choices=(2, 3), default=2)
-    parser.add_argument('--study', action='store_true', help='Run only the prescribed RSF shear-cell study.')
+    case = parser.add_mutually_exclusive_group()
+    case.add_argument('--study', action='store_true', help='Run only the prescribed RSF shear-cell study.')
+    case.add_argument('--ti-maxwell', action='store_true', help='Run the CPU TI Maxwell relaxation and restart check.')
     parser.add_argument('--coupled', action='store_true', help='Include sealed porosity and fluid thermal expansion.')
     parser.add_argument('--dt', type=float, default=.005)
     parser.add_argument('--steps', type=int, default=12)
@@ -260,6 +295,13 @@ def main():
                         help='Version 1 executable for wet conduction and nonzero-step restart.')
     args = parser.parse_args()
     exe, folder = args.executable.resolve(), args.output.resolve()
+    if args.ti_maxwell:
+        folder.mkdir(parents=True, exist_ok=False)
+        result = ti_maxwell_case(exe, folder, args.ndims)
+        print(json.dumps({key: result[key] for key in ('dimensions', 'saved_frames',
+                          'balance_error_over_yield_volume', 'work_error_over_yield_volume',
+                          'exact_continuation_payloads')}, indent=2))
+        return
     if args.study:
         result = rsf_case(exe, folder, args.ndims, args.dt, args.steps, args.coupled)
         shutil.copy2(__file__, folder/'checker.py')

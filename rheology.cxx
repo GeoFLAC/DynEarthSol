@@ -2296,12 +2296,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
         const double pore_start_trace = plastic_pore_coefficient != 0
             ? trace(s) + (var.mat->is_plane_strain ? syy : 0) : 0;
-        double heat_start[NSTR];
-        const double heat_syy_start = syy;
-        if (shear_heating)
-            for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
-        bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
-        bool heat_has_syy = var.mat->is_plane_strain;
 
         // anti-mesh locking correction on strain rate
         {
@@ -2362,13 +2356,22 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (uses_ti) {
             const double bulk_shift = maxwell_material && param.mat.ti_stiffness.empty()
                 ? var.mat->bulkm(e) * (maxwell_dv - trace(de)) : 0;
+            double viscous_work = 0;
             const auto increment = var.mat->ti_stress_increment(
                 e, kelvin_components(de, 0), kelvin_components(s, syy),
-                strain_dt, bulk_shift + dpp, viscosity[e]);
+                strain_dt, bulk_shift + dpp, viscosity[e], shear_heating ? &viscous_work : nullptr);
             apply_kelvin_increment(s, syy, increment);
+            if (shear_heating) (*var.shear_heating_rate)[e] = viscous_work / var.dt;
             continue;
         }
 #endif
+
+        double heat_start[NSTR];
+        const double heat_syy_start = syy;
+        if (shear_heating)
+            for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
+        bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
+        bool heat_has_syy = var.mat->is_plane_strain;
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:

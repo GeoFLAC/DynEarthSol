@@ -288,11 +288,6 @@ REJECTED += [
                    "has_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = yes"),
            replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]")),
      EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness"),
-    ("shear heating with TI Maxwell rheology",
-     chain(replace("rheology_type = elastic", "rheology_type = maxwell"),
-           replace("has_thermal_diffusion = no", "has_thermal_diffusion = no\nhas_shear_heating = yes"),
-           mat_lines("ti_viscosity_ratios = [1, 2, 3]")),
-     EXIT_CONFIG_VALUE, "Shear heating does not support TI Maxwell rheology"),
 ]
 
 # (name, edit, check on the files the run leaves in its directory)

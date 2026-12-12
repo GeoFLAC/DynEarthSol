@@ -98,8 +98,10 @@ public:
     // over the modes of the element's materials.
     double ti_stiffness_bound(int e) const;
     double ti_min_viscosity_ratio(int e) const;
+    // Viscous work, when requested, is per unit volume over dt.
     KelvinVector ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& stress,
-                                     double dt, double pressure_shift, double& viscosity) const;
+                                     double dt, double pressure_shift, double& viscosity,
+                                     double* viscous_work) const;
 
     #pragma acc routine seq
     double rho(int e) const;

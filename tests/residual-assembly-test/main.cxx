@@ -3144,6 +3144,11 @@ static void test_transverse_isotropy()
     auto& p = maxwell_f.m->param.mat;
     p.visc_min = p.visc_max = 100;
     p.ti_viscosity_ratios = {0.25, 0.5, 2};
+    auto& model = *maxwell_f.m;
+    double_vec power(model.var.nelem, 0), pending(model.var.nelem, 0);
+    model.var.shear_heating_rate = &power;
+    model.var.pending_shear_heat = &pending;
+    model.param.control.has_shear_heating = true;
     maxwell_f.set_material();
     for (int e = 0; e < maxwell_f.m->var.nelem; ++e) {
         auto s = maxwell_f.m->stress[e];
@@ -3176,6 +3181,24 @@ static void test_transverse_isotropy()
 #ifdef THREED
     check("TI transverse shear relaxation", maxwell_f.m->stress[0][3], 10 * factor(transverse_rate));
 #endif
+    const double axis_mid = 10 * (1 + factor(c.l / 25));
+    const double transverse_mid = 0.5 * (20 + transverse);
+    const double extension_mid = 0.5 * (150 + axial_difference);
+    double power_ref = axis_mid*axis_mid / 25 + transverse_mid*transverse_mid / 50 +
+        extension_mid*extension_mid / (3 * 200);
+#ifdef THREED
+    power_ref += 0.25 * transverse_mid*transverse_mid / 50;
+#endif
+    ShearHeatReport report;
+    accumulate_shear_heat(model.var, report);
+    for (int e = 0; e < model.var.nelem; ++e) {
+        check("TI Maxwell power from the three relaxing modes", power[e], power_ref);
+        check("TI Maxwell work enters the pending heat", pending[e], dt * power_ref * model.volume[e]);
+    }
+    const double spherical[3] = {-1e9, -1e9, -1e9};
+    maxwell_f.set_principal(spherical);
+    maxwell_f.update();
+    for (double value : power) check("spherical stress produces no TI Maxwell heat", value, 0);
 
     MaterialFixture coupled(MatProps::rh_elastic, 0.8);
     coupled.m->param.control.has_poroelastic_pressure_feedback = true;
@@ -3191,7 +3214,7 @@ static void test_transverse_isotropy()
 #endif
 }
 
-// Stresses after one update of two materials: material 0 is TI about n,
+// Stress and viscous power after one update. Material 0 is TI about n,
 // material 1 is isotropic with unit viscosity ratios, so giving it the axis n
 // or another axis leaves it unchanged. Element 1 holds both materials: with n
 // they form one axis group and take the closed form in the axis frame, with
@@ -3199,8 +3222,8 @@ static void test_transverse_isotropy()
 // viscosity times the ratios [0.25, 1, 2] and [1, 1, 1], all scaled by
 // ratio_scale, gives the mode viscosities. With unused_ratio, a third material
 // on a third axis with that ratio in every mode has no markers.
-static std::vector<double> ti_two_material_stresses(int model, const double axis[3], double viscosity,
-                                                    double ratio_scale, double unused_ratio = 0)
+static std::vector<double> ti_two_material_update(int model, const double axis[3], double viscosity,
+                                                  double ratio_scale, double unused_ratio = 0)
 {
     const double n[3] = {0.6, 0, 0.8};
     const int z = NDIMS - 1, xz = NDIMS == 2 ? 2 : 4;
@@ -3209,6 +3232,9 @@ static std::vector<double> ti_two_material_stresses(int model, const double axis
     auto& p = m.param.mat;
     m.param.control.has_hydraulic_diffusion = false;
     m.param.control.is_using_mixed_stress = false;
+    m.param.control.has_shear_heating = true;
+    double_vec power(m.var.nelem, 0);
+    m.var.shear_heating_rate = &power;
     p.nmat = 2;
     m.param.ic.porosity = {0.2, 0.2};
     for (auto& marks : m.markers) marks = {4, 0};
@@ -3258,6 +3284,7 @@ static std::vector<double> ti_two_material_stresses(int model, const double axis
     for (int e = 0; e < m.var.nelem; ++e) {
         for (int d = 0; d < NSTR; ++d) result.push_back(m.stress[e][d]);
         result.push_back((*f.yy)[e]);
+        result.push_back(power[e]);
     }
     return result;
 }
@@ -3268,8 +3295,8 @@ static void test_ti_solvers_agree()
 {
     std::printf("[closed-form and 6 x 6 TI updates]\n");
     for (int model : {MatProps::rh_elastic, MatProps::rh_maxwell}) {
-        const auto closed = ti_two_material_stresses(model, ti_axis_n, 100, 1);
-        const auto coupled = ti_two_material_stresses(model, ti_axis_other, 100, 1);
+        const auto closed = ti_two_material_update(model, ti_axis_n, 100, 1);
+        const auto coupled = ti_two_material_update(model, ti_axis_other, 100, 1);
         for (std::size_t i = 0; i < closed.size(); ++i)
             check(model == MatProps::rh_elastic ? "6 x 6 elastic update matches the closed form"
                                                 : "6 x 6 Maxwell update matches the closed form",
@@ -3283,9 +3310,9 @@ static void test_ti_unused_material()
 {
     std::printf("[TI material without markers]\n");
     for (const double* axis : {ti_axis_n, ti_axis_other}) {
-        const auto used = ti_two_material_stresses(MatProps::rh_maxwell, axis, 100, 1);
+        const auto used = ti_two_material_update(MatProps::rh_maxwell, axis, 100, 1);
         for (double unused_ratio : {std::ldexp(1.0, -1060), 1e300}) {
-            const auto with_unused = ti_two_material_stresses(MatProps::rh_maxwell, axis, 100, 1, unused_ratio);
+            const auto with_unused = ti_two_material_update(MatProps::rh_maxwell, axis, 100, 1, unused_ratio);
             for (std::size_t i = 0; i < used.size(); ++i)
                 check(axis == ti_axis_n ? "closed form with an unused material" : "6 x 6 solve with an unused material",
                       with_unused[i], used[i]);
@@ -3300,9 +3327,9 @@ static void test_ti_extreme_viscosity_ratios()
 {
     std::printf("[TI viscosity ratios below the reciprocal of the largest double]\n");
     for (const double* axis : {ti_axis_n, ti_axis_other}) {
-        const auto plain = ti_two_material_stresses(MatProps::rh_maxwell, axis, 0.125, 1);
-        const auto scaled = ti_two_material_stresses(MatProps::rh_maxwell, axis, std::ldexp(1.0, 1023),
-                                                     std::ldexp(1.0, -1026));
+        const auto plain = ti_two_material_update(MatProps::rh_maxwell, axis, 0.125, 1);
+        const auto scaled = ti_two_material_update(MatProps::rh_maxwell, axis, std::ldexp(1.0, 1023),
+                                                   std::ldexp(1.0, -1026));
         for (std::size_t i = 0; i < plain.size(); ++i)
             check(axis == ti_axis_n ? "closed form with scaled ratios" : "6 x 6 solve with scaled ratios",
                   scaled[i], plain[i]);

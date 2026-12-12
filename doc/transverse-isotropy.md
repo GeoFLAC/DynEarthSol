@@ -60,6 +60,11 @@ stresses through the normal block of the stiffness. The time-step estimate
 uses a row-sum bound of the stiffness and the smallest mode viscosity of the
 materials in each element.
 
+With `control.has_shear_heating`, the viscous work density is
+`dt s_mid : (M : s_mid)`, where `s_mid` is the midpoint deviatoric stress
+and `M` is the same element fluidity used by the Maxwell update.
+The existing heat balance deposits this work on the next physical step.
+
 ## Transport
 
 Each transport law multiplies its scalar property by a dimensionless,
@@ -140,7 +145,6 @@ TI rheology (`ti_stiffness` or `ti_viscosity_ratios`) requires:
 - with TI stiffness and hydraulics, incompressible grains (`biot_coeff = 1`,
   no `bulk_modulus_s`)
 - isotropic elastic stiffness for thermal pressurization
-- shear heating disabled for the TI Maxwell update
 - fully saturated pores (`pore_saturation_option = [0]`)
 
 Transport tensors run in every build. Permeability tensors also require

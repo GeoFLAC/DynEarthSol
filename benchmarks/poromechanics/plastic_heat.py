@@ -115,7 +115,7 @@ def analyze(model, elastic=False, initial_generated=0., reference=None, capacity
         rows.append(dict(time=time, step=row['steps'], stored=stored, pending=float(pending),
                          generated=float(generated), reference=target, power=float(power)))
     assert worst_balance < 2e-11, ('heat+pending != accepted work', worst_balance)
-    assert worst_work < 2e-11, ('plastic work reference', worst_work)
+    assert worst_work < 2e-11, ('accepted work reference', worst_work)
     if elastic:
         assert all(r['power'] == 0 and r['pending'] == 0 and r['stored'] == 0 for r in rows)
     return dict(dimensions=dim, nodes=len(x), elements=len(conn), saved_frames=len(rows),
