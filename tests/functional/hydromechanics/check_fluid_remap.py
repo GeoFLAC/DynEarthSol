@@ -73,7 +73,7 @@ def configuration(case, saturation_law=None):
     if case in ('explicit', 'gvs'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
-    if case == 'uncoupled':
+    if case in ('uncoupled', 'uncoupled-thermal'):
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
     if saturation_law is not None:
         cfg['mat'].update(pore_saturation_options(saturation_law))
@@ -87,6 +87,14 @@ def configuration(case, saturation_law=None):
         cfg['mat']['biot_coeff'] = '[0.8]'
         cfg['ic'].update(porosity_by_mattype='[0.02]', hydrostatic_head='-3')
         cfg['bc']['stress_val_z1'] = '-5e5'
+    if case in ('thermal', 'uncoupled-thermal'):
+        cfg['control']['has_thermal_pressurization'] = 'true'
+        cfg['mat'].update(alpha='[3e-5]', fluid_alpha='[2e-4]')
+        cfg['ic'].update(temperature_option='4', temperature_background='273',
+                         temperature_anomaly_amplitude='10', temperature_anomaly_xcenter='.5',
+                         temperature_anomaly_ycenter='.5', temperature_anomaly_zcenter='-5',
+                         temperature_anomaly_xwidth='1', temperature_anomaly_ywidth='1',
+                         temperature_anomaly_zwidth='3')
     if case.startswith('domain'):
         cfg['sim']['max_steps'] = '1'
         cfg['mesh'].update(xlength='1', ylength='1', zlength='1', resolution='1',
@@ -159,6 +167,15 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, fr
         if frozen_dilatation is None:
             content += alpha*chi*strain
     mobile = float(volume@content) + (frozen_dilatation if frozen_dilatation is not None else 0.)
+    if cfg.getboolean('control', 'has_thermal_pressurization', fallback=False):
+        expansion = average(json.loads(cfg['mat']['alpha']))
+        fluid_expansion = average(json.loads(cfg['mat']['fluid_alpha']))
+        beta = phi*fluid_expansion+(alpha-phi)*expansion
+        if not feedback:
+            bulk, shear = 1/compressibility('bulk_modulus'), 1/compressibility('shear_modulus')
+            beta -= alpha*bulk*expansion/mean_stress_modulus(dim, bulk, shear)
+        temperature = model.read_field(frame, 'temperature')[cells].mean(axis=1)
+        mobile -= float(volume@(beta*(temperature-cfg.getfloat('bc', 'surface_temperature'))))
     result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
                   max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
     if saturation_law is not None:
@@ -776,7 +793,7 @@ def damage_repair_neighborhood(x, cells, flags, center, threshold):
     raise AssertionError(f'could not create a local mesh repair near {center}')
 
 
-def local_pressure_remap(exe, folder, dim, law, storage_option):
+def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False):
     cfg = stationary_remesh_configuration(dim)
     cfg['sim'].update(max_steps='0')
     cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
@@ -784,6 +801,9 @@ def local_pressure_remap(exe, folder, dim, law, storage_option):
                        min_quality='.1', remeshing_option='13',
                        mmg_remesh_defensive_quality_ratio='1.1', mmg_remesh_size_recovery_ratio='0')
     cfg['control'].update(has_moving_mesh='false', has_PT='true')
+    if thermal:
+        cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true')
+        cfg['mat'].update(alpha='[0]', fluid_alpha='[2e-4]')
     if law is not None:
         cfg['mat'].update(pore_saturation_options(law))
         cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
@@ -809,6 +829,10 @@ def local_pressure_remap(exe, folder, dim, law, storage_option):
     updates = {'coordinate': x, 'coord0': x, 'volume_old': simplex_volumes(x, cells),
                'pore pressure': pressure, 'pending pore pressure increment': increment,
                'steps': 1, 'strain': 0., 'stress': normal}
+    if thermal:
+        cfg['mat']['therm_cond'] = '[0]'
+        updates['temperature'] = cfg.getfloat('bc', 'surface_temperature') + \
+            30*np.sin(np.pi*x[:, -1]/1.4)**2*(1 + .5*np.sin(4*x[:, 0]))
     if dim == 2:
         updates['stressyy'] = total
     edit_checkpoint(folder/'seed.save.000000', replace=updates)
@@ -846,10 +870,13 @@ def local_pressure_remap(exe, folder, dim, law, storage_option):
     storage = mat['porosity']/mat['fluid_bulk'] + (alpha-mat['porosity'])/mat['grain_bulk']
     lag = alpha**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
 
-    def side_content(points, connectivity, p, dp):
+    def side_content(points, connectivity, p, dp, temperature):
         volumes = simplex_volumes(points, connectivity)
         values = p[connectivity]
         content = storage*values
+        if thermal:
+            beta = mat['porosity']*2e-4
+            content -= beta*(temperature[connectivity] - cfg.getfloat('bc', 'surface_temperature'))
         if law is not None:
             saturation = law.sat(values)
             content += mat['porosity']*(saturation-1)
@@ -862,10 +889,11 @@ def local_pressure_remap(exe, folder, dim, law, storage_option):
     changed_cells = new_cells[np.any(movable[new_cells], axis=1)]
     xs = new_x[changed_cells, 0]
     assert np.all((xs.max(axis=1) < 4) | (xs.min(axis=1) > 4))
-    target = side_content(x, cells, pressure, increment)
-    actual = side_content(new_x, new_cells, p_new, dp_new)
+    target = side_content(x, cells, pressure, increment, flow.read_field(before, 'temperature') if thermal else None)
+    actual = side_content(new_x, new_cells, p_new, dp_new, flow.read_field(after, 'temperature') if thermal else None)
     np.testing.assert_allclose(actual, target, rtol=1e-9, atol=1e-16)
-    return dict(case='two-local-pressure-repairs', untouched_nodes=int(untouched.sum()),
+    case = 'two-thermal-pressure-repairs' if thermal else 'two-local-pressure-repairs'
+    return dict(case=case, untouched_nodes=int(untouched.sum()),
                 nodes=len(new_x), mobile_residuals=(actual-target)[:, 0].tolist(),
                 buffer_residuals=(actual-target)[:, 1].tolist())
 
@@ -886,7 +914,7 @@ def main():
     records = []
     saturation_law = SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1) if args.unsaturated else None
     cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs',
-                                                    'uncoupled', 'domain-add', 'domain-remove',
+                                                    'thermal', 'uncoupled', 'uncoupled-thermal', 'domain-add', 'domain-remove',
                                                     'domain-prescribed', 'porosity', 'stiff-fluid')
     for case in cases:
         law = COMPACTED_SOIL if case == 'compacted' else saturation_law
@@ -896,6 +924,9 @@ def main():
     records.append(local_pressure_remap(exe, output/'local-pressure-remap', dim,
                                         saturation_law, args.storage_option))
     print('PASS two local pressure remaps', flush=True)
+    if saturation_law is None:
+        records.append(local_pressure_remap(exe, output/'thermal-pressure-remap', dim, None, 0, thermal=True))
+        print('PASS two local pressure remaps with thermal pressurization', flush=True)
     if args.storage_option:
         write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
         return

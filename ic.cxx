@@ -1026,6 +1026,24 @@ void initial_temperature(const Param &param, const Variables &var,
     case 3:
         radiogenic_heat_and_adiabat(param, var, temperature, radiogenic_source, ms, elemmarkers, markers_in_elem);
         break;
+    case 4:
+    case 5:
+        for (int n = 0; n < var.nnode; ++n) {
+            const auto x = (*var.coord)[n];
+            const double dx = (x[0]-param.ic.temperature_anomaly_xcenter)/param.ic.temperature_anomaly_xwidth;
+            const double dz = (x[NDIMS-1]-param.ic.temperature_anomaly_zcenter)/param.ic.temperature_anomaly_zwidth;
+            double r2 = dx*dx+dz*dz;
+#ifdef THREED
+            const double dy = (x[1]-param.ic.temperature_anomaly_ycenter)/param.ic.temperature_anomaly_ywidth;
+            r2 += dy*dy;
+#endif
+            double t = param.ic.temperature_background;
+            if (param.ic.temperature_option == 5)  // steady conduction across the layer
+                t = param.bc.surface_temperature - (param.bc.mantle_temperature -
+                    param.bc.surface_temperature) * x[NDIMS-1] / param.mesh.zlength;
+            temperature[n] = t+param.ic.temperature_anomaly_amplitude*std::exp(-r2);
+        }
+        break;
     case 91:
         read_external_temperature(param, var, *var.temperature);
         break;

@@ -38,6 +38,7 @@ def main():
                      surface_temperature='300', mantle_temperature='300')
     cfg['mat'].update(rho0='[1000]', alpha='[0]', heat_capacity='[1]', therm_cond='[40]',
                       bulk_modulus=f'[{bulk}]', shear_modulus=f'[{shear}]', fluid_bulk_modulus=f'[{fluid_bulk}]',
+                      fluid_rho0='[1000]', fluid_heat_capacity='[1]',
                       fluid_visc=f'[{mu}]', hydraulic_perm=f'[{mu*storage*diffusivity}]',
                       ti_permeability_ratios='[1, 3]', ti_conductivity_ratios='[3, 1]')
     cfg['mat']['pore_saturation_option'] = '[1]'
