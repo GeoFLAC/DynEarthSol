@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 #include "constants.hpp"
 #include "utils.hpp"
@@ -232,9 +233,408 @@ static const double_vec& table_or_empty(const double_vec *table)
 }
 
 
+DiffusionShape::DiffusionShape()
+{
+    for (int i = 0; i < NDIMS; ++i) matrix[i][i] = 1;
+}
+
+// Components are [xx, yy, zz, xy, xz, yz]; 2D keeps the x-z plane.
+DiffusionShape::DiffusionShape(const double_vec &components) : DiffusionShape()
+{
+    if (components.empty()) return;
+    const int slot[FULL_NDIMS][FULL_NDIMS] = {{0,3,4}, {3,1,5}, {4,5,2}};
+    for (int i = 0; i < NDIMS; ++i) {
+        const int a = (i == NDIMS - 1) ? FULL_NDIMS - 1 : i;
+        for (int j = 0; j < NDIMS; ++j) {
+            const int b = (j == NDIMS - 1) ? FULL_NDIMS - 1 : j;
+            matrix[i][j] = components[slot[a][b]];
+        }
+    }
+    update_bound();
+}
+
+void DiffusionShape::update_bound()
+{
+    bound = 0;
+    anisotropic = false;
+    for (int i = 0; i < NDIMS; ++i) {
+        double row = 0;
+        for (int j = 0; j < NDIMS; ++j) {
+            const double value = matrix[i][j];
+            row += std::abs(value);
+            anisotropic |= value != double(i == j);
+        }
+        bound = std::max(bound, row);
+    }
+}
+
+bool shapes_differ(const std::vector<double_vec>& shapes)
+{
+    if (shapes.empty()) return false;
+    const DiffusionShape first(shapes.front());
+    return std::any_of(shapes.begin() + 1, shapes.end(), [&](const double_vec& components) {
+        const DiffusionShape other(components);
+        for (int i = 0; i < NDIMS; ++i)
+            if (!std::equal(first.matrix[i], first.matrix[i] + NDIMS, other.matrix[i])) return true;
+        return false;
+    });
+}
+
+bool DiffusionShape::is_positive_definite() const
+{
+    if (!anisotropic) return true;
+    if (!(bound > 0 && std::isfinite(bound))) return false;
+    double lower[NDIMS][NDIMS] = {};
+    for (int i = 0; i < NDIMS; ++i)
+        for (int j = 0; j <= i; ++j) {
+            double pivot = matrix[i][j] / bound;
+            for (int k = 0; k < j; ++k) pivot -= lower[i][k] * lower[j][k];
+            if (i == j) {
+                if (!(pivot > 0)) return false;
+                lower[i][j] = std::sqrt(pivot);
+            } else {
+                lower[i][j] = pivot / lower[j][j];
+            }
+        }
+    return true;
+}
+
+namespace {
+template<std::size_t N> using Vector = std::array<double, N>;
+template<std::size_t N> using Matrix = std::array<Vector<N>, N>;
+using KelvinMatrix = Matrix<KELVIN_DIM>;
+
+template<std::size_t N>
+Matrix<N> cholesky(const Matrix<N>& a)
+{
+    Matrix<N> lower{};
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j <= i; ++j) {
+            double pivot = a[i][j];
+            for (std::size_t k = 0; k < j; ++k) pivot -= lower[i][k] * lower[j][k];
+            if (i == j && !(pivot > 0 && std::isfinite(pivot)))
+                die(EXIT_CONFIG_VALUE, "A material tensor is not numerically positive definite.");
+            lower[i][j] = i == j ? std::sqrt(pivot) : pivot / lower[j][j];
+        }
+    return lower;
+}
+
+template<std::size_t N>
+Vector<N> solve_cholesky(const Matrix<N>& lower, Vector<N> rhs)
+{
+    for (std::size_t i = 0; i < N; ++i) {
+        for (std::size_t j = 0; j < i; ++j) rhs[i] -= lower[i][j] * rhs[j];
+        rhs[i] /= lower[i][i];
+    }
+    for (std::size_t i = N; i-- > 0;) {
+        for (std::size_t j = i + 1; j < N; ++j) rhs[i] -= lower[j][i] * rhs[j];
+        rhs[i] /= lower[i][i];
+    }
+    return rhs;
+}
+
+template<std::size_t N>
+Matrix<N> inverse_spd(const Matrix<N>& matrix)
+{
+    const auto lower = cholesky(matrix);
+    Matrix<N> inverse{};
+    for (std::size_t j = 0; j < N; ++j) {
+        Vector<N> unit{};
+        unit[j] = 1;
+        const auto column = solve_cholesky(lower, unit);
+        for (std::size_t i = j; i < N; ++i) inverse[i][j] = inverse[j][i] = column[i];
+    }
+    return inverse;
+}
+
+template<std::size_t N>
+void add_scaled(Matrix<N>& target, double factor, const Matrix<N>& source)
+{
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j) target[i][j] += factor * source[i][j];
+}
+
+template<std::size_t N>
+double matrix_bound(const Matrix<N>& a)
+{
+    double bound = 0;
+    for (const auto& row : a) {
+        double sum = 0;
+        for (double value : row) sum += std::abs(value);
+        bound = std::max(bound, sum);
+    }
+    return bound;
+}
+
+Matrix<NDIMS> diffusion_matrix(const DiffusionShape& shape)
+{
+    Matrix<NDIMS> matrix;
+    for (int i = 0; i < NDIMS; ++i)
+        std::copy_n(shape.matrix[i], NDIMS, matrix[i].begin());
+    return matrix;
+}
+
+DiffusionShape diffusion_shape(const Matrix<NDIMS>& matrix)
+{
+    DiffusionShape shape;
+    for (int i = 0; i < NDIMS; ++i)
+        std::copy(matrix[i].begin(), matrix[i].end(), shape.matrix[i]);
+    shape.update_bound();
+    return shape;
+}
+
+// The shape shared by all materials, or the identity if they differ.
+DiffusionShape shared_shape(const std::vector<double_vec>& shapes)
+{
+    if (shapes.empty() || shapes_differ(shapes)) return DiffusionShape();
+    return DiffusionShape(shapes.front());
+}
+
+TIStiffness isotropic_stiffness(double bulk, double shear)
+{
+    const double lambda = bulk - 2.0 / 3.0 * shear;
+    return {lambda + 2 * shear, lambda + 2 * shear, shear, shear, lambda};
+}
+
+constexpr double sqrt2 = 1.4142135623730950488;
+constexpr KelvinVector identity = {1, 1, 1, 0, 0, 0};
+
+// TI stiffness and Maxwell mode fluidities on the Kelvin basis for the unit
+// axis n, as sums of the projectors onto the modes of a TI tensor (Mehrabadi
+// and Cowin, 1990): n n and I - n n for the normal block, shear containing the
+// axis, shear in the plane, and isochoric extension along the axis.
+// mode_fluidity[i] is the fluidity of mode i at unit viscosity and ratio; the
+// modes change no volume.
+void ti_operators(const double* axis, const TIStiffness& c, KelvinMatrix& stiffness,
+                  std::array<KelvinMatrix, FULL_NDIMS>& mode_fluidity)
+{
+    // Kelvin slot k holds tensor component (first[k], second[k]).
+    constexpr int first[KELVIN_DIM] = {0, 1, 2, 0, 0, 1};
+    constexpr int second[KELVIN_DIM] = {0, 1, 2, 1, 2, 2};
+    KelvinVector axial, plane, axial_dev;
+    for (int i = 0; i < KELVIN_DIM; ++i) {
+        axial[i] = axis[first[i]] * axis[second[i]] * (i < FULL_NDIMS ? 1 : sqrt2);
+        plane[i] = identity[i] - axial[i];
+        axial_dev[i] = axial[i] - 0.5 * plane[i];
+    }
+    for (int j = 0; j < KELVIN_DIM; ++j) {
+        double u[FULL_NDIMS]{};
+        u[first[j]] = axis[second[j]] / (j < FULL_NDIMS ? 1 : sqrt2);
+        u[second[j]] = axis[first[j]] / (j < FULL_NDIMS ? 1 : sqrt2);
+        for (int d = 0; d < FULL_NDIMS; ++d) u[d] -= axial[j] * axis[d];
+        for (int i = j; i < KELVIN_DIM; ++i) {
+            const int a = first[i], b = second[i];
+            const double cross = (axis[a] * u[b] + u[a] * axis[b]) * (i < FULL_NDIMS ? 1 : sqrt2);
+            const double tangent = double(i == j) - cross - axial[i]*axial[j] - 0.5*plane[i]*plane[j];
+            const double extension = axial_dev[i] * axial_dev[j] * (2.0/3.0);
+            stiffness[i][j] = stiffness[j][i] =
+                (c.a - c.n) * plane[i]*plane[j] + c.c * axial[i]*axial[j] +
+                c.f * (plane[i]*axial[j] + axial[i]*plane[j]) + 2*c.l*cross + 2*c.n*tangent;
+            const double mode[FULL_NDIMS] = {cross, tangent, extension};
+            for (int k = 0; k < FULL_NDIMS; ++k)
+                mode_fluidity[k][i][j] = mode_fluidity[k][j][i] = 0.5 * mode[k];
+        }
+    }
+}
+
+// Kelvin rotation into an orthonormal frame whose local z is the unit axis n.
+// A TI tensor about n does not depend on the in-plane directions.
+KelvinMatrix axis_frame(const double n[FULL_NDIMS])
+{
+    const bool use_x = std::abs(n[0]) < 0.9;
+    const double along = use_x ? n[0] : n[1];
+    double u[FULL_NDIMS] = {use_x ? 1.0 : 0.0, use_x ? 0.0 : 1.0, 0};
+    for (int d = 0; d < FULL_NDIMS; ++d) u[d] -= along * n[d];
+    const double norm = std::hypot(u[0], u[1], u[2]);
+    for (double& x : u) x /= norm;
+    const double v[FULL_NDIMS] = {n[1]*u[2] - n[2]*u[1], n[2]*u[0] - n[0]*u[2], n[0]*u[1] - n[1]*u[0]};
+    const double* row[FULL_NDIMS] = {u, v, n};
+    constexpr int first[KELVIN_DIM] = {0, 1, 2, 0, 0, 1};
+    constexpr int second[KELVIN_DIM] = {0, 1, 2, 1, 2, 2};
+    // Column j holds the local Kelvin components of basis tensor j.
+    KelvinMatrix rotation{};
+    for (int i = 0; i < KELVIN_DIM; ++i)
+        for (int j = 0; j < KELVIN_DIM; ++j) {
+            const int a = first[i], b = second[i], c = first[j], d = second[j];
+            const double local = j < FULL_NDIMS ? row[a][c] * row[b][c]
+                : (row[a][c] * row[b][d] + row[a][d] * row[b][c]) / sqrt2;
+            rotation[i][j] = i < FULL_NDIMS ? local : sqrt2 * local;
+        }
+    return rotation;
+}
+
+KelvinVector rotate_kelvin(const KelvinMatrix& rotation, const KelvinVector& v, bool inverse)
+{
+    KelvinVector out{};
+    for (int i = 0; i < KELVIN_DIM; ++i)
+        for (int j = 0; j < KELVIN_DIM; ++j) out[i] += (inverse ? rotation[j][i] : rotation[i][j]) * v[j];
+    return out;
+}
+
+void add_scaled(TIStiffness& target, double factor, const TIStiffness& source)
+{
+    target.a += factor * source.a;
+    target.c += factor * source.c;
+    target.l += factor * source.l;
+    target.n += factor * source.n;
+    target.f += factor * source.f;
+}
+
+// Running minimum of positive values. Terms reference / value of the values
+// added so far stay at most one, so no reciprocal overflows; update() returns
+// the factor that rescales such terms when the minimum drops.
+struct RunningMinimum {
+    double reference = std::numeric_limits<double>::infinity();
+    double update(double value)
+    {
+        if (value >= reference) return 1;
+        const double rescale = value / reference;
+        reference = value;
+        return rescale;
+    }
+    double relative(double value) const { return value == reference ? 1 : reference / value; }
+};
+
+// Stress increment of a TI law about local z on the local Kelvin basis. The
+// two shears creep alone (viscosities mode_eta[0] with L and mode_eta[1] with
+// N); the in-plane mean and the axial stress couple through F, and only their
+// isochoric extension creeps (mode_eta[2]). The dashpot acts at the midpoint
+// stress, and a null mode_eta gives the elastic increment.
+KelvinVector local_ti_increment(const TIStiffness& c, const KelvinVector& strain, const KelvinVector& old,
+                                double dt, const double* mode_eta, double pressure_shift)
+{
+    const double half_sum = 0.5 * (strain[0] + strain[1]);
+    double dmean = 2 * (c.a - c.n) * half_sum + c.f * strain[2] + pressure_shift;
+    double daxial = 2 * c.f * half_sum + c.c * strain[2] + pressure_shift;
+    double axis_shear = 0, plane_shear = 0;
+    if (mode_eta) {
+        axis_shear = 0.5 * dt / mode_eta[0] * c.l;
+        plane_shear = 0.5 * dt / mode_eta[1] * c.n;
+        const double extension = dt / 6 / mode_eta[2];
+        const double normal_mean = c.f - (c.a - c.n), normal_axial = c.c - c.f;
+        const double creep = extension * (2 * (old[2] - 0.5 * (old[0] + old[1])) + daxial - dmean) /
+            (1 + extension * (normal_axial - normal_mean));
+        dmean -= normal_mean * creep;
+        daxial -= normal_axial * creep;
+    }
+    const double difference = (c.n * (strain[0] - strain[1]) - plane_shear * (old[0] - old[1])) / (1 + plane_shear);
+    return {dmean + difference, dmean - difference, daxial,
+            (2 * c.n * strain[3] - 2 * plane_shear * old[3]) / (1 + plane_shear),
+            (2 * c.l * strain[4] - 2 * axis_shear * old[4]) / (1 + axis_shear),
+            (2 * c.l * strain[5] - 2 * axis_shear * old[5]) / (1 + axis_shear)};
+}
+} // namespace
+
+// Host data of material anisotropy. The per-material operators are in model
+// coordinates; refresh_anisotropy() mixes them into each element by material
+// fractions. Materials whose axes are equal or opposite form one axis group.
+// An element whose materials all belong to one group is TI about its axis: it
+// keeps its mean Love coefficients and takes the closed-form update in the axis
+// frame. An element that mixes groups keeps its Kelvin operator and solves the
+// 6 x 6 system.
+struct MaterialAnisotropy {
+    bool rheology = false;  // TI stiffness or TI viscosity
+    // Per material: its axis group (the first material of the group), the
+    // Kelvin rotation into its axis frame, its viscosity ratios and the
+    // fluidity of each mode at unit viscosity and ratio.
+    std::vector<int> axis_group;
+    std::vector<KelvinMatrix> to_axis;
+    std::vector<std::array<double, FULL_NDIMS>> mode_ratios;
+    std::vector<std::array<KelvinMatrix, FULL_NDIMS>> mode_fluidity;
+    std::vector<TIStiffness> love;                        // per material, with TI stiffness
+    std::vector<KelvinMatrix> stiffness;                  // per material, with TI stiffness
+    std::vector<DiffusionShape> resistance, conduction;   // per material: inverse permeability, conductivity
+    // Per element: the axis group, or -1 - k for the element whose operator is
+    // mixed_operator[k] (stiffness, or compliance for Maxwell).
+    std::vector<int> element_form;
+    std::vector<TIStiffness> element_love;
+    std::vector<KelvinMatrix> mixed_operator;
+    double_vec stiffness_bound, min_ratio;  // per element; min_ratio over its materials and modes
+    std::vector<DiffusionShape> permeability, conductivity;  // per element
+};
+
+void MatProps::refresh_anisotropy(int nelem)
+{
+    MaterialAnisotropy& a = *anisotropy;
+    if (a.rheology) {
+        a.element_form.resize(nelem);
+        a.element_love.resize(nelem);
+        a.stiffness_bound.resize(nelem);
+        a.min_ratio.resize(nelem);
+    }
+    if (!a.resistance.empty()) a.permeability.assign(nelem, DiffusionShape());
+    if (!a.conduction.empty()) a.conductivity.assign(nelem, DiffusionShape());
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(a) firstprivate(nelem)
+#endif
+    for (int e = 0; e < nelem; ++e) {
+        const double total = material_weight_sum(e);
+        TIStiffness love{};
+        double min_ratio = std::numeric_limits<double>::infinity();
+        int group = -2;  // no material yet
+        Matrix<NDIMS> resistance{}, conduction{};
+        const double k_hyd = a.permeability.empty() ? 0 : perm(e);
+        const double k_th = a.conductivity.empty() ? 0 : k(e);
+        for (int m = 0; m < nmat; ++m) {
+            const double w = total ? material_weight(e, m) / total : double(m == 0);
+            if (w == 0) continue;
+            // Voigt mean of the stiffness, harmonic mean of the permeability
+            // and arithmetic mean of the conductivity, as for the scalars.
+            if (a.rheology) {
+                group = (group == -2 || group == a.axis_group[m]) ? a.axis_group[m] : -1;
+                for (double ratio : a.mode_ratios[m]) min_ratio = std::min(min_ratio, ratio);
+                if (!a.love.empty()) add_scaled(love, w, a.love[m]);
+            }
+            if (k_hyd > 0)
+                add_scaled(resistance, w * (k_hyd / param_at(hydraulic_perm, m)),
+                           diffusion_matrix(a.resistance[m]));
+            if (k_th > 0)
+                add_scaled(conduction, w * (param_at(therm_cond, m) / k_th),
+                           diffusion_matrix(a.conduction[m]));
+        }
+        if (k_hyd > 0) a.permeability[e] = diffusion_shape(inverse_spd(resistance));
+        if (k_th > 0) a.conductivity[e] = diffusion_shape(conduction);
+        if (!a.rheology) continue;
+        a.element_form[e] = group;
+        a.min_ratio[e] = min_ratio;
+        a.element_love[e] = a.love.empty() ? isotropic_stiffness(bulkm(e), shearm(e)) : love;
+    }
+    if (!a.rheology) return;
+
+    int mixed = 0;
+    for (int& form : a.element_form)
+        if (form < 0) form = -1 - mixed++;
+    a.mixed_operator.resize(mixed);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(a) firstprivate(nelem)
+#endif
+    for (int e = 0; e < nelem; ++e) {
+        KelvinMatrix stiffness{};
+        if (a.stiffness.empty()) {
+            std::array<KelvinMatrix, FULL_NDIMS> unused;
+            const double vertical[] = {0, 0, 1};
+            ti_operators(vertical, a.element_love[e], stiffness, unused);
+        } else {
+            const double total = material_weight_sum(e);
+            for (int m = 0; m < nmat; ++m) {
+                const double w = total ? material_weight(e, m) / total : double(m == 0);
+                if (w > 0) add_scaled(stiffness, w, a.stiffness[m]);
+            }
+        }
+        a.stiffness_bound[e] = matrix_bound(stiffness);
+        const int form = a.element_form[e];
+        if (form < 0)
+            a.mixed_operator[-1 - form] = rheol_type == rh_maxwell ? inverse_spd(stiffness) : stiffness;
+    }
+}
+
 MatProps::MatProps(const Param& p, const Variables& var) :
   rheol_type(p.mat.rheol_type),
   nmat(p.mat.nmat),
+  permeability_shape(shared_shape(p.mat.permeability_shapes)),
+  conductivity_shape(shared_shape(p.mat.conductivity_shapes)),
+  has_conductivity_shape(conductivity_shape.anisotropic || shapes_differ(p.mat.conductivity_shapes)),
   has_partial_saturation(std::any_of(p.mat.pore_saturation_option.begin(), p.mat.pore_saturation_option.end(),
                             [](int m) { return m != saturation_full; })),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
@@ -326,6 +726,46 @@ MatProps::MatProps(const Param& p, const Variables& var) :
         }
     }
 
+    const Mat& mat = p.mat;
+    const bool ti_rheology = !mat.ti_stiffness.empty() || !mat.ti_viscosity_ratios.empty();
+    const bool own_permeability = shapes_differ(mat.permeability_shapes);
+    const bool own_conductivity = shapes_differ(mat.conductivity_shapes);
+    if (ti_rheology || own_permeability || own_conductivity) {
+        anisotropy = new MaterialAnisotropy;
+        if (own_permeability)
+            for (const auto& components : mat.permeability_shapes)
+                anisotropy->resistance.push_back(
+                    diffusion_shape(inverse_spd(diffusion_matrix(DiffusionShape(components)))));
+        if (own_conductivity)
+            for (const auto& components : mat.conductivity_shapes)
+                anisotropy->conduction.emplace_back(components);
+    }
+    if (ti_rheology) {
+        MaterialAnisotropy& a = *anisotropy;
+        a.rheology = true;
+        a.love = mat.ti_stiffness;
+        for (int m = 0; m < nmat; ++m) {
+            std::array<double, FULL_NDIMS> ratios = {1, 1, 1};
+            if (!mat.ti_viscosity_ratios.empty())
+                std::copy_n(&mat.ti_viscosity_ratios[std::size_t(m) * FULL_NDIMS], FULL_NDIMS, ratios.begin());
+            const auto& n = mat.ti_axes[m];
+            int group = m;
+            for (int k = 0; k < m && group == m; ++k) {
+                const auto& other = mat.ti_axes[k];
+                if (other == n || (other[0] == -n[0] && other[1] == -n[1] && other[2] == -n[2]))
+                    group = a.axis_group[k];
+            }
+            a.axis_group.push_back(group);
+            a.to_axis.push_back(axis_frame(mat.ti_axes[m].data()));
+            a.mode_ratios.push_back(ratios);
+            KelvinMatrix stiffness;
+            std::array<KelvinMatrix, FULL_NDIMS> mode_fluidity;
+            ti_operators(mat.ti_axes[m].data(), mat.ti_stiffness.empty() ? TIStiffness{} : mat.ti_stiffness[m],
+                         stiffness, mode_fluidity);
+            if (!mat.ti_stiffness.empty()) a.stiffness.push_back(stiffness);
+            if (rheol_type == rh_maxwell) a.mode_fluidity.push_back(mode_fluidity);
+        }
+    }
     refresh_elem_cache();
 }
 
@@ -334,6 +774,17 @@ double MatProps::material_weight(int e, int material) const
 {
     return material_fractions ? (*material_fractions)[e][material] : elemmarkers[e][material];
 }
+
+double MatProps::material_weight_sum(int e) const
+{
+    if (material_fractions) {
+        const auto &fractions = (*material_fractions)[e];
+        return std::accumulate(fractions.begin(), fractions.end(), 0.);
+    }
+    const auto &counts = elemmarkers[e];
+    return std::accumulate(counts.begin(), counts.end(), 0);
+}
+
 
 double MatProps::arithmetic_property(const double_vec &values, int e,
                                      const double_vec *porosity) const
@@ -402,6 +853,7 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
         c[MPC_BETA_FLUID] = 1.0 / harmonic_property(fluid_bulk_modulus, e,
             has_nonporous_material ? &porosity0 : nullptr);
     }
+    if (changed && anisotropy) refresh_anisotropy(nelem);
     return changed;
 }
 
@@ -418,6 +870,7 @@ MatProps::~MatProps()
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
     // #pragma acc exit data delete(static_friction_coefficient)
+    delete anisotropy;
 }
 
 
@@ -432,8 +885,33 @@ double MatProps::shearm(int e) const
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_SHEARM];
 }
 
+const DiffusionShape& MatProps::permeability_shape_at(int e) const
+{
+#ifndef ACC
+    if (anisotropy && !anisotropy->permeability.empty()) return anisotropy->permeability[e];
+#endif
+    return permeability_shape;
+}
 
-double MatProps::visc(int e) const
+const DiffusionShape& MatProps::conductivity_shape_at(int e) const
+{
+#ifndef ACC
+    if (anisotropy && !anisotropy->conductivity.empty()) return anisotropy->conductivity[e];
+#endif
+    return conductivity_shape;
+}
+
+double MatProps::ti_stiffness_bound(int e) const
+{
+    return anisotropy->stiffness_bound[e];
+}
+
+double MatProps::ti_min_viscosity_ratio(int e) const
+{
+    return anisotropy->min_ratio[e];
+}
+
+MatProps::CreepState MatProps::creep_state(int e) const
 {
     const double min_strain_rate = 1e-30;
 
@@ -452,8 +930,20 @@ double MatProps::visc(int e) const
     double edot = second_invariant(strain_rate[e]);
     // min strain rate to prevent viscosity -> inf
     edot = std::max(edot, min_strain_rate);
+    return {T, pressure, edot};
+}
 
-    // viscosity law from Chen and Morgan, JGR, 1990
+double MatProps::material_visc(int m, CreepState state) const
+{
+    // Viscosity law from Chen and Morgan (1990, JGR).
+    return 0.25 * pow_safe(log_table, state.rate, visc_pow_edot[m]) * visc_coef_term[m]
+         * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * state.pressure)
+         / (visc_nR[m] * state.temperature)) * 1e6;
+}
+
+double MatProps::visc(int e) const
+{
+    const auto state = creep_state(e);
     double result = 0;
     double n = 0.;
 
@@ -463,10 +953,7 @@ double MatProps::visc(int e) const
         const double weight = material_weight(e, m);
         if (weight == 0) continue;
 
-        double visc0 = 0.25 * pow_safe(log_table,edot, visc_pow_edot[m]) * visc_coef_term[m]
-            * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * pressure)
-            / (visc_nR[m] * T)) * 1e6;
-        result += weight / visc0;
+        result += weight / material_visc(m, state);
         n += weight;
     }
 
@@ -476,6 +963,107 @@ double MatProps::visc(int e) const
     visc = std::clamp(visc, visc_min, visc_max);
 
     return visc;
+}
+
+// Material mixture of the fluidities of the materials in element e: add(m,
+// weight) adds the fluidity of material m at unit viscosity with that weight,
+// and scale(factor) rescales the sum. The weights are the material fractions over
+// the material viscosities, taken relative to the smallest viscosity so that
+// none overflows, and scaled to sum to one. Returns the harmonic-mean viscosity
+// limited to [visc_min, visc_max]; the sum divided by it is the element
+// fluidity.
+template <class Add, class Scale>
+double MatProps::mix_fluidity(int e, Add add, Scale scale) const
+{
+    const auto state = creep_state(e);
+    const double total = material_weight_sum(e);
+    RunningMinimum viscosity;
+    double weight_sum = 0;
+    for (int m = 0; m < nmat; ++m) {
+        const double fraction = total ? material_weight(e, m) / total : double(m == 0);
+        if (fraction == 0) continue;
+        const double eta = std::max(material_visc(m, state), std::numeric_limits<double>::denorm_min());
+        const double rescale = viscosity.update(eta);
+        weight_sum *= rescale;
+        scale(rescale);
+        const double weight = fraction * viscosity.relative(eta);
+        weight_sum += weight;
+        add(m, weight);
+    }
+    scale(1 / weight_sum);
+    return std::clamp(viscosity.reference / weight_sum, visc_min, visc_max);
+}
+
+// Stress increment of the TI law on the Kelvin basis: elastic, or Maxwell with
+// the dashpot at the midpoint stress. The element fluidity is the mixture
+// of the fluidities of its materials, each mode taken relative to the smallest
+// viscosity ratio among them so that no reciprocal overflows. Materials about
+// one axis share the mode projectors, so an element of one axis group mixes
+// each mode viscosity harmonically and takes the closed form in its axis frame.
+// An element that mixes groups solves the 6 x 6 system.
+KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& old,
+                                           double dt, double pressure_shift, double& viscosity) const
+{
+    const MaterialAnisotropy& a = *anisotropy;
+    const int form = a.element_form[e];
+    if (form >= 0) {
+        double mode_eta[FULL_NDIMS];
+        if (rheol_type == rh_maxwell) {
+            double mode_mean[FULL_NDIMS] = {};
+            RunningMinimum ratio[FULL_NDIMS];
+            viscosity = mix_fluidity(e,
+                [&](int m, double weight) {
+                    for (int i = 0; i < FULL_NDIMS; ++i) {
+                        const double r = a.mode_ratios[m][i];
+                        mode_mean[i] *= ratio[i].update(r);
+                        mode_mean[i] += weight * ratio[i].relative(r);
+                    }
+                },
+                [&](double factor) { for (double& value : mode_mean) value *= factor; });
+            for (int i = 0; i < FULL_NDIMS; ++i) mode_eta[i] = viscosity * ratio[i].reference / mode_mean[i];
+        }
+        const KelvinVector local = local_ti_increment(
+            a.element_love[e], rotate_kelvin(a.to_axis[form], strain, false),
+            rotate_kelvin(a.to_axis[form], old, false), dt,
+            rheol_type == rh_maxwell ? mode_eta : nullptr, pressure_shift);
+        return rotate_kelvin(a.to_axis[form], local, true);
+    }
+    const auto& elastic = a.mixed_operator[-1 - form];
+    KelvinVector rhs{};
+    if (rheol_type != rh_maxwell) {
+        for (int i = 0; i < KELVIN_DIM; ++i) {
+            rhs[i] = pressure_shift * identity[i];
+            for (int j = 0; j < KELVIN_DIM; ++j) rhs[i] += elastic[i][j] * strain[j];
+        }
+        return rhs;
+    }
+
+    KelvinMatrix fluidity{};
+    const double min_ratio = a.min_ratio[e];
+    const auto scale = [&](double factor) {
+        for (auto& row : fluidity)
+            for (double& value : row) value *= factor;
+    };
+    viscosity = mix_fluidity(e,
+        [&](int m, double weight) {
+            const auto& r = a.mode_ratios[m];
+            for (int i = 0; i < FULL_NDIMS; ++i)
+                add_scaled(fluidity, weight * (min_ratio / r[i]), a.mode_fluidity[m][i]);
+        },
+        scale);
+
+    // (C^-1 + dt M/2) dS = dE - dt M S_old + C^-1 dP I.
+    // The sum above holds M scaled by the reference mode viscosity.
+    const double dt_over_eta = dt / (viscosity * min_ratio);
+    KelvinMatrix system = elastic;
+    add_scaled(system, 0.5 * dt_over_eta, fluidity);
+    for (int i = 0; i < KELVIN_DIM; ++i) {
+        rhs[i] = strain[i];
+        for (int j = 0; j < KELVIN_DIM; ++j)
+            rhs[i] += pressure_shift * elastic[i][j] * identity[j] -
+                dt_over_eta * fluidity[i][j] * old[j];
+    }
+    return solve_cholesky(cholesky(system), rhs);
 }
 
 

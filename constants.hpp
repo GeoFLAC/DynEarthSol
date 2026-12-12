@@ -26,6 +26,11 @@ const int ELEMS_PER_CELL = (NDIMS-2)*3 + 2;
 // # of indep. components of a symmetric tensor
 // 2D -> 3;  3D -> 6
 const int NSTR = NDIMS * (NDIMS + 1) / 2;
+// Material anisotropy uses the full 3D tensor in both builds (2D is plane
+// strain). Its Kelvin vector holds xx, yy, zz, then sqrt(2) times xy, xz, yz,
+// so that tensor contractions are dot products (Mehrabadi and Cowin, 1990).
+const int FULL_NDIMS = 3;
+const int KELVIN_DIM = FULL_NDIMS * (FULL_NDIMS + 1) / 2;
 // Components of a vector field in a frame file: VTK takes three, also in 2D.
 const int VTK_VECTOR_SIZE = 3;
 

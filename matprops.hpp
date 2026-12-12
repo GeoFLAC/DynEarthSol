@@ -15,16 +15,76 @@ double initial_porosity(const IC &ic, const int_vec &marker_counts);
 double initial_porosity(const IC &ic, const double_vec &fractions);
 void initialize_porosity(const Param &param, Variables &var);
 
+// Cartesian shape of a Darcy or Fourier conductivity: the element's scalar
+// material coefficient times this symmetric positive-definite matrix.
+struct DiffusionShape {
+    DiffusionShape();
+    explicit DiffusionShape(const double_vec &components);
+    bool is_positive_definite() const;
+    void update_bound();
+
+    double matrix[NDIMS][NDIMS] = {};
+    double bound = 1;  // Largest absolute row sum, which bounds the eigenvalues.
+    bool anisotropic = false;
+
+    #pragma acc routine seq
+    void apply(const double *gradient, double scale, double *flux) const
+    {
+        for (int d = 0; d < NDIMS; ++d) {
+            if (!anisotropic) {
+                flux[d] = scale * gradient[d];
+            } else {
+                double sum = 0;
+                for (int k = 0; k < NDIMS; ++k) sum += matrix[d][k] * gradient[k];
+                flux[d] = scale * sum;
+            }
+        }
+    }
+
+    #pragma acc routine seq
+    double row_sum(const double g[NDIMS][NODES_PER_ELEM], int i) const
+    {
+        double gradient[NDIMS], projected[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) gradient[d] = g[d][i];
+        apply(gradient, 1, projected);
+        double row = 0;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            double a = 0;
+            for (int d = 0; d < NDIMS; ++d) a += projected[d] * g[d][j];
+            row += std::abs(a);
+        }
+        return row;
+    }
+};
+
+// True if two of the Cartesian shapes [xx, yy, zz, xy, xz, yz] differ in the
+// modeled dimensions; in 2D only the x-z plane counts.
+bool shapes_differ(const std::vector<double_vec> &shapes);
+
+using KelvinVector = std::array<double, KELVIN_DIM>;
+// TI rheology and transport shapes that differ between materials, on the host.
+struct MaterialAnisotropy;
 
 class MatProps
 {
 public:
     MatProps(const Param& param, const Variables& var);
+    MatProps(const MatProps&) = delete;
+    MatProps& operator=(const MatProps&) = delete;
     ~MatProps();
 
     const int rheol_type;
     const int nmat;
+    // Transport shape shared by all elements; conductivity_shape_at() and
+    // permeability_shape_at() give each element's own.
+    const DiffusionShape permeability_shape, conductivity_shape;
+    const bool has_conductivity_shape;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
+
+    #pragma acc routine seq
+    const DiffusionShape& permeability_shape_at(int e) const;
+    #pragma acc routine seq
+    const DiffusionShape& conductivity_shape_at(int e) const;
 
     #pragma acc routine seq
     double bulkm(int e) const;
@@ -32,6 +92,14 @@ public:
     double shearm(int e) const;
     #pragma acc routine seq
     double visc(int e) const;
+
+    // TI rheology on the host. The stiffness bound is a row-sum norm of the
+    // element's stiffness on the Kelvin basis; the minimum viscosity ratio is
+    // over the modes of the element's materials.
+    double ti_stiffness_bound(int e) const;
+    double ti_min_viscosity_ratio(int e) const;
+    KelvinVector ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& stress,
+                                     double dt, double pressure_shift, double& viscosity) const;
 
     #pragma acc routine seq
     double rho(int e) const;
@@ -224,6 +292,17 @@ private:
 
     double_vec rho0, alpha;
     double_vec bulk_modulus, shear_modulus;
+    MaterialAnisotropy *anisotropy = nullptr;  // null without TI rheology or per-material shapes
+    double material_weight_sum(int e) const;
+    void refresh_anisotropy(int nelem);
+    struct CreepState { double temperature, pressure, rate; };
+    #pragma acc routine seq
+    CreepState creep_state(int e) const;
+    #pragma acc routine seq
+    double material_visc(int m, CreepState state) const;
+    // Material mixture of the TI fluidities of element e, on the host.
+    template <class Add, class Scale>
+    double mix_fluidity(int e, Add add, Scale scale) const;
     double_vec visc_exponent, visc_coefficient, visc_activation_energy;
     double_vec visc_activation_volume;
 

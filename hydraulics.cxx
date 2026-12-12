@@ -586,7 +586,9 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
         const double alpha = mat.biot_coeff[ref];
         const double storage = pore_weighted(param.ic.porosity[ref], alpha,
                                              1.0 / mat.fluid_bulk_modulus[ref], mat.grain_compressibility[ref]);
-        const double modulus = mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0;
+        const double modulus = mat.ti_stiffness.empty()
+            ? mat.bulk_modulus[ref] + 4.0 * mat.shear_modulus[ref] / 3.0
+            : mat.ti_stiffness[ref].uniaxial_modulus(mat.ti_axes[ref][FULL_NDIMS - 1]);
         if (alpha != 0)
             pressure_excess = alpha / (modulus * storage + alpha * alpha) * param.ic.undrained_uniaxial_load;
     } else if (option == 1) {
@@ -832,7 +834,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         // One potential gradient and flux per element, shared by its nodes.
         double drive[NDIMS], flux[NDIMS];
         hydraulic_drive(var, ppressure, e, coef.grad, coef.weight, drive);
-        for (int d = 0; d < NDIMS; ++d) flux[d] = kv_pressure * drive[d];
+        var.mat->permeability_shape_at(e).apply(drive, kv_pressure, flux);
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             tr[i] = pe;
             for (int d = 0; d < NDIMS; ++d) tr[i] += coef.grad[d][i] * flux[d];
@@ -977,15 +979,8 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
         double g[NDIMS][NODES_PER_ELEM];
         get_shape_gradients(var, e, g);
         const double kv = hydraulic_mobility(*var.mat, e) * (*var.volume)[e];
-        for (int i = 0; i < NODES_PER_ELEM; ++i) {
-            double row = 0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                double a = 0;
-                for (int d = 0; d < NDIMS; ++d) a += g[d][i] * g[d][j];
-                row += std::abs(a);
-            }
-            work[e][i] = kv * row;
-        }
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            work[e][i] = kv * var.mat->permeability_shape_at(e).row_sum(g, i);
     }
     mpi_sync(var, work, MpiEntity::Element, NODES_PER_ELEM);
     const double limit = nodal_step_limit(var, work, *var.hmass, std::numeric_limits<double>::max());
@@ -1305,8 +1300,10 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 initial_porosity(param.ic, (*var.elemmarkers)[e])) > 0);
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
         double strain_adjustment = 0;
+        // A cell that one old cell covers takes that cell's dilatation alone.
+        const int whole = covering_donor(overlaps, volume);
         for (const auto &[old, overlap] : overlaps) {
-            if (transfer_element_strain)
+            if (transfer_element_strain && (whole < 0 || old == whole))
                 strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -1316,7 +1313,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 }
         }
         // New material outside the donor mesh contributes zero dilatation.
-        strain_adjustment -= uncovered * strain;
+        if (whole < 0) strain_adjustment -= uncovered * strain;
         if (strain_adjustment != 0) {
             const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
             for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
