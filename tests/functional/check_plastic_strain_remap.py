@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare plastic strain and radiogenic power across a dry MMG remesh."""
+"""Compare plastic strain and radiogenic power across an MMG remesh."""
 import argparse
 import json
 from pathlib import Path
@@ -18,11 +18,16 @@ def check_case(parent, candidate, folder, dim, case):
     cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
     cfg['mesh'].update(zlength='1', resolution='1', smallest_size='.25', largest_size='1',
                        min_quality='.99')
-    if case == 'discontinuous':
+    saturated = case == 'saturated'
+    if case == 'discontinuous' or saturated:
         cfg['mesh']['resolution'] = '.33'
     cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
                           has_hydraulic_diffusion='false', has_thermal_diffusion='false')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
+    if saturated:
+        cfg['control'].update(has_hydraulic_diffusion='true', has_thermal_diffusion='true',
+                              has_poroelastic_pressure_feedback='false')
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
     thermal_contraction = case == 'thermal-contraction'
     expansivity = 3e-5 if thermal_contraction else 0.
     cfg['mat']['alpha'] = json.dumps([expansivity])
@@ -52,7 +57,7 @@ def check_case(parent, candidate, folder, dim, case):
     assert seed.ndims == dim
     x, cells = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
     centers = x[cells].mean(axis=1)
-    if case == 'discontinuous':
+    if case == 'discontinuous' or saturated:
         strain = np.where(centers[:, 0] - .25*centers[:, -1] < .63, .05, .45)
         heating = np.where(centers[:, 0] + .2*centers[:, -1] < .5, 1e-9, 4e-9)
         assert np.ptp(strain) > 0
@@ -61,6 +66,8 @@ def check_case(parent, candidate, folder, dim, case):
         strain = np.full(len(cells), .25)
         heating = np.full(len(cells), 2e-9)
     seed_fields = {'plastic strain': strain, 'radiogenic source': heating}
+    if saturated:
+        seed_fields['porosity'] = np.where(heating == heating.max(), 0.6, 0.1)
     if thermal_contraction:
         # The checkpoint's floor temperature is 273 K, so restoring it changes density.
         seed_fields['temperature'] = 274.
@@ -114,7 +121,11 @@ def check_case(parent, candidate, folder, dim, case):
             volumes = simplex_volumes(x, cells)
             assert np.all(np.isfinite(values)) and np.all(volumes > 0)
             totals.append(float(volumes @ values))
-            powers.append(float(volumes @ (density * source)))
+            power_density = density * source
+            if saturated:
+                porosity = model.read_field(row['frame'], 'porosity')
+                power_density *= 1. - porosity
+            powers.append(float(volumes @ power_density))
             masses.append(float(volumes @ density))
             measures.append(float(volumes.sum()))
             counts.append(len(cells))
@@ -174,7 +185,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     results = {name: check_case(args.parent, args.candidate, args.output/name, args.ndims, name)
                for name in ('uniform', 'discontinuous', 'expansion', 'contraction', 'thermal-contraction',
-                            'side-inflow', 'side-profile-source')}
+                            'side-inflow', 'side-profile-source', 'saturated')}
     print(json.dumps(results, indent=2, allow_nan=False))
 
 

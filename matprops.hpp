@@ -79,6 +79,7 @@ public:
     const DiffusionShape permeability_shape, conductivity_shape;
     const bool has_conductivity_shape;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
+    double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
 
     #pragma acc routine seq
     const DiffusionShape& permeability_shape_at(int e) const;
@@ -97,13 +98,19 @@ public:
     // over the modes of the element's materials.
     double ti_stiffness_bound(int e) const;
     double ti_min_viscosity_ratio(int e) const;
+    // Viscous work, when requested, is per unit volume over dt.
     KelvinVector ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& stress,
-                                     double dt, double pressure_shift, double& viscosity) const;
+                                     double dt, double pressure_shift, double& viscosity,
+                                     double* viscous_work) const;
 
     #pragma acc routine seq
     double rho(int e) const;
     #pragma acc routine seq
     double cp(int e) const;
+    #pragma acc routine seq
+    double cp_fluid(int e) const;
+    #pragma acc routine seq
+    double vol_heat_capacity(int e) const;
     #pragma acc routine seq
     double k(int e) const;
 
@@ -116,6 +123,8 @@ public:
     double perm(int e) const;
     #pragma acc routine seq
     double alpha_fluid(int e) const;
+    #pragma acc routine seq
+    double alpha_solid(int e) const;
     #pragma acc routine seq
     double beta_fluid(int e) const;
     // Constant material reference density for Darcy gravity and mixture weight.
@@ -148,6 +157,7 @@ public:
     #pragma acc routine seq
     const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
     const bool has_partial_saturation;
+    const bool use_saturated_heat_capacity;
     // Partly saturated pores store fluid compressibility only in their water.
     const bool saturation_weighted_storage;
 
@@ -305,6 +315,7 @@ private:
     // bumped by each mutation site would go stale the first time one is added.
     int_vec cache_markers;
     double_vec heat_capacity, therm_cond;
+    double_vec fluid_heat_capacity;
     double_vec pls0, pls1;
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;

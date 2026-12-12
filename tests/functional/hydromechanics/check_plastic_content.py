@@ -125,12 +125,119 @@ def analyze(folder, method, continuation=None, open_boundary=False):
                 pressure_reference='boundary-reaction budget' if open_boundary else 'closed-column recurrence')
 
 
-def exact_continuation(exe, folder, cfg, source):
+def exact_continuation(exe, folder, cfg, source, restart_frame=20):
     cfg = copy.deepcopy(cfg)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=str(source),
-                      restarting_from_frame='20', max_steps='24')
+                      restarting_from_frame=str(restart_frame), max_steps=str(restart_frame+4))
     resumed = run_model(exe, folder, cfg, 'resumed')
     return compare_continuation(folder, str(source), resumed)
+
+
+def plastic_pore_coupling(exe, folder, ndims, method):
+    """Recover the plastic strain with isotropic compliance in a sealed column."""
+    alpha, failure, initial = 0.6, 1., 2e5
+    specific_heat, fluid_density, fluid_specific_heat = 1000., 1000., 4180.
+    cfg = configuration(method, 10)
+    cfg['sim']['max_steps'] = '40'
+    cfg['control'].update(has_shear_heating='true', is_using_mixed_stress='false')
+    cfg['ic']['pore_pressure_value'] = repr(initial)
+    cfg['mat'].update(biot_coeff=f'[{alpha}]', failure_pressure_coeff=f'[{failure}]',
+                      heat_capacity=f'[{specific_heat}]', fluid_rho0=f'[{fluid_density}]',
+                      fluid_heat_capacity=f'[{fluid_specific_heat}]')
+    folder.mkdir()
+    model = run_model(exe, folder, cfg, 'column')
+    assert model.ndims == ndims
+    x, conn = (model.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    volume = simplex_volumes(x, conn)
+    storage = PHI/FLUID + (alpha-PHI)*(1-alpha)/BULK
+    lag = alpha**2/mean_stress_modulus(ndims, BULK, SHEAR) if method == 'pt' else 0.
+    lame = BULK - 2*SHEAR/3
+    capacity = ((1-PHI)*json.loads(cfg['mat']['rho0'])[0]*specific_heat
+                + PHI*fluid_density*fluid_specific_heat)
+    initial_temperature = model.read_field(0, 'temperature')[conn].mean(axis=1)
+
+    def state(frame):
+        p, strain, stress = (model.read_field(frame, name) for name in ('pore pressure', 'strain', 'stress'))
+        pressure_increment = water.checkpoint_field(model, frame, 'pending pore pressure increment')
+        normal = stress[:, :ndims]
+        if ndims == 2:
+            normal = np.column_stack((normal, water.checkpoint_field(model, frame, 'stressyy')))
+        return p[conn].mean(axis=1), pressure_increment[conn].mean(axis=1), strain, stress[:, ndims:], normal
+
+    previous = state(0)
+    content = np.zeros(len(volume))
+    last_increment = content.copy()
+    largest_increment, largest_heat, budget_error = 0., 0., 0.
+    generated, heat_budget_error = 0., 0.
+    first_dilatant_step = None
+    for row in scan_frames(model.modelname)[1:]:
+        frame = row['frame']
+        p, dp, strain, shear, normal = state(frame)
+        old_p, old_dp, old_strain, old_shear, old_normal = previous
+        mech_p, mech_dp = (old_p, old_dp) if method == 'pt' else (p, dp)
+        stress_change = normal - old_normal - alpha*mech_dp[:, None]
+        elastic_trace = stress_change.sum(axis=1)/(3*BULK)
+        de = strain - old_strain
+        normal_de = de[:, :ndims]
+        if ndims == 2:
+            normal_de = np.column_stack((normal_de, np.zeros(len(volume))))
+        plastic = normal_de - (stress_change - lame*elastic_trace[:, None])/(2*SHEAR)
+        plastic_shear = de[:, ndims:] - (shear-old_shear)/(2*SHEAR)
+        plastic_volume = plastic.sum(axis=1)
+        increment = (failure-alpha)*plastic_volume
+        if first_dilatant_step is None and increment.max() > 1e-7:
+            first_dilatant_step = row['steps']
+        if method == 'pt':
+            content += increment
+            pending = 0.
+        else:
+            content += last_increment
+            pending = increment
+        np.testing.assert_allclose(model.read_field(frame, 'plastic pore content'), content, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(model.read_field(frame, 'pending plastic pore content'), pending, atol=1e-12, rtol=0)
+
+        residual = volume @ (storage*(p-initial) + alpha*strain[:, :ndims].sum(axis=1) + content - lag*dp)
+        budget_error = max(budget_error, abs(residual))
+        work = ((0.5*(normal+old_normal) + failure*(mech_p+0.5*mech_dp)[:, None])*plastic).sum(axis=1)
+        work += ((shear+old_shear)*plastic_shear).sum(axis=1)
+        np.testing.assert_allclose(model.read_field(frame, 'shear heating')*DT,
+                                   np.maximum(0, work), atol=1e-7, rtol=1e-9)
+        generated += volume @ np.maximum(0, work)
+        temperature = model.read_field(frame, 'temperature')[conn].mean(axis=1)
+        stored_heat = capacity * (volume @ (temperature-initial_temperature))
+        pending_heat = model.read_field(frame, 'pending shear heat').sum()
+        heat_budget_error = max(heat_budget_error, abs(stored_heat + pending_heat - generated))
+        largest_increment = max(largest_increment, float(increment.max()))
+        largest_heat = max(largest_heat, float(work.max()))
+        previous, last_increment = (p, dp, strain, shear, normal), increment
+    assert first_dilatant_step is not None and largest_heat > 1., (largest_increment, largest_heat)
+    assert budget_error < 1e-10*volume.sum(), budget_error
+    assert heat_budget_error < 1e-6*volume.sum(), heat_budget_error
+    resumed = folder/'restart'
+    resumed.mkdir()
+    restart = exact_continuation(exe, resumed, cfg, folder/'column', first_dilatant_step)
+    cfg['sim'].update(max_steps=str(first_dilatant_step+1), has_output_during_remeshing='true')
+    cfg['control']['has_moving_mesh'] = 'true'
+    cfg['mesh'].update(min_quality='.99', quality_check_step_interval=str(first_dilatant_step))
+    remesh = folder/'remesh'
+    remesh.mkdir()
+    adapted = run_model(exe, remesh, cfg, 'column')
+    frames = {water.checkpoint_field(adapted, row['frame'], 'checkpoint stage').item(): row['frame']
+              for row in scan_frames(adapted.modelname) if row['steps'] == first_dilatant_step}
+    before_remesh, after_remesh = 1, 2
+    assert before_remesh in frames and after_remesh in frames, frames
+    totals = []
+    for frame in (frames[before_remesh], frames[after_remesh]):
+        coords, cells = (adapted.read_field(frame, key) for key in ('coordinate', 'connectivity'))
+        weights = simplex_volumes(coords, cells)
+        totals.append([weights @ adapted.read_field(frame, name)
+                       for name in ('plastic pore content', 'pending plastic pore content')])
+    np.testing.assert_allclose(totals[1], totals[0], atol=1e-12, rtol=0)
+    assert totals[0][0 if method == 'pt' else 1] > 0, totals
+    return dict(method=method, dimension=ndims, max_plastic_pore_increment=largest_increment,
+                max_plastic_work_J_per_m3=largest_heat, max_content_balance_error=budget_error,
+                max_heat_balance_error_J=heat_budget_error, restart=restart,
+                remap_content_error=float(np.max(np.abs(np.subtract(*totals)))))
 
 
 def saturation_check(exe, folder, ndims, replay=False):
@@ -538,15 +645,88 @@ def pt_mixed_stress_content(exe, folder, dim, mixed, replay=False):
     assert max_pressure < 1e-8 and max_content < 1e-14, ('Mixed-stress Biot update', max_pressure, max_content)
     return dict(case=folder.name, dimension=dim, mixed_stress=mixed,
                 max_pressure_error_pa=max_pressure, max_content_error=max_content)
+def thermal_check(exe, folder, ndims, replay=False):
+    """Thermal source, plastic return and pending pressure on one affine path."""
+    import thermal_cell as heat
+    cfg = configuration('pt', 10)
+    cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
+    cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true',
+                          has_darcy_heat_advection='true')
+    alpha_s, alpha_f = 1e-5, 2e-4
+    cfg['mat'].update(alpha=f'[{alpha_s}]', fluid_alpha=f'[{alpha_f}]', heat_capacity='[1000]',
+                      fluid_heat_capacity='[4180]', therm_cond='[0]')
+    reset_boundaries(cfg['bc'], tbc='0')
+    cfg['ic'].update(temperature_option='4', temperature_background='273', temperature_anomaly_amplitude='0')
+    if replay:
+        model = Dynearthsol(str(folder/'column'))
+    else:
+        cfg['sim']['max_steps'] = '1'
+        seed = run_model(exe, folder, cfg, 'seed')
+        x, _, _, lumped = heat.volumes(seed)
+        heat.heating(cfg, x, lumped); cfg['sim']['max_steps'] = '100'
+        model = run_model(exe, folder, cfg, 'column')
+    x, conn, volume, lumped = heat.volumes(model)
+    assert int(model.ndims) == ndims and len(x) == 2**ndims
+    beta = PHI*alpha_f+(ALPHA-PHI)*alpha_s
+    lag = ALPHA**2/(BULK+(SHEAR/3 if ndims == 2 else 0))
+    nphi = (1+math.sin(math.radians(20)))/(1-math.sin(math.radians(20)))
+    npsi = (1+math.sin(math.radians(10)))/(1-math.sin(math.radians(10)))
+    lame = BULK-2*SHEAR/3
+    axial = lateral = previous_pressure = previous_temperature = 0.
+    scale = volume.sum()*(SPEED*DURATION+beta*heat.RATE*heat.STOP)
+    worst_budget = worst_pressure = worst_stress = 0.
+    history = []
+    for row in scan_frames(str(folder/'column')):
+        frame, time = row['frame'], row['time']
+        theta = heat.RATE*min(time, heat.STOP)
+        reference = (ALPHA*SPEED*time+beta*theta+lag*previous_pressure)/(STORAGE+lag) if frame else 0.
+        if frame:
+            axial -= (lame+2*SHEAR)*SPEED*DT+BULK*alpha_s*(theta-previous_temperature)
+            lateral -= lame*SPEED*DT+BULK*alpha_s*(theta-previous_temperature)
+            axial, lateral = edge_return(axial, lateral, nphi, npsi)
+        stress = model.read_field(frame, 'stress')
+        expected = np.zeros_like(stress)
+        expected[:, :ndims] = lateral-ALPHA*previous_pressure
+        expected[:, ndims-1] = axial-ALPHA*previous_pressure
+        worst_stress = max(worst_stress, float(np.max(abs(stress-expected)))/(BULK*SPEED*DURATION))
+        temperature = model.read_field(frame, 'temperature')
+        np.testing.assert_allclose(temperature, heat.T0+theta, rtol=0, atol=1e-9)
+        p = model.read_field(frame, 'pore pressure')
+        strain = model.read_field(frame, 'strain')[:, :ndims].sum(axis=1)
+        dp = water.checkpoint_field(model, frame, 'pending pore pressure increment')
+        content = float(volume @ (STORAGE*p[conn].mean(axis=1)+ALPHA*strain-
+                                  beta*(temperature[conn].mean(axis=1)-heat.T0)))
+        pending = -lag*float(volume @ dp[conn].mean(axis=1))
+        worst_budget = max(worst_budget, abs(content+pending)/scale)
+        worst_pressure = max(worst_pressure, float(np.max(abs(p-reference)))*STORAGE/(SPEED*DURATION+beta*10))
+        history.append([time, theta, reference, float(p.mean()), content, pending])
+        previous_pressure, previous_temperature = reference, theta
+    plastic = float(model.read_field(model.frames[-1], 'plastic strain').max())
+    assert plastic > 1e-5 and max(worst_budget, worst_pressure, worst_stress) < 1e-9, (
+        plastic, worst_budget, worst_pressure, worst_stress)
+    np.savetxt(folder/'history.csv', history, delimiter=',', comments='',
+               header='time_s,temperature_rise_K,reference_pressure_Pa,mean_pressure_Pa,physical_content_m3,pending_split_m3')
+    return dict(case='pt-thermal', dimension=ndims, frames=len(history), max_plastic_strain=plastic,
+                max_thermal_budget_error=worst_budget, max_pressure_reference_error=worst_pressure,
+                max_stress_reference_error=worst_stress,
+                scope='Uniform prescribed heating plus compression; nonzero solid expansion and two-face plastic return. No shear-heating or open-enthalpy claim.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path); parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, choices=(2, 3), default=2)
-    parser.add_argument('--replay', action='store_true', help='Verify all hashes and reconstruct references without running DES')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--replay', action='store_true', help='Verify all hashes and reconstruct references without running DES')
+    mode.add_argument('--pore-coupling', action='store_true', help='Check saturated plastic pore content and work')
     args = parser.parse_args()
     exe, output = args.executable.resolve(), args.output.resolve()
+    if args.pore_coupling:
+        output.mkdir(parents=True, exist_ok=False)
+        cases = [plastic_pore_coupling(exe, output/method, args.ndims, method) for method in ('pt', 'explicit')]
+        write_json(output/'summary.json', dict(cases=cases, executable_sha256=digest(exe)))
+        print(json.dumps(cases, indent=2))
+        return
     if args.replay:
         report = json.loads((output/'summary.json').read_text())
         assert report['passed']
@@ -573,6 +753,8 @@ def main():
                 current = moving_surface(exe, folder, dim, method, previous['surface_process'], replay=True)
             elif name == 'pt-rsf':
                 current = rsf_check(exe, folder, dim, replay=True)
+            elif name == 'pt-thermal':
+                current = thermal_check(exe, folder, dim, replay=True)
             else:
                 method = 'pt' if name.startswith('pt-') else 'explicit'
                 current = dict(case=name, **analyze(folder, method,
@@ -635,6 +817,9 @@ def main():
         folder = output/f'pt-mixed-stress-content-{int(mixed)}'
         report['cases'].append(pt_mixed_stress_content(exe, folder, args.ndims, mixed))
         print(json.dumps(report['cases'][-1]), flush=True)
+    thermal = output/'pt-thermal'; thermal.mkdir()
+    report['cases'].append(thermal_check(exe, thermal, args.ndims))
+    print(json.dumps(report['cases'][-1]), flush=True)
     for method in ('pt', 'explicit'):
         drained = output/f'{method}-drained'; drained.mkdir()
         cfg = configuration(method, 10, flowing=True)

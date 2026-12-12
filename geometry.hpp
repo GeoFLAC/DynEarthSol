@@ -142,6 +142,8 @@ void restore_stress_from_ref(const Param& param, const Variables& var,
                              const SurfaceTopo& topo, const RemeshScratch& rs,
                              tensor_t* stress, double_vec* stressyy, bool averaged = false);
 
+constexpr int dt_controls_version = 2;
+constexpr int dt_controls_v1_size = 11;
 double_vec dt_controls(const Param& param);
 
 double compute_dt(const Param& param, Variables& var);
