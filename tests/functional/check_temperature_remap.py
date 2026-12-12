@@ -2,7 +2,6 @@
 """Check bounded sensible heat at a single dry MMG remesh in 2D or 3D."""
 import argparse
 from itertools import combinations
-from itertools import combinations
 import json
 from pathlib import Path
 import sys
@@ -116,7 +115,8 @@ def squeeze_vertex(x, cells, flags, center, threshold):
 def check_case(reference, candidate, folder, dim, case):
     # An 'expanding-' case repeats its base case with temperature-dependent density.
     expanding = case.startswith('expanding-')
-    case = case.removeprefix('expanding-')
+    saturated = case.startswith('saturated-')
+    case = case.removeprefix('expanding-').removeprefix('saturated-')
     cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
     cfg['mesh'].update(zlength='1', resolution='.33', smallest_size='.25', largest_size='1', min_quality='.99')
@@ -136,6 +136,11 @@ def check_case(reference, candidate, folder, dim, case):
     for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
         cfg['bc'].update({f'vbc_{side}': '3', f'vbc_val_{side}': '0', f'hbc_{side}': '0',
                           f'stress_bc_{side}': '0'})
+    if saturated:
+        cfg['control']['has_hydraulic_diffusion'] = 'true'
+        cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2', pore_pressure_value='0')
+        cfg['bc'].update(tbc_z0='1', tbc_val_z0='273')
+        cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='[1000]', fluid_heat_capacity='[4180]')
     shift = {'expansion': 1e-4, 'contraction': -1e-4, 'bottom-material': 1e-4}.get(case, 0.)
     side_shift = 1e-4 if case == 'side-heat' else 0.
     inlet_temperature = 353.
@@ -218,9 +223,15 @@ def check_case(reference, candidate, folder, dim, case):
         assert model.ndims == dim
         _, before, after = (r for r in scan_frames(model.modelname) if r['steps'] == 1)
         assert before['time'] == after['time']
-        states[label] = [tuple(model.read_field(row['frame'], field) for field in
-                               ('coordinate', 'connectivity', 'density', 'temperature'))
-                         for row in (before, after)]
+        states[label] = []
+        for row in (before, after):
+            frame = row['frame']
+            x, cells, density, temperature = (model.read_field(frame, field) for field in
+                                               ('coordinate', 'connectivity', 'density', 'temperature'))
+            if saturated:
+                pore = model.read_field(frame, 'porosity')
+                density = (1 - pore)*density + pore*4180.
+            states[label].append((x, cells, density, temperature))
     old, base = states['reference']
     for expected, got in zip(old, states['candidate'][0]):
         np.testing.assert_array_equal(got, expected)
@@ -400,7 +411,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     cases = ('uniform', 'affine', 'layers', 'expansion', 'contraction',
-             'localized', 'local-repair', 'side-heat', 'bottom-material',
+             'localized', 'local-repair', 'saturated-local-repair', 'side-heat', 'bottom-material',
              'expanding-layers', 'expanding-expansion', 'expanding-bottom-material')
     results = {case: check_case(args.reference, args.candidate, args.output/case, args.ndims, case)
                for case in cases}

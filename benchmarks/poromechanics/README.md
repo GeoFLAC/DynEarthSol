@@ -93,6 +93,17 @@ python3 tests/functional/hydromechanics/check_unsaturated_drainage.py ./dynearth
 ```
 
 `check_unsaturated_column.py` checks accuracy and fluid balance.
+`check_plastic_content.py --pore-coupling` checks a sealed, dilatant
+saturated column with Biot coefficient 0.6 and failure pressure coefficient 1.
+In the fluid content increment, `mat.biot_coeff` weights the elastic
+volume change and `mat.failure_pressure_coeff` weights the plastic volume
+change. The latter also multiplies the interval's midpoint pressure in the
+plastic work. The pressure step consumes the plastic contribution after
+the PT solve or in the next explicit step. The accepted contribution and
+any pending increment are saved across restart and transferred by overlap
+at remeshing. Resolved negative work in an accepted return is reported
+with its minimum value and contributes zero heat.
+
 `check_saturated_limit.py` runs PT, explicit and remeshed cases with
 pore saturation laws in their saturated range and again without them; every
 saved field must match bit for bit.
@@ -108,6 +119,26 @@ term, unchanged; the corrected content grows with pressure at the rate
 `eps_v = -porosity*(1-Sr)/alpha` checks this. The remesh prints its removed,
 added and prescribed-pressure contributions. Pressure correction preserves the
 Bishop effective stress.
+
+For thermal coupling, `check_mctigue.py`, `check_heat_transport.py`,
+`check_injection_temperature.py` and `check_elder.py` check the finest run
+against their analytical or grid references. The Ogata–Banks driver also
+checks boundedness and, with `--restart`, exact restart.
+Use `--check-convergence` with McTigue or Ogata–Banks to refine the mesh
+and timestep separately. Each path compares at common saved times and
+requires errors to fall until they meet the applicable error budget.
+`check_injection_energy.py` checks integrated heat for both the pulse and
+doublet inputs. The doublet reports the first-step heat deficit separately
+because advection uses the Darcy flux at the start of each physical step.
+Use `[heat_source]` for direct heat addition or removal.
+`check_point_sources.py` checks the signed `point_rate` and
+`point_total_amount` budgets, material-following locations and restart.
+`check_heat_restart.py` accepts a
+version 1 executable via `--legacy-executable` to check ordinary wet
+conduction and resume a nonzero-step checkpoint. Enable Boussinesq buoyancy
+with `control.has_darcy_thermal_buoyancy`. The default conduction path uses
+one update per physical step. Coupled thermal runs split a prescribed step
+if it exceeds the explicit conduction bound.
 
 The [multi-well Theis benchmark](https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/groundwater-flow/theis-wells)
 records the small-strain superposition limits, acceptance budgets and

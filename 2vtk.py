@@ -108,9 +108,9 @@ from numpy.linalg  import eigh
 from fractions import Fraction
 from Dynearthsol import Dynearthsol, marker_filename, YEAR2SEC
 
-# Fields that a frame holds only under some fluid-flow options.
+# Fields that a frame holds only under some fluid-flow or shear-heating options.
 OPTIONAL_ELEM_FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability',
-                        'bulk density')
+                        'bulk density', 'shear heating', 'pending shear heat')
 
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.

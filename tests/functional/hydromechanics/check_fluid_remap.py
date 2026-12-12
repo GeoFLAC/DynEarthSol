@@ -71,7 +71,7 @@ def configuration(case, saturation_law=None):
     if case in ('explicit', 'gvs'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
-    if case == 'uncoupled':
+    if case in ('uncoupled', 'uncoupled-thermal'):
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
     if saturation_law is not None:
         cfg['mat'].update(pore_saturation_options(saturation_law))
@@ -85,6 +85,14 @@ def configuration(case, saturation_law=None):
         cfg['mat']['biot_coeff'] = '[0.8]'
         cfg['ic'].update(porosity_by_mattype='[0.02]', hydrostatic_head='-3')
         cfg['bc']['stress_val_z1'] = '-5e5'
+    if case in ('thermal', 'uncoupled-thermal'):
+        cfg['control']['has_thermal_pressurization'] = 'true'
+        cfg['mat'].update(alpha='[3e-5]', fluid_alpha='[2e-4]')
+        cfg['ic'].update(temperature_option='4', temperature_background='273',
+                         temperature_anomaly_amplitude='10', temperature_anomaly_xcenter='.5',
+                         temperature_anomaly_ycenter='.5', temperature_anomaly_zcenter='-5',
+                         temperature_anomaly_xwidth='1', temperature_anomaly_ywidth='1',
+                         temperature_anomaly_zwidth='3')
     if case.startswith('domain'):
         cfg['sim']['max_steps'] = '1'
         cfg['mesh'].update(xlength='1', ylength='1', zlength='1', resolution='1',
@@ -158,6 +166,15 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
         strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
         content += alpha*chi*strain
     mobile = float(volume@content)
+    if cfg.getboolean('control', 'has_thermal_pressurization', fallback=False):
+        expansion = average(json.loads(cfg['mat']['alpha']))
+        fluid_expansion = average(json.loads(cfg['mat']['fluid_alpha']))
+        beta = phi*fluid_expansion+(alpha-phi)*expansion
+        if not feedback:
+            bulk, shear = 1/compressibility('bulk_modulus'), 1/compressibility('shear_modulus')
+            beta -= alpha*bulk*expansion/mean_stress_modulus(dim, bulk, shear)
+        temperature = model.read_field(frame, 'temperature')[cells].mean(axis=1)
+        mobile -= float(volume@(beta*(temperature-cfg.getfloat('bc', 'surface_temperature'))))
     result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
                   max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
     if saturation_law is not None:
@@ -751,7 +768,7 @@ def main():
     records = []
     saturation_law = SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1) if args.unsaturated else None
     cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs',
-                                                    'uncoupled', 'domain-add', 'domain-remove',
+                                                    'thermal', 'uncoupled', 'uncoupled-thermal', 'domain-add', 'domain-remove',
                                                     'domain-prescribed', 'porosity', 'stiff-fluid')
     for case in cases:
         law = COMPACTED_SOIL if case == 'compacted' else saturation_law

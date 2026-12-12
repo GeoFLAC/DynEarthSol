@@ -138,6 +138,7 @@ def main():
             ('bc', {'hbc_z1': '4'}, 'Hydraulic boundary types must be 0, 1, 2 or 3'),
             ('bc', {'num_hbc_period_z1': '2', 'hbc_period_z1_time_in_yr': '[1,0]',
                     'hbc_period_z1_ratio': '[1,1]'}, 'bc.hbc_period_z1_time_in_yr must be non-decreasing'),
+            ('control', {'has_thermal_pressurization': 'true', 'has_thermal_diffusion': 'false'}, None),
             ('ic', {'hydrostatic_head': 'nan'}, None),
             ('ic', {'hydrostatic_head': 'inf'}, None),
             ('ic', {'hydrostatic_head': '-inf'}, None),

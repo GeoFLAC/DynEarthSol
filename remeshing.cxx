@@ -4771,6 +4771,15 @@ double material_density(const Param &param, int material, double temperature)
     return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - sensible_heat_reference));
 }
 
+// Convert specific heating to power per bulk volume in the heat equation.
+double radiogenic_mass_density(const MatProps &mat, int e)
+{
+    const double rock_density = mat.rho(e);
+    if (!(rock_density > 0.) || !std::isfinite(rock_density))
+        die(EXIT_RUNTIME_NAN, "Radiogenic remapping requires finite positive rock density.");
+    return mat.use_saturated_heat_capacity ? (1. - mat.phi(e)) * rock_density : rock_density;
+}
+
 PrescribedInlet prescribed_inlet(const Param &param, InletPlane plane, int material, double temperature,
                                  bool uniform_temperature, std::optional<double> specific_heating)
 {
@@ -4819,12 +4828,14 @@ PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
         plane = lower ? std::min(plane, old_coord[n][axis]) : std::max(plane, old_coord[n][axis]);
     if (std::abs(plane - inflow.pos_in[wall]) > 1e-10 * param.mesh.resolution)
         return {};
-    const double temperature = profile.node_temperature.front();
+    const int face = wall < 2 ? iboundx0 + wall : iboundy0 + wall - 2;
+    const bool prescribed = param.bc.tbc[face] == 1;
+    const double temperature = prescribed ? thermal_boundary_value(param, face) : profile.node_temperature.front();
     const double heating = profile.elem_radiogenic_source.front();
     const auto source = uniform_side_values(profile.elem_radiogenic_source, heating) ?
         std::optional<double>{heating} : std::nullopt;
     return prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
-                            uniform_side_values(profile.node_temperature, temperature), source);
+                            prescribed || uniform_side_values(profile.node_temperature, temperature), source);
 }
 
 PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var, const array_t &old_coord)
@@ -4842,7 +4853,11 @@ PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var
     if (plane <= -param.mesh.zlength ||
         std::any_of(nodes.begin(), nodes.end(), [&](int n) { return old_coord[n][axis] - plane > tolerance; }))
         return {};
-    return prescribed_inlet(param, {axis, plane, -1.}, material, var.bottom_temperature, true,
+    const bool prescribed = param.bc.tbc[iboundz0] == 1;
+    const bool legacy = param.bc.tbc[iboundz0] == 0 &&
+        param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+    const double temperature = prescribed ? thermal_boundary_value(param, iboundz0) : var.bottom_temperature;
+    return prescribed_inlet(param, {axis, plane, -1.}, material, temperature, prescribed || legacy,
                             param.mat.radiogenic_heat_prod[material]);
 }
 
@@ -4876,9 +4891,9 @@ std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccesso
     return {side_fraction, bottom_fraction};
 }
 
-double volumetric_heat_capacity(const MatProps &mat, int e, double density)
+double checked_heat_capacity(const MatProps &mat, int e)
 {
-    const double capacity = density * mat.cp(e);
+    const double capacity = mat.vol_heat_capacity(e);
     if (!(capacity > 0) || !std::isfinite(capacity))
         die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite positive volumetric heat capacity.");
     return capacity;
@@ -5003,7 +5018,7 @@ long double temperature_cell_target(const Variables &var, int e, const Temperatu
         }
     }
     if (incoming_lower <= incoming_upper) {
-        const double capacity = volumetric_heat_capacity(*var.mat, e, var.mat->rho(e));
+        const double capacity = checked_heat_capacity(*var.mat, e);
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             if (other_moments[i] == 0.) continue;
             const int n = conn[i];
@@ -5029,7 +5044,7 @@ void correct_temperature_patch(Variables &var, const int_vec &cells, const int_v
     for (int pass = 0; ; ++pass) {
         for (int n : nodes) weight[n] = 0.;
         for (int e : cells) {
-            const double lump = volumetric_heat_capacity(*var.mat, e, var.mat->rho(e)) *
+            const double lump = checked_heat_capacity(*var.mat, e) *
                                 (*var.volume)[e] / NODES_PER_ELEM;
             const auto conn = (*var.connectivity)[e];
             for (int i = 0; i < NODES_PER_ELEM; ++i) weight[conn[i]] += lump;
@@ -5100,7 +5115,8 @@ void correct_temperature_patch(Variables &var, const int_vec &cells, const int_v
 void restore_sensible_heat(const Param &param, Variables &var, const std::vector<TemperatureCell> &cell_heat,
                            const PrescribedInlet &side, const PrescribedInlet &bottom)
 {
-    const bool restore_floor = param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13;
+    const bool restore_floor = (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+        param.bc.tbc[iboundz0] == 0 && param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
     const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
                                      [](double alpha) { return alpha != 0.; });
     auto &temperature = *var.temperature;
@@ -5110,12 +5126,10 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
         const auto conn = (*var.connectivity)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = conn[j];
-            const uint bc = (*var.bcflag)[n];
-            if (restore_floor && (bc & BOUNDZ0))
-                temperature[n] = var.bottom_temperature;
-            else if (param.control.has_thermal_diffusion && (bc & BOUNDZ1))
-                temperature[n] = param.bc.surface_temperature;
-            else
+            double value;
+            if (prescribed_temperature(param, var, n, value))
+                temperature[n] = value;
+            else if (!restore_floor || !((*var.bcflag)[n] & BOUNDZ0))
                 fixed[n] = 0;
         }
     }
@@ -5338,19 +5352,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
     {
-        // Heat and radiogenic power use the same donor density.
-        double_vec old_density;
-        if (param.mesh.conservative_radiogenic_remap || remap_temperature) {
-            old_density.resize(var.nelem);
-            for (int e = 0; e < var.nelem; ++e)
-                old_density[e] = var.mat->rho(e);
-        }
-        // The heat equation uses power per volume, rho * H, with H in W/kg.
+        const bool saturated_heat = var.mat->use_saturated_heat_capacity;
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
             old_radiogenic_power.resize(var.nelem);
             for (int e = 0; e < var.nelem; ++e)
-                old_radiogenic_power[e] = old_density[e] * (*var.radiogenic_source)[e];
+                old_radiogenic_power[e] = radiogenic_mass_density(*var.mat, e) * (*var.radiogenic_source)[e];
         }
         double_vec old_temperature, old_heat_capacity;
         if (remap_temperature) {
@@ -5360,7 +5367,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite donor temperature.");
             old_heat_capacity.resize(var.nelem);
             for (int e = 0; e < var.nelem; ++e)
-                old_heat_capacity[e] = volumetric_heat_capacity(*var.mat, e, old_density[e]);
+                old_heat_capacity[e] = checked_heat_capacity(*var.mat, e);
         }
         delete var.mat;
         var.mat = nullptr;
@@ -5378,6 +5385,19 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (remap_temperature || !old_radiogenic_power.empty()) {
             side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
             bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
+            if (saturated_heat) {
+                for (auto *inlet : {&side_inlet, &bottom_inlet}) {
+                    if (inlet->material < 0) continue;
+                    const int material = inlet->material;
+                    const double pore = param.ic.porosity[material];
+                    if (inlet->radiogenic_power) *inlet->radiogenic_power *= 1. - pore;
+                    if (inlet->sensible_heat) {
+                        const double fluid = param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                        *inlet->sensible_heat = (1. - pore) * *inlet->sensible_heat +
+                            pore * fluid * (inlet->temperature - sensible_heat_reference);
+                    }
+                }
+            }
         }
 
 #ifdef THREED
@@ -5574,11 +5594,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
 
-    if (remap_temperature) {
-        #pragma acc wait
-        restore_sensible_heat(param, var, cell_heat, side_inlet, bottom_inlet);
-    }
-
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
 
@@ -5624,16 +5639,17 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (param.mesh.remeshing_option==1 ||
             param.mesh.remeshing_option==13) {
             /* Reset coord0 of the bottom nodes */
+            const bool reset_bottom_temperature = param.bc.tbc[iboundz0] == 0 &&
+                param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, var, nbot)
+            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                // Reset the bottom nodes to the bottom's initial maximum (initial_temperature)
-                (*var.temperature)[n] = var.bottom_temperature;
+                if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
             }
         }
 
@@ -5666,6 +5682,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
     #pragma acc wait
 
+    validate_temperature_bcs(param, var, var.temperature);
+    if (remap_temperature) {
+        #pragma acc wait
+        restore_sensible_heat(param, var, cell_heat, side_inlet, bottom_inlet);
+    }
+
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
     var.dt = compute_dt(param, var);
@@ -5683,11 +5705,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     #pragma acc wait
 
     if (!projected_radiogenic_power.empty()) {
-        // Recover H using the density after all boundary temperatures are restored.
+        // Recover H using the projected porosity and the restored temperatures.
         for (int e = 0; e < var.nelem; ++e) {
-            const double density = var.mat->rho(e);
-            if (!(density > 0) || !std::isfinite(density))
-                die(EXIT_RUNTIME_NAN, "Radiogenic remapping requires finite positive density.");
+            const double density = radiogenic_mass_density(*var.mat, e);
+            if (density == 0.) {
+                if (projected_radiogenic_power[e] != 0.)
+                    die(EXIT_RUNTIME_NAN, "Radiogenic remapping assigns power to a cell without solid mass.");
+                continue;
+            }
             double &source = (*var.radiogenic_source)[e];
             source = projected_radiogenic_power[e] / density + radiogenic_uncovered_fraction[e] * source;
         }
