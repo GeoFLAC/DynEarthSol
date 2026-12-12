@@ -32,13 +32,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
   `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
   lists each side's resulting conditions at startup ([#146]).
-- Experimental opt-in remeshing transfers under `[mesh]` use old and new cell
-  intersections. `conservative_plstrain_remap`, `conservative_radiogenic_remap`
-  and `conservative_temperature_remap` keep the domain integrals of accumulated
-  plastic strain, radiogenic power and sensible heat. Volume that a remesh adds
-  starts with zero plastic strain and the prescribed or interpolated heating and
-  temperature. With thermal expansion, the sensible heat uses the cell density at
-  the corrected temperature.
+- Experimental `mesh.conservative_plstrain_remap` and
+  `mesh.conservative_radiogenic_remap` transfer accumulated plastic strain
+  and volumetric radiogenic power over old and new cell intersections.
+  Newly added volume starts with zero plastic strain and uses its prescribed
+  or interpolated heating.
 - Experimental `mesh.conservative_material_remap` keeps the solid volume of each
   material and the pore volume through remeshing, and checkpoints save the
   `material volume fractions`. Each cell that holds more than one material is
