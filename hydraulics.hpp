@@ -191,8 +191,8 @@ public:
         double uncovered_volume)>;
     // Other transfers can share the overlap pass, including the shape products if needed.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
-                  const conn_t &old_connectivity, bool integrate_first_moments,
-                  const CellTransfer &transfer_cells);
+                  const conn_t &old_connectivity, bool integrate_first_moments = false,
+                  const CellTransfer &transfer_cells = {});
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
     elem_cache old_content;
