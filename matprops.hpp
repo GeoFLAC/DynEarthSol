@@ -68,12 +68,9 @@ public:
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
-    // Weight of material m in sharing an element's pores among its materials:
-    // its reference porosity, the pore volume per unit volume of its markers.
-    // Saturation and content weights read it here, so that a porosity that
-    // evolves per material changes only this accessor.
+    // Unnormalized pore share: the material weight times its reference porosity.
     #pragma acc routine seq
-    double pore_share(int m) const { return porosity0[m]; }
+    double pore_weight(int e, int m) const { return material_weight(e, m) * porosity0[m]; }
     // Intrinsic permeability of material m (m^2).
     #pragma acc routine seq
     double material_permeability(int m) const { return hydraulic_perm[m]; }

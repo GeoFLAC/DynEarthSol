@@ -11,9 +11,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'tests/functional/hydromechanics'))
+sys.path.insert(0, str(ROOT/'benchmarks/poromechanics'))
 from Dynearthsol import Dynearthsol, scan_frames
 from check_fluid_remap import inventories
-from des_test_utils import edit_checkpoint, intersection_simplices, read_config, region_budget, run_des, simplex_volumes
+from des_case import mean_stress_modulus, reset_boundaries
+from des_test_utils import compare_continuation, edit_checkpoint, intersection_simplices, read_config, region_budget, run_des, simplex_volumes
+from unsaturated_reference import SaturationLaw
 
 DENSITY = np.array([2600., 3200.])
 
@@ -272,6 +275,112 @@ def check_mixed_hydraulic_strain(exe, out):
     return dict(max_strain_error=float(np.abs(actual - expected).max()))
 
 
+def check_unsaturated_material(exe, out, dim):
+    # Both saturation laws contribute to the same element even though every marker is type 0.
+    porosities = np.array([.15, .35])
+    permeability = np.array([1e-10, 3e-10])
+    laws = [SaturationLaw('gardner', 5e-5, 0., .05), SaturationLaw('gardner', 1.5e-4, 0., .25)]
+    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='0', has_marker_output='yes')
+    cfg['mesh'].update(zlength='1', resolution='.25', smallest_size='.25', largest_size='1')
+    cfg['control'].update(gravity='0', fixed_dt='.01', has_PT='false', is_quasi_static='false',
+                          has_moving_mesh='false', has_poroelastic_pressure_feedback='false',
+                          has_thermal_diffusion='false')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
+                     porosity_by_mattype=json.dumps(porosities.tolist()),
+                     pore_pressure_option='2', pore_pressure_value='-15000')
+    bulk, shear, fluid_bulk = 1e7, 1e7, 2.17e9
+    cfg['mat'].update(num_materials='2', rho0='[2650]', bulk_modulus=f'[{bulk}]',
+                      shear_modulus=f'[{shear}]', fluid_bulk_modulus=f'[{fluid_bulk}]',
+                      biot_coeff='[1]', hydraulic_perm=json.dumps(permeability.tolist()),
+                      pore_saturation_option='[3, 3]', pore_saturation_alpha='[5e-5, 1.5e-4]',
+                      pore_saturation_residual='[.05, .25]', pore_saturation_storage_option='1')
+    reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', hbc='0', stress_bc='0')
+    run_des(exe, out, 'seed', cfg)
+    seed = Dynearthsol(str(out/'seed'))
+    x, cells = (seed.read_field(0, name) for name in ('coordinate', 'connectivity'))
+    f = .5 + .25 * np.sin(5. * x[cells, 0].mean(axis=1))
+    fractions = np.column_stack((f, 1. - f))
+    initial_pressure = -1e4 * (1. + x[:, 0])
+    edit_checkpoint(out/'seed.save.000000',
+                    replace={'pore pressure': initial_pressure, 'porosity': fractions @ porosities},
+                    add={'material volume fractions': fractions.ravel()})
+
+    cfg['mesh'].update(min_quality='.99', conservative_material_remap='true')
+    cfg['control']['has_moving_mesh'] = 'true'
+    cfg['sim'].update(modelname='flow', max_steps='2', is_restarting='yes',
+                      restarting_from_modelname='seed', restarting_from_frame='0')
+    log = run_des(exe, out, 'flow', cfg).stdout
+    assert log.count('New mesh (MMG):') == 2, log
+
+    model = Dynearthsol(str(out/'flow'))
+    rows = scan_frames(model.modelname)
+    before_first_remesh = next(row['frame'] for row in rows if row['steps'] == 1)
+    assert not np.array_equal(model.read_field(before_first_remesh, 'pore pressure'), initial_pressure)
+    def saturation(weights, p):
+        return sum(weights[:, m, None] * law.sat(p) for m, law in enumerate(laws))
+
+    def water_content(state, nodal_pressure):
+        cells, volumes, phi, phi0, weights = state
+        p = nodal_pressure[cells]
+        sat = saturation(weights, p)
+        # With alpha=1 and mechanical feedback off, the reduced capacity is
+        # the fixed-stress compliance plus fluid compressibility in the water.
+        storage = 1. / mean_stress_modulus(dim, bulk, shear) + (phi0/fluid_bulk)[:, None] * sat
+        content = storage * p + phi[:, None] * (sat - 1.)
+        return volumes @ content.mean(axis=1)
+
+    previous = None
+    flow_errors = []
+    remap_errors = []
+    for row in rows:
+        def read(name):
+            return model.read_field(row['frame'], name)
+
+        x, cells = read('coordinate'), read('connectivity')
+        pressure = read('pore pressure')
+        p = pressure[cells]
+        assert np.max(p) < 0
+        np.testing.assert_array_equal(read('markerset.mattype'), 0)
+        f = read('material volume fractions').reshape(-1, 2)
+        assert np.all(f >= 0.) and np.any(np.all(f > 0., axis=1))
+        np.testing.assert_allclose(f.sum(axis=1), 1., rtol=0., atol=1e-12)
+        phi0 = f @ porosities
+        weights = f * porosities / phi0[:, None]
+        se = sum(weights[:, m, None] * law.se(p) for m, law in enumerate(laws))
+        sat = saturation(weights, p)
+        wet_resistance = sum(f[:, m, None] / (permeability[m] * law.kr(p)) for m, law in enumerate(laws))
+        kr = np.sum(f / permeability, axis=1)[:, None] / wet_resistance
+        for key, expected in (('effective pore saturation', se), ('pore saturation', sat),
+                              ('relative permeability', kr)):
+            np.testing.assert_allclose(read(key), expected.mean(axis=1), rtol=2e-12, atol=0.)
+
+        state = cells, simplex_volumes(x, cells), read('porosity'), phi0, weights
+        if previous is not None:
+            old_step, old_state, old_pressure = previous
+            before = water_content(old_state, old_pressure)
+            if row['steps'] > old_step:
+                # Explicit pressure advances before the mesh and pore volumes move.
+                np.testing.assert_array_equal(cells, old_state[0])
+                after = water_content(old_state, pressure)
+                flow_errors.append(abs(after/before - 1.))
+            else:
+                after = water_content(state, pressure)
+                remap_errors.append(abs(after/before - 1.))
+        previous = row['steps'], state, pressure
+    assert max(flow_errors) < 1e-9, flow_errors
+    assert max(remap_errors) < 1e-9, remap_errors
+
+    after_first_remesh = [row['frame'] for row in rows if row['steps'] == 1][-1]
+    cfg['sim'].update(modelname='resumed', restarting_from_modelname='flow',
+                      restarting_from_frame=str(after_first_remesh))
+    run_des(exe, out, 'restart', cfg)
+    payloads = compare_continuation(out, 'flow', Dynearthsol(str(out/'resumed')))
+    assert payloads > 0
+    return dict(max_relative_flow_error=float(max(flow_errors)),
+                max_relative_remap_error=float(max(remap_errors)), exact_restart_payloads=payloads)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
@@ -292,6 +401,8 @@ if __name__ == '__main__':
               for case in ('closed', 'add', 'cut')}
     assert max(abs(row['marker_mass_residual']) for row in result.values()) > 1.e-6
     result['plane'] = check_plane(args.exe, args.out/'plane', args.ndims)
-    if args.hydraulic and args.ndims == 2 and args.num_materials == 2 and not args.thermal_expansion:
-        result['mixed_hydraulic_strain'] = check_mixed_hydraulic_strain(args.exe, args.out/'mixed-strain')
+    if args.hydraulic and args.num_materials == 2 and not args.thermal_expansion:
+        if args.ndims == 2:
+            result['mixed_hydraulic_strain'] = check_mixed_hydraulic_strain(args.exe, args.out/'mixed-strain')
+        result['unsaturated_material'] = check_unsaturated_material(args.exe, args.out/'unsaturated', args.ndims)
     print(json.dumps(result, indent=2, allow_nan=False))
