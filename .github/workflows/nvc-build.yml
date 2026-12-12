@@ -70,9 +70,8 @@ jobs:
     uses: ./.github/workflows/ci-image.yml
     with:
       name: nvhpc-build-env
-      # The Dockerfile and the files of its COPY line.
+      # The Dockerfile and the files of its COPY line, the build context.
       files: docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
-      context: .
     permissions:
       contents: read
       packages: write

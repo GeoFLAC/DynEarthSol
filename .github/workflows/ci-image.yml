@@ -30,12 +30,8 @@ on:
       files:
         description: >-
           The Dockerfile, then every file it COPYs, separated by spaces; the tag
-          hashes them all. Default docker/Dockerfile.ci.
-        type: string
-      context:
-        description: >-
-          The build context. Default empty: an empty directory, so that a COPY
-          from the repository fails the build.
+          hashes them all, and the build context holds only the files after the
+          Dockerfile. Default docker/Dockerfile.ci, with an empty context.
         type: string
     outputs:
       image:
@@ -84,42 +80,18 @@ jobs:
           # request runs with a read-only token; a manual run needs write access
           # to the repository.
           CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-          CONTEXT: ${{ inputs.context }}
           # github.workflow also names the caller in a called workflow.
           CALLER: ${{ github.workflow != 'CI image' }}
           EVENT: ${{ github.event_name }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A missing file must stop the run, not hash cat's empty output.
+          # A missing file must stop the run. sha256sum names each file, so the
+          # tag changes when a file is renamed or its bytes move to another file.
           set -o pipefail
-          # Locally: cat <the files> | sha256sum | cut -c1-12
+          # Locally: sha256sum <the files> | sha256sum | cut -c1-12
           # shellcheck disable=SC2086 # FILES is a list of paths
-          tag=$(cat $FILES | sha256sum | cut -c1-12)
-          # With the repository as context, a file that a COPY or ADD takes but
-          # the tag does not hash would change the image while its tag stays.
-          if [[ -n "$CONTEXT" ]]; then
-            dockerfile=${FILES%% *}
-            # One line each, shell form: the sources are the words between the
-            # instruction (and its --flags) and the destination.
-            sources=$(awk '/^(COPY|ADD)[ \t]/ && !/--from=/ {
-                if ($0 ~ /\\$/ || $0 ~ /\[/) { print "UNPARSED:" NR; next }
-                for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' "$dockerfile")
-            set -f  # a wildcard source stays a word, and fails the check below
-            for src in $sources; do
-              if [[ "$src" == UNPARSED:* ]]; then
-                echo "::error::$dockerfile line ${src#UNPARSED:}: write the COPY or ADD on one line in shell form, so that resolve can check its sources."
-                exit 1
-              fi
-              path=${CONTEXT%/}/$src
-              path=${path#./}
-              if [[ " $FILES " != *" $path "* ]]; then
-                echo "::error::$dockerfile takes $src from the context, but the tag does not hash it: add $path to the files input."
-                exit 1
-              fi
-            done
-            set +f
-          fi
+          tag=$(sha256sum $FILES | sha256sum | cut -c1-12)
           image="ghcr.io/${OWNER,,}/dynearthsol/$NAME:$tag"
           inspect() {
             if docker manifest inspect "$image" > /dev/null 2> inspect.err; then
@@ -184,18 +156,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The context holds only the hashed files after the Dockerfile, at their
+      # paths, so a COPY of any other file fails the build: no file outside the
+      # tag can change the image.
       - name: Build context, Dockerfile and cache reference
         id: names
-        env:
-          CONTEXT: ${{ inputs.context }}
         run: |
-          if [[ -z "$CONTEXT" ]]; then
-            CONTEXT=$RUNNER_TEMP/empty-context
-            mkdir -p "$CONTEXT"
-          fi
+          read -ra files <<< "$FILES"
+          context=$RUNNER_TEMP/context
+          mkdir -p "$context"
+          for f in "${files[@]:1}"; do
+            cp --parents "$f" "$context/"
+          done
           {
-            echo "context=$CONTEXT"
-            echo "file=${FILES%% *}"
+            echo "context=$context"
+            echo "file=${files[0]}"
             echo "cache=${IMAGE%:*}:buildcache"
           } >> "$GITHUB_OUTPUT"
 
