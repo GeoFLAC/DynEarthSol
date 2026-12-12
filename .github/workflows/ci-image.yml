@@ -108,7 +108,11 @@ jobs:
           inspect
           echo "$image: exists=$exists, can push=$CAN_PUSH"
           if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
-            echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
+            # A draft pull request starts every caller, of either image; a push
+            # starts only those whose push filter takes the branch's name.
+            echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer can push this branch to $GITHUB_REPOSITORY and open a draft pull request from it, whose run builds the image; then re-run this run's failed jobs."
+            echo "To run the jobs on this image locally, build it in the repository's root and run their steps in it (amd64: the Dockerfiles pin amd64 paths and packages):"
+            echo "  docker build --platform linux/amd64 -t $image -f ${FILES%% *} ."
             exit 1
           fi
           # A change of Dockerfile.ci starts this workflow's own run and its callers
