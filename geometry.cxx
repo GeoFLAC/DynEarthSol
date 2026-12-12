@@ -2738,9 +2738,18 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
     }
 }
 
+int covering_donor(const std::vector<CellOverlap> &overlaps, double volume)
+{
+    for (const auto &[donor, intersection] : overlaps)
+        if (intersection.volume >= (1 - 1e-12) * volume) return donor;
+    return -1;
+}
+
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value)
 {
+    const int whole = covering_donor(overlaps, covered_volume + uncovered_volume);
+    if (whole >= 0) return donor_value[whole];
     double integral = 0;
     for (const auto &[donor, intersection] : overlaps)
         integral += intersection.volume * donor_value[donor];
