@@ -5056,6 +5056,22 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     #pragma acc wait   // the kernels above that read var.mat's device copies
     {
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
+        if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+            param.control.has_hydraulic_diffusion && param.control.gravity > 0 &&
+            param.bc.hbc_type[iboundz0] == hbc_no_flow && var.mat->has_partial_saturation) {
+            rs.unsaturated_basal_donor.assign(var.nnode, 0);
+            for (const auto &face : *var.bfacets[iboundz0]) {
+                const int e = face.first;
+                if (!hydraulic_element(*var.mat, e)) continue;
+                const auto conn = (*var.connectivity)[e];
+                const auto &markers = (*var.elemmarkers)[e];
+                for (int j = 0; j < NODES_PER_FACET; ++j) {
+                    const int n = conn[NODE_OF_FACET[face.second][j]];
+                    if (element_effective_saturation(*var.mat, markers, (*var.ppressure)[n]) < 1)
+                        rs.unsaturated_basal_donor[n] = 1;
+                }
+            }
+        }
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
             old_radiogenic_power.resize(var.nelem);

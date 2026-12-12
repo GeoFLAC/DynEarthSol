@@ -580,6 +580,9 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
         exact=0 if kind.startswith('domain') else c.continuation(exe,folder,cfg,rows)
         reports.append(dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact))
         print('PASS',kind,worst,exact,flush=True)
+    if partly_saturated:
+        reports.append(c.unsaturated_bottom_remap(exe, out/'unsaturated-bottom', int(model.ndims), finite_density=True))
+        print('PASS sealed unsaturated bottom extension', flush=True)
     return write_summary(out,dict(passed=True,cases=reports))
 
 

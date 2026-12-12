@@ -499,6 +499,9 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         if (initial_porosity(param.ic, markers) == 0) return;
         const double dz = old_coord[donor_node][NDIMS-1] - (*var.coord)[i][NDIMS-1];
         if (dz == 0) return;
+        // New volume below a sealed, unsaturated donor inherits its capillary
+        // pressure, which sets the water inventory of the basal extension.
+        if (dz > 0 && !rs.unsaturated_basal_donor.empty() && rs.unsaturated_basal_donor[donor_node]) return;
         // Extend constant Darcy potential with the donor element's fluid weight.
         const double density = MatProps::rho_fluid_reference(param.mat.fluid_rho0, markers,
                                                             &param.ic.porosity);

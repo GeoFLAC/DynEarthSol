@@ -589,6 +589,55 @@ def hydrostatic_bottom_remap(exe, folder, dim, regular):
                 maximum_pressure_error_pa=pressure_error, added_content_error=added_error)
 
 
+def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_density=False):
+    cfg = boundary_remesh_configuration(dim, regular=False)
+    law = SaturationLaw('gardner', 1e-3, sr=.1)
+    advance, pressure, gravity, density = .125, -500., 10., 1000.
+    assert pressure + density*gravity*advance > 0
+    cfg['sim']['max_steps'] = '2'
+    cfg['control'].update(gravity=repr(gravity), fixed_dt='1e-6')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(pressure))
+    cfg['mat'].update(pore_saturation_options(law))
+    cfg['mat'].update(fluid_rho0=f'[{density}]', pore_saturation_storage_option=str(storage_option))
+    if finite_density:
+        cfg['control']['hydraulic_content_model'] = '1'
+        cfg['mat']['porosity_model'] = '1'
+        reset_boundaries(cfg['bc'], tbc='0')
+
+    translated_remesh(exe, folder, cfg, dim, 'z', advance, np.zeros_like)
+    model = Dynearthsol(str(folder/'flow'))
+    rows = scan_frames(model.modelname)
+    _, before, after = first_step_remesh(rows, cfg.getfloat('control', 'fixed_dt'))
+    volumes, contents = [], []
+    for row in (before, after):
+        frame = row['frame']
+        x, cells, p, saturation = (model.read_field(frame, field) for field in
+                                   ('coordinate', 'connectivity', 'pore pressure', 'pore saturation'))
+        np.testing.assert_allclose(p, pressure, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(saturation, law.sat(pressure), rtol=0, atol=1e-10)
+        volumes.append(float(simplex_volumes(x, cells).sum()))
+        if finite_density:
+            contents.append(float(model.read_field(frame, 'fluid mass').sum()))
+        else:
+            contents.append(inventories(model, frame, cfg, saturation_law=law)['mobile'])
+    np.testing.assert_allclose(volumes, [1., 1.+advance], rtol=0, atol=1e-12)
+
+    log = (folder/'flow.log').read_text()
+    ledger = r'Fluid mass remap: removed/added/boundary \[kg\]' if finite_density else \
+        rf'Unsaturated content remap: removed/added/Dirichlet \[m\^{dim}\]'
+    entries = re.findall(ledger + r' = (\S+) (\S+) (\S+);', log)
+    removed, added, boundary = map(float, entries[0])
+    expected = advance*contents[0]/volumes[0]
+    assert boundary == 0
+    np.testing.assert_allclose(added, expected, rtol=3e-11, atol=1e-13)
+    np.testing.assert_allclose(contents[1]-contents[0]+removed, added, rtol=3e-11, atol=1e-13)
+    exact = continuation(exe, folder, cfg, rows)
+    assert exact > 0
+    return dict(case='unsaturated-bottom', dimension=dim, added=added, expected_added=expected,
+                maximum_pressure_pa=float(p.max()), maximum_saturation=float(saturation.max()),
+                exact_restart_payloads=exact)
+
+
 def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
     # Clip an affine flow pressure while the lagged mechanical pressure is uniform.
     dt, shift = .001, -.125
@@ -938,6 +987,9 @@ def main():
     if saturation_law is None:
         records.append(local_pressure_remap(exe, output/'thermal-pressure-remap', dim, None, 0, thermal=True))
         print('PASS two local pressure remaps with thermal pressurization', flush=True)
+    else:
+        records.append(unsaturated_bottom_remap(exe, output/'unsaturated-bottom', dim, args.storage_option))
+        print('PASS sealed unsaturated bottom extension', flush=True)
     if args.storage_option:
         write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
         return
