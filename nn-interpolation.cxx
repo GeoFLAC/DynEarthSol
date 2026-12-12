@@ -531,7 +531,8 @@ namespace {
             const int e = var.nelem;
 
             double_vec *new_plstrain = new double_vec(e);
-            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.plstrain, *new_plstrain, e);
+            if (!rs.conservative_plstrain_remap)
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.plstrain, *new_plstrain, e);
 
             double_vec *new_delta_pls = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.delta_plstrain, *new_delta_pls, e);
@@ -541,7 +542,8 @@ namespace {
 
             // Blend interpolated strain with zero strain on the part of the cell
             // outside the old mesh.
-            boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_plstrain, e);
+            if (!rs.conservative_plstrain_remap)
+                boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_plstrain, e);
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_delta_pls, e);
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_strain, e);
 
@@ -559,7 +561,10 @@ namespace {
             double_vec *new_volume_old = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.volume_old, *new_volume_old, e);
 
-            delete var.plstrain;
+            if (rs.conservative_plstrain_remap)
+                rs.old_plstrain.reset(var.plstrain);
+            else
+                delete var.plstrain;
             var.plstrain = new_plstrain;
 
             delete var.delta_plstrain;

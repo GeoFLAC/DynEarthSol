@@ -1,6 +1,9 @@
 #ifndef DYNEARTHSOL3D_GEOMETRY_HPP
 #define DYNEARTHSOL3D_GEOMETRY_HPP
 
+#include <functional>
+#include <vector>
+
 template <typename T>
 double dist2(T a, T b);
 #pragma acc routine seq
@@ -15,14 +18,34 @@ void update_element_volumes(Variables &var);
 // The point of element e with barycentric coordinates w (NODES_PER_ELEM).
 void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS]);
 
-// Integral of old shape j times new shape i over their simplex intersection.
-// Host-only geometry; includes partial overlap without normalizing lost volume.
+// Integrals over the intersection, including individual shapes and products
+// of new shape i and old shape j when requested.
 struct SimplexOverlap {
     double volume = 0;
     double product[NODES_PER_ELEM][NODES_PER_ELEM] = {};
+    double donor_moment[NODES_PER_ELEM] = {};
+    double target_moment[NODES_PER_ELEM] = {};
 };
 SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
-                               ConstArrayIndirectAccessor new_coordinate);
+                               ConstArrayIndirectAccessor new_coordinate,
+                               bool integrate_shape_products = true,
+                               bool integrate_first_moments = false);
+
+struct CellOverlap {
+    int donor;
+    SimplexOverlap intersection;
+};
+
+// Visit each target cell with its intersections and their total volume.
+// The intersection list is reused between calls.
+void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
+                         const array_t &new_coordinate, const conn_t &new_connectivity,
+                         bool integrate_shape_products, bool integrate_first_moments,
+                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit);
+
+// Volume-weighted P0 projection with a prescribed value on uncovered volume.
+double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
+                            double covered_volume, double uncovered_volume, double exterior_value);
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt,
                     double_vec &etmp);

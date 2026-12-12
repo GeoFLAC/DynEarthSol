@@ -2532,9 +2532,20 @@ static void test_heat_remap() {
         if (mode == 2)
             for (int n = 0; n < m->var.nnode; ++n)
                 for (int d = 0; d < NDIMS; ++d) m->coord[n][d] += 10;
-        remap.transfer(m->param,m->var,old_coordinate,old_connectivity);
+        m->volume.resize(1);
+        compute_volume(m->coord, m->connectivity, m->volume);
+        ContentRemap::CellTransfer scalar_transfer;
+        int visits = 0;
+        if (mode == 1)
+            scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered) {
+                ++visits;
+                check("pending heat shares covered volume with scalar remapping", covered, m->volume[e]);
+                check("retained target cell has no exterior contribution", uncovered, 0);
+            };
+        remap.transfer(m->param, m->var, old_coordinate, old_connectivity, false, scalar_transfer);
         double_vec pressure_change;
         remap.restore(m->param,m->var,pressure_change);
+        check("scalar remapping visits the heated target once", visits, mode == 1 ? 1 : 0);
         check("pending heat uses current cell count",energy.size(),1);
         const double retained = mode == 0 ? 2 : (mode == 1 ? 2*std::pow(.5,NDIMS) : 0);
         check("removed material does not return its heat",energy[0],retained);

@@ -394,6 +394,24 @@ static void declare_parameters(opt::Registry &cfg,
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
 
+        ("mesh.conservative_plstrain_remap", opt::value<bool>(&p.mesh.conservative_plstrain_remap)->default_value(false),
+         "Experimental overlap-weighted transfer of accumulated plastic strain as a cell average. "
+         "New volume outside the old mesh has zero accumulated plastic strain, including side-profile inflow.\n")
+
+        ("mesh.conservative_radiogenic_remap", opt::value<bool>(&p.mesh.conservative_radiogenic_remap)->default_value(false),
+         "Experimental overlap-weighted transfer of radiogenic power per unit volume. "
+         "At a single flat receiving wall with uniform material and volumetric heating, its "
+         "added volume uses the wall material density and source. Other uncovered volume "
+         "inherits the interpolated or restored source and the receiving cell density. "
+         "Specific heating is recovered using the new density.\n")
+
+        ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
+         "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
+         "and 13. Applies to the conservative radiogenic remap, using the "
+         "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
+         "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
+         "existing transfer and replenishment rules.\n")
+
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
          "(frozen) and rebuilds the rest. This key is the plastic-strain increment since the last "
@@ -1425,8 +1443,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.therm_cond", opt::list()->default_value("[3]"),
          "Thermal conductivity of the materials '[d0, d1, d2, ...]' (in W/m/Kelvin)")
         ("mat.radiogenic_heat_prod", opt::list()->default_value("[0]"),
-         "Radiogenic heat production rate of the materials '[d0, d1, d2, ...]' (in W/kg)"
-         "Only for initial temperature condition")
+         "Radiogenic heat production rate of the materials '[d0, d1, d2, ...]' (in W/kg). "
+         "Used to initialize radiogenic heating and to prescribe heating for mesh.remesh_bottom_material.")
 
         ("mat.pls0", opt::list()->default_value("[0]"),
          "Plastic strain of the materials where weakening starts '[d0, d1, d2, ...]' (no unit)")
@@ -3078,6 +3096,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         const char *nmat_key = "mat.num_materials";
         get_numbers(vm, "mat.rho0", p.mat.rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
+        if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
+            die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);

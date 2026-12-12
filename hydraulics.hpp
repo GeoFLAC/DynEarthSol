@@ -1,6 +1,10 @@
 #ifndef DYNEARTHSOL3D_HYDRAULICS_HPP
 #define DYNEARTHSOL3D_HYDRAULICS_HPP
 
+#include <functional>
+#include <optional>
+#include <vector>
+
 #include "parameters.hpp"
 #include "matprops.hpp"
 #include "fields.hpp"
@@ -434,13 +438,19 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 // The pieces move with the mesh, so it changes only when they are placed.
 void assemble_well_source(const Param &param, const Variables &var);
 
+struct CellOverlap;
+
 // Exact-overlap transfer of fluid inventories and pending shear energy.
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
-    // var contains the new mesh and its element volumes.
+    using CellTransfer = std::function<void(
+        int cell, const std::vector<CellOverlap> &overlaps, double covered_volume,
+        double uncovered_volume)>;
+    // Other transfers can share the overlap pass, including the shape products if needed.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
-                  const conn_t &old_connectivity);
+                  const conn_t &old_connectivity, bool integrate_first_moments = false,
+                  const CellTransfer &transfer_cells = {});
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
     elem_cache old_content;

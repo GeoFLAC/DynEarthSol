@@ -38,6 +38,10 @@ struct RemeshScratch {
     AveragedFields *averages = nullptr;
     std::unique_ptr<tensor_t> avg_stress_n;
 
+    // Keep the old field through NN interpolation when the overlap pass supplies plastic strain.
+    bool conservative_plstrain_remap = false;
+    std::unique_ptr<double_vec> old_plstrain;
+
     // Per OLD node: 1 if this remesh moved (flatten_*), deleted or collapsed it
     // (detect_flatten_broken); read by barycentric_node_interpolation's "interior node not
     // found" warning.

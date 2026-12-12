@@ -17,12 +17,16 @@ ROOT = Path(__file__).resolve().parents[3]
 
 from des_case import digest, run_solver, write_json
 
-def calculate(exe, pairs):
+def overlap_output(exe, pairs, *options):
     data = ''.join(' '.join(format(v, '.17g') for a in pair for v in a.ravel())+'\n'
                    for pair in pairs)
-    run = subprocess.run([str(exe)], input=data, capture_output=True, text=True,
+    run = subprocess.run([str(exe), *options], input=data, capture_output=True, text=True,
                          check=True, timeout=30)
-    values = np.array([[float(v) for v in line.split()] for line in run.stdout.splitlines()])
+    return np.array([[float(v) for v in line.split()] for line in run.stdout.splitlines()])
+
+
+def calculate(exe, pairs):
+    values = overlap_output(exe, pairs)
     n = pairs[0][0].shape[0]
     return values[:, 0], values[:, 1:].reshape(-1, n, n)
 
@@ -159,6 +163,14 @@ def main():
         np.testing.assert_allclose(volume, reverse, rtol=2e-10, atol=2e-12)
         np.testing.assert_allclose(product.sum(axis=(1, 2)), volume, rtol=1e-12, atol=1e-14)
         np.testing.assert_allclose(product, transpose.swapaxes(1, 2), rtol=1e-9, atol=2e-12)
+        first = overlap_output(exe, pairs, '--first-moments')
+        both = overlap_output(exe, pairs, '--both')
+        n = dimension+1
+        np.testing.assert_array_equal(first[:, 0], volume)
+        np.testing.assert_array_equal(both[:, :1+n*n], np.column_stack((volume, product.reshape(-1, n*n))))
+        np.testing.assert_array_equal(both[:, 1+n*n:], first[:, 1:])
+        np.testing.assert_allclose(first[:, 1:1+n], product.sum(axis=1), rtol=1e-11, atol=1e-14)
+        np.testing.assert_allclose(first[:, 1+n:], product.sum(axis=2), rtol=1e-11, atol=1e-14)
         assert product.min() > -1e-12
         n = dimension+1
         np.testing.assert_allclose(product[0], (np.ones((n, n))+np.eye(n))/
