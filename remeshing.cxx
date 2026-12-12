@@ -4154,7 +4154,7 @@ void side_profile_locate(const SideProfile &p, double s, double rel, SideProfile
         if (ring >= std::max(p.grid_ns, p.grid_nr)) break;   // every cell searched
     }
     // Every facet is in a cell and a recorded face has one (side_profile_index_elems), so only a
-    // NaN query finds none: under -ffast-math (opt=3) the std::isnan test above is folded away.
+    // NaN query finds none: under -ffinite-math-only the std::isnan test above is folded away.
     if (best < 0)
         die(EXIT_RUNTIME_NAN, "side_profile_locate: no wall facet found for the query point");
     for (int m = 0; m < NODES_PER_FACET; ++m)

@@ -1044,8 +1044,8 @@ void initial_temperature(const Param &param, const Variables &var,
             temperature[n] = t+param.ic.temperature_anomaly_amplitude*std::exp(-r2);
         }
         break;
-    case 90:
-        read_external_temperature_from_comsol(param, var, *var.temperature);
+    case 91:
+        read_external_temperature(param, var, *var.temperature);
         break;
     case 936:
         for (int i=0; i<var.nnode; ++i) {
