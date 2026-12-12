@@ -4894,12 +4894,21 @@ struct TemperatureCell {
 
 bool same_temperature_cell(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current)
 {
+    double scale = 0.;
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        for (int d = 0; d < NDIMS; ++d)
+            scale = std::max(scale, std::fabs(current[i][d]));
+    // Reconstructing a stationary boundary can round its coordinates.
+    const double tolerance = 16 * std::numeric_limits<double>::epsilon() * scale;
+    bool matched[NODES_PER_ELEM] = {};
     for (int i = 0; i < NODES_PER_ELEM; ++i) {
         bool matches = false;
         for (int j = 0; j < NODES_PER_ELEM && !matches; ++j) {
+            if (matched[j]) continue;
             matches = true;
             for (int d = 0; d < NDIMS; ++d)
-                matches = matches && old[j][d] == current[i][d];
+                matches = matches && std::fabs(old[j][d] - current[i][d]) <= tolerance;
+            if (matches) matched[j] = true;
         }
         if (!matches) return false;
     }
@@ -4915,10 +4924,12 @@ void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &
     // A surviving simplex can still share a corrected node with a replaced one.
     for (const auto &[old, intersection] : overlaps) {
         const auto conn = old_connectivity[old];
+        const auto vertices = old_coord.view_const(conn);
         if (intersection.volume < (1 - 1e-9) * volume ||
-            !same_temperature_cell(old_coord.view_const(conn), coordinate))
+            !same_temperature_cell(vertices, coordinate))
             continue;
-        const long double weight = static_cast<long double>(old_capacity[old]) * volume / NODES_PER_ELEM;
+        const long double weight = static_cast<long double>(old_capacity[old]) *
+                                   compute_volume(vertices) / NODES_PER_ELEM;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             cell.retained_heat += weight * (old_temperature[conn[i]] - sensible_heat_reference);
         return;

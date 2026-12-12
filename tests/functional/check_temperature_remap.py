@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from scipy.spatial import cKDTree
 from scipy.spatial import ConvexHull
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,15 +47,20 @@ ALPHA = (4e-4, 2e-4)  # 1/K, for the cases with thermal expansion
 
 
 def changed_cells(old, new):
-    """Identify replaced simplices by their vertex positions in either order."""
-    def keys(state):
-        x, cells = state[:2]
-        return [tuple(sorted(map(tuple, cell))) for cell in x[cells]]
-
-    old_keys, new_keys = keys(old), keys(new)
-    old_set, new_set = set(old_keys), set(new_keys)
-    return (np.array([k not in new_set for k in old_keys]),
-            np.array([k not in old_set for k in new_keys]))
+    """Identify replaced simplices, ignoring coordinate roundoff."""
+    old_x, old_cells = old[:2]
+    new_x, new_cells = new[:2]
+    distance, indices = cKDTree(old_x).query(new_x, p=np.inf)
+    old_keys = {tuple(row): i for i, row in enumerate(np.sort(old_cells, axis=1))}
+    tolerance = 16.*np.finfo(float).eps*np.abs(new_x[new_cells]).max(axis=(1, 2))
+    old_changed = np.ones(len(old_cells), dtype=bool)
+    new_changed = np.ones(len(new_cells), dtype=bool)
+    for e, key in enumerate(np.sort(indices[new_cells], axis=1)):
+        donor = old_keys.get(tuple(key))
+        if donor is not None and np.all(distance[new_cells[e]] <= tolerance[e]):
+            old_changed[donor] = False
+            new_changed[e] = False
+    return old_changed, new_changed
 
 
 def check_unchanged_support(old, base, corrected):
@@ -120,7 +126,8 @@ def check_case(reference, candidate, folder, dim, case):
         cfg['sim']['max_steps'] = '0'
         cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
                            resolution='.23' if dim == 2 else '.28', smallest_size='.12',
-                           min_quality='.1', mmg_remesh_defensive_quality_ratio='1.1')
+                           min_quality='.1', remeshing_option='13', mmg_remesh_defensive_quality_ratio='1.1',
+                           mmg_remesh_size_recovery_ratio='0')
         cfg['control']['has_moving_mesh'] = 'false'
     cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
                           has_hydraulic_diffusion='false', has_thermal_diffusion='true')
@@ -182,10 +189,10 @@ def check_case(reference, candidate, folder, dim, case):
             squeeze_vertex(x, cells, flags, center, threshold)
         seed_fields.update(coordinate=x, coord0=x, volume_old=simplex_volumes(x, cells),
                            temperature=273. + np.sin(np.pi*x[:, -1]/1.4)**2 * (50. + 20.*np.sin(4.*x[:, 0])))
-        cfg['mesh']['min_quality'] = repr(threshold)
+        cfg['mesh'].update(min_quality=repr(threshold), smallest_size='.04')
         cfg['control']['has_moving_mesh'] = 'true'
         cfg['sim']['max_steps'] = '1'
-    checkpoint_fields = {'bottom_temperature': 323.}
+    checkpoint_fields = {'bottom_temperature': 273. if case == 'local-repair' else 323.}
     if side_shift:
         velocity = np.zeros_like(x)
         velocity[:,0] = side_shift / cfg.getfloat('control', 'fixed_dt')
