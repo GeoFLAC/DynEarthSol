@@ -161,16 +161,23 @@ def check_nonporous_plane_strain(exe, folder):
                                           dry.read_field(frame, field))
 
 
-def check_phase_transition(exe, folder):
+# Every element starts as material 0 and turns into material 1.
+def phase_transition_configuration():
     cfg = configuration(False, 2)
     cfg['sim']['max_steps'] = '11'
     cfg['ic'].update(num_mattype_layers='1', layer_mattypes='[0]', mattype_layer_depths='[]',
-                     porosity_by_mattype='[0.3,0]')
+                     porosity_by_mattype='[0.3,0.3]')
     cfg['bc'].update(surface_temperature='1200', mantle_temperature='1200')
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
     cfg['mat'].update(phase_change_option='3', has_serpentinization='false',
                       has_eclogitization='false', has_hydrous_mantle_dehydration='true',
                       mattype_hydrous_mantle='0', mattype_mantle='1', biot_coeff='[0.6]')
+    return cfg
+
+
+def check_phase_transition(exe, folder):
+    cfg = phase_transition_configuration()
+    cfg['ic']['porosity_by_mattype'] = '[0.3,0]'
     expect_exit(exe, folder/'different', 'phase', cfg, 11,
                 message='same reference porosity across phase transitions')
     cfg['ic']['porosity_by_mattype'] = '[0.3,0.3]'
@@ -178,6 +185,29 @@ def check_phase_transition(exe, folder):
     model = Dynearthsol(str(folder/'same'/'flow'))
     np.testing.assert_array_equal(model.read_field(0, 'material'), 0)
     np.testing.assert_array_equal(model.read_field(model.frames[-1], 'material'), 1)
+
+
+def check_saturation_phase_change(exe, folder):
+    # Sealed, without flow or strain coupling, so only the phase change can
+    # alter the water. Under suction the Gardner law holds less water than the
+    # saturated law at the same pressure; at positive pressure both hold phi.
+    cfg = phase_transition_configuration()
+    cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
+    cfg['mat'].update(hydraulic_perm='[0]', fluid_bulk_modulus='[7e8,7e8]',
+                      pore_saturation_option='[3,0]', pore_saturation_alpha='[2e-4,2e-4]')
+    cfg['ic']['pore_pressure_value'] = '-5000'
+    expect_exit(exe, folder/'suction', 'phase', cfg, 11, message='different saturation')
+    cfg['ic']['pore_pressure_value'] = '5000'
+    run_des(exe, folder/'saturated', 'phase', cfg)
+    model = Dynearthsol(str(folder/'saturated'/'flow'))
+    np.testing.assert_array_equal(model.read_field(model.frames[-1], 'material'), 1)
+    water = []
+    for frame in model.frames:
+        cells = model.read_field(frame, 'connectivity')
+        volume = simplex_volumes(model.read_field(frame, 'coordinate'), cells)
+        np.testing.assert_array_equal(model.read_field(frame, 'pore pressure'), 5000.)
+        water.append(float(volume@(model.read_field(frame, 'porosity')*model.read_field(frame, 'pore saturation'))))
+    assert water[0] > 0 and np.ptp(water) == 0, water
 
 
 def main():
@@ -200,6 +230,7 @@ def main():
         check_porous_boundary(exe, out/'porous-boundary')
         check_nonporous_plane_strain(exe, out/'plane-strain')
         check_phase_transition(exe, out/'phase-transition')
+        check_saturation_phase_change(exe, out/'saturation-phase-change')
     write_json(out/'summary.json', results)
     print(results, flush=True)
 

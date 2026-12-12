@@ -2,6 +2,7 @@
 #define DYNEARTHSOL3D_MATPROPS_HPP
 
 #include "parameters.hpp"
+#include "unsaturated.hpp"
 
 
 // Depth of the last row of the PREM tables behind control.ref_pressure_option 1 and 2;
@@ -64,6 +65,24 @@ public:
     #pragma acc routine seq
     double beta_mineral(int e) const;
     bool has_nonporous_material = false;
+    #pragma acc routine seq
+    bool porous_material(int m) const { return porosity0[m] > 0; }
+    // Weight of material m in sharing an element's pores among its materials:
+    // its reference porosity, the pore volume per unit volume of its markers.
+    // Saturation and content weights read it here, so that a porosity that
+    // evolves per material changes only this accessor.
+    #pragma acc routine seq
+    double pore_share(int m) const { return porosity0[m]; }
+    // Intrinsic permeability of material m (m^2).
+    #pragma acc routine seq
+    double material_permeability(int m) const { return hydraulic_perm[m]; }
+    // Saturation law of material m; has_partial_saturation when any law is unsaturated.
+    #pragma acc routine seq
+    const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
+    const bool has_partial_saturation;
+    // Partly saturated pores store fluid compressibility only in their water.
+    const bool saturation_weighted_storage;
+
     // rate-and-state friction parameters
     #pragma acc routine seq
     double d_a(int e) const;
@@ -224,6 +243,7 @@ private:
     double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
+    std::vector<SaturationLaw> saturation_laws;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

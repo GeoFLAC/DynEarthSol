@@ -1026,8 +1026,8 @@ void initial_temperature(const Param &param, const Variables &var,
     case 3:
         radiogenic_heat_and_adiabat(param, var, temperature, radiogenic_source, ms, elemmarkers, markers_in_elem);
         break;
-    case 90:
-        read_external_temperature_from_comsol(param, var, *var.temperature);
+    case 91:
+        read_external_temperature(param, var, *var.temperature);
         break;
     case 936:
         for (int i=0; i<var.nnode; ++i) {
@@ -1041,9 +1041,11 @@ void initial_temperature(const Param &param, const Variables &var,
         die(EXIT_CONFIG_VALUE);
     }
 
+    // Remeshing options 1 and 13 reset the rebuilt bottom nodes to this value, so take it
+    // from the bottom nodes only: a hotter interior must not heat the bottom.
     double max_temp = 0.0;
-    for (int i=0; i<var.nnode; ++i)
-        if (temperature[i] > max_temp) max_temp = temperature[i];
+    for (int n : *var.bnodes[iboundz0])
+        max_temp = std::max(max_temp, temperature[n]);
     bottom_temperature = max_temp;
 }
 
