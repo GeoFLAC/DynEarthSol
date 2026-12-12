@@ -379,6 +379,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Failed PT solves report the requested stopping threshold alongside the
   residual, without changing convergence criteria. Mechanical nonconvergence
   uses exit code 54; code 53 remains reserved for GoSPL failures.
+- **Breaking.** An `elasto-visco-plastic` or `elasto-visco-plastic-rsf` element
+  whose Maxwell stress has the smaller second invariant but is outside the yield
+  surface, and whose plastic return is rejected, stops the run with exit 54; it
+  used to go on with the Maxwell stress ([#161]).
 - Boost is no longer a dependency. The config file is read with CLI11 2.7.2,
   vendored as a single header in `third_party/CLI11/`, and the build needs a
   C++17 compiler. `make BOOST_ROOT_DIR=...` is now ignored with a warning.
@@ -655,6 +659,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
   rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
+- `elasto-visco-plastic` and `elasto-visco-plastic-rsf` keep the Maxwell stress
+  of a step only on or inside the yield surface; it was also kept outside, with
+  no plastic strain, where its second invariant was the smaller one. In plane
+  strain the test is on the in-plane stresses, except on the trial geometry of
+  the PT solver and in porous elements with hydraulic diffusion ([#161]).
 - Elements at the top surface follow their own volume change again, as before
   2.0.0 ([#25]): the mean stress of `maxwell`, `elasto-visco-plastic` and
   `elasto-visco-plastic-rsf` did not, and without hydraulic diffusion a top
@@ -1149,6 +1158,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#161]: https://github.com/GeoFLAC/DynEarthSol/pull/161
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
 [#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
