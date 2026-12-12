@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Check bounded sensible heat at a single dry MMG remesh in 2D or 3D."""
+import argparse
+from itertools import combinations
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from Dynearthsol import Dynearthsol, scan_frames
+from des_test_utils import edit_checkpoint, read_config, region_budget, run_des, simplex_volumes
+
+
+def heat_below_floor(x, cells, density, temperature, floor):
+    """Integrate the reference P1 temperature in the added flat slab."""
+    dim = x.shape[1]
+    integrated = 0.
+    for cell, rho in zip(cells, density):
+        vertices = x[cell]
+        below = vertices[:, -1] < floor
+        if not below.any():
+            continue
+        points = np.column_stack((vertices, temperature[cell] - 273.))
+        clipped = list(points[below])
+        for i, j in combinations(range(dim + 1), 2):
+            if below[i] != below[j]:
+                fraction = (floor - vertices[i, -1])/(vertices[j, -1] - vertices[i, -1])
+                clipped.append(points[i] + fraction*(points[j] - points[i]))
+        clipped = np.array(clipped)
+        hull = ConvexHull(clipped[:, :dim])
+        # Cone each hull facet to the centroid. P1 integrates by the simplex's mean.
+        centroid = clipped[hull.vertices].mean(axis=0)
+        for facet in hull.simplices:
+            simplex = np.vstack((clipped[facet], centroid))
+            vol = simplex_volumes(simplex[:, :dim], np.arange(dim + 1)[None, :])[0]
+            integrated += vol * 1000. * rho * simplex[:, -1].mean()
+    return integrated
+
+
+ALPHA = (4e-4, 2e-4)  # 1/K, for the cases with thermal expansion
+
+
+def changed_cells(old, new):
+    """Identify replaced simplices, ignoring coordinate roundoff."""
+    old_x, old_cells = old[:2]
+    new_x, new_cells = new[:2]
+    distance, indices = cKDTree(old_x).query(new_x, p=np.inf)
+    old_keys = {tuple(row): i for i, row in enumerate(np.sort(old_cells, axis=1))}
+    tolerance = 16.*np.finfo(float).eps*np.abs(new_x[new_cells]).max(axis=(1, 2))
+    old_changed = np.ones(len(old_cells), dtype=bool)
+    new_changed = np.ones(len(new_cells), dtype=bool)
+    for e, key in enumerate(np.sort(indices[new_cells], axis=1)):
+        donor = old_keys.get(tuple(key))
+        if donor is not None and np.all(distance[new_cells[e]] <= tolerance[e]):
+            old_changed[donor] = False
+            new_changed[e] = False
+    return old_changed, new_changed
+
+
+def check_unchanged_support(old, base, corrected):
+    _, changed = changed_cells(old, base)
+    untouched = np.ones(len(base[0]), dtype=bool)
+    untouched[base[1][changed]] = False
+    np.testing.assert_array_equal(corrected[3][untouched], base[3][untouched])
+    return untouched
+
+
+def cell_heat(state):
+    x, cells, density, temperature = state
+    return (1000.*density*simplex_volumes(x, cells)) * (temperature[cells] - 273.).mean(axis=1)
+
+
+def simplex_quality(x, cells):
+    points = x[cells]
+    volume = simplex_volumes(x, cells)
+    if x.shape[1] == 2:
+        edge2 = sum(np.sum((points[:, a] - points[:, b])**2, axis=1)
+                    for a, b in combinations(range(3), 2))
+        return 4.*np.sqrt(3.)*volume/edge2
+    area = sum(.5*np.linalg.norm(np.cross(points[:, b] - points[:, a],
+                                         points[:, c] - points[:, a]), axis=1)
+               for a, b, c in combinations(range(4), 3))
+    return np.cbrt(216.*np.sqrt(3.)*volume**2/area**3)
+
+
+def squeeze_vertex(x, cells, flags, center, threshold):
+    # Tip one interior element below the quality gate without approaching inversion.
+    for node in np.argsort(np.linalg.norm(x - center, axis=1))[:20]:
+        if flags[node] or np.linalg.norm(x[node] - center) > .4:
+            continue
+        incident = cells[np.any(cells == node, axis=1)]
+        neighbors = np.setdiff1d(incident, [node])
+        neighbors = neighbors[np.argsort(np.linalg.norm(x[neighbors] - x[node], axis=1))]
+        before = np.linalg.det(x[incident][:, 1:] - x[incident][:, :1])
+        original = x[node].copy()
+        for neighbor in neighbors:
+            if flags[neighbor]:
+                continue
+            for fraction in (.65, .72, .80, .86, .92, .96):
+                x[node] = original + fraction * (x[neighbor] - original)
+                after = np.linalg.det(x[incident][:, 1:] - x[incident][:, :1])
+                if (after / before).min() > .025:
+                    quality = simplex_quality(x, incident).min()
+                    if .04 < quality < .85 * threshold:
+                        return
+            x[node] = original
+    raise AssertionError(f'Could not create a local defect near {center} with threshold {threshold}.')
+
+
+def check_case(reference, candidate, folder, dim, case):
+    # An 'expanding-' case repeats its base case with temperature-dependent density.
+    expanding = case.startswith('expanding-')
+    saturated = case.startswith('saturated-')
+    case = case.removeprefix('expanding-').removeprefix('saturated-')
+    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
+    cfg['mesh'].update(zlength='1', resolution='.33', smallest_size='.25', largest_size='1', min_quality='.99')
+    if case == 'localized':
+        cfg['mesh']['resolution'] = '.2'
+    if case == 'local-repair':
+        cfg['sim']['max_steps'] = '0'
+        cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
+                           resolution='.23' if dim == 2 else '.28', smallest_size='.12',
+                           min_quality='.1', remeshing_option='13', mmg_remesh_defensive_quality_ratio='1.1',
+                           mmg_remesh_size_recovery_ratio='0')
+        cfg['control']['has_moving_mesh'] = 'false'
+    cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
+                          has_hydraulic_diffusion='false', has_thermal_diffusion='true')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
+    cfg['mat'].update(alpha=json.dumps(list(ALPHA[:1])) if expanding else '[0]', heat_capacity='[1000]')
+    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+        cfg['bc'].update({f'vbc_{side}': '3', f'vbc_val_{side}': '0', f'hbc_{side}': '0',
+                          f'stress_bc_{side}': '0'})
+    if saturated:
+        cfg['control']['has_hydraulic_diffusion'] = 'true'
+        cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2', pore_pressure_value='0')
+        cfg['bc'].update(tbc_z0='1', tbc_val_z0='273')
+        cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='[1000]', fluid_heat_capacity='[4180]')
+    shift = {'expansion': 1e-4, 'contraction': -1e-4, 'bottom-material': 1e-4}.get(case, 0.)
+    side_shift = 1e-4 if case == 'side-heat' else 0.
+    inlet_temperature = 353.
+    bottom_material = case == 'bottom-material'
+    if shift:
+        cfg['mesh'].update(remeshing_option='1', resolution='1', min_quality='.01',
+                           max_boundary_distortion='1e-9')
+        velocity = repr(shift/cfg.getfloat('control', 'fixed_dt'))
+        cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_z0=velocity, vbc_val_z1=velocity)
+        for side in ('x0', 'x1', 'y0', 'y1'):
+            cfg['bc'][f'vbc_{side}'] = '1'
+    if case == 'layers':
+        cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0, 1]',
+                         mattype_layer_depths='[.47]')
+        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]')
+    if bottom_material:
+        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]')
+    if expanding and cfg['mat'].get('num_materials') == '2':
+        cfg['mat']['alpha'] = json.dumps(list(ALPHA))
+    if side_shift:
+        cfg['mesh'].update(remeshing_option='13', resolution='.25',
+                           smallest_size='.01', min_quality='.01', max_boundary_distortion='1e-9')
+        cfg['control'].update(fixed_dt='.0001', is_quasi_static='false',
+                              has_moving_mesh='false', has_thermal_diffusion='false')
+        for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+            cfg['bc'][f'vbc_{side}'] = '1'
+        cfg['bc'].update(vbc_val_x0='1', vbc_val_x1='1')
+    surface = 303. if case == 'uniform' else 273.
+    cfg['bc']['surface_temperature'] = repr(surface)
+    run_des(reference, folder, 'seed', cfg)
+    seed = Dynearthsol(str(folder/'seed'))
+    x = seed.read_field(0, 'coordinate')
+    temperature = surface - 50.*x[:, -1] if case != 'uniform' else np.full(len(x), surface)
+    if case == 'layers':
+        # A non-affine profile in both materials makes the remap correction measurable.
+        temperature = 273. + 50.*x[:, -1]**2*(1. + x[:, 0])
+    if case == 'localized':
+        center = np.full(dim, .5)
+        center[-1] = -.55
+        distance_squared = np.sum((x-center)**2, axis=1)
+        temperature = 273. + 100.*np.maximum(1.-distance_squared/.29**2, 0.)**2
+    seed_fields = {'temperature': temperature, 'radiogenic source': 0.}
+    if case == 'local-repair':
+        x = x.copy()
+        cells = seed.read_field(0, 'connectivity')
+        flags = seed.read_field(0, 'bcflag').ravel()
+        threshold = min(.36, .86 * simplex_quality(x, cells).min())
+        for horizontal in (1.2, 6.8):
+            center = np.full(dim, .7)
+            center[0], center[-1] = horizontal, -.7
+            squeeze_vertex(x, cells, flags, center, threshold)
+        seed_fields.update(coordinate=x, coord0=x, volume_old=simplex_volumes(x, cells),
+                           temperature=273. + np.sin(np.pi*x[:, -1]/1.4)**2 * (50. + 20.*np.sin(4.*x[:, 0])))
+        cfg['mesh'].update(min_quality=repr(threshold), smallest_size='.04')
+        cfg['control']['has_moving_mesh'] = 'true'
+        cfg['sim']['max_steps'] = '1'
+    checkpoint_fields = {'bottom_temperature': 273. if case == 'local-repair' else 323.}
+    if side_shift:
+        velocity = np.zeros_like(x)
+        velocity[:,0] = side_shift / cfg.getfloat('control', 'fixed_dt')
+        seed_fields.update(temperature=273., velocity=velocity)
+        checkpoint_fields.update(bottom_temperature=273.)
+        checkpoint_fields['side_prof_node_temperature.x0'] = inlet_temperature
+        cfg['control']['has_moving_mesh'] = 'true'
+    edit_checkpoint(folder/'seed.save.000000', replace=seed_fields)
+    edit_checkpoint(folder/'seed.save.000000', replace=checkpoint_fields)
+    cfg['mat']['therm_cond'] = '[0]'
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+
+    states = {}
+    for label, exe in (('reference', reference), ('candidate', candidate)):
+        cfg['sim']['modelname'] = label
+        if label == 'candidate':
+            cfg['mesh']['conservative_temperature_remap'] = 'true'
+            if bottom_material:
+                cfg['mesh']['remesh_bottom_material'] = '1'
+        log = run_des(exe, folder, label, cfg).stdout
+        assert log.count('New mesh (MMG):') == 1, log
+        model = Dynearthsol(str(folder/label))
+        assert model.ndims == dim
+        _, before, after = (r for r in scan_frames(model.modelname) if r['steps'] == 1)
+        assert before['time'] == after['time']
+        states[label] = []
+        for row in (before, after):
+            frame = row['frame']
+            x, cells, density, temperature = (model.read_field(frame, field) for field in
+                                               ('coordinate', 'connectivity', 'density', 'temperature'))
+            if saturated:
+                pore = model.read_field(frame, 'porosity')
+                density = (1 - pore)*density + pore*4180.
+            states[label].append((x, cells, density, temperature))
+    old, base = states['reference']
+    for expected, got in zip(old, states['candidate'][0]):
+        np.testing.assert_array_equal(got, expected)
+    # With thermal expansion the corrected temperature also changes the density.
+    for expected, got in zip(base[:2 if expanding else 3], states['candidate'][1][:3]):
+        np.testing.assert_array_equal(got, expected)
+
+    corrected = states['candidate'][1]
+    untouched = check_unchanged_support(old, base, corrected)
+    x, cells, rho, mapped = corrected
+    if case == 'local-repair':
+        quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
+        assert quiet.any() and untouched[quiet].all(), 'The quiet band must separate the repairs'
+        assert untouched.sum() > len(x)//2, (int(untouched.sum()), len(x))
+        old_changed, new_changed = changed_cells(old, corrected)
+        changed_nodes = np.zeros(len(x), dtype=bool)
+        changed_nodes[cells[new_changed]] = True
+        influenced = np.any(changed_nodes[cells], axis=1)
+        # Include the surviving cells incident to corrected nodes when checking each side.
+        vertices = x[cells[influenced], 0]
+        assert np.all((vertices.max(axis=1) < 4.) | (vertices.min(axis=1) > 4.))
+        assert np.any(influenced & ~new_changed), 'The fixture must exercise a surviving neighbor.'
+        old_x, old_cells = old[:2]
+        old_left = old_x[old_cells, 0].mean(axis=1) < 4.
+        new_left = x[cells, 0].mean(axis=1) < 4.
+        old_heat, base_heat, corrected_heat = map(cell_heat, (old, base, corrected))
+        before = np.array([old_heat[old_left].sum(), old_heat[~old_left].sum()])
+        default = np.array([base_heat[new_left].sum(), base_heat[~new_left].sum()])
+        after = np.array([corrected_heat[new_left].sum(), corrected_heat[~new_left].sum()])
+        assert new_left[new_changed].any() and (~new_left)[new_changed].any()
+        assert old_left[old_changed].any() and (~old_left)[old_changed].any()
+        assert np.all(np.abs(default / before - 1.) > 1e-7), default / before - 1.
+        np.testing.assert_allclose(after, before, rtol=1e-9)
+        np.testing.assert_allclose(corrected_heat.sum(), old_heat.sum(), rtol=1e-9)
+        return dict(untouched_nodes=int(untouched.sum()), nodes=len(x),
+                    patch_relative_errors=(after / before - 1.).tolist(),
+                    total_relative_error=float(corrected_heat.sum()/old_heat.sum() - 1.),
+                    max_temperature_correction_k=float(np.max(np.abs(mapped - base[3]))))
+
+    def heat(state):
+        return cell_heat(state).sum()
+
+    np.testing.assert_allclose([simplex_volumes(*old[:2]).sum(), simplex_volumes(x, cells).sum()],
+                               [1., 1. + shift], rtol=0, atol=1e-10)
+    expected = heat(old)
+    if shift:
+        np.testing.assert_allclose([old[0][:, -1].min(), x[:, -1].min(), x[:, -1].max()],
+                                   [-1. + shift, -1., shift], rtol=0, atol=1e-10)
+        np.testing.assert_array_equal(mapped[np.abs(x[:, -1] + 1.) < 1e-10], 323.)
+    if shift < 0:
+        removed = -shift
+        expected -= 1000.*old[2][0]*50.*(removed - removed**2/2)
+    elif bottom_material:
+        inlet_density = 3200. * (1. - (ALPHA[1] if expanding else 0.) * 50.)
+        expected += shift * inlet_density * 1000. * 50.
+    elif shift > 0:
+        expected += heat_below_floor(*base, floor=-1. + shift)
+    if side_shift:
+        np.testing.assert_allclose([old[0][:, 0].min(), old[0][:, 0].max(), x[:, 0].min(), x[:, 0].max()],
+                                   [side_shift, 1. + side_shift, 0., 1.], rtol=0, atol=1e-10)
+        np.testing.assert_array_equal(old[3], 273.)
+        expected = side_shift * 1000. * old[2][0] * (inlet_temperature - 273.)
+    np.testing.assert_allclose(heat(states['candidate'][1]), expected, rtol=1e-9, atol=0)
+    if not side_shift:
+        np.testing.assert_array_equal(mapped[np.abs(x[:, -1] - shift) < 1e-10], surface)
+    upper = inlet_temperature if side_shift else old[3].max()
+    assert old[3].min() - 1e-12 <= mapped.min() <= mapped.max() <= upper + 1e-12
+    if case in ('uniform', 'affine'):
+        exact = surface if case == 'uniform' else 273. - 50.*x[:, -1]
+        np.testing.assert_allclose(mapped, exact, rtol=0, atol=1e-10)
+    if case == 'localized':
+        # Exclude every target node whose support could touch a warm donor.
+        # Bounding boxes overestimate that support, so the remaining nodes are cold.
+        donor_x, donor_cells, _, donor_temperature = old
+        warm = donor_x[donor_cells[np.any(donor_temperature[donor_cells] > 273., axis=1)]]
+        lower, upper = warm.min(axis=1), warm.max(axis=1)
+        near_warm = [np.any(np.all((upper >= verts.min(axis=0)) & (lower <= verts.max(axis=0)), axis=1))
+                     for verts in x[cells]]
+        cold = np.ones(len(x), dtype=bool)
+        cold[cells[near_warm]] = False
+        assert np.any(cold & (x[:, -1] < -1e-10))
+        np.testing.assert_array_equal(mapped[cold], 273.)
+    result = dict(relative_existing_error=float(heat(base)/expected - 1.),
+                  relative_heat_error=float(heat(states['candidate'][1])/expected - 1.),
+                  max_temperature_correction_k=float(np.max(np.abs(mapped - base[3]))))
+    if expanding:
+        # The same corrected temperature weighted by the uncorrected densities: the
+        # budget a correction would close if it kept the capacities fixed.
+        fixed = heat((x, cells, base[2], mapped))/expected - 1.
+        assert abs(fixed) > 1e3*abs(result['relative_heat_error'])
+        result['relative_error_with_fixed_capacity'] = float(fixed)
+    return result
+
+
+def check_inlet_corner(exe, folder, dim):
+    """The side inlet supplies its own fallback heat where it meets a prescribed floor."""
+    dx, dz, dt = .035, .04, 1e-4
+    bottom_t, bottom_h, old_h, rho, cp = 323., 3e-8, 2e-9, 2650., 1000.
+    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
+    cfg['mesh'].update(zlength='1', resolution='.25', smallest_size='.01', largest_size='1',
+                       min_quality='.01', remeshing_option='13', max_boundary_distortion='1e-9',
+                       remesh_bottom_material='0')
+    cfg['control'].update(gravity='0', fixed_dt=str(dt), has_PT='false', is_quasi_static='false',
+                          has_moving_mesh='false', has_hydraulic_diffusion='false',
+                          has_thermal_diffusion='false', damping_option='0')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
+    cfg['mat'].update(alpha='[0]', rho0=f'[{rho}]', heat_capacity=f'[{cp}]',
+                      radiogenic_heat_prod=f'[{bottom_h}]')
+    for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+        cfg['bc'].update({f'vbc_{face}': '1', f'vbc_val_{face}': '0',
+                          f'hbc_{face}': '0', f'stress_bc_{face}': '0'})
+    cfg['bc'].update(vbc_val_x0=str(dx/dt), vbc_val_x1=str(dx/dt),
+                     vbc_val_z0=str(dz/dt), vbc_val_z1=str(dz/dt))
+    run_des(exe, folder, 'seed', cfg)
+    seed = Dynearthsol(str(folder/'seed'))
+    x = seed.read_field(0, 'coordinate')
+    v = np.zeros_like(x)
+    v[:, 0], v[:, -1] = dx/dt, dz/dt
+    edit_checkpoint(folder/'seed.save.000000',
+                    replace={'velocity': v, 'temperature': 273. - 50.*x[:, -1], 'radiogenic source': old_h})
+    edit_checkpoint(folder/'seed.save.000000', replace={
+        'bottom_temperature': bottom_t,
+        'side_prof_node_temperature.x0': lambda t: np.linspace(278., 298., len(t)),
+        'side_prof_elem_radiogenic_source.x0': lambda h: np.linspace(5e-9, 8e-9, len(h)),
+    })
+    cfg['control']['has_moving_mesh'] = 'true'
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+    results = {}
+    for mode in ('native', 'conservative'):
+        cfg['sim']['modelname'] = mode
+        active = str(mode == 'conservative').lower()
+        cfg['mesh'].update(conservative_temperature_remap=active, conservative_radiogenic_remap=active)
+        log = run_des(exe, folder, mode, cfg).stdout
+        assert log.count('New mesh (MMG):') == 1
+        model = Dynearthsol(str(folder/mode))
+        assert model.ndims == dim
+        before, after = [row for row in scan_frames(model.modelname) if row['steps'] == 1][-2:]
+        assert before['time'] == after['time']
+        if mode == 'native':
+            old_x, old_t, source = (model.read_field(before['frame'], key) for key in
+                                    ('coordinate', 'temperature', 'radiogenic source'))
+            np.testing.assert_allclose(old_t, 273. - 50.*(old_x[:, -1] - dz), rtol=0, atol=1e-10)
+            np.testing.assert_allclose(source, old_h, rtol=1e-12, atol=0)
+        results[mode] = tuple(model.read_field(after['frame'], key) for key in
+                              ('coordinate', 'connectivity', 'temperature', 'radiogenic source'))
+    x, cells, t0, h0 = results['native']
+    y, conn, t, h = results['conservative']
+    np.testing.assert_array_equal(x, y)
+    np.testing.assert_array_equal(cells, conn)
+    volumes = simplex_volumes(x, cells)
+    side = ((0, dx, -1),)
+    floor = ((dim-1, -1.+dz, -1), (0, dx, 1))
+    temperature = np.zeros_like(x)
+    temperature[:, -1] = t0 - 273.
+    sensible = (x, cells, np.full(len(cells), rho*cp), temperature)
+    vs, _, side_heat = region_budget(sensible, side)
+    vb, _, _ = region_budget(sensible, floor)
+    _, side_power, _ = region_budget((x, cells, rho*h0, temperature), side)
+    np.testing.assert_allclose([vs, vb, volumes.sum()], [dx*(1+dz), (1-dx)*dz, 1+dz], rtol=1e-10)
+    retained = 1. - dx
+    expected_heat = retained*rho*cp*25. + side_heat[-1] + vb*rho*cp*(bottom_t-273.)
+    expected_power = side_power + rho*(vb*bottom_h + retained*old_h)
+    heat = (volumes*rho*cp) @ (t[cells]-273.).mean(axis=1)
+    power = (volumes*rho) @ h
+    np.testing.assert_allclose([heat, power], [expected_heat, expected_power], rtol=1e-10, atol=0)
+    return dict(relative_heat_error=float(heat/expected_heat - 1.),
+                relative_radiogenic_error=float(power/expected_power - 1.))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('reference', type=Path)
+    parser.add_argument('candidate', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3), required=True)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=False)
+    cases = ('uniform', 'affine', 'layers', 'expansion', 'contraction',
+             'localized', 'local-repair', 'saturated-local-repair', 'side-heat', 'bottom-material',
+             'expanding-layers', 'expanding-expansion', 'expanding-bottom-material')
+    results = {case: check_case(args.reference, args.candidate, args.output/case, args.ndims, case)
+               for case in cases}
+    results['inlet-corner'] = check_inlet_corner(args.candidate, args.output/'inlet-corner', args.ndims)
+    print(json.dumps(results, indent=2, allow_nan=False))
