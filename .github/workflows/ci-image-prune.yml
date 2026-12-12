@@ -1,0 +1,59 @@
+name: CI image prune
+
+# Deletes the versions of the CI images that CI no longer needs: every version
+# but master's tag, buildcache and the last 14 days' pushes; see
+# scripts/ci-image-prune.sh. Monthly. A manual run only lists them unless
+# dry-run is off; a pull request that changes these files only lists them.
+
+on:
+  schedule:
+    - cron: '0 7 1 * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: List the versions to delete, delete none
+        type: boolean
+        default: true
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - '.github/workflows/ci-image-prune.yml'
+      - '.github/workflows/scripts/ci-image-prune.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  prune:
+    # The script names GeoFLAC's packages.
+    if: github.repository == 'GeoFLAC/DynEarthSol'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The files of master's tags, whatever the run's branch.
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          path: master
+          sparse-checkout: docker
+          persist-credentials: false
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Delete the versions CI no longer needs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MASTER: master
+          DRY_RUN: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry-run)) && '0' || '1' }}
+        run: .github/workflows/scripts/ci-image-prune.sh

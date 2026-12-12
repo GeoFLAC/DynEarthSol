@@ -12,6 +12,8 @@ name: CI image
 #
 # Only push, schedule, workflow_dispatch and same-repository pull_request runs
 # push the image. A fork's pull request whose tag is missing stops in resolve.
+# ci-image-prune.yml deletes old tags each month but master's; the next run
+# that needs a deleted tag and can push builds it again, with the same packages.
 
 permissions:
   contents: read
