@@ -421,7 +421,9 @@ static void declare_parameters(opt::Registry &cfg,
          "motions. Newton minimizes the volume-weighted stress change subject to the remaining "
          "force target and, for plastic rheologies, the Mohr-Coulomb and tension yield limits. "
          "Rate-and-state strength uses the transferred friction coefficient. Volume outside the "
-         "old mesh uses the default stress remap. The run stops if the solve fails to converge.\n")
+         "old mesh starts with the default stress remap. The correction starts on patches of "
+         "rebuilt cells. A patch that misses its force target can add up to three layers of cells "
+         "sharing patch nodes. The log reports any remaining mismatch and the rigid-mode residual.\n")
 
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "

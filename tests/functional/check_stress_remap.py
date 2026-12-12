@@ -168,6 +168,11 @@ def locate(x, cells, points):
     return found, weights, ambiguous
 
 
+def cell_keys(x, cells):
+    # A cell's vertices, rounded to 1e-9 m and sorted.
+    return [tuple(sorted(map(tuple, np.round(x[c], 9)))) for c in cells]
+
+
 def rms(vector):
     return float(np.sqrt(np.mean(np.sum(vector**2, axis=-1))))
 
@@ -256,6 +261,10 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
         log = run_des(exe if mode == 'conservative' else reference, folder, mode, cfg, timeout=300).stdout
         held = [int(c) for c in re.findall(r'Stress remap \(.*, (\d+) cells held at them\n', log)]
         assert len(held) == (steps if mode == 'conservative' else 0), (mode, held)
+        rebuilt = [int(c) for c in re.findall(r'Stress remap cells: (\d+) rebuilt', log)]
+        rigid_rms = [float(c) for c in re.findall(r'removed rigid-mode RMS ([^,]+),', log)]
+        free_nodes = [int(c) for c in re.findall(r'patches with (\d+) free nodes', log)]
+        assert len(rebuilt) == len(rigid_rms) == len(free_nodes) == len(held), (mode, rebuilt)
         assert 'not converged' not in log, mode
         model = Dynearthsol(str(folder/mode))
         assert model.ndims == dim
@@ -289,10 +298,14 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
             entry = {'step': step, 'time_s': before['time'], 'mesh_changed': changed,
                      'pre': pre, 'post': post, 'relative_stress_integral_error': rel_integral_error}
             if mode == 'conservative':
-                # The overlap mean and the force match keep the stress integral where every
-                # boundary component is prescribed; cells held at the yield limits change it.
+                # The overlap mean keeps the stress integral. Where the remesh rebuilt every cell
+                # or none, so does the force match if every boundary component is prescribed;
+                # cells held at the yield limits change it. A patch of rebuilt cells among kept
+                # cells changes it by the first moment of the force target it matches.
                 entry['cells_at_yield'] = held[step-1]
-                if held[step-1] == 0 and case not in ('free-surface', 'all-free'):
+                entry['rebuilt_cells'] = rebuilt[step-1]
+                whole = rebuilt[step-1] in (0, len(new[1]))
+                if whole and held[step-1] == 0 and case not in ('free-surface', 'all-free'):
                     assert rel_integral_error < 1e-9, (step, rel_integral_error)
                 if case in ('yield-affine', 'free-surface'):
                     excess = shear_excess(new[3], dim)
@@ -310,7 +323,7 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
                 nearest = cKDTree(old[0][full]).query(old[0])[1]
                 acceleration = np.where(old_free, acceleration, acceleration[full][nearest])
                 target = mass[matched, None] * np.einsum('pi,pid->pd', w, acceleration[old[1][src]])
-                if case == 'all-free':
+                if case == 'all-free' and whole:
                     # Independent least-squares removal of the resultant and torque.
                     x = new[0] - new[0].mean(axis=0)
                     motions = [np.broadcast_to(axis, x.shape).ravel() for axis in np.eye(dim)]
@@ -330,7 +343,18 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
                 checked = free[matched] & ~ambiguous[:, None]
                 assert ambiguous.sum() <= max(1, .02*matched.sum()), (step, ambiguous.sum())
                 force_error = rms(np.where(checked, force[matched] - target, 0.))
-                assert force_error < 1e-7 + 1e-8*rms(target), (step, force_error)
+                tolerance = 1e-7 + 1e-8*rms(target)
+                if whole:
+                    assert force_error < tolerance, (step, force_error)
+                else:
+                    # A patch of rebuilt cells among kept cells cannot change the resultant and
+                    # moment of its nodal forces: the force target's part along the patch's rigid
+                    # motions stays unmatched, and the remap reports it as an RMS over the
+                    # patches' free nodes. The printed value carries six significant digits.
+                    reported = rigid_rms[step-1]*np.sqrt(free_nodes[step-1])
+                    assert force_error*np.sqrt(len(target)) <= (1 + 1e-5)*reported + tolerance*np.sqrt(len(target)), \
+                        (step, force_error*np.sqrt(len(target)), reported)
+                    entry['reported_rigid_force_rms'] = rigid_rms[step-1]
                 entry['nodes_outside_old_mesh'] = int(ambiguous.sum())
                 if case == 'accelerating' and step == 1:
                     expected = np.zeros_like(target)
@@ -360,7 +384,7 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
     if case == 'free-surface':
         assert any(row['cells_at_yield'] for row in output['conservative']), output['conservative']
     if case == 'all-free':
-        assert max(row['removed_rigid_force_rms'] for row in output['conservative']) > 1e-3
+        assert max(row.get('removed_rigid_force_rms', 0.) for row in output['conservative']) > 1e-3
     if case == 'accelerating':
         assert output['conservative'][-1]['pre']['velocity_rms_m_s'] > .5*output['control'][-1]['pre']['velocity_rms_m_s']
         assert output['conservative'][0]['target_force_rms'] > 1.
@@ -368,35 +392,56 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
 
 
 def check_fully_prescribed(exe, reference, folder, dim):
-    # A one-cell-wide regular mesh keeps every node on the prescribed boundary
+    # A one-cell-tall regular mesh keeps every node on the prescribed boundary
     # during remeshing. Put the trial stress in a checkpoint immediately before
     # the remesh so the physical timestep's plasticity does not project it first.
     cfg = seed_config('yield-affine', 1.)
-    cfg['mesh']['meshing_elem_shape'] = '1'
+    cfg['mesh'].update(meshing_elem_shape='1', xlength='3')
     cfg['control']['gravity'] = '0'
     run_des(reference, folder, 'seed', cfg)
     seed = Dynearthsol(str(folder/'seed'))
     coord, cells = (seed.read_field(1, key) for key in ('coordinate', 'connectivity'))
     assert not interior_nodes(coord).any()
     high_shear = seed_stress(coord, cells, 'elastic-high')
-    edit_checkpoint(folder/'seed.save.000001', replace={'stress': high_shear})
+    # Shear the nodes between the end walls along x, within the top and bottom walls they lie
+    # on, so that the lattice's cells turn thin and the remesh rebuilds them.
+    x, depth = coord[:, 0], coord[:, -1]
+    inner = (x > x.min() + 1e-9) & (x < x.max() - 1e-9)
+    assert inner.any()
+    shear = .4 * np.diff(np.unique(np.round(x, 9))).min() * np.where(depth > depth.mean(), 1., -1.)
+
+    def shift(points):
+        points[inner, 0] += shear[inner]
+        return points
+    edit_checkpoint(folder/'seed.save.000001', replace={'stress': high_shear, 'coordinate': shift})
     cfg['control']['has_moving_mesh'] = 'true'
     cfg['mesh']['conservative_stress_remap'] = 'true'
     cfg['sim'].update(modelname='prescribed', max_steps='2', is_restarting='yes',
                       restarting_from_modelname='seed', restarting_from_frame='1')
     log = run_des(exe, folder, 'prescribed', cfg).stdout
     assert 'Stress remap (0 Newton steps, 0 CG iterations)' in log
+    assert re.search(r'Stress remap cells: [1-9]\d* rebuilt', log), log
     model = Dynearthsol(str(folder/'prescribed'))
     assert model.ndims == dim
     before, after = [row for row in scan_frames(model.modelname) if row['steps'] == 1][-2:]
     assert before['time'] == after['time']
     x = model.read_field(after['frame'], 'coordinate')
     assert not interior_nodes(x).any()
-    pre_excess = shear_excess(model.read_field(before['frame'], 'stress'), dim)
-    post_excess = shear_excess(model.read_field(after['frame'], 'stress'), dim)
+    # The remap projects the cells it rebuilt; a kept cell keeps its stress.
+    old_keys = {key: e for e, key in enumerate(cell_keys(model.read_field(before['frame'], 'coordinate'),
+                                                         model.read_field(before['frame'], 'connectivity')))}
+    donor = np.array([old_keys.get(key, -1) for key in
+                      cell_keys(x, model.read_field(after['frame'], 'connectivity'))])
+    rebuilt = donor < 0
+    assert rebuilt.any()
+    pre_stress = model.read_field(before['frame'], 'stress')
+    post_stress = model.read_field(after['frame'], 'stress')
+    np.testing.assert_allclose(post_stress[~rebuilt], pre_stress[donor[~rebuilt]], rtol=1e-12, atol=1e-6)
+    pre_excess = shear_excess(pre_stress, dim)
+    post_excess = shear_excess(post_stress[rebuilt], dim)
     assert pre_excess > 1., pre_excess
     assert abs(post_excess) <= YIELD_TOLERANCE, post_excess
-    return dict(pre_yield_excess=pre_excess, post_yield_excess=post_excess)
+    return dict(pre_yield_excess=pre_excess, post_yield_excess=post_excess, rebuilt_cells=int(rebuilt.sum()))
 
 
 def check_uniform_pressure(exe, reference, folder, dim):
