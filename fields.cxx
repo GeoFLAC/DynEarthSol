@@ -172,16 +172,25 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
     const double kv = param.control.has_thermal_diffusion ? var.mat->k(e)*(*var.volume)[e] : 0;
     const double cv = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
         (*var.volume)[e]/NODES_PER_ELEM;
+    const auto* shape = kv != 0 && var.mat->has_conductivity_shape
+        ? &var.mat->conductivity_shape_at(e) : nullptr;
+    const bool tensor = shape && shape->anisotropic;
     double c[NODES_PER_ELEM];  // lumped advection; the same for every test node
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         c[j] = 0;
         for (int d = 0; d < NDIMS; ++d) c[j] += cv*q[d]*g[d][j];
-    }
-    for (int i = 0; i < NODES_PER_ELEM; ++i)
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            a[i][j] = c[j];
-            for (int d = 0; d < NDIMS; ++d) a[i][j] += kv*g[d][i]*g[d][j];
+        double projected[NDIMS];
+        if (tensor) {
+            double gradient[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) gradient[d] = g[d][j];
+            shape->apply(gradient, kv, projected);
         }
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            a[i][j] = c[j];
+            for (int d = 0; d < NDIMS; ++d)
+                a[i][j] += tensor ? g[d][i]*projected[d] : kv*g[d][i]*g[d][j];
+        }
+    }
     for (int i = 0; i < NODES_PER_ELEM; ++i)
         for (int j = i+1; j < NODES_PER_ELEM; ++j) {
             // Low-order graph diffusion (Kuzmin and Turek, 2002), limited to
@@ -301,15 +310,9 @@ static double temperature_step_limit(const Param &param, const Variables &var, e
         double g[NDIMS][NODES_PER_ELEM];
         get_shape_gradients(var, e, g);
         const double kv = var.mat->k(e)*(*var.volume)[e];
-        for (int i = 0; i < NODES_PER_ELEM; ++i) {
-            double row = 0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                double a = 0;
-                for (int d = 0; d < NDIMS; ++d) a += g[d][i] * g[d][j];
-                row += std::abs(a);
-            }
-            work[e][i] = kv * row;
-        }
+        const auto& shape = var.mat->conductivity_shape_at(e);
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            work[e][i] = kv * shape.row_sum(g, i);
     }
     // Ghost elements take their rows from the ranks that own them.
     mpi_sync(var, work, MpiEntity::Element, NODES_PER_ELEM);
@@ -390,6 +393,24 @@ static void temperature_step(const Param &param, const Variables &var,
                 thermal_transport_operator(param, var, e, transport);
             const double kv = !param.control.has_darcy_heat_advection && param.control.has_thermal_diffusion
                 ? var.mat->k(e)*(*var.volume)[e] : 0;
+            const auto* shape = !param.control.has_darcy_heat_advection && var.mat->has_conductivity_shape
+                ? &var.mat->conductivity_shape_at(e) : nullptr;
+            if (shape && shape->anisotropic) {
+                double g[NDIMS][NODES_PER_ELEM], gradient[NDIMS] = {}, flux[NDIMS];
+                get_shape_gradients(var, e, g);
+                const double t0 = temperature[conn[0]];
+                for (int j = 1; j < NODES_PER_ELEM; ++j) {
+                    const double delta = temperature[conn[j]] - t0;
+                    for (int d = 0; d < NDIMS; ++d) gradient[d] += g[d][j]*delta;
+                }
+                shape->apply(gradient, kv, flux);
+                for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                    double diffusion = 0;
+                    for (int d = 0; d < NDIMS; ++d) diffusion += g[d][i]*flux[d];
+                    tr[i] = diffusion - rh;
+                }
+                continue;
+            }
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             if (!param.control.has_darcy_heat_advection)
@@ -493,19 +514,21 @@ void update_temperature(const Param &param, const Variables &var,
     const bool check_fixed_conduction = param.control.has_thermal_diffusion && param.control.fixed_dt > 0 &&
         (param.control.has_thermal_pressurization || var.pending_shear_heat || param.heat_point_sources.enabled ||
          param.bc.has_nondefault_temperature_boundary);
+    const bool tensor_conduction = param.control.has_thermal_diffusion && var.mat->has_conductivity_shape;
     // With buoyancy off, the pressure and geometry fix the transport operator
     // for this entire thermal update.
     std::unique_ptr<ThermalOperator[]> operators;
     if (advect_heat && !hydraulic_buoyancy(param))
         operators.reset(new ThermalOperator[mpi_element_end(var)]);
-    if (advect_heat || check_fixed_conduction) {
+    if (advect_heat || check_fixed_conduction || tensor_conduction) {
         // A short inflow pulse can be faster than its whole-step mean.
         if (var.injected_volume_rate) assemble_inflow(param, var, -var.dt, 0, true);
         if (advect_heat || var.mat->thermal_step_limit == 0)
             var.mat->thermal_step_limit = temperature_step_limit(param, var, work, operators.get());
-        // Within the bound, dt times every conduction eigenvalue is at most one,
-        // so no mode changes sign. A larger fixed step is split into substeps.
-        if (advect_heat || var.dt > var.mat->thermal_step_limit)
+        // Ordinary conduction uses the Euler stability bound. Fixed coupled
+        // conduction uses half that bound to avoid reversing an eigenmode.
+        const double dt_to_check = check_fixed_conduction ? var.dt : 0.5*var.dt;
+        if (advect_heat || dt_to_check > var.mat->thermal_step_limit)
             steps = explicit_substeps(var.dt, var.mat->thermal_step_limit,
                                       "Thermal timestep needs too many explicit substeps.");
     }

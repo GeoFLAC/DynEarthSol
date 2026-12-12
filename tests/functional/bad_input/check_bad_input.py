@@ -243,6 +243,58 @@ REJECTED.append(("mesh.smallest_size = 0 on a moving unstructured 2D mesh",
                      replace("has_moving_mesh = no", "has_moving_mesh = yes")(text)),
                  EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D"))
 
+def chain(*edits):
+    """Apply edits in order."""
+    def edit(text: str) -> str:
+        for e in edits:
+            text = e(text)
+        return text
+    return edit
+
+
+def mat_lines(*lines: str):
+    return replace("[mat]\n", "[mat]\n" + "".join(line + "\n" for line in lines))
+
+
+# Love's A, C, L, N, F in Pa with positive elastic energy.
+TI_STIFFNESS = "ti_stiffness = [4.67e8, 5e8, 1.5e8, 2e8, 1.5e8]"
+TI_ELASTIC = chain(delete("bulk_modulus = [2.0e8]"), delete("shear_modulus = [2.0e8]"),
+                   mat_lines(TI_STIFFNESS))
+REJECTED += [
+    ("TI stiffness beside bulk_modulus and shear_modulus", mat_lines(TI_STIFFNESS),
+     EXIT_CONFIG_VALUE, "omit mat.bulk_modulus and mat.shear_modulus"),
+    ("TI stiffness without positive elastic energy",
+     chain(delete("bulk_modulus = [2.0e8]"), delete("shear_modulus = [2.0e8]"),
+           mat_lines("ti_stiffness = [4.67e8, 5e8, 1.5e8, 2e8, 4e8]")),
+     EXIT_CONFIG_VALUE, "positive elastic energy"),
+    ("TI ratios and a factor tensor for one transport law",
+     mat_lines("ti_permeability_ratios = [1, 3]", "permeability_factor_tensor = [1, 1, 3, 0, 0, 0]"),
+     EXIT_CONFIG_VALUE, "Specify only one of mat.ti_permeability_ratios and mat.permeability_factor_tensor"),
+    ("TI axis with no law that uses it",
+     mat_lines("ti_axis = [1, 0, 0]", "conductivity_factor_tensor = [1, 1, 3, 0, 0, 0]"),
+     EXIT_CONFIG_VALUE, "mat.ti_axis requires"),
+    ("TI stiffness with hydraulics and compressible grains",
+     chain(TI_ELASTIC,
+           replace("has_hydraulic_diffusion = no",
+                   "has_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = yes"),
+           replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]"),
+           mat_lines("biot_coeff = [0.9]")),
+     EXIT_CONFIG_VALUE, "requires incompressible grains"),
+    ("thermal pressurization with TI stiffness",
+     chain(TI_ELASTIC,
+           replace("has_thermal_diffusion = no",
+                   "has_thermal_diffusion = yes\nhas_thermal_pressurization = yes"),
+           replace("has_hydraulic_diffusion = no",
+                   "has_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = yes"),
+           replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]")),
+     EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness"),
+    ("shear heating with TI Maxwell rheology",
+     chain(replace("rheology_type = elastic", "rheology_type = maxwell"),
+           replace("has_thermal_diffusion = no", "has_thermal_diffusion = no\nhas_shear_heating = yes"),
+           mat_lines("ti_viscosity_ratios = [1, 2, 3]")),
+     EXIT_CONFIG_VALUE, "Shear heating does not support TI Maxwell rheology"),
+]
+
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("unchanged config", lambda t: t, None),
@@ -273,6 +325,10 @@ ACCEPTED = [
     ("mesh options at the ends of their ranges",
      mesh_options(smallest_size="1e-6", min_quality="1", min_angle="34", mmg_init_coarsening_factor="1",
                   mmg_remesh_defensive_tiny_ratio="1", mmg_aniso_wall_ratio="1"), None),
+    ("TI stiffness in place of bulk_modulus and shear_modulus", TI_ELASTIC, None),
+    ("TI transport ratios about a tilted axis",
+     mat_lines("ti_axis = [0.6, 0, 0.8]", "ti_permeability_ratios = [1, 3]",
+               "conductivity_factor_tensor = [1, 1, 3, 0, 0.5, 0]"), None),
 ]
 
 
