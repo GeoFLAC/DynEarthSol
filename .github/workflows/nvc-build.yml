@@ -71,6 +71,7 @@ jobs:
     with:
       name: nvhpc-build-env
       # The Dockerfile and the files of its COPY line, the build context.
+      # scripts/ci-image-prune.sh lists the same files.
       files: docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
     permissions:
       contents: read
