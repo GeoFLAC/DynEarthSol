@@ -280,6 +280,14 @@ REJECTED += [
            replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]"),
            mat_lines("biot_coeff = [0.9]")),
      EXIT_CONFIG_VALUE, "requires incompressible grains"),
+    ("thermal pressurization with TI stiffness",
+     chain(TI_ELASTIC,
+           replace("has_thermal_diffusion = no",
+                   "has_thermal_diffusion = yes\nhas_thermal_pressurization = yes"),
+           replace("has_hydraulic_diffusion = no",
+                   "has_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = yes"),
+           replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]")),
+     EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness"),
 ]
 
 # (name, edit, check on the files the run leaves in its directory)
