@@ -442,6 +442,52 @@ static void viscous(double bulkm, double viscosity, double total_dv,
     }
 }
 
+#ifndef ACC
+// The full 3D tensor of a stored stress or strain; 2D adds yy from syy.
+template<typename T>
+static void full_tensor(T tensor, double syy, double full[FULL_NDIMS][FULL_NDIMS])
+{
+#ifdef THREED
+    (void)syy;
+    const int component[FULL_NDIMS][FULL_NDIMS] = {{0,3,4}, {3,1,5}, {4,5,2}};
+    for (int i = 0; i < FULL_NDIMS; ++i)
+        for (int j = 0; j < FULL_NDIMS; ++j)
+            full[i][j] = tensor[component[i][j]];
+#else
+    full[0][0] = tensor[0];
+    full[1][1] = syy;
+    full[2][2] = tensor[1];
+    full[0][2] = full[2][0] = tensor[2];
+    full[0][1] = full[1][0] = full[1][2] = full[2][1] = 0;
+#endif
+}
+
+template<typename T>
+static KelvinVector kelvin_components(T tensor, double syy)
+{
+    constexpr double sqrt2 = 1.4142135623730950488;
+    double full[FULL_NDIMS][FULL_NDIMS];
+    full_tensor(tensor, syy, full);
+    return {full[0][0], full[1][1], full[2][2],
+            sqrt2*full[0][1], sqrt2*full[0][2], sqrt2*full[1][2]};
+}
+
+static void apply_kelvin_increment(TensorAccessor s, double& syy, const KelvinVector& ds)
+{
+    constexpr double inv_sqrt2 = 0.7071067811865475244;
+    s[0] += ds[0];
+#ifdef THREED
+    s[1] += ds[1];
+    s[2] += ds[2];
+    for (int i = FULL_NDIMS; i < KELVIN_DIM; ++i) s[i] += inv_sqrt2*ds[i];
+#else
+    syy += ds[1];
+    s[1] += ds[2];
+    s[2] += inv_sqrt2*ds[4];
+#endif
+}
+#endif
+
 // The stored plastic history is also the independent variable of hardening.
 #pragma acc routine seq
 static double plastic_increment(const double plastic[3], bool plane_strain)
@@ -2100,6 +2146,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     // stress is equilibrated.
     const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
         ? var.slip_step_increment : 0.0;
+#ifndef ACC
+    const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
+#endif
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     int rejected_returns = 0;
@@ -2110,7 +2159,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, maxwell_material, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt, slip_fraction) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, uses_ti) \
+        firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
@@ -2216,6 +2266,18 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // mesh by the nearest-neighbour remap at each remesh, growing a spurious nonzero halo
         // that diffuses out of the yielding zones. Resetting to 0 makes it a true per-step rate.
         delta_plstrain[e] = 0.;
+
+#ifndef ACC
+        if (uses_ti) {
+            const double bulk_shift = maxwell_material && param.mat.ti_stiffness.empty()
+                ? var.mat->bulkm(e) * (maxwell_dv - trace(de)) : 0;
+            const auto increment = var.mat->ti_stress_increment(
+                e, kelvin_components(de, 0), kelvin_components(s, syy),
+                strain_dt, bulk_shift + dpp, viscosity[e]);
+            apply_kelvin_increment(s, syy, increment);
+            continue;
+        }
+#endif
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
