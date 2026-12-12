@@ -22,7 +22,7 @@ class Transport:
     integrator supplies the temporal reference. Mechanical strain is an input
     to this transport-stage check, not an independently solved equilibrium.
     """
-    def __init__(self, model, permeability=1e-10):
+    def __init__(self, model, permeability):
         self.cell = Cell()
         self.x = model.read_field(0,'coordinate')
         self.conn = model.read_field(0,'connectivity')
@@ -40,8 +40,6 @@ class Transport:
         self.phi0 = model.read_field(0,'porosity')
         self.cs = model.read_field(0,'solid heat capacity')
         self.fixed = np.isclose(self.x[:,0],0)|np.isclose(self.x[:,0],1)
-        self.tensor = np.array([[2,.1,.3],[.1,1.2,.2],[.3,.2,1.5]])
-        if dim==2:self.tensor=self.tensor[np.ix_([0,2],[0,2])]
         self.mobility = permeability/1e-3
         self.duration = model.time[-1]
         self.lag = self.scatter(self.v0[:,None]/self.conn.shape[1]*
@@ -81,7 +79,7 @@ class Transport:
     def rates(self, p, t, start, stop, hot=False):
         local_p, local_t = p[self.conn],t[self.conn]
         gradient_p = np.einsum('ejd,ej->ed',self.gradient,local_p)
-        q = -self.mobility*np.einsum('ab,eb->ea',self.tensor,gradient_p)
+        q = -self.mobility*gradient_p
         delta = self.gradient[:,:,None,:]-self.gradient[:,None,:,:]
         volume_flux = -self.volume[:,None,None]/self.conn.shape[1]*np.einsum('eijd,ed->eij',delta,q)
         rho = self.density(p,t)[self.conn]

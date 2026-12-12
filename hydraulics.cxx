@@ -1230,6 +1230,21 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
     return nodal * ratio;
 }
 
+static void commit_plastic_pore_content(const Variables &var)
+{
+    if (!var.pending_plastic_pore_content) return;
+    const int nelem = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
+    for (int e = 0; e < nelem; ++e) {
+        if (!hydraulic_element(*var.mat, e)) continue;
+        (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
+        (*var.pending_plastic_pore_content)[e] = 0;
+    }
+}
+
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &p, double_vec &dp, double_vec &rate,
                          elem_cache &work, tensor_t &stress, double_vec &old_stress)
@@ -1289,25 +1304,14 @@ void update_pore_pressure(const Param &param, const Variables &var,
                       coefficients.get(), porous_tags, flux, law_table.get());
         start = stop;
     }
-    if (var.pending_plastic_pore_content) {
-        const int nelem = mpi_element_end(var);
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
-        for (int e = 0; e < nelem; ++e) {
-            if (!hydraulic_element(*var.mat, e)) continue;
-            (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
-            (*var.pending_plastic_pore_content)[e] = 0;
-        }
-    }
+    commit_plastic_pore_content(var);
 }
 
 
 namespace {
 
 enum FluidReference { fluid_phi, fluid_pressure, fluid_temperature, fluid_volume,
-                      fluid_log_volume, fluid_pore_strain, fluid_recovery };
+                      fluid_log_volume, fluid_pore_strain, fluid_recovery, fluid_pore_motion };
 
 double effective_fluid_volume(const Param &param, const Variables &var, int e)
 {
@@ -1363,8 +1367,7 @@ void fluid_point_source(int point, int n, double volume_rate, void *context)
 namespace {
 // Fluid mass of node n's patch at pressure p and temperature t, with its
 // pressure and (optional) temperature slopes, or NaN for an invalid state.
-// reference[e] is element e's FluidReference row; fraction scales its volume
-// and recovery changes.
+// Fraction scales the element's accepted volume and pore-structure changes.
 template <class Reference>
 double patch_fluid_content(const Variables &var, const Reference &reference, int n, double p,
                            double t, double fraction, double &slope, double *thermal_slope)
@@ -1377,7 +1380,7 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
         const int e = patch[k];
         const auto r = reference[e];
         const auto state = fluid_state(*var.mat,e,p,t,var.fluid_reference_temperature,r[fluid_phi],
-            r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_log_volume],fraction*r[fluid_recovery]);
+            r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery]);
         if (!valid_fluid(*var.mat,e,state)) return std::numeric_limits<double>::quiet_NaN();
         const double weight = r[fluid_volume]*std::exp(fraction*r[fluid_log_volume])/NODES_PER_ELEM;
         value += weight*state.density*state.porosity;
@@ -1392,10 +1395,10 @@ struct CurrentReference
 {
     const Param &param;
     const Variables &var;
-    std::array<double,fluid_recovery+1> operator[](int e) const
+    std::array<double,fluid_pore_motion+1> operator[](int e) const
     {
         double p, t; fluid_means(var,e,p,t);
-        return {var.mat->phi(e),p,t,effective_fluid_volume(param,var,e),0,0,0};
+        return {var.mat->phi(e),p,t,effective_fluid_volume(param,var,e),0,0,0,0};
     }
 };
 
@@ -1498,6 +1501,7 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         r[fluid_log_volume] = 0;
         r[fluid_pore_strain] = (*var.pore_strain)[e];
         r[fluid_recovery] = var.pore_recovery ? (*var.pore_recovery)[e] : 0;
+        r[fluid_pore_motion] = 0;
     }
     initial_mass.resize(var.nnode);
     initial_energy.resize(var.nnode);
@@ -1541,7 +1545,7 @@ double HydraulicStep::invert(const Param &param, const Variables &var, int n, do
         const double gap = alpha-r[fluid_phi];
         // With incompressible grains, pressure cannot change pore volume.
         if (gap > 0 && beta_s > 0) {
-            const double pore_limit = std::log(gap/alpha) - fraction*r[fluid_log_volume] +
+            const double pore_limit = std::log(gap/alpha) - fraction*r[fluid_pore_motion] +
                 fraction*r[fluid_recovery] + var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
             lower = std::max(lower, r[fluid_pressure]+(pore_limit+roundoff)/beta_s);
         }
@@ -1626,7 +1630,21 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     for (int e = 0; e < var.nelem; ++e) {
         auto r = reference[e];
         r[fluid_log_volume] = std::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
-        deformation = std::max(deformation,std::fabs(r[fluid_log_volume])+r[fluid_recovery]);
+        r[fluid_pore_motion] = r[fluid_log_volume];
+        if (var.pending_plastic_pore_content) {
+            const double plastic = (*var.pending_plastic_pore_content)[e];
+            if (plastic != 0) {
+                // Apply the extra plastic pore volume at frozen p and T. Express it
+                // as a strain so transport and the saved porosity use the same law.
+                const double gap = (var.mat->alpha_biot(e)-r[fluid_phi]) *
+                                   std::exp(r[fluid_recovery]-r[fluid_log_volume]);
+                if (!(gap > 0 && plastic < gap && std::isfinite(plastic)))
+                    die(EXIT_RUNTIME_NAN,"Plastic pore volume leaves the Biot porosity range.");
+                r[fluid_pore_motion] -= std::log1p(-plastic/gap);
+            }
+        }
+        deformation = std::max(deformation,std::max(std::fabs(r[fluid_log_volume]),
+                                                   std::fabs(r[fluid_pore_motion]))+r[fluid_recovery]);
     }
     mass = target = initial_mass;
     energy = initial_energy;
@@ -1905,7 +1923,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         for (int e = 0; e < var.nelem; ++e) {
             const auto r = reference[e];
             double p, t; fluid_means(var,e,p,t);
-            (*var.pore_strain)[e] = r[fluid_pore_strain]+next_fraction*(r[fluid_log_volume]-r[fluid_recovery])+
+            (*var.pore_strain)[e] = r[fluid_pore_strain]+next_fraction*(r[fluid_pore_motion]-r[fluid_recovery])+
                 var.mat->beta_mineral(e)*(p-r[fluid_pressure])-var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
         }
         elapsed += dt;
@@ -1954,6 +1972,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         *var.energy_balance = {change,supplied_heat,well_heat,carried_heat,thermal_reaction,error};
         if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(),var.pending_shear_heat->end(),0.0);
     }
+    commit_plastic_pore_content(var);
 }
 
 namespace {

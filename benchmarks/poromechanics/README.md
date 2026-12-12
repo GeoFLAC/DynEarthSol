@@ -81,8 +81,9 @@ The [implementation guide](https://geoflac.github.io/DynEarthSol/docs/developer/
 ownership and restart boundaries. `check_boundaries.py` verifies scheduled
 top/side flux and pressure, balance and checkpoint continuation.
 `check_poroperm.py` checks evolving properties and exact restart on fixed and remeshed domains.
-Run it with `--permeability-model 2` and run `check_recovery.py` with the 2D
-and 3D executables for manual power-law and plastic pore-recovery checks.
+Run it with `--permeability-model 2` for the power law. Run `check_recovery.py`
+with the 2D and 3D executables for plastic pore recovery and the sealed
+finite-density test of the extra plastic pore volume.
 
 For partly saturated flow, `check_bishop_cell.py`, `check_bishop_column.py`
 and `check_unsaturated_drainage.py` enforce reference error bounds on the
@@ -148,6 +149,12 @@ if it exceeds the explicit conduction bound.
 With evolving porosity and linear Biot content, remeshing
 interpolates pressure and porosity without a global fluid inventory
 constraint. The finite-density model remaps water and sensible heat.
+Both evolving-porosity modes use saturated storage. A retention law with
+evolving porosity needs storage for the joint change of water content
+\(\phi S_w\). In the finite-density model, the accepted increment
+\((b-\alpha)\Delta\varepsilon_v^p\) changes pore volume at frozen pressure
+and temperature, where \(b\) is `mat.failure_pressure_coeff`. Transport
+uses that updated pore volume to solve for pressure and conserve water.
 Its hydrostatic initialization integrates the exponential density law from
 the water table, using a depth profile of horizontally averaged temperature.
 The assembled Darcy flux can have a spatial discretization residual on a

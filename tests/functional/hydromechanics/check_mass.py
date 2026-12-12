@@ -157,6 +157,7 @@ def transport_checks(exe, out, timeout=600):
     seed = out/'seed';seed.mkdir()
     cfg = configuration();cfg['sim']['max_steps']='0'
     dim = int(run_model(exe,seed,cfg,'column',timeout=timeout).ndims)
+    permeability = 1e-10
     def setup(dt, hot, balanced=0.):
         cfg = configuration()
         cfg['sim'].update(max_steps='1',output_step_interval='1')
@@ -168,7 +169,7 @@ def transport_checks(exe, out, timeout=600):
                          temperature_anomaly_amplitude='10',temperature_anomaly_xcenter='.5',temperature_anomaly_ycenter='.5',
                          temperature_anomaly_zcenter='-.5',temperature_anomaly_xwidth='1',temperature_anomaly_ywidth='1',
                          temperature_anomaly_zwidth='1')
-        cfg['mat'].update(hydraulic_perm='[1e-10]',therm_cond='[2]')
+        cfg['mat'].update(hydraulic_perm=repr([permeability]),therm_cond='[2]')
         points = [[.25]*(dim-1)+[-.25],[.75]*(dim-1)+[-.75]]
         rates, starts, stops = [.001,-.0005],[.13*dt,0.],[.47*dt,dt]
         if balanced:
@@ -184,7 +185,7 @@ def transport_checks(exe, out, timeout=600):
         return cfg
     folder = out/'flux';folder.mkdir()
     model = run_model(exe,folder,setup(1e-5,True),'column',timeout=timeout)
-    reference = Transport(model)
+    reference = Transport(model, permeability)
     frame = model.frames[-1]
     p,t = (model.read_field(frame,k) for k in ('pore pressure','temperature'))
     mass,mp,mt,moving = reference.state(p,t,1.)
@@ -205,7 +206,7 @@ def transport_checks(exe, out, timeout=600):
     for label,balanced in (('subcycle',0.),('refined',200.)):
         folder = out/label;folder.mkdir()
         model = run_model(exe,folder,setup(1.,False,balanced),'column',timeout=timeout)
-        reference = Transport(model)
+        reference = Transport(model, permeability)
         expected_p,expected_t = reference.solve()
         actual_p,actual_t = (model.read_field(model.frames[-1],k) for k in ('pore pressure','temperature'))
         error = max(float(np.max(abs(actual_p-expected_p)))/60000.,float(np.max(abs(actual_t-expected_t)))/50.)

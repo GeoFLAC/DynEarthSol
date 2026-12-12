@@ -1467,7 +1467,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Dilation angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
 
         ("mat.porosity_model", opt::value<int>(&p.mat.porosity_model)->default_value(0),
-         "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution.")
+         "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
+         "The evolving model uses fully saturated storage (pore_saturation_option=0).")
         ("mat.permeability_model", opt::value<int>(&p.mat.permeability_model)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
          "Models 1 and 2 require mat.porosity_model=1.")

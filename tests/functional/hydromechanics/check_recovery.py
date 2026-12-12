@@ -2,8 +2,7 @@
 """Finite-grain plastic pore dilation, compaction and recovery.
 
 Prescribed affine material paths isolate constitutive history from mechanical
-equilibrium. The source ledger uses the tangent Biot model; this test
-does not cover finite-density mass or retained-fluid energy conservation.
+equilibrium. Check the linear Biot source ledger and sealed finite-density mass.
 """
 import argparse
 import copy
@@ -97,13 +96,17 @@ def check(model, cfg, method):
             phi = ALPHA-(ALPHA-old['porosity'])*np.exp(-de-dp/GRAIN+recovered)
             errors['porosity'] = max(errors['porosity'], float(abs(phi-data['porosity']).max()))
             loss = (ALPHA-old['porosity'])*np.expm1(recovered)
-            source = float(volume@(ALPHA*de-loss+lag*old['pending'][conn].mean(axis=1)))
+            # PT consumes the accepted increment; explicit flow consumes it one step later.
+            plastic_source = (failure_coeff-ALPHA)*(computed if method == 'pt'
+                                                   else old['plastic volume increment'])
+            driving = ALPHA*de + plastic_source - loss + lag*old['pending'][conn].mean(axis=1)
+            source = float(volume@driving)
             errors['source'] = max(errors['source'], abs(source-data['fluid balance'][1]))
             p = data['pore pressure'][conn].mean(axis=1)
             p0 = old['pore pressure'][conn].mean(axis=1)
             if cfg['bc']['hbc_z1'] == '0':
                 storage = old['porosity']/FLUID+(ALPHA-old['porosity'])/GRAIN
-                reference = (-ALPHA*de+loss-lag*old['pending'][conn].mean(axis=1))/(storage+lag)
+                reference = -driving/(storage+lag)
                 errors['pressure'] = max(errors['pressure'], float(abs((p-p0)-reference).max()))
             max_dilation = max(max_dilation, float(computed.max()))
             max_compaction = max(max_compaction, float(-computed.min()))
@@ -115,6 +118,49 @@ def check(model, cfg, method):
     assert errors['pressure'] < 1e-7, errors
     return dict(errors=errors, max_dilative_increment=max_dilation,
                 max_compactive_increment=max_compaction, final_recoverable=float(old['pore dilation'].max()))
+
+
+def check_finite_density(exe, folder, method):
+    cfg = configuration(method, 10, sealed=True)
+    cfg['control'].update(hydraulic_content_model='1', is_quasi_static='true')
+    cfg['mat'].update(hydraulic_perm='[0]', failure_pressure_coeff='[1]')
+    folder.mkdir()
+    model = run_model(exe, folder, cfg, 'column')
+    conn = model.read_field(0, 'connectivity')
+    assert len(model.frames) == 101
+    initial_mass = model.read_field(0, 'fluid mass').sum()
+    cumulative = np.zeros(len(conn))
+    porosity_error = mass_error = largest_increment = 0.
+    old = None
+    for frame, time in zip(model.frames, model.time):
+        phi = model.read_field(frame, 'porosity')
+        strain = model.read_field(frame, 'strain')[:, :model.ndims].sum(axis=1)
+        pressure = model.read_field(frame, 'pore pressure')[conn].mean(axis=1)
+        dilation = model.read_field(frame, 'pore dilation')
+        if old is not None:
+            old_phi, old_strain, old_pressure, old_dilation, old_time = old
+            recovery = old_dilation*(-np.expm1(-(time-old_time)/TAU))
+            increment = (1-ALPHA)*model.read_field(frame, 'plastic volume increment')
+            gap = (ALPHA-old_phi)*np.exp(-(strain-old_strain)+recovery) - increment
+            reference = ALPHA-gap*np.exp(-(pressure-old_pressure)/GRAIN)
+            porosity_error = max(porosity_error, float(np.max(abs(phi-reference))))
+            cumulative += increment
+            largest_increment = max(largest_increment, float(np.max(abs(increment))))
+        np.testing.assert_allclose(model.read_field(frame, 'plastic pore content'), cumulative,
+                                   rtol=0, atol=3e-13)
+        np.testing.assert_array_equal(model.read_field(frame, 'pending plastic pore content'), 0.)
+        mass = model.read_field(frame, 'fluid mass').sum()
+        buffer = model.read_field(frame, 'hydraulic split buffer').sum()
+        mass_error = max(mass_error, abs((mass+buffer)/initial_mass-1))
+        old = phi, strain, pressure, dilation, time
+    assert largest_increment > 1e-9, largest_increment
+    assert porosity_error < 3e-13 and mass_error < 3e-12, (porosity_error, mass_error)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
+                      restarting_from_frame='50')
+    resumed = run_model(exe, folder, cfg, 'resumed')
+    count = compare_continuation(folder, model.modelname, resumed)
+    return dict(method=method, max_porosity_error=porosity_error, relative_mass_error=mass_error,
+                exact_restart_payloads=count)
 
 
 def main():
@@ -210,8 +256,10 @@ def main():
     count = len(plastic.Dynearthsol(str(source)).read_field(50, 'pore dilation'))
     checkpoint_copy(source, 50, bad, replace={'pore dilation': np.full(count, np.nan).tobytes()})
     reject(exe, output, cfg, 'nan-history', 'Invalid recoverable pore dilation')
+    finite_density = [check_finite_density(exe, output/f'finite-density-{method}', method)
+                      for method in ('pt', 'explicit')]
     write_json(output/'summary.json', dict(passed=True, cases=report, rejected_checkpoints=2,
-        scope='Accepted plastic history, tangent-Biot closure source and recovery; no finite-density mass/energy claim.'))
+        finite_density=finite_density))
 
 
 if __name__ == '__main__':
