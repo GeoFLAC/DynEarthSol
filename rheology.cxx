@@ -722,6 +722,69 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
     return std::sqrt(0.5*squared);
 }
 
+// Approximate saturated plastic dissipation by midpoint stress work plus
+// pressure work on plastic pore volume (Coussy, 2004, Ch. 8). Recover the
+// irreversible increment by inverting the return's elastic law after the
+// reversible thermal expansion and excluding the pressure stress shift.
+#pragma acc routine seq
+static double plastic_heat(double bulk, double shear, const double *start,
+                           ConstTensorAccessor final, const double *de, double dpp,
+                           bool has_syy, double syy_start, double syy_final,
+                           double work_pressure)
+{
+    const double lambda = bulk - 2.0/3.0 * shear;
+    const int trace_dim = has_syy ? 3 : NDIMS;
+    const double ratio = lambda / (trace_dim * lambda + 2 * shear);
+    const double t0 = trace(start) + (has_syy ? syy_start : 0);
+    const double t1 = trace(final) - NDIMS*dpp + (has_syy ? syy_final-dpp : 0);
+    double heat = 0, magnitude = 0;
+    for (int d = 0; d < NSTR; ++d) {
+        const bool normal = d < NDIMS;
+        const double change = final[d] - start[d] - (normal ? dpp : 0);
+        const double elastic = (change - (normal ? ratio*(t1-t0) : 0)) / (2*shear);
+        const double work = 0.5*(start[d]+final[d]) + (normal ? work_pressure : 0);
+        const double contribution = (normal ? 1 : 2) * work * (de[d]-elastic);
+        heat += contribution;
+        magnitude += std::fabs(contribution);
+    }
+    if (has_syy) {
+        const double elastic = (syy_final-dpp-syy_start-ratio*(t1-t0)) / (2*shear);
+        const double contribution = (0.5*(syy_start+syy_final)+work_pressure) * elastic;
+        heat -= contribution;
+        magnitude += std::fabs(contribution);
+    }
+    // Suppress cancellation at roundoff. The physical-step commit handles
+    // resolved negative work after the constitutive return is accepted.
+    return heat < 0 && std::isfinite(magnitude) &&
+        -heat <= 64 * std::numeric_limits<double>::epsilon() * magnitude ? 0 : heat;
+}
+
+// Newtonian dissipation is deviatoric stress contracted with viscous strain
+// rate. The Maxwell dashpot uses the centered stress and memoryless flow
+// uses the instantaneous deviatoric rate.
+#pragma acc routine seq
+static double viscous_heat(double viscosity, double dt, ConstTensorAccessor rate,
+                           const double *start, ConstTensorAccessor final,
+                           bool maxwell_branch, bool has_syy,
+                           double syy_start, double syy_final)
+{
+    const int trace_dim = has_syy ? 3 : NDIMS;
+    const double mean = maxwell_branch ?
+        (trace(start)+trace(final)+(has_syy ? syy_start+syy_final : 0))/(2*trace_dim) :
+        trace(rate)/trace_dim;
+    double squared = 0;
+    for (int d = 0; d < NSTR; ++d) {
+        const double value = (maxwell_branch ? 0.5*(start[d]+final[d]) : rate[d]) -
+                             (d < NDIMS ? mean : 0);
+        squared += (d < NDIMS ? 1 : 2) * value*value;
+    }
+    if (has_syy) {
+        const double value = (maxwell_branch ? 0.5*(syy_start+syy_final) : 0) - mean;
+        squared += value*value;
+    }
+    return dt * squared * (maxwell_branch ? 1/(2*viscosity) : 2*viscosity);
+}
+
 #pragma acc routine seq
 static bool finite3(const double p[3])
 {
@@ -2346,6 +2409,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
     const bool maxwell_material =
         (param.mat.rheol_type & MatProps::rh_maxwell) == MatProps::rh_maxwell;
+    const bool shear_heating = param.control.has_shear_heating && !initial_equilibrium;
     // Only option 0 projects the centroid velocity; option 1 derives its rate
     // from the strain-rate invariant.
     const bool needs_slip_rate = (param.mat.rheol_type == MatProps::rh_ep_rsf)
@@ -2378,11 +2442,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, maxwell_material, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, uses_ti) \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
@@ -2392,6 +2456,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // is needed by Bishop increments and the effective-stress strength criterion.
         double dpp = 0.0;
         double pore_pressure_shift = 0;
+        double plastic_work_pressure = 0;
+        double plastic_pore_coefficient = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
         const bool porous = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const bool coupled = has_hydraulic_diffusion && porous;
@@ -2403,7 +2469,16 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
             dpp = pressure.equivalent_increment * alpha;
-            pore_pressure_shift = pressure.equivalent * (strength ? var.mat->failure_pressure_coeff(e) : alpha);
+            const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
+            pore_pressure_shift = pressure.equivalent * failure;
+            if (coupled && var.pending_plastic_pore_content)
+                plastic_pore_coefficient = failure - alpha;
+            if (shear_heating && strength && coupled) {
+                const double coefficient = param.control.has_poroelastic_pressure_feedback &&
+                    !var.mat->has_partial_saturation ? failure : alpha;
+                plastic_work_pressure = coefficient * pressure.equivalent +
+                    0.5 * (coefficient * pressure.equivalent_increment);
+            }
         }
 
         // No vz in 2D: compute_slip_rate2 takes the vertical component as its second
@@ -2430,6 +2505,16 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         TensorAccessor es = strain[e];
         TensorAccessor edot = strain_rate[e];
         const double old_s = use_stressyy ? trace(s) + syy : trace(s);
+        if (has_hydraulic_diffusion && var.old_temperature) {
+            // alpha_solid is volumetric, consistent with the density law.
+            const double thermal = var.mat->bulkm(e) * var.mat->alpha_solid(e) *
+                                   hydraulic_temperature_change(var, e);
+            for (int d = 0; d < NDIMS; ++d) s[d] -= thermal;
+            if (var.mat->is_plane_strain) syy -= thermal;
+        }
+
+        const double pore_start_trace = plastic_pore_coefficient != 0
+            ? trace(s) + (var.mat->is_plane_strain ? syy : 0) : 0;
 
         // anti-mesh locking correction on strain rate
         {
@@ -2490,13 +2575,22 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (uses_ti) {
             const double bulk_shift = maxwell_material && param.mat.ti_stiffness.empty()
                 ? var.mat->bulkm(e) * (maxwell_dv - trace(de)) : 0;
+            double viscous_work = 0;
             const auto increment = var.mat->ti_stress_increment(
                 e, kelvin_components(de, 0), kelvin_components(s, syy),
-                strain_dt, bulk_shift + dpp, viscosity[e]);
+                strain_dt, bulk_shift + dpp, viscosity[e], shear_heating ? &viscous_work : nullptr);
             apply_kelvin_increment(s, syy, increment);
+            if (shear_heating) (*var.shear_heating_rate)[e] = viscous_work / var.dt;
             continue;
         }
 #endif
+
+        double heat_start[NSTR];
+        const double heat_syy_start = syy;
+        if (shear_heating)
+            for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
+        bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
+        bool heat_has_syy = var.mat->is_plane_strain;
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
@@ -2521,6 +2615,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         case MatProps::rh_viscous:
             {
+                heat_has_syy = use_stressyy;
                 double bulkm = var.mat->bulkm(e);
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
@@ -2530,6 +2625,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         case MatProps::rh_maxwell:
             {
+                heat_has_syy = use_stressyy;
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
@@ -2596,6 +2692,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
                 // use the smaller as the final stress
                 if (svII < spII) {
+                    heat_maxwell = true;
+                    heat_has_syy = use_stressyy;
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
                     if (use_stressyy) syy = svyy;
@@ -2700,6 +2798,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
                 // use the smaller as the final stress
                 if (svII < spII) {
+                    heat_maxwell = true;
+                    heat_has_syy = use_stressyy;
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
                     if (use_stressyy) syy = svyy;
@@ -2720,6 +2820,26 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 //            std::cerr << "Error: unknown rheology type: " << rheol_type << "\n";
 //            std::exit(1);
             break;
+        }
+        const bool yielded = delta_plstrain[e] > 0;
+        if (yielded && plastic_pore_coefficient != 0) {
+            const int dim = var.mat->is_plane_strain ? 3 : NDIMS;
+            const double shear = var.mat->shearm(e);
+            const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
+            const double final_trace = trace(s) + (var.mat->is_plane_strain ? syy : 0);
+            const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
+            (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * (trace(de) - elastic_volume);
+        }
+        if (shear_heating) {
+            double heat = 0;
+            if (param.mat.rheol_type == MatProps::rh_viscous || heat_maxwell)
+                heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,
+                                    heat_maxwell, heat_has_syy, heat_syy_start, syy);
+            else if (yielded)
+                heat = plastic_heat(var.mat->bulkm(e), var.mat->shearm(e), heat_start, s,
+                                    de, dpp, heat_has_syy, heat_syy_start, syy,
+                                    plastic_work_pressure);
+            (*var.shear_heating_rate)[e] = heat / var.dt;
         }
         if (param.control.is_using_mixed_stress) {
             const double new_trace = use_stressyy ? trace(s) + syy : trace(s);

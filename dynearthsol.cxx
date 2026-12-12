@@ -171,6 +171,8 @@ void init(const Param& param, Variables& var)
     apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
+    validate_temperature_bcs(param, var, var.temperature);
+    if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     validate_hydraulic_boundaries(param, var);
@@ -265,28 +267,33 @@ static void check_source_coordinates(HDF5Input &bin, const char *key, const doub
 
 static void restore_sources(const Param &param, Variables &var, HDF5Input &bin)
 {
-    const Injection &injection = param.injection;
     const SourcePositions input = configured_source_positions(param);
-    PointSourceOwners &owners = var.fluid_points;
-    const int points = injection.enabled ?
-        read_material_points(bin, "fluid", injection.num_points, owners.element,
-                             owners.weight) : 0;
-    if (points < 0) die(EXIT_IO_RESTART, "Invalid fluid point count in the checkpoint.");
-    if (points == 0)
-        place_point_sources(injection, var, owners);
-    else {
-        check_source_coordinates(bin, "fluid source input coordinates", input.fluid, "point-source");
-        if (points != injection.num_points)
-            die(EXIT_IO_RESTART, "Inconsistent fluid point count in the checkpoint.");
+    const auto points = [&](const char *name, const char *key, const char *what, const double_vec &coordinates,
+                            const Injection &injection, PointSourceOwners &owners, bool porous_only) {
+        const int count = injection.enabled ?
+            read_material_points(bin, name, injection.num_points, owners.element, owners.weight) : 0;
+        if (count < 0) die_error(EXIT_IO_RESTART, "Invalid ", name, " point count in the checkpoint.");
+        if (count == 0) {
+            place_point_sources(injection, var, owners, nullptr, porous_only);
+            return;
+        }
+        check_source_coordinates(bin, key, coordinates, what);
+        if (count != injection.num_points)
+            die_error(EXIT_IO_RESTART, "Inconsistent ", name, " point count in the checkpoint.");
         for (int p = 0; p < injection.num_points; ++p)
             if (owners.element[p] < 0 || owners.element[p] >= var.nelem)
                 die(EXIT_IO_RESTART, "Invalid point-source element in the checkpoint.");
         for (double w : owners.weight)
             if (!std::isfinite(w)) die(EXIT_IO_RESTART, "Invalid point-source weight in the checkpoint.");
-        for (int e : owners.element)
-            if (!hydraulic_element(*var.mat, e))
-                die(EXIT_IO_RESTART, "A checkpoint fluid point source lies outside porous elements.");
-    }
+        if (porous_only)
+            for (int e : owners.element)
+                if (!hydraulic_element(*var.mat, e))
+                    die(EXIT_IO_RESTART, "A checkpoint fluid point source lies outside porous elements.");
+    };
+    points("fluid", "fluid source input coordinates", "point-source", input.fluid,
+           param.fluid_point_sources, var.fluid_points, true);
+    points("heat", "heat source input coordinates", "heat point-source", input.heat,
+           param.heat_point_sources, var.heat_points, false);
 
     const BC &bc = param.bc;
     int count = 0;
@@ -597,10 +604,55 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.strain, "strain");
         bin.read_array(*var.stress, "stress");
         bin.read_array(*var.plstrain, "plastic strain");
+        const bool plastic_content = bin.has_array("plastic pore content");
+        const bool plastic_pending = bin.has_array("pending plastic pore content");
+        if (plastic_content || plastic_pending) {
+            if (!(plastic_content && plastic_pending) ||
+                bin.rows("plastic pore content") != static_cast<std::size_t>(var.nelem) ||
+                bin.rows("pending plastic pore content") != static_cast<std::size_t>(var.nelem))
+                die(EXIT_IO_RESTART, "Incomplete plastic pore content checkpoint.");
+            double_vec content(var.nelem), pending(var.nelem);
+            bin.read_array(content, "plastic pore content");
+            bin.read_array(pending, "pending plastic pore content");
+            for (int e = 0; e < var.nelem; ++e) {
+                if (!(std::isfinite(content[e]) && std::isfinite(pending[e])))
+                    die(EXIT_IO_RESTART, "Non-finite plastic pore content checkpoint.");
+                if (!var.plastic_pore_content && (content[e] != 0 || pending[e] != 0))
+                    die(EXIT_IO_RESTART, "Restart parameters do not support the saved plastic pore content.");
+            }
+            if (var.plastic_pore_content) {
+                var.plastic_pore_content->swap(content);
+                var.pending_plastic_pore_content->swap(pending);
+            }
+        }
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
         read_prescribed_slip_checkpoint(param, var, bin);
         bin.read_array(*var.radiogenic_source, "radiogenic source");
+        const bool heat_version = bin.has_array("shear heat version");
+        const bool heat_pending = bin.has_array("pending shear heat");
+        const bool heat_power = bin.has_array("shear heating");
+        if (heat_version || heat_pending || heat_power) {
+            if (!(heat_version && heat_pending && heat_power))
+                die(EXIT_IO_RESTART, "Incomplete shear-heat checkpoint.");
+            int version = 0;
+            bin.read_scalar(version, "shear heat version");
+            if (version != 1) die(EXIT_IO_RESTART, "Unsupported shear-heat checkpoint version.");
+            double_vec pending(var.nelem), power(var.nelem);
+            bin.read_array(pending, "pending shear heat");
+            bin.read_array(power, "shear heating");
+            for (int e = 0; e < var.nelem; ++e) {
+                if (!(std::isfinite(pending[e]) && pending[e] >= 0 &&
+                      std::isfinite(power[e]) && power[e] >= 0))
+                    die(EXIT_IO_RESTART, "Invalid shear-heat checkpoint energy or power.");
+                if (!var.pending_shear_heat && pending[e] != 0)
+                    die(EXIT_IO_RESTART, "Cannot disable shear heating with undeposited checkpoint energy.");
+            }
+            if (var.pending_shear_heat) {
+                *var.pending_shear_heat = pending;
+                *var.shear_heating_rate = power;
+            }
+        }
         bin.read_array(*var.ppressure, "pore pressure");
         if (param.control.has_hydraulic_diffusion) {
             if (!bin.has_array("pending pore pressure increment"))
@@ -763,11 +815,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 #ifdef ACC
     // Placing new sources on the host needs the reconstructed element volumes.
-    if (param.injection.enabled || param.bc.num_wells > 0) {
+    if (param.fluid_point_sources.enabled || param.bc.num_wells > 0) {
         #pragma acc wait
     }
 #endif
     validate_hydraulic_boundaries(param, var);
+    validate_temperature_bcs(param, var);
     restore_sources(param, var, bin);
 
     if (bin.has_array("boundary normals")) {
@@ -863,13 +916,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Incomplete timestep controls in checkpoint.");
         int version = 0;
         bin.read_scalar(version, "dt controls version");
-        if (version != 1)
+        if (version != 1 && version != dt_controls_version)
             die(EXIT_IO_RESTART, "Unsupported timestep-controls checkpoint version.");
         const double_vec current = dt_controls(param);
-        double_vec saved(current.size());
+        double_vec saved(version == 1 ? dt_controls_v1_size : current.size());
         bin.read_array(saved, "dt controls");
-        if (saved.size() != current.size() ||
-            std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
+        saved.resize(current.size(), 0.0);
+        if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
             die(EXIT_IO_RESTART, "Invalid timestep controls in checkpoint.");
         dt_controls_changed = saved != current;
     } else {
@@ -1335,6 +1388,7 @@ int main(int argc, const char* argv[])
 
     const int first_step = var.steps;  // a restart resumes the step count
     EarthquakeState earthquake;
+    ShearHeatReport heat_report;
     init_earthquake_state(param, earthquake);
 
     std::cout << "Starting simulation...\n";
@@ -1358,7 +1412,8 @@ int main(int argc, const char* argv[])
         const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
-        if (param.control.has_thermal_diffusion)
+        if (var.old_temperature) *var.old_temperature = *var.temperature;
+        if (has_temperature_transport(param))
             update_temperature(param, var, *var.temperature, *var.tmp_result);
 
         if (param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
@@ -1401,6 +1456,10 @@ int main(int argc, const char* argv[])
             apply_platen_velocity(param, var, *var.vel);
             var.l2_residual = calculate_residual_force(var, *var.force_residual);
         }
+
+        // One physical commit, after acceptance; PT trials never deposit energy.
+        accumulate_shear_heat(var, heat_report);
+        if (!heat_report.reported) heat_report.warn(var.steps);
 
         if(param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param))
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
@@ -1526,6 +1585,7 @@ int main(int argc, const char* argv[])
             double min_quality = remesh_if_needed(param, var);
 
             if (var.steps >= var.info_display_next_step) {
+                heat_report.warn(var.steps);
                 int64_t now_ns = get_nanoseconds();
                 std::cout << "              Step = " << var.steps
                     << ", time = " << std::scientific << std::setprecision(5)
@@ -1547,6 +1607,8 @@ int main(int argc, const char* argv[])
         }
 
     }
+
+    heat_report.warn(var.steps);
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
     // Report the coupling events since the last progress line, if any.

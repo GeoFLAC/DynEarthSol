@@ -389,8 +389,16 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(density, "bulk density");
     }
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
+    if (var.shear_heating_rate) {
+        bin.write_cell_array(*var.shear_heating_rate, "shear heating");
+        bin.write_cell_array(*var.pending_shear_heat, "pending shear heat");
+    }
 
     bin.write_cell_array(*var.plstrain, "plastic strain");
+    if (var.plastic_pore_content) {
+        bin.write_cell_array(*var.plastic_pore_content, "plastic pore content");
+        bin.write_cell_array(*var.pending_plastic_pore_content, "pending plastic pore content");
+    }
 
     // The step's own values and the window's averages; a restart reads the increment, not this
     // rate. A fatal-error frame of init() may come before the step's dt; its rate is not finite.
@@ -717,6 +725,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
+    if (var.pending_shear_heat)
+        bin.write_scalar(1, "shear heat version");
     if (hydraulic_strain_form(param_))
         bin.write_scalar(1, "physical hydraulic step");
     if (hydraulic_uses_drained_wave_limit(param_))
@@ -746,16 +756,18 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
             bin.write_scalar(1, "rigid top platen");
     }
     const double_vec controls = dt_controls(param_);
-    bin.write_scalar(1, "dt controls version");
+    bin.write_scalar(dt_controls_version, "dt controls version");
     bin.write_aux_array(controls, "dt controls");
     const MonitorCheckpoint monitor = monitor_checkpoint(param_, var);
     write_material_points(bin, "monitor", monitor.elements, monitor.weights, &monitor.positions);
     // Sources fixed in the material: where a restart continues them.
     write_material_points(bin, "fluid", var.fluid_points.element, var.fluid_points.weight);
+    write_material_points(bin, "heat", var.heat_points.element, var.heat_points.weight);
     const WellPieces &pieces = var.well_pieces;
-    if (!var.fluid_points.element.empty() || !pieces.element.empty()) {
+    if (!var.fluid_points.element.empty() || !var.heat_points.element.empty() || !pieces.element.empty()) {
         const SourcePositions input = configured_source_positions(param_);
         if (!input.fluid.empty()) bin.write_aux_array(input.fluid, "fluid source input coordinates");
+        if (!input.heat.empty()) bin.write_aux_array(input.heat, "heat source input coordinates");
         if (!input.wells.empty()) bin.write_aux_array(input.wells, "well screen input coordinates");
     }
     if (!pieces.element.empty()) {
