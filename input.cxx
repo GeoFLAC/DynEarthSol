@@ -395,14 +395,14 @@ static void declare_parameters(opt::Registry &cfg,
          "Specific heating is recovered using the new density.\n")
 
         ("mesh.conservative_temperature_remap", opt::value<bool>(&p.mesh.conservative_temperature_remap)->default_value(false),
-         "Experimental bounded correction of interpolated temperature to conserve sensible heat "
-         "relative to 273 K, including heat gained or lost when the domain changes. Added volume "
-         "at a single flat receiving wall with uniform material and temperature uses the wall "
-         "heat capacity and temperature. Other added volume uses the interpolated temperature "
-         "after boundary restoration. Use bounds from overlapping "
-         "cells when feasible and global temperature bounds otherwise. With mat.alpha, the heat "
-         "capacity uses the cell density at the corrected temperature. Remeshing stops if the "
-         "temperature bounds and fixed temperatures are incompatible with the heat budget.\n")
+         "Experimental sensible-heat correction (relative to 273 K) on each connected patch of "
+         "changed cells, including the heat of surviving cells that share corrected nodes. "
+         "Nodes supported only by unchanged cells retain their interpolated temperature. "
+         "A full remesh of a connected domain uses one patch if it replaces all cells. Added volume "
+         "at a flat receiving wall with uniform material and temperature uses the prescribed heat. "
+         "Other added volume uses the interpolated temperature after boundary restoration. "
+         "With mat.alpha, heat capacity uses the corrected cell temperature. Each patch reports "
+         "any heat residual left by its temperature bounds or fixed nodes.\n")
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "

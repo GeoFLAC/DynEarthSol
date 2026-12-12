@@ -33,12 +33,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
   lists each side's resulting conditions at startup ([#146]).
 - Experimental opt-in remeshing transfers under `[mesh]` use old and new cell
-  intersections. `conservative_plstrain_remap`, `conservative_radiogenic_remap`
-  and `conservative_temperature_remap` keep the domain integrals of accumulated
-  plastic strain, radiogenic power and sensible heat. Volume that a remesh adds
-  starts with zero plastic strain and the prescribed or interpolated heating and
-  temperature. With thermal expansion, the sensible heat uses the cell density at
-  the corrected temperature.
+  intersections. `conservative_plstrain_remap` and `conservative_radiogenic_remap`
+  preserve accumulated plastic strain and radiogenic power over the retained
+  volume. `conservative_temperature_remap` corrects sensible heat within each
+  connected patch of changed cells and reports residuals left by local bounds.
+  Nodes supported entirely by unchanged cells keep their interpolated
+  temperature. Added volume starts with zero plastic strain and uses prescribed
+  or interpolated heating and temperature.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

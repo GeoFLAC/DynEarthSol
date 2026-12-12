@@ -2,6 +2,7 @@
 """Check bounded sensible heat at a single dry MMG remesh in 2D or 3D."""
 import argparse
 from itertools import combinations
+from itertools import combinations
 import json
 from pathlib import Path
 import sys
@@ -44,6 +45,68 @@ def heat_below_floor(x, cells, density, temperature, floor):
 ALPHA = (4e-4, 2e-4)  # 1/K, for the cases with thermal expansion
 
 
+def changed_cells(old, new):
+    """Identify replaced simplices by their vertex positions in either order."""
+    def keys(state):
+        x, cells = state[:2]
+        return [tuple(sorted(map(tuple, cell))) for cell in x[cells]]
+
+    old_keys, new_keys = keys(old), keys(new)
+    old_set, new_set = set(old_keys), set(new_keys)
+    return (np.array([k not in new_set for k in old_keys]),
+            np.array([k not in old_set for k in new_keys]))
+
+
+def check_unchanged_support(old, base, corrected):
+    _, changed = changed_cells(old, base)
+    untouched = np.ones(len(base[0]), dtype=bool)
+    untouched[base[1][changed]] = False
+    np.testing.assert_array_equal(corrected[3][untouched], base[3][untouched])
+    return untouched
+
+
+def cell_heat(state):
+    x, cells, density, temperature = state
+    return (1000.*density*simplex_volumes(x, cells)) * (temperature[cells] - 273.).mean(axis=1)
+
+
+def simplex_quality(x, cells):
+    points = x[cells]
+    volume = simplex_volumes(x, cells)
+    if x.shape[1] == 2:
+        edge2 = sum(np.sum((points[:, a] - points[:, b])**2, axis=1)
+                    for a, b in combinations(range(3), 2))
+        return 4.*np.sqrt(3.)*volume/edge2
+    area = sum(.5*np.linalg.norm(np.cross(points[:, b] - points[:, a],
+                                         points[:, c] - points[:, a]), axis=1)
+               for a, b, c in combinations(range(4), 3))
+    return np.cbrt(216.*np.sqrt(3.)*volume**2/area**3)
+
+
+def squeeze_vertex(x, cells, flags, center, threshold):
+    # Tip one interior element below the quality gate without approaching inversion.
+    for node in np.argsort(np.linalg.norm(x - center, axis=1))[:20]:
+        if flags[node] or np.linalg.norm(x[node] - center) > .4:
+            continue
+        incident = cells[np.any(cells == node, axis=1)]
+        neighbors = np.setdiff1d(incident, [node])
+        neighbors = neighbors[np.argsort(np.linalg.norm(x[neighbors] - x[node], axis=1))]
+        before = np.linalg.det(x[incident][:, 1:] - x[incident][:, :1])
+        original = x[node].copy()
+        for neighbor in neighbors:
+            if flags[neighbor]:
+                continue
+            for fraction in (.65, .72, .80, .86, .92, .96):
+                x[node] = original + fraction * (x[neighbor] - original)
+                after = np.linalg.det(x[incident][:, 1:] - x[incident][:, :1])
+                if (after / before).min() > .025:
+                    quality = simplex_quality(x, incident).min()
+                    if .04 < quality < .85 * threshold:
+                        return
+            x[node] = original
+    raise AssertionError(f'Could not create a local defect near {center} with threshold {threshold}.')
+
+
 def check_case(reference, candidate, folder, dim, case):
     # An 'expanding-' case repeats its base case with temperature-dependent density.
     expanding = case.startswith('expanding-')
@@ -53,6 +116,12 @@ def check_case(reference, candidate, folder, dim, case):
     cfg['mesh'].update(zlength='1', resolution='.33', smallest_size='.25', largest_size='1', min_quality='.99')
     if case == 'localized':
         cfg['mesh']['resolution'] = '.2'
+    if case == 'local-repair':
+        cfg['sim']['max_steps'] = '0'
+        cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
+                           resolution='.23' if dim == 2 else '.28', smallest_size='.12',
+                           min_quality='.1', mmg_remesh_defensive_quality_ratio='1.1')
+        cfg['control']['has_moving_mesh'] = 'false'
     cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
                           has_hydraulic_diffusion='false', has_thermal_diffusion='true')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
@@ -102,6 +171,20 @@ def check_case(reference, candidate, folder, dim, case):
         distance_squared = np.sum((x-center)**2, axis=1)
         temperature = 273. + 100.*np.maximum(1.-distance_squared/.29**2, 0.)**2
     seed_fields = {'temperature': temperature, 'radiogenic source': 0.}
+    if case == 'local-repair':
+        x = x.copy()
+        cells = seed.read_field(0, 'connectivity')
+        flags = seed.read_field(0, 'bcflag').ravel()
+        threshold = min(.36, .86 * simplex_quality(x, cells).min())
+        for horizontal in (1.2, 6.8):
+            center = np.full(dim, .7)
+            center[0], center[-1] = horizontal, -.7
+            squeeze_vertex(x, cells, flags, center, threshold)
+        seed_fields.update(coordinate=x, coord0=x, volume_old=simplex_volumes(x, cells),
+                           temperature=273. + np.sin(np.pi*x[:, -1]/1.4)**2 * (50. + 20.*np.sin(4.*x[:, 0])))
+        cfg['mesh']['min_quality'] = repr(threshold)
+        cfg['control']['has_moving_mesh'] = 'true'
+        cfg['sim']['max_steps'] = '1'
     checkpoint_fields = {'bottom_temperature': 323.}
     if side_shift:
         velocity = np.zeros_like(x)
@@ -138,11 +221,41 @@ def check_case(reference, candidate, folder, dim, case):
     for expected, got in zip(base[:2 if expanding else 3], states['candidate'][1][:3]):
         np.testing.assert_array_equal(got, expected)
 
-    def heat(state):
-        points, cells, density, t = state
-        return (1000.*density*simplex_volumes(points, cells)) @ (t[cells] - 273.).mean(axis=1)
+    corrected = states['candidate'][1]
+    untouched = check_unchanged_support(old, base, corrected)
+    x, cells, rho, mapped = corrected
+    if case == 'local-repair':
+        quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
+        assert quiet.any() and untouched[quiet].all(), 'The quiet band must separate the repairs'
+        assert untouched.sum() > len(x)//2, (int(untouched.sum()), len(x))
+        old_changed, new_changed = changed_cells(old, corrected)
+        changed_nodes = np.zeros(len(x), dtype=bool)
+        changed_nodes[cells[new_changed]] = True
+        influenced = np.any(changed_nodes[cells], axis=1)
+        # Include the surviving cells incident to corrected nodes when checking each side.
+        vertices = x[cells[influenced], 0]
+        assert np.all((vertices.max(axis=1) < 4.) | (vertices.min(axis=1) > 4.))
+        assert np.any(influenced & ~new_changed), 'The fixture must exercise a surviving neighbor.'
+        old_x, old_cells = old[:2]
+        old_left = old_x[old_cells, 0].mean(axis=1) < 4.
+        new_left = x[cells, 0].mean(axis=1) < 4.
+        old_heat, base_heat, corrected_heat = map(cell_heat, (old, base, corrected))
+        before = np.array([old_heat[old_left].sum(), old_heat[~old_left].sum()])
+        default = np.array([base_heat[new_left].sum(), base_heat[~new_left].sum()])
+        after = np.array([corrected_heat[new_left].sum(), corrected_heat[~new_left].sum()])
+        assert new_left[new_changed].any() and (~new_left)[new_changed].any()
+        assert old_left[old_changed].any() and (~old_left)[old_changed].any()
+        assert np.all(np.abs(default / before - 1.) > 1e-7), default / before - 1.
+        np.testing.assert_allclose(after, before, rtol=1e-9)
+        np.testing.assert_allclose(corrected_heat.sum(), old_heat.sum(), rtol=1e-9)
+        return dict(untouched_nodes=int(untouched.sum()), nodes=len(x),
+                    patch_relative_errors=(after / before - 1.).tolist(),
+                    total_relative_error=float(corrected_heat.sum()/old_heat.sum() - 1.),
+                    max_temperature_correction_k=float(np.max(np.abs(mapped - base[3]))))
 
-    x, cells, rho, mapped = states['candidate'][1]
+    def heat(state):
+        return cell_heat(state).sum()
+
     np.testing.assert_allclose([simplex_volumes(*old[:2]).sum(), simplex_volumes(x, cells).sum()],
                                [1., 1. + shift], rtol=0, atol=1e-10)
     expected = heat(old)
@@ -280,7 +393,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     cases = ('uniform', 'affine', 'layers', 'expansion', 'contraction',
-             'localized', 'side-heat', 'bottom-material',
+             'localized', 'local-repair', 'side-heat', 'bottom-material',
              'expanding-layers', 'expanding-expansion', 'expanding-bottom-material')
     results = {case: check_case(args.reference, args.candidate, args.output/case, args.ndims, case)
                for case in cases}
