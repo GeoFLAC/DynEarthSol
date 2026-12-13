@@ -27,19 +27,19 @@ inline double pore_weighted(double phi, double alpha, double fluid, double solid
 
 // Effective saturation Se of an element's materials at pressure p; sat, if
 // given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
-// its marker count times its reference porosity, its share of the pores, so
+// its composition weight times its reference porosity, its share of the pores, so
 // that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
 // so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
 // present law is saturated.
 #pragma acc routine seq
-inline double element_effective_saturation(const MatProps &mat, const int_vec &markers, double p,
+inline double element_effective_saturation(const MatProps &mat, int e, double p,
                                             double *sat = nullptr, double *dsat = nullptr)
 {
     double se = 0, s = 0, ds = 0, pores = 0;
     for (int m = 0; m < mat.nmat; ++m) {
-        if (markers[m] == 0 || !mat.porous_material(m)) continue;
+        const double w = mat.pore_weight(e,m);
+        if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
-        const double w = markers[m] * mat.pore_share(m);
         double derivative;
         const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
         se += w * se_m;
@@ -69,8 +69,7 @@ inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
 #pragma acc routine seq
 inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, double t0,
                               double phi, double reference_p, double reference_t,
-                              double volume_strain = 0, double recovery = 0,
-                              const int_vec *markers = nullptr)
+                              double volume_strain = 0, double recovery = 0)
 {
     const double alpha = mat.alpha_biot(e);
     const double beta_s = mat.beta_mineral(e), beta_f = mat.beta_fluid(e);
@@ -81,9 +80,9 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
     const double density = fluid_density(mat,e,p,t,t0);
     FluidState state = {next,density,next,density*pore_weighted(next,alpha,beta_f,beta_s),
                                        -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
-    if (markers && mat.has_partial_saturation) {
+    if (mat.has_partial_saturation) {
         double sat, derivative;
-        element_effective_saturation(mat,*markers,p,&sat,&derivative);
+        element_effective_saturation(mat,e,p,&sat,&derivative);
         state.water_fraction *= sat;
         state.pressure_slope = sat*state.pressure_slope + density*next*derivative;
         state.temperature_slope *= sat;
@@ -281,7 +280,7 @@ inline void fluid_means(const Variables &var, int e, double &p, double &t)
 inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
 {
     return fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
-                       var.fluid_reference_temperature,var.mat->phi(e),p,t,0,0,&(*var.elemmarkers)[e]);
+                       var.fluid_reference_temperature,var.mat->phi(e),p,t);
 }
 
 // Minimum nodal tangent bounds the local undrained modulus. Density cancels
@@ -413,29 +412,6 @@ inline double element_relative_permeability(const MatProps &mat, int e, const La
     if (sat) *sat = s / pores;
     if (mat.nmat == 1) return kr;
     return resistance > 0 ? saturated_resistance / resistance : 0;
-}
-
-// Effective saturation Se of an element's materials at pressure p; sat, if
-// given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
-// its composition weight times its reference porosity, its share of the pores, so
-// that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
-// so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
-// present law is saturated.
-#pragma acc routine seq
-inline double element_effective_saturation(const MatProps &mat, int e, double p, double *sat = nullptr)
-{
-    double se = 0, s = 0, pores = 0;
-    for (int m = 0; m < mat.nmat; ++m) {
-        const double w = mat.pore_weight(e, m);
-        if (w == 0) continue;
-        const SaturationLaw &r = mat.saturation_law(m);
-        const double se_m = effective_saturation(r, p);
-        se += w * se_m;
-        s += w * saturation_of_effective(r, se_m);
-        pores += w;
-    }
-    if (sat) *sat = pores > 0 ? s / pores : 1;
-    return pores > 0 ? se / pores : 1;
 }
 
 // Lowest saturation an element's materials reach, with the weights of
