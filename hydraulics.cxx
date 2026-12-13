@@ -1438,6 +1438,62 @@ double current_fluid_content(const Param &param, const Variables &var, int n, do
     return patch_fluid_content(var,CurrentReference{param,var},n,pressure,temperature,0,mp,&mt);
 }
 
+#pragma acc routine seq
+template <class Reference>
+double invert_patch_fluid_mass(const Variables &var, const Reference &reference, int n, double fraction,
+                               double value, double guess, double t, double reference_pressure,
+                               double reference_mass, double lag)
+{
+    const int *patch = var.support.patch(n);
+    const int first = patch[0];
+    const double beta = var.mat->beta_fluid(first);
+    // Keep exp itself normal as well as the resulting density. Some math
+    // runtimes flush a subnormal exponential before multiplication by rho0.
+    const double exponent_floor = std::log(std::numeric_limits<double>::min())+std::log(16.0)-
+        std::min(0.0,std::log(var.mat->rho_fluid_reference(first)));
+    double lower = (exponent_floor+
+        var.mat->alpha_fluid(first)*(t-var.fluid_reference_temperature))/beta;
+    const double roundoff = 64*std::numeric_limits<double>::epsilon();
+    for (int k = 0; k < var.support.size(n); ++k) {
+        const int e = patch[k];
+        const auto r = reference[e];
+        const double alpha = var.mat->alpha_biot(e), beta_s = var.mat->beta_mineral(e);
+        const double gap = alpha-r[fluid_phi];
+        // With incompressible grains, pressure cannot change pore volume.
+        if (gap > 0 && beta_s > 0) {
+            const double pore_limit = std::log(gap/alpha) - fraction*r[fluid_pore_motion] +
+                fraction*r[fluid_recovery] + var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
+            lower = std::max(lower, r[fluid_pressure]+(pore_limit+roundoff)/beta_s);
+        }
+    }
+    lower += roundoff*std::max(1.0,std::fabs(lower));
+    auto residual = [&](double p, double &slope) {
+        const double m = patch_fluid_content(var,reference,n,p,t,fraction,slope,nullptr);
+        slope += lag;
+        return m+lag*(p-reference_pressure)-value;
+    };
+    double slope, f = residual(lower,slope);
+    const double tolerance = roundoff*std::max(std::fabs(value),reference_mass);
+    if (!std::isfinite(f) || f > tolerance) return std::numeric_limits<double>::quiet_NaN();
+    double upper = std::max(reference_pressure,lower+std::max(1e4,1e-3/beta));
+    for (int i = 0; i < 100; ++i) {
+        f = residual(upper,slope);
+        if (!std::isfinite(f) || f >= 0) break;
+        upper = lower+2*(upper-lower);
+        if (i == 99) return std::numeric_limits<double>::quiet_NaN();
+    }
+    double p = std::max(lower,std::min(upper,guess));
+    for (int i = 0; i < 100; ++i) {
+        f = residual(p,slope);
+        if (std::isfinite(f) && std::fabs(f) <= tolerance) return p;
+        if (!std::isfinite(f) || f > 0) upper = p;
+        else lower = p;
+        const double next = p-f/slope;
+        p = std::isfinite(next) && next > lower && next < upper ? next : lower+.5*(upper-lower);
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
 double_vec lumped_volume(const Variables &var)
 {
     double_vec volume(var.nnode,0);
@@ -1563,54 +1619,7 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
 double HydraulicStep::invert(const Param &param, const Variables &var, int n, double fraction,
                              double value, double guess, double t) const
 {
-    const int *patch = var.support.patch(n);
-    const int first = patch[0];
-    const double beta = var.mat->beta_fluid(first);
-    // Keep exp itself normal as well as the resulting density. Some math
-    // runtimes flush a subnormal exponential before multiplication by rho0.
-    const double exponent_floor = std::log(std::numeric_limits<double>::min())+std::log(16.0)-
-        std::min(0.0,std::log(var.mat->rho_fluid_reference(first)));
-    double lower = (exponent_floor+
-        var.mat->alpha_fluid(first)*(t-var.fluid_reference_temperature))/beta;
-    const double roundoff = 64*std::numeric_limits<double>::epsilon();
-    for (int k = 0; k < var.support.size(n); ++k) {
-        const int e = patch[k];
-        const auto r = reference[e];
-        const double alpha = var.mat->alpha_biot(e), beta_s = var.mat->beta_mineral(e);
-        const double gap = alpha-r[fluid_phi];
-        // With incompressible grains, pressure cannot change pore volume.
-        if (gap > 0 && beta_s > 0) {
-            const double pore_limit = std::log(gap/alpha) - fraction*r[fluid_pore_motion] +
-                fraction*r[fluid_recovery] + var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
-            lower = std::max(lower, r[fluid_pressure]+(pore_limit+roundoff)/beta_s);
-        }
-    }
-    lower += roundoff*std::max(1.0,std::fabs(lower));
-    auto residual = [&](double p, double &slope) {
-        const double m = content(param,var,n,p,t,fraction,slope);
-        slope += lag[n];
-        return m+lag[n]*(p-pressure[n])-value;
-    };
-    double slope, f = residual(lower,slope);
-    const double tolerance = roundoff*std::max(std::fabs(value),initial_mass[n]);
-    if (!std::isfinite(f) || f > tolerance) return std::numeric_limits<double>::quiet_NaN();
-    double upper = std::max(pressure[n],lower+std::max(1e4,1e-3/beta));
-    for (int i = 0; i < 100; ++i) {
-        f = residual(upper,slope);
-        if (!std::isfinite(f) || f >= 0) break;
-        upper = lower+2*(upper-lower);
-        if (i == 99) return std::numeric_limits<double>::quiet_NaN();
-    }
-    double p = std::max(lower,std::min(upper,guess));
-    for (int i = 0; i < 100; ++i) {
-        f = residual(p,slope);
-        if (std::isfinite(f) && std::fabs(f) <= tolerance) return p;
-        if (!std::isfinite(f) || f > 0) upper = p;
-        else lower = p;
-        const double next = p-f/slope;
-        p = std::isfinite(next) && next > lower && next < upper ? next : lower+.5*(upper-lower);
-    }
-    return std::numeric_limits<double>::quiet_NaN();
+    return invert_patch_fluid_mass(var,reference,n,fraction,value,guess,t,pressure[n],initial_mass[n],lag[n]);
 }
 
 #pragma acc routine seq
@@ -2753,123 +2762,39 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     const double mass_tolerance = roundoff*mass_scale;
     const double heat_tolerance = roundoff*heat_scale;
 
-    // A nodal inventory contains the storage of every incident cell. Join
-    // active nodes that share any of that support, including retained cells.
-    uchar_vec active(var.nnode,0);
-    for (int e = 0; e < var.nelem; ++e)
-        if (rebuilt_inventory_cell[e])
-            for (int j = 0; j < NODES_PER_ELEM; ++j)
-                active[(*var.connectivity)[e][j]] = 1;
+    // Each projected inventory already contains the contributions from the
+    // full nodal support. Closing it independently prevents a common patch
+    // offset from transferring heat or water between distant rebuilt cells.
+    const CurrentReference reference{param,var};
+    double_vec temperature_shift(var.nnode,0.);
+    double max_pressure_shift = 0., max_temperature_shift = 0.;
+    int recovered_nodes = 0;
     for (int n = 0; n < var.nnode; ++n) {
-        if (active[n]) continue;
+        const double initial_temperature = (*var.temperature)[n];
+        double temperature = initial_temperature;
+        if (free_t[n]) {
+            // A prescribed pressure reservoir carries cf*T*dM. After removing
+            // that contribution the projected mass sets the heat capacity.
+            const double capacity = target[n][3]+cf*target[n][0];
+            const double energy = capacity*temperature;
+            if (std::fabs(energy-target[n][4]) > roundoff*std::max(energy,target[n][4]))
+                temperature = target[n][4]/capacity;
+        }
         double mp, mt;
-        const double t = (*var.temperature)[n];
-        const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
-        const double energy = (target[n][3]+cf*(free_p[n] ? mass : target[n][0]))*t;
-        // Constitutive changes can alter the inventory of a coincident cell.
-        const auto different = [roundoff](double a, double b) {
-            return std::fabs(a-b) > roundoff*std::max(a,b);
-        };
-        active[n] = (free_p[n] && different(mass,target[n][0])) ||
-                    (free_t[n] && different(energy,target[n][4]));
-    }
-
-    uchar_vec visited_cell(var.nelem,0);
-    double_vec temperature_shift(var.nnode,0);
-    double max_pressure_shift = 0, max_temperature_shift = 0;
-    int patches = 0;
-    int_vec patch;
-    for (int seed = 0; seed < var.nnode; ++seed) {
-        if (!active[seed]) continue;
-        patch.assign(1,seed);
-        active[seed] = 0;
-        ++patches;
-        bool pressures = false, temperatures = false;
-        CompensatedSum patch_mass, patch_heat;
-        for (std::size_t i = 0; i < patch.size(); ++i) {
-            const int n = patch[i];
-            pressures = pressures || free_p[n];
-            temperatures = temperatures || free_t[n];
-            patch_mass.add(target[n][0]);
-            patch_heat.add(target[n][4]);
-            const int *support = var.support.patch(n);
-            for (int k = 0; k < var.support.size(n); ++k) {
-                const int e = support[k];
-                if (visited_cell[e]) continue;
-                visited_cell[e] = 1;
-                for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                    const int neighbor = (*var.connectivity)[e][j];
-                    if (!active[neighbor]) continue;
-                    active[neighbor] = 0;
-                    patch.push_back(neighbor);
-                }
-            }
-        }
-        const double patch_mass_tolerance = roundoff*patch_mass.sum;
-        const double patch_heat_tolerance = roundoff*patch_heat.sum;
-        auto evaluate = [&](double dp, double dt, double residual[2], double jacobian[2][2]) {
-            CompensatedSum mass_residual, heat_residual;
-            for (int i = 0; i < 2; ++i)
-                for (int j = 0; j < 2; ++j) jacobian[i][j] = 0;
-            for (int n : patch) {
-                const double p = recovered_pressure[n]+free_p[n]*dp, t = (*var.temperature)[n]+free_t[n]*dt;
-                double mp, mt;
-                const double mass = current_fluid_content(param,var,n,p,t,mp,mt);
-                if (!(mass >= 0 && std::isfinite(mass) && t > 0 && std::isfinite(t))) return false;
-                if (free_p[n]) {
-                    mass_residual.add(mass-target[n][0]);
-                    jacobian[0][0] += mp;
-                    if (free_t[n]) jacobian[0][1] += mt;
-                }
-                if (free_t[n]) {
-                    // A pressure reservoir carries cf*T*dM. Using its target mass
-                    // here incorporates that natural boundary enthalpy exactly.
-                    const double capacity = target[n][3]+cf*(free_p[n] ? mass : target[n][0]);
-                    heat_residual.add(capacity*t-target[n][4]);
-                    jacobian[1][1] += capacity;
-                    if (free_p[n]) {
-                        jacobian[1][0] += cf*t*mp;
-                        jacobian[1][1] += cf*t*mt;
-                    }
-                }
-            }
-            if (!pressures) jacobian[0][0] = 1;
-            if (!temperatures) jacobian[1][1] = 1;
-            residual[0] = mass_residual.sum;
-            residual[1] = heat_residual.sum;
-            return std::isfinite(residual[0]) && std::isfinite(residual[1]);
-        };
-        auto norm = [&](const double r[2]) {
-            const double water = r[0] == 0 ? 0 : std::fabs(r[0])/patch_mass_tolerance;
-            return std::max(water,std::fabs(r[1])/patch_heat_tolerance);
-        };
-        double dp = 0, dt = 0;
-        bool converged = false;
-        for (int iteration = 0; iteration < 100; ++iteration) {
-            double residual[2], jacobian[2][2];
-            if (!evaluate(dp,dt,residual,jacobian)) break;
-            if (norm(residual) <= 1) { converged = true; break; }
-            const double determinant = jacobian[0][0]*jacobian[1][1]-jacobian[0][1]*jacobian[1][0];
-            if (!(determinant > 0 && std::isfinite(determinant))) break;
-            double pstep = (jacobian[0][1]*residual[1]-jacobian[1][1]*residual[0])/determinant;
-            double tstep = (jacobian[1][0]*residual[0]-jacobian[0][0]*residual[1])/determinant;
-            bool accepted = false;
-            for (int attempt = 0; attempt < 50; ++attempt) {
-                double next[2], tangent[2][2];
-                if (evaluate(dp+pstep,dt+tstep,next,tangent) && norm(next) < norm(residual)) {
-                    dp += pstep; dt += tstep; accepted = true; break;
-                }
-                pstep *= .5; tstep *= .5;
-            }
-            if (!accepted) break;
-        }
-        if (!converged) die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
-        for (int n : patch) {
-            if (free_p[n] && dp != 0) recovered_pressure[n] += dp;
-            if (free_t[n]) temperature_shift[n] = dt;
-        }
+        const double pressure = recovered_pressure[n];
+        const double mass = current_fluid_content(param,var,n,pressure,temperature,mp,mt);
+        const bool valid_mass = std::isfinite(mass);
+        if (free_p[n] && (!valid_mass || std::fabs(mass-target[n][0]) > roundoff*std::max(mass,target[n][0])))
+            recovered_pressure[n] = invert_patch_fluid_mass(var,reference,n,0.,target[n][0],pressure,
+                                                            temperature,pressure,valid_mass ? mass : target[n][0],0.);
+        if (!(temperature > 0.) || !std::isfinite(temperature) || (!free_p[n] && !valid_mass) ||
+            !std::isfinite(recovered_pressure[n]))
+            die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
+        temperature_shift[n] = temperature-initial_temperature;
+        const double dp = recovered_pressure[n]-pressure;
+        recovered_nodes += dp != 0. || temperature_shift[n] != 0.;
         max_pressure_shift = std::max(max_pressure_shift,std::fabs(dp));
-        max_temperature_shift = std::max(max_temperature_shift,std::fabs(dt));
+        max_temperature_shift = std::max(max_temperature_shift,std::fabs(temperature_shift[n]));
     }
     CompensatedSum boundary, carried, reaction, numerical_reset;
     CompensatedSum remaining_mass, remaining_heat;
@@ -2915,8 +2840,8 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
                 physical_total[0]-physical_mapped[0].sum,imported[0].sum,boundary.sum,numerical_reset.sum);
     std::printf("    Sensible heat remap: removed/added/carried/reaction [J] = %.17g %.17g %.17g %.17g;\n",
                 physical_total[4]-physical_mapped[4].sum,imported[4].sum,carried.sum,reaction.sum);
-    std::printf("    Finite-density remap patches: %d; maximum |dp| [Pa] / |dT| [K] = %.17g %.17g\n",
-                patches,max_pressure_shift,max_temperature_shift);
+    std::printf("    Finite-density remap nodes: %d; maximum |dp| [Pa] / |dT| [K] = %.17g %.17g\n",
+                recovered_nodes,max_pressure_shift,max_temperature_shift);
     std::printf("    Solid remap: removed/added mass [kg] = %.17g %.17g; capacity [J/K] = %.17g %.17g\n",
                 physical_total[2]-physical_mapped[2].sum,imported[2].sum,
                 physical_total[3]-physical_mapped[3].sum,imported[3].sum);

@@ -45,8 +45,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   Newly added volume starts with zero plastic strain and uses its prescribed
   or interpolated heating.
 - Pressure remapping corrects water content and the fixed-stress buffer on
-  separate patches of rebuilt cells and their affected neighbors. Prescribed
-  pressure stays fixed, and each patch reports any unresolved budget error.
+  separate patches in the legacy model. The finite-density model recovers water
+  mass and sensible heat at each node. Prescribed face values remain fixed,
+  with their exchange accounted for in the boundary budget ([#190]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -592,9 +593,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- Finite-density remeshing restores water mass and sensible heat on local
-  repair patches. Prescribed face pressure is reapplied at the remesh time,
-  and the resulting water and heat exchange is accounted for at the boundary.
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
