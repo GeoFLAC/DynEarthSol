@@ -580,6 +580,10 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
         exact=0 if kind.startswith('domain') else c.continuation(exe,folder,cfg,rows)
         reports.append(dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact))
         print('PASS',kind,worst,exact,flush=True)
+    if not partly_saturated:
+        reports.append(c.local_pressure_remap(exe, out/'two-repairs', int(model.ndims), None, 0,
+                                              thermal=True, finite_density=True))
+        print('PASS finite-density local water and heat recovery',flush=True)
     return write_summary(out,dict(passed=True,cases=reports))
 
 
