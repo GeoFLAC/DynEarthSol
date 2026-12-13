@@ -5315,11 +5315,6 @@ std::vector<char> repeated_cells(const array_t &old_coord, const conn_t &old_con
     PointCloud cloud(centers);
     NANOKDTree tree(NDIMS, cloud);
     std::vector<char> repeated(nold, 0);
-    const auto distance2 = [](const auto &a, const auto &b) {
-        double sum = 0;
-        for (int d = 0; d < NDIMS; ++d) sum += (a[d] - b[d]) * (a[d] - b[d]);
-        return sum;
-    };
     for (std::size_t e = 0; e < new_connectivity.size(); ++e) {
         const auto cell = new_coord.view_const(new_connectivity[e]);
         double center[NDIMS] = {};
@@ -5329,17 +5324,7 @@ std::vector<char> repeated_cells(const array_t &old_coord, const conn_t &old_con
         double center_distance2;
         tree.knnSearch(center, 1, &nearest, &center_distance2);
         const auto donor = old_coord.view_const(old_connectivity[nearest]);
-        double edge2 = 0;
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            for (int j = 0; j < i; ++j) edge2 = std::max(edge2, distance2(donor[i], donor[j]));
-        bool same = true;
-        for (int i = 0; i < NODES_PER_ELEM && same; ++i) {
-            bool found = false;
-            for (int j = 0; j < NODES_PER_ELEM && !found; ++j)
-                found = distance2(cell[i], donor[j]) <= 1e-18 * edge2;
-            same = found;
-        }
-        if (same) repeated[nearest] = 1;
+        if (match_simplex_vertices(donor,cell)) repeated[nearest] = 1;
     }
     return repeated;
 }
@@ -5441,16 +5426,15 @@ FractionInterfaces fraction_interfaces(const array_t &coord, const conn_t &conne
     return interfaces;
 }
 
-// Add the solid and pore volumes carried by the overlaps and the inlets.
-// The old cell that a new cell of the given volume repeats: that cell covers the new one and the
-// new one covers it, but for rounding at shared faces; or -1.
-int repeated_donor(const std::vector<CellOverlap> &overlaps, double volume,
+// A repeated cell has the same vertices as its largest overlap donor.
+int repeated_donor(const std::vector<CellOverlap> &overlaps, ConstArrayIndirectAccessor cell,
                    const array_t &old_coord, const conn_t &old_connectivity)
 {
-    const int whole = covering_donor(overlaps, volume);
-    if (whole < 0) return -1;
-    const double donor_volume = compute_volume(old_coord.view_const(old_connectivity[whole]));
-    return std::fabs(donor_volume - volume) <= 1e-12 * volume ? whole : -1;
+    const auto largest = std::max_element(overlaps.begin(),overlaps.end(),
+        [](const auto &a, const auto &b) { return a.intersection.volume < b.intersection.volume; });
+    if (largest == overlaps.end()) return -1;
+    const int old = largest->donor;
+    return match_simplex_vertices(old_coord.view_const(old_connectivity[old]),cell) ? old : -1;
 }
 
 std::optional<double> transfer_material_fractions(
@@ -5463,14 +5447,14 @@ std::optional<double> transfer_material_fractions(
     const int nmat = fractions.size();
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     // A cell that repeats an old cell takes that cell's fractions and porosity.
-    const int whole = repeated_donor(overlaps, (*var.volume)[e], *interfaces.coord, *interfaces.connectivity);
+    const auto target = var.coord->view_const((*var.connectivity)[e]);
+    const int whole = repeated_donor(overlaps, target, *interfaces.coord, *interfaces.connectivity);
     if (whole >= 0) {
         fractions = donors[whole];
         if (!hydraulic) return std::nullopt;
         return old_porosity.empty() ? param.ic.porosity.front() : old_porosity[whole];
     }
     double pore_volume = 0.;
-    const auto target = var.coord->view_const((*var.connectivity)[e]);
     HalfSpace half_spaces[MAX_OVERLAP_HALF_SPACES];
     for (std::size_t o = 0; o < overlaps.size(); ++o) {
         const auto &[old, intersection] = overlaps[o];

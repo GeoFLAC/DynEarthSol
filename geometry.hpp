@@ -59,6 +59,9 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
 
 // The donor that covers a new cell of the given volume but for rounding at shared faces, as an
 // old cell covers the same cell after a remesh, or -1.
+// Match the same simplex regardless of local vertex numbering.
+bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
+                            int *current_to_old = nullptr);
 int covering_donor(const std::vector<CellOverlap> &overlaps, double volume);
 
 // Volume-weighted P0 projection with a prescribed value on uncovered volume. A cell that one
