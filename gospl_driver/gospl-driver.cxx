@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <limits>
 #include <sstream>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 // Constructor
 GoSPLDriver::GoSPLDriver() : model_handle(-1), initialized(false), python_initialized(false),
@@ -163,18 +165,23 @@ int GoSPLDriver::run_and_get_erosion(double dt, const double* coords, int num_po
     // Override the OpenMP thread count PETSc/BLAS see inside GoSPL's step, if requested.
     // This is unconditional, not a ceiling: it can set the count higher than DES's own,
     // not just lower. DES's own thread count (whatever it currently is) is restored
-    // right after.
+    // right after. A no-op in a non-OpenMP build (openmp=0): there is only one thread
+    // to override in that case.
+#ifdef _OPENMP
     int des_thread_count = -1;
     if (gospl_thread_count > 0) {
         des_thread_count = omp_get_max_threads();
         omp_set_num_threads(gospl_thread_count);
     }
+#endif
 
     int result = ::run_and_get_erosion(model_handle, dt, coords, num_points, erosion, k, power);
 
+#ifdef _OPENMP
     if (des_thread_count > 0) {
         omp_set_num_threads(des_thread_count);
     }
+#endif
 
     return result;
 }
