@@ -6083,12 +6083,15 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     // share regularize of the identity so that the operator stays definite on the free components
     // (Levenberg-Marquardt).
     double regularize = 1e-3;
-    constexpr int max_iterations = 2000;
     double_vec r(size, 0.), direction(size, 0.), applied(size, 0.);
     int cg = 0;
     auto solve = [&](int p, const double_vec &rhs, double_vec &x, double tolerance) {
         const int_vec &cells = patches.cells[p];
         const int ncells = cells.size();
+        // In exact arithmetic the Krylov space can require as many iterations
+        // as the patch has degrees of freedom. Keep the existing allowance on
+        // small patches and let larger patches use their own dimension.
+        const std::size_t max_iterations = std::max<std::size_t>(2000,dofs[p].size());
         auto apply = [&](const double_vec &u, double_vec &out) {
             #pragma omp parallel for
             for (int c = 0; c < ncells; ++c) {
@@ -6112,7 +6115,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
             direction[i] = diagonal[i] * r[i];
         }
         double product = dot(p, r, direction), error = dot(p, r, r);
-        for (int iterations = 0; error > tolerance * tolerance; ++iterations) {
+        for (std::size_t iterations = 0; error > tolerance * tolerance; ++iterations) {
             if (iterations == max_iterations) return false;
             ++cg;
             apply(direction, applied);
@@ -6136,22 +6139,19 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         return std::isfinite(error);
     };
 
-    // Newton steps on patch p from lambda, whose objective and gradient f evaluate gave, until
-    // |f| <= tolerance; false when no step raises the objective or after max_steps steps.
+    // Distinguish a missed nonlinear force target from a failure of its linear solve.
+    enum class SolveResult { matched, unmet, cg_failed };
     constexpr double relative_tolerance = 1e-10;
     constexpr int max_steps = 50;
     double_vec lambda(size, 0.), f(size, 0.), trial(size, 0.), delta(size, 0.), f_trial(size, 0.);
-    auto newton = [&](int p, double objective, double tolerance, int &moved, int &steps, bool &cg_failed) {
+    auto newton = [&](int p, double objective, double tolerance, int &moved, int &steps) {
         double norm = std::sqrt(dot(p, f, f));
         const double first = norm;
         for (int k = 0; norm > tolerance; ++k, ++steps) {
-            if (k == max_steps) return false;
+            if (k == max_steps) return SolveResult::unmet;
             // Inexact Newton: a loose solve while the yield limits still change the step.
             const double forcing = moved ? std::min(.1, std::sqrt(norm / first)) * norm : .5 * tolerance;
-            if (!solve(p, f, delta, std::max(forcing, .5 * tolerance))) {
-                cg_failed = true;
-                return false;
-            }
+            if (!solve(p, f, delta, std::max(forcing, .5 * tolerance))) return SolveResult::cg_failed;
             const double slope = dot(p, f, delta);
             // A step counts when the dual objective rises enough or, where rounding hides that
             // rise, when the force mismatch falls enough.
@@ -6168,14 +6168,14 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                     accepted = true;
                 }
             }
-            if (!accepted) return false;
+            if (!accepted) return SolveResult::unmet;
             regularize = t == 1. ? std::max(regularize / 10, 1e-6) : std::min(regularize * 10, 1.);
             lambda.swap(trial);
             f.swap(f_trial);
             moved = trial_moved;
             norm = std::sqrt(dot(p, f, f));
         }
-        return true;
+        return SolveResult::matched;
     };
 
     constexpr int max_rings = 3;
@@ -6185,70 +6185,61 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     if (free_nodes == 0 && !has_yield) return;
     int rings = 0, steps_max = 0, moved_first = 0, moved_last = 0;
     double start2 = 0., final2 = 0.;
-    std::vector<char> reached;
-    double_vec start, finish, tolerance;
+    int unresolved = 0, unresolved_cells = 0, cg_fallbacks = 0;
+    double unresolved2 = 0.;
+    std::vector<SolveResult> results;
     for (;; ++rings) {
         const int npatches = patches.nodes.size();
-        reached.assign(npatches, 0);
-        start.assign(npatches, 0.);
-        finish.assign(npatches, 0.);
-        tolerance.assign(npatches, 0.);
+        results.resize(npatches);
         start2 = final2 = 0.;
         steps_max = moved_first = moved_last = 0;
+        unresolved = unresolved_cells = cg_fallbacks = 0;
+        unresolved2 = 0.;
         for (int p = 0; p < npatches; ++p) {
             for (int i : dofs[p]) lambda[i] = 0.;
             regularize = 1e-3;
             int moved = 0, steps = 0;
             const double objective = evaluate(p, lambda, f, moved);
-            start[p] = std::sqrt(dot(p, f, f));
-            tolerance[p] = relative_tolerance * std::max(std::sqrt(dot(p, r0, r0)), start[p]) + 1e-14 * loads[p];
+            const double start = std::sqrt(dot(p, f, f));
+            const double tolerance = relative_tolerance * std::max(std::sqrt(dot(p, r0, r0)), start) + 1e-14 * loads[p];
             moved_first += moved;
-            bool cg_failed = false;
-            reached[p] = newton(p, objective, tolerance[p], moved, steps, cg_failed);
-            finish[p] = std::sqrt(dot(p, f, f));
-            start2 += start[p] * start[p];
-            final2 += finish[p] * finish[p];
+            results[p] = newton(p, objective, tolerance, moved, steps);
+            double finish = std::sqrt(dot(p, f, f));
+            if (results[p] != SolveResult::matched) {
+                // A rejected trial may have overwritten sigma. Restore the last
+                // accepted multiplier, or use the yield-limited overlap state
+                // if it has a smaller mismatch or the linear solve failed.
+                const bool cg_failed = results[p] == SolveResult::cg_failed;
+                if (cg_failed || finish > start) {
+                    for (int i : dofs[p]) lambda[i] = 0.;
+                    finish = start;
+                }
+                evaluate(p, lambda, f, moved);
+                cg_fallbacks += cg_failed;
+                ++unresolved;
+                unresolved_cells += patches.cells[p].size();
+                unresolved2 += finish * finish;
+            }
+            start2 += start * start;
+            final2 += finish * finish;
             steps_max = std::max(steps_max, steps);
             moved_last += moved;
         }
-        if (rings == max_rings || std::all_of(reached.begin(), reached.end(), [](char c) { return c != 0; }))
-            break;
+        if (rings == max_rings) break;
+        bool grew = false;
+        // A failed linear solve says nothing about the feasibility of the
+        // force target. Do not change the patch support on that account.
         for (int p = 0; p < npatches; ++p)
-            if (!reached[p])
+            if (results[p] == SolveResult::unmet)
                 for (int n : patches.nodes[p])
-                    for (int k = 0; k < var.support.size(n); ++k) correct[var.support.patch(n)[k]] = 1;
+                    for (int k = 0; k < var.support.size(n); ++k) {
+                        auto &cell = correct[var.support.patch(n)[k]];
+                        grew = grew || !cell;
+                        cell = 1;
+                    }
+        if (!grew) break;
         for (int e = 0; e < var.nelem; ++e) sigma[e] = mean[e];
         rigid_mismatch2 = setup();
-    }
-
-    // A patch that still misses its force target keeps the smaller mismatch of the multiplier zero
-    // and its last Newton step, and reports the mismatch.
-    int unresolved = 0, unresolved_cells = 0, cg_fallbacks = 0;
-    double unresolved2 = 0.;
-    final2 = 0.;
-    for (int p = 0; p < int(patches.nodes.size()); ++p) {
-        if (reached[p]) {
-            final2 += finish[p] * finish[p];
-            continue;
-        }
-        // Later patches' steps reuse lambda; solve again for the patch's last step.
-        int moved = 0, steps = 0;
-        for (int i : dofs[p]) lambda[i] = 0.;
-        regularize = 1e-3;
-        bool cg_failed = false;
-        newton(p, evaluate(p, lambda, f, moved), tolerance[p], moved, steps, cg_failed);
-        evaluate(p, lambda, f, moved);
-        double norm = std::sqrt(dot(p, f, f));
-        if (cg_failed) ++cg_fallbacks;
-        if (cg_failed || norm > start[p]) {
-            for (int i : dofs[p]) lambda[i] = 0.;
-            evaluate(p, lambda, f, moved);
-            norm = start[p];
-        }
-        final2 += norm * norm;
-        ++unresolved;
-        unresolved_cells += patches.cells[p].size();
-        unresolved2 += norm * norm;
     }
 
     int rebuilt_cells = 0, ring_cells = 0;
@@ -6279,7 +6270,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                   << " patches. Retained the yield-limited overlap stress there.\n";
     if (unresolved)
         std::cout << "      Stress remap: " << unresolved << " patches (" << unresolved_cells
-                  << " cells) did not match their force target within the yield limits; their mismatch RMS "
+                  << " cells) did not match their force target. Their mismatch RMS "
                   << std::sqrt(unresolved2 / rms_nodes) << "\n";
 }
 
