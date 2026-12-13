@@ -572,6 +572,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- The rate-and-state slip law (`mat.state_var_model = 2`) preserves the
+  transient after rapid reloads and holds the state fixed at zero slip rate
+  in explicit and PT runs. Steady-state and aging runs (`0` and `1`) are
+  unaffected ([#198]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
@@ -1201,3 +1205,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+[#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198

@@ -1343,7 +1343,6 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
 {
     const double theta_min = 1e-12;
     const double theta_max = 1e12;
-    const double ratio_min = 1e-10;
 
     switch (state_model) {
     case 0:
@@ -1374,6 +1373,8 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
         break;
     case 2:
         {
+            if (slip_rate == 0.0 || dt == 0.0) return;
+
             double d = 0.0;
             int n = 0;
             for (int m = 0; m < nmat; ++m) {
@@ -1385,27 +1386,25 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
             d = (n > 0) ? (d / n) : 0.0;
             if (d < 1e-12) return;
 
-            double theta = state_variable;
-            if (theta < theta_min) theta = theta_min;
-            if (theta > theta_max) theta = theta_max;
-
-            const double slip_rate_eff = rsf_slip_rate_eff(slip_rate);
-            double ratio = slip_rate_eff * theta / d;
-            if (ratio < ratio_min) ratio = ratio_min;
-
-            const double dtheta = -ratio * std::log(ratio) * dt;
-            if (std::isfinite(dtheta)) {
-                double new_theta = theta + dtheta;
-                if (!std::isfinite(new_theta) || new_theta <= 0.0) {
-                    state_variable = d / slip_rate_eff;
-                } else {
-                    if (new_theta < theta_min) new_theta = theta_min;
-                    if (new_theta > theta_max) new_theta = theta_max;
-                    state_variable = new_theta;
-                }
+            const double theta = std::clamp(state_variable, theta_min, theta_max);
+            const double rate = slip_rate / d;
+            const double ratio = rate * theta;
+            constexpr double min_normal = std::numeric_limits<double>::min();
+            constexpr double max_finite = std::numeric_limits<double>::max();
+            const bool normal_rate = rate >= min_normal && rate <= max_finite;
+            // Keep V fixed during the step. Under the slip law, log(V*theta/Dc)
+            // decays exponentially with rate V/Dc (Ruina, 1983).
+            double log_ratio, scaled_dt;
+            if (normal_rate && ratio >= min_normal && ratio <= max_finite) {
+                log_ratio = std::log(ratio);
+                scaled_dt = rate * dt;
             } else {
-                state_variable = d / slip_rate_eff;
+                const double log_rate = std::log(slip_rate) - std::log(d);
+                log_ratio = log_rate + std::log(theta);
+                scaled_dt = normal_rate ? rate * dt : std::exp(log_rate + std::log(dt));
             }
+            const double log_change = std::expm1(-scaled_dt) * log_ratio;
+            state_variable = std::clamp(theta * std::exp(log_change), theta_min, theta_max);
         }
         break;
     default:
