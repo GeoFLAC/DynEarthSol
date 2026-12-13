@@ -2971,6 +2971,7 @@ static void test_stress_rotation() {
 
     const double dt = 1e-3;
     rotate_stress(m.var, m.stress, strain, dt);
+    #pragma acc wait
 
     double S[NDIMS][NDIMS], expected[NDIMS][NDIMS];
     tensor_of(s0, S);
@@ -3004,6 +3005,7 @@ static void test_stress_rotation() {
     const int nstep = 20000;
     const double step = (M_PI/4) / nstep;
     for (int n=0; n<nstep; ++n) rotate_stress(m.var, m.stress, strain, step);
+    #pragma acc wait
     double got[NDIMS][NDIMS];
     tensor_of(m.stress[0], got);
     if (std::fabs(got[0][NDIMS-1] - 0.5) < 1e-3 && std::fabs(got[0][0] - 0.5) < 1e-3) ++npass;
