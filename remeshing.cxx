@@ -5518,8 +5518,16 @@ std::optional<double> transfer_material_fractions(
     if (!(total > 0.) || !std::isfinite(total) || pore_volume < 0. || solid_volume < 0.)
         die(EXIT_MESH_QUALITY, "Missing or invalid volume in material remapping.");
     if (solid_volume > 0.) {
+        double &largest = *std::max_element(fractions.begin(),fractions.end());
+        // Cancellation from reconstructed regions can seed fractions at roundoff.
+        // Keep the solid volume by returning their unresolved share to the largest region.
+        const double roundoff = 64*std::numeric_limits<double>::epsilon()*solid_volume;
         for (double &f : fractions)
-            f /= solid_volume;
+            if (&f != &largest && f <= roundoff) {
+                largest += f;
+                f = 0;
+            }
+        for (double &f : fractions) f /= solid_volume;
     } else {
         // A pore-only cell has no solid inventory. Keep its constitutive
         // material label available from the replenished markers.

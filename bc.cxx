@@ -2168,9 +2168,13 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
                 const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
                 if (kept + deposited > 0) {
                     double* f = (*var.material_fractions)[e].data();
-                    for (int m=0; m<nmat; ++m)
-                        f[m] *= kept / (kept + deposited);
-                    f[sediment] += deposited / (kept + deposited);
+                    double total = deposited;
+                    for (int m=0; m<nmat; ++m) {
+                        f[m] *= kept;
+                        total += f[m];
+                    }
+                    f[sediment] += deposited;
+                    for (int m=0; m<nmat; ++m) f[m] /= total;
                 }
             }
         }
