@@ -50,6 +50,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   added beneath a restored bottom. A phase change moves each converted marker's
   share of its material's volume in its cell, and surface deposition adds
   `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_temperature_remap` corrects sensible heat
+  near changed cells and reports residuals left by local bounds. Nodes
+  supported entirely by unchanged cells keep their interpolated temperature.
+  Set `mesh.remesh_bottom_temperature` and optionally
+  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. Fixed temperature faces can evaluate
+  their temperature at the current depth ([#188]).
+- Improve robustness of shared 2D overlap clipping near coincident edges.
+  This applies to every overlap-based remap, including hydraulic remapping.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -144,6 +153,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   and the numerical fixed-stress buffer separately. Remeshing and restart carry
   water, solid mass and heat capacity. Hydrostatic initialization uses the
   compressible fluid equation of state.
+  Finite-density remapping owns its heat budget and requires
+  `mesh.conservative_temperature_remap=false`.
 - Richards transport uses the pore saturation law selected by
   `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
   Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
@@ -597,6 +608,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   leaks with Apple's `leaks` tool ([#181]).
 
 ### Fixed
+
+- Keep 2D conservative remapping stable when nearly coincident triangle edges
+  meet at a shared vertex.
 
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
@@ -1227,3 +1241,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+
+[#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
