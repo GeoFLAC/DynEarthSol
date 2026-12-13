@@ -280,9 +280,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   temperature per node, a file has no nodes or elements, a node number is out
   of range, a node is in no element or an element has no area or volume, and
   with exit 20 when a file does not open ([#167]).
-- `control.gospl_thread_count` lets GoSPL's own PETSc/BLAS calls use fewer
-  OpenMP threads than DES itself does during each coupling step; `-1`
-  (default) leaves current behavior unchanged ([#199]).
+- GoSPL's own PETSc/BLAS calls have always just used whatever OpenMP thread
+  count DES itself is running with. `control.gospl_thread_count` can now
+  give GoSPL a different, usually lower, thread count during each coupling
+  step, restoring DES's own count right after; `-1` (default) keeps the old
+  behavior, no change ([#199]).
 
 ### Changed
 

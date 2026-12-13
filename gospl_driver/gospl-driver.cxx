@@ -162,11 +162,12 @@ int GoSPLDriver::run_and_get_erosion(double dt, const double* coords, int num_po
                                      double* erosion, int k, double power) {
     if (!initialized) return -1;
 
-    // Override the OpenMP thread count PETSc/BLAS see inside GoSPL's step, if requested.
-    // This is unconditional, not a ceiling: it can set the count higher than DES's own,
-    // not just lower. DES's own thread count (whatever it currently is) is restored
-    // right after. A no-op in a non-OpenMP build (openmp=0): there is only one thread
-    // to override in that case.
+    // By default (gospl_thread_count == -1), PETSc/BLAS inside GoSPL's step just use
+    // whatever thread count DES itself is already running with; nothing below runs.
+    // Otherwise, override that thread count only for this call. This is unconditional,
+    // not a ceiling: it can set the count higher than DES's own, not just lower. DES's
+    // own thread count (whatever it currently is) is restored right after. A no-op in a
+    // non-OpenMP build (openmp=0): there is only one thread to override in that case.
 #ifdef _OPENMP
     int des_thread_count = -1;
     if (gospl_thread_count > 0) {

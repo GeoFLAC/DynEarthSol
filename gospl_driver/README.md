@@ -278,10 +278,12 @@ The wall-clock time barely moved from the 4-thread case (about 1.035 seconds eit
 
 #### Giving GoSPL its own thread count, separate from DES's (`gospl_thread_count`)
 
-For this example's mesh size, GoSPL's step gets nothing out of more than about 4 threads (see above), so letting it use DES's full thread count just wastes cycles. To give it its own count instead, set this in `[control]`:
+For this example's mesh size, GoSPL's step gets nothing out of more than about 4 threads (see above), so letting it use DES's full thread count just wastes cycles.
+
+By default, `gospl_thread_count` is `-1`, meaning GoSPL's PETSc/BLAS calls just use whatever OpenMP thread count DES itself is already running with, exactly as before this option existed. Nothing changes until you set it to something else. To give GoSPL its own, smaller thread count instead, set this in `[control]`:
 
 ```
-gospl_thread_count = 4   # thread count during GoSPL calls only; -1 (default) = no override
+gospl_thread_count = 4   # thread count during GoSPL calls only; -1 (default) keeps the old behavior above
 ```
 
 `GoSPLDriver::run_and_get_erosion()` calls `omp_set_num_threads(gospl_thread_count)` right before calling into GoSPL, then puts DES's own thread count back (it captures that count with `omp_get_max_threads()` beforehand) as soon as the call returns. So this only touches the GoSPL part of each coupling cycle, not DES's own stepping.
