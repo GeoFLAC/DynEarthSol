@@ -930,6 +930,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         dt_controls_changed = (!param.control.has_PT && bin.has_array("PT output start time")) ||
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
+    int saved_ratio = 1;
+    if (bin.has_array("hydraulic timestep ratio"))
+        bin.read_scalar(saved_ratio, "hydraulic timestep ratio");
+    if (saved_ratio < 1) die(EXIT_IO_RESTART, "Invalid hydraulic timestep ratio in checkpoint.");
+    dt_controls_changed |= saved_ratio != param.control.hydraulic_timestep_ratio;
 
     const bool has_saved_speed = bin.has_array("max_vbc_val");
     if (has_saved_speed) {

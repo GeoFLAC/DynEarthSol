@@ -728,6 +728,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Does the model have hydraulic diffusion? If not, pore pressure is advected, but not diffused. "
          "The third entry (index 2) of 'fluid balance' is net extraction by wells and point sources. "
          "Positive values count fluid removed.\n")
+        ("control.hydraulic_timestep_ratio", opt::value<int>(&p.control.hydraulic_timestep_ratio)->default_value(1),
+         "Multiplier on the hydraulic diffusion limit of the automatic global step, at least 1. "
+         "The default 1 uses the standard automatic limit. Larger values let mechanics advance "
+         "over several hydraulic substeps, each bounded by the pressure solver's diffusion limit. "
+         "Refine the ratio or timestep to check coupling accuracy during rapid transients.")
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
          "Does the model have Pseudo-transient (PT) loop?\n")
@@ -2638,6 +2643,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.dt_fraction < 0 || p.control.dt_fraction > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.dt_fraction must be between 0 and 1.");
         }
+        if (p.control.hydraulic_timestep_ratio < 1 ||
+            (p.control.hydraulic_timestep_ratio > 1 && !p.control.has_hydraulic_diffusion))
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_timestep_ratio must be at least 1 and requires hydraulic diffusion above 1.");
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }

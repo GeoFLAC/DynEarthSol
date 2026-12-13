@@ -49,6 +49,25 @@ analyze saved runs:
 python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechanics/results/baseline --analyze-only
 ```
 
+### Separate mechanics and Darcy time steps
+
+`control.hydraulic_timestep_ratio` multiplies the diffusion bound on the
+automatic global step. The pressure solver still substeps using its lumped
+diffusion bound, and the elastic and undrained wave bounds still apply to
+mechanics. Start with a small ratio and refine it alongside the global step
+when deformation and pressure change on comparable time scales. In Terzaghi's
+instantaneous loading problem, resolve the load and initial transient with
+small common steps before increasing the mechanics step during consolidation.
+
+The regression compares a high-permeability Terzaghi column with a finer
+common step. A wave-limited case with physical inertia and zero damping
+compares the implicit and explicit defaults with a raised ratio.
+
+```sh
+python3 tests/functional/hydromechanics/check_hydraulic_multirate.py ./dynearthsol2d benchmarks/poromechanics/results/multirate-2d 2
+python3 tests/functional/hydromechanics/check_hydraulic_multirate.py ./dynearthsol3d benchmarks/poromechanics/results/multirate-3d 3
+```
+
 Each study saves its configurations, logs, raw fields, metrics and provenance.
 The Cryer, Mandel, Rudnicki and borehole studies report analytical errors
 for their mesh and timestep sequences. Cryer and Rudnicki also have
