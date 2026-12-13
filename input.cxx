@@ -822,6 +822,10 @@ static void declare_parameters(opt::Registry &cfg,
              hydraulic_boundary_help)
             (("bc.hbc_val_" + side).c_str(), opt::value<double>(&p.bc.hbc_val[i])->default_value(0),
              "Face value at ratio 1: pressure in Pa for type 2 or outward Darcy flux in m/s for type 3.")
+            (("bc.hbc_reference_depth_" + side).c_str(), opt::value<double>(&p.bc.hbc_reference_depth[i])->default_value(0),
+             "Optional reference depth in m below z=0 for type 2. The face value gives pressure at this depth; "
+             "the boundary pressure is evaluated at each node using the reference water density and gravity. "
+             "The finite-density model uses the isothermal reservoir EOS at the fluid reference temperature.")
             (("bc.num_hbc_period_" + side).c_str(), opt::value<int>(&p.bc.num_hbc_period[i])->default_value(1),
              "Number of entries in the face's period table.")
             (("bc.hbc_period_" + side + "_time_in_yr").c_str(), opt::list()->default_value("[0]"),
@@ -3081,6 +3085,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                          p.bc.hbc_period_ratio[i], YEAR2SEC);
             if (!std::isfinite(p.bc.hbc_val[i]))
                 die(EXIT_CONFIG_VALUE, "Hydraulic face values must be finite.");
+            if (!vm.defaulted("bc.hbc_reference_depth_" + side)) {
+                if (p.bc.hbc_type[i] != hbc_prescribed_pressure || !std::isfinite(p.bc.hbc_reference_depth[i]))
+                    die(EXIT_CONFIG_VALUE, "A hydraulic reference depth requires boundary type 2 and a finite depth.");
+                p.bc.hbc_hydrostatic |= 1U << i;
+            }
             require_finite({&p.bc.hbc_period_time[i], &p.bc.hbc_period_ratio[i]},
                            "Hydraulic period data must be finite.");
         }

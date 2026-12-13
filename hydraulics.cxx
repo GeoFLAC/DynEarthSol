@@ -96,12 +96,23 @@ inline int pressure_boundary(int n, const Variables &var, PressureFaces faces, c
     return fixed;
 }
 
+struct HydraulicBoundaryValues {
+    double value[nbdrytypes_hydro] = {}, depth[nbdrytypes_hydro] = {};
+    double weight = 0., beta = 0.;
+    uint hydrostatic = 0;
+};
+
 #pragma acc routine seq
-inline bool prescribed_pressure(PressureFaces faces, int side, const double *boundary_value,
-                                double &value)
+inline bool prescribed_pressure(PressureFaces faces, int side, const HydraulicBoundaryValues &boundary,
+                                double z, double &value)
 {
     if (side < 0 || !(faces.prescribed & (1U << side))) return false;
-    value = boundary_value[side];
+    value = boundary.value[side];
+    if (!(boundary.hydrostatic & (1U << side))) return true;
+    const double increment = hydrostatic_pore_pressure(boundary.weight,z,-boundary.depth[side]);
+    if (boundary.beta == 0.) value += increment;
+    else if (increment != 0.)
+        value -= std::log1p(-boundary.beta*increment*std::exp(boundary.beta*value))/boundary.beta;
     return true;
 }
 
@@ -138,19 +149,31 @@ double well_period_mean(const BC &bc, double origin, double start, double stop)
 }
 
 // Evaluate each face once: pressure at the endpoint and flux over the interval.
-void hydraulic_boundary_values(const BC &bc, const Variables &var, double start, double stop,
-                               double *values)
+HydraulicBoundaryValues hydraulic_boundary_values(const Param &param, const Variables &var, double start, double stop)
 {
+    const BC &bc = param.bc;
+    HydraulicBoundaryValues values;
+    values.hydrostatic = bc.hbc_hydrostatic;
+    if (values.hydrostatic) {
+        const int reference = hydraulic_reference_material(param);
+        values.weight = param.mat.fluid_rho0[reference]*param.control.gravity;
+        if (param.control.hydraulic_content_model == 1)
+            values.beta = 1./param.mat.fluid_bulk_modulus[reference];
+    }
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
         const int type = bc.hbc_type[side];
         if (type < hbc_prescribed_pressure) continue;
-        values[side] = bc.hbc_val[side] * period_mean(bc.hbc_period_time[side],
+        values.depth[side] = bc.hbc_reference_depth[side];
+        values.value[side] = bc.hbc_val[side] * period_mean(bc.hbc_period_time[side],
             bc.hbc_period_ratio[side], var.time, type == hbc_prescribed_pressure ? stop : start, stop);
     }
+    return values;
 }
 
 bool same_prescribed_pressure(const BC &bc, int i, int j)
 {
+    const bool depth_i = bc.hbc_hydrostatic & (1U << i), depth_j = bc.hbc_hydrostatic & (1U << j);
+    if (depth_i != depth_j || (depth_i && bc.hbc_reference_depth[i] != bc.hbc_reference_depth[j])) return false;
     const auto &ti = bc.hbc_period_time[i], &tj = bc.hbc_period_time[j];
     const auto &ri = bc.hbc_period_ratio[i], &rj = bc.hbc_period_ratio[j];
     const double pi = bc.hbc_val[i], pj = bc.hbc_val[j];
@@ -685,8 +708,7 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var)
 void initial_hydrostatic_state(const Param &param, const Variables &var,
                                double_vec &ppressure, double_vec &dppressure)
 {
-    double boundary_value[nbdrytypes_hydro] = {};
-    hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
+    const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
@@ -727,7 +749,6 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
             die(EXIT_CONFIG_VALUE, "Linear initial pressure needs a finite nonzero mesh extent in x.");
     }
 
-    const double a = boundary_value[iboundx0], b = boundary_value[iboundx1];
     for (int n = 0; n < var.nnode; ++n) {
         double &p = ppressure[n];
         dppressure[n] = 0;
@@ -736,9 +757,13 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
             continue;
         }
         const int side = pressure_boundary(n, var, faces, porous_tags);
-        if (prescribed_pressure(faces, side, boundary_value, p)) continue;
+        const double z = (*var.coord)[n][NDIMS-1];
+        if (prescribed_pressure(faces, side, boundary_value, z, p)) {
+            if (!std::isfinite(p))
+                die(EXIT_CONFIG_VALUE,"No finite hydrostatic face pressure for the fluid EOS at this depth.");
+            continue;
+        }
         if (option == 0) {
-            const double z = (*var.coord)[n][NDIMS-1];
             const double depth = param.ic.hydrostatic_head - z;
             const double integral = table - profile_integral(zs, area, z);
             if (finite_density) {
@@ -769,6 +794,9 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
             }
             if (side < 0) p += pressure_excess;
         } else if (option == 1) {
+            double a = boundary_value.value[iboundx0], b = boundary_value.value[iboundx1];
+            prescribed_pressure(faces, iboundx0, boundary_value, z, a);
+            prescribed_pressure(faces, iboundx1, boundary_value, z, b);
             p = a + (b-a)*((*var.coord)[n][0] - x0)/length;
         } else {
             p = param.ic.pore_pressure_value;
@@ -1077,12 +1105,11 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         assemble_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,start,stop,
                                *var.fluid_point_source,&point_balance);
     const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
-    double boundary_value[nbdrytypes_hydro] = {};
-    hydraulic_boundary_values(param.bc, var, start, stop, boundary_value);
+    const auto boundary_value = hydraulic_boundary_values(param, var, start, stop);
     #pragma acc wait
     double prescribed_flux = 0;
     auto add_flux = [&](int side, int e, int f, const int *, double area) {
-        const double q = boundary_value[side] * area;
+        const double q = boundary_value.value[side] * area;
         if (e < mpi_ee) prescribed_flux += q * dt;
         for (int k = 0; k < NODES_PER_FACET; ++k)
             tmp_result[e][NODE_OF_FACET[f][k]] += q / NODES_PER_FACET;
@@ -1101,7 +1128,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, has_partial_saturation, mpi_ne, porous_tags, faces) \
         reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value[0:nbdrytypes_hydro]) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value) \
         reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage) \
         firstprivate(has_points, mpi_ne, faces) deviceptr(porous_tags)
     for (int n = 0; n < mpi_ne; n++) {
@@ -1129,7 +1156,8 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         if (side < 0 && mass > 0) {
             increment = tdot[n] * dt / mass;
             pressure -= increment;
-        } else if (prescribed_pressure(faces, side, boundary_value, pressure)) {
+        } else if (prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], pressure)) {
+            invalid |= !std::isfinite(pressure);
             increment = p0 - pressure;
         }
         double change = -mass * increment;
@@ -1161,8 +1189,8 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
     #pragma acc wait
     if (bad_source_storage)
         die(EXIT_RUNTIME_LOOKUP, "A fluid source reaches a node with invalid hydraulic storage.");
-    if (has_partial_saturation && mpi_any(var, invalid))
-        die_together(EXIT_RUNTIME_NAN, "Unsaturated content update did not converge; check the pressure state.");
+    if ((has_partial_saturation || boundary_value.hydrostatic) && mpi_any(var, invalid))
+        die_together(EXIT_RUNTIME_NAN, "Invalid hydraulic content update or hydrostatic face pressure.");
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
         double sums[] = {stored, source, wells, boundary, static_cast<double>(point_balance.assembled)};
@@ -1817,8 +1845,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             next_fraction = dt == interval-elapsed ? 1 : (elapsed+dt)/interval;
             const double stop = elapsed+dt-interval;
             const double well_ratio = well_period_mean(param.bc, var.time, time, stop);
-            double boundary_value[nbdrytypes_hydro] = {};
-            hydraulic_boundary_values(param.bc, var, time, stop, boundary_value);
+            const auto boundary_value = hydraulic_boundary_values(param, var, time, stop);
             std::fill(source_rate.begin(),source_rate.end(),0.0);
             std::fill(source_heat.begin(),source_heat.end(),0.0);
             if (points) {
@@ -1843,7 +1870,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             std::fill(boundary_rate.begin(),boundary_rate.end(),0.0);
             std::fill(boundary_heat.begin(),boundary_heat.end(),0.0);
             flux_facets(param.bc,var,[&](int side, int e, int, const int *nodes, double area) {
-                const double q = boundary_value[side]*area/NODES_PER_FACET;
+                const double q = boundary_value.value[side]*area/NODES_PER_FACET;
                 for (int j = 0; j < NODES_PER_FACET; ++j) {
                     const int n = nodes[j];
                     const double t = (*var.temperature)[n];
@@ -1859,7 +1886,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 firstprivate(step,cf,thermal,wells,well_ratio,dt,next_fraction,boundary_value,faces,porous_tags) \
                 reduction(&&:accepted) if(var.nnode >= 256)
 #endif
-            #pragma acc parallel loop firstprivate(faces) deviceptr(porous_tags) copyin(step[0:1],boundary_value[0:nbdrytypes_hydro]) \
+            #pragma acc parallel loop firstprivate(faces) deviceptr(porous_tags) copyin(step[0:1],boundary_value) \
                 reduction(&&:accepted) if(des_acc_offload_enabled() && var.nnode >= 256)
             for (int n = 0; n < var.nnode; ++n) {
                 const int e = var.support.patch(n)[0];
@@ -1880,7 +1907,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 const double augmented_target = next_target+next_fraction*step->initial_split[n];
                 if (side >= 0) {
                     double fixed_p;
-                    step->candidate[n] = prescribed_pressure(faces,side,boundary_value,fixed_p) ? fixed_p : step->pressure[n];
+                    step->candidate[n] = prescribed_pressure(faces,side,boundary_value,(*var.coord)[n][NDIMS-1],fixed_p) ? fixed_p : step->pressure[n];
                     if (thermal && !fixed) {
                         const double predicted_mass = step->mass[n]+dt*(step->rate[n]+step->source_rate[n]+step->boundary_rate[n]);
                         const double predicted_capacity = (*var.solid_capacity)[n]+cf*predicted_mass;
@@ -2486,14 +2513,14 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     auto &increment = *var.dppressure;
     pressure_change.assign(var.nnode, 0);
     uchar_vec free(var.nnode, 0), adjustable(var.nnode, 0);
-    double boundary_value[nbdrytypes_hydro] = {};
-    if (faces.prescribed) hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
+    const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
     for (int n = 0; n < var.nnode; ++n) {
         if (var.mat->has_nonporous_material && (*var.hmass)[n] == 0) continue;
         const int side = pressure_boundary(n, var, faces, porous_tags);
         free[n] = side < 0;
         const double before = pressure[n];
-        if (prescribed_pressure(faces, side, boundary_value, pressure[n])) {
+        if (prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], pressure[n])) {
+            if (!std::isfinite(pressure[n])) die(EXIT_RUNTIME_NAN,"Invalid remapped hydrostatic face pressure.");
             const double change = pressure[n] - before;
             // Enforce the current boundary value while preserving p + dp.
             if (lagged) {
@@ -2705,12 +2732,12 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
-    double boundary_value[nbdrytypes_hydro] = {};
-    if (faces.prescribed) hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
+    const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
     for (int n = 0; n < var.nnode; ++n) {
         const int side = pressure_boundary(n, var, faces, porous_tags);
         free_p[n] = side < 0;
-        prescribed_pressure(faces, side, boundary_value, recovered_pressure[n]);
+        prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], recovered_pressure[n]);
+        if (!std::isfinite(recovered_pressure[n])) die(EXIT_RUNTIME_NAN,"Invalid remapped hydrostatic face pressure.");
         double fixed;
         free_t[n] = thermal && !prescribed_temperature(param,var,n,fixed);
         if (!(target[n][0] >= 0 && target[n][2] > 0 && target[n][3] >= 0 &&
