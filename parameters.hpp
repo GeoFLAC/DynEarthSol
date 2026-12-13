@@ -419,6 +419,8 @@ struct BC {
     // Hydraulic boundary conditions in side_name order.
     int hbc_type[nbdrytypes_hydro] = {};
     double hbc_val[nbdrytypes_hydro] = {};
+    double hbc_reference_depth[nbdrytypes_hydro] = {};
+    uint hbc_hydrostatic = 0;
     int num_hbc_period[nbdrytypes_hydro];
     double_vec hbc_period_time[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro]; // seconds
 

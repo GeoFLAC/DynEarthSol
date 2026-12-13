@@ -527,7 +527,7 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
     reports=[]
     kinds = ('sealed',) if partly_saturated else (
         'sealed', 'drained', 'thermal', 'explicit', 'gvs', 'domain-add', 'domain-remove',
-        'domain-prescribed', 'domain-prescribed-thermal')
+        'domain-prescribed', 'domain-prescribed-thermal', 'domain-prescribed-depth')
     for kind in kinds:
         prescribed = kind.startswith('domain-prescribed')
         folder=out/kind;folder.mkdir();cfg=c.configuration('domain-add' if prescribed else kind)
@@ -541,6 +541,8 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
             cfg['control']['gravity'] = '10'
             cfg['bc'].update(hbc_z0='2', hbc_val_z0='100000')
             boundary_pressures['z0'] = 100000.
+        if kind == 'domain-prescribed-depth':
+            cfg['bc']['hbc_reference_depth_z0'] = '1'
         if kind == 'domain-prescribed-thermal':
             cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true',
                                   has_darcy_heat_advection='true')
@@ -592,7 +594,15 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
                     for face, value in boundary_pressures.items():
                         nodes = (flags & c.PRESSURE_FACES[face]) != 0
                         assert nodes.any()
-                        np.testing.assert_array_equal(pressure[nodes], value)
+                        if kind == 'domain-prescribed-depth':
+                            z = model.read_field(row['frame'], 'coordinate')[nodes.ravel(), -1]
+                            weights = c.material_properties(cfg)
+                            bulk = weights['fluid_bulk']
+                            rho = json.loads(cfg['mat'].get('fluid_rho0','[1000]'))[0]
+                            expected = value - bulk*np.log1p((rho*10./bulk)*np.exp(value/bulk)*(z+1.))
+                            np.testing.assert_allclose(pressure[nodes], expected, rtol=0, atol=3e-10)
+                        else:
+                            np.testing.assert_array_equal(pressure[nodes], value)
                 # Same accepted step: reservoir exchange belongs to the remap ledger.
                 np.testing.assert_array_equal(model.read_field(before['frame'], 'fluid mass balance'),
                                               model.read_field(after['frame'], 'fluid mass balance'))
