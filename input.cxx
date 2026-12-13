@@ -388,6 +388,9 @@ static void declare_parameters(opt::Registry &cfg,
          "mattype_option 0 this can move a regional-attribute boundary inside the wall band), and "
          "every remesh caps the size target at every restored-wall node at resolution (see "
          "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give.\n"
+         "Options 1 and 13 reset an insulated bottom to the highest initial basal temperature. "
+         "Initial temperature options 4 and 5 keep a free bottom. With conservative temperature "
+         "remapping, a specified remesh_bottom_temperature also keeps an insulated bottom free.\n"
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
@@ -404,14 +407,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Specific heating is recovered using the new density.\n")
 
         ("mesh.conservative_temperature_remap", opt::value<bool>(&p.mesh.conservative_temperature_remap)->default_value(false),
-         "Experimental sensible-heat correction (relative to 273 K) on each connected patch of "
-         "changed cells, including the heat of surviving cells that share corrected nodes. "
-         "Nodes supported only by unchanged cells retain their interpolated temperature. "
-         "A full remesh of a connected domain uses one patch if it replaces all cells. Added volume "
-         "at a flat receiving wall with a specified material and temperature uses the inlet heat. "
-         "Other added volume uses the interpolated temperature after boundary restoration. "
-         "With mat.alpha, heat capacity uses the corrected cell temperature. Each patch reports "
-         "any heat residual left by its temperature bounds or fixed nodes.\n")
+         "Experimental overlap-based sensible heat remapping relative to 273 K. Each cell's heat "
+         "defect is offered to its free vertices and then to the free vertices of adjacent cells. "
+         "The correction includes the heat of surviving cells that share these nodes. Added volume "
+         "uses the prescribed inlet heat or the interpolated temperature after boundary restoration. "
+         "With mat.alpha, heat capacity uses the corrected cell temperature. The remap reports "
+         "heat residuals left by temperature bounds or fixed nodes.\n")
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath the old bottom by remeshing options 1 "

@@ -5128,85 +5128,93 @@ long double temperature_cell_target(const Param &param, const Variables &var, in
     return target;
 }
 
-void correct_temperature_patch(Variables &var, const int_vec &cells, const int_vec &nodes,
-                               const uchar_vec &fixed, const double_vec &interpolated,
-                               const double_vec &lower, const double_vec &upper,
-                               long double target, bool expands, double_vec &weight)
+// Each element offers its heat defect to its own free nodes. Rejected heat
+// may use the free nodes in the same element's vertex neighborhood.
+// Limit the offers simultaneously so the result cannot follow a chain of cells
+// in element order. Including the full nodal capacity accounts for the heat
+// changed in every incident cell, including cells that survived the remesh.
+long double distribute_heat_defects(Variables &var, const int_vec &cells, const uchar_vec &fixed,
+                             const double_vec &lower, const double_vec &upper, const double_vec &capacity,
+                             std::vector<long double> &defect, bool neighbors)
 {
     auto &temperature = *var.temperature;
-    // Capacity-weighted least squares with a single heat constraint. The
-    // multiplier shifts each free node, clipped to its donor and inlet bounds
-    // (continuous quadratic knapsack, Kiwiel 2008).
-    long double residual = 0, tolerance = 0;
-    for (int pass = 0; ; ++pass) {
-        for (int n : nodes) weight[n] = 0.;
-        for (int e : cells) {
-            const double lump = checked_heat_capacity(*var.mat, e) *
-                                (*var.volume)[e] / NODES_PER_ELEM;
-            const auto conn = (*var.connectivity)[e];
-            for (int i = 0; i < NODES_PER_ELEM; ++i) weight[conn[i]] += lump;
-        }
-
-        double lo = 0., hi = 0.;
-        tolerance = 0;
-        long double actual = 0;
-        bool within_bounds = true;
-        for (int n : nodes) {
-            if (!fixed[n]) {
-                lo = std::min(lo, lower[n] - interpolated[n]);
-                hi = std::max(hi, upper[n] - interpolated[n]);
-                within_bounds = within_bounds && lower[n] <= temperature[n] && temperature[n] <= upper[n];
-            }
-            double scale = std::max(std::fabs(temperature[n]), sensible_heat_reference);
-            if (!fixed[n])
-                scale = std::max({scale, std::fabs(lower[n]), std::fabs(upper[n])});
-            tolerance += static_cast<long double>(weight[n]) * scale;
-            actual += static_cast<long double>(weight[n]) * (temperature[n] - sensible_heat_reference);
-        }
-        tolerance *= 8 * std::numeric_limits<double>::epsilon();
-        residual = target - actual;
-        constexpr int max_passes = 50;
-        if ((within_bounds && std::fabs(residual) <= tolerance) || pass == max_passes) break;
-
-        const auto shifted = [&](int n, double shift) {
-            if (fixed[n]) return interpolated[n];
-            return std::clamp(interpolated[n] + shift, lower[n], upper[n]);
-        };
-        const auto heat_at_shift = [&](double shift) {
-            long double heat = 0;
-            for (int n : nodes)
-                heat += static_cast<long double>(weight[n]) * (shifted(n, shift) - sensible_heat_reference);
-            return heat;
-        };
-
-        double shift = 0.;
-        if (target <= heat_at_shift(lo)) shift = lo;
-        else if (target >= heat_at_shift(hi)) shift = hi;
-        else {
-            for (int iter = 0; iter < 64; ++iter) {
-                const long double heat = heat_at_shift(shift);
-                if (std::fabs(heat - target) <= tolerance) break;
-                if (heat > target) hi = shift;
-                else lo = shift;
-                shift = lo + (hi - lo) / 2;
-            }
-        }
-        if (!expands) residual = target - heat_at_shift(shift);
-        bool moved = false;
-        for (int n : nodes) {
-            const double t = shifted(n, shift);
-            if (t != temperature[n]) {
-                temperature[n] = t;
-                moved = true;
-            }
-        }
-        // With thermal expansion recompute the heat at the resulting density.
-        if (!expands || !moved) break;
+    std::array<double_vec,2> room, received, accepted;
+    for (int sign = 0; sign < 2; ++sign) {
+        room[sign].resize(var.nnode);
+        received[sign].resize(var.nnode,0.);
+        accepted[sign].resize(var.nnode,1.);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        if (fixed[n]) continue;
+        room[0][n] = capacity[n] * (temperature[n] - lower[n]);
+        room[1][n] = capacity[n] * (upper[n] - temperature[n]);
     }
 
-    if (std::fabs(residual) > tolerance)
-        std::fprintf(stderr, "Temperature remap patch at cell %d (%zu cells): heat residual (target minus actual) %.17Lg %s.\n",
-                     cells.front(), cells.size(), residual, NDIMS == 2 ? "J/m" : "J");
+    int_vec nodes, marked(var.nnode,-1);
+    const auto collect = [&](int e) {
+        nodes.clear();
+        const auto add_nodes = [&](int cell) {
+            const auto conn = (*var.connectivity)[cell];
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = conn[j];
+                if (!fixed[n] && marked[n] != e) {
+                    marked[n] = e;
+                    nodes.push_back(n);
+                }
+            }
+        };
+        add_nodes(e);
+        if (neighbors) {
+            const auto conn = (*var.connectivity)[e];
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = conn[j];
+                const int *support = var.support.patch(n);
+                for (int k = 0; k < var.support.size(n); ++k) add_nodes(support[k]);
+            }
+        }
+    };
+
+    double_vec offer_weight(var.nelem,0.);
+    const auto distribution_weight = [&](int n, int sign) {
+        // Inside the source element each P1 vertex has the same local mass.
+        return neighbors ? room[sign][n] : room[sign][n] / capacity[n];
+    };
+    for (int e : cells) {
+        if (defect[e] == 0.) continue;
+        collect(e);
+        const int sign = defect[e] > 0.;
+        double available = 0.;
+        for (int n : nodes) available += distribution_weight(n,sign);
+        if (available == 0.) continue;
+        const double offer = static_cast<double>(std::fabs(defect[e]));
+        offer_weight[e] = available;
+        for (int n : nodes) received[sign][n] += offer * (distribution_weight(n,sign) / available);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        const double net = received[1][n] - received[0][n];
+        const int sign = net > 0.;
+        if (std::fabs(net) > room[sign][n])
+            accepted[sign][n] = (room[sign][n] + received[1-sign][n]) / received[sign][n];
+    }
+
+    long double remaining = 0.;
+    std::fill(marked.begin(),marked.end(),-1);
+    for (int e : cells) {
+        if (offer_weight[e] != 0.) {
+            collect(e);
+            const int sign = defect[e] > 0.;
+            double placed = 0.;
+            for (int n : nodes) placed += accepted[sign][n] * distribution_weight(n,sign);
+            defect[e] *= 1. - std::min(placed / offer_weight[e],1.);
+        }
+        remaining += std::fabs(defect[e]);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        if (fixed[n]) continue;
+        const double heat = accepted[1][n]*received[1][n] - accepted[0][n]*received[0][n];
+        temperature[n] = std::clamp(temperature[n] + heat / capacity[n],lower[n],upper[n]);
+    }
+    return remaining;
 }
 
 void restore_sensible_heat(const Param &param, Variables &var, const std::vector<TemperatureCell> &cell_heat,
@@ -5218,9 +5226,15 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
                                      [](double alpha) { return alpha != 0.; });
     auto &temperature = *var.temperature;
     uchar_vec fixed(var.nnode, 1);
+    double_vec lower(var.nnode, std::numeric_limits<double>::infinity());
+    double_vec upper(var.nnode, -std::numeric_limits<double>::infinity());
+    std::vector<long double> target(var.nelem);
     for (int e = 0; e < var.nelem; ++e) {
-        if (!cell_heat[e].changed) continue;
         const auto conn = (*var.connectivity)[e];
+        if (!cell_heat[e].changed) {
+            target[e] = cell_heat[e].retained_heat;
+            continue;
+        }
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = conn[j];
             double value;
@@ -5229,51 +5243,85 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
             else if (!restore_floor || !((*var.bcflag)[n] & BOUNDZ0))
                 fixed[n] = 0;
         }
+        target[e] = temperature_cell_target(param,var,e,cell_heat[e],side,bottom,
+            swept_bottom.empty() ? nullptr : &swept_bottom[e],lower,upper);
     }
 
-    const double_vec interpolated = temperature;
-    uchar_vec visited_cells(var.nelem, 0);
-    int_vec node_patch(var.nnode, -1);
-    double_vec weight(var.nnode);
-    double_vec lower(var.nnode, std::numeric_limits<double>::infinity());
-    double_vec upper(var.nnode, -std::numeric_limits<double>::infinity());
-    int_vec cells, nodes;
-    for (int seed = 0; seed < var.nelem; ++seed) {
-        if (!cell_heat[seed].changed || visited_cells[seed]) continue;
-        cells.assign(1, seed);
-        nodes.clear();
-        visited_cells[seed] = 1;
-        long double target = 0;
-        // A correction changes the heat of every cell incident to a free node.
-        // Include those cells in the patch budget, including surviving simplices.
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            const int e = cells[i];
+    double_vec base = temperature;
+    for (int n = 0; n < var.nnode; ++n) {
+        if (!std::isfinite(temperature[n]))
+            die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite nodal temperature.");
+        if (fixed[n]) continue;
+        if (lower[n] > upper[n]) lower[n] = upper[n] = temperature[n];
+        base[n] = std::clamp(temperature[n],lower[n],upper[n]);
+    }
+
+    int_vec cells;
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto conn = (*var.connectivity)[e];
+        bool active = cell_heat[e].changed;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) active = active || !fixed[conn[j]];
+        if (active) cells.push_back(e);
+    }
+    if (cells.empty()) return;
+
+    double_vec capacity(var.nnode);
+    std::vector<long double> defect(var.nelem);
+    constexpr int max_passes = 50;
+    for (int pass = 0; pass < max_passes; ++pass) {
+        std::fill(capacity.begin(),capacity.end(),0.);
+        long double tolerance = 0.;
+        for (int e : cells) {
+            const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
             const auto conn = (*var.connectivity)[e];
+            long double t = 0., scale = 0.;
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 const int n = conn[j];
-                if (node_patch[n] == seed) continue;
-                node_patch[n] = seed;
-                nodes.push_back(n);
-                if (!std::isfinite(temperature[n]))
-                    die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite nodal temperature.");
-                if (fixed[n]) continue;
-                const int *support = var.support.patch(n);
-                for (int k = 0; k < var.support.size(n); ++k) {
-                    const int neighbor = support[k];
-                    if (visited_cells[neighbor]) continue;
-                    visited_cells[neighbor] = 1;
-                    cells.push_back(neighbor);
-                }
+                capacity[n] += lump;
+                t += base[n] - sensible_heat_reference;
+                scale += std::max(std::fabs(base[n]),sensible_heat_reference);
             }
-            target += cell_heat[e].changed ? temperature_cell_target(param, var, e, cell_heat[e], side, bottom,
-                swept_bottom.empty() ? nullptr : &swept_bottom[e],lower,upper)
-                                          : cell_heat[e].retained_heat;
+            defect[e] = target[e] - t*lump;
+            const long double roundoff = 8*std::numeric_limits<double>::epsilon()*lump*scale;
+            tolerance += roundoff;
+            if (std::fabs(defect[e]) <= roundoff)
+                defect[e] = 0.;
         }
-        // Roundoff-sized exterior moments can leave a free node with no donor bounds.
-        for (int n : nodes)
-            if (!fixed[n] && lower[n] > upper[n]) lower[n] = upper[n] = interpolated[n];
-        correct_temperature_patch(var, cells, nodes, fixed, interpolated, lower, upper, target, expands, weight);
+        const double_vec previous = expands ? temperature : double_vec{};
+        temperature = base;
+        long double remaining = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,false);
+        for (int i = 0; i < max_passes && remaining > tolerance; ++i) {
+            const long double next = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,true);
+            if (remaining - next <= tolerance) break;
+            remaining = next;
+        }
+        if (!expands || std::equal(temperature.begin(),temperature.end(),previous.begin(),
+            [](double a, double b) { return std::fabs(a-b) <= 4*std::numeric_limits<double>::epsilon()*std::fabs(a); }))
+            break;
     }
+
+    long double residual = 0., unplaced = 0., scale = 0.;
+    int unclosed = 0;
+    for (int e : cells) {
+        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
+        const auto conn = (*var.connectivity)[e];
+        long double heat = 0., magnitude = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double t = temperature[conn[j]];
+            heat += t - sensible_heat_reference;
+            magnitude += std::max(std::fabs(t),sensible_heat_reference);
+        }
+        residual += target[e] - heat*lump;
+        scale += magnitude*lump;
+        if (std::fabs(defect[e]) > 8*std::numeric_limits<double>::epsilon()*lump*magnitude) {
+            unplaced += std::fabs(defect[e]);
+            ++unclosed;
+        }
+    }
+    if (unclosed || std::fabs(residual) > 8*std::numeric_limits<double>::epsilon()*scale)
+        std::fprintf(stderr,"Temperature remap: heat residual (target minus actual) %.17Lg %s; "
+                     "unplaced absolute defect %.17Lg across %d cells.\n",
+                     residual,NDIMS == 2 ? "J/m" : "J",unplaced,unclosed);
 }
 
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.

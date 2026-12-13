@@ -441,6 +441,75 @@ def check_inlet_corner(exe, folder, dim):
                 relative_radiogenic_error=float(power/expected_power - 1.))
 
 
+def check_basal_locality(exe, folder, dim):
+    depth, lift, dt = 8., .001, .001
+    rho, cp = 2650., 1000.
+    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
+    cfg['mesh'].update(xlength='2', ylength='2', zlength=str(depth), resolution='.4',
+                       smallest_size='.05', largest_size='1', min_quality='.01',
+                       remeshing_option='1', max_boundary_distortion='1e-9',
+                       remesh_bottom_material='0', conservative_temperature_remap='true')
+    cfg['control'].update(gravity='0', fixed_dt=str(dt), has_PT='false',
+                          has_hydraulic_diffusion='false', has_thermal_diffusion='true')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', temperature_option='5')
+    cfg['mat'].update(alpha='[0]', therm_cond='[0]', rho0=f'[{rho}]', heat_capacity=f'[{cp}]')
+    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+        cfg['bc'].update({f'vbc_{side}': '1', f'vbc_val_{side}': '0', f'hbc_{side}': '0',
+                          f'stress_bc_{side}': '0'})
+    cfg['bc'].update(vbc_val_z0=str(lift/dt), vbc_val_z1=str(lift/dt),
+                     surface_temperature='303', mantle_temperature='503')
+    run_des(exe, folder, 'seed', cfg)
+    seed = Dynearthsol(str(folder/'seed'))
+    velocity = np.zeros_like(seed.read_field(0, 'coordinate'))
+    velocity[:, -1] = lift/dt
+    edit_checkpoint(folder/'seed.save.000000', replace={'velocity': velocity})
+    cfg['sim'].update(max_steps='1', is_restarting='true', restarting_from_modelname='seed',
+                      restarting_from_frame='0')
+
+    runs = []
+    for inlet in (540., 590.):
+        label = 'inlet-' + str(int(inlet))
+        cfg['sim']['modelname'] = label
+        cfg['mesh']['remesh_bottom_temperature'] = repr(inlet)
+        log = run_des(exe, folder, label, cfg).stdout
+        assert log.count('New mesh (MMG):') == 1, log
+        model = Dynearthsol(str(folder/label))
+        assert model.ndims == dim
+        before, after = [row for row in scan_frames(model.modelname) if row['steps'] == 1][-2:]
+        assert before['time'] == after['time']
+        runs.append([tuple(model.read_field(row['frame'], key) for key in
+                           ('coordinate', 'connectivity', 'density', 'temperature'))
+                     for row in (before, after)])
+    old, first = runs[0]
+    _, second = runs[1]
+    for a, b in zip(old, runs[1][0]):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(first[:3], second[:3]):
+        np.testing.assert_array_equal(a, b)
+
+    x, cells = first[:2]
+    old_floor = np.min(old[0][:, -1])
+    basal = x[cells, -1].min(axis=1) < old_floor
+    shallow = x[:, -1] > -depth/3
+    _, changed = changed_cells(old, first)
+    reached = np.zeros(len(x), dtype=bool)
+    reached[cells[basal & changed]] = True
+    while True:
+        spread = cells[changed & reached[cells].any(axis=1)]
+        count = reached.sum()
+        reached[spread] = True
+        if reached.sum() == count:
+            break
+    assert reached[shallow].any(), 'The same patch must reach the shallow mesh.'
+    np.testing.assert_array_equal(first[3][shallow], second[3][shallow])
+    added_volume = simplex_volumes(x,cells).sum() - simplex_volumes(*old[:2]).sum()
+    expected_difference = 50.*added_volume*rho*cp
+    actual_difference = (cell_heat(second) - cell_heat(first)).sum()
+    np.testing.assert_allclose(actual_difference,expected_difference,rtol=1e-9)
+    return dict(shallow_nodes=int(shallow.sum()), inlet_heat_difference=float(actual_difference))
+
+
 def check_fixed_temperature_profile(exe, folder, dim):
     cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
@@ -503,6 +572,7 @@ if __name__ == '__main__':
     results = {case: check_case(args.reference, args.candidate, args.output/case, args.ndims, case)
                for case in cases}
     results['inlet-corner'] = check_inlet_corner(args.candidate, args.output/'inlet-corner', args.ndims)
+    results['basal-locality'] = check_basal_locality(args.candidate, args.output/'basal-locality', args.ndims)
     results['fixed-temperature-profile'] = check_fixed_temperature_profile(
         args.candidate, args.output/'fixed-temperature-profile', args.ndims)
     print(json.dumps(results, indent=2, allow_nan=False))

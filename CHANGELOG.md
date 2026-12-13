@@ -39,11 +39,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Experimental opt-in remeshing transfers under `[mesh]` use old and new cell
   intersections. `conservative_plstrain_remap` and `conservative_radiogenic_remap`
   preserve accumulated plastic strain and radiogenic power over the retained
-  volume. `conservative_temperature_remap` corrects sensible heat within each
-  connected patch of changed cells and reports residuals left by local bounds.
+  volume. `conservative_temperature_remap` corrects sensible heat near each
+  changed cell and reports residuals left by local bounds.
   Nodes supported entirely by unchanged cells keep their interpolated
   temperature. Added volume starts with zero plastic strain and uses prescribed
   or interpolated heating and temperature.
+- Set `mesh.remesh_bottom_temperature` and optionally
+  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the temperature
+  of added basal material and its adiabat. Fixed temperature faces can use
+  `bc.tbc_reference_depth_*` and `bc.tbc_adiabatic_gradient_*` to evaluate their
+  temperature at the current depth ([#188]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -1204,3 +1209,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+
+[#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
