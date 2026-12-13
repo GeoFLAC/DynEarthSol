@@ -686,8 +686,8 @@ static void declare_parameters(opt::Registry &cfg,
          "fewer. Normally set lower than DES's own count: DES solves the full 3D volume mesh every step and "
          "typically needs more threads, while GoSPL's step only touches its own, usually smaller, surface mesh and "
          "may not scale past a few threads for a given mesh size (observed to plateau around 4 threads on a "
-         "~9000-node GoSPL mesh; re-measure for other mesh sizes) — letting it use DES's full thread count can waste "
-         "CPU cycles there for no speed benefit.")
+         "~9000-node GoSPL mesh; re-measure for other mesh sizes), so letting it use DES's full thread count can "
+         "waste CPU cycles there for no speed benefit.")
         ("control.terrig_sediment_diffusivity",opt::value<double>(&p.control.terrig_sediment_diffusivity)->default_value(3.17e-6),
          "Submarine diffusion coefficient (=100 m^2/yr, Kaufman et al., 1991) (in m^2/s).")
         ("control.terrig_depth_coefficient",opt::value<double>(&p.control.terrig_depth_coefficient)->default_value(5e-4),
