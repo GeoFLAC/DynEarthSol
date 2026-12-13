@@ -1,7 +1,7 @@
 name: CI image resolve
 
-# A CI image, ghcr.io/<owner>/dynearthsol/<name>:<tag>: by default ci-env, the
-# image of the Linux CI jobs, built from docker/Dockerfile.ci. <owner> is the
+# A CI image, ghcr.io/<owner>/dynearthsol/<name>:<tag>: one row of IMAGES
+# below; by default ci-env, the image of the Linux CI jobs. <owner> is the
 # lowercased repository owner, so a fork's own runs build and use the fork's
 # copy; <tag> is a hash of the files the image is built from, so a pull request
 # that changes them gets its own tag and every other branch keeps theirs. A
@@ -25,13 +25,7 @@ on:
       # Each default is in `env` below, where this workflow's own events (which
       # have no inputs) read it too.
       name:
-        description: The package name under ghcr.io/<owner>/dynearthsol/. Default ci-env.
-        type: string
-      files:
-        description: >-
-          The Dockerfile, then every file it COPYs, separated by spaces; the tag
-          hashes them all, and the build context holds only the files after the
-          Dockerfile. Default docker/Dockerfile.ci, with an empty context.
+        description: The package name under ghcr.io/<owner>/dynearthsol/, one of IMAGES below. Default ci-env.
         type: string
     outputs:
       image:
@@ -54,13 +48,19 @@ on:
 
 env:
   NAME: ${{ inputs.name || 'ci-env' }}
-  FILES: ${{ inputs.files || 'docker/Dockerfile.ci' }}
+  # Per image: its name, the Dockerfile, then every file the Dockerfile COPYs.
+  # The tag hashes them all, and the build context holds only the files after
+  # the Dockerfile.
+  IMAGES: |
+    ci-env docker/Dockerfile.ci
+    nvhpc-build-env docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
 
 jobs:
   resolve:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.resolve.outputs.image }}
+      files: ${{ steps.resolve.outputs.files }}
       build: ${{ steps.resolve.outputs.build }}
     steps:
       - uses: actions/checkout@v4
@@ -89,6 +89,11 @@ jobs:
           # A missing file must stop the run. sha256sum names each file, so the
           # tag changes when a file is renamed or its bytes move to another file.
           set -o pipefail
+          FILES=$(awk -v n="$NAME" '$1 == n { $1 = ""; print substr($0, 2) }' <<< "$IMAGES")
+          if [[ -z "$FILES" ]]; then
+            echo "::error::No image $NAME in ci-image-resolve.yml's IMAGES"
+            exit 1
+          fi
           # Locally: sha256sum <the files> | sha256sum | cut -c1-12
           # shellcheck disable=SC2086 # FILES is a list of paths
           tag=$(sha256sum $FILES | sha256sum | cut -c1-12)
@@ -130,6 +135,7 @@ jobs:
           fi
           {
             echo "image=$image"
+            echo "files=$FILES"
             echo "build=$([[ "$exists" == false ]] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
@@ -143,6 +149,7 @@ jobs:
       packages: write
     env:
       IMAGE: ${{ needs.resolve.outputs.image }}
+      FILES: ${{ needs.resolve.outputs.files }}
     steps:
       - uses: actions/checkout@v4
 
