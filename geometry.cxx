@@ -2753,6 +2753,34 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
     }
 }
 
+bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
+                            int *current_to_old)
+{
+    double scale = 0;
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        for (int d = 0; d < NDIMS; ++d)
+            scale = std::max({scale,std::fabs(old[i][d]),std::fabs(current[i][d])});
+    // A stationary vertex can round during boundary reconstruction.
+    const double tolerance = 16*std::numeric_limits<double>::epsilon()*scale;
+    bool matched[NODES_PER_ELEM] = {};
+    int permutation[NODES_PER_ELEM];
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        int match = -1;
+        for (int j = 0; j < NODES_PER_ELEM && match < 0; ++j) {
+            if (matched[j]) continue;
+            bool coincident = true;
+            for (int d = 0; d < NDIMS; ++d)
+                coincident = coincident && std::fabs(old[j][d]-current[i][d]) <= tolerance;
+            if (coincident) match = j;
+        }
+        if (match < 0) return false;
+        matched[match] = true;
+        permutation[i] = match;
+    }
+    if (current_to_old) std::copy_n(permutation,NODES_PER_ELEM,current_to_old);
+    return true;
+}
+
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value)
 {

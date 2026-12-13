@@ -2399,42 +2399,19 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
         double strain_adjustment = 0;
         double plastic_content = 0, pending_plastic_content = 0;
-        if (nonlinear) {
-            const auto distance2 = [](const auto &a, const auto &b) {
-                double sum = 0;
-                for (int d = 0; d < NDIMS; ++d) {
-                    const double delta = a[d]-b[d];
-                    sum += delta*delta;
-                }
-                return sum;
-            };
-            for (const auto &[old, overlap] : overlaps) {
-                if (std::fabs(overlap.volume - volume) > 1e-12*volume) continue;
-                const auto old_cell = old_coordinate.view_const(old_connectivity[old]);
-                const auto new_nodes = (*var.connectivity)[e];
-                double edge2 = 0;
+        if (nonlinear && !overlaps.empty()) {
+            const auto donor = std::max_element(overlaps.begin(),overlaps.end(),
+                [](const auto &a, const auto &b) { return a.intersection.volume < b.intersection.volume; });
+            const int old = donor->donor;
+            const auto nodes = (*var.connectivity)[e];
+            int match[NODES_PER_ELEM];
+            if (match_simplex_vertices(old_coordinate.view_const(old_connectivity[old]),
+                                       var.coord->view_const(nodes),match)) {
+                rebuilt_inventory_cell[e] = 0;
+                // Lumped nodal inventory is already on the same support.
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
-                    for (int j = 0; j < i; ++j)
-                        edge2 = std::max(edge2,distance2(old_cell[i],old_cell[j]));
-                std::array<int,NODES_PER_ELEM> match;
-                match.fill(-1);
-                for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                    const auto point = (*var.coord)[new_nodes[i]];
-                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                        if (distance2(point,old_cell[j]) <= 1e-18*edge2) {
-                            match[i] = j;
-                            break;
-                        }
-                    }
-                }
-                if (std::all_of(match.begin(),match.end(),[](int node) { return node >= 0; })) {
-                    rebuilt_inventory_cell[e] = 0;
-                    // Lumped nodal inventory is already on the same support.
-                    for (int i = 0; i < NODES_PER_ELEM; ++i)
-                        for (int k = 0; k < 6; ++k)
-                            projected[new_nodes[i]][k] += volume/NODES_PER_ELEM*inventory[old][k*NODES_PER_ELEM+match[i]];
-                    break;
-                }
+                    for (int k = 0; k < 6; ++k)
+                        projected[nodes[i]][k] += volume/NODES_PER_ELEM*inventory[old][k*NODES_PER_ELEM+match[i]];
             }
         }
         for (const auto &[old, overlap] : overlaps) {
