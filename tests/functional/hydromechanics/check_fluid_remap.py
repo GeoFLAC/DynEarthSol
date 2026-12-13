@@ -131,10 +131,13 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
     nmat = cfg.getint('mat', 'num_materials', fallback=1)
     fractions = None
     if nmat > 1:
-        elem, kind = (model.read_field(frame, key).astype(int)
-                      for key in ('markerset.elem', 'markerset.mattype'))
-        counts = np.bincount(elem*nmat + kind, minlength=len(cells)*nmat).reshape(-1, nmat)
-        fractions = counts/counts.sum(axis=1, keepdims=True)
+        try:
+            fractions = model.read_field(frame, 'material volume fractions').reshape(len(cells), nmat)
+        except KeyError:
+            elem, kind = (model.read_field(frame, key).astype(int)
+                          for key in ('markerset.elem', 'markerset.mattype'))
+            counts = np.bincount(elem*nmat + kind, minlength=len(cells)*nmat).reshape(-1, nmat)
+            fractions = counts/counts.sum(axis=1, keepdims=True)
 
     def average(values):
         return values[0] if len(values) == 1 else fractions @ values
