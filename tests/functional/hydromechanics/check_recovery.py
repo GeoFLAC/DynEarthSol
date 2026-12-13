@@ -93,7 +93,10 @@ def check(model, cfg, method):
             errors['plastic_volume'] = max(errors['plastic_volume'], float(abs(dep-computed).max()))
             expected = np.maximum(0., old['pore dilation']-recovered+dep)
             errors['recoverable'] = max(errors['recoverable'], float(abs(expected-data['pore dilation']).max()))
-            phi = ALPHA-(ALPHA-old['porosity'])*np.exp(-de-dp/GRAIN+recovered)
+            # Store the accepted plastic pore volume in this step's porosity.
+            # Explicit flow still consumes that pressure source at its next step.
+            plastic_pores = (failure_coeff-ALPHA)*dep
+            phi = ALPHA-(ALPHA-old['porosity'])*np.exp(-de-dp/GRAIN+recovered)+plastic_pores
             errors['porosity'] = max(errors['porosity'], float(abs(phi-data['porosity']).max()))
             loss = (ALPHA-old['porosity'])*np.expm1(recovered)
             # PT consumes the accepted increment; explicit flow consumes it one step later.

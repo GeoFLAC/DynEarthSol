@@ -389,8 +389,9 @@ static void declare_parameters(opt::Registry &cfg,
          "mattype_option 0 this can move a regional-attribute boundary inside the wall band), and "
          "every remesh caps the size target at every restored-wall node at resolution (see "
          "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give.\n"
-         "Options 1 and 13 also set every bottom node to the highest initial temperature of the "
-         "bottom unless face temperatures are specified or temperature_option is 4 or 5.\n"
+         "Options 1 and 13 reset an insulated bottom to the highest initial basal temperature. "
+         "Initial temperature options 4 and 5 keep a free bottom. With conservative temperature "
+         "remapping, a specified remesh_bottom_temperature also keeps an insulated bottom free.\n"
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
@@ -406,12 +407,42 @@ static void declare_parameters(opt::Registry &cfg,
          "inherits the interpolated or restored source and the receiving cell density. "
          "Specific heating is recovered using the new density.\n")
 
+        ("mesh.conservative_temperature_remap", opt::value<bool>(&p.mesh.conservative_temperature_remap)->default_value(false),
+         "Experimental overlap-based sensible heat remapping relative to 273 K. Each cell's heat "
+         "defect is offered to its free vertices and then to the free vertices of adjacent cells. "
+         "The correction includes the heat of surviving cells that share these nodes. Added volume "
+         "uses the prescribed inlet heat or the interpolated temperature after boundary restoration. "
+         "With mat.alpha, heat capacity uses the corrected cell temperature. The remap reports "
+         "heat residuals left by temperature bounds or fixed nodes.\n")
+
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
-         "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
-         "and 13. Applies to the conservative radiogenic remap, using the "
+         "Experimental material index for volume added beneath the old bottom by remeshing options 1 "
+         "and 13. Applies to the enabled conservative radiogenic, material and temperature remaps, using the "
          "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
          "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
          "existing transfer and replenishment rules.\n")
+
+        ("mesh.conservative_material_remap", opt::value<bool>(&p.mesh.conservative_material_remap)->default_value(false),
+         "Experimental overlap transfer of cell material volume fractions for constitutive properties. "
+         "Each donor cell that holds more than one material is cut by planes into one region per "
+         "material (nested dissection, at most 9 materials per cell), with normals fitted to the "
+         "fractions of the cells that share a vertex (LVIRA), so that a contact stays about one cell "
+         "wide. Added volume uses the prescribed flat inlet material where available and the replenished "
+         "marker fractions elsewhere. Hydraulic runs transfer pore and solid material volumes together. "
+         "A phase change moves each converted marker's share of its material's volume in its cell; "
+         "volume of a material with no markers in a cell does not convert. Surface deposition adds "
+         "mat.mattype_sediment to the solid of the cell it enlarges, and erosion removes a cell's "
+         "volume at its composition. Under MPI with surface_process_option 1, root then processes "
+         "the surface at every step.\n")
+
+        ("mesh.remesh_bottom_temperature", opt::value<double>(&p.mesh.remesh_bottom_temperature)->default_value(std::numeric_limits<double>::quiet_NaN()),
+         "Temperature in K of material added beneath the old bottom. Requires remesh_bottom_material. "
+         "When conservative_temperature_remap is enabled, this input replaces the bottom temperature reset "
+         "and supplies the heat of the added material. Fixed temperature boundary conditions still apply.")
+        ("mesh.remesh_bottom_temperature_reference_depth", opt::value<double>(&p.mesh.remesh_bottom_temperature_reference_depth)->default_value(std::numeric_limits<double>::quiet_NaN()),
+         "Reference depth in metres, positive downward from z=0, of remesh_bottom_temperature. "
+         "When set, integrate the adiabat with the inlet material's alpha and heat capacity. "
+         "Omit for a uniform inlet temperature.")
 
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
@@ -784,6 +815,11 @@ static void declare_parameters(opt::Registry &cfg,
              thermal_boundary_help)
             (("bc.tbc_val_" + side).c_str(), opt::value<double>(&p.bc.tbc_value[i])->default_value(std::numeric_limits<double>::quiet_NaN()),
              thermal_value_help)
+            (("bc.tbc_reference_depth_" + side).c_str(), opt::value<double>(&p.bc.tbc_reference_depth[i])->default_value(0),
+             "Reference depth in m below z=0 for a depth-dependent fixed temperature.")
+            (("bc.tbc_adiabatic_gradient_" + side).c_str(), opt::value<double>(&p.bc.tbc_adiabatic_gradient[i])->default_value(0),
+             "Optional logarithmic temperature gradient d(log T)/d(depth) in 1/m for tbc=1, e.g. alpha*g/Cp. "
+             "The boundary temperature is evaluated at each node's current depth.")
             ;
     }
     cfg.add_options()
@@ -1473,13 +1509,15 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mat.porosity_model", opt::value<int>(&p.mat.porosity_model)->default_value(0),
          "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
-         "With a retention law this requires control.hydraulic_content_model=1.")
+         "With a retention law this requires control.hydraulic_content_model=1. "
+         "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
+         "pressure without conserving fluid content.")
         ("mat.permeability_model", opt::value<int>(&p.mat.permeability_model)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
          "Models 1 and 2 require mat.porosity_model=1.")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),
          "Positive dimensionless exponent n in k=k0*(phi/phi0)^n for permeability_model=2. "
-         "Material exponents are averaged by marker count.")
+         "Material exponents use material volume fractions when available and marker counts otherwise.")
         ("mat.pore_healing_time", opt::list()->default_value("[0]"),
          "Reference recovery time of plastic pore dilation (s); 0 disables recovery. Requires porosity_model=1.")
         ("mat.pore_healing_temperature", opt::list()->default_value("[293]"),
@@ -2250,13 +2288,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             const char *legacy_key = bottom ? "bc.mantle_temperature" : "bc.surface_temperature";
             const double legacy_value = bottom ? p.bc.mantle_temperature : p.bc.surface_temperature;
             const bool supplied = !vm.defaulted(value);
+            const bool profile = !vm.defaulted(std::string("bc.tbc_reference_depth_") + side_name[i]) ||
+                                 !vm.defaulted(std::string("bc.tbc_adiabatic_gradient_") + side_name[i]);
             if (p.bc.tbc[i] < 0 || p.bc.tbc[i] > 1 ||
                 (supplied && !std::isfinite(p.bc.tbc_value[i])))
                 die(EXIT_CONFIG_VALUE, "Thermal boundaries require tbc=0/1 and finite supplied temperatures.");
+            if (profile && (p.bc.tbc[i] != 1 || !std::isfinite(p.bc.tbc_reference_depth[i]) ||
+                            !std::isfinite(p.bc.tbc_adiabatic_gradient[i]) ||
+                            !((supplied ? p.bc.tbc_value[i] : legacy_value) > 0.)))
+                die(EXIT_CONFIG_VALUE, "A temperature profile requires tbc=1, positive temperature and finite depth and gradient.");
             const bool different_value = supplied && p.bc.tbc_value[i] != legacy_value;
             if ((bottom || top) && different_value && !vm.defaulted(legacy_key))
                 die_error(EXIT_CONFIG_VALUE, "Conflicting boundary temperatures in ", legacy_key, " and ", value, ".");
-            p.bc.has_nondefault_temperature_boundary |= p.bc.tbc[i] != int(top) ||
+            p.bc.has_nondefault_temperature_boundary |= profile || p.bc.tbc[i] != int(top) ||
                 (p.bc.tbc[i] == 1 && different_value);
         }
     }
@@ -3149,6 +3193,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.visc_activation_volume", p.mat.visc_activation_volume, p.mat.nmat, nmat_key, true);
 
         get_numbers(vm, "mat.heat_capacity", p.mat.heat_capacity, p.mat.nmat, nmat_key, true);
+        const bool bottom_temperature = !vm.defaulted("mesh.remesh_bottom_temperature");
+        const bool bottom_reference = !vm.defaulted("mesh.remesh_bottom_temperature_reference_depth");
+        if (bottom_temperature &&
+            (!(p.mesh.remesh_bottom_temperature > 0 && std::isfinite(p.mesh.remesh_bottom_temperature)) ||
+             p.mesh.remesh_bottom_material < 0 || (p.mesh.remeshing_option != 1 && p.mesh.remeshing_option != 13)))
+            die(EXIT_CONFIG_VALUE, "An inlet temperature requires a positive value, a bottom material and remeshing option 1 or 13.");
+        if (bottom_reference) {
+            const int material = p.mesh.remesh_bottom_material;
+            if (!bottom_temperature || !std::isfinite(p.mesh.remesh_bottom_temperature_reference_depth) ||
+                !(p.mat.heat_capacity[material] > 0 && std::isfinite(p.mat.heat_capacity[material])) ||
+                !std::isfinite(p.mat.alpha[material]))
+                die(EXIT_CONFIG_VALUE, "An adiabatic bottom inlet requires a temperature, finite reference depth and valid thermal properties.");
+        }
         get_numbers(vm, "mat.therm_cond", p.mat.therm_cond, p.mat.nmat, nmat_key, true);
         if (!p.mat.conductivity_shapes.empty())
             for (double k : p.mat.therm_cond)
@@ -3242,7 +3299,14 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "Evolving permeability requires mat.porosity_model=1.");
         if (p.control.hydraulic_content_model < 0 || p.control.hydraulic_content_model > 1)
             die(EXIT_CONFIG_VALUE,"control.hydraulic_content_model must be 0 or 1.");
+        if (p.mat.porosity_model && p.control.hydraulic_content_model == 0 &&
+            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh)
+            std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
+                         "interpolates pressure and porosity without conserving fluid content.\n";
         if (p.control.hydraulic_content_model == 1) {
+            if (p.mesh.conservative_temperature_remap)
+                die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "
+                    "Set mesh.conservative_temperature_remap=false to use the finite-density heat budget.");
             if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
                   p.control.is_quasi_static && p.mat.porosity_model == 1 &&
                   (p.mat.rheol_type & MatProps::rh_elastic)))

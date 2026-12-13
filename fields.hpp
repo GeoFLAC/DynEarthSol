@@ -76,6 +76,19 @@ inline double thermal_boundary_value(const Param &param, int side)
         (side == iboundz0 ? param.bc.mantle_temperature : param.bc.surface_temperature);
 }
 
+#pragma acc routine seq
+inline double adiabatic_temperature(double temperature, double reference_depth, double gradient, double z)
+{
+    return gradient == 0. ? temperature : temperature * std::exp(-gradient*(z + reference_depth));
+}
+
+#pragma acc routine seq
+inline double thermal_boundary_value(const Param &param, int side, double z)
+{
+    return adiabatic_temperature(thermal_boundary_value(param,side),param.bc.tbc_reference_depth[side],
+                                 param.bc.tbc_adiabatic_gradient[side],z);
+}
+
 // Number of explicit substeps of at most limit that cover dt; dies with
 // message when it does not fit in an int.
 int explicit_substeps(double dt, double limit, const char *message);

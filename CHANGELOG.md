@@ -44,6 +44,24 @@ For a release, the full auto-generated list of merged pull requests is in its
   and volumetric radiogenic power over old and new cell intersections.
   Newly added volume starts with zero plastic strain and uses its prescribed
   or interpolated heating.
+- Experimental `mesh.conservative_material_remap` keeps the solid volume of each
+  material and the pore volume through remeshing, and checkpoints save the
+  `material volume fractions`. Each cell that holds more than one material is
+  cut by planes into one region per material, with normals fitted to the
+  neighbor fractions (LVIRA), so that a contact stays about one cell wide
+  through repeated remeshing. `mesh.remesh_bottom_material` sets the material
+  added beneath a restored bottom. A phase change moves each converted marker's
+  share of its material's volume in its cell, and surface deposition adds
+  `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_temperature_remap` corrects sensible heat
+  near changed cells and reports residuals left by local bounds. Nodes
+  supported entirely by unchanged cells keep their interpolated temperature.
+  Set `mesh.remesh_bottom_temperature` and optionally
+  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. Fixed temperature faces can evaluate
+  their temperature at the current depth ([#188]).
+- Improve robustness of shared 2D overlap clipping near coincident edges.
+  This applies to every overlap-based remap, including hydraulic remapping.
 - Pressure remapping corrects water content and the fixed-stress buffer on
   separate patches in the legacy model. The finite-density model recovers water
   mass and sensible heat at each node. Prescribed face values remain fixed,
@@ -131,6 +149,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `mat.porosity_model=1` evolves Biot porosity. `mat.permeability_model` selects
   Kozeny–Carman or power-law permeability, with the power set by
   `mat.permeability_exponent`. The current porosity and permeability are output.
+  In linear-storage runs, grain thermal expansion enters the porosity update
+  whenever temperature evolves. Remeshing with evolving porosity and linear
+  storage interpolates pressure and porosity without conserving fluid content.
 - `mat.pore_healing_time` enables recovery of accepted plastic pore dilation.
   The other `mat.pore_healing_*` parameters set its temperature dependence.
 - `control.hydraulic_content_model=1` evolves finite-density water mass and
@@ -139,6 +160,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   and the numerical fixed-stress buffer separately. Remeshing and restart carry
   water, solid mass and heat capacity. Hydrostatic initialization uses the
   compressible fluid equation of state.
+  Finite-density remapping owns its heat budget and requires
+  `mesh.conservative_temperature_remap=false`.
 - Richards transport uses the pore saturation law selected by
   `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
   Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
@@ -592,6 +615,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   leaks with Apple's `leaks` tool ([#181]).
 
 ### Fixed
+
+- Keep 2D conservative remapping stable when nearly coincident triangle edges
+  meet at a shared vertex.
 
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
@@ -1223,4 +1249,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 
+[#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
 [#190]: https://github.com/GeoFLAC/DynEarthSol/pull/190
