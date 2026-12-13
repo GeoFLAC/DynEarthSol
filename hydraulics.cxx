@@ -1409,8 +1409,7 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
         const int e = patch[k];
         const auto r = reference[e];
         const auto state = fluid_state(*var.mat,e,p,t,var.fluid_reference_temperature,r[fluid_phi],
-            r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery],
-            &(*var.elemmarkers)[e]);
+            r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery]);
         if (!valid_fluid(*var.mat,e,state)) return std::numeric_limits<double>::quiet_NaN();
         const double weight = r[fluid_volume]*std::exp(fraction*r[fluid_log_volume])/NODES_PER_ELEM;
         value += weight*state.density*state.water_fraction;
