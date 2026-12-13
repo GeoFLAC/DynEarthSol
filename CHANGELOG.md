@@ -57,7 +57,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
   The correction starts on patches of rebuilt cells and adds up to three
   layers of neighboring cells where needed. The log reports unresolved
-  force mismatch and the residual along allowed rigid motions.
+  force mismatch, the residual along allowed rigid motions and the platen
+  resultant. This option also integrates pressure loads over the active
+  boundary facets during the physical timesteps.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

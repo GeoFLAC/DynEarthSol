@@ -5550,9 +5550,15 @@ std::vector<char> free_velocity_components(const Param &param, const Variables &
     return free;
 }
 
-std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var)
+std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var,
+                                                  double &platen_acceleration)
 {
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
+
+    if (param.bc.vbc_z1 == 8 && !var.bnodes[iboundz1]->empty()) {
+        const int n = var.bnodes[iboundz1]->front();
+        platen_acceleration = (*var.force)[n][NDIMS-1] / (*var.mass)[n];
+    }
 
     auto acceleration = std::make_unique<array_t>(var.nnode, 0.);
     const std::vector<char> free = free_velocity_components(param, var);
@@ -5785,9 +5791,10 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
 // force target within the yield limits takes in the kept cells around its nodes, one ring at a
 // time up to max_rings rings, and is solved again.
 void correct_remapped_stress(const Param &param, Variables &var, const array_t &acceleration,
-                             const std::vector<char> &rebuilt)
+                             const std::vector<char> &rebuilt, double platen_acceleration)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    const bool has_platen = param.bc.vbc_z1 == 8;
     std::vector<char> correct(var.nelem);
     for (int e = 0; e < var.nelem; ++e) correct[e] = rebuilt[e];
     if (std::none_of(correct.begin(), correct.end(), [](char c) { return c != 0; })) return;
@@ -5943,6 +5950,20 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                 else parent[find_root(parent, support[k])] = find_root(parent, first);
             }
         }
+        // The platen has one vertical DOF shared by all its active cells.
+        // Join their solve supports without adding untouched cells.
+        if (has_platen) {
+            int plate_cell = -1;
+            for (int n : *var.bnodes[iboundz1]) {
+                const int *support = var.support.patch(n);
+                for (int k = 0; k < var.support.size(n); ++k) {
+                    const int e = support[k];
+                    if (!correct[e]) continue;
+                    if (plate_cell < 0) plate_cell = e;
+                    else parent[find_root(parent,e)] = find_root(parent,plate_cell);
+                }
+            }
+        }
         int_vec patch_of_root(var.nelem, -1), node_patch(var.nnode, -1);
         for (int n = 0; n < var.nnode; ++n) {
             if (!patch_node[n]) continue;
@@ -5961,7 +5982,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         }
         for (int e = 0; e < var.nelem; ++e)
             if (correct[e]) patches.cells[node_patch[(*var.connectivity)[e][0]]].push_back(e);
-        if (param.bc.vbc_z1 == 8)
+        if (has_platen)
             for (int n : *var.bnodes[iboundz1])
                 if (patch_node[n]) patches.platen[node_patch[n]].push_back(n);
 
@@ -5974,6 +5995,14 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                 diagonal[i] = free[i] ? 1. / diagonal[i] : 0.;
                 if (free[i]) r0[i] = (*var.force)[n][d] - (*var.mass)[n] * acceleration[n][d];
             }
+        }
+        if (has_platen) {
+            double plate_residual = 0;
+            for (int n : *var.bnodes[iboundz1])
+                plate_residual += (*var.force)[n][NDIMS-1] - (*var.mass)[n]*platen_acceleration;
+            for (const int_vec &plate : patches.platen)
+                if (!plate.empty())
+                    for (int n : plate) r0[n*NDIMS+NDIMS-1] = plate_residual/plate.size();
         }
         // Symmetric stress does no work on a rigid motion. Retain only the part
         // of the transferred force target that stress can change.
@@ -6238,6 +6267,13 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
               << "      Stress remap cells: " << rebuilt_cells << " rebuilt";
     if (rings) std::cout << " and " << ring_cells << " kept within " << rings << " rings of them";
     std::cout << ", in " << patches.nodes.size() << " patches with " << free_nodes << " free nodes\n";
+    if (has_platen) {
+        update_force(param,var,*var.force,*var.force_residual,*var.tmp_result,nullptr,0.,false);
+        double plate_residual = 0;
+        for (int n : *var.bnodes[iboundz1])
+            plate_residual += (*var.force)[n][NDIMS-1] - (*var.mass)[n]*platen_acceleration;
+        std::cout << "      Stress remap platen resultant residual: " << plate_residual << "\n";
+    }
     if (cg_fallbacks)
         std::cout << "      Stress remap: CG did not solve " << cg_fallbacks
                   << " patches. Retained the yield-limited overlap stress there.\n";
@@ -6391,7 +6427,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // 1 for each new cell that repeats no old cell (repeated_donor).
     std::vector<char> stress_rebuilt;
     if (remap_stress)
-        rs.stress_remap_acceleration = donor_stress_acceleration(param, var);
+        rs.stress_remap_acceleration = donor_stress_acceleration(param,var,rs.stress_remap_platen_acceleration);
 
     const bool spr_stress = !remap_stress && (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
@@ -6607,7 +6643,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
                                  double covered, double uncovered, const double_vec &old_porosity) {
                 if (remap_stress) {
-                    stress_rebuilt[e] = repeated_donor(overlaps, (*var.volume)[e], old.coord, old.connectivity) < 0;
+                    stress_rebuilt[e] = repeated_donor(overlaps, var.coord->view_const((*var.connectivity)[e]),
+                                                        old.coord, old.connectivity) < 0;
                 }
                 if (remap_stress && stress_rebuilt[e]) {
                     // The overlap mean of the old stress, with the injected stress on the part
@@ -6804,7 +6841,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     fluid_remap.restore(param, var, *var.ntmp);
 
     if (remap_stress)
-        correct_remapped_stress(param, var, *rs.stress_remap_acceleration, stress_rebuilt);
+        correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,
+                               rs.stress_remap_platen_acceleration);
 
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are
