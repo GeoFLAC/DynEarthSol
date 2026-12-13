@@ -7,8 +7,38 @@
 # stage and the survivors are copied onto a clean base. Deleting in a single
 # stage would not shrink the pull at all -- the parent layers would still carry
 # the files.
+#
+# The bases are pinned by digest and apt by date, as in Dockerfile.ci, so that
+# the tag, a hash of this file and the files it copies, names one image. The
+# ARGs and the base stage are the same text in both files: keep them so.
 
-FROM nvcr.io/nvidia/nvhpc:25.7-devel-cuda12.9-ubuntu24.04 AS sdk
+# ubuntu:24.04, the multi-arch index digest.
+ARG UBUNTU=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+# apt reads the Ubuntu archive as it was at this time (snapshot.ubuntu.com),
+# so the base digest and this date fix every package version, and the tag,
+# a hash of this file, names one package set. To update the packages,
+# change the date.
+ARG SNAPSHOT=20261210T000000Z
+
+FROM ${UBUNTU} AS base
+ARG SNAPSHOT
+
+# snapshot.ubuntu.com is HTTPS only, and the base image has no CA
+# certificates: without them apt ignores the snapshot and reports no error.
+# So ca-certificates comes from the live archive, before the snapshot.
+# amd64 only: the snapshot server has no ports archive (arm64 and others),
+# so a local build on arm64 takes the live archive's versions.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+ && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      echo "APT::Snapshot \"$SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot; \
+    fi \
+ && rm -rf /var/lib/apt/lists/*
+
+# The multi-arch index digest of nvhpc:25.7-devel-cuda12.9-ubuntu24.04.
+FROM nvcr.io/nvidia/nvhpc:25.7-devel-cuda12.9-ubuntu24.04@sha256:777412a2977d4feeb054d1076d6cfb74dd4afbb44c2b0225c70554bc298b9dbc AS sdk
 
 # Keep in sync with the image tag above.
 ENV NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/25.7
@@ -25,11 +55,11 @@ RUN set -eux; \
     du -sh "$NVHPC_DIR"
 
 
-# The Ubuntu release here MUST match the -ubuntu24.04 suffix of the image above:
-# nvc++ has no C++ standard library of its own and drives the system GNU
+# The Ubuntu release of base MUST match the -ubuntu24.04 suffix of the image
+# above: nvc++ has no C++ standard library of its own and drives the system GNU
 # toolchain for headers, startup files and ld, using paths baked into
 # compilers/bin/localrc when the upstream image was built.
-FROM ubuntu:24.04
+FROM base
 
 ENV NVARCH=Linux_x86_64
 ENV NVHPC_DIR=/opt/nvidia/hpc_sdk/${NVARCH}/25.7
@@ -50,15 +80,17 @@ COPY --from=sdk /opt/nvidia/hpc_sdk /opt/nvidia/hpc_sdk
 #                  submodules with it, and stops on `submodules:` without
 #                  it. The workflow also marks the checkout a safe.directory
 #                  first.
-#   ca-certificates  so those submodule fetches can reach github.com.
+#   ca-certificates  (from the base stage) so those submodule fetches can
+#                  reach github.com.
 #   cmake          configures the mmg submodule.
 #   python3        the Makefile maps each build feature to its objects with
 #                  utils/gen_feature_deps.py; without it every object
 #                  depends on every feature.
+# upgrade: brings the base image's own packages to the snapshot date.
 RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
     DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-install-recommends \
-    ca-certificates \
     cmake \
     g++ \
     gcc \
@@ -70,7 +102,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Fail here, while the image is still being built, rather than after it has been
-# pushed to the :latest tag that every GPU branch pulls. The flags mirror what
+# pushed under the tag that the nvc build jobs pull. The flags mirror what
 # the workflow's three make variants actually use, so that a prune which removed
 # something they need cannot reach the tag.
 COPY docker/acc_check.cxx docker/nvcc_check.cu /tmp/

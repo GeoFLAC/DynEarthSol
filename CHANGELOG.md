@@ -580,6 +580,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Keep 2D conservative remapping stable when nearly coincident triangle edges
+  meet at a shared vertex.
+
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other

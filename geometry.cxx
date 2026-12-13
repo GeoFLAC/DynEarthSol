@@ -2602,28 +2602,40 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale,integrate_shape_products,
                 integrate_first_moments);
 #else
-    // Sutherland–Hodgman clipping retains the cyclic order of the polygon.
-    // A line can add at most one vertex to a convex polygon, so the buffers hold
-    // every exact result; a polygon that roundoff bends can add more.
-    Point vertices[2][N + MAX_PLANE];
+    // Even if roundoff splits the inside arc, one pass retains k of n
+    // vertices and adds at most 2*min(k,n-k) crossings. Three passes
+    // starting with a triangle therefore need at most 4, 6 and 9 slots.
+    Point vertices[2][9];
     std::copy(old.begin(), old.end(), vertices[0]);
     int count = N, active = 0;
+    const Real dx = current[1][0]-current[0][0], dy = current[1][1]-current[0][1];
+    const Real sense = std::copysign(Real{1},dx*(current[2][1]-current[0][1]) - dy*(current[2][0]-current[0][0]));
+    const auto same_point = [](const Point &a, const Point &b) {
+        for (int d = 0; d < NDIMS; ++d)
+            if (std::fabs(a[d]-b[d]) > 4*std::numeric_limits<Real>::epsilon()*
+                std::max(std::fabs(a[d]),std::fabs(b[d]))) return false;
+        return true;
+    };
     for (int p = 0; p < N; ++p) {
-        Plane plane;
-        std::copy_n(current_shape.coefficient[p], N, plane.begin());
+        const Point &start = current[(p+1)%N], &end = current[(p+2)%N];
+        const Real ex = end[0]-start[0], ey = end[1]-start[1];
+        const auto side = [&](const Point &q) {
+            const Real lhs = ex*(q[1]-start[1]), rhs = ey*(q[0]-start[0]);
+            const Real det = lhs - rhs;
+            const Real roundoff = 4*std::numeric_limits<Real>::epsilon()*(std::fabs(lhs)+std::fabs(rhs));
+            return std::fabs(det) <= roundoff ? Real{0} : sense*det;
+        };
         const Point *in = vertices[active];
         Point *out = vertices[1 - active];
         int kept = 0;
-        auto keep = [&](const Point &q) {
-            if (kept == N + MAX_PLANE)
-                die(EXIT_INTERNAL_ASSERT, "Triangle clip exceeds its vertex bound.");
-            out[kept++] = q;
+        const auto keep = [&](const Point &q) {
+            if (!kept || !same_point(q,out[kept-1])) out[kept++] = q;
         };
         Point a = in[count - 1];
-        Real av = evaluate(plane, a);
+        Real av = side(a);
         for (int k = 0; k < count; ++k) {
             const Point &b = in[k];
-            const Real bv = evaluate(plane, b);
+            const Real bv = side(b);
             if ((av < 0 && bv > 0) || (av > 0 && bv < 0)) {
                 const Real t = av / (av - bv);
                 keep({a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])});
@@ -2632,6 +2644,7 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
             a = b;
             av = bv;
         }
+        if (kept > 1 && same_point(out[0],out[kept-1])) --kept;
         if (kept < N) return result;
         count = kept;
         active = 1 - active;
