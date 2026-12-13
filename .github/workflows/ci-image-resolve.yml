@@ -100,7 +100,13 @@ jobs:
           inspect
           echo "$image: exists=$exists, can push=$CAN_PUSH"
           if [[ "$exists" == false && "$CAN_PUSH" != true ]]; then
-            echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
+            # A draft pull request starts ci-image-build.yml and every caller,
+            # of either image. A re-run checks out this run's merge commit again,
+            # so after master moves it needs another tag than the draft's run
+            # builds.
+            echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer can push this branch to $GITHUB_REPOSITORY and open a draft pull request from it, whose run builds the image; then start a new run of this pull request (close and reopen it), not a re-run."
+            echo "To run the jobs on this image locally, build it in the repository's root and run their steps in it (amd64: the Dockerfiles pin amd64 paths and packages):"
+            echo "  docker build --platform linux/amd64 -t $image -f ${FILES%% *} ."
             exit 1
           fi
           # A change of an image's files starts ci-image-build.yml and the
