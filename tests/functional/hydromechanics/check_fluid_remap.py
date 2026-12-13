@@ -196,8 +196,9 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, fr
     return result
 
 
-def continuation(exe, folder, cfg, rows):
-    checkpoint = next(r['frame'] for r in rows if r['steps'] == 1)
+def continuation(exe, folder, cfg, rows, checkpoint=None):
+    if checkpoint is None:
+        checkpoint = next(r['frame'] for r in rows if r['steps'] == 1)
     cfg['sim'].update(modelname='continued', is_restarting='true',
         restarting_from_modelname=str(folder/'flow'), restarting_from_frame=str(checkpoint))
     run_des(exe, folder, 'restart', cfg)
@@ -911,20 +912,28 @@ def damage_repair_neighborhood(x, cells, flags, center, threshold):
     raise AssertionError(f'could not create a local mesh repair near {center}')
 
 
-def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False):
+def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *, finite_density=False):
     cfg = stationary_remesh_configuration(dim)
     cfg['sim'].update(max_steps='0')
     cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
                        resolution='.23' if dim == 2 else '.28', smallest_size='.12',
                        min_quality='.1', remeshing_option='13',
                        mmg_remesh_defensive_quality_ratio='1.1', mmg_remesh_size_recovery_ratio='0')
-    cfg['control'].update(has_moving_mesh='false', has_PT='true')
+    cfg['control'].update(has_moving_mesh=str(finite_density).lower(), has_PT='true')
     if thermal:
         cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true')
         cfg['mat'].update(alpha='[0]', fluid_alpha='[2e-4]')
     if law is not None:
         cfg['mat'].update(pore_saturation_options(law))
         cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
+    if finite_density:
+        assert thermal
+        cfg['control'].update(hydraulic_content_model='1', has_darcy_heat_advection='true',
+                              has_poroelastic_pressure_feedback='true', is_quasi_static='true')
+        cfg['mat'].update(porosity_model='1', fluid_heat_capacity='[4180]', therm_cond='[0]')
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='30000', temperature_option='4',
+                         temperature_background='273', temperature_anomaly_amplitude='0')
+        reset_boundaries(cfg['bc'], tbc='0')
     seed = run_model(exe, folder, cfg, 'seed')
     assert seed.ndims == dim
     x, cells, flags = (seed.read_field(0, name) for name in ('coordinate', 'connectivity', 'bcflag'))
@@ -937,6 +946,8 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False):
 
     pressure = (3e4 if law is None else -2e4) + 7e3*np.sin(4*x[:, 0])*np.cos(3*x[:, -1])
     increment = 4e3*np.cos(3*x[:, 0])*np.sin(2*x[:, -1])
+    if finite_density:
+        increment.fill(0.)
     mat = material_properties(cfg)
     alpha = mat['biot']
     mechanical = pressure + increment
@@ -1007,6 +1018,24 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False):
     changed_cells = new_cells[np.any(movable[new_cells], axis=1)]
     xs = new_x[changed_cells, 0]
     assert np.all((xs.max(axis=1) < 4) | (xs.min(axis=1) > 4))
+    if finite_density:
+        temp_before = flow.read_field(before, 'temperature')
+        temp_after = flow.read_field(after, 'temperature')
+        np.testing.assert_array_equal(temp_after[untouched], temp_before[donor[untouched]])
+
+        def finite_inventory(frame, points):
+            mass = flow.read_field(frame, 'fluid mass')
+            capacity = flow.read_field(frame, 'solid heat capacity')
+            temperature = flow.read_field(frame, 'temperature')
+            energy = (capacity + 4180*mass)*temperature
+            left = points[:, 0] < 4
+            return np.array([[mass[region].sum(), energy[region].sum()] for region in (left, ~left)])
+
+        target = finite_inventory(before, x)
+        actual = finite_inventory(after, new_x)
+        np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
+        return dict(case='two-finite-density-repairs', untouched_nodes=int(untouched.sum()),
+                    nodes=len(new_x), water_and_heat_relative_residuals=((actual-target)/target).tolist())
     target = side_content(x, cells, pressure, increment, flow.read_field(before, 'temperature') if thermal else None)
     actual = side_content(new_x, new_cells, p_new, dp_new, flow.read_field(after, 'temperature') if thermal else None)
     np.testing.assert_allclose(actual, target, rtol=1e-9, atol=1e-16)

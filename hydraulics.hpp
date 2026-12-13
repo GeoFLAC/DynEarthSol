@@ -617,6 +617,7 @@ private:
     double matrix_total = 0, matrix_mapped = 0, matrix_magnitude = 0;
     Array2D<double,6*NODES_PER_ELEM> inventory;
     Array2D<double,6> projected;
+    uchar_vec rebuilt_inventory_cell;
     double physical_total[6] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;

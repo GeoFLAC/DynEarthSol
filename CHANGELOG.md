@@ -589,6 +589,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Finite-density remeshing restores water mass and sensible heat on local
+  repair patches. Prescribed face pressure is reapplied at the remesh time,
+  and the resulting water and heat exchange is accounted for at the boundary.
 - Restoring an impermeable bottom after remeshing preserves the partially
   saturated state of new material at wet and dry contacts. Saturated basal
   extensions retain the hydrostatic pressure increase.

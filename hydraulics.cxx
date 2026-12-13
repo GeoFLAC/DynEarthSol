@@ -2285,7 +2285,10 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     }
     const bool mixed = std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
                        param.ic.porosity.end();
-    if (nonlinear) projected.resize(var.nnode,0.0);
+    if (nonlinear) {
+        projected.resize(var.nnode,0.0);
+        rebuilt_inventory_cell.assign(var.nelem,1);
+    }
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
     if (hydraulic) outside.resize(var.nelem,0.0);
     if (fluid) budget.resize(var.nelem);
@@ -2319,6 +2322,44 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
         double strain_adjustment = 0;
         double plastic_content = 0, pending_plastic_content = 0;
+        if (nonlinear) {
+            const auto distance2 = [](const auto &a, const auto &b) {
+                double sum = 0;
+                for (int d = 0; d < NDIMS; ++d) {
+                    const double delta = a[d]-b[d];
+                    sum += delta*delta;
+                }
+                return sum;
+            };
+            for (const auto &[old, overlap] : overlaps) {
+                if (std::fabs(overlap.volume - volume) > 1e-12*volume) continue;
+                const auto old_cell = old_coordinate.view_const(old_connectivity[old]);
+                const auto new_nodes = (*var.connectivity)[e];
+                double edge2 = 0;
+                for (int i = 0; i < NODES_PER_ELEM; ++i)
+                    for (int j = 0; j < i; ++j)
+                        edge2 = std::max(edge2,distance2(old_cell[i],old_cell[j]));
+                std::array<int,NODES_PER_ELEM> match;
+                match.fill(-1);
+                for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                    const auto point = (*var.coord)[new_nodes[i]];
+                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                        if (distance2(point,old_cell[j]) <= 1e-18*edge2) {
+                            match[i] = j;
+                            break;
+                        }
+                    }
+                }
+                if (std::all_of(match.begin(),match.end(),[](int node) { return node >= 0; })) {
+                    rebuilt_inventory_cell[e] = 0;
+                    // Lumped nodal inventory is already on the same support.
+                    for (int i = 0; i < NODES_PER_ELEM; ++i)
+                        for (int k = 0; k < 6; ++k)
+                            projected[new_nodes[i]][k] += volume/NODES_PER_ELEM*inventory[old][k*NODES_PER_ELEM+match[i]];
+                    break;
+                }
+            }
+        }
         for (const auto &[old, overlap] : overlaps) {
             if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
             if (transfer_plastic) {
@@ -2357,7 +2398,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                         if (var.matrix_pressure)
                             matrix_mapped += weight*old_content[old][2*NODES_PER_ELEM+j];
                     }
-                    if (nonlinear)
+                    if (nonlinear && rebuilt_inventory_cell[e])
                         for (int k = 0; k < 6; ++k)
                             projected[(*var.connectivity)[e][i]][k] += weight*inventory[old][k*NODES_PER_ELEM+j];
                 }
@@ -2385,7 +2426,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 }
                 die(EXIT_MESH_QUALITY,"Overlapping donor cells in fluid remapping.");
             }
-            if (std::fabs(outside[e][j]) < 1e-12*volume) outside[e][j] = 0;
+            if (std::fabs(outside[e][j]) < 1e-12*volume ||
+                (nonlinear && !rebuilt_inventory_cell[e])) outside[e][j] = 0;
         }
     });
     if (!old_porous.empty()) {
@@ -2659,8 +2701,6 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
 
 void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
 {
-    // Only the global free-boundary inventories are constraints. Enforcing a
-    // locally mapped mass at every node can create large interpolation spikes.
     Array2D<double,6> target(projected);
     const auto volume = lumped_volume(var);
     const double cf = var.mat->cp_fluid(0);
@@ -2686,16 +2726,21 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var, const d
             }
         }
     }
+    // Keep the interpolated pressure as the constitutive reference while
+    // reconstructing the inventory against the actual face pressure.
+    double_vec recovered_pressure(*var.ppressure);
     uint_vec free_p(var.nnode), free_t(var.nnode);
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
-    int pressures = 0, temperatures = 0;
+    double boundary_value[nbdrytypes_hydro] = {};
+    if (faces.prescribed) hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
     for (int n = 0; n < var.nnode; ++n) {
+        const int side = pressure_boundary(n, var, faces, porous_tags);
+        free_p[n] = side < 0;
+        prescribed_pressure(faces, side, boundary_value, recovered_pressure[n]);
         double fixed;
-        free_p[n] = pressure_boundary(n, var, faces, porous_tags) < 0;
         free_t[n] = thermal && !prescribed_temperature(param,var,n,fixed);
-        pressures += free_p[n]; temperatures += free_t[n];
         if (!(target[n][0] >= 0 && target[n][2] > 0 && target[n][3] >= 0 &&
               target[n][4] > 0 && volume[n] > 0))
             die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive physical inventory.");
@@ -2705,71 +2750,134 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var, const d
     }
     const double mass_scale = physical_mapped[0].sum + imported[0].sum;
     const double heat_scale = physical_mapped[4].sum + imported[4].sum;
-    const double mass_tolerance = 512*std::numeric_limits<double>::epsilon()*mass_scale;
-    const double heat_tolerance = 512*std::numeric_limits<double>::epsilon()*heat_scale;
-    auto evaluate = [&](double dp, double dt, double residual[2], double jacobian[2][2]) {
-        CompensatedSum mass_residual, heat_residual;
-        for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j) jacobian[i][j] = 0;
-        for (int n = 0; n < var.nnode; ++n) {
-            const double p = (*var.ppressure)[n]+free_p[n]*dp, t = (*var.temperature)[n]+free_t[n]*dt;
-            double mp, mt;
-            const double mass = current_fluid_content(param,var,n,p,t,mp,mt);
-            if (!(mass >= 0 && std::isfinite(mass) && t > 0 && std::isfinite(t))) return false;
-            if (free_p[n]) {
-                mass_residual.add(mass-target[n][0]);
-                jacobian[0][0] += mp;
-                if (free_t[n]) jacobian[0][1] += mt;
-            }
-            if (free_t[n]) {
-                // A pressure reservoir carries cf*T*dM. Using its target mass
-                // here incorporates that natural boundary enthalpy exactly.
-                const double capacity = target[n][3]+cf*(free_p[n] ? mass : target[n][0]);
-                heat_residual.add(capacity*t-target[n][4]);
-                jacobian[1][1] += capacity;
-                if (free_p[n]) {
-                    jacobian[1][0] += cf*t*mp;
-                    jacobian[1][1] += cf*t*mt;
+    const double roundoff = 512*std::numeric_limits<double>::epsilon();
+    const double mass_tolerance = roundoff*mass_scale;
+    const double heat_tolerance = roundoff*heat_scale;
+
+    // A nodal inventory contains the storage of every incident cell. Join
+    // active nodes that share any of that support, including retained cells.
+    uchar_vec active(var.nnode,0);
+    for (int e = 0; e < var.nelem; ++e)
+        if (rebuilt_inventory_cell[e])
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                active[(*var.connectivity)[e][j]] = 1;
+    for (int n = 0; n < var.nnode; ++n) {
+        if (active[n]) continue;
+        double mp, mt;
+        const double t = (*var.temperature)[n];
+        const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
+        const double energy = (target[n][3]+cf*(free_p[n] ? mass : target[n][0]))*t;
+        // Constitutive changes can alter the inventory of a coincident cell.
+        const auto different = [roundoff](double a, double b) {
+            return std::fabs(a-b) > roundoff*std::max(a,b);
+        };
+        active[n] = (free_p[n] && different(mass,target[n][0])) ||
+                    (free_t[n] && different(energy,target[n][4]));
+    }
+
+    uchar_vec visited_cell(var.nelem,0);
+    double_vec temperature_shift(var.nnode,0);
+    double max_pressure_shift = 0, max_temperature_shift = 0;
+    int patches = 0;
+    int_vec patch;
+    for (int seed = 0; seed < var.nnode; ++seed) {
+        if (!active[seed]) continue;
+        patch.assign(1,seed);
+        active[seed] = 0;
+        ++patches;
+        bool pressures = false, temperatures = false;
+        CompensatedSum patch_mass, patch_heat;
+        for (std::size_t i = 0; i < patch.size(); ++i) {
+            const int n = patch[i];
+            pressures = pressures || free_p[n];
+            temperatures = temperatures || free_t[n];
+            patch_mass.add(target[n][0]);
+            patch_heat.add(target[n][4]);
+            const int *support = var.support.patch(n);
+            for (int k = 0; k < var.support.size(n); ++k) {
+                const int e = support[k];
+                if (visited_cell[e]) continue;
+                visited_cell[e] = 1;
+                for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                    const int neighbor = (*var.connectivity)[e][j];
+                    if (!active[neighbor]) continue;
+                    active[neighbor] = 0;
+                    patch.push_back(neighbor);
                 }
             }
         }
-        if (!pressures) jacobian[0][0] = 1;
-        if (!temperatures) jacobian[1][1] = 1;
-        residual[0] = mass_residual.sum;
-        residual[1] = heat_residual.sum;
-        return std::isfinite(residual[0]) && std::isfinite(residual[1]);
-    };
-    auto norm = [&](const double r[2]) {
-        const double water = r[0] == 0 ? 0 : std::fabs(r[0])/mass_tolerance;
-        return std::max(water,std::fabs(r[1])/heat_tolerance);
-    };
-    double dp = 0, dt = 0;
-    bool converged = false;
-    for (int iteration = 0; iteration < 100; ++iteration) {
-        double residual[2], jacobian[2][2];
-        if (!evaluate(dp,dt,residual,jacobian)) break;
-        if (norm(residual) <= 1) { converged = true; break; }
-        const double determinant = jacobian[0][0]*jacobian[1][1]-jacobian[0][1]*jacobian[1][0];
-        if (!(determinant > 0 && std::isfinite(determinant))) break;
-        double pstep = (jacobian[0][1]*residual[1]-jacobian[1][1]*residual[0])/determinant;
-        double tstep = (jacobian[1][0]*residual[0]-jacobian[0][0]*residual[1])/determinant;
-        bool accepted = false;
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            double next[2], tangent[2][2];
-            if (evaluate(dp+pstep,dt+tstep,next,tangent) && norm(next) < norm(residual)) {
-                dp += pstep; dt += tstep; accepted = true; break;
+        const double patch_mass_tolerance = roundoff*patch_mass.sum;
+        const double patch_heat_tolerance = roundoff*patch_heat.sum;
+        auto evaluate = [&](double dp, double dt, double residual[2], double jacobian[2][2]) {
+            CompensatedSum mass_residual, heat_residual;
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j) jacobian[i][j] = 0;
+            for (int n : patch) {
+                const double p = recovered_pressure[n]+free_p[n]*dp, t = (*var.temperature)[n]+free_t[n]*dt;
+                double mp, mt;
+                const double mass = current_fluid_content(param,var,n,p,t,mp,mt);
+                if (!(mass >= 0 && std::isfinite(mass) && t > 0 && std::isfinite(t))) return false;
+                if (free_p[n]) {
+                    mass_residual.add(mass-target[n][0]);
+                    jacobian[0][0] += mp;
+                    if (free_t[n]) jacobian[0][1] += mt;
+                }
+                if (free_t[n]) {
+                    // A pressure reservoir carries cf*T*dM. Using its target mass
+                    // here incorporates that natural boundary enthalpy exactly.
+                    const double capacity = target[n][3]+cf*(free_p[n] ? mass : target[n][0]);
+                    heat_residual.add(capacity*t-target[n][4]);
+                    jacobian[1][1] += capacity;
+                    if (free_p[n]) {
+                        jacobian[1][0] += cf*t*mp;
+                        jacobian[1][1] += cf*t*mt;
+                    }
+                }
             }
-            pstep *= .5; tstep *= .5;
+            if (!pressures) jacobian[0][0] = 1;
+            if (!temperatures) jacobian[1][1] = 1;
+            residual[0] = mass_residual.sum;
+            residual[1] = heat_residual.sum;
+            return std::isfinite(residual[0]) && std::isfinite(residual[1]);
+        };
+        auto norm = [&](const double r[2]) {
+            const double water = r[0] == 0 ? 0 : std::fabs(r[0])/patch_mass_tolerance;
+            return std::max(water,std::fabs(r[1])/patch_heat_tolerance);
+        };
+        double dp = 0, dt = 0;
+        bool converged = false;
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            double residual[2], jacobian[2][2];
+            if (!evaluate(dp,dt,residual,jacobian)) break;
+            if (norm(residual) <= 1) { converged = true; break; }
+            const double determinant = jacobian[0][0]*jacobian[1][1]-jacobian[0][1]*jacobian[1][0];
+            if (!(determinant > 0 && std::isfinite(determinant))) break;
+            double pstep = (jacobian[0][1]*residual[1]-jacobian[1][1]*residual[0])/determinant;
+            double tstep = (jacobian[1][0]*residual[0]-jacobian[0][0]*residual[1])/determinant;
+            bool accepted = false;
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                double next[2], tangent[2][2];
+                if (evaluate(dp+pstep,dt+tstep,next,tangent) && norm(next) < norm(residual)) {
+                    dp += pstep; dt += tstep; accepted = true; break;
+                }
+                pstep *= .5; tstep *= .5;
+            }
+            if (!accepted) break;
         }
-        if (!accepted) break;
+        if (!converged) die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
+        for (int n : patch) {
+            if (free_p[n] && dp != 0) recovered_pressure[n] += dp;
+            if (free_t[n]) temperature_shift[n] = dt;
+        }
+        max_pressure_shift = std::max(max_pressure_shift,std::fabs(dp));
+        max_temperature_shift = std::max(max_temperature_shift,std::fabs(dt));
     }
-    if (!converged) die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
     CompensatedSum boundary, carried, reaction, numerical_reset;
     CompensatedSum remaining_mass, remaining_heat;
     for (int n = 0; n < var.nnode; ++n) {
         double mp, mt;
-        const double t = (*var.temperature)[n]+free_t[n]*dt;
-        const double mass = current_fluid_content(param,var,n,(*var.ppressure)[n]+free_p[n]*dp,t,mp,mt);
+        const double t = (*var.temperature)[n]+temperature_shift[n];
+        const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
         const double water_reaction = free_p[n] ? 0 : mass-target[n][0];
         const double heat_reaction = cf*t*water_reaction;
         const double energy = (target[n][3]+cf*mass)*t;
@@ -2781,22 +2889,24 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var, const d
     if (std::fabs(remaining_mass.sum-mass_scale-boundary.sum) > 2*mass_tolerance ||
         std::fabs(remaining_heat.sum-heat_scale-carried.sum-reaction.sum) > 2*heat_tolerance)
         die(EXIT_INTERNAL_ASSERT,"Fluid remap fails its physical inventory constraints.");
-    for (int n = 0; n < var.nnode; ++n) {
-        (*var.ppressure)[n] += free_p[n]*dp;
-        (*var.dppressure)[n] -= free_p[n]*dp;
-        (*var.temperature)[n] += free_t[n]*dt;
-        (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][5]/volume[n];
-        (*var.fluid_split)[n] = free_p[n] ? target[n][1] : 0;
-    }
     for (int e = 0; e < var.nelem; ++e) {
         double pressure_change = 0, temperature_change = 0;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = (*var.connectivity)[e][j];
-            pressure_change += free_p[n]*dp/NODES_PER_ELEM;
-            temperature_change += free_t[n]*dt/NODES_PER_ELEM;
+            pressure_change += (recovered_pressure[n]-(*var.ppressure)[n])/NODES_PER_ELEM;
+            temperature_change += temperature_shift[n]/NODES_PER_ELEM;
         }
         (*var.pore_strain)[e] += var.mat->beta_mineral(e)*pressure_change-
                                    var.mat->alpha_solid(e)*temperature_change;
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        const double pressure_change = recovered_pressure[n]-(*var.ppressure)[n];
+        // Keep the pending fixed-stress reference p + dp.
+        if (pressure_change != 0) (*var.dppressure)[n] -= pressure_change;
+        (*var.ppressure)[n] = recovered_pressure[n];
+        if (temperature_shift[n] != 0) (*var.temperature)[n] += temperature_shift[n];
+        (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][5]/volume[n];
+        (*var.fluid_split)[n] = free_p[n] ? target[n][1] : 0;
     }
     CompensatedSum actual;
     for (int n = 0; n < var.nnode; ++n) actual.add(nodal_fluid_mass(param,var,n));
@@ -2804,8 +2914,10 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var, const d
         die(EXIT_INTERNAL_ASSERT,"Fluid remap reconstruction changes its anchored mass.");
     std::printf("    Fluid mass remap: removed/added/boundary [kg] = %.17g %.17g %.17g; numerical reset [kg] = %.17g\n",
                 physical_total[0]-physical_mapped[0].sum,imported[0].sum,boundary.sum,numerical_reset.sum);
-    std::printf("    Sensible heat remap: removed/added/carried/reaction [J] = %.17g %.17g %.17g %.17g; dp/dT = %.17g %.17g\n",
-                physical_total[4]-physical_mapped[4].sum,imported[4].sum,carried.sum,reaction.sum,dp,dt);
+    std::printf("    Sensible heat remap: removed/added/carried/reaction [J] = %.17g %.17g %.17g %.17g;\n",
+                physical_total[4]-physical_mapped[4].sum,imported[4].sum,carried.sum,reaction.sum);
+    std::printf("    Finite-density remap patches: %d; maximum |dp| [Pa] / |dT| [K] = %.17g %.17g\n",
+                patches,max_pressure_shift,max_temperature_shift);
     std::printf("    Solid remap: removed/added mass [kg] = %.17g %.17g; capacity [J/K] = %.17g %.17g\n",
                 physical_total[2]-physical_mapped[2].sum,imported[2].sum,
                 physical_total[3]-physical_mapped[3].sum,imported[3].sum);
