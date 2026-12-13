@@ -72,6 +72,18 @@ public:
     double summary_vmin[3];      // extremes of the velocities sent (m/yr)
     double summary_vmax[3];
 
+    // OpenMP thread count override applied only around the run_and_get_erosion() call
+    // below. -1 (default) = no override, GoSPL's underlying PETSc/BLAS calls inherit
+    // whatever OpenMP thread count DES itself is currently using. DES's own thread
+    // count (captured via omp_get_max_threads() just before the override is applied) is
+    // restored immediately after the call returns. This is an unconditional override,
+    // not a ceiling: setting it above DES's own thread count gives GoSPL *more*
+    // threads than DES uses, not fewer. In the typical case, DES needs more threads
+    // than GoSPL does (DES solves the full 3D volume mesh every step; GoSPL's step only
+    // touches its own, usually much smaller, surface mesh), so gospl_thread_count is
+    // normally set lower than DES's own thread count, not higher.
+    int gospl_thread_count;
+
     /**
      * Add one coupling event to the running summary.
      *

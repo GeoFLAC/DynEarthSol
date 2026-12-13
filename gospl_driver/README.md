@@ -252,6 +252,42 @@ scheme.
    DES then sets   z_surface ← z_surface + Δh
 ```
 
+### Performance Note: GoSPL's Step Cost Is Mostly Parallel
+
+GoSPL prints its own `--- step done in X s` line using Python's `time.process_time()`, which is **CPU time summed across all threads of the process**, not wall-clock time. Because GoSPL is embedded in the same OS process as DES (via the `gospl_driver` C++↔Python bridge), it inherits the process's `OMP_NUM_THREADS` setting, and the numerical libraries it calls into underneath — PETSc's solves and numpy's BLAS/LAPACK backend — are themselves OpenMP-parallel, even though no line of GoSPL's own Python code spawns a thread.
+
+Bracketing the actual call (from DES's `vel DES->GoSPL...` print just before the call to GoSPL's own `step done in...` print just after it returns) against `/proc/<pid>/stat`'s `utime+stime` confirms this empirically, at `OMP_NUM_THREADS=4`:
+
+| Wall-clock time | CPU time (all threads) | ratio |
+|---|---|---|
+| ~1.04 s | ~4.1–4.3 s | ~4.0 |
+
+So a step logged as "5 s" is really costing about **1 s of real time**, using close to all available cores for that second. DES's own OpenMP regions and GoSPL/PETSc/BLAS's OpenMP regions never run concurrently — `use_gospl()` is a single blocking call from DES's serial main loop, so the two sides take turns on the same core budget rather than contending for it. When estimating wall-clock cost of a run from the logged GoSPL step times, divide by the thread count (`OMP_NUM_THREADS`) rather than taking the printed number at face value.
+
+**Caveat — the ratio shows cores were busy, not that the speedup is linear.** A CPU/wall ratio of ~4.0 means roughly 4 threads were each busy nearly the whole time, which is strong evidence the work is genuinely parallelized rather than contained in a small region of an otherwise-serial step. It does **not** by itself prove that the same step under `OMP_NUM_THREADS=1` would take exactly 4× as long. Some of the ~1 s is likely real parallel work in PETSc's solves and BLAS calls, which tends to scale well for problems this size — but any part that is inherently serial (Python-level orchestration, GIL-bound bookkeeping, data marshaling between DES and GoSPL) would take the same wall time regardless of thread count. By Amdahl's law, that serial remainder means the true single-thread time is more likely somewhat *less* than 4× the current wall time (e.g. 2–3×) rather than a full 4×. Confirming the exact figure would require timing the same call directly under `OMP_NUM_THREADS=1` vs `=4` in isolation — not yet done here.
+
+**Known issue — for this example's problem size, GoSPL's step does not appear to scale past ~4 OpenMP threads, regardless of how many are available.** On a 64-core/128-thread machine (plenty of headroom — `OMP_NUM_THREADS=16` is nowhere near oversubscribing it), repeating the bracketing measurement above at `OMP_NUM_THREADS=16`, on the `gaussian-weakzone-3d-with-gospl.cfg` example (`gospl_mesh_resolution = 500` → GoSPL mesh of **9195 surface nodes**), gave:
+
+| Wall-clock time | CPU time (all threads) | ratio |
+|---|---|---|
+| ~1.035 s | ~17.0–17.4 s | ~16.7 |
+
+The wall-clock time is **unchanged** from the 4-thread case (~1.035 s either way) — going from 4 to 16 threads bought no speedup at all, even though 16 real cores were available to use. The extra CPU-seconds consumed (~17s vs ~4s) reflect genuine thread activity, not idle spinning from oversubscription — at **this mesh size (9195 nodes)** there just isn't enough independent parallel work to keep more than ~4 threads usefully busy; the exact bottleneck (problem size itself, a PETSc/BLAS internal thread cap, memory bandwidth) hasn't been isolated.
+
+**This plateau is specific to this example's mesh size, not a general property of GoSPL.** A finer `gospl_mesh_resolution` (more GoSPL surface nodes) would give PETSc's solves and the BLAS calls more independent work per step, and the thread count at which the benefit plateaus would likely be higher too — this has not been measured. Don't assume "~4 threads" is the right value for a different problem; re-run the same wall-clock/CPU-time bracketing (see above) at that problem's own mesh size before picking a `gospl_thread_count`.
+
+#### Overriding GoSPL's thread count independently of DES's (`gospl_thread_count`)
+
+For this example's mesh size, GoSPL's step shows no benefit from more than ~4 threads (see above), so it's wasteful here to let it use DES's full thread count. To override it independently, set in `[control]`:
+
+```
+gospl_thread_count = 4   # thread count during GoSPL calls only; -1 (default) = no override
+```
+
+`GoSPLDriver::run_and_get_erosion()` calls `omp_set_num_threads(gospl_thread_count)` immediately before invoking GoSPL, and restores DES's own thread count (captured via `omp_get_max_threads()`) immediately after the call returns — so this only affects the GoSPL portion of each coupling cycle, not DES's own stepping.
+
+**This is an unconditional override, not a ceiling** — setting `gospl_thread_count` above DES's own thread count gives GoSPL *more* threads than DES uses during that call, not fewer. In practice it should normally be set *lower* than DES's own thread count, not higher: when DES is coupled to GoSPL it is solving the full 3D volume mesh every mechanical step, which generally needs more threads to keep up than GoSPL's step does, since GoSPL only touches its own (often much smaller) surface mesh. So the usual pattern is a higher `OMP_NUM_THREADS` for DES's own stepping and a lower `gospl_thread_count` for GoSPL's share of each coupling cycle — not the reverse.
+
 ### Known Limitations
 
 - **Coupling interval is a trigger, not a clamp.** In `gospl_coupling_mode = time`, `gospl_coupling_interval_in_yr` only gates *when* coupling fires (`accumulated_dt >= gospl_coupling_interval_in_yr`); the `dt` actually passed to GoSPL is `accumulated_dt` itself. If DES's adaptive `dt` exceeds the configured interval, coupling fires every DES step and GoSPL's Δt silently becomes DES's `dt` instead of the configured value — there is no sub-stepping or truncation back to the nominal interval.

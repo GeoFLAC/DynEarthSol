@@ -678,6 +678,16 @@ static void declare_parameters(opt::Registry &cfg,
          "Fraction of grid spacing to randomly perturb node positions (0-1). 0 = regular grid, 0.3 = moderate perturbation to avoid grid artifacts.")
         ("control.gospl_mesh_padding", opt::value<double>(&p.control.gospl_mesh_padding)->default_value(0.1),
          "Fractional extension of the GoSPL mesh beyond the DES domain on each side (default: 0.1 = 10%). Keeps DES nodes in the interior of GoSPL's mesh, away from boundary artifacts.")
+        ("control.gospl_thread_count", opt::value<int>(&p.control.gospl_thread_count)->default_value(-1),
+         "Override the OpenMP thread count used by GoSPL's underlying PETSc/BLAS calls during each coupling step "
+         "only (default: -1 = no override, inherit DES's own OMP_NUM_THREADS). DES's own thread count is restored "
+         "immediately after the GoSPL call returns, so this only affects the GoSPL portion of each coupling cycle. "
+         "This is not a ceiling: a value above DES's own thread count gives GoSPL *more* threads than DES uses, not "
+         "fewer. Normally set lower than DES's own count: DES solves the full 3D volume mesh every step and "
+         "typically needs more threads, while GoSPL's step only touches its own, usually smaller, surface mesh and "
+         "may not scale past a few threads for a given mesh size (observed to plateau around 4 threads on a "
+         "~9000-node GoSPL mesh; re-measure for other mesh sizes) — letting it use DES's full thread count can waste "
+         "CPU cycles there for no speed benefit.")
         ("control.terrig_sediment_diffusivity",opt::value<double>(&p.control.terrig_sediment_diffusivity)->default_value(3.17e-6),
          "Submarine diffusion coefficient (=100 m^2/yr, Kaufman et al., 1991) (in m^2/s).")
         ("control.terrig_depth_coefficient",opt::value<double>(&p.control.terrig_depth_coefficient)->default_value(5e-4),

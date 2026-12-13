@@ -251,6 +251,13 @@ struct Control {
     double gospl_mesh_resolution;  // GoSPL mesh spacing (default: -1 = auto)
     double gospl_mesh_perturbation;  // Grid perturbation factor 0-1 (default: 0, 0.3=moderate)
     double gospl_mesh_padding;       // Fractional padding beyond DES domain on each side (default: 0.1)
+    int    gospl_thread_count;       // Override OpenMP thread count (PETSc/BLAS) during the GoSPL call only;
+                                      // -1 (default) = no override, inherit whatever OMP_NUM_THREADS DES itself uses.
+                                      // DES's own thread count is restored immediately after the call returns.
+                                      // Not a ceiling: a value above DES's own thread count gives GoSPL more
+                                      // threads than DES uses, not fewer. Normally set lower than DES's own count,
+                                      // since DES (solving the full 3D volume mesh) typically needs more threads
+                                      // than GoSPL (solving only its own, usually smaller, surface mesh).
     double terrig_sediment_volume;
     double terrig_sediment_area;
     double terrig_sediment_diffusivity;
