@@ -2,6 +2,7 @@ name: Exodus build
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:
@@ -24,27 +25,33 @@ on:
       - '*.py'
 
 jobs:
+  # The image these jobs run in; see ci-image.yml. It has SEACAS's exodus library
+  # in /opt/seacas, built on Ubuntu's NetCDF and HDF5.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
   build:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
     steps:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
-    - name: get exodus
-      # Only the exodus C library, on Ubuntu's NetCDF and HDF5, so libexodus loads the libhdf5
-      # that DES links. /usr/lib/<triple>/hdf5/serial is Debian's prefix for its serial HDF5.
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libnetcdf-dev libhdf5-dev
-        git clone https://github.com/sandialabs/seacas.git
-        cd seacas && export ACCESS=`pwd`
-        mkdir build; cd build
-        T=$(gcc -dumpmachine)
-        COMPILER=gnu FORTRAN=NO NETCDF_PATH=/usr HDF5_PATH=/usr/lib/$T/hdf5/serial \
-          ../cmake-exodus -DNetCDF_LIBRARY_DIR=/usr/lib/$T
-        make; make install
+    # In a container the workspace belongs to the runner's user, not root.
+    - name: Fix git safe directory
+      run: git config --global --add safe.directory '*'
+
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
     - name: make 3d
-      run: make ndims=3 useexo=1
+      run: make ndims=3 useexo=1 EXO_INCLUDE=/opt/seacas/include EXO_LIB_DIR=/opt/seacas/lib
 
     # The build reads no mesh. A wrong node number in the import stops this run at startup,
     # with exit 61.
