@@ -427,6 +427,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mesh.conservative_stress_remap", opt::value<bool>(&p.mesh.conservative_stress_remap)->default_value(false),
          "Experimental correction of the overlap-weighted stress in a dry explicit run. "
+         "This option also integrates water, Winkler and side support pressure loads over "
+         "the active boundary faces at every physical timestep. "
          "The force target is the interpolated old nodal acceleration times the new nodal mass. "
          "On free velocity components the solver removes the force residual along allowed rigid "
          "motions. Newton minimizes the volume-weighted stress change subject to the remaining "
