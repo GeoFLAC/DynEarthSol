@@ -1,17 +1,17 @@
 #ifndef DYNEARTHSOL3D_PARAMETERS_HPP
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
+#include <array>
+#include <cstdlib>
 #include <map>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 #include <unordered_map>
 
 #include <nanoflann.hpp>
-#ifdef NPROF
-#include <nvtx3/nvToolsExt.h> 
-// #include <nvToolsExt.h> 
-#endif
+#include "profile_range.hpp"
 
 #include "constants.hpp"
 #include "array2d.hpp"
@@ -24,62 +24,56 @@
 class GoSPLDriver;
 #endif
 
-typedef std::pair<int,int> int_pair;
-typedef std::pair<double,double> double_pair;
-typedef std::unordered_map<int,int> int_map;
-typedef std::vector<int_map> int_map2D;
+using int_pair = std::pair<int,int>;
+using double_pair = std::pair<double,double>;
+using int_map = std::unordered_map<int,int>;
+using int_map2D = std::vector<int_map>;
 
-typedef std::vector<double> double_vec;
-typedef std::vector<int> int_vec;
-typedef std::vector<int_vec> int_vec2D;
-typedef std::vector<double_vec> double_vec2D;
-typedef std::vector<uint> uint_vec;
-typedef std::vector<unsigned char> uchar_vec;
-typedef std::vector<bool> bool_vec;
-typedef std::vector<size_t> size_t_vec;
-typedef std::vector<int_pair> int_pair_vec;
+using double_vec = std::vector<double>;
+using int_vec = std::vector<int>;
+using int_vec2D = std::vector<int_vec>;
+using double_vec2D = std::vector<double_vec>;
+using uint_vec = std::vector<uint>;
+using uchar_vec = std::vector<unsigned char>;
+using bool_vec = std::vector<bool>;
+using size_t_vec = std::vector<size_t>;
+using int_pair_vec = std::vector<int_pair>;
 
-typedef Array2D<double,NDIMS> array_t;
-typedef Array2D<double,NSTR> tensor_t;
-typedef Array2D<double,NODES_PER_ELEM> shapefn;
-typedef Array2D<double,1> regattr_t;
-typedef Array2D<double,NODES_PER_ELEM*3> elem_cache;
+using array_t = Array2D<double,NDIMS>;
+using tensor_t = Array2D<double,NSTR>;
+using shapefn = Array2D<double,NODES_PER_ELEM>;
+using regattr_t = Array2D<double,1>;
+using elem_cache = Array2D<double,NODES_PER_ELEM*3>;
 
-typedef Array2D<int,NODES_PER_ELEM> conn_t;
-typedef Array2D<int,NDIMS> segment_t;
-typedef Array2D<int,1> segflag_t;
-typedef Array2D<int,NODES_PER_CELL> regular_t;
-typedef nanoflann::KNNResultSet<double> KNNResultSet;
+using conn_t = Array2D<int,NODES_PER_ELEM>;
+using segment_t = Array2D<int,NDIMS>;
+using segflag_t = Array2D<int,1>;
+using regular_t = Array2D<int,NODES_PER_CELL>;
+using KNNResultSet = nanoflann::KNNResultSet<double>;
 
-typedef array_t::Accessor ArrayAccessor;
-typedef tensor_t::Accessor TensorAccessor;
-typedef shapefn::Accessor ShapefnAccessor;
-// typedef regattr_t::Accessor RegattrAccessor;
-typedef elem_cache::Accessor ElemCacheAccessor;
+using ArrayAccessor = array_t::Accessor;
+using TensorAccessor = tensor_t::Accessor;
+using ShapefnAccessor = shapefn::Accessor;
+using ElemCacheAccessor = elem_cache::Accessor;
 
-typedef conn_t::Accessor ConnAccessor;
-typedef segment_t::Accessor SegmentAccessor;
-// typedef segflag_t::Accessor SegflagAccessor;
-// typedef regular_t::Accessor RegularAccessor;
+using ConnAccessor = conn_t::Accessor;
+using SegmentAccessor = segment_t::Accessor;
 
-typedef array_t::ConstAccessor ConstArrayAccessor;
-typedef tensor_t::ConstAccessor ConstTensorAccessor;
-typedef shapefn::ConstAccessor ConstShapefnAccessor;
-// typedef regattr_t::ConstAccessor ConstRegattrAccessor;
-typedef elem_cache::ConstAccessor ConstElemCacheAccessor;
+using ConstArrayAccessor = array_t::ConstAccessor;
+using ConstTensorAccessor = tensor_t::ConstAccessor;
+using ConstShapefnAccessor = shapefn::ConstAccessor;
+using ConstElemCacheAccessor = elem_cache::ConstAccessor;
 
-typedef conn_t::ConstAccessor ConstConnAccessor;
-typedef segment_t::ConstAccessor ConstSegmentAccessor;
-// typedef segflag_t::ConstAccessor ConstSegflagAccessor;
-typedef regular_t::ConstAccessor ConstRegularAccessor;
+using ConstConnAccessor = conn_t::ConstAccessor;
+using ConstSegmentAccessor = segment_t::ConstAccessor;
+using ConstRegularAccessor = regular_t::ConstAccessor;
 
-typedef array_t::ConstIndirectAccessor ConstArrayIndirectAccessor;
-// typedef tensor_t::ConstIndirectAccessor ConstTensorIndirectAccessor;
-// typedef shapefn::ConstIndirectAccessor ConstShapefnIndirectAccessor;
-// typedef regattr_t::ConstIndirectAccessor ConstRegattrIndirectAccessor;
-// typedef elem_cache::ConstIndirectAccessor ConstElemCacheIndirectAccessor;
+using ConstArrayIndirectAccessor = array_t::ConstIndirectAccessor;
 
 class Output;
+#ifdef USEMPI
+class MpiSimulation;
+#endif
 
 #ifndef ACC
 struct neighbor {
@@ -138,29 +132,40 @@ struct ElemMarkerInfo {
         }
 };
 
-typedef std::vector<neighbor> neighbor_vec;
-typedef std::vector<MarkerUpdate> MU_vec;
-typedef std::vector<AppendMarkerData> AMD_vec;
-typedef std::vector<ElemMarkerInfo> EMI_vec;
+using neighbor_vec = std::vector<neighbor>;
+using MU_vec = std::vector<MarkerUpdate>;
+using AMD_vec = std::vector<AppendMarkerData>;
+using EMI_vec = std::vector<ElemMarkerInfo>;
 
 //
 // Structures for input parameters
 //
+// The groups of fields that sim.derived_fields selects, as bits of Sim::derived_fields.
+enum DerivedField : unsigned {
+    derived_initial_position = 1,
+    derived_invariants = 2,
+    derived_tensor_components = 4,
+    derived_principal_stress = 8,
+    derived_heat_flux = 16
+};
+
 struct Sim {
     double max_time_in_yr;
     double output_time_interval_in_yr;
     int max_steps;
     int output_step_interval;
-    int checkpoint_frame_interval;
     int restarting_from_frame;
     int hdf5_compression_level;
     int info_display_step_interval;
     bool has_runtime_info_display;
     bool is_outputting_averaged_fields;
+    bool is_waiting_for_full_window;
     bool is_restarting;
-    bool has_initial_checkpoint;
     bool has_output_during_remeshing;
     bool has_marker_output;
+    bool has_separate_marker_file;
+    bool has_derived_fields;
+    unsigned derived_fields;   // DerivedField bits of sim.derived_fields; 0 with the switch off
     int earthquake_output_step_interval;
     bool seismic_moment_calculate_output;
     double earthquake_start_factor;
@@ -174,7 +179,6 @@ struct Mesh {
     int meshing_option;
     int meshing_elem_shape;
     int meshing_verbosity;
-    bool meshing_sediment;
     int tetgen_optlevel;
     int quality_check_step_interval;
 
@@ -182,7 +186,6 @@ struct Mesh {
     double resolution;
     double smallest_size;
     double largest_size;
-    double sediment_size;
     double min_angle;  // for 2D only
     double max_steiner_factor; // cap Triangle Steiner points at factor*npoints; <=0 unlimited (2D only)
     double min_tet_angle, max_ratio; // for 3D only
@@ -193,8 +196,10 @@ struct Mesh {
     std::string poly_filename;
     std::string exo_filename;
 
-    bool is_discarding_internal_segments;
     int remeshing_option;
+    bool conservative_plstrain_remap;
+    bool conservative_radiogenic_remap;
+    int remesh_bottom_material;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
     double mmg_remesh_active_plstrain;
@@ -233,12 +238,12 @@ struct Control {
     double highpass_damping_time;
     int ref_pressure_option;
     bool is_using_mixed_stress;
+    int iterative_return_mapping_option;
 
     int surface_process_option;
     double surface_diffusivity;
     double surf_diff_ratio_terrig;
     double surf_diff_ratio_marine;
-    double surf_depo_universal;
     double surf_base_level;
     std::string surface_process_gospl_config_file;
     int    gospl_coupling_frequency;  // Run GoSPL every N steps (default: 1)
@@ -261,10 +266,12 @@ struct Control {
 
     bool is_quasi_static;
     bool has_thermal_diffusion;
+    bool has_darcy_heat_advection;
+    bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
-
-    bool has_hydration_processes;
-    double hydration_migration_speed;
+    bool has_poroelastic_pressure_feedback = true;
+    bool has_thermal_pressurization;
+    bool has_shear_heating = false;
 
     bool has_PT;
     bool PT_use_running_scale;
@@ -283,9 +290,57 @@ struct Control {
 
 };
 
+// One side's velocity and stress conditions, from the integer codes or the letters.
+// Components are in the side's frame (n, t_h, t_v): n is the outward normal,
+// t_h = up x n (+x on the top and bottom) and t_v = n x t_h. 2D keeps the in-plane
+// pair: (n, t_v) on x walls and n boundaries, (n, t_h) on z walls. The other members
+// reproduce how the codes behave.
+struct SideBC {
+    char type[NDIMS];            // 'v': velocity held at value; 't': traction; 'f': free
+    double value[NDIMS];         // along the frame axis: m/s for 'v', Pa for 't' (outward positive)
+    bool normal_follows_period;  // normal value times the period table (2D: and depth profile)
+    bool taper;                  // 2D x0, code 3 or a held normal in letters: the normal value
+                                 // tapers off over the bottom shear zone
+    bool horizontal_normal;      // n boundaries 11, 13: n is the horizontal part of the normal
+    bool support;                // a free normal ('f') carries the lithostatic, Winkler or water
+                                 // load; a normal traction ('t') is the whole normal load
+    double max_speed;            // the largest held value, which find_max_vbc takes
+    double release_time;         // in s; the side is free after it (bc.vbc_val_z1_loading_period)
+    static constexpr int facet_normal_stress = NDIMS;
+    int stress_axis;             // stress_bc_*: global axis, facet_normal_stress, or -1 for none
+    double stress_value;         // Pa
+};
+
+// The frame of each side wall and z side as signed global axes: +-(axis + 1), so -1 is -x.
+// 2D global axes are x and z.
+#ifdef THREED
+const int side_frame[nbdrytypes_hydro][NDIMS] = {{-1, -2, 3}, {1, 2, 3}, {-2, 1, 3}, {2, -1, 3},
+                                                 {-3, 1, -2}, {3, 1, 2}};
+#else
+const int side_frame[nbdrytypes_hydro][NDIMS] = {{-1, 2}, {1, 2}, {0, 0}, {0, 0}, {-2, 1}, {2, 1}};
+#endif
+
+// The global axis of component d of side i's frame, and its sign.
+inline int frame_axis(int i, int d) { return std::abs(side_frame[i][d]) - 1; }
+inline double frame_sign(int i, int d) { return side_frame[i][d] < 0 ? -1. : 1.; }
+
+enum HydraulicBoundaryType {
+    hbc_no_flow = 0,
+    hbc_hold_initial_pressure = 1,
+    hbc_prescribed_pressure = 2,
+    hbc_outward_flux = 3
+};
+
 struct BC {
     double surface_temperature;
     double mantle_temperature;
+    int tbc[nbdrytypes_hydro] = {0, 0, 0, 0, 0, 1};
+    double tbc_value[nbdrytypes_hydro] = {
+        std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    bool has_nondefault_temperature_boundary = false;
+
 
     double winkler_delta_rho;
     bool has_winkler_foundation;
@@ -363,13 +418,22 @@ struct BC {
     int stress_bc_z0;
     int stress_bc_z1;
 
-    // hyrdaulic bouncdary
-    int hbc_x0;
-    int hbc_x1;
-    int hbc_y0;
-    int hbc_y1;
-    int hbc_z0;
-    int hbc_z1;
+    // Hydraulic boundary conditions in side_name order.
+    int hbc_type[nbdrytypes_hydro] = {};
+    double hbc_val[nbdrytypes_hydro] = {};
+    int num_hbc_period[nbdrytypes_hydro];
+    double_vec hbc_period_time[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro]; // seconds
+
+    // Vertical rate-controlled wells sharing one period table.
+    int num_wells;
+    int num_well_period;
+    double_vec well_x;
+    double_vec well_y;
+    double_vec well_z_top;
+    double_vec well_z_bottom;
+    double_vec well_rate;
+    double_vec well_period_time; // seconds
+    double_vec well_period_ratio;
 
     double stress_val_x0;
     double stress_val_x1;
@@ -377,7 +441,33 @@ struct BC {
     double stress_val_y1;
     double stress_val_z0;
     double stress_val_z1;
+
+    // After parsing, vbc_text holds the letters of a component input. An empty string
+    // selects the corresponding integer code and scalar value above.
+    std::string vbc_text[nbdrytypes];
+    double vbc_component_values[nbdrytypes][NDIMS];
+
+    SideBC side[nbdrytypes];  // filled from the codes above by validate_parameters()
 };
+
+// Each side's name and input fields, in side order: x0, x1, y0, y1, z0, z1, then n0 to n3.
+// The lateral values cover the side walls, the stress codes and values the z sides too.
+const char *const side_name[nbdrytypes] = {"x0", "x1", "y0", "y1", "z0", "z1", "n0", "n1", "n2", "n3"};
+int BC::*const side_vbc_code[nbdrytypes] = {&BC::vbc_x0, &BC::vbc_x1, &BC::vbc_y0, &BC::vbc_y1,
+                                             &BC::vbc_z0, &BC::vbc_z1, &BC::vbc_n0, &BC::vbc_n1,
+                                             &BC::vbc_n2, &BC::vbc_n3};
+double BC::*const side_vbc_value[nbdrytypes] = {&BC::vbc_val_x0, &BC::vbc_val_x1, &BC::vbc_val_y0,
+                                                &BC::vbc_val_y1, &BC::vbc_val_z0, &BC::vbc_val_z1,
+                                                &BC::vbc_val_n0, &BC::vbc_val_n1, &BC::vbc_val_n2,
+                                                &BC::vbc_val_n3};
+double BC::*const side_vbc_lateral[4] = {&BC::vbc_val_x0_l, &BC::vbc_val_x1_l, &BC::vbc_val_y0_l,
+                                         &BC::vbc_val_y1_l};
+int BC::*const side_stress_code[nbdrytypes_hydro] = {&BC::stress_bc_x0, &BC::stress_bc_x1,
+                                                     &BC::stress_bc_y0, &BC::stress_bc_y1,
+                                                     &BC::stress_bc_z0, &BC::stress_bc_z1};
+double BC::*const side_stress_value[nbdrytypes_hydro] = {&BC::stress_val_x0, &BC::stress_val_x1,
+                                                         &BC::stress_val_y0, &BC::stress_val_y1,
+                                                         &BC::stress_val_z0, &BC::stress_val_z1};
 
 struct IC {
     int mattype_option;
@@ -419,7 +509,13 @@ struct IC {
     double_vec weakzone_segments_y_min;
     double_vec weakzone_segments_y_max;
 
+    std::string gwb_filename;   // Geodynamic World Builder world (temperature/mattype/weakzone_option 936)
+    bool gwb_fault_is_gaussian;   // weakzone_option 936: Gaussian across a fault, sigma weakzone_standard_deviation
+
     int temperature_option;
+    double temperature_background, temperature_anomaly_amplitude;
+    double temperature_anomaly_xcenter, temperature_anomaly_ycenter, temperature_anomaly_zcenter;
+    double temperature_anomaly_xwidth, temperature_anomaly_ywidth, temperature_anomaly_zwidth;
     std::string Temp_filename;
     std::string Nodes_filename;
     std::string Connectivity_filename;
@@ -442,10 +538,41 @@ struct IC {
 
     double isostasy_adjustment_time_in_yr;
 
-    double excess_pore_pressure;
+    double undrained_uniaxial_load;
+    int pore_pressure_option;
+    double pore_pressure_value;
+    double hydrostatic_head;
+    double_vec porosity = {0.0};
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;
+};
+
+// Transversely isotropic stiffness in Love's (1927) notation, with the symmetry
+// axis along local z: A = C11 = C22, C = C33, L = C44 = C55, N = C66,
+// F = C13 = C23, all in Pa, and C12 = A - 2N.
+struct TIStiffness {
+    double a, c, l, n, f;
+
+    // Reuss (1929) averages: the isotropic moduli of the mean compliance. The
+    // bulk modulus is exact under hydrostatic stress.
+    double reuss_bulk_modulus() const
+    {
+        return ((a - n)*c - f*f) / ((a - n) + c - 2*f);
+    }
+
+    double reuss_shear_modulus() const
+    {
+        return 15 / ((c + 4*(a - n) + 4*f) / ((a - n)*c - f*f) + 6/l + 6/n);
+    }
+
+    // Normal stiffness along a direction whose cosine with the axis is given.
+    double uniaxial_modulus(double axis_projection) const
+    {
+        const double axial = axis_projection * axis_projection;
+        const double plane = 1 - axial;
+        return a * plane * plane + c * axial * axial + (2*f + 4*l) * plane * axial;
+    }
 };
 
 struct Mat {
@@ -489,8 +616,16 @@ struct Mat {
     double_vec rho0;
     double_vec alpha;
 
+    // With ti_stiffness, the input reader sets both moduli to the Reuss
+    // averages of each material's TI stiffness.
     double_vec bulk_modulus;
     double_vec shear_modulus;
+    // Transverse isotropy, empty for isotropic laws: one unit symmetry axis in
+    // model x, y, z, one Love stiffness and three Maxwell viscosity ratios per
+    // material.
+    std::vector<std::array<double, FULL_NDIMS>> ti_axes;
+    std::vector<TIStiffness> ti_stiffness;
+    double_vec ti_viscosity_ratios;
 
     double_vec visc_exponent;
     double_vec visc_coefficient;
@@ -499,6 +634,9 @@ struct Mat {
 
     double_vec heat_capacity;
     double_vec therm_cond;
+    // Dimensionless factors of therm_cond per material in model coordinates,
+    // [xx, yy, zz, xy, xz, yz]; empty for isotropic conduction.
+    std::vector<double_vec> conductivity_shapes;
     double_vec radiogenic_heat_prod;
 
     // plastic parameters
@@ -508,30 +646,40 @@ struct Mat {
     double_vec dilation_angle0, dilation_angle1;
 
     // hydraulic parameters
-    double_vec porosity;
     double_vec hydraulic_perm;
+    std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec fluid_rho0;  // pore fluid density
+    double_vec fluid_heat_capacity;
     double_vec fluid_alpha; // pore fluid thermal expansivity
     double_vec fluid_bulk_modulus;  // pore fluid bulk modulus
     double_vec fluid_visc;  // pore fluid dynamic viscosity
     double_vec biot_coeff;  // Biot-Willis coefficient
-    double_vec bulk_modulus_s;  // bulk modulus of solid grain (mineral)
-  
+    double_vec failure_pressure_coeff = {1.0};
+    double_vec grain_compressibility = {0.0};  // Inverse solid grain bulk modulus, in 1/Pa.
+    // Pore saturation law: 0 saturated, 1 van Genuchten-Mualem,
+    // 2 Brooks-Corey-Burdine, 3 Gardner
+    int_vec pore_saturation_option;
+    double_vec pore_saturation_alpha;      // 1/Pa
+    double_vec pore_saturation_n;          // van Genuchten n or Brooks-Corey index
+    double_vec pore_saturation_residual;
+    // Fluid storage of partly saturated pores: 0 keeps the saturated
+    // phi0/K_f, 1 (experimental) weights it by the saturation S.
+    int pore_saturation_storage_option = 0;
+
     // rate-and-state friction parameters
     double_vec direct_a;
     double_vec evolution_b;
     double_vec characteristic_velocity;
     double_vec characteristic_distance;
     int state_var_model;
-    // double_vec static_friction_coefficient;
-
 };
 
 struct Time {
     int64_t remesh_time;
     int64_t output_time;
     int64_t start_time;
-    int64_t phase_change_time;   // subduction_phase_changes() (mat.phase_change_option 3 only)
+    int64_t phase_change_time;   // phase_changes(), every option; under MPI the whole op
+    int64_t surface_time;        // surface_processes() in the time loop; under MPI the whole op
 };
 
 struct Markers {
@@ -557,9 +705,14 @@ enum MassScalingReferenceSpeed {
     mass_scaling_speed_bulk = 1
 };
 
-enum MonitorRebindMode {
-    monitor_rebind_initial_coord = 0,
-    monitor_rebind_pre_remesh_coord = 1
+enum MonitorPointType {
+    monitor_point_particle = 0,
+    monitor_point_grid = 1
+};
+
+enum MonitorRemeshOutput {
+    monitor_remesh_before = 0,
+    monitor_remesh_both = 1
 };
 
 struct Monitor {
@@ -569,7 +722,8 @@ struct Monitor {
 
     std::string points_unit;
     double points_scale_to_m;
-    int remesh_rebind_mode;
+    int point_type;
+    int remesh_output;
 
     double_vec points_x;
     double_vec points_y;
@@ -601,6 +755,47 @@ struct Monitor {
     bool output_state_variable;
 };
 
+// One rectangular patch (a segment in 2D, per unit strike length).
+struct SlipPatch {
+    double center[NDIMS];   // in m
+    double strike, dip, rake;
+    double length;          // along strike, in m; in 2D it only sizes a moment's slip
+    double width;           // down dip, in m
+    double slip;            // in m
+    double moment;          // if > 0 (in N m), slip = moment / (band's mean shear modulus x length x width)
+};
+
+// Prescribed fault slip, applied as an eigenstrain in a band of elements around each
+// patch (prescribed_slip.hpp). Coordinates: x east, y north, z up; angles in degrees.
+struct Source {
+    int slip_option;
+    double slip_start_time_in_yr;
+    double slip_duration_in_yr;
+    // The two times above in s, each rounded once when the input is read, so that
+    // a compiler cannot fuse the conversion into a later subtraction.
+    double slip_start_time;
+    double slip_duration;
+    double band_halfwidth;      // in mesh.resolution
+
+    // slip_option 1: one rectangular patch (a segment in 2D)
+    double_vec patch_center;    // [x, y, z] (2D: [x, z]), in m
+    double patch_strike;        // also the mechanism of slip_option 2
+    double patch_dip;
+    double patch_rake;
+    double patch_length;        // along strike, in m; 3D only
+    double patch_width;         // down dip, in m
+    double patch_slip;          // in m
+
+    // slip_option 2: the patch a magnitude implies, through a scaling relation
+    double magnitude;           // moment magnitude Mw
+    double_vec hypocenter;      // [x, y, z] (2D: [x, z]), in m
+    int scaling_relation_option;
+
+    // slip_option 3: a table of patches, e.g. from a finite-fault inversion
+    std::string subfault_filename;
+    std::vector<SlipPatch> subfaults;
+};
+
 struct PointCloud {
     const array_t &data;
 
@@ -619,7 +814,16 @@ struct PointCloud {
 
 using NANOKDTree = nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<double, PointCloud>, PointCloud, NDIMS>;
 
+struct Injection {
+    bool enabled = false;
+    int num_points = 0;
+    double_vec points_x, points_y, points_z;
+    double_vec rate, start_time, end_time;
+    double_vec temperature;  // fluid sources only: injection temperature (K) per point; empty: none
+};
+
 struct Param {
+    Injection fluid_point_sources, heat_point_sources;
     Sim sim;
     Monitor monitor;
     Mesh mesh;
@@ -629,6 +833,16 @@ struct Param {
     Mat mat;
     Markers markers;
     Debug debug;
+    Source source;
+};
+
+// The averaged fields of one step, as a frame writes them (Output), which a remesh carries to
+// its new mesh.
+struct AveragedFields {
+    array_t velocity;
+    tensor_t strain_rate;
+    tensor_t stress;
+    double_vec plastic_strain_rate;
 };
 
 //
@@ -743,14 +957,14 @@ struct Support {
                         // left empty when only element ids are needed, and then
                         // local() must not be called
 
-    const int* arr  = NULL;
-    const int* idx  = NULL;
-    const int* lidx = NULL;
+    const int* arr  = nullptr;
+    const int* idx  = nullptr;
+    const int* lidx = nullptr;
 
     void rebind() {
         arr  = arr_data.data();
         idx  = idx_data.data();
-        lidx = lidx_data.empty() ? NULL : lidx_data.data();
+        lidx = lidx_data.empty() ? nullptr : lidx_data.data();
     }
 
     #pragma acc routine seq
@@ -777,7 +991,6 @@ struct SurfaceInfo {
     double diff_ratio_marine;
     double terrig_diffusivity;
     double terrig_dpeth_coeff;
-    double depo_universal;
     double ero_rate;
     double max_surf_vel;
 
@@ -820,10 +1033,47 @@ struct SurfaceInfo {
 class MatProps;
 class MarkerSet;
 class VirtualTopology;
+// Point sources fixed in the material, as monitor points are: the element of the
+// whole mesh that holds each point and its barycentric weights there. They move
+// with the mesh and are placed again by their positions after a remesh.
+struct PointSourceOwners {
+    int_vec element;      // per point
+    double_vec weight;    // NODES_PER_ELEM per point
+};
+
+// Well screens fixed in the material: the screen in pieces, each a straight
+// segment in one element of the whole mesh, in order from bottom to top. The
+// barycentric coordinates of its ends, and their mean over it, which weights its
+// nodal source, stay fixed while the mesh moves. length weights the prescribed
+// rate and sums to the configured screen length over the active pieces.
+struct WellPieces {
+    int_vec well, element;
+    double_vec start, end, mean;  // NODES_PER_ELEM per piece
+    double_vec length;
+};
+
+// Where in its step the state of a checkpoint frame is. Only sim.has_output_during_remeshing
+// writes the remesh stages.
+enum CheckpointStage {
+    checkpoint_regular = 0,
+    checkpoint_before_remesh = 1,
+    checkpoint_after_remesh = 2
+};
+
 struct Variables {
+#ifdef USEMPI
+    MpiSimulation *mpi = nullptr; // owned by main; null in ordinary serial builds
+#endif
+    double_vec *fluid_point_source = nullptr;
+    double_vec *heat_source = nullptr;
+    // Fluid injected at a prescribed temperature: injected volume rate and its
+    // temperature-weighted sum per node, for the injected enthalpy.
+    double_vec *injected_volume_rate = nullptr, *injected_heat_rate = nullptr;
     double time;
     double last_remesh_time; // Deborah-number timescale for the remesh stress blend
     double dt;
+    double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
+    double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
     double l2_residual;
     double PT_initial_residual_max;
     bool PT_skip_scale_update;
@@ -833,15 +1083,17 @@ struct Variables {
     int output_start_step;
     int output_next_regular_frame;
     bool output_schedule_restored;
+    CheckpointStage checkpoint_stage;  // of the frame a restart read
     int steps;
     int nremesh;        // this run's remeshes, which the time summary and the manifest count
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
                         // remesh #N continues across a restart
     int noutput;
     int nphasechange;
+    int nsurface;
     int info_display_next_step;
     Time func_time;
-    Output *output;
+    Output *output = nullptr;
 
     int nnode;
     int nelem;
@@ -855,39 +1107,23 @@ struct Variables {
     double compensation_pressure;
     double bottom_temperature;
 
-// #ifdef ATS
-//     double vmax, hmin, dt_elastic, dt_min, vmax_shear_zone, CL_min;
-// #endif    
-//     double a0, b0, a1, b1, max_pls, number_plf, seismic_eff, S_E, K_E;
-
-//     double_vec *MAX_shear, *CL, *dl_min, *maxv, *strain_energy, *kinetic_energy, *MAX_shear_0;
-// #ifdef RS
-//     double_vec *state1, *slip_velocity, *friction_coefficient, *RS_shear, *Failure_mode, avg_shear_stress, avg_vm, slip_area;
-// #endif
-
     // These 5 arrays are allocated by external library
-    array_t *coord;
-    conn_t *connectivity;
+    array_t *coord = nullptr;
+    conn_t *connectivity = nullptr;
     conn_t *connectivity_surface = nullptr;   // create_boundary_facets fills it
-    segment_t *segment;
-    segflag_t *segflag;
-    regattr_t *regattr;
-    regular_t *cell;
+    segment_t *segment = nullptr;
+    segflag_t *segflag = nullptr;
+    regattr_t *regattr = nullptr;
+    regular_t *cell = nullptr;
 
 
-    uint_vec *bcflag;
-    int_vec *bnodes[nbdrytypes];
-    std::vector< std::pair<int,int> > *bfacets[nbdrytypes];
-    array_t *bnormals;
+    uint_vec *bcflag = nullptr;
+    int_vec *bnodes[nbdrytypes] = {};
+    std::vector< std::pair<int,int> > *bfacets[nbdrytypes] = {};
+    array_t *bnormals = nullptr;
 
     // the recorded column of each restored side wall, SIDEWALL_* order (SideProfile)
     SideProfile side_profile[NSIDEWALL];
-    int vbc_types[nbdrytypes];
-    int hbc_types[nbdrytypes_hydro];
-    int stress_bc_types[nbdrytypes_hydro];
-    double vbc_values[nbdrytypes];
-    double stress_bc_values[nbdrytypes];
-    double vbc_val_z1_loading_period;
 
     // Unit vector along the edge where two boundaries meet, NDIMS doubles per pair in
     // edge_vec. edge_slot[i*nbdrytypes + j] with i < j indexes it, and is -1 when that
@@ -903,75 +1139,82 @@ struct Variables {
 
     int_vec *top_elems = nullptr;   // create_top_elems fills it
     int ntop_elems;
-    int_vec2D *markers_in_elem;
-    int_vec2D *hydrous_markers_in_elem;
+    int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()
-    conn_t *neighbor; // neighboring elements for each element
-    int_pair_vec *contact; // contact elements for each element
-    double_vec *ctmp; // temporary array for contact elements
+    conn_t *neighbor = nullptr; // neighboring elements for each element
+    int_pair_vec *contact = nullptr; // contact elements for each element
+    double_vec *ctmp = nullptr; // temporary array for contact elements
 
-    double_vec *volume, *volume_old, *volume_n;
-    double_vec *mass, *tmass;
-    double_vec *hmass;
-    double_vec *ymass; // Young's modulus for nodes
-    double_vec *edvoldt;
-    double_vec *temperature, *plstrain, *delta_plstrain;
+    double_vec *volume = nullptr, *volume_old = nullptr, *volume_n = nullptr;
+    double_vec *mass = nullptr, *tmass = nullptr;
+    double_vec *hmass = nullptr;
+    double_vec *ymass = nullptr; // Young's modulus for nodes
+    double_vec *edvoldt = nullptr;
+    double_vec *temperature = nullptr, *plstrain = nullptr, *delta_plstrain = nullptr;
     // R2 baseline (mark_quiet_required): plstrain minus its growth since the last remesh, so a
     // fossil band stays frozen. Includes the prescribed weak zone (init, restart re-seed).
-    double_vec *plstrain_remesh;
-    double_vec *stressyy, *dpressure, *viscosity;
-    double_vec *old_mean_stress;
-    double_vec *ntmp;
-    double_vec *init_elem_size_n;   // frozen initial nodal element size for MMG metric
+    double_vec *plstrain_remesh = nullptr;
+    double_vec *stressyy = nullptr, *dpressure = nullptr, *viscosity = nullptr;
+    double_vec *old_mean_stress = nullptr;
+    double_vec *ntmp = nullptr;
+    double_vec *init_elem_size_n = nullptr;   // frozen initial nodal element size for MMG metric
     // MMG only: each node's plastic-strain size-target record (KEPT REFINEMENT in
     // compute_metric_field). Only its ratio to init_elem_size_n counts: a writer that re-pins
     // init_elem_size_n must rescale it, as restore_side_fields does.
-    double_vec *refined_elem_size_n;
-    double_vec *radiogenic_source;
+    double_vec *refined_elem_size_n = nullptr;
+    double_vec *radiogenic_source = nullptr;
 
-    // For hyraulic proceses
-    double_vec *fmass; // pore water mass
-    double_vec *ppressure; // pore pressure
-    double_vec *dppressure; // delta pore pressure
-    double_vec *dppressure_zero; // delta pore pressure
-    double_vec *fluid_source; // injection and pumping of pore water
+    // For hydraulic processes
+    double_vec *porosity = nullptr; // pore volume fraction in each element
+    double_vec *ppressure = nullptr; // pore pressure
+    double_vec *dppressure = nullptr; // delta pore pressure
+    double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
+    double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step
+    double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
+    double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
+    double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
+    double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)
+    PointSourceOwners fluid_points, heat_points;
+    WellPieces well_pieces;
+    double_vec *fluid_balance = nullptr; // storage, mechanical/thermal source, net extraction, boundary, error
 
     // For rate-and-state friction
-    double_vec *dyn_fric_coeff;
-    double_vec *state_variable;
+    double_vec *dyn_fric_coeff = nullptr;
+    double_vec *state_variable = nullptr;
     
     // For surface processes
-    SurfaceInfo surfinfo;
+    SurfaceInfo surfinfo{};
     int_vec melt_markers;
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
     // GoSPL driver for landscape evolution modeling
-    GoSPLDriver* gospl_driver;
+    GoSPLDriver* gospl_driver = nullptr;
 #endif
 
-    array_t *vel, *force, *coord0;
+    array_t *vel = nullptr, *force = nullptr, *coord0 = nullptr;
     array_t *vel_mean = nullptr;  // running mean of vel for control.highpass_damping_*; null when off
     bool vel_mean_from_chkpt = false;  // restored at a restart: do not reset it to vel
     double highpass_alpha = 0, highpass_time = 0;  // values in use (given or derived)
-    array_t *force_residual;
-    // Accepted PT diagnostic in force_residual; invalid after buffer reallocation
-    // or before acceptance. It is not constitutive/restart history.
+    array_t *force_residual = nullptr;
+    // Valid only after an accepted PT solve and until remeshing.
     bool PT_force_residual_valid = false;
-    tensor_t *strain_rate, *strain, *stress;
-    elem_cache *tmp_result;
-    double_vec *etmp;
-    int_vec *etmp_int;
+    tensor_t *strain_rate = nullptr, *strain = nullptr, *stress = nullptr;
+    // Total eigenstrain of the prescribed slip, per element, selected from the cfg and the
+    // mesh of the ramp's first step. Null outside the ramp and after a remesh, then rebuilt
+    // by prepare_prescribed_slip() at the next step that applies slip; checkpointed while
+    // the ramp runs, so a restart continues with the same band.
+    tensor_t *slip_eigenstrain = nullptr;
+    double slip_step_increment = 0;  // fraction of the prescribed slip in the current physical step
+    elem_cache *tmp_result = nullptr;
+    double_vec *etmp = nullptr;
+    int_vec *etmp_int = nullptr;
 
-    // tensor_t *stress_old;
-
-    MatProps *mat;
+    MatProps *mat = nullptr;
 
     std::vector<MarkerSet*> markersets;
-    int hydrous_marker_index;
 
-    int_vec2D *elemmarkers; // for marksersets[0] (mattype markers)
-    Array2D<int,1> *hydrous_elemmarkers; // for markersets[hydrous_marker_index] (hydrous markers)
+    int_vec2D *elemmarkers = nullptr; // for markersets[0] (mattype markers)
 
     bool initial_equilibrium_done = false;
     // Cached marker-cell index (when uses_serpentinization_grid(), see
@@ -980,7 +1223,7 @@ struct Variables {
     // subduction_phase_changes() when a restart left none it can use (see
     // phasechanges.hpp). Checkpointed (serialize()/deserialize()) so a restart
     // carries the identical lagged state the continuous run had at that step.
-    VirtualTopology *vtopo;
+    VirtualTopology *vtopo = nullptr;
 
     Variables()
     {
@@ -994,9 +1237,9 @@ struct Variables {
 #endif
     }
 
-    double_vec *log_table; // for log(x) lookup table
-    double_vec *tan_table; // for tan(x) lookup table
-    double_vec *sin_table; // for sin(x) lookup table
+    double_vec *log_table = nullptr; // for log(x) lookup table
+    double_vec *tan_table = nullptr; // for tan(x) lookup table
+    double_vec *sin_table = nullptr; // for sin(x) lookup table
 
 };
 

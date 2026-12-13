@@ -2,48 +2,23 @@
 #define DYNEARTHSOL3D_UTILS_HPP
 
 #include "parameters.hpp"
+#include "exit_codes.hpp"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <vector>
+#include <utility>
 #include <cfloat>
 #include <math.h>
 #include <iomanip>
+#include <iterator>
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <time.h>
 #endif
 
-// Process exit codes: first digit the category, second the cause, so a bare status
-// says where to look -- 1x the user to fix, 2x the environment, 3x-6x ours. Keep in
-// step with CONTRIBUTING.md. Nothing above 99; the shell reserves 126+.
-enum ExitCode {
-    EXIT_OK                   =  0,
 
-    EXIT_CONFIG               = 10,  // generic config error
-    EXIT_CONFIG_VALUE         = 11,  // value out of range / unknown option
-    EXIT_CONFIG_DATA          = 12,  // malformed input data file (.poly, .exo)
-
-    EXIT_IO_OPEN              = 20,  // cannot open file
-    EXIT_IO_RW                = 21,  // read/write failed (incl. HDF5)
-    EXIT_IO_RESTART           = 22,  // restart/checkpoint mismatch
-
-    EXIT_UNSUPPORTED_DIM      = 30,  // not implemented for this NDIMS
-    EXIT_UNSUPPORTED_LIB      = 31,  // optional library not compiled in
-
-    EXIT_MESH_TETGEN          = 40,  // Triangle / TetGen
-    EXIT_MESH_MMG             = 41,  // MMG
-    EXIT_MESH_QUALITY         = 42,  // mesh quality / topology
-
-    EXIT_RUNTIME_NAN          = 50,  // NaN or non-finite state
-    EXIT_RUNTIME_LOOKUP       = 51,  // marker/geometry lookup failed
-    EXIT_RUNTIME_RESOURCE     = 52,  // resource exhausted
-    EXIT_RUNTIME_GOSPL        = 53,  // GoSPL step failed
-    EXIT_RUNTIME_NONCONVERGENCE = 54, // mechanical solve did not converge
-
-    EXIT_INTERNAL_ASSERT      = 60,  // assertion / invariant violated
-    EXIT_INTERNAL_UNREACHABLE = 61   // unreachable branch
-};
 
 // Terminate with `code`, naming the category so the number never has to be looked up.
 // One-argument form where the site already printed its diagnostic. [[noreturn]] is what
@@ -55,6 +30,37 @@ enum ExitCode {
 // (NVC++-W-1053). A declaration alone leaves nothing to promote.
 [[noreturn]] void die(ExitCode code);
 [[noreturn]] void die(ExitCode code, const char* msg);
+
+// Print "Error: " and args to std::cerr as one line, then die(code). For example:
+//   die_error(EXIT_CONFIG_VALUE, "mesh.resolution = ", d, " is not positive.");
+// A template, so nvc++ builds it only where host code calls it (see die() above).
+template <typename... Args>
+[[noreturn]] void die_error(ExitCode code, const Args&... args)
+{
+    std::cerr << "Error: ";
+    (std::cerr << ... << args) << '\n';
+    die(code);
+}
+
+// For a failure that every MPI rank reaches together: rank zero reports it and stops the
+// run, the other ranks wait for that, so the report appears once and no other rank's
+// abort cuts it short. The same as die() without MPI. Use it only where every rank takes
+// the same branch, or a rank that never gets here leaves the others waiting.
+[[noreturn]] void die_together(ExitCode code, const char* msg = nullptr);
+
+
+// Replace the object that p points to by a new T(args...), for example
+//   renew(var.mass, var.nnode);
+// The new object is built before the old one is deleted, so if the allocation throws, p still
+// points to the old object.
+template <typename T, typename... Args>
+void renew(T*& p, Args&&... args)
+{
+    T* fresh = new T(std::forward<Args>(args)...);
+    delete p;
+    p = fresh;
+}
+
 
 static void print(std::ostream& os, const double& x)
 {
@@ -270,6 +276,15 @@ static inline int binary_search_index(const int* arr, int size, int target) {
 }
 
 
+// The material with the most markers in an element (one entry of elemmarkers); the lowest
+// index on a tie.
+static inline int dominant_material(const int_vec& markers)
+{
+    return static_cast<int>(std::distance(markers.begin(),
+                                          std::max_element(markers.begin(), markers.end())));
+}
+
+
 static int findNearestNeighbourIndex( double x_new, const double_vec& x )
 {
     /* find nearest neighbour index for interpolation
@@ -289,9 +304,8 @@ static int findNearestNeighbourIndex( double x_new, const double_vec& x )
 }
 
 
-static double interp1(const double_vec& x, const double_vec& y, double x_new)
+static double interp1(const double_vec& x, const double_vec& y, double x_new, int idx)
 {
-    int idx = findNearestNeighbourIndex( x_new, x);
     double slope = 0;
 
     if (idx < 0)
@@ -300,6 +314,36 @@ static double interp1(const double_vec& x, const double_vec& y, double x_new)
         slope = (y[idx+1] - y[idx]) / (x[idx+1] - x[idx]);
 
     return slope * (x_new-x[idx]) + y[idx];
+}
+
+static double interp1(const double_vec& x, const double_vec& y, double x_new)
+{
+    return interp1(x, y, x_new, findNearestNeighbourIndex(x_new, x));
+}
+
+// A repeated time uses its last ratio. The left limit uses its first ratio.
+// Time is measured from origin in the same units as the knots.
+template <bool divide_first = false>
+static double period_value(const double_vec& times, const double_vec& ratios,
+                           double time, bool left_limit = false, double origin = 0)
+{
+    if (times.empty()) return 1.0;
+    const auto next = left_limit
+        ? std::lower_bound(times.begin(), times.end(), time,
+                           [origin](double knot, double t) { return knot - origin < t; })
+        : std::upper_bound(times.begin(), times.end(), time,
+                           [origin](double t, double knot) { return t < knot - origin; });
+    if (next == times.begin()) return ratios.front();
+    if (next == times.end()) return ratios.back();
+    const int i = static_cast<int>(next - times.begin());
+    if (left_limit && *next - origin == time) return ratios[i];
+    const double elapsed = time - (times[i-1] - origin);
+    if (elapsed == 0) return ratios[i-1];
+    const double interval = times[i] - times[i-1];
+    const double change = ratios[i] - ratios[i-1];
+    if constexpr (divide_first)
+        return (change / interval) * elapsed + ratios[i-1];
+    return ratios[i-1] + change * elapsed / interval;
 }
 
 static int64_t get_nanoseconds() {
@@ -317,6 +361,27 @@ static int64_t get_nanoseconds() {
     #endif
 }
 
+// Adds the time from its construction to the end of its scope to total, in nanoseconds; every
+// return counts. Each reading drains the OpenACC queue (get_nanoseconds), so keep it out of
+// inner loops.
+class ScopedTimer {
+public:
+    explicit ScopedTimer(int64_t& total) : total_(total), before_(total), start_(get_nanoseconds()) {}
+    ~ScopedTimer() { total_ = (exclusive_ ? before_ : total_) + (get_nanoseconds() - start_); }
+    ScopedTimer(const ScopedTimer&) = delete;
+    ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+    // The scope's time replaces, instead of adding to, what timers of the same total inside it
+    // added: an MPI op that runs the timed function on rank zero's mesh counts once.
+    void exclusive() { exclusive_ = true; }
+
+private:
+    int64_t& total_;
+    const int64_t before_;
+    const int64_t start_;
+    bool exclusive_ = false;
+};
+
 static void print_time_ns(const int64_t duration) {
     int hours = duration / (int64_t)3600000000000;
     int minutes = (duration % (int64_t)3600000000000) / (int64_t)60000000000;
@@ -328,9 +393,7 @@ static void print_time_ns(const int64_t duration) {
 
 
 static void check_nan(const Variables& var, const char* func_name = nullptr) {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     // Count NaNs per field and report one summary line -- a blow-up can hold
     // 1e5+ NaN values, so printing each one floods the screen.
     int n_volume = 0, n_dpressure = 0, n_viscosity = 0, n_stress = 0;
@@ -347,7 +410,7 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop gang vector \
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector \
             reduction(+: n_volume, n_dpressure, n_viscosity, n_stress) \
             reduction(min: first_elem)
         for (int e=0; e<var.nelem; e++) {
@@ -369,7 +432,7 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop gang vector \
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector \
             reduction(+: n_temperature, n_tmass, n_force, n_vel, n_coord) \
             reduction(min: first_node)
         for (int n=0; n<var.nnode; n++) {
@@ -403,7 +466,7 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
         if (func_name)
             std::cerr << " in " << func_name;
         std::cerr << " --";
-        for (std::size_t i=0; i<sizeof(counts)/sizeof(counts[0]); i++)
+        for (std::size_t i=0; i<std::size(counts); i++)
             if (counts[i] > 0)
                 std::cerr << ' ' << names[i] << '=' << counts[i];
         if (first_elem < var.nelem)
@@ -413,9 +476,6 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
         std::cerr << std::endl;
         die(EXIT_RUNTIME_NAN);
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 static std::string format_with_commas(unsigned long value) {

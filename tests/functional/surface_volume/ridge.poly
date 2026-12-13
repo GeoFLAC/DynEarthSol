@@ -1,0 +1,20 @@
+# surface_volume.cfg's unit box with a ridge 0.1 high on top, from x = 0 to 1.
+# Points: x z
+5 2 0 0
+0 0 -1
+1 1 -1
+2 1 0
+3 0.5 0.1
+4 0 0
+# Segments: bcflag 1 = x0, 2 = x1, 16 = z0, 32 = z1
+5 1
+0 0 1 16
+1 1 2 2
+2 2 3 32
+3 3 4 32
+4 4 0 1
+# Holes
+0
+# Regions: x z mattype max_area (about resolution^2 / 2, as resolution = 0.25)
+1
+0 0.5 -0.5 0 0.03

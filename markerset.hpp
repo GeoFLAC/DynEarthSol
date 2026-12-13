@@ -10,10 +10,9 @@ class MarkerSet
 {
 
 public:
-    MarkerSet( const std::string& name );
     MarkerSet( const Param& param, Variables& var, const std::string& name );
     template <class T>
-    MarkerSet( const Param& param, Variables& var, T& bin_save, T& bin_chkpt, const std::string& name );
+    MarkerSet( const Param& param, Variables& var, T& bin, const std::string& name );
     ~MarkerSet()
     {
         delete _slope;
@@ -33,9 +32,10 @@ public:
     static void random_eta_seed(T, int);
     static void random_eta_seed_surface(double*, int);
     void check_marker_elem_consistency(const Variables &var) const;
-    void correct_surface_marker(const Param& param, const Variables& var, const double_vec& dhacc, int_vec2D &elemmarkers, int_vec2D &markers_in_elem);
-    void set_surface_marker(const Param& param ,const Variables& var, const double smallest_size, \
-                        const int mattype_sediment, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    void correct_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
+                                const double_vec& dhacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    void set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
+                            int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void remap_marker(const Variables &var, const double *m_coord, const int e, int &new_elem, double *new_eta, int &inc);
     void append_random_marker_in_elem( int el, int mt, int genesis, int seed);
     void append_random_marker_in_elem( int el, int mt, double time, int genesis);
@@ -48,9 +48,7 @@ public:
     void remove_markers(const Param& param, const Variables& var, int_vec& markers, int_vec2D& markers_in_elem);
     void resize(const int);
     template <class T>
-    void write_chkpt_file(T &bin) const;
-    template <class T>
-    void read_chkpt_file(Variables &var, T &bin_save, T &bin_chkpt);
+    void read_save_file(Variables &var, T &bin);
     template <class T>
     void write_save_file(const Variables &var, T &bin) const;
     void calculate_marker_coord(const Variables &var, array_t& points) const;
@@ -100,8 +98,6 @@ public:
 
     inline double get_genesis(int m) const { return (*_genesis)[m]; }
 
-    inline double get_tmp(int m) const { return (*_tmp)[m]; }
-    inline void set_tmp(const int m, const double tmp) { (*_tmp)[m] = tmp; }
 
     #pragma acc routine seq
     void get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const;
@@ -131,7 +127,7 @@ private:
     int_vec *_mattype;
     // Unique id
     int_vec *_id;
-    // Deposition time [yr]; 0 when none is set: run start, a hydrous marker, a homogeneous fill
+    // Deposition time [yr]; 0 when none is set: run start, a homogeneous fill
     // of a non-sediment element, replenishment_option 0 or 1, and the side-profile fill outside
     // the deposit (even in a recorded mattype_sediment layer), so a sediment marker can carry 0
     double_vec *_time;
@@ -157,7 +153,7 @@ private:
 
     int initial_mattype( const Param&, const Variables&,
                          int elem, const double eta[NODES_PER_ELEM],
-                         const double *x=NULL );
+                         const double *x=nullptr );
     int layered_initial_mattype( const Param& param, const Variables &var,
                                  int elem, const double eta[NODES_PER_ELEM],
                                  const double *x);
@@ -173,7 +169,5 @@ void remap_markers(const Param&, Variables &,
                    const array_t &, const conn_t &, const SplitParents &split);
 void correct_inflow_band_marker_mattype(const Param&, const Variables&,
                                         const bool *side_in);
-void advect_hydrous_markers(const Param &, const Variables &, double,
-                            MarkerSet &, Array2D<int,1> &);
 
 #endif

@@ -20,6 +20,148 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs; its parameters are derived from the model unless set.
+- Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
+  conductivity can be anisotropic with independent coefficients for each
+  material. TI inputs share a fixed symmetry axis within each material and
+  can specify a different axis for each material ([#186]).
+- A side's velocity boundary condition can be given as letters, one per
+  component of the side's frame (outward normal, then two tangents): `v` holds
+  the velocity, `t` applies a traction (Pa) and `f` leaves it free, with one
+  value per letter in `vbc_val_*`, for example `vbc_x0 = vff` and
+  `vbc_val_x0 = [1e-9, 0, 0]`. A free normal carries the side's support: the
+  lithostatic pressure beyond a side wall, the Winkler foundation on z0 and
+  water loading on z1, which then need `f` for the normal. A normal traction is
+  the whole normal traction, without the support, so `t` with 0 is a
+  traction-free side under gravity. A traction is per unit of the facet's
+  actual area: on a facet tilted by θ it gives 1/cos θ times the vertical load
+  of `stress_bc_z1 = 3`, which is per unit of map area. In 2D a held x0 normal
+  in letters tapers over the bottom shear zone whatever the other component,
+  where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
+  `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
+  lists each side's resulting conditions at startup ([#146]).
+- Experimental `mesh.conservative_plstrain_remap` and
+  `mesh.conservative_radiogenic_remap` transfer accumulated plastic strain
+  and volumetric radiogenic power over old and new cell intersections.
+  Newly added volume starts with zero plastic strain and uses its prescribed
+  or interpolated heating.
+- Material-following monitor points use `monitor.point_type` (`particle` or
+  `grid`), retain their exact checkpoint location, and preserve CSV histories
+  through restart. `monitor.remesh_output` selects before/both remesh rows;
+  CSVs identify regular, pre-remesh and post-remesh states in a final `row` column
+  ([#135]).
+- Native and HDF5 frames include nodal `displacement = coordinate - coord0` ([#135]).
+- Experimental CPU MPI timestep kernels, enabled with `make usempi=1`, in separate
+  `dynearthsol2d.mpi` and `dynearthsol3d.mpi` executables. Temperature, mechanics,
+  geometry, mass and timestep bounds use compact spatial partitions with neighbor
+  halo exchanges. Ownership is rebalanced after every MMG remesh; the log reports
+  element, node, marker and ghost loads. Rank zero retains the
+  global mesh for MMG, phase changes, marker/surface management and output.
+  Individual marker records stay on rank zero; compute ranks keep material counts.
+  Both PT relaxation methods, including initial equilibrium and failure rollback,
+  use the distributed compute meshes and collective convergence checks.
+  CPU halo and solver regression checks accompany the backend;
+  see `doc/mpi.md`. The `.manifest` and the start report record the MPI layout
+  in `[runtime.mpi]`: ranks, nodes, ranks per node, threads per rank, MPI thread
+  level and MPI library.
+- Experimental NVIDIA GPU MPI executables (`usempi=1 openacc=1`) advance compact
+  timestep fields with one device per rank and pinned host staging for halos.
+  Root CPU mesh management handles MMG and remapping. GPU identity, full-field,
+  checkpoint and restart checks accompany the backend;
+  scientific equivalence and speedup must be verified for each workload.
+- MPI interior-node/halo overlap for thermal, force and mass assembly. Mesh
+  checks collect geometry only, and inactive serpentinization/monitor paths
+  avoid unused collections. Per-rank operation and
+  communication profiles expose rank loads and halo traffic.
+  Shared SoA halo packers have explicit OpenACC host/device test modes; host
+  checks alone do not verify full GPU solver behavior or NVLink transport.
+- MPI builds (`usempi=1`) require METIS 5 and partition every mesh with it,
+  using shared-node connectivity and a communication volume objective; meshes with
+  no more elements than ranks use recursive coordinate bisection, and a one-rank
+  GPU run keeps every element on its rank.
+- The saturated fluid-content check includes the pending PT pressure increment
+  when integrating from a checkpoint.
+
+- A coupled inflow/drainage column checks fluid content from pressure and
+  strain, quantifies the PT coupling lag, and verifies water budgets through
+  adaptive GVS timesteps and exact restarts against an analytical reference.
+
+- A rigid frictionless top platen (`bc.vbc_z1=8`) and normal surface stress
+  on arbitrary facets (`bc.stress_bc_*=4`) support Mandel and Cryer
+  consolidation benchmarks.
+- Groundwater heat advection uses the Darcy flux and subcycles the thermal update. Conduction
+  uses one update per physical step, with substeps for coupled thermal runs
+  whose prescribed timestep exceeds the explicit conduction bound. Advection
+  uses the form rho_f c_f q . grad T with the reference fluid capacity and
+  omits the sensible heat associated with changes in stored water. In
+  `[heat_source]`, a positive `num_points` enables the `point_*` inputs.
+  Coordinates are in metres. Positive rates or amounts supply heat and
+  negative values remove it.
+- Thermal pressurization couples pore fluid and solid expansion to the
+  pressure update. Enable Boussinesq Darcy buoyancy with
+  `control.has_darcy_thermal_buoyancy` (default off). The timestep controls
+  checkpoint schema records the thermal advection and buoyancy flags.
+  Version 1 checkpoints load with both flags disabled in the saved controls.
+- `control.has_shear_heating` accumulates accepted viscous, plastic and
+  frictional work for the next thermal solve. Viscous heat uses the same
+  interval as the constitutive update and the same mode viscosities for TI
+  Maxwell. With saturated poroelastic feedback,
+  plastic pressure work uses `mat.failure_pressure_coeff`. Negative work of an
+  accepted return is reported and adds no heat. Checkpoints and remeshing carry
+  pending heat with the mechanical state. Eh Tan co-authored the shear-heating
+  design ([#88](https://github.com/GeoFLAC/DynEarthSol/pull/88)).
+- The `[fluid_source]` section configures wells and point sources. Positive
+  rates inject and negative rates extract. Point sources support signed
+  rates or total amounts and exact partial-step schedules. Contributions at
+  prescribed-pressure nodes enter the boundary reaction.
+- Explicit hydraulic transport supports independent face values
+  (`bc.hbc_val_*`) and period tables (`bc.num_hbc_period_*`,
+  `bc.hbc_period_*`) for prescribed pressure or flux, and a checkpointed
+  fluid balance. Large fixed timesteps use stable hydraulic substeps.
+  If too many substeps are needed, the run stops with exit 52.
+- `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
+  pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
+  sets the uniform pressure in Pa.
+- Richards transport uses the pore saturation law selected by
+  `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
+  Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
+  `_residual`; output adds `pore saturation` and `effective pore saturation`.
+  Saturation enters Bishop effective stress and the partly saturated bulk
+  weight. `ic.hydrostatic_head` sets the initial hydrostatic water table.
+  Remeshing conserves water content, which is the saturated Biot content where
+  every node is wet, and reports domain exchange and prescribed-pressure
+  reactions. In a mixed element, each material holds water in proportion to
+  its pore volume, and the materials pass water in series. With physical
+  inertia (`control.is_quasi_static = no`), the nodal mass carries the pore
+  water at the current saturation. A run stops when a phase change would alter
+  the saturation at a node's pressure, or when an undrained initial load
+  leaves a node below a saturation law's air-entry pressure. The experimental
+  `mat.pore_saturation_storage_option = 1` keeps the fluid storage of the
+  pores only in their water. Partly saturated flow runs under MPI.
+
+- Vertical rate-controlled wells in `[fluid_source]` share one period table
+  that scales every rate. Screens and point sources move with the
+  material and restart from their saved locations. After a remesh cuts a
+  screen, the log reports the retained fraction and the in-domain length
+  carries the prescribed total rate. A screen with no in-domain length
+  stops with exit 51.
+
+- A thickness-averaged Biot pumping reference covers finite well/domain
+  radii and compressible fluid and grains, with standalone NumPy/SciPy checks.
+
+- Analytical comparisons report pressure and settlement for 2D/3D Terzaghi
+  consolidation. Two-well checks verify small-strain superposition and
+  scheduled-volume closure. See `benchmarks/poromechanics/README.md`.
+
+- Infiltration, Bishop stress and gravity drainage checks enforce pressure,
+  settlement and fluid balance error limits against independent reference
+  solutions. With `--check-convergence`, the Bishop column and drainage
+  checks also refine the mesh and the timestep separately. Pore saturation
+  laws in their saturated range must reproduce saturated flow bit for bit.
+
+- Independent Theis analytical benchmark reference for pumping, injection,
+  rate changes and shut-in, with standalone checks requiring NumPy/SciPy.
+  Executable pumping/recovery and superposition comparisons are described
+  in `benchmarks/poromechanics/README.md`.
 
 - PT save files expose the accepted projected undamped `PT residual force`
   separately from the legacy damped `force`; `examples/pt-elastic-load.cfg`
@@ -35,6 +177,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Contributor documentation: `CONTRIBUTING.md` (renamed from `DEVELOPING.md`)
   with commit-message guidelines and an AI-usage policy, pull request and issue
   templates, and `AGENTS.md` for coding assistants ([#96]).
+- Rules in `CONTRIBUTING.md` for code comments, source files and classes,
+  which also keep history out of the docs; `AGENTS.md` asks coding assistants
+  and AI reviewers to follow them ([#129]).
 - Frames embed their step, counts and time, so a run restarts and is read
   without its `.info` index; `utils/recreate_info.py` rebuilds the index ([#96]).
 - Provenance records: the executable embeds its build identity, each run writes
@@ -65,6 +210,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   that the VirtualTopology grid finds, down to `mat.serpentinization_max_depth`;
   a grid cell is wet crust above `mat.wet_crust_fraction_threshold` of its
   markers. `examples/subduction.cfg` runs it ([#110]).
+- Initial conditions from a [Geodynamic World Builder](https://geodynamicworldbuilder.github.io/)
+  world (`ic.gwb_filename`, build with `usegwb=1`): option 936 of
+  `ic.temperature_option`, `ic.mattype_option` and `ic.weakzone_option` takes
+  the temperature, each marker's material (GWB composition *i* is mattype *i*)
+  and a weak zone in the world's faults from it, uniform or, with
+  `ic.gwb_fault_is_gaussian`, a Gaussian across each fault; `examples/gwb-*.cfg`
+  show all three ([#117]).
 
 - The Docker images build `usemmg=1` and `hdf5=1` in the container, offline
   (`--network none`), and `docker run` mounts `./runs` for results, written as
@@ -74,9 +226,194 @@ For a release, the full auto-generated list of merged pull requests is in its
   and `build.sh` reads a layer cache that CI publishes on ghcr.io, so it does
   not rebuild the compilers and the conda environment, unless that cache was
   built from another `Dockerfile` or `ubuntu:22.04` ([#119]).
+- `2vtk-legacy.py` converts des-binary frames, and `utils/convert_checkpoint.py`
+  turns a des-binary checkpoint, or one from a build without MMG, into a
+  `.vtkhdf` checkpoint that restarts ([#145]).
+- A CI workflow builds DES at the last five merges to master and checks that
+  the current tools and DES still convert and restart their output ([#145]).
+- A CI workflow reruns a run of *macOS build*, *OMP g++ matrix* or *C++20
+  compatibility*, up to three times, when every failed job failed because no
+  runner took it or its container pull failed ([#164]).
+- Prescribed fault slip, `[slip_source]` section: `slip_source.slip_option = 1` puts the
+  slip of one rectangular patch (a segment in 2D) set by `slip_source.patch_*` into
+  the band of elements within `slip_source.band_halfwidth` of it, as an eigenstrain
+  ramped over `slip_source.slip_duration_in_yr`. The band's moment is exact on any
+  mesh, and the log reports it. Off by default ([#172]).
+- `slip_source.slip_option = 2` builds the patch from an earthquake's moment
+  magnitude, hypocenter and mechanism, sized by Wells and Coppersmith (1994);
+  `slip_source.slip_option = 3` reads a table of patches, which
+  `utils/slip_source.py` writes from a USGS or SRCMOD `.fsp` finite-fault model.
+  `benchmarks/prescribed_slip_okada` compares a patch with Okada's (1992)
+  half-space solution: within 2% at a 1 km mesh. CPU and GPU MPI builds
+  support all prescribed-slip options ([#172]).
+- `sim.has_separate_marker_file = yes` writes each frame's markers to
+  `modelname.marker.NNNNNN.vtkhdf`, with the frame's time, step and provenance;
+  a restart reads either layout and stops with exit 22 on a marker file of
+  another write; `2vtk.py -u` and `-hdf` list these files in
+  `modelname.marker.vtkhdf.series` ([#165]).
+- `sim.has_derived_fields = yes` writes the fields of `sim.derived_fields`
+  (invariants, tensor components, principal stresses, …) into each frame, so
+  ParaView shows them without `2vtk.py`; `2vtk.py -o` calculates them again
+  ([#165]).
+- A run restarts from the frames that `sim.has_output_during_remeshing` writes
+  before and after a remesh ([#165]).
+- `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
+  frames after a restart between mesh checks and the run's end wait for a mesh
+  check that ends a full window, so that every regular frame holds averages.
+  The run may then go a window or more past `max_steps` or `max_time_in_yr`
+  ([#165]).
+- `ic.temperature_option = 91` interpolates to the nodes a temperature given at
+  the nodes of another mesh: `ic.Nodes_filename` lists its nodes,
+  `ic.Connectivity_filename` its elements (node numbers counted from 0, in
+  either orientation) and `ic.Temp_filename` one temperature per line, in the
+  order of the nodes; blank lines and lines starting with `#` are skipped.
+  A point outside the source mesh uses its nearest node, and a warning gives the
+  number of such points and the largest distance to that node. It
+  stops with exit 12, naming the line, node or element, when a line does not
+  hold the numbers it needs, the temperature file does not hold one
+  temperature per node, a file has no nodes or elements, a node number is out
+  of range, a node is in no element or an element has no area or volume, and
+  with exit 20 when a file does not open ([#167]).
 
 ### Changed
 
+- **Breaking.** Boundary-condition inputs that did nothing are refused with a
+  message: side-wall codes that set no velocity component (other than 0 to 7;
+  5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
+  `vbc_z1` without water loading (each support still sets its code to 0), and
+  `stress_bc_*` of an unknown type or on a 2D y wall ([#146]).
+- The velocities of side-wall code 6 now count toward the largest boundary
+  speed, which sets mass scaling and the timestep. Results of
+  `examples/oblique-rift-3d.cfg` change markedly: its timestep falls from
+  2.64 to 0.398 yr. A restart refreshes the timestep and mass when the
+  boundary speed changes. When a checkpoint lacks the recorded speed, the
+  saved automatic timestep is capped at the current limit ([#146]).
+- A restart with the run's velocity boundary conditions keeps the velocity of
+  its checkpoint instead of applying them again, so it continues the run
+  exactly, also at the edges of oblique (`n`) boundaries. One that changes
+  them applies them at the nodes where they change, so that they hold from its
+  first step; a node where the change has no effect, such as a side wall's
+  normal value at its edge with an `n` boundary, keeps its velocity.
+  Checkpoints record the velocity conditions in force at their time, tractions
+  aside, with a layout version; older ones, and ones with another layout, apply
+  them everywhere, as before ([#146]).
+- A restart keeps the normals of the oblique (`n`) boundaries in the starting
+  mesh, as the run itself does; checkpoints now carry them. It recomputed them
+  from the mesh it restarted from, so a restart from a new checkpoint differs
+  from one before wherever an `n` boundary has rotated since the start, and
+  one that has bent, as code 1 can at its corners, no longer stops the restart
+  with "boundary 6 is curved". Older checkpoints restart as before ([#146]).
+- MMG skips the overlap search after remeshing when it has no frozen mesh
+  entities to release. The mesh quality check still runs ([#171]).
+- Reference-elevation transfer skips facet projections when a facet's distance bound
+  rules it out ([#171]).
+- **Breaking.** Remove `control.surf_depo_universal`, the rate of a deposition
+  routine deleted in 2023, which nothing has read since; delete it from existing
+  inputs. `--help` no longer lists `surface_process_option = 2`, which was never
+  implemented. It, and any value other than 0, 1, 11, 101 and 102, now stops at
+  input with exit 11, as do 11 in a build without GoSPL (exit 31) and 102 in 3D
+  (exit 30); they used to stop at the first surface update, and a fixed-mesh run
+  ended normally without any surface process ([#138]).
+- For code built on DynEarthSol: the strength functions of `MatProps`
+  (`plastic_props`, `plastic_props_rsf`, `piece_strength`, `strength_here`,
+  `strength_piece`, `rsf_strength_piece`, `piece_strength_range`) return a
+  `MatProps::Strength`, a `PlasticProps`, the `StrengthPiece` or the
+  `StrengthRange` instead of filling `double&` arguments, and `PlasticProps` and
+  `StrengthPiece` hold their strength in a `Strength` member. `Array2D` no longer
+  has `steal_ref` (use a move), `at`, `reset`, `nullify`, the `view` overloads
+  (use `view_const`), `ConstAccessor::subset` or the `element` alias. Results are
+  unchanged ([#150]).
+- **Breaking.** Remove `monitor.remesh_rebind_mode`. Monitor points now follow
+  the material through deformation, remeshing and restart; delete the retired
+  key from existing inputs ([#135]).
+- **Breaking.** Seismic moment uses element plastic-strain increments in N m
+  (N m/m in 2D, without Mw), replacing the velocity-based definition ([#135]).
+- The time summary and the manifest time phase changes for every
+  `mat.phase_change_option`, not only option 3, together with the
+  serpentinization grid, show surface processes on a new `Surface` line, and
+  count checkpoints as output. Under MPI the remesh, phase-change and surface times
+  include the gather to rank zero and the redistribution, which `Compute` no
+  longer contains.
+- HDF5 output failures stop with the I/O exit codes 20 or 21 instead of an
+  uncaught exception (serial) or exit 61 (MPI).
+- **Breaking.** Checkpoints record the top facet of each surface deposition
+  entry (`dv surface acc`), and a restart puts each entry on its facet. A
+  checkpoint written before this, even by one thread, stops the restart with
+  exit 22 when an element with two top facets has different entries on them;
+  other older checkpoints restart as before.
+- Explicit physical-inertia steps and coupled quasistatic steps, including
+  GVS, advance pressure before stress. With feedback enabled this uses the
+  current strain increment and inverse Biot modulus. PT advances pressure
+  after mechanics and uses fixed-stress storage. Disabling mechanical
+  feedback with `control.has_poroelastic_pressure_feedback = no` selects
+  fixed-stress storage at either inertia setting.
+- **Breaking.** Hydraulic checkpoints from an incompatible pressure update
+  order stop at restart with exit 22. This includes checkpoints saved after
+  step 0 by earlier non-PT hydraulic runs when restarted with the
+  strain-first update.
+- **Breaking.** Saturated hydraulic materials require
+  `0 < porosity <= biot_coeff <= 1` and consistent grain modulus and Biot
+  coefficient. Supply either `mat.bulk_modulus_s` or `mat.biot_coeff` to
+  derive the other, or omit both for incompressible grains. Inconsistent
+  pairs are rejected.
+- Elements with zero reference porosity share the mechanical mesh with
+  saturated elements and contribute zero hydraulic storage, flux and
+  pressure coupling. Hydraulic sources must lie in porous elements.
+  Prescribed pressure acts only on exterior facets of porous elements.
+  In explicit plane strain the stress correction uses the same trace as
+  the constitutive update in each porous or nonporous element.
+- **Breaking.** With hydraulic diffusion, an enabled phase transition
+  requires the same initial reference porosity for both materials.
+- **Breaking.** Restarting saved point sources or well screens requires the
+  input coordinates in their saved order. The rates and time tables can
+  change. Frames with saved sources but without their input coordinates
+  cannot continue those sources and stop with exit 22.
+- With `ic.porosity_option = 0`, `ic.porosity_by_mattype` initializes the
+  element pore fraction in [0, 1] from its material markers, with or
+  without hydraulic diffusion. The field follows the mesh, is transferred
+  by overlap volume on remeshing, and is saved for restart. Linear Biot
+  storage uses the reference porosity of the current material mixture.
+  `mat.porosity` is accepted as an input alias. A restart frame without
+  the field initializes it from the saved markers.
+  If donor overlaps exceed the receiving element's volume or nodal weight
+  during porosity or fluid remapping, the run stops with exit 42.
+- `ic.undrained_uniaxial_load` initializes the uniform pressure increment of
+  a laterally confined column. Apply a top traction to load the solid.
+  The released name `ic.excess_pore_pressure` is accepted as an alias.
+- Mohr–Coulomb and rate-and-state strength use `mat.failure_pressure_coeff`
+  for the weight of pore pressure. It defaults to 1 (Terzaghi effective
+  stress). For a nonunit `mat.biot_coeff`, specify the same failure
+  coefficient to recover Biot-weighted strength.
+- With poroelastic feedback, the plastic volume change of a saturated return
+  enters the fluid content with `mat.failure_pressure_coeff` instead of
+  `mat.biot_coeff`. Restart and remeshing carry this content. Pressure
+  results change for plastic hydraulic runs whose two coefficients differ,
+  such as `mat.biot_coeff < 1` with the default failure coefficient of 1.
+- Saturated hydraulic models use the rock–water volumetric heat capacity
+  (1 - phi) rho_s c_s + phi rho_f c_f in every heat update. Radiogenic heat
+  is weighted by the solid fraction 1 - phi. This changes existing saturated
+  conduction results even with Darcy heat advection disabled.
+
+- **Breaking.** Remove the experimental `control.has_hydration_processes` and
+  `control.hydration_migration_speed`, with the hydrous marker set they enabled;
+  delete them from existing inputs. The virtual grid of
+  `mat.phase_change_option = 3` models the water that serpentinizes the mantle.
+  `phase_change_option = 1` no longer turns mantle into serpentinite, a rule that
+  needed hydrous markers. A run with hydration stopped with a floating point
+  exception at its first remesh ([#138]).
+- **Breaking.** `mesh.meshing_option = 2` stops at startup (exit 11) with a message
+  naming the axis when `mesh.resolution` leaves no refined zone along it: the zone
+  keeps one resolution from each boundary, so a zone that spans an axis needs a
+  resolution under half its length. In 2D, Triangle crashed on such a mesh. In 3D,
+  TetGen meshed the zone without refinement and the run finished; that run now
+  stops too, for example `benchmarks-cores/test-3d-tiny.cfg` with
+  `resolution = 5e3` (`ylength = 10e3`). Lower `mesh.resolution`, or widen
+  `mesh.refined_zone<axis>` if it does not span the axis.
+  `benchmarks/core-complex_new_mesh.cfg` now sets `resolution = 2.5e3`, and the
+  four 1D consolidation cfgs use `meshing_option = 1` with
+  `meshing_elem_shape = 1`, which is the uniform grid they asked for. The 3D water
+  loading one also sets `PT_option = 1`, as the 3D traction one does, since its finer
+  grid needs more than its 5000 PT iterations otherwise ([#138]).
 - **Breaking.** Remove the obsolete `control.PT_jump` option; delete it from
   existing inputs. Initial equilibrium now uses homogeneous velocity constraints.
 - PT stagnation warns once and continues to the iteration cap; failed or
@@ -116,6 +453,54 @@ For a release, the full auto-generated list of merged pull requests is in its
   Makefile are removed; build with g++ 8 or newer, nvc++ 25.7 or newer, or
   clang++ 5 or newer. A build that overrides the standard with one older than
   C++17 now stops at compile time ([#125]).
+- **Breaking.** MMG (built with cmake) and HDF5 are required; the make options
+  `usemmg` and `hdf5` are retired ([#145]).
+- **Breaking.** A build that had no MMG now remeshes unstructured meshes with
+  MMG, so its results change; its checkpoints restart only after
+  `utils/convert_checkpoint.py` ([#145]).
+- **Breaking.** `remeshing_option` 2, 10 and 11 and the keys
+  `is_discarding_internal_segments`, `meshing_sediment` and `sediment_size`
+  stop at startup: use 0 for 10 and 1 for 11, and delete the keys ([#145]).
+- **Breaking.** DES writes and reads only `.vtkhdf` output, and `Dynearthsol.py`
+  and `2vtk.py` read only `.vtkhdf` frames; des-binary frames convert with
+  `2vtk-legacy.py`, and des-binary checkpoints restart after
+  `utils/convert_checkpoint.py` ([#145]).
+- **Breaking.** Every frame holds the checkpoint data in a `/Checkpoint` group,
+  outside `VTKHDF` and so hidden from ParaView; a run restarts from any frame,
+  and DES writes no `.chkpt` files; frames are larger. DES restarts
+  only from frames of this layout (revision 5): convert an older checkpoint
+  with `utils/convert_checkpoint.py` ([#165]).
+- **Breaking.** Frames hold the surface-process speed that the time step
+  reads, and their revision is 5.1: a `restart_revision` attribute beside
+  `revision`. A frame written before this restarts only after
+  `utils/convert_checkpoint.py`; a direct restart stops with exit 22 ([#181]).
+- **Breaking.** `sim.checkpoint_frame_interval` and `sim.has_initial_checkpoint`
+  are retired; a config file that sets them stops at input ([#165]).
+- **Breaking.** `plastic strain-rate` is the step's plastic strain rate in 1/s,
+  not its increment. With averaged output, the plain rate names hold the step's
+  own rates and the window's rates are `... averaged` ([#165]).
+- With averaged output, the frames before and after a remesh hold the averages
+  of the window that ends on that step, carried to the new mesh in the frame
+  after, and a restart's first frame holds those of the frame it read. A frame
+  with none (a run's first frame, a frame that no full window precedes) holds
+  the step's own fields under the `... averaged` names, as HDF5 links that add
+  no data ([#165]).
+- **Breaking.** A run ends with a frame of its last step, off the output
+  schedule, and a restart from it runs no step (`max_steps = 0` runs none).
+  With averaged output, a run past `max_time_in_yr` ends on the first step past
+  it, not on the next mesh check ([#165]).
+- **Breaking.** A restart reads nothing from `.info`, and `Dynearthsol.py`
+  reads each frame's step, time and sizes from the frame, so a time is the full
+  double, not the 7 digits of `.info` (the time of a `2vtk.py` frame changes
+  in its 7th digit): `steps`, `time`, `nnode_list` and `nelem_list` are lazy
+  sequences: `==` compares the values and `np.asarray()` gives an array, but
+  `.index()`, `+` and `.max()` do not work ([#165]).
+- A 2D frame is about 3 % smaller. A copy of its `VTKHDF` group alone reads
+  zeros for the point and vector arrays: copy the whole file ([#165]).
+- **Breaking.** `HDF5_INCLUDE_DIR` and `HDF5_LIB_DIR` must be set together
+  ([#145]).
+- On Linux, `make check-deps` stops when libexodus or GoSPL's h5py loads a
+  `libhdf5` other than the one DES links ([#145]).
 - A GoSPL step that fails stops the run with exit code 53 instead of skipping
   that coupling, and GoSPL's diffusion solvers no longer fail on a round-off
   overshoot of the coupling interval ("bad hmax", PETSc error 77).
@@ -123,9 +508,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   writes output; the example's `bc` comments now say north and south are
   fixed outlets, as GoSPL reads them ([#104]).
 - **Breaking.** `mmg_hmin_factor` and `mmg_hmax_factor` are retired: MMG takes
-  its size band from `smallest_size` and `largest_size`, and
-  `examples/defaults.cfg` gives the conversion. With `use_mmg_init`, a `.poly`
-  region without a size constraint is no longer refined to `resolution` ([#95]).
+  its size band from `smallest_size` and `largest_size`;
+  `smallest_size = mmg_hmin_factor^NDIMS / mmg_remesh_defensive_tiny_ratio` and
+  `largest_size = mmg_hmax_factor^NDIMS` keep the old band. With
+  `use_mmg_init`, a `.poly` region without a size constraint is no longer
+  refined to `resolution` ([#95]).
 - **Breaking.** `meshing_option = 2` meshes are finer; multiplying
   `largest_size` by 3.46 (2D) or 5.93 (3D) keeps the old initial mesh ([#95]).
 - **Breaking.** Checkpoints written before this change do not restart ([#95]).
@@ -158,16 +545,274 @@ For a release, the full auto-generated list of merged pull requests is in its
 - GPU runs with averaged output (the default) are faster: the averaging no
   longer moves fields off the device every step (3D 7.9 to 1.6 ms/step on an
   RTX A5000) ([#114]).
+- A case-blind search of a run log or a `.manifest` for NaN no longer matches
+  a clean run. The remesh lines no longer name the neighbour-search structure
+  ("nano-kdtree"); the `[runtime][device]` line and the manifest's
+  `runtime.device` section name it once, as `knn=kdtree` or `knn=lbvh`. The
+  manifest's submodule key `nanoflann` is now `knn-kdtree` ([#152]).
+- The g++ and clang builds stop on a variable-length array (`-Werror=vla`)
+  ([#152]).
+- **Breaking.** A config with `mat.min_viscosity` above `mat.max_viscosity`
+  is rejected (exit code 11). Such a run gave every element `max_viscosity`
+  without a message; set both keys to that value to keep it ([#152]).
 
 - **Breaking.** The Docker images no longer set `OMP_NUM_THREADS=8`; OpenMP
   uses every CPU the container has, and `omp N` sets it ([#119]).
 - **Breaking.** `build.sh` no longer offers `CXXVERSION=gcc-8`; every image is
   Ubuntu 22.04, with gcc 11 or clang 14 ([#119]).
+- **Breaking.** A new run with `ic.temperature_option = 90` stops at startup
+  (exit 11) with a message naming option 91; a restart, which takes its
+  temperatures from the checkpoint, runs. Option 90 paired each line of
+  `ic.Temp_filename`, coordinates and a temperature, with the node within 1 mm;
+  for option 91, write the temperatures alone, one per line in the order of
+  `ic.Nodes_filename` ([#167]).
+
+- The *macOS build* workflow runs on a self-hosted macOS runner of the
+  repository when one is online and idle, else on `macos-latest`; a pull
+  request from a fork always runs on `macos-latest` ([#181]).
+- The *macOS build* workflow checks a short 3D run with remeshing for memory
+  leaks with Apple's `leaks` tool ([#181]).
 
 ### Fixed
 
-- NVHPC CI installs Boost development headers and Python before compiling,
-  including when the published build container lacks those dependencies.
+- An oblique (`n`) boundary that holds its normal velocity now sets it where
+  it meets a side that holds components other than its normal, by the
+  smallest change that keeps what the sides at the node hold (the other
+  sides' normals and the normals of earlier `n` boundaries included). It also
+  sets the normal on an edge with a later free `n` boundary or with the top
+  after `vbc_val_z1_loading_period` has passed. This changes runs with those
+  intersections, for example `vbc_z1 = 2` ([#146]).
+- At an `n` boundary that holds only its normal velocity and is oblique to the
+  axes, `control.damping_option` 1, 3 and 4 no longer damp the boundary's
+  reaction with the rest of the force. They damp each component by its own
+  size, so the reaction changed the force along the wall and the model stopped
+  short of equilibrium. Runs with such a wall change, and the saved `force`
+  there no longer holds the reaction ([#146]).
+- In 2D, side-wall code 4 holds the normal velocity at 0 and no longer adds
+  the lithostatic support to the saved `force`; velocities and stresses are
+  unchanged ([#146]).
+- `--help` gives the 2D meaning of velocity codes 4 and 6, and how
+  `stress_bc_*` loads a boundary facet ([#146]).
+- The lithostatic support, the Winkler foundation and water loading load every
+  facet of an element on their boundary; an element with two, as remeshing can
+  make where a boundary has bent, carried only one of them. A boundary with more
+  facets than the mesh has elements no longer mixes up their loads ([#146]).
+- In 3D, stress and strain rotated against the material spin: the co-rotational
+  (Jaumann) update in `rotate_stress` had the opposite sign, so a stress carried by
+  a rotating body turned by −θ instead of θ. 2D was correct. Results of every 3D
+  run with elasticity change wherever the velocity field has vorticity.
+- New boundary nodes outside the old mesh inherit the fallback point's horizontal
+  displacement, including where remeshing flattens a raised bottom ([#171]).
+- Remeshed surface nodes inherit their reference elevation from the closest point on the old
+  surface. An initially level surface keeps its datum through repeated remeshing. The reported
+  vertical displacement includes any reshaping of the surface by MMG ([#171]).
+- Remeshing options 1 and 13 reset the rebuilt bottom to the bottom's own highest initial
+  temperature. They used the highest initial temperature anywhere, so a hot anomaly away from
+  the bottom (a plume, a weak zone, a GWB slab, a temperature file) heated the bottom at every
+  remesh. A restart from an older checkpoint keeps the old value ([#177]).
+- A remeshed element that covers more than 32 old elements no longer counts part of itself as
+  outside the old mesh, which blended its plastic strain and strain toward 0. Only coarsening
+  by more than 32 times reaches this ([#177]).
+- Remeshing with `mesh.meshing_elem_shape = 2` interpolates a side wall along its whole length
+  instead of extrapolating from its end segments, which bent a straight wall by round-off at the
+  first remesh and more at each remesh after it. The top and the bottom are also correct when
+  the new mesh has fewer nodes across than the old one, and a node past the end of the old
+  boundary no longer reads beyond it ([#177]).
+- Mesh options with a NaN, an infinity or a value the meshers cannot meet are refused at
+  input (exit code 11) instead of hanging Triangle or TetGen, stopping MMG (exit 41) or
+  remeshing with a silently coarsened, refined or never-triggered mesh: `mesh.smallest_size`
+  (nonnegative; positive when MMG2D can run), `mesh.largest_size`, `mesh.min_quality`
+  (0 to 1), `mesh.min_angle` (2D, at most 34 degrees), `mesh.max_ratio` (3D, nonpositive
+  or at least 1.2), `mesh.mmg_hausd_factor`, `mesh.mmg_init_coarsening_factor` (at least 1),
+  `mesh.min_tet_angle` (3D, in [0, 45) degrees when the quality switch is on),
+  `mesh.mmg_metric_refine_coeff`, `mesh.mmg_remesh_defensive_tiny_ratio`,
+  `mesh.mmg_remesh_defensive_quality_ratio`, `mesh.mmg_remesh_size_recovery_ratio`,
+  `mesh.mmg_aniso_wall_ratio` and the two `mesh.remesh_deborah_*` thresholds ([#169]).
+- A uniform initial mesh's area or volume cap below 5e-7 (mesh units) reached Triangle and
+  TetGen as 0: Triangle stopped and TetGen refined without end. A cap below 0.1 now keeps
+  six significant digits; `benchmarks/maxwell.cfg` in 3D gets its cap of 8.75e-5 instead
+  of 8.7e-5 ([#169]).
+- Prescribed slip computes each increment from the actual step endpoints so
+  a pulse at a floating-point step boundary is applied once ([#172]).
+- Prescribed slip compares elapsed time with the ramp duration to preserve
+  partial increments when the absolute end time rounds down ([#172]).
+- Reject nonfinite eigenstrain when resuming an active prescribed-slip ramp ([#172]).
+- Normalize representable prescribed-slip eigenstrain components when the area
+  to band volume ratio exceeds the floating-point range ([#172]).
+- MPI sends only the eigenstrain field when building a prescribed-slip band.
+  Each rank releases its copy when the source ends ([#172]).
+- A restart during an active prescribed-slip ramp rejects changed source values
+  when the checkpoint contains the original inputs ([#172]).
+- Prescribed slip rejects nonfinite source parameters and subfault rows that do
+  not contain exactly nine finite values ([#172]).
+- Prescribed slip checks that patch area, potency, moment and eigenstrain are
+  representable before applying them to the stress update ([#172]).
+- `mat.visc_activation_volume` lowered the viscosity under compression: the
+  creep law added V times the mean stress, negative in compression, to the
+  activation energy. It now adds P·V with P the pressure, positive in compression.
+  Results of runs with a nonzero activation volume change; negating
+  `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
+- A failed allocation stops a serial run with exit 52 and a message, as it
+  does an MPI run, instead of ending in an uncaught exception ([#167]).
+- In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
+  no longer crashes or turns non-finite at the first remesh ([#167]).
+- `opt=3` builds keep their NaN checks. With `-ffast-math`, g++ and clang drop
+  every `std::isnan` and `std::isfinite` test, so such a build accepted, for
+  example, `control.surface_diffusivity = nan`; the flags now add
+  `-fno-finite-math-only` ([#169]).
+- A checkpoint with a non-finite or negative surface speed stops the restart
+  with exit 22 ([#167]).
+- `control.surface_process_option` 1 and 102 stop at startup (exit 11) when
+  `control.surface_diffusivity` is negative or not finite, as are the 2D
+  ratios `surf_diff_ratio_terrig` and `surf_diff_ratio_marine`, or when the
+  diffusivity times the larger ratio overflows. Such a run finished with exit 0
+  and a growing or non-finite top ([#167]).
+- In `make nprof=1` and `nprof=2` builds, five early returns in `bc.cxx`, `geometry.cxx`
+  and `nn-interpolation.cxx` left their NVTX range open, so every later range of the run
+  nested inside it in Nsight Systems. Ranges now close with the enclosing scope
+  (`PROFILE_RANGE` in `profile_range.hpp`) ([#153]).
+- Explicit GVS runs strain the elements over the timestep that moved them, so
+  stress and mesh no longer drift apart while the timestep changes; their
+  results change, and runs without GVS are unchanged. Initial isostasy uses
+  this interval even when the subsequent physical steps use PT. A restart that
+  stops moving the mesh still applies the pending interval from the checkpoint ([#170]).
+- Explicit/GVS output cadence and pending remesh stages survive restart.
+  Changed timestep controls refresh timestep and mass together; fixed-mesh
+  GVS also refreshes both from the accepted velocity. Large output intervals
+  no longer overflow the regular frame-index product ([#135]).
+- Restart manifests report only the steps executed in the current run ([#135]).
+- A GVS run no longer writes a duplicate regular frame when the elapsed time
+  lands on an output time to within rounding ([#135]).
+- The benchmark comparator resolves the requested frame through the frame list
+  when printing its step, allowing sparse restart outputs beginning above frame 0.
+- PT steps that start or end near equilibrium no longer stop with exit 54:
+  the default convergence threshold has the same rounding floor as
+  `PT_use_running_scale`, and that floor now ignores boundary tractions
+  ([#140](https://github.com/GeoFLAC/DynEarthSol/issues/140)).
+- The 3×3 eigensolver retains very small shear stresses in its reduction.
+  Mohr–Coulomb models can advance when these stresses previously produced
+  nonfinite principal stresses and exit 54.
+- A 3D Mohr–Coulomb return of a nearly isotropic stress, one whose principal
+  stresses spread over about 1e-3 to 1e-1 of their mean, no longer stores a
+  wrong stress that can lie outside the yield surface. The principal axes now
+  come from the deviator, also for the maximum-shear slip rate of 3D
+  rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
+- Elements at the top surface follow their own volume change again, as before
+  2.0.0 ([#25]): the mean stress of `maxwell`, `elasto-visco-plastic` and
+  `elasto-visco-plastic-rsf` did not, and without hydraulic diffusion a top
+  element that grew lost stress and strain in every step, for every rheology. In
+  plane strain, a grown element's out-of-plane stress now shrinks with the rest
+  of its stress. Under `bc.has_water_loading` (the default), the deposited share
+  of a grown element below `control.surf_base_level` takes the water pressure at
+  its top as its stress, where it took zero, in every rheology but `viscous`:
+  10 m of sediment 4 km deep sank a 1 km elastic column 5 times too far. Results
+  change in those three rheologies wherever the top deforms, except in the porous
+  elements of a hydraulic run, without hydraulic diffusion in the others where a
+  top element grows, and under water loading where one grows below sea level
+  ([#181]).
+
+- Fixed-property saturated remeshing preserves global linear Biot excess
+  content and its pending pressure buffer separately. Geometric domain
+  transfer and prescribed-pressure reactions have their own report.
+- Saturated stress remapping accounts for excess pore pressure at the
+  mechanical time level when reconstructing total stress on the new mesh.
+- Coupled remeshing uses the same cell overlaps for fluid content and
+  volumetric strain, preserving hydrostatic pressure for uniform material.
+- Prescribed hydraulic pressures are enforced at the end of each
+  substep and on the remeshed boundary at the same physical time.
+- Point-source windows and hydraulic period tables use substep offsets
+  in seconds, preserving their integrals when the substep is shorter
+  than the resolution of the elapsed-time clock.
+- OpenACC restart waits for the rebuilt mesh volumes before placing
+  new fluid sources.
+- Well screen integration uses distances measured from the screen bottom
+  to retain accuracy on translated meshes.
+
+- Solver help documents hydraulic pressure/flux boundary types, stress
+  signs, fluid-viscosity units and the actual simplex mesh layouts and
+  region/depth conventions used by the manual examples. Option names,
+  defaults and numerical behavior are unchanged.
+
+- PT flow with plastic or viscous rheologies uses accepted volumetric strain
+  for the mechanical source and retains the fixed-stress pressure buffer
+  across hydraulic substeps and restarts with a changed timestep.
+
+- Imported meshes may prescribe unequal pressures on disjoint tagged
+  boundaries. Conflicting pressures at actual shared nodes are rejected
+  during initialization, restart and remeshing, including when their tags
+  are named as opposite faces of the same nominal axis. Linear initial
+  pressure uses the mesh x bounds, including on translated imported meshes.
+
+- Explicit and GVS Maxwell and viscoelastic-plastic stress updates include
+  the Biot-weighted pressure increment and use the current step's volumetric
+  strain. Viscous stress uses the current pressure and initializes volumetric
+  strain from effective mean stress. In 2D poromechanical plane strain, the
+  viscous updates and nodal mixed stress correction include the
+  out-of-plane component. The explicit wave limit uses the applicable
+  mechanical mass. With physical inertia and pressure feedback disabled, it
+  uses the drained stiffness for rheologies with an elastic component.
+- Global velocity scaling updates the mechanical mass from the accepted
+  velocity when using a fixed timestep. Initialization and restart assemble
+  the mass with the selected timestep and velocity scale once.
+- Explicit restart reuses the accepted velocity when its boundary controls
+  match the checkpoint. Changes to those controls are applied before the
+  next timestep and mass are selected.
+- The first timestep on a remeshed grid uses its current hydraulic
+  diffusivities. Conservative overlap groups remap donors by size. In 3D,
+  the clipped faces and their cap use the same tolerance-offset plane.
+- Saturated viscous models conserve linear Biot content through remeshing,
+  including the separate pending pressure contribution in fixed-stress PT.
+
+- Hydrostatic initialization, Darcy gravity, saturated mixture weight, dynamic
+  mass and foundation loads honor `mat.fluid_rho0` instead of assuming
+  1000 kg/m^3 water. With transport disabled, body force uses the dry solid
+  density even when a nonzero porosity is configured.
+- The Darcy drive uses element-local differences in pore pressure and elevation
+  to preserve weak flow and exact zero flow under a uniform pressure offset.
+- `ic.hydrostatic_head` sets the elevation of zero hydrostatic gauge pressure,
+  with a default of 0 m. Initial excess pressure from a uniaxial load uses
+  the properties of `mat.mattype_ref` and applies at zero gravity as well.
+
+- Poroelastic pressure storage and initial excess-pressure loading include
+  grain compressibility from `bulk_modulus_s`, with Biot's
+  1/M = phi*beta_f + (alpha - phi)/K_s. At alpha = 1 the grain contribution
+  is (1 - phi)/K_s. This storage also sets the hydraulic diffusivity
+  used in the timestep bound ([#144]).
+- The startup check "pseudo speed is too slow, increase mass scaling!" is
+  removed. It compared the pseudo wave speed (m/s) with the hydraulic
+  diffusivity (m^2/s) and refused permeable crust that runs stably; the
+  timestep is now bounded by the undrained wave speed of the coupled skeleton
+  and fluid instead.
+
+- `markers.init_marker_option = 2` places markers `init_marker_spacing * mesh.resolution`
+  metres apart, no longer rounded down to whole metres. A model small enough to
+  make that spacing under 1 m crashed at startup; a spacing that is not positive,
+  or that would place more markers than an `int` counts, now stops with a message
+  ([#138]).
+- Reading a 3D `.poly` file no longer overruns a stack buffer: a facet line of up
+  to 4094 characters is accepted (one over 2549 used to corrupt the stack), and a
+  longer one stops with a message, as does a facet line with fewer points than it
+  announces ([#138]).
+- `control.ref_pressure_option` 1 and 2 stop at startup with a message when
+  `mesh.zlength`, or the mesh itself, as an imported one can be, is deeper than the
+  2891 km of the PREM table; the run read past the table. Nodes that move deeper during a run, as in a diverged one, get the
+  table's last segment extrapolated instead of a read past it ([#138]).
+- `ic.layer_mattypes` entries outside `[0, mat.num_materials-1]` are rejected at
+  startup with a message; the default `[0,1]` with one material, for example, ran
+  on corrupted marker counts and stopped later with NaN values ([#138]).
+- Every run bound references to null lookup tables at startup, which UBSan reports
+  as undefined behaviour; builds without `nprof` now bind them to an empty table
+  they never read ([#138]).
+- Terrigenous deposition (`control.surface_process_option = 102`) no longer leaks
+  a few bytes at every step that finds no basin ([#138]).
+- A marker set that starts empty, as with `markers.markers_per_element = 0`, grows
+  when the first marker is added; it used to write through a null array and
+  crash at startup ([#138]).
+- NVHPC CI builds in an image that holds Python, so its jobs install nothing
+  before they compile ([#164]).
+- CI build jobs fetch the submodules with `actions/checkout` and the job's
+  token, and pull the gcc images from Amazon ECR Public, not Docker Hub. A
+  failed GoSPL image test prints the end of its log ([#164]).
 
 - PT step-based output keeps a finite checkpoint clock when the time-output
   interval is omitted, including fresh and resumed runs with either scheduler.
@@ -239,8 +884,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 - GPU builds: the monitor could record stress and strain from before the
   step's rotation, and a remesh could free arrays a kernel was still reading
   ([#114]).
-- `2vtk.py` converts the hydrous marker set of `hdf5=1` runs; it was skipped
-  ([#114]).
 - An `info_display_step_interval` that is not a multiple of
   `quality_check_step_interval` is rounded up as the message says; the run
   used to stop ([#114]).
@@ -254,6 +897,110 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `make usemmg=1` rebuilds an `mmg/build` configured on another machine (a Mac
   build copied into a container) instead of failing to link its library; a
   failed `./build.sh` keeps the previous image instead of deleting it ([#119]).
+- With `usegospl=1` on Linux, a pip wheel of h5py no longer fails at import
+  ([#145]).
+
+- Plane-strain and 3D plastic shear returns handle two active Mohr-Coulomb
+  faces when a single-face correction crosses the principal-stress order.
+  Strain-dependent cohesion uses the recorded plastic increment in its return,
+  in 3D, plane strain and 2D, including the yield-intercept conversion for
+  plane strain. With a nonzero dilation angle the recorded increment exceeds
+  the plastic multiplier, so results of dilatant softening models change on
+  every yielding face, not only at edges; at zero dilation single-face
+  results are unchanged ([#136]).
+- An elastic trial at or above the tensile cap can return by shear when that
+  return finishes below the cap. When the closed-form returns do not apply,
+  the return searches the shear faces and tensile caps for the active set: a
+  cohesion drop faster than elastic unloading continues to the residual
+  strength, the cohesion-dependent tensile cap uses the stored history, and
+  3D biaxial and triaxial tension, tension-shear corners and the cone apex,
+  and the pure 2D face-cap and cap-cap corners, return to the composite
+  surface. Pure 2D (`mat.is_plane_strain = no`, the default) uses the same
+  returns in the same order as 3D and plane strain. Friction and dilation
+  stay at their values at the start of the step, as before. Rate-and-state
+  models use the same piecewise cohesion law, including its residual value,
+  with the step's slip rate and state held fixed during the return.
+  Plane-strain tension no longer clips principal stresses: it returns from the
+  elastic trial with associated flow on the tensile cap and records that
+  plastic strain, as in 3D, so plane-strain results with tensile failure
+  change. Other results change only where the closed form does not apply
+  (corners, tension, or a step that crosses a weakening breakpoint). A
+  non-finite trial stops with exit status 54 in 3D, plane strain and pure 2D,
+  on the CPU and the GPU, also within a PT iteration, naming the step, the
+  first element and the cause; an elasto-visco-plastic element whose viscous
+  stress is selected does not stop. A law that jumps at one plastic strain
+  (`pls0 = pls1`) is followed across the jump, and the stored history takes the
+  strength past it. Where the law jumps up so that no plastic increment near
+  the jump returns the stress to the strength of the history it stores, the
+  return lies where a later fall of the law, such as that of a second material
+  in the element, brings one back; without one, the run stops with status 54
+  and that cause. Where more than one plastic increment returns the stress to
+  the strength of the history it stores, as where friction or dilation change
+  along a piece of the law or the return moves from a face of the yield
+  surface to an edge, the return takes the smallest; where friction or
+  dilation change (`control.iterative_return_mapping_option = 1`), it can take
+  a later one, with a larger plastic increment, if the active set of the
+  return changes and comes back between the returns the search evaluates. A search for the
+  return that needs more than 4,096 evaluations stops with status 54 and that
+  cause.
+  Mesh regularization of strong softening remains separate ([#136]).
+- New option `control.iterative_return_mapping_option` (default 0). With 1
+  (experimental), the return iterates until cohesion, friction and dilation
+  all match the plastic strain at the end of the step (backward Euler), and
+  rate-and-state models store the friction coefficient of the final plastic
+  history. This depends less on the step size but costs more where friction
+  or dilation weakens: on one thread the 2D accretionary-wedge example runs
+  about 6% longer than before with the default and about 13% longer with 1.
+  Both give the same result when only cohesion weakens ([#136]).
+- Terrigenous sedimentation no longer reads one element past the surface
+  arrays when a basin found from the left stays below sea level to the right
+  edge of the model. Such a basin now gets "No accommodation space" ([#152]).
+- `2vtk.py -p` and `2vtk-legacy.py -p` give the principal axes of a 2D
+  stress. With a nonzero shear stress, `s1` and `s3` were the mirror image of
+  the axes about x ([#152]).
+- A frame with an empty marker set, such as a hydration run before the first
+  hydrous marker, is written without HDF5 errors, and its empty block is a
+  valid one. The marker blocks are numbered in file order, so the second has
+  the VTK index 2 ([#152]).
+- OpenACC builds by nvc++ 26.5: a pseudo-transient run no longer stops with
+  CUDA error 700, and the GPU MPI build compiles with CUDA 13 ([#152]).
+- A build with the system HDF5 of Fedora or RHEL no longer records `/usr/lib64`
+  as an rpath, so an MPI that ships its own libraries links against them, also
+  when `LD_LIBRARY_PATH` names a system directory ([#152], [#181]).
+- Under `mpirun`, each line that an MPI executable writes to stderr reaches the
+  log whole; a report such as `[DES exit 20] I/O` could arrive cut by other
+  output ([#163]).
+- After a remesh with `remeshing_option` 1 or 13, the masses use the reset
+  bottom temperature, and so does dt with `control.use_global_velocity_scaling`;
+  results after a remesh change by its thermal expansion ([#165]).
+- Restart and output: a run without marker output warns that it cannot
+  restart, and a restart from it stops with exit 22, not 21; a restart at a
+  mesh-quality-check step writes its remesh frames on the run's schedule;
+  element arrays stay in `CellData` on a mesh with as many nodes as elements;
+  `utils/convert_checkpoint.py` refuses a pair or a `.info` of another run and
+  keeps an earlier conversion as `.old`; an averaged restart writes no empty
+  `... averaged` arrays; an averaged run whose output schedule starts off a
+  mesh check writes its regular frames on the next mesh checks;
+  `sim.output_step_interval = 0` writes no frames by step, as when unset, also
+  with `control.use_global_velocity_scaling`, which stopped with SIGFPE ([#165]).
+- A restart from a frame at a mesh-quality check continues bit-exactly also when
+  surface processes move the top faster than the side walls; it took another dt
+  ([#181]).
+- A model name that gives a frame path of 255 characters or more runs and
+  restarts. The frame and marker file names were cut, so the frames got a wrong
+  name or the run stopped with exit 20 ([#181]).
+- A run from an ExodusII mesh (`mesh.meshing_option = 95`) no longer stops at
+  startup with `0-th segment is not on any element`, exit 61 ([#181]).
+- `2vtk.py` writes the time of a `.vtu` in years of 365.2422 days, as DES
+  does; it used 365.2425 days, which is 0.1 yr off at 126 kyr ([#181]).
+
+### Removed
+
+- The old consolidation notebooks `1d_consolidation-plot.ipynb` and
+  `2d_consolidation-plot.ipynb` and the input `2d-consolidation.cfg` in
+  `benchmarks/`.
+  The traction columns and analytical comparison are in
+  `benchmarks/poromechanics/`.
 
 ## [2.0.2] - 2026-09-17
 
@@ -313,6 +1060,10 @@ a published release's tag name cannot be reused.
 DOI: [10.5281/zenodo.20293558](https://doi.org/10.5281/zenodo.20293558).
 Forty-two merged pull requests; the full list is in the
 [release notes](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v2.0.0).
+
+Exit codes: 1 user input, 2 IO, 10 triangulation or tetrahedralization,
+11 runtime, 12 assertion (a programming error). 2.0.2 replaces them with
+two-digit codes ([#86]).
 
 ### Added
 
@@ -425,6 +1176,31 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#110]: https://github.com/GeoFLAC/DynEarthSol/pull/110
 [#113]: https://github.com/GeoFLAC/DynEarthSol/pull/113
 [#114]: https://github.com/GeoFLAC/DynEarthSol/pull/114
+[#117]: https://github.com/GeoFLAC/DynEarthSol/pull/117
 [#118]: https://github.com/GeoFLAC/DynEarthSol/issues/118
 [#119]: https://github.com/GeoFLAC/DynEarthSol/pull/119
 [#125]: https://github.com/GeoFLAC/DynEarthSol/pull/125
+[#129]: https://github.com/GeoFLAC/DynEarthSol/pull/129
+[#135]: https://github.com/GeoFLAC/DynEarthSol/pull/135
+[#136]: https://github.com/GeoFLAC/DynEarthSol/pull/136
+[#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
+[#144]: https://github.com/GeoFLAC/DynEarthSol/issues/144
+[#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
+[#146]: https://github.com/GeoFLAC/DynEarthSol/pull/146
+[#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
+[#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
+[#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
+[#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
+[#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
+[#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
+[#167]: https://github.com/GeoFLAC/DynEarthSol/pull/167
+[#168]: https://github.com/GeoFLAC/DynEarthSol/pull/168
+[#169]: https://github.com/GeoFLAC/DynEarthSol/pull/169
+[#170]: https://github.com/GeoFLAC/DynEarthSol/pull/170
+[#171]: https://github.com/GeoFLAC/DynEarthSol/pull/171
+[#172]: https://github.com/GeoFLAC/DynEarthSol/pull/172
+[#174]: https://github.com/GeoFLAC/DynEarthSol/pull/174
+[#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
+[#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
+[#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186

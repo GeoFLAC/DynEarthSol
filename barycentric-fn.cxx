@@ -6,14 +6,12 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
                                                        const double_vec &volume)
     : coeff_(connectivity.size()), nelem_(connectivity.size()), elem_dim_(NDIMS)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(coord, connectivity, volume)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<nelem_; ++e) {
         int n0 = connectivity[e][0];
         int n1 = connectivity[e][1];
@@ -32,9 +30,37 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
         compute_coeff2d(a, b, c, volume[e], coeff_[e]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
+}
+
+// Fit each simplex in coordinates relative to one of its vertices. This keeps
+// products of global coordinates out of the barycentric constants.
+Barycentric_transformation::Barycentric_transformation(const array_t &coord,
+                                                       const conn_t &connectivity,
+                                                       const double_vec &volume,
+                                                       const int_vec &origin_node)
+    : coeff_(connectivity.size()), element_origin_(connectivity.size()),
+      nelem_(connectivity.size()), elem_dim_(NDIMS)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    #pragma omp parallel for default(none) shared(coord, connectivity, volume, origin_node)
+    for (int e=0; e<nelem_; ++e) {
+        ConstConnAccessor conn = connectivity[e];
+        ConstArrayAccessor origin = coord[conn[origin_node[e]]];
+        double local[NODES_PER_ELEM][NDIMS];
+        for (int d=0; d<NDIMS; ++d) {
+            element_origin_[e][d] = origin[d];
+            for (int j=0; j<NODES_PER_ELEM; ++j)
+                local[j][d] = coord[conn[j]][d] - origin[d];
+        }
+#ifdef THREED
+        compute_coeff3d(local[0], local[1], local[2], local[3], volume[e], coeff_[e]);
+#else
+        compute_coeff2d(local[0], local[1], local[2], volume[e], coeff_[e]);
 #endif
+        // At the origin the shape functions are exactly the vertex weights.
+        for (int d=0; d<NDIMS; ++d)
+            coeff_[e][d] = d == origin_node[e] ? 1.0 : 0.0;
+    }
 }
 
 Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
@@ -43,14 +69,12 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
                                                        const double_vec &volume)
     : coeff_(elem.size()), nelem_(elem.size()), elem_dim_(NDIMS)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(elem, coord, connectivity, volume)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<nelem_; ++i) {
         int e = elem[i];
         int n0 = connectivity[e][0];
@@ -70,9 +94,6 @@ Barycentric_transformation::Barycentric_transformation(const int_vec &elem,
         compute_coeff2d(a, b, c, volume[e], coeff_[i]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -82,14 +103,12 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
                                                        const bool is_surface)
     : coeff_(conn_surface.size()), nelem_(conn_surface.size()) ,elem_dim_(NDIMS-1)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 #ifndef ACC
     #pragma omp parallel for default(none) \
         shared(coord, conn_surface, area)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<nelem_; ++e) {
         int n0 = conn_surface[e][0];
         int n1 = conn_surface[e][1];
@@ -106,9 +125,6 @@ Barycentric_transformation::Barycentric_transformation(const array_t &coord,
         compute_coeff1d(a, b, area[e], coeff_[e]);
 #endif
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 Barycentric_transformation::Barycentric_transformation(ConstArrayIndirectAccessor coord,
@@ -135,6 +151,18 @@ template <typename T>
 void Barycentric_transformation::transform(T point, int e, double *result) const
 {
     ConstCoeffAccessor cf = coeff_[e];
+    if (element_origin_.size()) {
+        ConstArrayAccessor origin = element_origin_[e];
+        double local[NDIMS];
+        for (int i=0; i<NDIMS; ++i) local[i] = point[i] - origin[i];
+        for (int d=0; d<NDIMS; ++d) {
+            result[d] = cf[d];
+            for (int i=0; i<NDIMS; ++i)
+                result[d] += cf[(i+1)*NDIMS+d] * local[i];
+        }
+        return;
+    }
+
     // elem_dim_ is only ever NDIMS or NDIMS-1, so the 3 case cannot arise in a 2D build
     // -- where `result` is a double[2] that this branch would write past the end of.
 #ifdef THREED
@@ -227,11 +255,9 @@ inline int Barycentric_transformation::index3d(int node, int dim) const
     return node*3 + dim;
 }
 
-void Barycentric_transformation::compute_coeff2d(ConstArrayAccessor a,
-                                                 ConstArrayAccessor b,
-                                                 ConstArrayAccessor c,
-                                                 double area,
-                                                 CoeffAccessor coeff_e)
+template <typename Point>
+void Barycentric_transformation::compute_coeff2d(Point a, Point b, Point c,
+                                                 double area, CoeffAccessor coeff_e)
 {
     double det = 2 * area;
 
@@ -245,12 +271,9 @@ void Barycentric_transformation::compute_coeff2d(ConstArrayAccessor a,
 
 #ifdef THREED
 
-void Barycentric_transformation::compute_coeff3d(ConstArrayAccessor a,
-                                                 ConstArrayAccessor b,
-                                                 ConstArrayAccessor c,
-                                                 ConstArrayAccessor d,
-                                                 double volume,
-                                                 CoeffAccessor coeff_e)
+template <typename Point>
+void Barycentric_transformation::compute_coeff3d(Point a, Point b, Point c, Point d,
+                                                 double volume, CoeffAccessor coeff_e)
 {
     double det = 6 * volume;
 

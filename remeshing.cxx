@@ -9,16 +9,19 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <unordered_map>
+#include <optional>
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "mpi_simulation.hpp"
 
 #include "barycentric-fn.hpp"
 #include "bc.hpp"
 #include "brc-interpolation.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
+#include "hydraulics.hpp"
+#include "point_sources.hpp"
 #include "matprops.hpp"
 #include "mesh.hpp"
 #include "mmg_utils.hpp"
@@ -28,13 +31,12 @@
 #include "markerset.hpp"
 #include "remeshing.hpp"
 #include "remesh-scratch.hpp"
+#include "output.hpp"
 
-#ifdef USEMMG
 #ifdef THREED
 #include "mmg/mmg3d/libmmg3d.h"
 #else
 #include "mmg/mmg2d/libmmg2d.h"
-#endif
 #endif
 
 #ifdef ACC
@@ -42,29 +44,6 @@
 #endif
 
 namespace { // anonymous namespace
-
-
-// The arrays points_to_new_mesh and points_to_new_surface return, owned here so that every path
-// frees them. TetGen allocates them with new[], and the vendored Triangle's trimalloc
-// (triangle/triangle.c) was changed to operator new[], so delete[] releases both.
-struct GeneratedMesh {
-    int nnode = 0, nelem = 0, nseg = 0;
-    std::unique_ptr<double[]> coord, regattr;
-    std::unique_ptr<int[]> connectivity, segment, segflag;
-
-    // Take a mesher's output, freeing the arrays held so far.
-    void adopt(int nn, int ne, int ns, double *c, int *conn, int *seg, int *flag, double *attr)
-    {
-        nnode = nn;
-        nelem = ne;
-        nseg = ns;
-        coord.reset(c);
-        connectivity.reset(conn);
-        segment.reset(seg);
-        segflag.reset(flag);
-        regattr.reset(attr);
-    }
-};
 
 
 // equilateral triangle area = 0.433*s^2, equilateral tetrahedron volume = 0.118*s^3
@@ -91,8 +70,6 @@ RefineFloors refine_floors(const Mesh &m)
     return f;
 }
 
-const int DELETED_FACET = -1;
-const int DEBUG = 0;
 
 bool is_boundary(uint flag)
 {
@@ -154,12 +131,6 @@ bool is_corner(uint flag)
 }
 
 
-bool is_bottom_corner(uint flag)
-{
-    if ((flag & BOUNDZ0) && is_corner(flag)) return 1;
-    return 0;
-}
-
 void flatten_bottom(const uint_vec &old_bcflag, double *qcoord,
                     double bottom, int_vec &points_to_delete, const RefineFloors &floors)
 {
@@ -185,8 +156,7 @@ void flatten_bottom(const uint_vec &old_bcflag, double *qcoord,
         else if (qcoord[i*NDIMS + NDIMS-1] < bottom + floors.min_dist) {
             // Delete every non-bottom node within min_dist of (or below) the bottom: an interior
             // one inverts its elements once the bottom snaps back up, a side-wall one below the
-            // corner degenerates the corner elements. The MMG collapse or
-            // delete_points_and_merge_boundary (see its keep rule) removes it.
+            // corner degenerates the corner elements. The MMG collapse removes it.
             points_to_delete.push_back(i);
         }
     }
@@ -269,821 +239,6 @@ void flatten_y1(const uint_vec &old_bcflag, double *qcoord,
 }
 
 
-void new_bottom(const uint_vec &old_bcflag, double *qcoord,
-                double bottom_depth, int_vec &points_to_delete, double min_dist,
-                int *segment, int *segflag, int nseg)
-{
-    /* deleting nodes that are on or close to the bottom boundary,
-     * excluding nodes on the side walls
-     */
-
-#ifdef THREED
-    /* In 3D, if bottom nodes were deleted, the facets on the side boundaries
-     * near the bottom are affected as well. The code does not deal with this
-     * complexity and can only work in 2D.
-     */
-    die(EXIT_UNSUPPORTED_DIM, "new_bottom() does not work in 3D.");
-#endif
-
-    int_vec bottom_corners;
-    for (std::size_t i=0; i<old_bcflag.size(); ++i) {
-        uint flag = old_bcflag[i];
-        if (is_bottom(flag)) {
-            if(is_bottom_corner(flag))
-                bottom_corners.push_back(i);
-            else
-                points_to_delete.push_back(i);
-        }
-        else if (! is_boundary(flag) &&
-                 std::fabs(qcoord[i*NDIMS + NDIMS-1] - bottom_depth) < min_dist) {
-            points_to_delete.push_back(i);
-        }
-    }
-
-    if (DEBUG) {
-        std::cout << "bottom points to delete: ";
-        print(std::cout, points_to_delete);
-        std::cout << '\n';
-        std::cout << "segment before delete: ";
-        print(std::cout, segment, nseg*NODES_PER_FACET);
-        std::cout << '\n';
-        std::cout << "segflag before delete: ";
-        print(std::cout, segflag, nseg);
-        std::cout << '\n';
-    }
-
-    // must have 2 bottom corners in 2D
-    if (bottom_corners.size() != 2) {
-        std::cerr << "Error: cannot find all bottom corners before remeshing. n_bottom_corners = "
-                  << bottom_corners.size() << " (2 expected).\n";
-        std::cout << "bottom corners: ";
-        print(std::cout, bottom_corners);
-        std::cout << '\n';
-        die(EXIT_MESH_QUALITY);
-    }
-
-    // move the corners to the same depth
-    for (std::size_t i=0; i<bottom_corners.size(); i++) {
-        int n = bottom_corners[i];
-        qcoord[n*NDIMS + NDIMS-1] = bottom_depth;
-    }
-
-    // mark all bottom nodes as deleted
-    for (int i=0; i<nseg; ++i) {
-        if (static_cast<uint>(segflag[i]) == BOUNDZ0) {
-            for (int j=0; j<NODES_PER_FACET; j++)
-                segment[i*NODES_PER_FACET + j] = DELETED_FACET;
-        }
-    }
-
-    // create new bottom segments from corner nodes
-    for (int i=0; i<nseg; ++i) {
-        if (static_cast<uint>(segflag[i]) == BOUNDZ0) {
-            segment[i*NODES_PER_FACET + 0] = bottom_corners[0];
-            segment[i*NODES_PER_FACET + 1] = bottom_corners[1];
-            break;
-        }
-    }
-
-    if (DEBUG) {
-        std::cout << "bottom corners: ";
-        print(std::cout, bottom_corners);
-        std::cout << '\n';
-        std::cout << "segment with new bottom: ";
-        print(std::cout, segment, nseg*NODES_PER_FACET);
-        std::cout << '\n';
-        std::cout << "segflag with new bottom: ";
-        print(std::cout, segflag, nseg);
-        std::cout << '\n';
-    }
-}
-
-
-// local cmp functor
-struct cmp {
-    const array_t &coord;
-    const int d;
-    cmp (const array_t &coord_, int dim) : coord(coord_), d(dim) {};
-    bool operator()(const int &a, const int &b) {return coord[a][d] < coord[b][d];}
-};
-
-
-typedef std::pair<int,int> edge_t;
-struct equal_to1
-{
-    bool operator()(const edge_t &lhs, const edge_t &rhs) const {
-        return (lhs.first == rhs.first && lhs.second == rhs.second);
-    }
-};
-
-
-struct hash1
-{
-    std::size_t operator()(const edge_t &k) const {
-        // first as the upper half
-        const int halfbytes = 4;
-        return (static_cast<std::size_t>(k.first) << sizeof(std::size_t)*halfbytes) | k.second;
-    }
-};
-
-
-void find_tiny_element(const Param &param, const double_vec &volume,
-                       int_vec &tiny_elems)
-{
-    const double smallest_vol = refine_floors(param.mesh).smallest_vol;
-
-    for (std::size_t e=0; e<volume.size(); e++) {
-        if (volume[e] < smallest_vol)
-            tiny_elems.push_back(e);
-    }
-
-    if (DEBUG) {
-        std::cout << "tiny elements: ";
-        print(std::cout, tiny_elems);
-        std::cout << '\n';
-    }
-}
-
-
-void find_points_of_tiny_elem(const array_t &coord, const conn_t &connectivity,
-                              const double_vec &volume, const int_vec &tiny_elems,
-                              int npoints, const array_t &old_points,
-                              const uint_vec &old_bcflag, int_vec &points_to_delete,
-                              bool excl_func(uint))
-{
-    // collecting the nodes of tiny_elems
-    int tiny_nelem = tiny_elems.size();
-    array_t tiny_coord(tiny_nelem * NODES_PER_ELEM);
-    conn_t tiny_conn(tiny_nelem);
-    double_vec tiny_vol(tiny_nelem);
-    int ii = 0;
-    for (int ee=0; ee<tiny_nelem; ++ee) {
-        int e = tiny_elems[ee];
-
-        tiny_vol[ee] = volume[e];
-
-        ConstArrayIndirectAccessor coord_e = coord.view_const(connectivity[e]);
-        for (int j=0; j<NODES_PER_ELEM; ++j) {
-            tiny_conn[ee][j] = ii;
-
-            for (int d=0; d<NDIMS; ++d) {
-                tiny_coord[ii][d] = coord_e[j][d];
-            }
-            ii ++;
-        }
-    }
-
-    Barycentric_transformation bary(tiny_coord, tiny_conn, tiny_vol);
-
-    #pragma acc wait
-
-    // find old nodes that are connected to tiny elements and are not excluded
-    // (most of the nodes of tiny elements are newly inserted by the remeshing library)
-    for (int i=0; i<npoints; ++i) {
-        // excluded nodes
-        if (excl_func(old_bcflag[i])) continue;
-
-        ConstArrayAccessor p = old_points[i];
-        for (int ee=0; ee<tiny_nelem; ++ee) {
-            if (bary.is_inside_elem(p, ee)) {
-                points_to_delete.push_back(i);
-                break;
-            }
-        }
-    }
-
-    if (DEBUG) {
-        std::cout << "points of tiny elements: ";
-        print(std::cout, points_to_delete);
-        std::cout << '\n';
-    }
-}
-
-
-// Swap-delete points_to_delete. A deleted point must be in no segment, or its segments end on the
-// node moved into its slot: option 2's bottom nodes qualify (new_bottom replaced their segments);
-// other boundary points go through delete_points_and_merge_boundary. A kept internal segment's
-// node (is_discarding_internal_segments = no) can still be picked; its segments are then misrouted.
-void delete_points(const int_vec &points_to_delete, int &npoints,
-                   int nseg, double *points, int *segment)
-{
-    if (points_to_delete.size() == 0) return;
-
-    if (DEBUG) {
-        std::cout << "old points to delete: ";
-        print(std::cout, points_to_delete);
-        std::cout << '\n';
-    }
-
-    int *endsegment = segment + nseg * NODES_PER_FACET;
-
-    int end = npoints - 1;
-
-    // delete points from the end
-    for (auto i=points_to_delete.rbegin(); i<points_to_delete.rend(); ++i) {
-        // when a point is deleted, replace it with the last point
-        for (int d=0; d<NDIMS; ++d) {
-            points[(*i)*NDIMS + d] = points[end*NDIMS + d];
-        }
-
-        // if the last point is also a segment point, the segment point index
-        // needs to be updated as well
-        std::replace(segment, endsegment, end, *i);
-        // std::cout << *i << " <- " << end << "\n";
-
-        end --;
-    }
-    npoints -= points_to_delete.size();
-}
-
-
-void delete_facets(int &nseg, int *segment, int *segflag)
-{
-    // delete facets from the end
-    for (int i=nseg-1; i>=0; i--) {
-        if (segment[i*NODES_PER_FACET] == DELETED_FACET) {
-            // safety check
-            if (segment[i*NODES_PER_FACET + 1] != DELETED_FACET
-#ifdef THREED
-                || segment[i*NODES_PER_FACET + 2] != DELETED_FACET
-#endif
-                ) {
-                std::cerr << "Error: segment array is corrupted before delete_facets()!\n";
-                print(std::cerr, segment, nseg*NODES_PER_FACET);
-                die(EXIT_MESH_QUALITY);
-            }
-
-            // replace deleted segment with the last segment
-            for (int j=0; j<NODES_PER_FACET; ++j) {
-                segment[i*NODES_PER_FACET + j] = segment[(nseg-1)*NODES_PER_FACET + j];
-            }
-            segflag[i] = segflag[nseg-1];
-            nseg --;
-        }
-    }
-
-    if (DEBUG) {
-        std::cout << "segment: ";
-        print(std::cout, segment, nseg*NODES_PER_FACET);
-        std::cout << '\n';
-        std::cout << "segflag: ";
-        print(std::cout, segflag, nseg);
-        std::cout << '\n';
-    }
-}
-
-
-void delete_points_and_merge_segments(const int_vec &points_to_delete, int &npoints,
-                                      int nseg, double *points, int *segment,
-                                      uint_vec &bcflag, double min_length)
-{
-#ifdef THREED
-    die(EXIT_INTERNAL_ASSERT, "delete_points_and_merge_segments() doesn't work in 3D!");
-#endif
-
-    int *endsegment = segment + nseg * NODES_PER_FACET;
-
-    int end = npoints - 1;
-
-    // delete points from the end
-    for (auto i=points_to_delete.rbegin(); i<points_to_delete.rend(); ++i) {
-        if (DEBUG) {
-            std::cout << " deleting point " << *i << " replaced by point " << end << '\n';
-        }
-
-        // if the deleted point is a segment point, merge the neighboring two segments
-        uint flag = bcflag[*i];
-        if (is_boundary(flag)) {
-            // segment and points:  aa------a = b-------bb
-
-            int *a = std::find(segment, endsegment, *i);
-            int *b = std::find(a+1, endsegment, *i);
-            if (b == endsegment) {
-                die(EXIT_MESH_QUALITY, "segment array is corrupted when merging segment!");
-            }
-
-            // a could be the either first or second node of the segment,
-            // which will affect the location of aa in the segment array.
-            bool not_first;
-            not_first = (a - segment) % NODES_PER_FACET;
-            int *aa = not_first? (a - 1) : (a + 1);
-            not_first = (b - segment) % NODES_PER_FACET;
-            int *bb = not_first? (b - 1) : (b + 1);
-
-            // if the length of the two segments are too long
-            // do not delete this point
-            double la2, lb2;
-            la2 = dist2(points + (*a)*NDIMS, points + (*aa)*NDIMS);
-            lb2 = dist2(points + (*b)*NDIMS, points + (*bb)*NDIMS);
-            if (la2 > min_length*min_length && lb2 > min_length*min_length) {
-                if (DEBUG) {
-                    std::cout << " the segments of point " << *i << " have length^2 "
-                              << la2 << ", " << lb2 << " -- skip deletion."<< '\n';
-                }
-                continue;
-            }
-
-            // merge the two segments
-            *a = *bb;
-            *bb = DELETED_FACET;
-            *b = DELETED_FACET;
-
-            if (DEBUG) {
-                std::cout << "a: " << (a-segment) << "  b: " << (b-segment)
-                          << " not_first? " << not_first << " bb: " << (bb-segment)
-                          << " = " << *bb << '\n';
-                std::cout << "segment after merging: ";
-                print(std::cout, segment, nseg*NODES_PER_FACET);
-                std::cout << '\n';
-            }
-        }
-
-        // when a point is deleted, replace it with the last point
-        flag = bcflag[end];
-        bcflag[*i] = flag;
-        for (int d=0; d<NDIMS; ++d) {
-            points[(*i)*NDIMS + d] = points[end*NDIMS + d];
-        }
-
-        // if the last point is also a segment point, the segment point index needs to be
-        // updated as well. Not gated on is_boundary(flag): a node of a kept internal segment
-        // (is_discarding_internal_segments = no) has bcflag 0.
-        std::replace(segment, endsegment, end, *i);
-        if (DEBUG) {
-            std::cout << "segment after replace: ";
-            print(std::cout, segment, nseg*NODES_PER_FACET);
-            std::cout << '\n';
-        }
-
-        end --;
-        npoints --;
-    }
-
-    /* PS: We don't check whether the merged segments belong to the same boundary or not,
-     *     e.g., one segment is on the top boundary while the other segment is on the left
-     *     boundary. The check is performed in delete_facets() instead.
-     */
-}
-
-
-#ifdef THREED
-// Lawson edge flips over one boundary's facets (node triples). An edge flips only if its two
-// diagonals cross in the projection plane, the flip raises the smaller 3D angle of its two facets,
-// and the surface stays within max_change of the input along the projection axis: the move is
-// measured where the diagonals cross and summed per facet, so flips cannot add up past it.
-// Outline edges (one facet) never flip. Each flip strictly raises an angle, so the loop ends. The
-// output is not oriented (TetGen orients the faces it meshes).
-static void flip_boundary_facets(int_vec &facets, const double *points, int major_direction,
-                                 double max_change)
-{
-    auto P = [&](int n, int d) { return points[n*NDIMS + d]; };
-    const int u = (major_direction + 1) % NDIMS, v = (major_direction + 2) % NDIMS;
-    auto orient = [&](int a, int b, int c) {   // twice the signed area in the projection plane
-        return (P(b,u) - P(a,u)) * (P(c,v) - P(a,v)) - (P(b,v) - P(a,v)) * (P(c,u) - P(a,u));
-    };
-    auto min_angle = [&](int a, int b, int c) {
-        const int n[3] = {a, b, c};
-        double m = 4.0;   // above pi
-        for (int k=0; k<3; ++k) {
-            double d1 = 0, d2 = 0, dot = 0;
-            for (int d=0; d<NDIMS; ++d) {
-                const double e1 = P(n[(k+1) % 3], d) - P(n[k], d), e2 = P(n[(k+2) % 3], d) - P(n[k], d);
-                d1 += e1*e1; d2 += e2*e2; dot += e1*e2;
-            }
-            m = std::min(m, std::acos(std::max(-1.0, std::min(1.0, dot / std::sqrt(d1*d2)))));
-        }
-        return m;
-    };
-    auto key = [](int a, int b) { return std::make_pair(std::min(a, b), std::max(a, b)); };
-    std::unordered_map<edge_t, std::array<int, 2>, hash1, equal_to1> efacets;   // edge -> its facets
-    const int nf = facets.size() / NODES_PER_FACET;
-    std::vector<double> moved(nf, 0.0);   // how far each facet's area has moved, along the axis
-    for (int f=0; f<nf; ++f)
-        for (int k=0; k<NODES_PER_FACET; ++k) {
-            auto it = efacets.emplace(key(facets[3*f + k], facets[3*f + (k+1) % 3]),
-                                      std::array<int, 2>{{f, -1}});
-            if (!it.second) it.first->second[1] = f;
-        }
-    std::vector<edge_t> stack;
-    for (const auto &e : efacets)
-        if (e.second[1] >= 0) stack.push_back(e.first);
-    auto third = [&](int f, int a, int b) {
-        for (int k=0; k<NODES_PER_FACET; ++k)
-            if (facets[3*f + k] != a && facets[3*f + k] != b) return facets[3*f + k];
-        return -1;
-    };
-    while (!stack.empty()) {
-        const edge_t e = stack.back();
-        stack.pop_back();
-        auto it = efacets.find(e);
-        if (it == efacets.end() || it->second[1] < 0) continue;   // flipped away, or outline
-        const int f = it->second[0], g = it->second[1], a = e.first, b = e.second;
-        const int c = third(f, a, b), d = third(g, a, b);
-        const double oa = orient(c, d, a), ob = orient(c, d, b), oc = orient(a, b, c), od = orient(a, b, d);
-        if (oa * ob >= 0 || oc * od >= 0) continue;     // the diagonals do not cross in projection
-        if (efacets.count(key(c, d))) continue;          // cd is an edge already (the projection folds)
-        if (!(std::min(min_angle(c, d, a), min_angle(c, d, b)) >
-              std::min(min_angle(a, b, c), min_angle(a, b, d)))) continue;
-        const double s = oa / (oa - ob), t = oc / (oc - od);   // the crossing on ab and on cd
-        const int M = major_direction;
-        const double gap = std::abs(P(a,M) + s*(P(b,M) - P(a,M)) - P(c,M) - t*(P(d,M) - P(c,M)));
-        const double moved_fg = std::max(moved[f], moved[g]) + gap;
-        if (moved_fg > max_change) continue;
-        moved[f] = moved[g] = moved_fg;
-        const int nf3[3] = {a, c, d}, ng3[3] = {b, d, c};
-        std::copy(nf3, nf3 + 3, &facets[3*f]);
-        std::copy(ng3, ng3 + 3, &facets[3*g]);
-        efacets.erase(it);
-        efacets[key(c, d)] = {{f, g}};
-        for (auto &x : efacets[key(b, c)]) if (x == f) x = g;   // (b,c) moved from f to g
-        for (auto &x : efacets[key(a, d)]) if (x == g) x = f;   // (a,d) moved from g to f
-        stack.push_back(key(a, c)); stack.push_back(key(b, c));
-        stack.push_back(key(a, d)); stack.push_back(key(b, d));
-    }
-}
-#endif
-
-
-// Delete points_to_delete and re-triangulate only the cavity of each boundary that loses a point:
-// the facets touching a deleted point, plus the facets they enclose (the fill has no holes). The
-// fill is a constrained triangulation of the cavity's remaining points in the boundary's
-// projection plane; every other facet and boundary is kept. A deleted point on the outline (a
-// ridge with the next boundary) drops out of it, so its two outline edges become one chord on both
-// boundaries and the surface stays closed. The fill is not bounded; flip_boundary_facets then
-// improves the boundary's facets, moving its surface by at most max_change in all.
-void delete_points_and_merge_facets(const int_vec &points_to_delete,
-                                    uint deleting_bdry,
-                                    const array_t &bnormals,
-                                    int &npoints,
-                                    int &nseg, double *points,
-                                    int *segment, int *segflag,
-                                    uint_vec &bcflag, double max_change)
-{
-#ifndef THREED
-    die(EXIT_INTERNAL_ASSERT, "delete_points_and_merge_facets() doesn't work in 2D!");
-#else
-    std::vector<char> deleting(npoints, 0);
-    for (int p : points_to_delete) deleting[p] = 1;
-
-    std::vector<char> replaced(nseg, 0);   // facet replaced by its boundary's cavity triangulation
-    int_vec new_facets, new_flags;         // NODES_PER_FACET nodes per new facet
-
-    for (int i=0; i<nbdrytypes; ++i) {
-        const int flag = 1 << i;
-        if (!(deleting_bdry & flag)) continue;
-
-        // this boundary's facets, and the facet owning each directed edge; across() below needs a
-        // boundary's facets consistently oriented, as TetGen outputs the facets of a mesh
-        int_vec bfacets;
-        std::unordered_map<edge_t, int, hash1, equal_to1> owner;
-        for (int f=0; f<nseg; ++f) {
-            if (segflag[f] != flag) continue;
-            bfacets.push_back(f);
-            const int *s = segment + f*NODES_PER_FACET;
-            for (int k=0; k<NODES_PER_FACET; ++k)
-                if (!owner.emplace(std::make_pair(s[k], s[(k+1) % NODES_PER_FACET]), f).second)
-                    die(EXIT_INTERNAL_ASSERT, "delete_points_and_merge_facets: two facets of a "
-                        "boundary share a directed edge (inconsistent facet orientation)");
-        }
-        auto across = [&](int a, int b) {   // the facet on the other side of edge a->b, or -1
-            auto it = owner.find(std::make_pair(b, a));
-            return it == owner.end() ? -1 : it->second;
-        };
-
-        // the cavity, then every non-cavity facet not linked through non-cavity facets to the
-        // boundary's outline (a hole) joins it
-        for (int f : bfacets) {
-            const int *s = segment + f*NODES_PER_FACET;
-            if (deleting[s[0]] || deleting[s[1]] || deleting[s[2]]) replaced[f] = 1;
-        }
-        std::vector<char> outside(nseg, 0);
-        int_vec stack;
-        for (int f : bfacets) {
-            if (replaced[f]) continue;
-            const int *s = segment + f*NODES_PER_FACET;
-            for (int k=0; k<NODES_PER_FACET; ++k)
-                if (across(s[k], s[(k+1) % NODES_PER_FACET]) < 0 && !outside[f]) {
-                    outside[f] = 1;
-                    stack.push_back(f);
-                }
-        }
-        while (!stack.empty()) {
-            const int f = stack.back();
-            stack.pop_back();
-            const int *s = segment + f*NODES_PER_FACET;
-            for (int k=0; k<NODES_PER_FACET; ++k) {
-                const int g = across(s[k], s[(k+1) % NODES_PER_FACET]);
-                if (g >= 0 && !replaced[g] && !outside[g]) {
-                    outside[g] = 1;
-                    stack.push_back(g);
-                }
-            }
-        }
-        for (int f : bfacets)
-            if (!outside[f]) replaced[f] = 1;
-
-        // outline successor of each point on the boundary's outline (edges with no facet across)
-        std::unordered_map<int, int> outline_next;
-        for (int f : bfacets) {
-            const int *s = segment + f*NODES_PER_FACET;
-            for (int k=0; k<NODES_PER_FACET; ++k) {
-                const int a = s[k], b = s[(k+1) % NODES_PER_FACET];
-                if (across(a, b) < 0 && !outline_next.emplace(a, b).second)
-                    die(EXIT_MESH_QUALITY, "delete_points_and_merge_facets: the boundary outline "
-                        "is not a simple polygon");
-            }
-        }
-
-        // the cavity's remaining points (local numbering) and its outline as segments, a deleted
-        // outline point bridged by the chord between its remaining outline neighbours
-        int_vec inv;                          // local -> global point
-        std::unordered_map<int, int> local;   // global -> local point
-        auto local_of = [&](int n) {
-            auto it = local.emplace(n, (int)inv.size());
-            if (it.second) inv.push_back(n);
-            return it.first->second;
-        };
-        int_vec surf_segment;
-        for (int f : bfacets) {
-            if (!replaced[f]) continue;
-            const int *s = segment + f*NODES_PER_FACET;
-            for (int k=0; k<NODES_PER_FACET; ++k) {
-                const int a = s[k];
-                int b = s[(k+1) % NODES_PER_FACET];
-                if (deleting[a]) continue;
-                local_of(a);
-                const int g = across(a, b);
-                if (g >= 0 && replaced[g]) continue;          // inside the cavity
-                while (deleting[b]) b = outline_next.at(b);   // only outline points can be deleted here
-                surf_segment.push_back(local_of(a));
-                surf_segment.push_back(local_of(b));
-            }
-        }
-        // a cavity left with fewer than 3 points is a facet whose bridged chord is one of its own
-        // edges: dropping the facet closes it
-        if (inv.size() < 3) continue;
-        const int nsurfseg = surf_segment.size() / 2;
-        int_vec surf_segflag(nsurfseg);   // all 0, its value does not matter
-
-        // 3d coordinate -> 2d, dropping the normal's largest component
-        int major_direction = i / 2;
-        if (i >= iboundn0) { // slant boundaries start at iboundn0
-            double max = 0;
-            for (int d=0; d<NDIMS; d++) {
-                if (std::abs(bnormals[i][d]) > max) {
-                    max = std::abs(bnormals[i][d]);
-                    major_direction = d;
-                }
-            }
-        }
-        double_vec coord2d(2 * inv.size());
-        for (std::size_t j=0; j<inv.size(); ++j)
-            for (int d=0, dd=0; d<NDIMS; d++)
-                if (d != major_direction) coord2d[2*j + dd++] = points[inv[j]*NDIMS + d];
-
-        // re-triangulate the cavity (connect only, not adding new points)
-        GeneratedMesh cavity;
-        {
-            int nn, ne, ns;
-            double *c = nullptr, *attr = nullptr;
-            int *conn = nullptr, *seg = nullptr, *segflag = nullptr;
-            Mesh mesh;
-            mesh.min_angle = 0;
-            mesh.meshing_verbosity = 0;
-            points_to_new_surface(mesh, inv.size(), coord2d.data(),
-                                  nsurfseg, surf_segment.data(), surf_segflag.data(),
-                                  0, NULL,
-                                  0, 3,
-                                  nn, ne, ns, c, conn, seg, segflag, attr);
-            cavity.adopt(nn, ne, ns, c, conn, seg, segflag, attr);
-        }
-        const int new_nnode = cavity.nnode, new_nelem = cavity.nelem, new_nseg = cavity.nseg;
-        const int *pconnectivity = cavity.connectivity.get();
-        if (static_cast<std::size_t>(new_nnode) != inv.size())
-            die(EXIT_MESH_QUALITY, "delete_points_and_merge_facets: the cavity triangulation "
-                "added or dropped points");
-        if (new_nseg != nsurfseg)
-            die(EXIT_MESH_QUALITY, "delete_points_and_merge_facets: the cavity triangulation "
-                "split a segment");
-        // the bridged outline must keep the replaced facets' orientation and enclose the fill
-        // exactly: a chord passing beyond a remaining point inverts part of it, and the fill then
-        // overlaps the kept facets (areas doubled, in coord2d's plane)
-        {
-            int d0 = -1, d1 = -1;
-            for (int d=0; d<NDIMS; d++)
-                if (d != major_direction) (d0 < 0 ? d0 : d1) = d;
-            double old_area = 0, outline_area = 0, fill_area = 0;
-            for (int f : bfacets) {
-                if (!replaced[f]) continue;
-                const int *n = segment + f*NODES_PER_FACET;
-                auto X = [&](int k, int d) { return points[n[k]*NDIMS + d]; };
-                old_area += (X(1,d0) - X(0,d0)) * (X(2,d1) - X(0,d1)) - (X(1,d1) - X(0,d1)) * (X(2,d0) - X(0,d0));
-            }
-            for (int j=0; j<nsurfseg; ++j) {
-                const double *p = &coord2d[2*surf_segment[2*j]], *q = &coord2d[2*surf_segment[2*j + 1]];
-                outline_area += p[0]*q[1] - p[1]*q[0];
-            }
-            for (int j=0; j<new_nelem; ++j) {
-                const double *p = &coord2d[2*pconnectivity[3*j]], *q = &coord2d[2*pconnectivity[3*j + 1]],
-                             *r = &coord2d[2*pconnectivity[3*j + 2]];
-                fill_area += std::abs((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
-            }
-            // 1e-9: far above the round-off of these sums (~1e-13 relative), far below one facet
-            if (outline_area * old_area <= 0 || std::abs(std::abs(outline_area) - fill_area) > 1e-9 * fill_area)
-                die(EXIT_MESH_QUALITY, "delete_points_and_merge_facets: the cavity fill overlaps the "
-                    "boundary (a deleted outline point's chord passes beyond a remaining point)");
-        }
-        // the boundary's facets after the fill, re-emitted with the new ones after bounded flips
-        int_vec bnew;
-        for (int f : bfacets) {
-            if (replaced[f]) continue;
-            bnew.insert(bnew.end(), segment + f*NODES_PER_FACET, segment + (f+1)*NODES_PER_FACET);
-            replaced[f] = 1;
-        }
-        for (int j=0; j<new_nelem*NODES_PER_FACET; ++j)
-            bnew.push_back(inv[pconnectivity[j]]);
-        flip_boundary_facets(bnew, points, major_direction, max_change);
-        new_facets.insert(new_facets.end(), bnew.begin(), bnew.end());
-        new_flags.insert(new_flags.end(), bnew.size() / NODES_PER_FACET, flag);
-    }
-
-    // kept facets first, then the cavities' new ones; the rest marked deleted. Internal facets
-    // (no boundary bit) are dropped: the deletion below renumbers only boundary points.
-    int_vec kept_facets, kept_flags;
-    for (int f=0; f<nseg; ++f) {
-        if (replaced[f] || !(segflag[f] & BOUND_ANY)) continue;
-        kept_facets.insert(kept_facets.end(), segment + f*NODES_PER_FACET, segment + (f+1)*NODES_PER_FACET);
-        kept_flags.push_back(segflag[f]);
-    }
-    kept_facets.insert(kept_facets.end(), new_facets.begin(), new_facets.end());
-    kept_flags.insert(kept_flags.end(), new_flags.begin(), new_flags.end());
-    const int nseg2 = kept_flags.size();
-    if (nseg2 > nseg)
-        die(EXIT_INTERNAL_ASSERT, "delete_points_and_merge_facets: more facets than before");
-    for (int n : kept_facets)
-        if (deleting[n])
-            die(EXIT_INTERNAL_ASSERT, "delete_points_and_merge_facets: a facet keeps a deleted point");
-    std::copy(kept_facets.begin(), kept_facets.end(), segment);
-    std::copy(kept_flags.begin(), kept_flags.end(), segflag);
-    for (int i=nseg2; i<nseg; ++i) {
-        for (int j=0; j<NODES_PER_FACET; ++j)
-            segment[i*NODES_PER_FACET + j] = DELETED_FACET;
-        segflag[i] = 0;
-    }
-    nseg = nseg2;
-
-    // delete points from the end
-    int *endsegment = segment + nseg * NODES_PER_FACET;  // last segment
-    int end = npoints - 1;  // last point
-    for (auto i=points_to_delete.rbegin(); i<points_to_delete.rend(); ++i) {
-        if (DEBUG) {
-            std::cout << " deleting point " << *i << " replaced by point " << end << '\n';
-        }
-
-        // when a point is deleted, replace it with the last point
-        uint flag = bcflag[end];
-        bcflag[*i] = flag;
-        for (int d=0; d<NDIMS; ++d) {
-            points[(*i)*NDIMS + d] = points[end*NDIMS + d];
-        }
-
-        // if the last point is also a segment point, the segment point index
-        // needs to be updated as well
-        if (is_boundary(flag)) {
-            std::replace(segment, endsegment, end, *i);
-            if (DEBUG > 1) {
-                std::cout << *i << " <- " << end << "\n";
-                std::cout << "segment after replace: ";
-                print(std::cout, segment, nseg*NODES_PER_FACET);
-                std::cout << '\n';
-            }
-        }
-
-        end --;
-        npoints --;
-    }
-
-#endif
-}
-
-
-// Delete the points in points_to_delete, merging the neighbouring boundary
-// segments (2D) / facets (3D) for the points that lie on a boundary so the
-// boundary stays closed; in 2D a boundary point whose two segments are both longer
-// than min_size is kept, in 3D the facet flips move the surface by at most min_size in all.
-// Non-boundary points are simply removed. This is the
-// deletion path for remeshing_option 1 and 10-12 (boundaries may be modified); it
-// fully handles the removal, so the caller must NOT also call delete_points().
-void delete_points_and_merge_boundary(int_vec &points_to_delete,
-                               const array_t &bnormals,
-                               int &npoints,
-                               int &nseg, double *points,
-                               int *segment, int *segflag,
-                               uint_vec &bcflag, double min_size)
-{
-    if (DEBUG > 1) {
-        std::cout << "old points to delete: ";
-        print(std::cout, points_to_delete);
-        std::cout << '\n';
-        std::cout << "segment before delete: ";
-        print(std::cout, segment, nseg*NODES_PER_FACET);
-        std::cout << '\n';
-    }
-
-#ifdef THREED
-    // the boundaries that lose a point
-    uint deleting_bdry = 0;
-    for (int p : points_to_delete) deleting_bdry |= bcflag[p] & BOUND_ANY;
-
-    // non-boundary points changed,
-    if (! deleting_bdry) {
-        delete_points(points_to_delete, npoints, nseg,
-                      points, segment);
-        delete_facets(nseg, segment, segflag);
-        return;
-    }
-
-    delete_points_and_merge_facets(points_to_delete, deleting_bdry, bnormals, npoints, nseg,
-                                   points, segment, segflag, bcflag, min_size);
-    delete_facets(nseg, segment, segflag);
-#else
-    delete_points_and_merge_segments(points_to_delete, npoints, nseg,
-                                     points, segment, bcflag, min_size);
-    delete_facets(nseg, segment, segflag);
-#endif
-
-    if (DEBUG > 1) {
-        std::cout << "segment after  delete: ";
-        print(std::cout, segment, nseg*NODES_PER_FACET);
-        std::cout << '\n';
-    }
-}
-
-
-void refine_surface_elem(const Param &param, const Variables &var,
-                         const array_t &old_coord, const conn_t &old_connectivity,
-                         const double_vec &old_volume, int &old_nnode, double *qcoord)
-{
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
-    const double surface_vol = param.mesh.sediment_size * sizefactor * std::pow(param.mesh.resolution, NDIMS);
-
-    std::cout << "    Checking surface element volume.\n";
-
-//    #pragma omp parallel for default(none) shared(param, var, old_coord, old_connectivity, old_volume, old_nnode, qcoord)
-
-    for (size_t i=0; i<(*var.surfinfo.top_facet_elems).size(); i++) {
-        int e = (*var.surfinfo.top_facet_elems)[i];
-
-        int_vec &a = (*var.elemmarkers)[e];
-        if (a[param.mat.mattype_sediment] == 0) continue;
-//        int mat = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
-//        if (mat != param.mat.mattype_sediment) continue;
-
-        if (old_volume[e] < surface_vol) continue;
-
-        ConstConnAccessor conn = old_connectivity[e];
-        int_vec n(NDIMS);
-
-//        if (DEBUG)
-            std::printf("      Surface node added (%4d %.1e %.1e)\n",e, old_volume[e], surface_vol);
-        // get the nodes of the element on surface
-        for (int j=0; j<NDIMS; j++)
-            n[j] = (*var.connectivity_surface)[e][j];
-
-        int nsub_node = -1;
-        for (int j=0;j<NODES_PER_ELEM; j++)
-            if (std::find(n.begin(),n.end(),conn[j]) == n.end()) {
-                nsub_node = conn[j];
-                break;
-            }
-
-        if (nsub_node >= 0) {
-            // for nodes on surface
-            for (int j=0; j<NDIMS; j++) {
-                double mcoord[NDIMS]    ;
-
-                for (int d=0;d<NDIMS; d++) {
-                    mcoord[d] = old_coord[ n[j] ][d];
-                    mcoord[d] += old_coord[nsub_node][d];
-                    mcoord[d] /= 2.;
-                }
-
-//                #pragma omp critical(refine_surface_elem)
-                {
-                    for (int d=0;d<NDIMS; d++)
-                        qcoord[old_nnode*NDIMS + d] = mcoord[d];
-                    old_nnode++;
-                }
-            }
-        }
-    }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
-}
-
 // Drift state of the restored side walls (remeshing_option 13), measured on the OLD mesh. A side
 // RECEIVES material when its wall moved inward off its plane since the last remesh, and drifted
 // OUTWARD when it moved out (flatten_* snaps it back, which narrows the column beside it).
@@ -1133,394 +288,34 @@ SideInflowState side_inflow_state(const Param &param, double time_in_yr, int nno
     return s;
 }
 
-// Node-spacing floor of the Triangle/TetGen path (new_mesh): drop INTERIOR nodes within hmin of a
-// retained node, so re-triangulating the advected points rarely forms a tiny element (spacing
-// bounds edges, not measure: new_mesh's smallest_vol retry catches the rest). Boundary nodes stay
-// (flatten_* owns their spacing), and so do kept internal segments' nodes (deleting one misroutes
-// its segment). Uniform grid of cell hmin: O(nnode).
-// Do not exempt shear-band nodes: that lowered the peak plastic strain and added tiny-element
-// remeshes.
-void decimate_below_hmin(const Param &param, const array_t &coord, int nnode,
-                         const uint_vec &bcflag, int nseg, const int *segment,
-                         int_vec &points_to_delete)
-{
-    const double hmin = refine_floors(param.mesh).hmin;
-    if (hmin <= 0.0 || nnode <= 0) return;
-    const double inv_h = 1.0/hmin, h2 = hmin*hmin;
-    const long long OFF = 1LL<<20, BITS = 21;   // cell index range ~[-1M, 1M) -> fits domains up to ~1M*hmin
 
-    auto cell = [&](int i, long long c[NDIMS]) {
-        for (int d=0; d<NDIMS; ++d) c[d] = (long long)std::floor(coord[i][d]*inv_h);
-    };
-    auto pack = [&](const long long c[NDIMS]) -> long long {
-        long long k = c[0] + OFF;
-        for (int d=1; d<NDIMS; ++d) k = (k<<BITS) | (c[d] + OFF);
-        return k;
-    };
-    std::unordered_map<long long, int_vec> grid;   // cell -> retained node ids
+// Linear interpolation along a 2D polyline: set the secondary coordinate of each output point
+// at its primary coordinate. The input is monotonic in the primary coordinate, ascending or
+// descending, and the output runs in the same direction. A target past an end of the input
+// extrapolates from the end segment.
+void interpolate_curve(const array_t &input_points, array_t &output_points, int primary_index) {
+    const int np = input_points.size();
+    const int np_out = output_points.size();
+    const int secondary_index = 1 - primary_index;
 
-    auto probe = [&](const long long nb[NDIMS], int i) -> bool {
-        auto it = grid.find(pack(nb));
-        if (it == grid.end()) return false;
-        for (int j : it->second) {
-            double d2 = 0;
-            for (int d=0; d<NDIMS; ++d) { double dd = coord[i][d]-coord[j][d]; d2 += dd*dd; }
-            if (d2 < h2) return true;
-        }
-        return false;
-    };
-    auto near_retained = [&](int i) -> bool {
-        long long c[NDIMS]; cell(i, c);
-        long long nb[NDIMS];
-#ifdef THREED
-        for (int a=-1;a<=1;++a){ nb[0]=c[0]+a;
-          for (int b=-1;b<=1;++b){ nb[1]=c[1]+b;
-            for (int e=-1;e<=1;++e){ nb[2]=c[2]+e;
-              if (probe(nb, i)) return true;
-            }}}
-#else
-        for (int a=-1;a<=1;++a){ nb[0]=c[0]+a;
-          for (int b=-1;b<=1;++b){ nb[1]=c[1]+b;
-            if (probe(nb, i)) return true;
-          }}
-#endif
-        return false;
-    };
-    auto retain = [&](int i) { long long c[NDIMS]; cell(i, c); grid[pack(c)].push_back(i); };
-    // Pass 1: retain all boundary and segment nodes (never decimated) so interior nodes crowding
-    // them are removed. With discarded internal segments every segment node is a boundary node.
-    std::vector<char> kept(nnode, 0);
-    for (int i=0; i<nnode; ++i) kept[i] = is_boundary(bcflag[i]);
-    for (int k=0; k<nseg*NODES_PER_FACET; ++k)
-        if (segment[k] != DELETED_FACET) kept[segment[k]] = 1;   // new_bottom (option 2) deletes
-    for (int i=0; i<nnode; ++i) if (kept[i]) retain(i);
-    // Pass 2: greedily thin the other nodes to >= hmin spacing.
-    for (int i=0; i<nnode; ++i) {
-        if (kept[i]) continue;
-        if (near_retained(i)) points_to_delete.push_back(i);
-        else retain(i);
-    }
-}
+    // Walk a descending curve from its end, so one ascending scan serves both directions.
+    const bool reverse = input_points[0][primary_index] > input_points[np - 1][primary_index];
+    if (reverse != (output_points[0][primary_index] > output_points[np_out - 1][primary_index]))
+        die(EXIT_INTERNAL_ASSERT,
+            "interpolate_curve: the input and the output run in opposite directions");
+    auto in = [&](int k) { return reverse ? np - 1 - k : k; };
+    auto out = [&](int k) { return reverse ? np_out - 1 - k : k; };
 
-
-// Flag in affected_old_node (RemeshScratch) every original node in points_to_delete or moved
-// before meshing (qcoord != original_coord). Call before qcoord is renumbered.
-void record_affected_old_nodes(std::vector<char> &affected_old_node, const array_t &original_coord,
-                               const double *qcoord, int old_nnode, const int_vec &points_to_delete)
-{
-    if ((int)affected_old_node.size() != old_nnode)
-        die(EXIT_INTERNAL_ASSERT, "record_affected_old_nodes: record not sized to the old mesh");
-    for (int n : points_to_delete) {
-        if (n < 0 || n >= old_nnode)
-            die(EXIT_INTERNAL_ASSERT, "record_affected_old_nodes: deleted node is not an old node");
-        affected_old_node[n] = 1;
-    }
-    for (int n = 0; n < old_nnode; ++n)
-        for (int d = 0; d < NDIMS; ++d)
-            if (qcoord[n*NDIMS + d] != original_coord[n][d]) {
-                affected_old_node[n] = 1;
-                break;
-            }
-}
-
-
-void new_mesh(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
-{
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
-    // create a copy of original mesh
-    array_t old_coord(original_coord);
-    conn_t old_connectivity(original_connectivity);
-    segment_t old_segment(original_segment);
-    segflag_t old_segflag(original_segflag);
-
-    double_vec qcoord_vec;
-    int_vec qconn_vec, qsegment_vec, qsegflag_vec;
-
-    old_coord.pack_to(qcoord_vec);
-    old_connectivity.pack_to(qconn_vec);
-    old_segment.pack_to(qsegment_vec);
-    old_segflag.pack_to(qsegflag_vec);
-
-    // raw pointers to old mesh
-    double *qcoord = qcoord_vec.data();
-    int *qconn = qconn_vec.data();
-    int *qsegment = qsegment_vec.data();
-    int *qsegflag = qsegflag_vec.data();
-
-    // size of old mesh
-    int old_nnode = old_coord.size();
-    int old_nelem = old_connectivity.size();
-    int old_nseg = old_segment.size();
-
-    // copying useful arrays of old mesh
-    double_vec old_volume(*var.volume);
-    uint_vec old_bcflag(*var.bcflag);
-    bool (*excl_func)(uint) = NULL; // function pointer indicating which point cannot be deleted
-    switch (param.mesh.remeshing_option) {
-    case 0:
-    case 1:
-    case 2:
-        // DO NOT change the boundary
-        excl_func = &is_boundary;
-        break;
-    case 10:
-    case 11:
-    case 12:
-        // DO NOT change the corners
-        excl_func = &is_corner;
-        break;
-    case 13:
-        // new_mesh is the non-MMG remesher, and validate_parameters rejects option 13 without MMG.
-        die(EXIT_INTERNAL_UNREACHABLE, "new_mesh: remeshing_option 13 requires MMG remeshing");
-    default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
-    }
-
-    /* choosing which way to remesh the boundary */
-    int_vec points_to_delete;
-    const RefineFloors floors = refine_floors(param.mesh);
-    const double min_dist = floors.min_dist;
-    switch (param.mesh.remeshing_option) {
-    case 0:
-    case 10:
-        // Nothing
-        break;
-    case 1:
-    case 11:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        break;
-    case 2:
-        new_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                   points_to_delete, min_dist, qsegment, qsegflag, old_nseg);
-        break;
-    case 12:
-        flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
-        break;
-    }
-
-    array_t array_t_qcoord(qcoord, old_nnode);
-
-    if (bad_quality == 3) { // there is a tiny element
-        // Marking (non-boundary) points of small elements, which will be deleted later
-        int_vec tiny_elems;
-        find_tiny_element(param, old_volume, tiny_elems);
-
-        if (tiny_elems.size() > 0) {
-            find_points_of_tiny_elem(old_coord, old_connectivity, old_volume,
-                                     tiny_elems, old_nnode, array_t_qcoord, old_bcflag, points_to_delete,
-                                     excl_func);
-        }
-    }
-
-    decimate_below_hmin(param, array_t_qcoord, old_nnode, old_bcflag, old_nseg, qsegment,
-                        points_to_delete);
-
-    // sort points_to_delete and remove duplicates
-    {
-        std::sort(points_to_delete.begin(), points_to_delete.end());
-        auto last = std::unique(points_to_delete.begin(), points_to_delete.end());
-        points_to_delete.resize(last - points_to_delete.begin());
-    }
-
-    record_affected_old_nodes(affected_old_node, original_coord, qcoord, old_nnode, points_to_delete);
-
-    // delete points
-    switch (param.mesh.remeshing_option) {
-    case 0:
-    case 2:
-        // deleting points that are in no segment (see delete_points)
-        delete_points(points_to_delete, old_nnode, old_nseg,
-                      qcoord, qsegment);
-        delete_facets(old_nseg, qsegment, qsegflag);
-        break;
-    case 1:
-    case 10:
-    case 11:
-    case 12:
-        // deleting points, some of them might be on the boundary (option 1: the side-wall nodes
-        // flatten_bottom marks).
-        // delete_points_and_merge_boundary() already removes the points in
-        // points_to_delete (merging segments for the boundary ones) and reduces
-        // old_nnode accordingly. Calling delete_points() again on the same list
-        // would be a *second* deletion pass over an already-compacted array with
-        // now-stale indices: its swap-delete + std::replace(segment, end, *i)
-        // rewrites the boundary segments of the highest-index nodes (typically the
-        // most recently added surface/corner nodes), which detaches the top surface
-        // from the side wall and collapses the corner into a spurious cliff. Do NOT
-        // call delete_points() here.
-        delete_points_and_merge_boundary(points_to_delete, *var.bnormals,
-                                  old_nnode, old_nseg,
-                                  qcoord, qsegment, qsegflag, old_bcflag, min_dist);
-        break;
-    }
-
-    // refine surface element where volume is too large
-#ifdef THREED
-    // todo
-#else
-    // qcoord with room for the nodes refine_surface_elem adds
-    double_vec qcoord_sediment;
-    if (param.mesh.meshing_sediment) {
-        qcoord_sediment.resize((old_nnode + var.surfinfo.top_nodes->size() * 2) * NDIMS);
-        std::copy(qcoord, qcoord + old_nnode * NDIMS, qcoord_sediment.begin());
-        qcoord = qcoord_sediment.data();
-        refine_surface_elem(param, var, old_coord, old_connectivity, old_volume, old_nnode, qcoord);
-    }
-#endif
-    int new_nnode, new_nelem, new_nseg;
-    GeneratedMesh gen;   // the last attempt's mesh; each new attempt frees the one before
-
-    int nloops = 0;
-    Mesh mesh = param.mesh;  // temporary copy
-    mesh.poly_filename = ""; // not used, but still need to be init'd
-    while (1) {
-
-        if (bad_quality == 3) {
-            // lessen the quality constraint so that less new points got inserted to the mesh
-            // and less chance of having tiny elements
-            mesh.min_angle *= 0.9;
-            mesh.max_ratio *= 1.1;
-            mesh.min_tet_angle *= 0.9;
-        }
-#ifdef THREED
-        if (nloops != 0 && bad_quality == 1) {
-            // enable tetgen optimization for mesh with higher quality
-            // tetgen might consume too much memory and crash!
-            mesh.tetgen_optlevel = 3;
-        }
-#endif
-        //
-        // new mesh
-        //
-
-        // We don't want to refine large elements during remeshing,
-        // so using negative size as the max area
-        const double max_elem_size = -1;
-        const int vertex_per_polygon = 3;
-        {
-            double *c = nullptr, *attr = nullptr;
-            int *conn = nullptr, *seg = nullptr, *segflag = nullptr;
-            points_to_new_mesh(mesh, old_nnode, qcoord,
-                               old_nseg, qsegment, qsegflag,
-                               0, nullptr,
-                               max_elem_size, vertex_per_polygon,
-                               new_nnode, new_nelem, new_nseg,
-                               c, conn, seg, segflag, attr);
-            gen.adopt(new_nnode, new_nelem, new_nseg, c, conn, seg, segflag, attr);
-        }
-
-        array_t new_coord(gen.coord.get(), new_nnode);
-        conn_t new_connectivity(gen.connectivity.get(), new_nelem);
-
-        // deleting (non-boundary) nodes to avoid having tiny elements
-        double_vec new_volume(new_nelem);
-        compute_volume(new_coord, new_connectivity, new_volume);
-
-        #pragma acc wait
-
-        const double smallest_vol = floors.smallest_vol;
-        bad_quality = 0;
-        for (int e=0; e<new_nelem; e++) {
-            if (new_volume[e] < smallest_vol) {
-                bad_quality = 3;
-                break;
-            }
-        }
-        int worst_elem;
-        double q = worst_elem_quality(new_coord, new_connectivity,
-                                      new_volume, worst_elem);
-#ifdef THREED
-        // normalizing q so that its magnitude is about the same in 2D and 3D
-        q = std::pow(q, 1.0/3);
-#endif
-        if (q < param.mesh.min_quality) {
-            bad_quality = 1;
-        }
-
-        // new_coord.nullify();
-        // new_connectivity.nullify();
-        if (! bad_quality) break;
-
-        nloops ++;
-        if (nloops > 5) {
-            std::cout << "Warning: exceeding loop limit in remeshing. Proceeding with risks.\n";
-            break;
-        }
-    }
-
-    var.nnode = new_nnode;
-    var.nelem = new_nelem;
-    var.nseg = new_nseg;
-    var.coord->load_from_buffer(gen.coord.get(), new_nnode);
-    var.connectivity->load_from_buffer(gen.connectivity.get(), new_nelem);
-    var.segment->load_from_buffer(gen.segment.get(), var.nseg);
-    var.segflag->load_from_buffer(gen.segflag.get(), var.nseg);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
-
-}
-
-
-// use linear interpolation to calculate uniformly distributed 2D curve points
-void interpolate_curve(const Param &param,const array_t &input_points, 
-                               array_t &output_points, int primary_index) {
-    int np = input_points.size();
-    int np_out = output_points.size();
-
-    int secondary_index = 1 - primary_index;
-
-    double min_val = input_points[0][primary_index];
-    double max_val = input_points[(np - 1)][primary_index];
-
-    bool reverse = false;
-    if (min_val > max_val) {
-        std::swap(min_val, max_val);
-        reverse = true;
-    }
-
-    if (primary_index == 1) {
-        switch (param.mesh.remeshing_option)
-        {
-        case 1:
-            min_val = -param.mesh.zlength;
-            break;
-        case 11:
-            min_val = -param.mesh.zlength;
-            break;
-        default:
-            break;
-        }
-    }
-
-    double step = (max_val - min_val) / (np - 1);
-
-    int ind;
     for (int i = 0, j = 0; i < np_out; ++i) {
-        if (reverse)
-            ind = np_out - 1 - i;
-        else
-            ind = i;
-        ;
-        double target = output_points[ind][primary_index];
-
-        while (j < np_out - 2 && target > input_points[(j + 1)][primary_index]) {
+        const double target = output_points[out(i)][primary_index];
+        while (j < np - 2 && target > input_points[in(j + 1)][primary_index])
             j++;
-        }
 
-        double t = (target - input_points[j][primary_index]) /
-                   (input_points[j + 1][primary_index] - input_points[j][primary_index]);
-
-        output_points[ind][secondary_index] = 
-            (1 - t) * input_points[j][secondary_index] + 
-            t * input_points[(j + 1)][secondary_index];
+        const double x0 = input_points[in(j)][primary_index];
+        const double x1 = input_points[in(j + 1)][primary_index];
+        const double t = (target - x0) / (x1 - x0);
+        output_points[out(i)][secondary_index] = (1 - t) * input_points[in(j)][secondary_index]
+                                                 + t * input_points[in(j + 1)][secondary_index];
     }
 }
 
@@ -1541,7 +336,6 @@ void interpolate_uniform_curve(const Param &param,const array_t &input_points,
     switch (param.mesh.remeshing_option)
     {
     case 1:
-    case 11:
         if (primary_index == (NDIMS - 1))
             min_val = -param.mesh.zlength;
         break;
@@ -1637,12 +431,12 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
     int nx_new, nz_new, nnode_new, nelem_new, nseg_new;
 
     // find sides    
-    int side_top[var.nx], side_bottom[var.nx+1-var.nz%2], side_left[var.nz], side_right[var.nz];
+    int_vec side_top(var.nx), side_bottom(var.nx+1-var.nz%2), side_left(var.nz), side_right(var.nz);
 
-    get_side_nodes(var, old_segflag, old_segment, BOUNDZ1, side_top);
-    get_side_nodes(var, old_segflag, old_segment, BOUNDZ0, side_bottom);
-    get_side_nodes(var, old_segflag, old_segment, BOUNDX0, side_left);
-    get_side_nodes(var, old_segflag, old_segment, BOUNDX1, side_right);
+    get_side_nodes(var, old_segflag, old_segment, BOUNDZ1, side_top.data());
+    get_side_nodes(var, old_segflag, old_segment, BOUNDZ0, side_bottom.data());
+    get_side_nodes(var, old_segflag, old_segment, BOUNDX0, side_left.data());
+    get_side_nodes(var, old_segflag, old_segment, BOUNDX1, side_right.data());
 
     double xlength = old_coord[side_top[var.nx-1]][0] - old_coord[side_top[0]][0];
 
@@ -1675,7 +469,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         }
     }
 
-    interpolate_curve(param, inz, outz, 1);
+    interpolate_curve(inz, outz, 1);
     for (int j = 0; j < nz_new; ++j) {
         int inc = j%2;
         int idx;
@@ -1705,7 +499,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
             outz[j][1] = j * dz + old_coord[side_right[0]][1] + ddz*j;;
         }
     }
-    interpolate_curve(param, inz, outz, 1);
+    interpolate_curve(inz, outz, 1);
     for (int j = 0; j < nz_new; ++j) {
         int inc = j%2;
         int idx;
@@ -1737,7 +531,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         outx_top[i][0] = i * dx + bdy_dx + old_coord[side_top[0]][0];
     outx_top[nx_new-1][0] = old_coord[side_top[var.nx-1]][0];
 
-    interpolate_curve(param, inx_top, outx_top, 0);
+    interpolate_curve(inx_top, outx_top, 0);
     for (int i = 0; i <nx_new; ++i) {
         ArrayAccessor p = (*var.coord)[i];
         p[0] = outx_top[i][0];
@@ -1755,9 +549,6 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         case 1:
             inx_bot[i][1] = -param.mesh.zlength;
             break;
-        case 11:
-            inx_bot[i][1] = -param.mesh.zlength;
-            break;
         default:
             inx_bot[i][1] = p[1];
         }
@@ -1769,7 +560,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         outx_bot[i][0] = (i+(nz_new%2-1)+0.5*(1-nz_new%2)) * dx + bdy_dx + old_coord[side_bottom[0]][0];
     outx_bot[nx_new-nz_new%2][0] = old_coord[side_bottom[var.nx-var.nz%2]][0];
 
-    interpolate_curve(param, inx_bot, outx_bot, 0);
+    interpolate_curve(inx_bot, outx_bot, 0);
     int bot_node0;
     if (nz_new % 2 == 0) {
         // last odd row
@@ -1806,14 +597,14 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
         outx_top_fine[i][0] = i * dx/2 + bdy_dx + old_coord[side_top[0]][0];
     outx_top_fine[nx_new*2-2][0] = old_coord[side_top[var.nx-1]][0];
 
-    interpolate_curve(param, inx_top, outx_top_fine, 0);
+    interpolate_curve(inx_top, outx_top_fine, 0);
 
     outx_bot_fine[0][0] = old_coord[side_bottom[0]][0];
     for (int i=1; i <nx_new*2-2; ++i)
         outx_bot_fine[i][0] = i * dx/2. + bdy_dx + old_coord[side_bottom[0]][0];
     outx_bot_fine[nx_new*2-2][0] = old_coord[side_bottom[var.nx-var.nz%2]][0];
 
-    interpolate_curve(param, inx_bot, outx_bot_fine, 0);
+    interpolate_curve(inx_bot, outx_bot_fine, 0);
 
     bdy_dz = param.mesh.zlength - (nz_new-2)*dz;
     dz = -param.mesh.resolution * std::sqrt(3.0) / 2.;
@@ -1858,9 +649,7 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
               const array_t &old_coord, const conn_t &old_conn,
               const segment_t &old_segment, const segflag_t &old_segflag)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     *var.coord = array_t(var.nnode);
     *var.connectivity = conn_t(var.nelem);
@@ -1917,7 +706,6 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
                     switch (param.mesh.remeshing_option)
                     {
                     case 1:
-                    case 11:
                         if (idx[2] == 0 && n2 != 2)
                             for (int kk=0; kk<nxyz[n2]; ++kk)
                                 in[kk][2] = -param.mesh.zlength;
@@ -2010,7 +798,6 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
                         switch (param.mesh.remeshing_option)
                         {
                         case 1:
-                        case 11:
                             if (n2==2 && kk==0) {
                                 (*var.coord)[ind][2] = -param.mesh.zlength;
                                 continue;
@@ -2206,7 +993,6 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
         inx[i][0] = p[0];
         switch (param.mesh.remeshing_option) {
         case 1:
-        case 11:
         case 13:
             inx[i][1] = -param.mesh.zlength;
             break;
@@ -2251,9 +1037,6 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
 #endif
 
         // create_uniform_interpolated_mesh(param, var, old_coord, var.coord);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -2309,8 +1092,7 @@ double packed_elem_quality(const double *coord, const int *elem)
 }
 
 
-// Shared by check_mesh_tangle() and, with MMG, by the bottom-fold repair in optimize_mesh_2d():
-// outside the MMG block, so a build without MMG has them too.
+// Shared by check_mesh_tangle() and the bottom-fold repair in optimize_mesh_2d().
 namespace {
 
 // The tolerance of the fold test: an element's signed measure counts only beyond
@@ -2341,7 +1123,6 @@ int first_folded_element(int nelem, const Measure &measure)
 
 } // anonymous namespace
 
-#ifdef USEMMG
 // A node's plastic-strain size target: init_elem_size_n * (patch-volume-weighted mean of
 // 1/(1 + coeff*plstrain))^(1/NDIMS), before the top-element inflation, the floor and the wall cap.
 // compute_metric_field's aggregation and refine_initial_weak_zone (mesh.cxx, on the raw initial
@@ -2521,48 +1302,15 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 // ============================================================================
 //  FREEZE / REQUIRED POLICY
 // ============================================================================
-// Every entity MMG rebuilds is re-interpolated, which diffuses the fields, above all the
-// localized plastic strain. Triangle re-triangulates the existing points, so it keeps them
-// implicitly (its only policy is RefineFloors). MMG rebuilds everything not forbidden, so this
-// policy forbids it explicitly: MMG never moves or deletes a required VERTEX and never touches a
-// required ELEMENT.
+// Pin quiet regions during MMG adaptation to limit interpolation of fields
+// such as localized plastic strain. derive_required maps the grades to MMG.
 //
-// Grades:
-//   node : MOVABLE, or PINNED (MMG-required; its nodal fields are carried verbatim).
-//   elem : FREE   -- split, collapse and swap, with the nodes its rule frees (full repair);
-//          SPLIT  -- split and swap only; R2 frees no node, so refinement carries the band's
-//                    plastic strain verbatim. MMG never splits or swaps an edge it shares with a
-//                    required element;
-//          FROZEN -- MMG-required when all its nodes are pinned, else a HINGE: an element with a
-//                    movable node is never required (derive_required).
-// At a node on a required edge MMG starts from the required edges' length, not the metric,
-// except at a SPLIT element's node (mmg_adapt).
-//
-// Rules, in order; each may only raise freedom (details at each function):
-//   R1 REPAIR, R2 REFINE  rule_repair_and_refine: distorted or tiny -> FREE; yielding -> SPLIT.
-//   R3 BOUNDARY           rule_boundary_nodes: which boundary nodes are movable.
-//   R4 SIDE STRIP         rule_side_strip (option 13): the band of a receiving or outward wall.
-//   R5 SIZE RECOVERY      rule_size_recovery: fossil-fine or oversized quiet elements -> FREE.
-//   R6 FLATTEN-BROKEN     detect_flatten_broken, mark_quiet_required: what flatten_* broke -> FREE.
-//   R7 COLLAPSE-REGION    mark_quiet_required (collapse path): the collapse region + 1 ring.
-//
-// POST-OUTPUT QUALITY GATE: mmg_adapt_quality_gated, with unfreeze_near_bad_output.
-// INIT-TIME (mesh.cxx): refine_initial_weak_zone and refine_initial_side_walls free part of the
-// initial mesh in the same way, under the same gate.
-//
-// KNOBS ([mesh]): min_quality, mmg_remesh_defensive_quality_ratio (R1), mmg_remesh_active_plstrain
-// (R2), smallest_size and resolution (floors), mmg_remesh_defensive_tiny_ratio (MMG floor, metric
-// floor, gate, R1 tiny), mmg_remesh_size_recovery_ratio (R5; 0 = off).
-//
-// Rejected (measured), do not retry:
-//   an unbounded undersized flood-fill unfreeze, or R5 against init_elem_size_n instead of the
-//     gradation envelope: re-frees MMG's own hgrad transition at every remesh;
-//   freeing wider than REPAIR around flatten damage on the direct path: NaN;
-//   dissolving small required islands: more bad outputs and retries;
-//   R1's tiny floor at the metric floor: frees REFINE-pinned band nodes, diffuses the band;
-//   an explicit extra hinge ring: no effect;
-//   SPLIT instead of FREE for R1's quality term: MMG cannot fix distortion without moving nodes,
-//     so the badness reaches the gate's blunter unfreeze; more remeshes, no preservation gain.
+// Each rule may only increase the freedom allowed for a node or element.
+// R1/R2 rule_repair_and_refine, R3 rule_boundary_nodes, R4 rule_side_strip,
+// R5 rule_size_recovery. detect_flatten_broken supplies the R6 flags.
+// mark_quiet_required applies R6 and combines it with R7 on the collapse path.
+// mmg_adapt_quality_gated checks the result. Initial refinement in mesh.cxx
+// uses the same gate.
 // ============================================================================
 
 
@@ -2570,12 +1318,16 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 //  Freedom masks + rules R1-R5 (the OLD-mesh part of the policy)
 // ----------------------------------------------------------------------------
 
-// Element grades (FREEZE / REQUIRED POLICY); derive_required maps them to MMG's inputs.
+// FREE permits splits, collapses and swaps. SPLIT permits refinement and
+// retains the node grades set by other rules. MMG may collapse an edge of a
+// SPLIT element if the node it would remove is movable.
+// Edges shared with a required element stay intact.
+// FROZEN elements become required when all their nodes are pinned.
 enum ElemGrade : char { ELEM_FROZEN = 0, ELEM_SPLIT = 1, ELEM_FREE = 2 };
 
 // node_rule codes are the rule numbers: 0 = not freed by R1-R5, else 1, 3, 4 or 5 (R2 frees no
 // node). An array indexed by node_rule has NODE_RULE_CODES entries.
-enum { NODE_RULE_CODES = 6 };
+constexpr int NODE_RULE_CODES = 6;
 
 // Per-rule attribution, filled by compute_active_mask as the rules run, reported by
 // report_freeze_summary.
@@ -2588,7 +1340,9 @@ struct FreezeCounts {
 };
 
 struct FreezeMask {
-    std::vector<char> node_movable;   // 1 = MOVABLE, 0 = PINNED
+    // MOVABLE (1) lets MMG move the node. PINNED (0) marks it required and
+    // keeps its nodal fields verbatim through remapping.
+    std::vector<char> node_movable;
     std::vector<char> node_rule;      // first rule that made the node movable (compute_active_mask)
     std::vector<char> elem_grade;     // ElemGrade
     FreezeCounts counts;
@@ -2641,7 +1395,7 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
                             int nelem, FreezeMask &m)
 {
     const double q_thr = param.mesh.min_quality * param.mesh.mmg_remesh_defensive_quality_ratio;
-    // MMG's floor, not the metric floor (rejected designs, FREEZE / REQUIRED POLICY)
+    // Use MMG's volume floor to avoid freeing nodes pinned by the refinement rule.
     const double repair_vol = refine_floors(param.mesh).smallest_vol
                               * param.mesh.mmg_remesh_defensive_tiny_ratio;
     const double pls_thr = param.mesh.mmg_remesh_active_plstrain;
@@ -2665,6 +1419,8 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
         const bool low_q = q < q_thr;
         const bool tiny  = (*var.volume)[e] < repair_vol;
         const bool refine = ((*var.plstrain)[e] - (*var.plstrain_remesh)[e]) > pls_thr;
+        // Distortion can require node motion. SPLIT alone can leave those nodes
+        // pinned and push the repair to the quality gate's wider unfreeze.
         m.elem_grade[e] = (low_q || tiny) ? ELEM_FREE
                                           : (refine ? ELEM_SPLIT : ELEM_FROZEN);
         if (tiny) {                        // every node
@@ -2699,17 +1455,14 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
 
 // R3 BOUNDARY. Pinned: quiet LID nodes (top nodes on no boundary but a restored wall), the pure
 // wall nodes of restored sides (clamp_side_bits) and the bottom nodes (R4 frees some of them in an
-// outward side's band). Movable: every other boundary node, i.e. active lid nodes and the
-// off-bottom nodes of an unrestored side wall (its top nodes included) or of a slant boundary.
-// ACTIVE (2D only): the last surface-process dh, as a rate over one remesh interval, moves the node
-// more than 1% of resolution. Only surface_process_option 1 and 102 fill dh, so the whole lid is
-// pinned in 3D, with surface_process_option 0, 11 or 101, on a repeat remesh within one step
-// (tau = 0: no time to extrapolate over) and on a PT-loop remesh in the step after an end-of-step
-// remesh (dh still zero). The pinned lid is validated only in 2D with remeshing_option 11.
+// outward side's band). Movable: every other boundary node. A lid node is ACTIVE (2D only) when the
+// last surface-process dh, as a rate over one remesh interval, moves it more than 1% of resolution.
+// The pinned lid is validated only in 2D with remeshing_option 1.
 void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
                          uint clamp_side_bits, FreezeMask &m)
 {
-    // activity = |dh|/dt * tau (dh: see SURFACE-MOTION ANTICIPATION)
+    // activity = |dh|/dt * tau (dh: see SURFACE-MOTION ANTICIPATION); zero, so the lid stays pinned,
+    // without dh (surface_process_option not 1 or 102), at tau = 0 and while dh = 0 after a remesh.
     std::vector<char> top_active(nnode, 0);
 #ifndef THREED
     const double tau = var.time - var.last_remesh_time;
@@ -2738,7 +1491,7 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
         if ((f & clamp_side_bits) && !(f & ~clamp_side_bits)) continue;
 
         // Bottom nodes (corners included) stay pinned: the boundary outline already places the
-        // row (options 1, 11 and 13 snap it, 12 slides its x0 end).
+        // row (options 1 and 13 snap it, 12 slides its x0 end).
         if (f & BOUNDZ0) continue;
         free_node(m, n, 3);                 // active lid, unrestored-wall and slant nodes: movable
     }
@@ -2753,8 +1506,7 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
 //   outward:   flatten_* snaps the wall back, which narrows a frozen band by the drift. EVERY band
 //              node off that wall becomes movable (interface nodes, the top and bottom rows, in 3D
 //              the adjacent walls): only moving them restores the edges the snap shortened.
-// The band is chosen by the wall, not by the flatten displacement, and is no wider than a
-// receiving side's, so it is not the rejected flatten-damage freeing (FREEZE / REQUIRED POLICY).
+// Wall connectivity sets the strip width for both cases.
 void rule_side_strip(const Param &param, const Variables &var, const conn_t &connectivity,
                      int nnode, int nelem, const SideInflowState &sis, uint side_bits,
                      FreezeMask &m)
@@ -2788,19 +1540,14 @@ void rule_side_strip(const Param &param, const Variables &var, const conn_t &con
             continue;
         }
 
-        // Find the most abundant marker mattype in this element
-        int_vec &a = (*var.elemmarkers)[e];
-        int mattype = std::distance(a.begin(), std::max_element(a.begin(), a.end()));
+        const int mattype = dominant_material((*var.elemmarkers)[e]);
 
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const int npatch = var.support.size(conn[i]);
             const int* patch = var.support.patch(conn[i]);
             bool is_iface = false;
             for (int j = 0; j < npatch; ++j) {
-                int e_sup = patch[j];
-                int_vec &b = (*var.elemmarkers)[e_sup];
-                int mat_sup = std::distance(b.begin(), std::max_element(b.begin(), b.end()));
-                if (mat_sup != mattype) {
+                if (dominant_material((*var.elemmarkers)[patch[j]]) != mattype) {
                     is_iface = true;  // mark as interface node
                     break;
                 }
@@ -2844,17 +1591,13 @@ std::vector<int> build_interface_req_edges(const Variables &var, const conn_t &c
         if ((*var.bcflag)[n] & inflow_side_bits) band_node[n] = 1;
     free_wall_band(nnode, nelem, connectivity, 1, band_node, band_elem);
 
-    auto dominant = [&](int e) -> int {
-        const int_vec &a = (*var.elemmarkers)[e];
-        return (int)std::distance(a.begin(), std::max_element(a.begin(), a.end()));
-    };
     // An interior edge is shared by exactly two triangles; emit it once, on the second share,
     // when the two dominant mattypes differ.
     std::map<std::pair<int,int>, int> first_mat;      // edge -> dominant mattype of its first elem
     std::vector<int> out;
     for (int e = 0; e < nelem; ++e) {
         if (!band_elem[e]) continue;
-        const int mt = dominant(e);
+        const int mt = dominant_material((*var.elemmarkers)[e]);
         ConstConnAccessor el = connectivity[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             for (int j = i + 1; j < NODES_PER_ELEM; ++j) {
@@ -2886,7 +1629,7 @@ void presubdivide_interface_edges(std::vector<double> &coord, std::vector<int> &
 {
     if (iface.empty()) return;
     const double FACTOR = 1.41;   // ~MMG2D's split threshold (MMG2D_LOPTL = 1.4); pre-do it here
-    auto keyof = [](int a, int b){ return std::make_pair(std::min(a,b), std::max(a,b)); };
+    auto keyof = [](int a, int b){ return std::pair(std::min(a,b), std::max(a,b)); };
     std::map<std::pair<int,int>, int> ifmap;                             // iface-edge membership
     for (std::size_t k = 0; k + 1 < iface.size(); k += 2) ifmap[keyof(iface[k], iface[k+1])] = 1;
     std::map<std::pair<int,int>, std::vector<std::pair<int,int>>> adj;   // iface edge -> [(tri, opp node)]
@@ -2971,7 +1714,6 @@ void rule_size_recovery(const Param &param, const Variables &var,
 {
     const double ratio = param.mesh.mmg_remesh_size_recovery_ratio;
     if (ratio <= 0.0) return;                                    // disabled
-    if ((int)var.init_elem_size_n->size() != nnode) return;      // defensive: init() always fills it
 
     // Band of a side that does not receive: carried verbatim (static wall) or re-sized by R4
     // alone (outward drift).
@@ -3050,7 +1792,8 @@ void rule_size_recovery(const Param &param, const Variables &var,
         }
         elem_mat[e] = mt;
     }
-    // (3) free fossil-fine and oversized elements
+    // Test for fossil-fine elements against the gradation envelope to preserve
+    // MMG's hgrad transition. Restrict recovery to qualifying elements.
     int n_freed = 0, n_oversized = 0, n_top_skipped = 0, n_mat_skipped = 0, n_fixed_skipped = 0;
     for (int e = 0; e < nelem; ++e) {
         if (m.elem_grade[e] == ELEM_SPLIT) continue;   // R2 growing band: nodes stay pinned
@@ -3181,8 +1924,8 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     return m;
 }
 
-// MMG's required arrays from the grades (FREEZE / REQUIRED POLICY); split_node = the nodes of
-// SPLIT elements (mmg_adapt's keep_metric).
+// Map the freedom grades to MMG. split_node identifies nodes of SPLIT elements
+// that keep their metric on required edges. See apply_required_edge_size().
 void derive_required(const FreezeMask &m, int mnode, int melem, const int *conn,
                      std::vector<char> &required_node, std::vector<char> &required_elem,
                      std::vector<char> &split_node, int &n_req_node, int &n_req_elem)
@@ -3198,6 +1941,8 @@ void derive_required(const FreezeMask &m, int mnode, int melem, const int *conn,
     }
     for (int n = 0; n < mnode; ++n)
         if (!m.node_movable[n]) { required_node[n] = 1; ++n_req_node; }
+    // Keep small required islands to limit bad outputs and retries. Movable
+    // nodes define the hinge elements. An extra ring had no effect.
     for (int e = 0; e < melem; ++e) {
         if (m.elem_grade[e] != ELEM_FROZEN) continue;   // repair/refine element: MMG may split/remesh it
         const int *el = conn + (std::size_t)e*NODES_PER_ELEM;
@@ -3213,19 +1958,29 @@ void derive_required(const FreezeMask &m, int mnode, int melem, const int *conn,
 //  R6 input: what did flatten_* break?
 // ----------------------------------------------------------------------------
 // Elements flatten_* broke: a boundary node was snapped onto its restored plane (qcoord !=
-// original_coord) and the post-flatten quality fell below min_quality. Also records the moved
-// and deleted old nodes (record_affected_old_nodes). OLD element ids.
+// original_coord) and the post-flatten quality fell below min_quality. Also flags the moved and
+// the deleted old nodes in affected_old_node. OLD ids throughout: qcoord and qconn are the
+// flattened old mesh, not the collapse path's c_* arrays, and points_to_delete lists old nodes.
 std::vector<char> detect_flatten_broken(const Param &param, std::vector<char> &affected_old_node,
                                         const array_t &original_coord,
                                         const double *qcoord, const int *qconn,
                                         int old_nnode, int old_nelem,
                                         const int_vec &points_to_delete)
 {
+    if ((int)affected_old_node.size() != old_nnode)
+        die(EXIT_INTERNAL_ASSERT, "detect_flatten_broken: affected_old_node not sized to the old mesh");
     std::vector<char> displaced(old_nnode, 0);
     for (int n = 0; n < old_nnode; ++n)
         for (int d = 0; d < NDIMS; ++d)
-            if (qcoord[n*NDIMS + d] != original_coord[n][d]) { displaced[n] = 1; break; }
-    record_affected_old_nodes(affected_old_node, original_coord, qcoord, old_nnode, points_to_delete);
+            if (qcoord[n*NDIMS + d] != original_coord[n][d]) {
+                displaced[n] = affected_old_node[n] = 1;
+                break;
+            }
+    for (int n : points_to_delete) {
+        if (n < 0 || n >= old_nnode)
+            die(EXIT_INTERNAL_ASSERT, "detect_flatten_broken: deleted node is not an old node");
+        affected_old_node[n] = 1;
+    }
     std::vector<char> flatten_broken(old_nelem, 0);
     for (int e = 0; e < old_nelem; ++e) {
         const int *el = qconn + e*NODES_PER_ELEM;
@@ -3305,7 +2060,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
 // active region. Active = plastic strain still GROWING (R2, against plstrain_remesh), not
 // accumulated: every re-adapted element is re-interpolated, so keying on the accumulated strain
 // would smear the whole band at every remesh. A fossil band is carried verbatim (is_changed == 0).
-// The collapse path (remap non-NULL) renumbers the mesh: steps (1)-(4) below. R6 is needed
+// The collapse path (remap non-null) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
 void mark_quiet_required(const Param &param, const Variables &var,
@@ -3329,7 +2084,8 @@ void mark_quiet_required(const Param &param, const Variables &var,
         // Direct path: old and MMG ids match 1:1 (mnode == old_nnode, melem == old_nelem).
         if (mnode != old_nnode || melem != old_nelem)
             die(EXIT_INTERNAL_ASSERT, "mark_quiet_required: direct-path mesh is not the old mesh");
-        // R6: free what flatten broke.
+        // R6 frees the damaged elements and their nodes. Widening that region
+        // on the direct path produced NaNs.
         int n_r6_free = 0;
         for (int e = 0; e < melem; ++e) {
             if (!flatten_broken[e]) continue;
@@ -3458,6 +2214,14 @@ int collect_bad_output(const Param &param, const MMGOutput &out,
     return nbad;
 }
 
+void warn_bad_output_without_frozen(int nbad)
+{
+    std::cout << "      [quality] WARNING: MMG output has " << nbad
+              << " below-min_quality/tiny element(s) and nothing frozen in reach; keeping this "
+                 "mesh (a tiny element where the free surface meets a wall can need a larger "
+                 "mmg_hausd_factor).\n";
+}
+
 // Post-output gate: around each MMG output element that collect_bad_output flags (MMG repaired
 // the trigger element, frozen neighbours blocked the fix, the badness moved next door), unfreeze
 // the still-required input entities with GRADED freedom:
@@ -3470,6 +2234,14 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
                              int attempt,
                              std::vector<char> &req_node, std::vector<char> &req_elem)
 {
+    const auto required = [](char flag) { return flag != 0; };
+    if (std::none_of(req_node.begin(), req_node.end(), required)
+        && std::none_of(req_elem.begin(), req_elem.end(), required)) {
+        const int nbad = collect_bad_output(param, out, nullptr, nullptr);
+        if (nbad) warn_bad_output_without_frozen(nbad);
+        return 0;
+    }
+
     std::vector<double> bad_c;    // bad output element centroids (NDIMS each)
     std::vector<double> bad_r;    // matching locality radii (longest edge)
     std::vector<double> bad_q, bad_v;   // their quality and volume / tiny_vol, for the retry line
@@ -3561,11 +2333,7 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
             if (!req_node[el[k]]) { req_elem[e] = 0; ++nfreed_hinge; break; }
     }
     const int nfreed = nfreed_core + nfreed_hinge;
-    if (!nfreed)
-        std::cout << "      [quality] WARNING: MMG output has " << nbad
-                  << " below-min_quality/tiny element(s) and nothing frozen in reach; keeping this "
-                     "mesh (a tiny element where the free surface meets a wall can need a larger "
-                     "mmg_hausd_factor).\n";
+    if (!nfreed) warn_bad_output_without_frozen(nbad);
     else {
         // each bad element: low quality and/or tiny volume, and where, so a spot that
         // fails at every remesh is recognisable
@@ -3636,7 +2404,7 @@ void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &
         if (attempt >= 3) {   // 4 MMG passes: heuristic cap, untuned
             // Retries exhausted: keep the last mesh, but say so when it is still bad --
             // a silent bad element re-triggers remeshing a few steps later.
-            const int nbad = collect_bad_output(param, out, NULL, NULL);
+            const int nbad = collect_bad_output(param, out, nullptr, nullptr);
             if (nbad)
                 std::cout << "      [quality] WARNING: retries exhausted; keeping a mesh with "
                           << nbad << " below-min_quality/tiny element(s) "
@@ -3696,7 +2464,7 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
                                        bool verbose, int_vec *fold = nullptr)
 {
     // faces of the surviving elements: sorted node set -> {owner count, the owner's node order}
-    typedef std::array<int, NODES_PER_FACET> Facet;
+    using Facet = std::array<int, NODES_PER_FACET>;
     std::map<Facet, std::pair<int, Facet>> faces;
     for (int e = 0; e < ne; ++e)
         for (int f = 0; f < FACETS_PER_ELEM; ++f) {
@@ -3755,16 +2523,11 @@ static void rebuild_collapsed_segments(int nseg, const int *segment, const int *
                   << n_exposed << " exposed face(s).\n";
 }
 
-// MMG-native removal of material that moved OUTSIDE a restored boundary, instead of a whole-domain
-// Triangle/TetGen remesh. flatten_* snapped the boundary nodes back onto their planes and marked
-// the nodes past, or within min_dist of, a restored plane (`pts`, the outside nodes); those past it
-// would invert their elements. The peel and stalemate passes below merge an outside node s by edge
-// collapse only onto a boundary node m of a plane in its `crossed` mask (BOUND* bits: m qualifies
-// iff bcflag[m] & crossed[s]; a corner matches on either bit), never onto a top-surface-only node.
-// Builds fresh 0-indexed outputs (inputs untouched); survivor node order is kept, so the metric
-// maps by renumbering; the segments follow the survivors. On a FOLD (see collapse_outside_nodes)
-// `fold` returns the surviving nodes (old ids, NODES_PER_ELEM each) of every dropped flat/inverted
-// element with an exposed fold face, and the outputs are incomplete.
+// Remove material that moved OUTSIDE a restored boundary: each node s in `pts` (past, or within
+// min_dist of, a plane that flatten_* restored) merges by edge collapse only onto a boundary node m
+// with bcflag[m] & crossed[s], never onto a top-surface-only node. Builds fresh 0-indexed outputs,
+// survivors in order (the metric maps by renumbering). On a FOLD (see collapse_outside_nodes) `fold`
+// returns the old ids of each dropped folded element's surviving nodes; the outputs are incomplete.
 static void collapse_outside_pass(const int_vec &pts, const std::vector<uint> &crossed,
                                   int nnode, int nelem, int nseg,
                                   const double *coord, const uint_vec &bcflag,
@@ -4078,7 +2841,7 @@ void collapse_outside_nodes(int_vec &pts, int nnode, int nelem, int nseg,
 }
 
 // Collapse every boundary segment shorter than min_len BEFORE MMG by merging its removable endpoint
-// onto its segment partner, as delete_points_and_merge_boundary does on the Triangle/TetGen path.
+// onto its segment partner.
 // Why: strong convergence piles the free surface into a short near-vertical "cliff"; MMG pins both
 // ends as corners (a turn above its default 45-degree ridge angle) and never collapses it, so the
 // sliver re-fires the tiny-element trigger forever.
@@ -4290,14 +3053,8 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
               const segment_t &original_segment, const segflag_t &original_segflag,
               std::vector<char> &affected_old_node)
 {
-    // We don't want to refine large elements during remeshing,
-    // so using negative size as the max area
-    const double max_elem_size = -1;
-    const int vertex_per_polygon = 3;
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
-    Mesh mesh_param = param.mesh;
-    mesh_param.poly_filename = "";
 
     // create a copy of original_coord and original_segment
     double_vec qcoord_vec;
@@ -4331,29 +3088,17 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
 
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
-    bool (*excl_func)(uint) = NULL; // function pointer indicating which point cannot be deleted
 
     /* choosing which way to remesh the boundary */
     switch (param.mesh.remeshing_option) {
     case 0:
         // DO NOT change the boundary
-        excl_func = &is_boundary;
         break;
     case 1:
-        excl_func = &is_boundary;
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        break;
-    case 10:
-        excl_func = &is_corner;
-        break;
-    case 11:
-        excl_func = &is_corner;
         flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
                        points_to_delete, floors);
         break;
     case 13:
-        excl_func = &is_corner;
         flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
                        points_to_delete, floors);
         flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
@@ -4362,8 +3107,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
         flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -4471,18 +3215,11 @@ int majority_sign(const double *xz, const int *conn, int ne)
     return (2 * npos >= ne) ? 1 : -1;
 }
 
-// TEMPORARY repair of the bottom-snap fold: flatten_bottom() lifts a bottom node that sank below
-// the bottom plane back onto it, sometimes so far that a triangle above it turns inside out; MMG
-// reorients it silently and returns a folded mesh, which check_mesh_tangle() stops on. Lift
-// interior nodes (on no boundary segment) of the input's inverted triangles, so they move up with
-// the bottom node, each by the least amount that gives its triangle a measure of FRAC x its
-// longest edge^2 (before the lift), and repeat for the triangles a lift inverts in turn. Up only:
-// the snap moved the bottom up, and a node moved down would close on the restored bottom. A
-// triangle's measure is linear in one node's z, so each lift hits its target exactly. Returns the
-// number of nodes lifted (0: nothing inverted), or -1 when a triangle has no interior node a lift
-// unfolds, or the passes run out. Called only on a fold, so a remesh that does not fold is
-// untouched. The full fix, the bc.has_winkler_bottom_restore option, comes in a later release;
-// this repair then goes.
+// Fallback when flatten_bottom() inverts 2D triangles. Lift interior nodes
+// upward to preserve clearance above the restored bottom. The signed area is
+// linear in the lifted coordinate. Return the number of nodes lifted (0: nothing
+// inverted), or -1 if a triangle cannot be unfolded or the pass limit is reached.
+// TODO: Remove this fallback when bc.has_winkler_bottom_restore replaces it.
 int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, int ns,
                    double &max_lift)
 {
@@ -4541,14 +3278,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
               const segment_t &original_segment, const segflag_t &original_segflag,
               std::vector<char> &affected_old_node)
 {
-    // We don't want to refine large elements during remeshing,
-    // so using negative size as the max area
-    const double max_elem_size = -1;
-    const int vertex_per_polygon = 3;
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
-    Mesh mesh_param = param.mesh;
-    mesh_param.poly_filename = "";
 
     // create a copy of original_coord and original_segment
     double_vec qcoord_vec;
@@ -4582,42 +3313,28 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
 
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
-    bool (*excl_func)(uint) = NULL; // function pointer indicating which point cannot be deleted
 
     /* choosing which way to remesh the boundary */
     switch (param.mesh.remeshing_option) {
     case 0:
         // DO NOT change the boundary
-        excl_func = &is_boundary;
         break;
     case 1:
-        excl_func = &is_boundary;
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        break;
-    case 10:
-        excl_func = &is_corner;
-        break;
-    case 11:
-        excl_func = &is_corner;
         flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
                        points_to_delete, floors);
         break;
     case 12:
-        excl_func = &is_corner;
         x0plane = flatten_x0_corner(old_bcflag, qcoord, points_to_delete, min_dist);
         break;
     case 13:
         // restore the bottom AND both side walls to their initial planes
-        excl_func = &is_corner;
         flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
                        points_to_delete, floors);
         flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
         flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
         break;
     default:
-        std::cerr << "Error: unknown remeshing_option: " << param.mesh.remeshing_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
@@ -4789,9 +3506,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data() };
     MMGOutput mmg_out;
     mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
-    // TEMPORARY repair of the bottom-snap fold (lift_to_unfold()): only when MMG returned a
-    // mesh that check_mesh_tangle() stops on (the same fold test), so a remesh that does not
-    // fold is untouched.
+    // Use the same fold test as check_mesh_tangle() before calling lift_to_unfold().
     auto out_measure = [&](int e, double &m, double &tol) {
         const double *x = mmg_out.coord.data();
         const int *cn = &mmg_out.conn[3*e];
@@ -4838,7 +3553,6 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     *var.segflag = std::move(new_segflag);
 }
 #endif  // end of if THREED
-#endif // end of if USEMMG
 
 } // anonymous namespace
 
@@ -4862,7 +3576,7 @@ void initialize_elem_size_n(const Variables &var, double_vec &init_elem_size_n)
     #pragma omp parallel for default(none) shared(var)
 #endif
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; e++) {
 #ifdef THREED
         double elem_size = std::cbrt((*var.volume)[e] / sizefactor);
@@ -4872,8 +3586,8 @@ void initialize_elem_size_n(const Variables &var, double_vec &init_elem_size_n)
         (*var.etmp)[e] = elem_size * (*var.volume)[e];
     }
 
-    // The node loop below divides by var.volume_n, which compute_mass fills first and
-    // correct_surface_element rewrites at top nodes (a call before compute_mass gives +inf sizes;
+    // The node loop below divides by var.volume_n, which compute_mass fills (a call before
+    // compute_mass gives +inf sizes;
     // the size test also catches a fill from a smaller nnode). compute_mass leaves its node kernel
     // async: without the wait this host read sees the pre-kernel zeros.
     #pragma acc wait
@@ -4886,7 +3600,7 @@ void initialize_elem_size_n(const Variables &var, double_vec &init_elem_size_n)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, init_elem_size_n)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int n = 0; n < var.nnode; n++) {
         const int npatch = var.support.size(n);
         const int* patch = var.support.patch(n);
@@ -4899,9 +3613,10 @@ void initialize_elem_size_n(const Variables &var, double_vec &init_elem_size_n)
 
 int bad_mesh_quality(const Param &param, const Variables &var, int &index, double &min_quality)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi) var.mpi->geometry(var);
 #endif
+    PROFILE_RANGE(__FUNCTION__);
     /* Check the quality of the mesh, return 0 if the mesh quality (by several
      * measures) is good. Non-zero returned values indicate --
      * 1: an element has bad quality (too acute / narrow / flat).
@@ -4918,7 +3633,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, smallest_vol) reduction(min:tiny)
 #endif
-    #pragma acc parallel loop gang vector reduction(min:tiny) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:tiny) async
     for (int e=0; e<var.nelem; e++)
         if ((*var.volume)[e] < smallest_vol && e < tiny) tiny = e;
     #pragma acc wait
@@ -4940,17 +3655,12 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
             for (int k = 0; k < NODES_PER_ELEM; ++k)
                 std::cout << ' ' << (*var.bcflag)[conn[k]];
             std::cout << ".\n";
-#ifdef NPROF
-            nvtxRangePop();
-#endif
             return 3;
         }
     }
 
     // check if any bottom node is too far away from the bottom depth
     if (param.mesh.remeshing_option == 1 ||
-        param.mesh.remeshing_option == 2 ||
-        param.mesh.remeshing_option == 11 ||
         param.mesh.remeshing_option == 13) {
         double bottom = - param.mesh.zlength;
         double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
@@ -4958,7 +3668,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, bottom, dist) reduction(min:far)
 #endif
-        #pragma acc parallel loop gang vector reduction(min:far) async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:far) async
         for (int i=0; i<var.nnode; ++i) {
             if (is_bottom((*var.bcflag)[i]) && i < far) {
                 double z = (*var.coord)[i][NDIMS-1];
@@ -4974,9 +3684,6 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
                     index = i;
                     std::cout << "    Node #" << i << " is too far from the bottom: z = " << z
                               << " (plane z = " << bottom << ", limit +-" << dist << ")\n";
-#ifdef NPROF
-                    nvtxRangePop();
-#endif
                     return 2;
                 }
             }
@@ -4998,7 +3705,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
         #pragma omp parallel for default(none) shared(var, dist, xlen) reduction(min:side)
 #endif
 #endif
-        #pragma acc parallel loop gang vector reduction(min:side) async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:side) async
         for (int i=0; i<var.nnode; ++i) {
             if (i >= side) continue;
             const uint f = (*var.bcflag)[i];
@@ -5047,9 +3754,6 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
             if (index >= 0) break;
         }
         if (index >= 0) {
-#ifdef NPROF
-            nvtxRangePop();
-#endif
             return 2;
         }
     }
@@ -5079,30 +3783,21 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
         for (int k = 0; k < NODES_PER_ELEM; ++k)
             std::cout << ' ' << (*var.bcflag)[conn[k]];
         std::cout << ".\n";
-#ifdef NPROF
-        nvtxRangePop();
-#endif
         return 1;
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
     return 0;
 }
 
-// Fail-fast guard against a TANGLED mesh (a self-collapsed free surface that no remesh can repair):
-//   (1) FOLDED element: signed measure opposite to the mesh's dominant sign (not hard-coded CCW;
-//       the 2D solver is orientation-agnostic). It can fire only after a uniform mesher
-//       (meshing_elem_shape 1 or 2): Triangle and TetGen orient every element alike, and MMG
-//       reorients an inverted input element.
-//   (2) SELF-INTERSECTING boundary (2D only): two boundary segments sharing no node cross. MMG
-//       does not split such a crossing; Triangle splits it at a vertex the pieces share.
-// So it can stop only a uniform-mesher or a 2D MMG remesh, never a Triangle, TetGen or 3D MMG one.
-// Prints the offending geometry and dies with the mesh error code. `when` labels the call site.
 static double tangle_orient2d(const double *a, const double *b, const double *c)
 {
     return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
 }
+
+// Fail-fast guard against a TANGLED mesh, a self-collapsed free surface no remesh can repair: (1) a
+// FOLDED element, signed measure opposite to the mesh's dominant sign (only after a uniform mesher:
+// Triangle/TetGen orient every element alike, and MMG reorients an inverted one); (2, 2D only) two
+// boundary segments that share no node and cross, which MMG does not split. Prints the offending
+// geometry and dies with the mesh error code; `when` labels the call site.
 void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &connectivity,
                        int nelem, const segment_t &segment, const segflag_t &segflag, int nseg)
 {
@@ -5174,13 +3869,12 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
             bool oppB = (d1 >  tolB && d2 < -tolB) || (d1 < -tolB && d2 >  tolB);
             bool oppA = (d3 >  tolA && d4 < -tolA) || (d3 < -tolA && d4 >  tolA);
             if (oppA && oppB) {
-                std::cerr << "Error: tangled mesh (" << when << "): boundary segments #" << s
-                          << " [flag " << segflag[s][0] << "] (" << p1[0] << "," << p1[1] << ")-("
-                          << p2[0] << "," << p2[1] << ") and #" << t << " [flag " << segflag[t][0]
-                          << "] (" << p3[0] << "," << p3[1] << ")-(" << p4[0] << "," << p4[1]
-                          << ") cross.\n       The free surface has self-collapsed (self-intersecting "
-                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.\n";
-                die(EXIT_MESH_QUALITY);
+                die_error(EXIT_MESH_QUALITY, "tangled mesh (", when, "): boundary segments #", s,
+                          " [flag ", segflag[s][0], "] (", p1[0], ",", p1[1], ")-(", p2[0], ",",
+                          p2[1], ") and #", t, " [flag ", segflag[t][0], "] (", p3[0], ",", p3[1],
+                          ")-(", p4[0], ",", p4[1],
+                          ") cross.\n       The free surface has self-collapsed (self-intersecting "
+                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.");
             }
         }
     }
@@ -5198,7 +3892,7 @@ double side_wall_top_z(const Variables &var, int t)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) firstprivate(flag) reduction(max:top_z)
 #endif
-    #pragma acc parallel loop gang vector firstprivate(flag) reduction(max:top_z) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(flag) reduction(max:top_z) async
     for (int n = 0; n < var.nnode; ++n) {
         if (!((*var.bcflag)[n] & flag)) continue;
         const double z = (*var.coord)[n][NDIMS-1];
@@ -5266,8 +3960,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
             prof.node_reldepth.push_back(top_z - (*var.coord)[n][NDIMS-1]);
             prof.node_coord0_z.push_back((*var.coord0)[n][NDIMS-1]);
             prof.node_temperature.push_back((*var.temperature)[n]);
-            if ((int)var.init_elem_size_n->size() == var.nnode)   // empty without USEMMG
-                prof.node_init_elem_size.push_back((*var.init_elem_size_n)[n]);
+            prof.node_init_elem_size.push_back((*var.init_elem_size_n)[n]);
 #ifdef THREED
             prof.node_strike.push_back(side_wall_strike((*var.coord)[n], si));
 #else
@@ -5307,10 +4000,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 #ifndef THREED
             prof.elem_reldepth.push_back(top_z - cz);
 #endif
-            const int_vec &em = (*var.elemmarkers)[e];
-            int mt = 0, best = -1;
-            for (int m = 0; m < (int)em.size(); ++m)
-                if (em[m] > best) { best = em[m]; mt = m; }
+            const int mt = dominant_material((*var.elemmarkers)[e]);
             prof.elem_mattype.push_back(mt);
             prof.elem_radiogenic_source.push_back((*var.radiogenic_source)[e]);
             col.emplace_back(top_z - cz, mt);
@@ -5350,7 +4040,7 @@ struct SideProfileAt {
 // clamped to the grid.
 int side_profile_cell(double x, double x0, double dx, int n)
 {
-    return static_cast<int>(std::min(std::max((x - x0) / dx, 0.), n - 1.));
+    return static_cast<int>(std::clamp((x - x0) / dx, 0., n - 1.));
 }
 
 // Twice the signed area of wall facet f in the (along-strike, depth) plane.
@@ -5386,8 +4076,8 @@ double side_profile_facet_closest(const SideProfile &p, int f, double qs, double
     for (int i = 0; i < NODES_PER_FACET; ++i) {
         const int j = (i + 1) % NODES_PER_FACET, o = (i + 2) % NODES_PER_FACET;
         const double es = s[j] - s[i], er = r[j] - r[i];
-        const double t = std::min(std::max(((qs - s[i]) * es + (qr - r[i]) * er) /
-                                           (es * es + er * er), 0.), 1.);
+        const double t = std::clamp(((qs - s[i]) * es + (qr - r[i]) * er) / (es * es + er * er),
+                                    0., 1.);
         const double ds = s[i] + t * es - qs, dr = r[i] + t * er - qr;
         const double d2 = ds * ds + dr * dr;
         if (best < 0. || d2 < best) {
@@ -5416,8 +4106,8 @@ bool side_profile_facet_depths_at(const SideProfile &p, int f, double s,
         const double r0 = (sa == sb) ? ra : ra + (s - sa) / (sb - sa) * (rb - ra);
         const double r1 = (sa == sb) ? rb : r0;
         if (!hit) { rmin = r0; rmax = r0; hit = true; }
-        rmin = std::min(rmin, std::min(r0, r1));
-        rmax = std::max(rmax, std::max(r0, r1));
+        rmin = std::min({rmin, r0, r1});
+        rmax = std::max({rmax, r0, r1});
     }
     return hit;
 }
@@ -5434,8 +4124,8 @@ void side_profile_locate(const SideProfile &p, double s, double rel, SideProfile
     // beyond them, at least ring * hmin from the clamped query; the clamp is the projection onto
     // the box, which holds every facet, so that facet's squared distance to the query is at least
     // off2 + (ring * hmin)^2. A query on a facet finds every facet containing it in its own cell.
-    const double cs = std::min(std::max(s, p.grid_s0), p.grid_s1);
-    const double cr = std::min(std::max(rel, p.grid_r0), p.grid_r1);
+    const double cs = std::clamp(s, p.grid_s0, p.grid_s1);
+    const double cr = std::clamp(rel, p.grid_r0, p.grid_r1);
     const double off2 = (s - cs) * (s - cs) + (rel - cr) * (rel - cr);
     const int ci = side_profile_cell(cs, p.grid_s0, p.grid_ds, p.grid_ns);
     const int cj = side_profile_cell(cr, p.grid_r0, p.grid_dr, p.grid_nr);
@@ -5462,7 +4152,7 @@ void side_profile_locate(const SideProfile &p, double s, double rel, SideProfile
         if (ring >= std::max(p.grid_ns, p.grid_nr)) break;   // every cell searched
     }
     // Every facet is in a cell and a recorded face has one (side_profile_index_elems), so only a
-    // NaN query finds none: under -ffast-math (opt=3) the std::isnan test above is folded away.
+    // NaN query finds none: under -ffinite-math-only the std::isnan test above is folded away.
     if (best < 0)
         die(EXIT_RUNTIME_NAN, "side_profile_locate: no wall facet found for the query point");
     for (int m = 0; m < NODES_PER_FACET; ++m)
@@ -5470,9 +4160,10 @@ void side_profile_locate(const SideProfile &p, double s, double rel, SideProfile
     at.elem = p.facet_elem[best];
 }
 #else
-void side_profile_locate(const SideProfile &p, double s, double rel, SideProfileAt &at)
+// s is unused: a 2D wall is a line.
+void side_profile_locate(const SideProfile &p, [[maybe_unused]] double s, double rel,
+                         SideProfileAt &at)
 {
-    (void)s;   // a 2D wall is a line
     if (p.empty())
         die(EXIT_INTERNAL_ASSERT, "side_profile_locate: profile without a recorded column");
     if (std::isnan(rel)) die(EXIT_RUNTIME_NAN, "side_profile_locate: NaN query depth");
@@ -5492,7 +4183,7 @@ void side_profile_locate(const SideProfile &p, double s, double rel, SideProfile
     }
     at.w[0] = 1. - at.w[1];
     // element: consecutive wall nodes are joined by a wall edge, so they share exactly its element
-    const double r = std::min(std::max(rel, d.front()), d.back());
+    const double r = std::clamp(rel, d.front(), d.back());
     std::size_t i = std::upper_bound(d.begin(), d.end(), r) - d.begin();   // >= 1: r >= d.front()
     if (i == d.size()) --i;                 // r == d.back()
     int nshared = 0;
@@ -5671,10 +4362,12 @@ int nearest_patch_node(const Variables &var, int n, int nd, Use use)
 // at their position, the wall-normal coord0 from SideProfile::wall_shift and, in 3D, the
 // along-strike coord0 from a neighbour. The band's elements get zero strain and the profile
 // radiogenic source; stress and RSF keep their remap. Then, inflow or not, the coord0 that the
-// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated.
+// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated horizontally.
 // MUST run before the plstrain_remesh snapshot, so the zeroed plstrain seeds the freeze baseline.
+// averages: the averaged fields on the new mesh, or null; a band element's plastic rate is 0 too.
 void restore_side_fields(const Param &param, Variables &var,
-                         const SideInflowState &sis, const std::vector<char> &node_outside)
+                         const SideInflowState &sis, const std::vector<char> &node_outside,
+                         AveragedFields *averages)
 {
     if (param.mesh.remeshing_option != 13) return;
 
@@ -5722,10 +4415,8 @@ void restore_side_fields(const Param &param, Variables &var,
             (*var.temperature)[n] = side_profile_value(at, prof.node_temperature);
             (*var.coord0)[n][axis] = entry;
             (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
-            if (!prof.node_init_elem_size.empty()) {   // empty without USEMMG
-                (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
-                (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n];   // pristine: unrefined
-            }
+            (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
+            (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n];   // pristine: unrefined
             if (!node_done[n]) ++count_n;
             node_done[n] |= 1 << axis;   // bit = the horizontal component this band set
         }
@@ -5733,17 +4424,15 @@ void restore_side_fields(const Param &param, Variables &var,
         // Re-pin init_elem_size_n on the whole wall: a wall node inside the old mesh (the wall did
         // not move inward there, e.g. a depth-varying velocity zero at its depth) still holds the
         // remapped value. A band node gets the same value again.
-        if (!prof.node_init_elem_size.empty()) {   // empty without USEMMG
-            for (int n = 0; n < var.nnode; ++n) {
-                if (!((*var.bcflag)[n] & SIDEWALL_FLAG[t])) continue;
-                const double rel = ref_z - (*var.coord)[n][NDIMS-1];
-                side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
-                const double old_init = (*var.init_elem_size_n)[n];
-                (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
-                // the same refined fraction of the re-pinned base: 1 for the band set above
-                (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n]
-                                                * ((*var.refined_elem_size_n)[n] / old_init);
-            }
+        for (int n = 0; n < var.nnode; ++n) {
+            if (!((*var.bcflag)[n] & SIDEWALL_FLAG[t])) continue;
+            const double rel = ref_z - (*var.coord)[n][NDIMS-1];
+            side_profile_locate(prof, side_wall_strike((*var.coord)[n], t), rel, at);
+            const double old_init = (*var.init_elem_size_n)[n];
+            (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
+            // the same refined fraction of the re-pinned base: 1 for the band set above
+            (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n]
+                                            * ((*var.refined_elem_size_n)[n] / old_init);
         }
 
         for (int e = 0; e < var.nelem; ++e) {
@@ -5763,9 +4452,11 @@ void restore_side_fields(const Param &param, Variables &var,
             cz /= NODES_PER_ELEM;
             const bool in_band = lower ? (cw <= old_in + tol) : (cw >= old_in - tol);
             if (!in_band) continue;
-            // pristine incoming material: no accumulated strain
-            (*var.plstrain)[e] = 0.;
+            // Overlap transfer already assigns zero strain to the incoming part of the cell.
+            if (!param.mesh.conservative_plstrain_remap)
+                (*var.plstrain)[e] = 0.;
             (*var.delta_plstrain)[e] = 0.;
+            if (averages) averages->plastic_strain_rate[e] = 0.;
             for (int d = 0; d < NSTR; ++d)
                 (*var.strain)[e][d] = 0.;
             // radiogenic source of the recorded wall element at this position
@@ -5796,10 +4487,9 @@ void restore_side_fields(const Param &param, Variables &var,
     // just outside the old one, so the fallback copied coord0 from the nearest old node, up to an
     // element away. Re-seat the horizontal components from the displacement of the nearest
     // connected node whose coord0 is no such copy: a top node for a top node, a node above the
-    // floor for a bottom one (remesh() does the same for the pure-bottom nodes). A top node takes
-    // the source's vertical reference itself: along the top it varies only with the initial
-    // topography, the vertical displacement also with surface processes. remesh() resets a bottom
-    // node's vertical reference. The error left is |grad u| x one spacing. Only coord0 needs this:
+    // floor for a bottom one (remesh() does the same for the pure-bottom nodes). The top's vertical
+    // reference comes from the surface trace; remesh() resets the bottom's vertical reference.
+    // The error left is |grad u| x one spacing. Only coord0 needs this:
     // a smooth field is off only by its change over that distance, and update_temperature
     // re-imposes the top temperature. The other outside nodes (mid-wall, interior) keep the copy,
     // with a warning.
@@ -5829,11 +4519,8 @@ void restore_side_fields(const Param &param, Variables &var,
         if (m < 0) continue;   // keeps the copy; the log below counts it
         for (int d = 0; d < NDIMS-1; ++d)
             (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        if (top) {
-            (*var.coord0)[n][NDIMS-1] = (*var.coord0)[m][NDIMS-1];
-            ++count_top;
-        } else
-            ++count_bot;
+        if (top) ++count_top;
+        else ++count_bot;
     }
 
     if (param.mesh.meshing_verbosity >= 0) {
@@ -6000,6 +4687,197 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
 }
 #endif  // !THREED
 
+constexpr double density_reference_temperature = 273.;  // K
+
+using SimplexValues = std::array<double, NODES_PER_ELEM>;
+
+// Fraction of a simplex on the positive side of a plane, given the vertices'
+// signed distances. Split at the crossing on an edge joining opposite signs.
+// Child volumes scale with their edge lengths, and each child has one fewer
+// strictly signed vertex. Shape moments, when requested, are divided by the
+// volume of the full simplex and expressed in its original nodal basis.
+// An optional second plane clips each remaining child in its own basis.
+double simplex_positive_fraction(SimplexValues values, SimplexValues *moments = nullptr,
+                                 const SimplexValues *second = nullptr)
+{
+    const auto [lower, upper] = std::minmax_element(values.begin(), values.end());
+    if (*upper <= 0.) {
+        if (moments) moments->fill(0.);
+        return 0.;
+    }
+    if (*lower >= 0.) {
+        if (second) return simplex_positive_fraction(*second, moments);
+        if (moments) moments->fill(1. / NODES_PER_ELEM);
+        return 1.;
+    }
+    const double positive = *upper;
+    const double negative = -*lower;
+    const double span = positive + negative;
+    const double positive_fraction = positive / span;
+    const double negative_fraction = negative / span;
+    const int p = upper - values.begin();
+    const int n = lower - values.begin();
+    SimplexValues child_second;
+    double second_at_edge = 0.;
+    if (second) {
+        child_second = *second;
+        second_at_edge = negative_fraction * (*second)[p] + positive_fraction * (*second)[n];
+        child_second[n] = second_at_edge;
+    }
+    SimplexValues positive_moments, negative_moments;
+    *lower = 0.;
+    const double keep_positive = simplex_positive_fraction(values, moments ? &positive_moments : nullptr,
+                                                           second ? &child_second : nullptr);
+    *lower = -negative;
+    *upper = 0.;
+    if (second) {
+        child_second[n] = (*second)[n];
+        child_second[p] = second_at_edge;
+    }
+    const double keep_negative = simplex_positive_fraction(values, moments ? &negative_moments : nullptr,
+                                                           second ? &child_second : nullptr);
+    if (moments) {
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            (*moments)[i] = positive_fraction * positive_moments[i] + negative_fraction * negative_moments[i];
+        // The edge intersection takes the replaced vertex's place in each
+        // child. Distribute its integral to the two original edge endpoints.
+        const double crossing = positive_fraction * positive_moments[n] +
+                                negative_fraction * negative_moments[p];
+        (*moments)[p] = positive_fraction * positive_moments[p] + negative_fraction * crossing;
+        (*moments)[n] = negative_fraction * negative_moments[n] + positive_fraction * crossing;
+    }
+    return positive_fraction * keep_positive + negative_fraction * keep_negative;
+}
+
+struct InletPlane {
+    int axis = -1;
+    double position = 0.;
+    double sign = -1.;
+};
+
+struct PrescribedInlet {
+    InletPlane plane;
+    int material = -1;
+    double temperature = 0.;
+    std::optional<double> density;
+    std::optional<double> radiogenic_power;
+};
+
+// Density of one material at a temperature, as MatProps::rho evaluates it:
+// mat.rho0 applies at 273 K and mat.alpha is the volumetric thermal expansivity.
+double material_density(const Param &param, int material, double temperature)
+{
+    return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - density_reference_temperature));
+}
+
+// Convert specific heating to power per bulk volume in the heat equation.
+double radiogenic_mass_density(const MatProps &mat, int e)
+{
+    const double rock_density = mat.rho(e);
+    if (!(rock_density > 0.) || !std::isfinite(rock_density))
+        die(EXIT_RUNTIME_NAN, "Radiogenic remapping requires finite positive rock density.");
+    return mat.use_saturated_heat_capacity ? (1. - mat.phi(e)) * rock_density : rock_density;
+}
+
+PrescribedInlet prescribed_inlet(const Param &param, InletPlane plane, int material, double temperature,
+                                 bool uniform_temperature, std::optional<double> specific_heating)
+{
+    PrescribedInlet inlet{plane, material, temperature, {}, {}};
+    // A uniform inlet temperature, or a material without thermal expansion, fixes the inflow density.
+    if (uniform_temperature || param.mat.alpha[material] == 0.)
+        inlet.density = material_density(param, material, temperature);
+    if (param.mesh.conservative_radiogenic_remap && specific_heating && inlet.density) {
+        const double density = *inlet.density;
+        inlet.radiogenic_power = *specific_heating * density;
+        if (!(density > 0.) || !std::isfinite(density) || !std::isfinite(*inlet.radiogenic_power))
+            die(EXIT_RUNTIME_NAN, "Radiogenic inflow requires finite heating and positive material density.");
+    }
+    return inlet;
+}
+
+template<class T>
+bool uniform_side_values(const std::vector<T> &values, T value)
+{
+    return std::all_of(values.begin(), values.end(), [=](T v) { return v == value; });
+}
+
+// The region beyond a single flat receiving wall with prescribed material.
+PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
+                                      const array_t &old_coord, const SideInflowState &inflow)
+{
+    if (std::count(inflow.in, inflow.in + NSIDEWALL, true) != 1) return {};
+    const int wall = std::find(inflow.in, inflow.in + NSIDEWALL, true) - inflow.in;
+    const auto &profile = var.side_profile[wall];
+    if (profile.empty()) return {};
+    const int material = profile.elem_mattype.front();
+    if (material < 0 || material >= param.mat.nmat)
+        die(EXIT_CONFIG_VALUE, "Conservative inflow requires a valid wall material.");
+    if (!uniform_side_values(profile.elem_mattype, material)) return {};
+
+    const int axis = SIDEWALL_AXIS[wall];
+    const bool lower = wall % 2 == 0;
+    double plane = inflow.pos_in[wall];
+    for (std::size_t n = 0; n < old_coord.size(); ++n)
+        plane = lower ? std::min(plane, old_coord[n][axis]) : std::max(plane, old_coord[n][axis]);
+    if (std::abs(plane - inflow.pos_in[wall]) > 1e-10 * param.mesh.resolution)
+        return {};
+    const double temperature = profile.node_temperature.front();
+    const double heating = profile.elem_radiogenic_source.front();
+    const auto source = uniform_side_values(profile.elem_radiogenic_source, heating) ?
+        std::optional<double>{heating} : std::nullopt;
+    return prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
+                            uniform_side_values(profile.node_temperature, temperature), source);
+}
+
+PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var, const array_t &old_coord)
+{
+    const int material = param.mesh.remesh_bottom_material;
+    if (material < 0 || (param.mesh.remeshing_option != 1 && param.mesh.remeshing_option != 13)) return {};
+    const auto &nodes = *var.bnodes[iboundz0];
+    if (nodes.empty()) return {};
+
+    const int axis = NDIMS - 1;
+    double plane = old_coord[nodes.front()][axis];
+    for (std::size_t n = 0; n < old_coord.size(); ++n)
+        plane = std::min(plane, old_coord[n][axis]);
+    const double tolerance = 1e-10 * param.mesh.resolution;
+    if (plane <= -param.mesh.zlength ||
+        std::any_of(nodes.begin(), nodes.end(), [&](int n) { return old_coord[n][axis] - plane > tolerance; }))
+        return {};
+    return prescribed_inlet(param, {axis, plane, -1.}, material, var.bottom_temperature, true,
+                            param.mat.radiogenic_heat_prod[material]);
+}
+
+SimplexValues beyond_inlet_plane(const Variables &var, ConstConnAccessor conn, const InletPlane &plane)
+{
+    SimplexValues values;
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        values[i] = plane.sign * ((*var.coord)[conn[i]][plane.axis] - plane.position);
+    return values;
+}
+
+// Each region is wholly outside the old mesh. Clip the bottom inlet to
+// the inside of a prescribed side plane to assign the corner only once.
+std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccessor conn,
+                                          const InletPlane *side, const InletPlane *bottom,
+                                          SimplexValues *side_moments = nullptr,
+                                          SimplexValues *bottom_moments = nullptr)
+{
+    double side_fraction = 0., bottom_fraction = 0.;
+    SimplexValues inside_side;
+    if (side) {
+        const auto beyond = beyond_inlet_plane(var, conn, *side);
+        side_fraction = simplex_positive_fraction(beyond, side_moments);
+        if (bottom)
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                inside_side[i] = -beyond[i];
+    }
+    if (bottom)
+        bottom_fraction = simplex_positive_fraction(beyond_inlet_plane(var, conn, *bottom), bottom_moments,
+                                                    side ? &inside_side : nullptr);
+    return {side_fraction, bottom_fraction};
+}
+
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
 struct OldMesh {
     array_t coord;
@@ -6020,34 +4898,57 @@ struct OldMesh {
 } // anonymous namespace
 
 
+// center_stress_to_ref for the averaged stress: the reference pressure it added to the stress.
+static void center_averaged_stress(const Variables &var, const RemeshScratch &rs)
+{
+    tensor_t &stress = rs.averages->stress;
+    const double_vec &p_ref = *rs.spr_p_ref_old;
+    #pragma omp parallel for default(none) shared(var, stress, p_ref)
+    for (int e = 0; e < var.nelem; ++e)
+        for (int d = 0; d < NDIMS; ++d) stress[e][d] += p_ref[e];
+}
+
+
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+    ScopedTimer timer(var.func_time.remesh_time);
+#ifdef USEMPI
+    // The time of the whole op, the gather to rank zero and the repartitioning
+    // included, replaces what the remesh on rank zero's mesh inside it adds.
+    if (var.mpi && var.mpi->dispatch(MpiOp::Remesh, var, bad_quality)) {
+        timer.exclusive();
+        return;
+    }
 #endif
-    int64_t time_tmp = get_nanoseconds();
+
+    PROFILE_RANGE(__FUNCTION__);
+    // Where the sources sit in the material, to place them again on the new mesh.
+    const SourcePositions sources = source_positions(var);
+
+    ContentRemap fluid_remap(param,var);
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
+    SideInflowState side_inflow;
     // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
     // wall neither receives (side_inflow_state) nor has an inflow vbc; LATE-DETECT a wall with no
     // profile once it receives, whatever its vbc (a time-varying vbc, or a vbc or remeshing_option
     // changed at restart).
     if (param.mesh.remeshing_option == 13) {
         const double t_now = var.time / YEAR2SEC;
-        SideInflowState pre = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
+        side_inflow = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
         uint late = 0;
         for (int t = 0; t < NSIDEWALL; ++t) {
             // Use prescribed inflow even if the accepted velocity is stationary.
             const bool inflow_bc = side_wall_vbc_is_inflow(param.bc, t, t_now);
             SideProfile &prof = var.side_profile[t];
-            if (!pre.in[t] && !inflow_bc && !prof.empty()) {
+            if (!side_inflow.in[t] && !inflow_bc && !prof.empty()) {
                 prof.clear_column();
                 std::cout << "  Erased the side profile at " << SIDEWALL_NAME[t]
                           << " (no longer receiving material).\n";
             }
-            if (pre.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
+            if (side_inflow.in[t] && prof.empty()) late |= SIDEWALL_FLAG[t];
         }
         if (late)
             detect_side_profile(param, var, late);
@@ -6066,7 +4967,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,old_surface_area)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
         old_surface_area[i] = compute_area_facet(coord);
@@ -6076,7 +4977,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,old_surface_area)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; i++) {
         double inv_volume = 1.0 / old_surface_area[i];
         (*var.surfinfo.edvacc_surf)[i] *= inv_volume;
@@ -6086,7 +4987,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (*var.volume_old)[e] - 1.0;
 
@@ -6102,6 +5003,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // never touches them.
     // what this remesh's steps pass each other (remesh-scratch.hpp); freed on return
     RemeshScratch rs;
+    rs.conservative_plstrain_remap = param.mesh.conservative_plstrain_remap;
 
     const bool spr_stress = (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
@@ -6111,6 +5013,15 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         rs.spr_blend_weight = std::make_unique<double_vec>(var.nelem);
     }
     rs.spr_p_ref_old = std::make_unique<double_vec>(var.nelem);
+    // Output's held averages of this step, which only the frame after the remesh writes: carried
+    // to the new mesh, or else dropped, as they are of the old mesh. Here, not in the caller, so
+    // that rank zero's remesh inside the MPI op does the same.
+    AveragedFields *averages = param.sim.has_output_during_remeshing
+                               ? var.output->held_averages(var.steps) : nullptr;
+    if (!averages) var.output->drop_held_averages();
+    rs.averages = averages;
+    if (averages && spr_stress)
+        rs.avg_stress_n = std::make_unique<tensor_t>(var.nnode);
 
     {
         SurfaceTopo topo_old;
@@ -6118,23 +5029,37 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (spr_stress)
             compute_spr_blend_weight(param, var, rs);   // before centering: visc() reads the trace
         center_stress_to_ref(param, var, topo_old, rs);
-        if (spr_stress)
-            spr_elem_to_node(param, var, rs.stress_n.get(), rs.stressyy_n.get());
+        if (averages)
+            center_averaged_stress(var, rs);
+        if (spr_stress) {
+            spr_elem_to_node(param, var, *var.stress,
+                             param.mat.is_plane_strain ? var.stressyy : nullptr,
+                             rs.stress_n.get(), rs.stressyy_n.get());
+            if (averages)
+                spr_elem_to_node(param, var, averages->stress, nullptr, rs.avg_stress_n.get(),
+                                 nullptr);
+        }
     }
 
-    // The old mesh's SideInflowState (option 13), read after the meshing by
-    // relocate_wall_division_nodes, correct_inflow_band_marker_mattype and restore_side_fields.
-    SideInflowState side_inflow;
+    PrescribedInlet side_inlet, bottom_inlet;
+    double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
 
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
     // recreated (remap_markers, reallocate_variables). reallocate_variables rebuilds it once they
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
-    delete var.mat;
-    var.mat = nullptr;
-
     {
+        const bool saturated_heat = var.mat->use_saturated_heat_capacity;
+        double_vec old_radiogenic_power;
+        if (param.mesh.conservative_radiogenic_remap) {
+            old_radiogenic_power.resize(var.nelem);
+            for (int e = 0; e < var.nelem; ++e)
+                old_radiogenic_power[e] = radiogenic_mass_density(*var.mat, e) * (*var.radiogenic_source)[e];
+        }
+        delete var.mat;
+        var.mat = nullptr;
+
         OldMesh old(var);
 
         const int old_nnode = old.coord.size();
@@ -6142,44 +5067,36 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         const int old_nseg  = old.segment.size();
         const char *remesh_engine = "?";
 
-        // filled by the meshing routine (record_affected_old_nodes)
+        // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        // while var.bcflag still describes the old mesh
-        if (param.mesh.remeshing_option == 13)
-            side_inflow = side_inflow_state(param, var.time / YEAR2SEC, old_nnode, old.coord,
-                                            *var.bcflag);
+        if (!old_radiogenic_power.empty()) {
+            side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
+            bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
+            if (saturated_heat)
+                for (auto *inlet : {&side_inlet, &bottom_inlet})
+                    if (inlet->radiogenic_power)
+                        *inlet->radiogenic_power *= 1. - param.ic.porosity[inlet->material];
+        }
 
 #ifdef THREED
         if (param.mesh.meshing_elem_shape == 0) {
-#if defined USEMMG
             remesh_engine = "MMG";
             optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
                     old.segment, old.segflag, rs.affected_old_node);
-#else
-            remesh_engine = "TetGen";
-            new_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                    old.segment, old.segflag, rs.affected_old_node);
-#endif
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
                     old.segment, old.segflag);
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }
 #else  // if 2d
         if (param.mesh.meshing_elem_shape == 0) {
-#if defined USEMMG
             remesh_engine = "MMG";
             optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
                 old.segment, old.segflag, rs.affected_old_node);
-#else
-            remesh_engine = "Triangle";
-            new_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                old.segment, old.segflag, rs.affected_old_node);
-#endif
         } else if (param.mesh.meshing_elem_shape == 1) {
             remesh_engine = "uniform regular";
             new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -6189,8 +5106,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
                 old.segment, old.segflag);
         } else {
-            std::cerr << "Error: unknown meshing_elem_shape: " << param.mesh.meshing_elem_shape << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                      param.mesh.meshing_elem_shape);
         }        
 #endif
 
@@ -6244,16 +5161,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
 
             // interpolating fields defined on elements
-            nearest_neighbor_interpolation(param, var, bary, old.coord, old.connectivity, rs);
+            nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
 
             Barycentric_transformation bary_surface(old.coord, old.connectivity_surface, old_surface_area, true);
 
             // interpolating fields defined on surface elements
-            nearest_neighbor_interpolation(param, var, bary_surface, old.coord, old.connectivity_surface,
+            nearest_neighbor_interpolation(var, bary_surface, old.coord, old.connectivity_surface,
                                            rs, true);
 
             // interpolating fields defined on nodes
-            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, rs);
+            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.connectivity_surface, rs);
         }
 
         create_support(var);
@@ -6267,6 +5184,52 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
         // reset stray marker mattypes in the inflow band before they advect inland
         correct_inflow_band_marker_mattype(param, var, side_inflow.in);
+
+        #pragma acc wait
+        restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
+        var.volume->resize(var.nelem);
+        compute_volume(*var.coord, *var.connectivity, *var.volume);
+        if (!old_radiogenic_power.empty()) {
+            projected_radiogenic_power.resize(var.nelem);
+            radiogenic_uncovered_fraction.resize(var.nelem);
+        }
+        ContentRemap::CellTransfer transfer_cells;
+        if (rs.old_plstrain || !old_radiogenic_power.empty()) {
+            const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
+            const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
+                &side_inlet.plane : nullptr;
+            transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
+                                 double covered, double uncovered) {
+                if (rs.old_plstrain)
+                    (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
+                if (!old_radiogenic_power.empty()) {
+                    const double volume = covered + uncovered;
+                    projected_radiogenic_power[e] = project_cell_average(overlaps, old_radiogenic_power,
+                                                                         covered, uncovered, 0);
+                    double unassigned = uncovered;
+                    if ((uncovered > 0. && side_plane) || bottom_plane) {
+                        const auto conn = (*var.connectivity)[e];
+                        const auto [side, bottom] = inlet_fractions(var, conn, side_plane, bottom_plane);
+                        if (side > 0. && side_inlet.radiogenic_power) {
+                            const double supplied = std::min(uncovered, volume * side);
+                            projected_radiogenic_power[e] += supplied / volume * *side_inlet.radiogenic_power;
+                            unassigned -= supplied;
+                        }
+                        if (bottom > 0.) {
+                            const double supplied = (*var.volume)[e] * bottom;
+                            projected_radiogenic_power[e] += supplied / volume * *bottom_inlet.radiogenic_power;
+                            if (unassigned - supplied < -1e-9 * volume)
+                                die(EXIT_MESH_QUALITY, "Bottom inflow exceeds the uncovered volume.");
+                            unassigned = std::max(0., unassigned - supplied);
+                        }
+                    }
+                    radiogenic_uncovered_fraction[e] = unassigned / volume;
+                }
+            };
+        }
+        fluid_remap.transfer(param, var, old.coord, old.connectivity,
+                             false, transfer_cells);
+        rs.old_plstrain.reset();
   
         // old is destroyed before exiting this block
     }
@@ -6299,29 +5262,28 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     {
         SurfaceTopo topo_new;
         topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
-        if (spr_stress)
-            spr_node_to_elem(param, var, topo_new, rs, var.stress, var.stressyy);
-        restore_stress_from_ref(param, var, topo_new, rs, var.stress, var.stressyy);
+        double_vec *stressyy = param.mat.is_plane_strain ? var.stressyy : nullptr;
+        restore_stress_from_ref(param, var, topo_new, rs, var.stress, stressyy);
+        if (averages)
+            restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
 
-    // before the plstrain_remesh snapshot below (see restore_side_fields)
-    restore_side_fields(param, var, side_inflow, rs.node_outside);
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
 
     // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
-    delete var.plstrain_remesh;
-    var.plstrain_remesh = new double_vec(*var.plstrain);
+    renew(var.plstrain_remesh, *var.plstrain);
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    validate_hydraulic_boundaries(param, var);
+    place_sources(param, var, &sources);
 
     double_vec surface_area(var.surfinfo.etop);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,surface_area)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
         surface_area[i] = compute_area_facet(coord);
@@ -6331,7 +5293,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,surface_area)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; i++) {
         (*var.surfinfo.edvacc_surf)[i] *= surface_area[i];
     }
@@ -6340,73 +5302,70 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
 
-    // Refresh dt on the NEW mesh unconditionally. dt is otherwise only recomputed every
-    // slow_updates_interval (10) steps in the main loop, so a remesh that refines the mesh
-    // (smaller minl -> smaller stable dt) would run up to 10 steps on the stale, too-large
-    // dt -- enough for an explicit CFL runaway to invert elements (then the step-10
-    // compute_dt hits negative volumes and dies with "dt <= 0"). compute_mass below
-    // consumes var.dt, so the refresh must come first.
+    #pragma acc wait
+
+    {
+        PROFILE_RANGE_DETAIL("reset boundary condition");
+
+        if (param.mesh.remeshing_option==1 ||
+            param.mesh.remeshing_option==13) {
+            /* Reset coord0 of the bottom nodes */
+            const bool reset_bottom_temperature = param.bc.tbc[iboundz0] == 0 &&
+                param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+            int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            for (int i=0; i<nbot; ++i) {
+                int n = (*var.bnodes[iboundz0])[i];
+                (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+                if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
+            }
+        }
+
+        // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
+        // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
+        // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
+        // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
+        // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
+        if (param.mesh.remeshing_option==13) {
+            int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
+            auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var, nbot13, above_floor)
+#endif
+            for (int i=0; i<nbot13; ++i) {
+                const int n = (*var.bnodes[iboundz0])[i];
+                const uint f = (*var.bcflag)[n];
+                if (is_x0(f) || is_x1(f)
+#ifdef THREED
+                    || is_y0(f) || is_y1(f)
+#endif
+                   ) continue;                       // on a side wall: see above
+                const int m = nearest_patch_node(var, n, NDIMS-1, above_floor);
+                if (m < 0) continue;
+                for (int d=0; d<NDIMS-1; ++d)
+                    (*var.coord0)[n][d] =
+                        (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
+            }
+        }
+    }
+    #pragma acc wait
+
+    validate_temperature_bcs(param, var, var.temperature);
+
+    // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
+    // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
+    fluid_remap.restore(param, var, *var.ntmp);
 
-    #pragma acc wait
-
-#ifdef NPROF_DETAIL
-    nvtxRangePush("reset bounrdary condition");
-#endif
-
-    if (param.mesh.remeshing_option==1 ||
-        param.mesh.remeshing_option==2 ||
-        param.mesh.remeshing_option==11 ||
-        param.mesh.remeshing_option==13) {
-        /* Reset coord0 of the bottom nodes */
-        int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, nbot)
-#endif
-        #pragma acc parallel loop gang vector async
-        for (int i=0; i<nbot; ++i) {
-            int n = (*var.bnodes[iboundz0])[i];
-            (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-            // Reest temperature of the bottom nodes to mantle temperature
-            (*var.temperature)[n] = var.bottom_temperature;
-        }
-    }
-
-    // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
-    // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
-    // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
-    // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
-    // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
-    if (param.mesh.remeshing_option==13) {
-        int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
-        auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var, nbot13, above_floor)
-#endif
-        for (int i=0; i<nbot13; ++i) {
-            const int n = (*var.bnodes[iboundz0])[i];
-            const uint f = (*var.bcflag)[n];
-            if (is_x0(f) || is_x1(f)
-#ifdef THREED
-                || is_y0(f) || is_y1(f)
-#endif
-               ) continue;                       // on a side wall: see above
-            const int m = nearest_patch_node(var, n, NDIMS-1, above_floor);
-            if (m < 0) continue;
-            for (int d=0; d<NDIMS-1; ++d)
-                (*var.coord0)[n][d] =
-                    (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        }
-    }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are
         // outputing right after remeshing
@@ -6415,6 +5374,20 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
 
     #pragma acc wait
+
+    if (!projected_radiogenic_power.empty()) {
+        // Recover H using the projected porosity and the restored temperatures.
+        for (int e = 0; e < var.nelem; ++e) {
+            const double density = radiogenic_mass_density(*var.mat, e);
+            if (density == 0.) {
+                if (projected_radiogenic_power[e] != 0.)
+                    die(EXIT_RUNTIME_NAN, "Radiogenic remapping assigns power to a cell without solid mass.");
+                continue;
+            }
+            double &source = (*var.radiogenic_source)[e];
+            source = projected_radiogenic_power[e] / density + radiogenic_uncovered_fraction[e] * source;
+        }
+    }
 
 #ifdef ACC
     if (param.mesh.meshing_verbosity >= 0) {
@@ -6435,8 +5408,4 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     build_serpentinization_grid(param, var);
 
     var.nremesh += 1;
-    var.func_time.remesh_time += get_nanoseconds() - time_tmp;
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }

@@ -7,7 +7,7 @@
 ## Build notes
 ## - Run simply `make` to build the optimized production executable.
 ## - For a debugging build, run for example: `make opt=0 openmp=0`.
-## - A flag rebuilds only what it reaches (hdf5: a few units; LDFLAGS: relink
+## - A flag rebuilds only what it reaches (useexo: one unit; LDFLAGS: relink
 ##   only). `make feature-map` prints the reach; `make config` summarises it.
 ## Common configuration variables (set on the make command line or edit below):
 ##  - ndims = 3 : build 3D code; set to 2 for the 2D code.
@@ -21,10 +21,11 @@
 ##  - nprof = 1 : enable NVHPC nprof profiling build (uses nvc++ when set),
 ##       1 = main dynearthsol loop profiling, 2 = detailed profiling.
 ##  - gprof = 1 : enable GNU gprof instrumentation (-pg).
-##  - usemmg = 1 : enable MMG mesh optimization support (requires MMG headers/libs).
-##  - hdf5 = 1 : enable HDF5-based vtkhdf output support (requires hdf5).
+##  - usempi = 1 : MPI timestep kernels; openacc=1 builds dynearthsol[23]d.mpi.gpu.
+##       Requires METIS 5, which partitions the mesh (METIS_INCLUDE_DIR, METIS_LIB_DIR).
 ##  - useexo = 1 : enable ExodusII import support (3D only; requires seacas/exodus libs).
 ##  - snapshot_diff = 1 : embed uncommitted code changes in the executable.
+## MMG (the mmg submodule) is always built, which needs cmake. HDF5 is required.
 ## HDF5 and, on macOS, the OpenMP runtime are found automatically -- see
 ## the "Optional paths" block below for the HDF5 and NVHPC overrides; every
 ## other dependency's path is declared beside the code that uses it.
@@ -35,15 +36,15 @@ openacc = 0
 openmp = 1
 nprof = 0
 gprof = 0
-usemmg = 0
+usempi = 0
 useexo = 0
 usegospl = 0
-hdf5 = 0
+usegwb = 0
 snapshot_diff = 0
 nofma = 0   # disable FMA instructions when using nvc++, may help if using mixed precision
 ## Every knob above but ndims and opt; the build.snapshot records those not at 0, in this
 ## order. The check below accepts only listed knobs, so a new one cannot be missed here.
-KNOB_VARS = openmp openacc hdf5 usemmg useexo usegospl nprof gprof nofma snapshot_diff
+KNOB_VARS = openmp openacc usempi useexo usegospl usegwb nprof gprof nofma snapshot_diff
 
 ifeq ($(ndims), 2)
 	useexo = 0    # for now, can import only 3d exo mesh
@@ -51,13 +52,13 @@ endif
 
 ## Reject a variable this Makefile does not know: make accepts any NAME=VALUE
 ## silently, so `ndim=2` builds 3D and reports success. Command-line names only.
-KNOWN_VARS = ndims opt $(KNOB_VARS) GPU_CC CXX BOOST_ROOT_DIR \
-             HDF5_INCLUDE_DIR HDF5_LIB_DIR NVHPC_DIR \
+KNOWN_VARS = ndims opt $(KNOB_VARS) GPU_CC CXX MPI_CXX METIS_INCLUDE_DIR METIS_LIB_DIR \
+             BOOST_ROOT_DIR HDF5_INCLUDE_DIR HDF5_LIB_DIR NVHPC_DIR \
              OPENMP_ROOT_DIR OPENMP_INCLUDE_DIR OPENMP_LIB_DIR \
              BREW_PREFIX MACPORTS_PREFIX CONDA_PREFIX \
              PYTHON_VERSION PYTHON_INCLUDE_DIR PYTHON_LIB_DIR \
              EXO_INCLUDE EXO_LIB_DIR MMG_INCLUDE MMG_LIB_DIR \
-             GOSPL_EXT_DIR CONDA_ENV_PATH
+             GOSPL_EXT_DIR CONDA_ENV_PATH GWB_DIR GWB_LIB_DIR
 CMDLINE_VARS = $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v))),$(v)))
 UNKNOWN_VARS = $(filter-out $(KNOWN_VARS),$(CMDLINE_VARS))
 ifneq ($(UNKNOWN_VARS),)
@@ -76,8 +77,8 @@ OSNAME := $(shell uname -s)
 ##
 ## Every other dependency's path is declared beside the code that consumes it, so
 ## it is read together with the flags it feeds: OPENMP_* in the clang++ branch, and
-## EXO_*, MMG_* and the GoSPL and PYTHON_* group inside their useexo=1, usemmg=1
-## and usegospl=1 blocks.
+## MMG_* in the MMG block, and EXO_* and the GoSPL and PYTHON_* group inside their
+## useexo=1 and usegospl=1 blocks.
 ##
 ## Everything here uses `?=`, so an EXPORTED value is honoured -- that is how a
 ## module file or a conda activate hook can name a prefix once instead of every
@@ -92,8 +93,8 @@ OSNAME := $(shell uname -s)
 ## use rather than leaving it in a shell profile.
 ########################################################################
 
-## HDF5, for hdf5=1. Set either or both; whichever is left blank is still
-## detected. Layouts the search knows about, if you would rather name them:
+## HDF5. Set both, or neither to have them detected; with one set, detection fills
+## neither. Layouts the search knows about, if you would rather name them:
 ##   Debian/Ubuntu  /usr/include/hdf5/serial  /usr/lib/<arch>-linux-gnu/hdf5/serial
 ##   Fedora/RHEL    /usr/include              /usr/lib64
 ##   Homebrew       $(brew --prefix hdf5)/include  $(brew --prefix hdf5)/lib
@@ -117,6 +118,15 @@ ifeq ($(OSNAME), Darwin)
 	endif
 	MACPORTS_PREFIX ?= /opt/local
 endif
+
+## $(call needs_rpath,<dir>) -- <dir>, or empty when the loader searches it anyway.
+## The linker and the loader search an rpath before a compiler wrapper's own
+## directories, so /usr/lib64 as one gives an MPI's libraries the system copies of
+## what they depend on. LOADER_LIB_DIRS is glibc's "system search path", read without
+## LD_LIBRARY_PATH (it hides system directories); empty (musl, macOS): all get an rpath.
+LOADER_LIB_DIRS := $(subst :, ,$(shell LD_LIBRARY_PATH= LD_DEBUG=libs LD_PRELOAD=libdes-none.so /bin/sh -c : 2>&1 \
+	| sed -n 's/.*search path=\(.*\)(system search path).*/\1/p' | head -1))
+needs_rpath = $(if $(filter-out $(LOADER_LIB_DIRS),$(abspath $(1))),$(1))
 
 ## $(call firstdir,<file>,<candidate dirs>) -- first directory in the list that
 ## really holds <file>, else empty. Globs allowed in both arguments
@@ -154,89 +164,29 @@ else
 		endif
 	endif
 endif
-
-ifeq ($(hdf5), 1)
-## Every stage below fills only what is still blank, so a path set by hand is
-## never overwritten, and setting just one of the two still leaves the other
-## detected instead of empty (a blank -L would eat the -lhdf5 that follows it).
-HDF5_DETECT :=
-ifeq ($(strip $(HDF5_INCLUDE_DIR)),)
-	HDF5_DETECT := yes
+ifeq ($(usempi), 1)
+ifneq ($(filter-out 0,$(nprof)),)
+$(error usempi=1 currently supports builds without nprof)
 endif
-ifeq ($(strip $(HDF5_LIB_DIR)),)
-	HDF5_DETECT := yes
+ifeq ($(usegospl), 1)
+$(error usempi=1 does not support GoSPL coupling yet; build usegospl=1 without usempi)
 endif
-ifeq ($(HDF5_DETECT), yes)
-	ifeq ($(OSNAME), Darwin)
-		## Use the architecture-matched Homebrew prefix (see BREW_PREFIX above)
-		## and that prefix's own pkg-config, not whichever one PATH offers.
-		HDF5_BREW = $(BREW_PREFIX)
-		PKGCONFIG := $(BREW_PREFIX)/bin/pkg-config
-	else
-		HDF5_BREW =
-		PKGCONFIG := pkg-config
-	endif
-
-	## Ask pkg-config for directories rather than parsing --cflags/--libs:
-	## h5cc -show and --libs mix in inline .a paths and -lsz/-lz/-ldl, which
-	## are painful to filter and differ per build. Debian and Ubuntu name the
-	## serial module hdf5-serial; everyone else ships plain hdf5.
-	HDF5_PC := $(shell for m in hdf5 hdf5-serial; do \
-		$(PKGCONFIG) --exists $$m 2>/dev/null && { echo $$m; break; }; done)
-	ifneq ($(HDF5_PC),)
-		ifeq ($(strip $(HDF5_INCLUDE_DIR)),)
-			HDF5_INCLUDE_DIR := $(shell $(PKGCONFIG) --variable=includedir $(HDF5_PC))
-		endif
-		ifeq ($(strip $(HDF5_LIB_DIR)),)
-			HDF5_LIB_DIR := $(shell $(PKGCONFIG) --variable=libdir $(HDF5_PC))
-		endif
-	endif
-
-	## Without a .pc file, probe the layouts real installs use -- Fedora and
-	## RHEL need this branch unconditionally, as their hdf5-devel ships no
-	## pkg-config file at all. Debian splits its serial build across two trees
-	## (/usr/include/hdf5/serial and .../hdf5/serial under the multiarch libdir),
-	## so the header and the library are searched separately, not under one
-	## prefix. /usr/local comes before the system directories so a hand-built
-	## HDF5 installed there wins over the distro package.
-	HDF5_INC_DIRS = $(call under,$(HDF5_BREW),/opt/hdf5/include) \
-		/usr/include/hdf5/serial \
-		/usr/local/include /usr/include
-	HDF5_LIB_DIRS = $(call under,$(HDF5_BREW),/opt/hdf5/lib) \
-		/usr/lib/*-linux-gnu/hdf5/serial \
-		/usr/local/lib /usr/local/lib64 \
-		/usr/lib/*-linux-gnu \
-		/usr/lib64 /usr/lib
-	ifeq ($(strip $(HDF5_INCLUDE_DIR)),)
-		HDF5_INCLUDE_DIR := $(call firstdir,hdf5.h,$(HDF5_INC_DIRS))
-	endif
-	ifeq ($(strip $(HDF5_LIB_DIR)),)
-		HDF5_LIB_DIR := $(call firstdir,libhdf5.*,$(HDF5_LIB_DIRS))
-	endif
-
-	## Checked separately: finding one without the other is still unbuildable,
-	## and failing here beats a confusing link error hundreds of lines later.
-	## Indented with SPACES, not a tab: a tab-indented $(error) this early
-	## reads as a recipe line and make reports "commands commence before first
-	## target" instead of the message below.
-	ifeq ($(strip $(HDF5_INCLUDE_DIR)),)
-        $(error hdf5=1 but no HDF5 headers found. Install HDF5 (macOS: brew install hdf5; \
-Debian/Ubuntu: apt install libhdf5-dev; Fedora/RHEL: dnf install hdf5-devel), \
-or set the paths by hand: \
-make hdf5=1 HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib)
-	endif
-	ifeq ($(strip $(HDF5_LIB_DIR)),)
-        $(error hdf5=1: found HDF5 headers in $(HDF5_INCLUDE_DIR) but no libhdf5. \
-Set HDF5_LIB_DIR to the directory holding libhdf5, \
-e.g. make hdf5=1 HDF5_LIB_DIR=/prefix/lib)
-	endif
+MPI_CXX ?= mpicxx
+CXX = $(MPI_CXX)
+## Open MPI and MPICH spell the wrapper introspection differently.
+CXX_BACKEND := $(shell $(CXX) --showme:command 2>/dev/null || $(CXX) -show 2>/dev/null)
+suffix = .mpi
+ifeq ($(openacc), 1)
+suffix = .mpi.gpu
+## OpenACC flags are set only for nvc++; another backend would build a CPU
+## executable under the GPU name. check-deps refuses it, and `make config` says so.
+ifeq (, $(findstring nvc++, $(CXX_BACKEND)))
+MPI_ACC_BACKEND_MISSING = yes
 endif
 endif
-
-########################################################################
-## Select compiler and linker flags
-## (Usually you won't need to modify anything below)
-########################################################################
+else
+CXX_BACKEND = ${CXX}
+endif
 
 ifeq ($(useexo), 1)
 	# path to exodus header files
@@ -247,29 +197,13 @@ ifeq ($(useexo), 1)
 
 	EXO_CXXFLAGS = -I$(EXO_INCLUDE) -DUSEEXODUS
 	EXO_LDFLAGS = -L$(EXO_LIB_DIR) -lexodus
+	## Recorded absolute here, in libexodus's macOS install name and in HDF5's rpath: a
+	## relative path is read against the directory DES runs in, not the executable's.
 	ifneq ($(OSNAME), Darwin)  # Apple's ld doesn't support -rpath
-		EXO_LDFLAGS += -Wl,-rpath=$(EXO_LIB_DIR)
+	ifneq ($(call needs_rpath,$(EXO_LIB_DIR)),)
+		EXO_LDFLAGS += -Wl,-rpath=$(abspath $(EXO_LIB_DIR))
 	endif
-endif
-
-ifeq ($(usemmg), 1)
-	# path to MMG3D header files
-	MMG_INCLUDE = ./mmg/build/include
-
-	# path of MMG3D library files, if not in standard system location
-	MMG_LIB_DIR = ./mmg/build/lib
-
-	MMG_CXXFLAGS = -I$(MMG_INCLUDE) -DUSEMMG
-	ifeq ($(ndims), 3)	
-		MMG_LDFLAGS = -L$(MMG_LIB_DIR) -lmmg3d
-	else
-		MMG_LDFLAGS = -L$(MMG_LIB_DIR) -lmmg2d
 	endif
-	ifneq ($(OSNAME), Darwin)  # Apple's ld doesn't support -rpath
-		MMG_LDFLAGS += -Wl,-rpath=$(MMG_LIB_DIR)
-	endif
-
-	MMG_LIB = $(MMG_LIB_DIR)/libmmg$(ndims)d.a
 endif
 
 ifeq ($(usegospl), 1)
@@ -279,16 +213,18 @@ ifeq ($(usegospl), 1)
 	GOSPL_INCLUDE = $(GOSPL_EXT_DIR)/include
 	GOSPL_LIB_DIR = $(GOSPL_EXT_DIR)/lib
 	GOSPL_PYTHONPATH = $(GOSPL_EXT_DIR)/cpp_interface
-	
+
 	# Export PYTHONPATH for GoSPL extensions
-    	export PYTHONPATH := $(GOSPL_PYTHONPATH):$(PYTHONPATH)
-  
+	export PYTHONPATH := $(GOSPL_PYTHONPATH):$(PYTHONPATH)
+
 	GOSPL_CXXFLAGS = -I$(GOSPL_INCLUDE) -DHAS_GOSPL_CPP_INTERFACE -Igospl_driver
 	GOSPL_LDFLAGS = -L$(GOSPL_LIB_DIR) -lgospl_extensions
 	ifneq ($(OSNAME), Darwin)  # Apple's ld doesn't support -rpath
+	ifneq ($(call needs_rpath,$(GOSPL_LIB_DIR)),)
 		GOSPL_LDFLAGS += -Wl,-rpath=$(GOSPL_LIB_DIR)
 	endif
-	
+	endif
+
 	# Python include/lib dirs — override on the command line for non-conda builds:
 	#   make usegospl=1 PYTHON_VERSION=3.12 PYTHON_INCLUDE_DIR=/usr/include/python3.12 PYTHON_LIB_DIR=/usr/lib/x86_64-linux-gnu
 	CONDA_ENV_PATH ?= $(HOME)/miniforge3/envs/gospl
@@ -299,32 +235,141 @@ ifeq ($(usegospl), 1)
 	GOSPL_CXXFLAGS += -I$(PYTHON_INCLUDE_DIR)
 	ifneq ($(OSNAME), Darwin)
 		GOSPL_LDFLAGS += -lpython$(PYTHON_VERSION) -L$(PYTHON_LIB_DIR)
+	ifneq ($(call needs_rpath,$(PYTHON_LIB_DIR)),)
 		GOSPL_LDFLAGS += -Wl,-rpath=$(PYTHON_LIB_DIR)
+	endif
 	else
 		# Full path, as for libomp: -L on a conda env would also pick its libc++.
 		# The rpath, for @rpath/libpython, is added after the link.
 		GOSPL_LDFLAGS += $(PYTHON_LIB_DIR)/libpython$(PYTHON_VERSION).dylib
 		GOSPL_RPATH = $(abspath $(PYTHON_LIB_DIR))
 	endif
+
+	## <prefix>/include of the prefix that holds the embedded Python's headers.
+	PYTHON_PREFIX_INCLUDE = $(abspath $(PYTHON_INCLUDE_DIR)/..)
+endif
+
+## Each HDF5 stage below runs only while both dirs are blank, and sets both (see
+## HDF5_INCLUDE_DIR above).
+##
+## 1. A library's own HDF5, as on Linux DES must link the file it loads: seacas's prefix
+## (see EXO_LIBHDF5), and on Linux the embedded Python's prefix, whose h5py loads that
+## libhdf5 unless it is a pip wheel (see hdf5_same_file). A system Python's prefix holds
+## no hdf5.h on Debian, so detection goes on. macOS keeps the detected HDF5 with GoSPL:
+## the env's include dir is OpenMP's -idirafter there, which an -I of the same dir
+## cannot move ahead of /usr/local/include.
+ifeq ($(strip $(HDF5_INCLUDE_DIR))$(strip $(HDF5_LIB_DIR)),)
+	ifeq ($(useexo), 1)
+		HDF5_INCLUDE_DIR := $(call firstdir,hdf5.h,$(EXO_INCLUDE))
+		HDF5_LIB_DIR := $(if $(HDF5_INCLUDE_DIR),$(EXO_LIB_DIR))
+	endif
+endif
+ifeq ($(strip $(HDF5_INCLUDE_DIR))$(strip $(HDF5_LIB_DIR)),)
+	ifeq ($(usegospl), 1)
+		ifneq ($(OSNAME), Darwin)
+			HDF5_INCLUDE_DIR := $(call firstdir,hdf5.h,$(PYTHON_PREFIX_INCLUDE))
+			HDF5_LIB_DIR := $(if $(HDF5_INCLUDE_DIR),$(PYTHON_LIB_DIR))
+		endif
+	endif
+endif
+
+## 2. pkg-config, for its directories only: --libs adds -lsz/-lz/-ldl that differ per
+## build. On macOS the architecture-matched Homebrew's (see BREW_PREFIX). Debian and
+## Ubuntu name the module hdf5-serial.
+ifeq ($(strip $(HDF5_INCLUDE_DIR))$(strip $(HDF5_LIB_DIR)),)
+	PKGCONFIG := $(if $(filter Darwin,$(OSNAME)),$(BREW_PREFIX)/bin/pkg-config,pkg-config)
+	HDF5_PC := $(shell for m in hdf5 hdf5-serial; do \
+		$(PKGCONFIG) --exists $$m 2>/dev/null && { echo $$m; break; }; done)
+	ifneq ($(HDF5_PC),)
+		HDF5_INCLUDE_DIR := $(shell $(PKGCONFIG) --variable=includedir $(HDF5_PC))
+		HDF5_LIB_DIR := $(shell $(PKGCONFIG) --variable=libdir $(HDF5_PC))
+	endif
+endif
+
+## 3. Install layouts without a .pc file: Fedora/RHEL ship none, and Debian splits its
+## serial build into two trees, so headers and library are searched apart. /usr/local
+## comes before the plain /usr dirs, so a hand-built HDF5 there wins over one in them.
+ifeq ($(strip $(HDF5_INCLUDE_DIR))$(strip $(HDF5_LIB_DIR)),)
+	HDF5_INCLUDE_DIR := $(call firstdir,hdf5.h,$(call under,$(BREW_PREFIX),/opt/hdf5/include) \
+		/usr/include/hdf5/serial /usr/local/include /usr/include)
+	HDF5_LIB_DIR := $(call firstdir,libhdf5.*,$(call under,$(BREW_PREFIX),/opt/hdf5/lib) \
+		/usr/lib/*-linux-gnu/hdf5/serial /usr/local/lib /usr/local/lib64 \
+		/usr/lib/*-linux-gnu /usr/lib64 /usr/lib)
+endif
+
+########################################################################
+## Select compiler and linker flags
+## (Usually you won't need to modify anything below)
+########################################################################
+
+## MMG, built from the mmg submodule by `prepare`.
+# path to MMG3D header files
+MMG_INCLUDE = ./mmg/build/include
+
+# path of MMG3D library files, if not in standard system location
+MMG_LIB_DIR = ./mmg/build/lib
+
+MMG_CXXFLAGS = -I$(MMG_INCLUDE)
+ifeq ($(ndims), 3)
+	MMG_LDFLAGS = -L$(MMG_LIB_DIR) -lmmg3d
+else
+	MMG_LDFLAGS = -L$(MMG_LIB_DIR) -lmmg2d
+endif
+ifneq ($(OSNAME), Darwin)  # Apple's ld doesn't support -rpath
+ifneq ($(call needs_rpath,$(MMG_LIB_DIR)),)
+	MMG_LDFLAGS += -Wl,-rpath=$(MMG_LIB_DIR)
+endif
+endif
+
+MMG_LIB = $(MMG_LIB_DIR)/libmmg$(ndims)d.a
+
+## MMG's compilers come from CXX's toolchain, so the archive matches the objects'
+## architecture (a gcc on PATH can be another Homebrew's x86_64 one). nvc++ builds it
+## with GNU, whose C++ library it also uses. CMake takes a compiler path, so only the
+## word of CXX that names the compiler: CXX may start with a wrapper (`env clang++`).
+MMG_CXX_WORD = $(firstword $(foreach w,$(CXX),$(if $(findstring clang++,$(w))$(findstring g++,$(w)),$(w))))
+ifneq (, $(findstring clang++, $(MMG_CXX_WORD)))
+	MMG_CC = $(subst clang++,clang,$(MMG_CXX_WORD))
+	MMG_CXX = $(MMG_CXX_WORD)
+else ifneq (, $(findstring g++, $(MMG_CXX_WORD)))
+	MMG_CC = $(subst g++,gcc,$(MMG_CXX_WORD))
+	MMG_CXX = $(MMG_CXX_WORD)
+else
+	MMG_CC = gcc
+	MMG_CXX = g++
 endif
 
 
-## Warnings belong in every build, not only the debug one. gcc's uninitialized and
-## array-bounds analyses run inside the optimizer, so -O0 -- the only level that used to
-## ask for warnings -- is where they see the least: -O2 -Wall finds real defects that
-## -O0 -Wall cannot. The two suppressions cover what this codebase does deliberately,
-## namely file-static helpers in headers that not every translation unit calls.
-## Two flags are added per compiler below instead of here: -Wno-unknown-pragmas, because
-## the clang debug build wants to hear about acc pragmas while every other build would
-## drown in them, and -Wno-unused-private-field, which only clang has.
-WARNFLAGS = -Wall -Wno-unused-variable -Wno-unused-function
+ifeq ($(usegwb), 1)
+	# Geodynamic World Builder (github.com/GeodynamicWorldBuilder/WorldBuilder) for
+	# ic.temperature_option, ic.mattype_option and ic.weakzone_option 936. Build it as a
+	# shared library and install it (README.md, "Optional packages"):
+	#   cmake .. -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=$(GWB_DIR) && make install
+	# Its install puts the headers in include/ and the library in bin/.
+	GWB_DIR ?= $(HOME)/opt/WorldBuilder
+	GWB_LIB_DIR ?= $(GWB_DIR)/bin
+	GWB_CXXFLAGS = -I$(GWB_DIR)/include -DUSEGWB
+	GWB_LDFLAGS = -L$(GWB_LIB_DIR) -lWorldBuilder
+	ifneq ($(OSNAME), Darwin)  # Apple's ld doesn't support -rpath
+	ifneq ($(call needs_rpath,$(GWB_LIB_DIR)),)
+		GWB_LDFLAGS += -Wl,-rpath=$(GWB_LIB_DIR)
+	endif
+	endif
+	GWB_RPATH = $(GWB_LIB_DIR)   # Darwin: added by install_name_tool after the link
+endif
 
-ifneq (, $(findstring clang++, $(CXX)))
+
+## GCC's uninitialized and array-bounds analyses use optimizer information.
+## -Werror=vla rejects variable-length arrays, a C++ compiler extension.
+## The suppressions cover file-static helpers used by only some translation units.
+WARNFLAGS = -Wall -Werror=vla -Wno-unused-variable -Wno-unused-function
+
+ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 	CXX_SUPPORTED = yes
 	## -Wno-unused-private-field is the member-field half of the WARNFLAGS suppressions
 	## and has no g++ spelling. It fires on members a sibling configuration uses -- the
-	## THREED-only axis, the ACC-only knn state, the hdf5-only compression level -- which
-	## is the same deliberate pattern, not a finding.
+	## THREED-only axis, the ACC-only knn state -- which is the same deliberate pattern,
+	## not a finding.
 	CXXFLAGS = -g -std=c++17 -DGPP1X $(WARNFLAGS) -Wno-unused-private-field
 	## Everything but opt=0 and opt=-1; those two are the builds that report acc pragmas.
 	ifeq (,$(filter 0 -1,$(opt)))
@@ -343,7 +388,8 @@ ifneq (, $(findstring clang++, $(CXX)))
 	else ifeq ($(opt), 2)
 		CXXFLAGS += -O2
 	else ifeq ($(opt), 3)
-		CXXFLAGS += -march=native -O3 -ffast-math -funroll-loops
+		## -ffast-math assumes no NaN or infinity; -fno-finite-math-only keeps the NaN checks.
+		CXXFLAGS += -march=native -O3 -ffast-math -fno-finite-math-only -funroll-loops
 	else # debugging
 		CXXFLAGS += -O0
 		ifeq ($(opt), -1)
@@ -430,7 +476,7 @@ ifneq (, $(findstring clang++, $(CXX)))
 	endif
 	endif
 
-else ifneq (, $(findstring g++, $(CXX))) # if using any version of g++
+else ifneq (, $(findstring g++, $(CXX_BACKEND))) # if using any version of g++
 	CXX_SUPPORTED = yes
 	CXXFLAGS = -g -std=c++17 $(WARNFLAGS) -Wno-unknown-pragmas
 	LDFLAGS = -lm
@@ -441,7 +487,8 @@ else ifneq (, $(findstring g++, $(CXX))) # if using any version of g++
 	else ifeq ($(opt), 2)
 		CXXFLAGS += -O2
 	else ifeq ($(opt), 3) # experimental, use at your own risk :)
-		CXXFLAGS += -march=native -O3 -ffast-math -funroll-loops
+		## -ffast-math assumes no NaN or infinity; -fno-finite-math-only keeps the NaN checks.
+		CXXFLAGS += -march=native -O3 -ffast-math -fno-finite-math-only -funroll-loops
 	else # debugging flags
 		CXXFLAGS += -O0 -fbounds-check -ftrapv
 		ifeq ($(opt), -1)
@@ -466,15 +513,11 @@ else ifneq (, $(findstring g++, $(CXX))) # if using any version of g++
 		CXXFLAGS += -DGPP1X
 	endif
 
-else ifneq (, $(findstring nvc++, $(CXX)))
+else ifneq (, $(findstring nvc++, $(CXX_BACKEND)))
 	CXX_SUPPORTED = yes
-	## No WARNFLAGS here: nvc++ rejects -Wno-unknown-pragmas outright ("Unknown switch"),
-	## and bare -Wall added nothing but a macro redefinition inside Boost's pgi.hpp, which is no longer included.
-	## It does report unreferenced file statics by default, which is the class g++'s
-	## WARNFLAGS suppresses on purpose -- headers here carry helpers not every translation
-	## unit calls, and each dimension compiles the other's. --diag_suppress is nvc++'s
-	## spelling of that -Wno-unused-{variable,function}. Its set_but_not_used stays on, so
-	## that a value written and never read is still reported, as it is under g++.
+	## No WARNFLAGS: nvc++ rejects -Wno-unknown-pragmas ("Unknown switch").
+	## NVHPC reports unused file statics by default. Suppress those diagnostics
+	## for header helpers and keep the warnings for values set but never read.
 	CXXFLAGS = -g -std=c++17 -Minfo=mp,accel --diag_suppress=declared_but_not_referenced
 	LDFLAGS =
 	TETGENFLAGS = 
@@ -497,8 +540,9 @@ else ifneq (, $(findstring nvc++, $(CXX)))
 			GPU_CC := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null \
 			            | head -1 | tr -d '.')
 		endif
-		## $(warning) and $(error) indented with SPACES, not a tab -- see the note
-		## at the hdf5 $(error) above.
+		## $(warning) indented with SPACES, not a tab: a tab-indented one this early
+		## reads as a recipe line and make reports "commands commence before first
+		## target" instead of the message.
 		ifeq ($(GPU_CC),)
 			## 80 = A100, what the CI matrix targets. Nothing is known about
 			## the local host here, so this is a guess that at least links.
@@ -512,6 +556,9 @@ else ifneq (, $(findstring nvc++, $(CXX)))
 		## into our objects, mem:managed allocates it, and std::getline in
 		## libstdc++.so frees it with glibc (see Registry::scan_lines in options.hpp).
 		CXXFLAGS += -acc=gpu -cuda -DACC
+		ifeq ($(usempi), 1)
+			CXXFLAGS += -Kieee
+		endif
 		LDFLAGS += -acc=gpu -gpu=cc$(GPU_CC),mem:managed -cuda
 		# CXXFLAGS += -acc=gpu -Mcuda -DACC
 		# LDFLAGS += -acc=gpu -gpu=managed -Mcuda
@@ -540,21 +587,23 @@ else ifneq (, $(findstring nvc++, $(CXX)))
 		LDFLAGS += -g
 	endif
 else
-## Unsupported compiler: leave CXX_SUPPORTED unset. `make config` says so, and
-## check-deps refuses the build -- which used to be done with a second `all:`
-## target here, whose recipe was silently overridden by the real `all:` further
-## down (make warned "overriding commands for target 'all'" and used the other).
+## check-deps rejects an unsupported compiler when CXX_SUPPORTED is unset.
 endif
 
-ifeq ($(hdf5), 1)
-	## Named, like MMG_CXXFLAGS, so the stamp split can subtract it. Folded into
-	## CXXFLAGS it would perturb the global stamp and rebuild everything.
-	HDF5_CXXFLAGS = -DHDF5 -I$(HDF5_INCLUDE_DIR)
-	CXXFLAGS += $(HDF5_CXXFLAGS)
-	LDFLAGS += -L$(HDF5_LIB_DIR) -lhdf5
-	ifneq ($(OSNAME), Darwin)
-		LDFLAGS += -Wl,-rpath,$(HDF5_LIB_DIR)
-	endif
+## The library file the link takes: the shared library when the directory has one,
+## else the static libhdf5.a. Linked by its path, not -L/-l: on macOS -L on a conda env
+## would also answer the implicit -lc++.
+HDF5_SHLIB_EXT := $(if $(filter Darwin,$(OSNAME)),dylib,so)
+HDF5_LIB := $(firstword $(call firstfile,libhdf5.$(HDF5_SHLIB_EXT),$(HDF5_LIB_DIR)) \
+	$(call firstfile,libhdf5.a,$(HDF5_LIB_DIR)))
+
+CXXFLAGS += -I$(HDF5_INCLUDE_DIR)
+## Its directory is an rpath: a conda or hand-built libhdf5 lies off the loader's path, and a
+## conda one names itself @rpath/... on macOS. Apple ld takes this spelling, not -rpath=.
+LDFLAGS += $(HDF5_LIB)
+HDF5_RPATH := $(call needs_rpath,$(abspath $(HDF5_LIB_DIR)))
+ifneq ($(HDF5_RPATH),)
+LDFLAGS += -Wl,-rpath,$(HDF5_RPATH)
 endif
 
 ## Is git in the path?
@@ -574,23 +623,29 @@ SRCS =	\
 	earthquake_state.cxx \
 	fields.cxx \
 	geometry.cxx \
+	hydraulics.cxx \
+	point_sources.cxx \
 	ic.cxx \
 	ic-read-temp.cxx \
 	input.cxx \
 	matprops.cxx \
 	mesh.cxx \
 	mmg_utils.cxx \
+	mpi_simulation.cxx \
+	mpi_partition.cxx \
 	monitor.cxx \
 	nn-interpolation.cxx \
 	output.cxx \
 	phasechanges.cxx \
+	prescribed_slip.cxx \
 	pseudo_transient.cxx \
 	remeshing.cxx \
 	rheology.cxx \
 	runtime_info.cxx \
 	utils.cxx \
 	markerset.cxx \
-	knn.cxx
+	knn.cxx \
+	gwb.cxx
 
 ifeq ($(usegospl), 1)
 	SRCS += gospl_driver/gospl-driver.cxx
@@ -607,6 +662,8 @@ INCS =	\
 	earthquake_state.hpp \
 	fields.hpp \
 	geometry.hpp \
+	gwb.hpp \
+	hydraulics.hpp \
 	ic.hpp \
 	ic-read-temp.hpp \
 	input.hpp \
@@ -615,17 +672,28 @@ INCS =	\
 	matprops.hpp \
 	mesh.hpp \
 	mmg_utils.hpp \
+	mpi_simulation.hpp \
+	mpi_partition.hpp \
+	mpi_local_fields.hpp \
+	mpi_transport.hpp \
+	mpi_halo_kernels.hpp \
+	mpi_acc.hpp \
+	exit_codes.hpp \
 	monitor.hpp \
 	nn-interpolation.hpp \
 	output.hpp \
 	parameters.hpp \
 	phasechanges.hpp \
+	point_sources.hpp \
+	prescribed_slip.hpp \
+	profile_range.hpp \
 	pseudo_transient.hpp \
 	remesh-scratch.hpp \
 	remeshing.hpp \
 	rheology.hpp \
 	runtime_info.hpp \
 	sortindex.hpp \
+	unsaturated.hpp \
 	utils.hpp
 
 ifeq ($(usegospl), 1)
@@ -668,9 +736,21 @@ ifeq ($(useexo), 1)
 	LDFLAGS += $(EXO_LDFLAGS)
 endif
 
-ifeq ($(usemmg), 1)
-	CXXFLAGS += $(MMG_CXXFLAGS)
-	LDFLAGS += $(MMG_LDFLAGS)
+CXXFLAGS += $(MMG_CXXFLAGS)
+LDFLAGS += $(MMG_LDFLAGS)
+
+ifeq ($(usempi), 1)
+	CXXFLAGS += -DUSEMPI -DOMPI_SKIP_MPICXX=1 -DMPICH_SKIP_MPICXX=1
+	# MPI runs always partition with METIS. Blank overrides use the
+	# compiler/linker's normal search paths.
+	METIS_INCLUDE_DIR ?=
+	METIS_LIB_DIR ?=
+	METIS_CXXFLAGS = $(if $(strip $(METIS_INCLUDE_DIR)),-I$(METIS_INCLUDE_DIR))
+	CXXFLAGS += $(METIS_CXXFLAGS)
+	LDFLAGS += $(if $(strip $(METIS_LIB_DIR)),-L$(METIS_LIB_DIR)) -lmetis
+ifneq ($(call needs_rpath,$(METIS_LIB_DIR)),)
+	LDFLAGS += -Wl,-rpath,$(METIS_LIB_DIR)
+endif
 endif
 
 ifeq ($(usegospl), 1)
@@ -678,8 +758,23 @@ ifeq ($(usegospl), 1)
 	LDFLAGS += $(GOSPL_LDFLAGS)
 endif
 
+ifeq ($(usegwb), 1)
+	CXXFLAGS += $(GWB_CXXFLAGS)
+	LDFLAGS += $(GWB_LDFLAGS)
+endif
+
 C3X3_DIR = 3x3-C
 C3X3_LIBNAME = 3x3$(suffix)
+ifeq ($(usempi), 1)
+ifneq ($(openacc), 1)
+	# MPI changes the DES executable, not this CPU-only eigensolver library.
+	C3X3_LIBNAME = 3x3
+endif
+ifeq ($(openacc), 1)
+	# Device routines must come from the GPU eigensolver archive.
+	C3X3_LIBNAME = 3x3.gpu
+endif
+endif
 ## GPU_CC goes to the sub-make as itself: it folds the capability into the one -gpu= it
 ## assembles, and its flag stamp covers CFLAGS, so a changed capability deletes the
 ## objects it invalidates.
@@ -695,8 +790,7 @@ CXXFLAGS += -I$(ANN_DIR)/include
 CLI11_DIR = third_party/CLI11
 CXXFLAGS += -I$(CLI11_DIR)
 
-## Boost is no longer used. A command line that still names its prefix is told,
-## rather than stopped; an exported value is ignored silently.
+## Warn when BOOST_ROOT_DIR is supplied on the make command line.
 ifeq ($(origin BOOST_ROOT_DIR), command line)
 $(warning BOOST_ROOT_DIR is ignored: Boost is no longer a dependency)
 endif
@@ -732,7 +826,7 @@ all: prepare
 ## Rebuild when the FLAGS change, not just when a source file does.
 ##
 ## Objects are named only for ndims and suffix, so every other switch -- openmp,
-## opt, hdf5, usemmg, the compiler under nprof=1 -- reuses whatever was built
+## opt, the compiler under nprof=1 -- reuses whatever was built
 ## last. `make openmp=0` then `make` reports success, relinks nothing, and leaves
 ## a single-threaded executable behind. The stamp holds the last build's flags;
 ## its recipe runs every time (FORCE) but only rewrites the file when they
@@ -749,10 +843,9 @@ LINK_STAMP   = .link-flags.$(ndims)d$(suffix)
 ## the tree. Each needs FEATURE_<macro>_FLAGS naming the chunk to subtract.
 ## Omitted: THREED (ndims already renames outputs), HAS_GOSPL_CPP_INTERFACE
 ## (in parameters.hpp, so it reaches everything).
-FEATURES = HDF5 USEMMG USEEXODUS
-FEATURE_HDF5_FLAGS      = $(HDF5_CXXFLAGS)
-FEATURE_USEMMG_FLAGS    = $(MMG_CXXFLAGS)
+FEATURES = USEEXODUS USEGWB
 FEATURE_USEEXODUS_FLAGS = $(EXO_CXXFLAGS)
+FEATURE_USEGWB_FLAGS    = $(GWB_CXXFLAGS)
 
 FEATURE_FLAGS  = $(foreach f,$(FEATURES),$(FEATURE_$(f)_FLAGS))
 FEATURE_STAMP  = .build-flags-$(1).$(ndims)d$(suffix)
@@ -763,9 +856,9 @@ GLOBAL_CXXFLAGS = $(filter-out $(FEATURE_FLAGS),$(CXXFLAGS))
 
 ## Stamps DELETE what they invalidate; mtime is not trustworthy here. make 3.81
 ## compares to the whole second and treats equal as up to date, and a 4-object
-## feature rebuild finishes in the same second the stamp was written -- two
-## back-to-back builds then linked an object still carrying -DHDF5 with no
-## -lhdf5. A deleted object has no mtime to be wrong about.
+## feature rebuild can finish in the same second the stamp was written, so an
+## object still carrying a feature's -D flag would link without its library.
+## A deleted object has no mtime to be wrong about.
 ##
 ## The delete must run in an earlier PROCESS: make 3.81 stats a target before its
 ## prerequisites' recipes and reuses that mtime, so deleting from the stamp
@@ -838,9 +931,9 @@ FORCE:
 ## $(error), so `make clean` and `make config` still work on a machine that
 ## cannot build yet.
 ##
-## Fatal on macOS only: there this detection is the sole source of -I/-L and
-## there is no Apple omp.h, so a miss is certain. Elsewhere the
-## toolchain has paths no filesystem probe can see (CPATH, LIBRARY_PATH, a
+## The OpenMP check is fatal on macOS only: there this detection is the sole
+## source of -I/-L and there is no Apple omp.h, so a miss is certain. Elsewhere
+## the toolchain has paths no filesystem probe can see (CPATH, LIBRARY_PATH, a
 ## module sysroot), so a failed guess must not block a working build.
 ifeq ($(OSNAME), Darwin)
 DEP_FATAL = exit 1
@@ -848,13 +941,74 @@ else
 DEP_FATAL = echo "         (continuing: your compiler may find it via CPATH or a module)"
 endif
 
+## $(call hdf5_same_file,<who>,<its include dir>,<its lib dir>): stop when <its lib dir>
+## holds a libhdf5.so that is not the file DES links: on Linux the first libhdf5 loaded
+## answers every H5* call in the process. test -ef follows symlinks.
+define hdf5_same_file
+@f="$(3)/libhdf5.so"; test ! -e "$$f" || test "$$f" -ef "$(HDF5_LIB)" || { \
+		echo "HDF5: $(1) loads $$f, and DES would link another file,"; \
+		echo "      $(HDF5_LIB). On Linux the first libhdf5 loaded answers every HDF5"; \
+		echo "      call in the process, so the calls of $(1) would fail. Link its copy,"; \
+		echo "      with this added to the make line: HDF5_INCLUDE_DIR=$(2) HDF5_LIB_DIR=$(3)"; \
+		exit 1; }
+endef
+
+## The libhdf5 that libexodus loads through seacas's NetCDF: on Linux the first libhdf5
+## loaded answers every H5* call in the process, so it must be the file DES links. ldd
+## follows the chain; awk takes the first libhdf5 that is not the _hl library, which can
+## come first (Debian names the file libhdf5_serial). Empty when libexodus.so or its
+## libhdf5 is missing, or its NetCDF is static.
+EXO_LIBHDF5 = ldd "$(EXO_LIB_DIR)/libexodus.so" 2>/dev/null \
+	| awk '$$1 ~ /^libhdf5/ && $$1 !~ /_hl/ && $$3 ~ /^\// {print $$3; exit}'
+
 check-deps:
 	@test -n "$(CXX_SUPPORTED)" || { \
 		echo "Unsupported compiler '$(CXX)': no flags would be set. Use clang++,"; \
 		echo "g++ or nvc++, e.g. make CXX=g++."; exit 1; }
+	@test -z "$(MPI_ACC_BACKEND_MISSING)" || { \
+		echo "usempi=1 openacc=1 needs an MPI wrapper around nvc++, but '$(CXX)'"; \
+		echo "runs '$(CXX_BACKEND)'. Set MPI_CXX to an NVHPC MPI wrapper."; exit 1; }
+	@# Each half checked on its own: one without the other is still unbuildable, and
+	@# failing here beats a confusing compile or link error further down. Fatal on every
+	@# OS: a blank include dir leaves a bare -I in the flags, which takes the next word.
+	@test -f "$(strip $(HDF5_INCLUDE_DIR))/hdf5.h" || { \
+		echo "Missing: the HDF5 headers$(if $(strip $(HDF5_INCLUDE_DIR)), (no hdf5.h in '$(HDF5_INCLUDE_DIR)'))."; \
+		echo "         Install: brew install hdf5 (macOS), apt install libhdf5-dev (Debian/Ubuntu),"; \
+		echo "                  dnf install hdf5-devel (Fedora/RHEL)"; \
+		echo "         Or set both dirs (with one set, detection fills neither):"; \
+		echo "         make HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib"; \
+		exit 1; }
+	@test -n "$(strip $(HDF5_LIB))" || { \
+		echo "Missing: libhdf5 (HDF5 headers found in $(HDF5_INCLUDE_DIR))."; \
+		echo "         $(if $(strip $(HDF5_LIB_DIR)),No libhdf5.$(HDF5_SHLIB_EXT) or libhdf5.a in '$(HDF5_LIB_DIR)'.,HDF5_LIB_DIR is not set.)"; \
+		echo "         Set both dirs (with one set, detection fills neither):"; \
+		echo "         make HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib"; \
+		exit 1; }
+ifneq ($(OSNAME), Darwin)
+ifeq ($(useexo), 1)
+	@f=$$($(EXO_LIBHDF5)); d=$${f%/*}; \
+	if test -z "$$f"; then \
+		echo "HDF5: ldd finds no libhdf5 for $(EXO_LIB_DIR)/libexodus.so; skipped the same-file check."; \
+	elif ! test "$$f" -ef "$(HDF5_LIB)"; then \
+		echo "HDF5: libexodus loads $$f,"; \
+		echo "      and DES would link $(HDF5_LIB)."; \
+		echo "      On Linux the first libhdf5 loaded answers every HDF5 call in the process,"; \
+		echo "      so the calls of libexodus would fail. Build seacas's NetCDF and exodus"; \
+		echo "      on the HDF5 that DES links (see Exodus in README.md)."; \
+		if test -f "$$d/../include/hdf5.h"; then \
+			echo "      Or link its copy, with this added to the make line:"; \
+			echo "      HDF5_INCLUDE_DIR=$$(cd "$$d/../include" && pwd) HDF5_LIB_DIR=$$d"; \
+		fi; \
+		exit 1; \
+	fi
+endif
+ifeq ($(usegospl), 1)
+	$(call hdf5_same_file,GoSPL's h5py,$(PYTHON_PREFIX_INCLUDE),$(PYTHON_LIB_DIR))
+endif
+endif
 ifeq ($(OSNAME), Darwin)
 ifeq ($(openmp), 1)
-ifneq (, $(findstring clang++, $(CXX)))
+ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 	@test -f "$(OPENMP_INCLUDE_DIR)/omp.h" \
 	  && test -f "$(OPENMP_LIB_DIR)/libomp.dylib" || { \
 		echo "Missing: an OpenMP runtime -- Apple clang has the pragmas, ships none."; \
@@ -875,6 +1029,12 @@ config:
 	@echo "platform           $(OSNAME) $(shell uname -m)"
 	@echo "compiler           $(CXX)$(if $(CXX_SUPPORTED),,   ** UNSUPPORTED -- no flags will be set **)"
 	@echo "openmp             $(strip $(openmp))"
+	@echo "usempi             $(strip $(usempi))"
+ifeq ($(usempi), 1)
+	@echo "  wrapper runs     $(CXX_BACKEND)$(if $(MPI_ACC_BACKEND_MISSING),   ** openacc=1 needs nvc++ -- set MPI_CXX **)"
+	@echo "  metis include    $(if $(strip $(METIS_INCLUDE_DIR)),$(METIS_INCLUDE_DIR),compiler default)"
+	@echo "  metis lib dir    $(if $(strip $(METIS_LIB_DIR)),$(METIS_LIB_DIR),linker default)"
+endif
 ifeq ($(OSNAME), Darwin)
 	@echo "brew prefix        $(BREW_PREFIX)"
 ifeq ($(openmp), 1)
@@ -882,14 +1042,17 @@ ifeq ($(openmp), 1)
 	@echo "  libomp from      $(if $(strip $(OPENMP_LIB_DIR)),$(OPENMP_LIB_DIR) [`lipo -archs $(OPENMP_LIB_DIR)/libomp.dylib 2>/dev/null || echo missing`],** NOT FOUND **)"
 endif
 endif
-	@echo "hdf5               $(strip $(hdf5))"
-ifeq ($(hdf5), 1)
-	@echo "  hdf5 include     $(HDF5_INCLUDE_DIR)"
-	@echo "  hdf5 lib dir     $(HDF5_LIB_DIR)"
-endif
-	@echo "usemmg             $(strip $(usemmg))"
+	@echo "loader lib dirs    $(if $(strip $(LOADER_LIB_DIRS)),$(strip $(LOADER_LIB_DIRS)),unknown: every library directory gets an rpath)"
+	@echo "hdf5 include       $(if $(strip $(HDF5_INCLUDE_DIR)),$(HDF5_INCLUDE_DIR),** NOT FOUND **)"
+	@echo "hdf5 library       $(if $(strip $(HDF5_LIB)),$(HDF5_LIB),** NOT FOUND **)"
+	@echo "mmg archive        $(MMG_LIB)"
 	@echo "useexo             $(strip $(useexo))"
 	@echo "usegospl           $(strip $(usegospl))"
+	@echo "usegwb             $(strip $(usegwb))"
+ifeq ($(usegwb), 1)
+	@echo "  gwb include      $(GWB_DIR)/include"
+	@echo "  gwb lib dir      $(GWB_LIB_DIR)"
+endif
 	@echo "openacc            $(strip $(openacc))"
 ifeq ($(openacc), 1)
 	@echo "  gpu target       cc$(GPU_CC)   ($(GPU_CC_NOTE))"
@@ -943,8 +1106,7 @@ prepare: check-deps $(FLAG_STAMPS)
 ifeq ($(openacc), 1)
 	$(call ensure_submodule,$(KNN_BVH_DIR),Makefile,openacc=1)
 endif
-ifeq ($(usemmg), 1)
-	$(call ensure_submodule,mmg,CMakeLists.txt,usemmg=1)
+	$(call ensure_submodule,mmg,CMakeLists.txt,DES)
 
 	@# An mmg/build configured at another path (a mounted or copied tree) holds
 	@# another host's objects: rebuild it. -ef compares directories, not strings,
@@ -959,19 +1121,28 @@ ifeq ($(usemmg), 1)
 	@mkdir -p mmg/build
 	@# MMG is C, so CFLAGS is what reaches its objects -- and cmake caches CMAKE_C_FLAGS
 	@# from the environment on the FIRST configure, so an exported one is baked in.
-	@# USE_VTK=OFF: DES needs no VTK, and the gospl env's VTK breaks MMG's configure.
+	@# MMG's optional SCOTCH, Elas and VTK stay off: cmake would take whichever the
+	@# environment offers (the gospl env's VTK stops the configure), and DES links
+	@# none of them. A cache without a Makefile is another generator's (CMAKE_GENERATOR)
+	@# or a failed configure's, and cmake will not change a cached generator: it goes.
 	@if [ ! -f "mmg/build/Makefile" ]; then \
+		command -v cmake >/dev/null || { \
+			echo "Missing: cmake, which configures the mmg submodule."; \
+			echo "         Install: brew install cmake (macOS), apt install cmake (Debian/Ubuntu)"; \
+			exit 1; }; \
 		echo "   Configuring MMG..."; \
-		cd mmg/build && CFLAGS="" CXXFLAGS="" LDFLAGS="" cmake -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DUSE_VTK=OFF ..; \
+		cd mmg/build && rm -f CMakeCache.txt && CFLAGS="" CXXFLAGS="" LDFLAGS="" \
+		  cmake -G "Unix Makefiles" -DCMAKE_C_COMPILER="$(MMG_CC)" -DCMAKE_CXX_COMPILER="$(MMG_CXX)" \
+		        -DUSE_SCOTCH=OFF -DUSE_ELAS=OFF -DUSE_VTK=OFF ..; \
 	fi
 	@# The revision IN the archive, stamped only when it is built: the archive is reused
-	@# while the checkout drifts, and one built without a stamp claims no revision.
+	@# while the checkout drifts, and one built without a stamp claims no revision. It builds
+	@# only the two archives DES links, together, so that the one stamp names both.
 	@if [ ! -f "$(MMG_LIB)" ]; then \
 		rm -f mmg/build/.mmg-rev; \
-		$(MAKE) -C mmg/build && { git -C mmg describe --always --dirty \
+		$(MAKE) -C mmg/build libmmg2d_a libmmg3d_a && { git -C mmg describe --always --dirty \
 		  > mmg/build/.mmg-rev 2>/dev/null || rm -f mmg/build/.mmg-rev; }; \
 	fi
-endif
 
 build: $(EXE) tetgen/tetgen triangle/triangle take-snapshot
 
@@ -1002,8 +1173,9 @@ ifeq ($(OSNAME), Darwin)  # fix for dynamic library problem on Mac
 		@# Record each dependency's directory as an rpath, skipping any that is
 		@# already there: install_name_tool fails outright on a duplicate, and
 		@# with usegospl=1 OPENMP_RPATH and GOSPL_RPATH are both the env's lib.
-		@# An empty one (openmp=0, or no runtime found) drops out of the loop.
-		@for d in $(OPENMP_RPATH) $(GOSPL_RPATH); do \
+		@# An empty one (openmp=0, or no runtime found) drops out of the loop, as does
+		@# GWB_RPATH without usegwb=1 (GWB's library names itself @rpath/...).
+		@for d in $(OPENMP_RPATH) $(GOSPL_RPATH) $(GWB_RPATH); do \
 			otool -l $@ | grep -qF " path $$d (" || install_name_tool -add_rpath $$d $@; \
 		done
 ifeq ($(usegospl), 1)
@@ -1011,15 +1183,13 @@ ifeq ($(usegospl), 1)
 		install_name_tool -change libgospl_extensions.so $(abspath $(GOSPL_LIB_DIR))/libgospl_extensions.so $@
 endif
 ifeq ($(useexo), 1)  # fix for dynamic library problem on Mac
-		install_name_tool -change libexodus.dylib $(EXO_LIB_DIR)/libexodus.dylib $@
+		install_name_tool -change libexodus.dylib $(abspath $(EXO_LIB_DIR))/libexodus.dylib $@
 endif
-ifeq ($(usemmg), 1)  # fix for dynamic library problem on Mac
 ifeq ($(ndims), 3)
 		install_name_tool -change libmmg3d.dylib $(MMG_LIB_DIR)/libmmg3d.dylib $@
 else
 		install_name_tool -change libmmg2d.dylib $(MMG_LIB_DIR)/libmmg2d.dylib $@
 endif
-endif # end of usemmg
 endif # end of Darwin
 
 take-snapshot:

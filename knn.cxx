@@ -11,20 +11,28 @@
 #include "utils.hpp"
 
 
-void KNN::backend_str(char* buf, size_t n) const
+void KNN::print_search(const char* stage, long nquery, int k_neig,
+        [[maybe_unused]] int batch_queries) const
 {
-    snprintf(buf, n, "%s", backend_name());
+    printf("%sknn: %10s pts for %11s q w/ %2d k", stage,
+            format_with_commas((unsigned long)numPoints).c_str(),
+            format_with_commas((unsigned long)nquery).c_str(), k_neig);
+#if defined(ACC) && !defined(USEMPI)
+    // d_queries + d_results of one batch
+    const size_t bytes = (size_t)batch_queries * (3 * sizeof(float) + (size_t)k_neig * sizeof(neighbor));
+    printf(", %6.1f MB", bytes / 1048576.0);
+#endif
+    fflush(stdout);
 }
 
-KNN::KNN(const Param& param, const array_t& points_vec_, NANOKDTree& nano_kdtree_, bool is_msg_, int capacity) :
+KNN::KNN(const array_t& points_vec_, NANOKDTree& nano_kdtree_, [[maybe_unused]] int capacity) :
     points_vec(points_vec_), numPoints(points_vec_.size()),
-    resolution(param.mesh.resolution), is_msg(is_msg_),
     nano_kdtree(nano_kdtree_)
 {
     h_results = nullptr;
     h_results_capacity = 0;
 
-#ifdef ACC
+#if defined(ACC) && !defined(USEMPI)
     m_bvh_state = nullptr;
 
     std::vector<float3> h_points(numPoints);
@@ -38,6 +46,9 @@ KNN::KNN(const Param& param, const array_t& points_vec_, NANOKDTree& nano_kdtree
     }
 
 #else
+    // Mesh management in GPU MPI uses the same double-precision search as the
+    // CPU solver. Float BVH coordinates can change marker and remap identities.
+    #pragma acc wait
     nano_kdtree.buildIndex();
 #endif
 }
@@ -48,21 +59,20 @@ KNN::~KNN()
         delete[] h_results;
         h_results = nullptr;
     }
-#ifdef ACC
+#if defined(ACC) && !defined(USEMPI)
     knn_bvh_destroy(static_cast<KNNBVHState*>(m_bvh_state));
 #endif
 }
 
-int KNN::max_batch_size(int k_neig) const
+int KNN::max_batch_size([[maybe_unused]] int k_neig) const
 {
-#ifdef ACC
+#if defined(ACC) && !defined(USEMPI)
     int batch_size = knn_bvh_max_batch(static_cast<KNNBVHState*>(m_bvh_state), k_neig);
     if (batch_size <= 0) {
         throw std::runtime_error("Insufficient GPU memory to process even a single query batch.");
     }
     return batch_size;
 #else
-    (void)k_neig;
     return 16 * 1024 * 1024;
 #endif
 }
@@ -70,17 +80,11 @@ int KNN::max_batch_size(int k_neig) const
 neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
         bool is_sync_to_host, const float* d_guess_radii_sq)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
-
-    if (is_msg) printf("      knn: %d pts ", numPoints);
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     const size_t required_size = (size_t)nquery * k_neig;
 
-#ifdef ACC
-    if (is_msg) printf("(lbvh GPU)\n");
-
+#if defined(ACC) && !defined(USEMPI)
     if (is_sync_to_host && required_size > h_results_capacity) {
         if (h_results) delete[] h_results;
         h_results = new neighbor[required_size];
@@ -91,9 +95,6 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
         // CPU-built queries (brc-interpolation). Keep existing H2D-copy path.
         std::vector<float3> h_queries_v(nquery);
         queries.pack_to_xyz_float(h_queries_v, nquery);
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
         return static_cast<neighbor*>(
             knn_bvh_search(
                 static_cast<KNNBVHState*>(m_bvh_state),
@@ -121,9 +122,6 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
     // but explicit wait makes the OpenACC->CUDA handoff unambiguous.
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
     return static_cast<neighbor*>(
         knn_bvh_search_prepared(
             static_cast<KNNBVHState*>(m_bvh_state),
@@ -133,7 +131,7 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
             d_guess_radii_sq));
 
 #else
-    if (is_msg) printf("(nano-kdtree)\n");
+    #pragma acc wait
 
     if (required_size > h_results_capacity) {
         if (h_results) delete[] h_results;
@@ -176,9 +174,6 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
         }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
     return h_results;
 
 #endif

@@ -117,7 +117,7 @@ def check_initial_state(
         run_dir / f"{modelname}.save.000000.vtkhdf", "strain"
     )
     stressyy = read_array(
-        run_dir / f"{modelname}.chkpt.000000.vtkhdf", "stressyy"
+        run_dir / f"{modelname}.save.000000.vtkhdf", "stressyy"
     )
     if len(stress) != len(strain) or len(stress) != len(stressyy):
         raise AssertionError("initial stress/strain/stressyy counts differ")

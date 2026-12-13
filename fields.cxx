@@ -1,12 +1,31 @@
 #include <cstdio>
+#include <memory>
 #include <iostream>
+#include <limits>
 
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "matprops.hpp"
 #include "fields.hpp"
+#include "mpi_simulation.hpp"
+#include "hydraulics.hpp"
 #include "utils.hpp"
+#include "point_sources.hpp"
+
+// Nodal point-source fields, sized to the current mesh.
+static void allocate_source_fields(const Param &param, Variables &var)
+{
+    const int n = var.nnode;
+    delete var.fluid_point_source;
+    var.fluid_point_source = param.fluid_point_sources.enabled ? new double_vec(n,0) : nullptr;
+    delete var.heat_source;
+    var.heat_source = param.heat_point_sources.enabled ? new double_vec(n,0) : nullptr;
+    delete var.injected_volume_rate;
+    delete var.injected_heat_rate;
+    var.injected_volume_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
+    var.injected_heat_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
+}
 
 void allocate_variables(const Param &param, Variables& var)
 {
@@ -18,11 +37,18 @@ void allocate_variables(const Param &param, Variables& var)
 
     var.mass = new double_vec(n);
     var.tmass = new double_vec(n);
-    var.hmass = new double_vec(n);
     var.ymass = new double_vec(n);
     var.edvoldt = new double_vec(e);
 
-    var.old_mean_stress = new double_vec(e, 0);
+    allocate_hydraulic_state(var);
+    allocate_source_fields(param, var);
+    if (!var.porosity) initialize_porosity(param, var);
+    if (param.control.has_thermal_pressurization)
+        var.old_temperature = new double_vec(var.nnode);
+    if (param.control.has_shear_heating) {
+        var.shear_heating_rate = new double_vec(e, 0);
+        var.pending_shear_heat = new double_vec(e, 0);
+    }
 
     {
         // these fields are reallocated during remeshing interpolation
@@ -30,34 +56,16 @@ void allocate_variables(const Param &param, Variables& var)
         var.stressyy = new double_vec(e, 0);
         var.volume_old = new double_vec(e); // for dv remeshing interpolation
         var.temperature = new double_vec(n);
-        var.ppressure = new double_vec(n);
-        var.dppressure = new double_vec(n);
         var.coord0 = new array_t(n);
         var.plstrain = new double_vec(e);
         var.delta_plstrain = new double_vec(e);
         var.plstrain_remesh = new double_vec(e);
         var.vel = new array_t(n, 0);
         var.strain = new tensor_t(e, 0);
-        // var.stress_old = new tensor_t(e, 0);
         var.radiogenic_source = new double_vec(e, 0);
         var.dyn_fric_coeff = new double_vec(e);
         var.state_variable = new double_vec(e);
 
-//         // these fields are from Denis' code
-//         var.MAX_shear = new double_vec(e);
-//         var.MAX_shear_0 = new double_vec(e);
-//         var.CL = new double_vec(e);
-//         var.dl_min = new double_vec(e);
-//         var.maxv = new double_vec(e);
-//         var.strain_energy = new double_vec(e);
-//         var.kinetic_energy = new double_vec(e);
-// #ifdef RS
-//         var.state1 = new double_vec(e);
-//         var.slip_velocity = new double_vec(e);
-//         var.friction_coefficient = new double_vec(e);
-//         var.RS_shear = new double_vec(e);
-//         var.Failure_mode = new double_vec(e);
-// #endif
     }
 
     var.ntmp = new double_vec(n);
@@ -73,6 +81,16 @@ void allocate_variables(const Param &param, Variables& var)
     var.strain_rate = new tensor_t(e, 0);
 
     var.mat = new MatProps(param, var);
+    if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
+        (param.mat.rheol_type & MatProps::rh_plastic) && !var.mat->has_partial_saturation) {
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            if (param.ic.porosity[m] > 0 && param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m]) {
+                var.plastic_pore_content = new double_vec(e, 0);
+                var.pending_plastic_pore_content = new double_vec(e, 0);
+                break;
+            }
+        }
+    }
 
     var.tmp_result = new elem_cache(e);
     var.etmp = new double_vec(e);
@@ -85,15 +103,11 @@ void reallocate_tmp(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
-    delete var.ntmp;
-    var.ntmp = new double_vec(n);
+    renew(var.ntmp, n);
 
-    delete var.tmp_result;
-    var.tmp_result = new elem_cache(e);
-    delete var.etmp;
-    var.etmp = new double_vec(e);
-    delete var.etmp_int;
-    var.etmp_int = new int_vec(e);
+    renew(var.tmp_result, e);
+    renew(var.etmp, e);
+    renew(var.etmp_int, e);
 }
 
 
@@ -102,88 +116,322 @@ void reallocate_variables(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
-    delete var.volume;
-    delete var.volume_n;
-    var.volume = new double_vec(e);
-    var.volume_n = new double_vec(n);
+    renew(var.volume_n, n);
 
-    delete var.mass;
-    delete var.tmass;
-    var.mass = new double_vec(n);
-    var.tmass = new double_vec(n);
+    renew(var.mass, n);
+    renew(var.tmass, n);
 
-    delete var.hmass;
-    var.hmass = new double_vec(n);
-    delete var.ymass;
-    var.ymass = new double_vec(n);
+    reset_hydraulic_assembly(param, var);
+    allocate_source_fields(param, var);
+    renew(var.ymass, n);
   
-    delete var.edvoldt;
-    var.edvoldt = new double_vec(e);
+    renew(var.edvoldt, e);
 
 
-    delete var.dpressure;
-    var.dpressure = new double_vec(e, 0);
-    delete var.viscosity;
-    var.viscosity = new double_vec(e,param.mat.visc_max);
-    delete var.force;
-    var.force = new array_t(n, 0);
+    renew(var.dpressure, e, 0);
+    renew(var.viscosity, e,param.mat.visc_max);
+    renew(var.force, n, 0);
 
-    delete var.force_residual;
-    var.force_residual = new array_t(n, 0);
+    renew(var.force_residual, n, 0);
     if (param.control.has_PT) var.PT_force_residual_valid = false;
 
-    delete var.strain_rate;
-    var.strain_rate = new tensor_t(e, 0);
+    renew(var.strain_rate, e, 0);
+
+    // The prescribed-slip band belongs to the old mesh; the next step that applies slip
+    // selects it again on this one (prepare_prescribed_slip).
+    delete var.slip_eigenstrain;
+    var.slip_eigenstrain = nullptr;
 
     // var.stress and var.stressyy are NOT reallocated here: the NN interpolation
     // already swapped in remapped copies sized to the new mesh, which
     // spr_node_to_elem reads before overwriting with the SPR average.
-
-    if (param.control.has_hydraulic_diffusion) {
-        delete var.old_mean_stress;
-        var.old_mean_stress = new double_vec(var.nelem);
-    }
 
     // Must run AFTER remap_markers(), which deletes and recreates *var.elemmarkers:
     // MatProps binds it by REFERENCE and its constructor seeds the property-mean cache.
     // Called earlier the cache is built from empty counts -- wrong means, not a crash.
     // It also binds strain_rate, recreated above. remesh() freed it (null) when the old
     // mesh was moved out.
-    delete var.mat;
-    var.mat = new MatProps(param, var);
+    renew(var.mat, param, var);
 
 }
 
 
-void update_temperature(const Param &param, const Variables &var,
-                        double_vec &temperature, elem_cache &tmp_result)
+namespace {
+struct ThermalOperator {
+    double row[NODES_PER_ELEM][NODES_PER_ELEM];
+};
+
+// Galerkin transport with symmetric graph diffusion for advection; rows sum
+// to zero. Zero flow retains ordinary Galerkin conduction on obtuse elements.
+#pragma acc routine seq
+void thermal_transport_operator(const Param &param, const Variables &var, int e,
+                                double a[NODES_PER_ELEM][NODES_PER_ELEM])
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    double g[NDIMS][NODES_PER_ELEM];
+    get_shape_gradients(var, e, g);
+    double q[NDIMS];
+    hydraulic_element_flux(param, var, e, q, g);
+    const double kv = param.control.has_thermal_diffusion ? var.mat->k(e)*(*var.volume)[e] : 0;
+    const double cv = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+        (*var.volume)[e]/NODES_PER_ELEM;
+    const auto* shape = kv != 0 && var.mat->has_conductivity_shape
+        ? &var.mat->conductivity_shape_at(e) : nullptr;
+    const bool tensor = shape && shape->anisotropic;
+    double c[NODES_PER_ELEM];  // lumped advection; the same for every test node
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        c[j] = 0;
+        for (int d = 0; d < NDIMS; ++d) c[j] += cv*q[d]*g[d][j];
+        double projected[NDIMS];
+        if (tensor) {
+            double gradient[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) gradient[d] = g[d][j];
+            shape->apply(gradient, kv, projected);
+        }
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            a[i][j] = c[j];
+            for (int d = 0; d < NDIMS; ++d)
+                a[i][j] += tensor ? g[d][i]*projected[d] : kv*g[d][i]*g[d][j];
+        }
+    }
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        for (int j = i+1; j < NODES_PER_ELEM; ++j) {
+            // Low-order graph diffusion (Kuzmin and Turek, 2002), limited to
+            // the positive coupling added by advection.
+            const double diffusion = std::max(0.0, std::min(std::max(a[i][j], a[j][i]),
+                                                            std::max(c[i], c[j])));
+            a[i][j] -= diffusion; a[j][i] -= diffusion;
+            a[i][i] += diffusion; a[j][j] += diffusion;
+        }
+}
+} // namespace
+
+#pragma acc routine seq
+bool prescribed_temperature(const Param &param, const Variables &var, int n, double &value)
+{
+    if (!param.bc.has_nondefault_temperature_boundary && !param.control.has_thermal_diffusion &&
+        !param.control.has_darcy_heat_advection) return false;
+    const uint flags = (*var.bcflag)[n];
+    for (int i = 0; i < nbdrytypes_hydro; ++i)
+        if (param.bc.tbc[i] == 1 && (flags & (1u << i))) {
+            value = thermal_boundary_value(param, i);
+            return true;
+        }
+    return false;
+}
+
+void validate_temperature_bcs(const Param &param, const Variables &var, double_vec *temperature)
+{
+    if (!param.bc.has_nondefault_temperature_boundary) return;
+    for (int n = 0; n < var.nnode; ++n) {
+        const uint flags = (*var.bcflag)[n];
+        bool fixed = false;
+        double value = 0;
+        for (int i = 0; i < nbdrytypes_hydro; ++i) {
+            if (param.bc.tbc[i] != 1 || !(flags & (1u << i))) continue;
+            const double next = thermal_boundary_value(param, i);
+            if (!std::isfinite(next) || (fixed && std::abs(next-value) > 1e-12*std::max(1.0, std::abs(value))))
+                die(EXIT_CONFIG_VALUE, "Intersecting temperature boundaries require equal finite values.");
+            fixed = true; value = next;
+        }
+        if (fixed && temperature) (*temperature)[n] = value;
+    }
+}
+
+// Stops when an assembled point source reaches a fixed-temperature node or,
+// with check_capacity, a node without positive heat capacity. A point deposits
+// only on the nodes of its owner element.
+static void check_point_source_nodes(const Param &param, const Variables &var,
+                                     const Injection &injection, const PointSourceOwners &owners,
+                                     const double_vec &source, bool check_capacity, const char *message)
+{
+    for (int p = 0; p < injection.num_points; ++p) {
+        const int e = mpi_local_element(var, owners.element[p]);
+        if (e < 0) continue;
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const int n = conn[i];
+            double prescribed = 0;
+            if (source[n] != 0 &&
+                (prescribed_temperature(param, var, n, prescribed) ||
+                 (check_capacity && !((*var.tmass)[n] > 0 && std::isfinite((*var.tmass)[n])))))
+                die(EXIT_RUNTIME_LOOKUP, message);
+        }
+    }
+}
+
+// Volumetric heat capacity of the injected fluid, from the reference material.
+static double inflow_capacity(const Param &param)
+{
+    const int m = hydraulic_reference_material(param);
+    return param.mat.fluid_rho0[m] * param.mat.fluid_heat_capacity[m];
+}
+
+// Fluid injected at a prescribed temperature over [start, stop]: the nodal
+// injected volume rate Q_n and its temperature-weighted sum. Extraction leaves
+// at the local temperature, which the advective transport already carries, so
+// extracting points are left out.
+static void assemble_inflow(const Param &param, const Variables &var, double start, double stop,
+                            bool peak_rate = false)
+{
+    const Injection &source = param.fluid_point_sources;
+    double_vec injecting(source.num_points);
+    for (int p = 0; p < source.num_points; ++p) {
+        injecting[p] = source.rate[p] > 0 ? 1.0 : 0.0;
+    }
+    assemble_point_sources(source, var.fluid_points, var, var.time, start, stop, *var.injected_volume_rate, nullptr, &injecting, peak_rate,
+                           peak_rate ? nullptr : var.injected_heat_rate, peak_rate ? nullptr : &source.temperature);
+}
+
+static double temperature_step_limit(const Param &param, const Variables &var, elem_cache &work,
+                                     ThermalOperator *prepared)
+{
+    // Absolute element rows bound the assembled lumped transport operator.
+    // Half the forward-Euler spectral bound leaves a stability margin.
+    // These kernels run off the async queue: let it finish with work and the
+    // masses first.
+    #pragma acc wait
+    const int mpi_ee = mpi_element_end(var);
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result)
+    #pragma omp parallel for default(none) shared(param, var, work) firstprivate(mpi_ee, prepared)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) deviceptr(prepared)
+    for (int e = 0; e < mpi_ee; ++e) {
+        if (param.control.has_darcy_heat_advection) {
+            double a[NODES_PER_ELEM][NODES_PER_ELEM];
+            thermal_transport_operator(param, var, e, a);
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                double row = 0;
+                for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                    row += std::abs(a[i][j]);
+                    if (prepared) prepared[e].row[i][j] = a[i][j];
+                }
+                work[e][i] = row;
+            }
+            continue;
+        }
+        double g[NDIMS][NODES_PER_ELEM];
+        get_shape_gradients(var, e, g);
+        const double kv = var.mat->k(e)*(*var.volume)[e];
+        const auto& shape = var.mat->conductivity_shape_at(e);
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            work[e][i] = kv * shape.row_sum(g, i);
+    }
+    // Ghost elements take their rows from the ranks that own them.
+    mpi_sync(var, work, MpiEntity::Element, NODES_PER_ELEM);
+    // Injected fluid relaxes the node towards its temperature at rate rho_f c_f Q_n.
+    const double capacity = var.injected_volume_rate ? inflow_capacity(param) : 0.0;
+    return nodal_step_limit(var, work, *var.tmass, std::numeric_limits<double>::max(),
+                            var.injected_volume_rate, capacity);
+}
+
+double nodal_step_limit(const Variables &var, const elem_cache &work, const double_vec &mass,
+                        double limit, const double_vec *inflow, double capacity)
+{
+    const int mpi_ne = mpi_node_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, work, mass) firstprivate(inflow, capacity, mpi_ne) reduction(min:limit)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ne) reduction(min:limit)
+    for (int n = 0; n < mpi_ne; ++n) {
+        double row = 0;
+        const int *patch = var.support.patch(n), *local = var.support.local(n);
+        for (int k = 0; k < var.support.size(n); ++k) row += work[patch[k]][local[k]];
+        if (inflow) row += capacity * (*inflow)[n];
+        if (row > 0 && mass[n] > 0)
+            limit = std::min(limit, mass[n] / row);
+    }
+    #pragma acc wait
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) var.mpi->minimum(&limit, 1);
+#endif
+    return limit;
+}
+
+static void temperature_step(const Param &param, const Variables &var,
+                             double_vec &temperature, elem_cache &tmp_result,
+                             double dt, double time, const ThermalOperator *prepared)
+{
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+    if (param.heat_point_sources.enabled) {
+        assemble_point_sources(param.heat_point_sources, var.heat_points, var, var.time,
+                               time - dt, time, *var.heat_source);
+        check_point_source_nodes(param, var, param.heat_point_sources, var.heat_points, *var.heat_source, true,
+                                 "A heat point source reaches a fixed-temperature node or nonpositive heat capacity.");
+    }
+    const double capacity = var.injected_volume_rate ? inflow_capacity(param) : 0.0;
+    if (var.injected_volume_rate) {
+        assemble_inflow(param, var, time-dt, time);
+        check_point_source_nodes(param, var, param.fluid_point_sources, var.fluid_points, *var.injected_volume_rate, false,
+                                 "Fluid injected at a temperature reaches a fixed-temperature node.");
+    }
+    PROFILE_RANGE(__FUNCTION__);
+#ifndef ACC
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int e=0;e<var.nelem;e++) {
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
+        for (int e=mpi_eb; e<mpi_ee;e++) {
             // diffusion matrix
 
             ConstConnAccessor conn = (*var.connectivity)[e];
             ElemCacheAccessor tr = tmp_result[e];
-            double kv = var.mat->k(e) *  (*var.volume)[e]; // thermal conductivity * volume
-            double rh = (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM;
+            const bool transport_heat = param.control.has_thermal_diffusion || param.control.has_darcy_heat_advection;
+            double rh = transport_heat ?
+                (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM : 0;
+            if (var.mat->use_saturated_heat_capacity) rh *= 1-var.mat->phi(e);
+            // Integrate the previous accepted energy, not its old power times
+            // this step's possibly different dt. Each substep consumes its share.
+            if (var.pending_shear_heat) rh += (*var.pending_shear_heat)[e] / (NODES_PER_ELEM * var.dt);
+            if (!transport_heat) {
+                for (int i = 0; i < NODES_PER_ELEM; ++i) tr[i] = -rh;
+                continue;
+            }
+            double transport[NODES_PER_ELEM][NODES_PER_ELEM];
+            if (param.control.has_darcy_heat_advection && !prepared)
+                thermal_transport_operator(param, var, e, transport);
+            const double kv = !param.control.has_darcy_heat_advection && param.control.has_thermal_diffusion
+                ? var.mat->k(e)*(*var.volume)[e] : 0;
+            const auto* shape = !param.control.has_darcy_heat_advection && var.mat->has_conductivity_shape
+                ? &var.mat->conductivity_shape_at(e) : nullptr;
+            if (shape && shape->anisotropic) {
+                double g[NDIMS][NODES_PER_ELEM], gradient[NDIMS] = {}, flux[NDIMS];
+                get_shape_gradients(var, e, g);
+                const double t0 = temperature[conn[0]];
+                for (int j = 1; j < NODES_PER_ELEM; ++j) {
+                    const double delta = temperature[conn[j]] - t0;
+                    for (int d = 0; d < NDIMS; ++d) gradient[d] += g[d][j]*delta;
+                }
+                shape->apply(gradient, kv, flux);
+                for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                    double diffusion = 0;
+                    for (int d = 0; d < NDIMS; ++d) diffusion += g[d][i]*flux[d];
+                    tr[i] = diffusion - rh;
+                }
+                continue;
+            }
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-            get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
+            if (!param.control.has_darcy_heat_advection)
+                get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
 #else
             double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-            get_local_shape_fn(var, e, shpdx, shpdz);
+            if (!param.control.has_darcy_heat_advection)
+                get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
             for (int i=0; i<NODES_PER_ELEM; ++i) {
+                if (param.control.has_darcy_heat_advection) {
+                    double value = -rh;
+                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                        const double entry = prepared ? prepared[e].row[i][j] : transport[i][j];
+                        value += entry*temperature[conn[j]];
+                    }
+                    tr[i] = value;
+                    continue;
+                }
                 double diffusion = 0.;
                 for (int j=0; j<NODES_PER_ELEM; ++j) {
 #ifdef THREED
@@ -199,186 +447,161 @@ void update_temperature(const Param &param, const Variables &var,
             }
         }
 
-#ifndef ACC
-        #pragma omp for
+#if !defined(ACC) && defined(USEMPI)
+        #pragma omp master
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int n=0;n<var.nnode;n++) {
-            if ((*var.bcflag)[n] & BOUNDZ1)
-                temperature[n] = param.bc.surface_temperature;
-            else {
-                double tdot = 0;
-
-                // Same element order, so bit-identical; saves ~100 probes/node in 3D.
-                const int npatch = var.support.size(n);
-                const int* patch = var.support.patch(n);
-                const int* lpatch = var.support.local(n);
-                for (int k=0; k<npatch; ++k)
-                    tdot += tmp_result[patch[k]][lpatch[k]];
-                // Combining temperature update and bc in the same loop for efficiency,
-                // since only the top boundary has Dirichlet bc, and all the other boundaries
-                // have no heat flux bc.
-                temperature[n] -= var.dt * tdot / (*var.tmass)[n];
-            }
-        }
-    }
-
-    // Combining temperature update and bc in the same loop for efficiency,
-    // since only the top boundary has Dirichlet bc, and all the other boundaries
-    // have no heat flux bc.
-//    #pragma omp parallel for default(none) shared(var, param, tdot, temperature)
-//    for (int n=0; n<var.nnode; ++n) {
-//        if ((*var.bcflag)[n] & BOUNDZ1)
-//            temperature[n] = param.bc.surface_temperature;
-//        else
-//            temperature[n] -= tdot[n] * var.dt / (*var.tmass)[n];
-//    }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
-}
-
-// Function to check if a node is a boundary node
-inline bool is_boundary_node_for_pp(const int n, const Variables &var) {
-    int boundary_types[6] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
-    for (int i = 0; i < 6; ++i) {
-        if (((*var.bcflag)[n] & boundary_types[i]) && (var.hbc_types[i] == 1)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-
-void update_pore_pressure(const Param &param, const Variables &var,
-                          double_vec &ppressure, double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result, tensor_t& stress, double_vec& old_mean_stress)
-{
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
-
-    // Initialize diff_max_local for reduction
-    double diff_max_local = 1.0e-38;
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, ppressure, tmp_result, stress, old_mean_stress, param) \
-        reduction(max:diff_max_local)
-#endif
-        #pragma acc parallel loop gang vector reduction(max:diff_max_local) async
-    for (int e = 0; e < var.nelem; e++) {
-        ConstConnAccessor conn = (*var.connectivity)[e];
-        ElemCacheAccessor tr = tmp_result[e];
-        double current_mean_stress = trace(stress[e])/NDIMS;
-        double mean_stress_change = current_mean_stress - old_mean_stress[e];
-
-        // Retrieve hydraulic properties for the element
-        double perm_e = var.mat->perm(e);                // Intrinsic permeability 
-        double mu_e = var.mat->mu_fluid(e);              // Fluid dynamic viscosity
-        double alpha_b = var.mat->alpha_biot(e);         // Biot coefficient
-        double rho_f = var.mat->rho_fluid(e);            // Fluid density
-        double phi_e = var.mat->phi(e);        // Element porosity
-        double comp_fluid = var.mat->beta_fluid(e);        // fluid comporessibility
-        double bulkm = var.mat->bulkm(e);
-        double shearm = var.mat->shearm(e);
-        double matrix_comp = 1.0 / (bulkm +4.0*shearm/3.0);
-
-        double bulk_comp = 1.0/(*var.mat).bulkm(e); // lambda + 2G/3
-        if(NDIMS == 2) bulk_comp = 1.0/((*var.mat).bulkm(e) + (*var.mat).shearm(e)/3.0); // lambda + G 
-
-        rho_f = 1000.0; 
-        double gamma_w = rho_f * param.control.gravity; // specific weight
-        
-        // Pressure-form Darcy mobility remains well-defined when gravity is zero.
-        // This is algebraically equivalent to the former head-form expression:
-        //   (k * gamma_w / mu) * grad(p / gamma_w + z).
-        const double mobility = perm_e / mu_e;
-        const double kv_pressure = mobility * (*var.volume)[e];
-        const double kv_gravity = mobility * gamma_w * (*var.volume)[e];
-
-        // Compute element diffusivity and update max using reduction
-        const double diff_e = mobility / (phi_e * comp_fluid + alpha_b * matrix_comp);
-        diff_max_local = std::max(diff_max_local, diff_e);
-
-        // volume term (poroelastic effect)
-        double pe = alpha_b * mean_stress_change * bulk_comp * (*var.volume)[e] / NODES_PER_ELEM  / var.dt;
-#ifdef THREED
-        double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-        get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
-#else
-        double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-        get_local_shape_fn(var, e, shpdx, shpdz);
-#endif
-
-        for (int i = 0; i < NODES_PER_ELEM; ++i) {
-            double pressure_diffusion = 0.0;
-            double gravity_drive = 0.0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-#ifdef THREED
-                const double grad_dot = shpdx[i] * shpdx[j] +
-                                        shpdy[i] * shpdy[j] +
-                                        shpdz[i] * shpdz[j];
-#else
-                const double grad_dot = shpdx[i] * shpdx[j] +
-                                        shpdz[i] * shpdz[j];
-#endif
-                pressure_diffusion += grad_dot * ppressure[conn[j]];
-                gravity_drive += grad_dot * (*var.coord)[conn[j]][NDIMS-1];
-            }
-
-            // Add diffusion, compressibility, poroelastic effects, and source term
-            tr[i] = kv_pressure * pressure_diffusion + kv_gravity * gravity_drive + pe;
-        }
-    }
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, tdot, ppressure, dppressure, tmp_result)
-#endif
-    #pragma acc parallel loop gang vector async
-    for (int n = 0; n < var.nnode; n++) {
-        tdot[n] = 0.0;
         {
-            const int npatch = var.support.size(n);
-            const int* patch = var.support.patch(n);
-            const int* lpatch = var.support.local(n);
-            for (int k = 0; k < npatch; ++k)
-                tdot[n] += tmp_result[patch[k]][lpatch[k]];
+            mpi_begin_gather(var,tmp_result,NODES_PER_ELEM);
         }
+#if !defined(ACC) && defined(USEMPI)
+        #pragma omp barrier
+#endif
+        const int passes=mpi_gather_passes(var);
+        for(int pass=0;pass<passes;++pass) {
+            if(pass==1) {
+#if !defined(ACC) && defined(USEMPI)
+                #pragma omp master
+#endif
+                mpi_finish_gather(var);
+#if !defined(ACC) && defined(USEMPI)
+                #pragma omp barrier
+#endif
+            }
+            const MpiNodeRows rows=mpi_gather_nodes(var,pass);
+#ifndef ACC
+            #pragma omp for
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows, dt, capacity)
+            for(int row=0;row<rows.count;++row) {
+                const int n=rows.ids?rows.ids[row]:row;
+                double fixed_temperature = 0;
+                if (prescribed_temperature(param, var, n, fixed_temperature))
+                    temperature[n] = fixed_temperature;
+                else {
+                    double tdot = 0;
 
-        // Update pore pressure for non-boundary nodes
-        if (!is_boundary_node_for_pp(n, var)) {
-            // Ensure mass is non-zero before division
-            if ((*var.hmass)[n] > 0.0) {
-                ppressure[n] -= tdot[n] * var.dt / (*var.hmass)[n]; // Update pore pressure
-                dppressure[n] = tdot[n] * var.dt / (*var.hmass)[n]; // Update pressure change
+                    // Sum the element rows through the node's support patch (element, local index).
+                    const int npatch = var.support.size(n);
+                    const int* patch = var.support.patch(n);
+                    const int* lpatch = var.support.local(n);
+                    for (int k=0; k<npatch; ++k)
+                        tdot += tmp_result[patch[k]][lpatch[k]];
+                    if (param.heat_point_sources.enabled) tdot -= (*var.heat_source)[n];
+                    // Injected enthalpy relative to the node: rho_f c_f (sum Q T_in - T sum Q).
+                    if (var.injected_volume_rate)
+                        tdot -= capacity * ((*var.injected_heat_rate)[n] - temperature[n] * (*var.injected_volume_rate)[n]);
+                    temperature[n] -= dt * tdot / (*var.tmass)[n];
+                }
             }
         }
-
-        // if ((*var.bcflag)[n] & BOUNDZ1) {
-        //     ppressure[n] = 0.0; 
-        //     dppressure[n] = 0.0;
-        // }
-            
     }
+}
 
-    #pragma acc wait
-    // Update global hydro_diff_max after the loop
-    var.mat->hydro_diff_max = diff_max_local;
-#ifdef NPROF
-    nvtxRangePop();
+int explicit_substeps(double dt, double limit, const char *message)
+{
+    const double count = std::ceil(dt / limit);
+    if (!std::isfinite(count) || count > std::numeric_limits<int>::max())
+        die(EXIT_RUNTIME_RESOURCE, message);
+    return std::max(1, static_cast<int>(count));
+}
+
+void update_temperature(const Param &param, const Variables &var,
+                        double_vec &temperature, elem_cache &work)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
+    int steps = 1;
+    const bool advect_heat = param.control.has_darcy_heat_advection;
+    const bool check_fixed_conduction = param.control.has_thermal_diffusion && param.control.fixed_dt > 0 &&
+        (param.control.has_thermal_pressurization || var.pending_shear_heat || param.heat_point_sources.enabled ||
+         param.bc.has_nondefault_temperature_boundary);
+    const bool tensor_conduction = param.control.has_thermal_diffusion && var.mat->has_conductivity_shape;
+    // With buoyancy off, the pressure and geometry fix the transport operator
+    // for this entire thermal update.
+    std::unique_ptr<ThermalOperator[]> operators;
+    if (advect_heat && !hydraulic_buoyancy(param))
+        operators.reset(new ThermalOperator[mpi_element_end(var)]);
+    if (advect_heat || check_fixed_conduction || tensor_conduction) {
+        // A short inflow pulse can be faster than its whole-step mean.
+        if (var.injected_volume_rate) assemble_inflow(param, var, -var.dt, 0, true);
+        if (advect_heat || var.mat->thermal_step_limit == 0)
+            var.mat->thermal_step_limit = temperature_step_limit(param, var, work, operators.get());
+        // Ordinary conduction uses the Euler stability bound. Fixed coupled
+        // conduction uses half that bound to avoid reversing an eigenmode.
+        const double dt_to_check = check_fixed_conduction ? var.dt : 0.5*var.dt;
+        if (advect_heat || dt_to_check > var.mat->thermal_step_limit)
+            steps = explicit_substeps(var.dt, var.mat->thermal_step_limit,
+                                      "Thermal timestep needs too many explicit substeps.");
+    }
+    const double dt = var.dt / steps;
+    for (int i = 0; i < steps; ++i) {
+        // Each substep reads its neighbours' ghost temperatures; the dispatcher exchanges the last.
+        if (i > 0) mpi_sync(var, temperature, MpiEntity::Node);
+        temperature_step(param, var, temperature, work, dt,
+            -(steps-i-1)*dt, operators.get());
+    }
+    if (operators || var.pending_shear_heat) {
+        #pragma acc wait
+    }
+    if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(), var.pending_shear_heat->end(), 0.0);
+}
+
+void ShearHeatReport::warn(int step)
+{
+    if (count == 0) return;
+    std::fprintf(stderr, "Warning: through step %d, %zu element updates had negative plastic work "
+                 "(minimum %.17g J/m^3, omitted energy %.17g %s).\n",
+                 step, count, minimum, omitted_energy, NDIMS == 2 ? "J/m" : "J");
+    *this = {};
+    reported = true;
+}
+
+void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
+{
+    if (!var.pending_shear_heat) return;
+    #pragma acc wait
+    int invalid = 0;
+    int negative = 0;
+    double minimum = 0, omitted_energy = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    for (int e = 0; e < var.nelem; ++e) {
+        const double power = (*var.shear_heating_rate)[e];
+        const double density = power * var.dt;
+        const double energy = density * (*var.volume)[e];
+        if (power < 0) {
+            ++negative;
+            minimum = std::min(minimum, density);
+            omitted_energy -= energy;
+            (*var.shear_heating_rate)[e] = 0;
+        }
+        if (energy > 0) (*var.pending_shear_heat)[e] += energy;
+        if (!(std::isfinite(energy) && std::isfinite((*var.pending_shear_heat)[e]))) invalid = 1;
+    }
+    if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
+    report.count += negative;
+    report.minimum = std::min(report.minimum, minimum);
+    report.omitted_energy += omitted_energy;
 }
 
 void update_strain_rate(const Variables& var, tensor_t& strain_rate)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::StrainRate, var, 0.0)) return;
 #endif
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, strain_rate)
+    #pragma omp parallel for default(none) shared(var, strain_rate) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop gang vector async
-    for (int e=0; e<var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    for (int e=mpi_eb; e<mpi_ee; ++e) {
 #ifdef THREED
         double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
         get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
@@ -440,17 +663,12 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
             s[n] += 0.5 * (v[i][1] * shpdz[i] + v[i][2] * shpdy[i]);
 #endif
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
 void apply_damping(const Param& param, const Variables& var, array_t& force)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // flatten 2d arrays to simplify indexing
     const double small_vel = 1e-13;
 
@@ -470,7 +688,7 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
             shared(var, param, force)  firstprivate(small_vel)
 #endif
 #endif
-        #pragma acc parallel loop gang vector collapse(2) async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async
         for (int i=0; i<var.nnode; ++i) {
             for (int j=0;j<NDIMS;j++)
                 if (std::fabs((*var.vel)[i][j]) > small_vel) {
@@ -484,7 +702,7 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
         #pragma omp parallel for default(none) \
             shared(var, param, force)
 #endif
-        #pragma acc parallel loop gang vector collapse(2) async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async
         for (int i=0; i<var.nnode; ++i) {
             for (int j=0;j<NDIMS;j++)
                 force[i][j] -= param.control.damping_factor * force[i][j];
@@ -496,7 +714,7 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, param, force)
 #endif
-        #pragma acc parallel loop gang vector collapse(2) async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async
         for (int i=0; i<var.nnode; ++i) {
             for (int j=0;j<NDIMS;j++) {
                 if ((force[i][j]<0) == ((*var.vel)[i][j]<0)) {
@@ -521,7 +739,7 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
             shared(var, param, force)  firstprivate(small_vel)
 #endif
 #endif
-        #pragma acc parallel loop gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int i=0; i<var.nnode; ++i) {
             double mass = (*var.mass)[i];
             double young = (*var.ymass)[i];
@@ -536,12 +754,10 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
         }
         break;
     default:
-        std::cerr << "Error: unknown damping_option: " << param.control.damping_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        if (mpi_reports(var))
+            std::cerr << "Error: unknown damping_option: " << param.control.damping_option << '\n';
+        die_together(EXIT_CONFIG_VALUE);
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Mass-proportional damping of the fluctuating part of the velocity:
@@ -642,21 +858,27 @@ static double rho(const conn_t &var_connectivity, \
 */
 
 void update_force(const Param& param, const Variables& var, array_t& force, array_t& force_residual,
-                  elem_cache& tmp_result, array_t* force_undamped, double displacement_dt, bool damp_force)
+                  elem_cache& tmp_result, array_t* force_undamped, double displacement_dt, bool damp_force,
+                  array_t* node_force_magnitude)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Force, var, 0.0)) return;
 #endif
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation;
+
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result)
+    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int e=0;e<var.nelem;e++) {
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
+        for (int e=mpi_eb; e<mpi_ee;e++) {
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
@@ -670,9 +892,11 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 
             double buoy = 0;
             if (param.control.gravity != 0) {
-                // Calculate buoyancy based on the gravity and element properties
-                // buoy = var.mat->rho(e) * param.control.gravity / NODES_PER_ELEM;
-                buoy = (var.mat->rho(e) * (1 - var.mat->phi(e)) + 1000.0 * var.mat->phi(e)) * param.control.gravity / NODES_PER_ELEM;
+                // Unsaturated pores carry only S of their water weight.
+                const double density = partial ? partial_bulk_density(var, e)
+                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(*var.mat, e)
+                    : var.mat->rho(e);
+                buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 
 
@@ -688,26 +912,53 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             }
         }
 
-#ifndef ACC
-        #pragma omp for
+#if !defined(ACC) && defined(USEMPI)
+        #pragma omp master
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int n=0;n<var.nnode;n++) {
-            ArrayAccessor f = force[n];
-            f = 0;
-            ArrayAccessor f_residual = force_residual[n];
-            f_residual = 0;
-            const int npatch = var.support.size(n);
-            const int* patch = var.support.patch(n);
-            const int* lpatch = var.support.local(n);
-            for (int k=0;k<npatch;++k) {
-                ConstElemCacheAccessor tr = tmp_result[patch[k]];
-                const int i = lpatch[k];
-                for (int j=0;j<NDIMS;j++)
-                {
-                    f[j] -= tr[i+NODES_PER_ELEM*j];
-                    f_residual[j] = tr[i+NODES_PER_ELEM*j];
+        {
+            mpi_begin_gather(var,tmp_result,NODES_PER_ELEM*NDIMS);
+        }
+#if !defined(ACC) && defined(USEMPI)
+        #pragma omp barrier
+#endif
+        const int passes=mpi_gather_passes(var);
+        for(int pass=0;pass<passes;++pass) {
+            if(pass==1) {
+#if !defined(ACC) && defined(USEMPI)
+                #pragma omp master
+#endif
+                mpi_finish_gather(var);
+#if !defined(ACC) && defined(USEMPI)
+                #pragma omp barrier
+#endif
+            }
+            const MpiNodeRows rows=mpi_gather_nodes(var,pass);
+#ifndef ACC
+            #pragma omp for
+#endif
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows)
+            for(int row=0;row<rows.count;++row) {
+                const int n=rows.ids?rows.ids[row]:row;
+                double magnitude[NDIMS] = {};
+                ArrayAccessor f = force[n];
+                f = 0;
+                ArrayAccessor f_residual = force_residual[n];
+                f_residual = 0;
+                const int npatch = var.support.size(n);
+                const int* patch = var.support.patch(n);
+                const int* lpatch = var.support.local(n);
+                for (int k=0;k<npatch;++k) {
+                    ConstElemCacheAccessor tr = tmp_result[patch[k]];
+                    const int i = lpatch[k];
+                    for (int j=0;j<NDIMS;j++)
+                    {
+                        if (node_force_magnitude) magnitude[j] += std::abs(tr[i+NODES_PER_ELEM*j]);
+                        f[j] -= tr[i+NODES_PER_ELEM*j];
+                        f_residual[j] = tr[i+NODES_PER_ELEM*j];
+                    }
                 }
+                if (node_force_magnitude)
+                    for (int d=0; d<NDIMS; ++d) (*node_force_magnitude)[n][d] = magnitude[d];
             }
         }
     }
@@ -715,49 +966,57 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     apply_stress_bcs(param, var, force, displacement_dt);
 
     if (!param.ic.has_body_force_adjustment) apply_stress_bcs_neumann(param, var, force);
+    apply_platen_force(param, var, force);
+    apply_platen_force(param, var, force_residual);
     if (force_undamped) {
         // Same accelerator queue as assembly and damping; the wait below makes
         // both outputs visible to the caller. Constraint projection is separate.
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, force, force_undamped)
+        #pragma omp parallel for default(none) shared(var, force, force_undamped) firstprivate(mpi_ne)
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int n=0; n<var.nnode; ++n)
+        #pragma acc parallel loop gang vector async firstprivate(mpi_ne)
+        for (int n=0; n<mpi_ne; ++n)
             for (int d=0; d<NDIMS; ++d)
                 (*force_undamped)[n][d] = force[n][d];
     }
     if (damp_force) {
+        remove_slant_wall_normal_force(param, var, force);
         apply_damping(param, var, force);
         apply_highpass_damping(var, force);
+        apply_platen_force(param, var, force);
     }
-    
+
     #pragma acc wait
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 double calculate_residual_force(const Variables& var, array_t& force_residual)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Residual, var, 0.0)) return var.mpi->result();
 #endif
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
     double l2 = 0.0;
     double num = var.nnode * NDIMS;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) num = var.mpi->global_nodes() * NDIMS;
+#endif
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force_residual, num) reduction(+:l2)
+    #pragma omp parallel for default(none) shared(var, force_residual, num) reduction(+:l2) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop gang vector collapse(2) reduction(+:l2) async
-    for (int i = 0; i < var.nnode; ++i)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) reduction(+:l2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    for (int i=mpi_nb; i<mpi_ne; ++i)
         for (int j = 0; j < NDIMS; ++j)
             l2 += std::pow(force_residual[i][j], 2) / num;
 
     #pragma acc wait
 
-#ifdef NPROF
-    nvtxRangePop();
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) l2 = var.mpi->sum(l2);
 #endif
     return std::sqrt(l2);
 }
@@ -765,46 +1024,48 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 
 void update_velocity(const Variables& var, array_t& vel)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Velocity, var, 0.0)) return;
 #endif
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, vel)
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop gang vector collapse(2) async
-    for (int i=0; i<var.nnode; ++i)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    for (int i=mpi_nb; i<mpi_ne; ++i)
         for (int j=0;j<NDIMS;j++)
             vel[i][j] += var.dt * (*var.force)[i][j] / (*var.mass)[i];
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 void update_coordinate(const Variables& var, array_t& coord)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Coordinate, var, 0.0)) return;
 #endif
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // double* x = var.coord->data();
     // const double* v = var.vel->data();
 
     // for gpu parallelization dt and bound need to be sent to 
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var)
+    #pragma omp parallel for default(none) shared(var) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop gang vector collapse(2) async
-    for (int i=0; i<var.nnode; ++i) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    for (int i=mpi_nb; i<mpi_ne; ++i) {
         for (int j=0 ; j<NDIMS; ++j){
             (*var.coord)[i][j] += (*var.vel)[i][j] * var.dt;
         }
         
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -851,16 +1112,22 @@ namespace {
 void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
                    double dt)
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Rotation, var, dt)) return;
 #endif
-    // The spin rate tensor, W, and the Cauchy stress tensor, S, are
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
+    // The tensor W and the Cauchy stress tensor, S, are
     //     [  0  w3  w4]     [s0 s3 s4]
-    // W = [-w3   0  w5],  S=[s3 s1 s5].
+    // W = [-w3   0  w5],  S=[s3 s1 s5],
     //     [-w4 -w5   0]     [s4 s5 s2]
+    // with W_ij = (dv_j/dx_i - dv_i/dx_j) / 2, the transpose of the spin
+    // tensor Omega_ij = (dv_i/dx_j - dv_j/dx_i) / 2. (2D: w2 = W_xz.)
     //
     // Stress (and strain) increment based on the Jaumann rate is
-    // dt*(S*W-W*S). S*W-W*S is also symmetric.
+    // dt*(Omega*S-S*Omega) = dt*(S*W-W*S). S*W-W*S is also symmetric.
     // So, following the indexing of stress tensor,
     // we get
     // sj[0] = dt * ( -2 * s3 * w3 - 2 * s4 * w4)
@@ -872,10 +1139,10 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, stress, strain) \
-        firstprivate(dt)
+        firstprivate(dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop gang vector firstprivate(dt) async
-    for (int e=0; e<var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    for (int e=mpi_eb; e<mpi_ee; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
 
 #ifdef THREED
@@ -889,15 +1156,15 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 
             w3 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
-                w3 += 0.5 * (v[i][0] * shpdy[i] - v[i][1] * shpdx[i]);
+                w3 += 0.5 * (v[i][1] * shpdx[i] - v[i][0] * shpdy[i]);
 
             w4 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
-                w4 += 0.5 * (v[i][0] * shpdz[i] - v[i][NDIMS-1] * shpdx[i]);
+                w4 += 0.5 * (v[i][NDIMS-1] * shpdx[i] - v[i][0] * shpdz[i]);
 
             w5 = 0;
             for (int i=0; i<NODES_PER_ELEM; ++i)
-                w5 += 0.5 * (v[i][1] * shpdz[i] - v[i][NDIMS-1] * shpdy[i]);
+                w5 += 0.5 * (v[i][NDIMS-1] * shpdy[i] - v[i][1] * shpdz[i]);
         }
 
         jaumann_rate_3d(stress[e], dt, w3, w4, w5);
@@ -922,7 +1189,4 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 
 #endif
     }
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }

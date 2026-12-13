@@ -17,10 +17,11 @@ class Barycentric_transformation {
      * ordering) before any host read, any non-async device consumer, and
      * destruction of the object or its input arrays.
      */
-    typedef Array2D<double,NODES_PER_ELEM*NDIMS> coeff_t;
-    typedef coeff_t::Accessor CoeffAccessor;
-    typedef coeff_t::ConstAccessor ConstCoeffAccessor;
+    using coeff_t = Array2D<double,NODES_PER_ELEM*NDIMS>;
+    using CoeffAccessor = coeff_t::Accessor;
+    using ConstCoeffAccessor = coeff_t::ConstAccessor;
     coeff_t coeff_;
+    array_t element_origin_;   // populated for element-local interpolation
     int nelem_;
     int elem_dim_;
 
@@ -29,6 +30,10 @@ public:
     Barycentric_transformation(const array_t &coord,
                                const conn_t &connectivity,
                                const double_vec &volume);
+    Barycentric_transformation(const array_t &coord,
+                               const conn_t &connectivity,
+                               const double_vec &volume,
+                               const int_vec &origin_node);
     Barycentric_transformation(const int_vec &elem,
                                const array_t &coord,
                                const conn_t &connectivity,
@@ -54,17 +59,14 @@ private:
     inline int index2d(int node, int dim) const;
     inline int index3d(int node, int dim) const;
 
-    void compute_coeff2d(ConstArrayAccessor a,
-                         ConstArrayAccessor b,
-                         ConstArrayAccessor c,
+    template <typename Point>
+    void compute_coeff2d(Point a, Point b, Point c,
                          double area,
                          coeff_t::Accessor coeff_e);
 
 #ifdef THREED
-    void compute_coeff3d(ConstArrayAccessor a,
-                         ConstArrayAccessor b,
-                         ConstArrayAccessor c,
-                         ConstArrayAccessor d,
+    template <typename Point>
+    void compute_coeff3d(Point a, Point b, Point c, Point d,
                          double volume,
                          CoeffAccessor coeff_e);
 #else

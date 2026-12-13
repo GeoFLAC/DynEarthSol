@@ -24,14 +24,14 @@ GPU_CC ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/de
 CPPFLAGS += -DACC -I$(ROOT)/knn-bvh/include
 CXXFLAGS += -acc=gpu -gpu=cc$(GPU_CC),mem:managed -cuda
 endif
-SOURCES := main.cxx $(addprefix $(ROOT)/,fields.cxx bc.cxx matprops.cxx utils.cxx geometry.cxx rheology.cxx pseudo_transient.cxx)
+SOURCES := main.cxx $(addprefix $(ROOT)/,fields.cxx hydraulics.cxx point_sources.cxx bc.cxx matprops.cxx utils.cxx geometry.cxx rheology.cxx pseudo_transient.cxx)
 HEADERS := $(wildcard $(ROOT)/*.hpp)
 .PHONY: check clean
 ifeq ($(backend),acc)
 # NVHPC retains device registrations even for otherwise unused functions.
 # Reuse the production dependency graph instead of substituting test stubs.
 check:
-	env -u MAKEFLAGS -u MFLAGS mode=$(mode) $(MAKE) -C $(ROOT) -f Makefile -f tests/residual-assembly-test/acc.mk ndims=$(ndims) openacc=1 hdf5=0 GPU_CC=$(GPU_CC) residual-assembly-check
+	env -u MAKEFLAGS -u MFLAGS mode=$(mode) $(MAKE) -C $(ROOT) -f Makefile -f tests/residual-assembly-test/acc.mk ndims=$(ndims) openacc=1 GPU_CC=$(GPU_CC) residual-assembly-check
 else
 .DEFAULT_GOAL := $(TARGET)
 $(ROOT)/3x3-C/lib3x3.a: $(wildcard $(ROOT)/3x3-C/*.c $(ROOT)/3x3-C/*.h)
@@ -39,7 +39,7 @@ $(ROOT)/3x3-C/lib3x3.a: $(wildcard $(ROOT)/3x3-C/*.c $(ROOT)/3x3-C/*.h)
 $(TARGET): $(SOURCES) $(HEADERS) $(ROOT)/3x3-C/lib3x3.a
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) $(ROOT)/3x3-C/lib3x3.a -o $@
 check: $(TARGET)
-	./$(TARGET)
+	sh check.sh ./$(TARGET)
 endif
 clean:
 	rm -f residual-2d-* residual-3d-* driver.*.o des-main.*.o

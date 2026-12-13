@@ -6,7 +6,7 @@ DES records where each build, run and frame came from:
 |---|---|
 | The build | in the executable, as a `build.snapshot` block |
 | The run | in `<modelname>.manifest`, beside the model's output |
-| Each frame | in the frame: a `/provenance` group (HDF5), a `provenance` record (des-binary) |
+| Each frame | in the frame: a `/provenance` group |
 
 Times are local, with their UTC offset and zone: `2026-09-26T18:53:59-05:00 CDT`. Unknown values
 read `"unknown"`, `-1` or `0`.
@@ -44,8 +44,9 @@ The manifest uses the cfg format, with these sections in this order:
 |---|---|
 | `[runtime.model]` | the model name, the start time, and on a restart the model and frame it read |
 | `[runtime.host]` | the OS, the user@host running it, the CPU and its cores, the memory |
-| `[runtime.device]` | `kernel` (`CPU` or `GPU`); on a GPU run, the device, its driver and memory |
+| `[runtime.device]` | `kernel` (`CPU` or `GPU`) and `knn` (`kdtree` or `lbvh`), the neighbour search of the remesh; on a GPU run, the device, its driver and memory |
 | `[runtime.threads]` | whether OpenMP is on, the team size, and the wait policy |
+| `[runtime.mpi]` | MPI builds only: ranks, nodes, ranks per node, threads per rank, the MPI thread level and the MPI library |
 | `[runtime.env]` | the thread and device variables that are set, DES's own macOS default included |
 | `[build.*]` | the executable's `build.snapshot` block, and `exe_mtime`, the file's own mtime |
 | `build.code-changes` | under `snapshot_diff=1` the diff, else a line saying it was not embedded |
@@ -91,12 +92,15 @@ The other fields:
 | `init_time`, `compute_time`, `remesh_time`, `output_time` | the screen's time summary |
 | `compute_sec_per_step` | the compute time over `steps_this_run` |
 | `remeshings`, `remesh_sec_per_remesh` | this run's remesh count and average (the log's `Remeshing starts (#N` counts the model's) |
-| `outputs`, `output_sec_per_output` | the output count and average |
-| `phase_change_time`, `phase_changes`, `phase_change_sec_per_call` | the time phase changes took, their count and average (only `mat.phase_change_option` 3 times them) |
+| `outputs`, `output_sec_per_output` | the output count and average; the time includes checkpoints |
+| `phase_change_time`, `phase_changes`, `phase_change_sec_per_call` | the time phase changes took, with the serpentinization grid that serves them, their count and average; without a phase change, only the time |
+| `surface_time`, `surface_process_calls`, `surface_sec_per_call` | the time surface processes took, their count and average |
 
-* As on screen, wall = init + compute + remesh + output + phase changes.
-* `remesh_sec_per_remesh` is left out when the run did not remesh, and the three phase-change
-  fields when no phase change was timed.
+* As on screen, wall = init + compute + remesh + output + phase changes + surface processes.
+* Under MPI, the remesh, phase-change and surface-process times include gathering the fields
+  to rank zero and sending them back.
+* `compute_sec_per_step` is left out when the run made no step, `remesh_sec_per_remesh` when it
+  did not remesh, and the three phase-change fields when no phase change ran.
 * Every total is written twice, to read and in seconds to the millisecond:
   `wall_time = 3d 01:01:11` (the day part from one day up) and `wall_time_sec = 262871.412`.
 
@@ -108,11 +112,10 @@ plain `cp` or `touch` moves the mtime, so `exe_mtime` dates the file, not the bu
 
 ## Each frame
 
-Every frame and checkpoint names its own origin:
+Every frame names its own origin:
 
 ```bash
-h5dump -A -g /provenance <model>.save.000000.vtkhdf    # HDF5 build
-strings <model>.save.000000                            # des-binary build
+h5dump -A -g /provenance <model>.save.000000.vtkhdf
 ```
 
 ### Where it came from

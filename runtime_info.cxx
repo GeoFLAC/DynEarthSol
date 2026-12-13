@@ -41,12 +41,8 @@
 #endif
 
 #include <nanoflann.hpp>
-#ifdef HDF5
 #include <H5public.h>
-#endif
-#ifdef USEMMG
 #include <mmg/common/mmgversion.h>
-#endif
 #include "binaryio.hpp"
 #include "constants.hpp"
 
@@ -79,28 +75,21 @@ __attribute__((used)) const char snapshot_sentinel[] =
 #ifdef ACC
     " gpu_cc=cc" DES_GPU_CC
 #endif
-    // The frame format output.cxx compiles in; layout = BINARY_FILE_REVISION.
+    // The frame format output.cxx writes; layout = FILE_REVISION.RESTART_REVISION.
     "\nbuild.snapshot.output     :"
-#ifdef HDF5
     " container=vtkhdf"
-#else
-    " container=des-binary"
-#endif
-    " layout=" DES_STR(BINARY_FILE_REVISION)
+    " layout=" DES_STR(FILE_REVISION) "." DES_STR(RESTART_REVISION)
     // version@rev: a patched submodule still reports its release's version.
     "\nbuild.snapshot.submodules :"
 #ifdef ACC
     " knn-bvh=" DES_KNNBVH_REV   // no version macro, so the rev alone
 #endif
-    " nanoflann=" DES_STR(NANOFLANN_VERSION) "@" DES_NANOFLANN_REV   // hex 0x190 = 1.9.0
-#ifdef USEMMG
+    // The nanoflann submodule, keyed by its role: its name matches a case-blind search for NaN.
+    " knn-kdtree=" DES_STR(NANOFLANN_VERSION) "@" DES_NANOFLANN_REV   // hex 0x190 = 1.9.0
     " mmg=" MMG_VERSION_RELEASE DES_MMG_REV "(" DES_SRC_MMG ")"
-#endif
     // Ordered by how likely a version change explains a behaviour change.
     "\nbuild.snapshot.libs       :"
-#ifdef HDF5
     " hdf5=" H5_VERSION "(" DES_SRC_HDF5 ")"
-#endif
 #ifdef _OPENMP
     " openmp=" DES_STR(_OPENMP) "(" DES_SRC_OPENMP ")"
 #else
@@ -199,17 +188,17 @@ std::string gib_or_unknown(double gib)
     return (gib > 0) ? format_double("%.1f", gib) : std::string("unknown");
 }
 
-// The variable's value, or NULL when unset or empty: an empty export governs nothing.
+// The variable's value, or null when unset or empty: an empty export governs nothing.
 const char* env_value(const char* name)
 {
     const char* v = std::getenv(name);
-    return (v && *v) ? v : NULL;
+    return (v && *v) ? v : nullptr;
 }
 
 // The .manifest uses the input files' own layout: "[section]" then "key = value".
 // A value may contain spaces (cpu_model, compiler) but never a newline.
-typedef std::pair<std::string, std::string> Field;
-typedef std::vector<Field> Fields;
+using Field = std::pair<std::string, std::string>;
+using Fields = std::vector<Field>;
 
 void add(Fields& fs, const std::string& key, const std::string& value)
 {
@@ -252,7 +241,7 @@ void write_section(std::FILE* f, const std::string& section, const Fields& fs)
 std::FILE* open_manifest(const std::string& filename, const char* mode, const char* lost)
 {
     std::FILE* f = std::fopen(filename.c_str(), mode);
-    if (f == NULL)
+    if (f == nullptr)
         std::cerr << "Warning: cannot open file '" << filename << "' for writing; "
                   << lost << " not recorded\n";
     return f;
@@ -314,7 +303,7 @@ int sysctl_int32(const char* name)
 {
     int32_t value = 0;
     std::size_t len = sizeof(value);
-    if (sysctlbyname(name, &value, &len, NULL, 0) != 0 || len != sizeof(value))
+    if (sysctlbyname(name, &value, &len, nullptr, 0) != 0 || len != sizeof(value))
         return -1;
     return value;
 }
@@ -323,7 +312,7 @@ uint64_t sysctl_uint64(const char* name)
 {
     uint64_t value = 0;
     std::size_t len = sizeof(value);
-    if (sysctlbyname(name, &value, &len, NULL, 0) != 0 || len != sizeof(value))
+    if (sysctlbyname(name, &value, &len, nullptr, 0) != 0 || len != sizeof(value))
         return 0;
     return value;
 }
@@ -331,10 +320,10 @@ uint64_t sysctl_uint64(const char* name)
 std::string sysctl_string(const char* name)
 {
     std::size_t len = 0;
-    if (sysctlbyname(name, NULL, &len, NULL, 0) != 0 || len == 0)
+    if (sysctlbyname(name, nullptr, &len, nullptr, 0) != 0 || len == 0)
         return std::string();
     std::string value(len, '\0');
-    if (sysctlbyname(name, &value[0], &len, NULL, 0) != 0)
+    if (sysctlbyname(name, &value[0], &len, nullptr, 0) != 0)
         return std::string();
     // len counts the trailing NUL, which does not belong in a std::string.
     value.resize(len > 0 ? len - 1 : 0);
@@ -380,7 +369,7 @@ void read_proc_cpuinfo(std::string& model, int& physical_cores,
         const std::size_t colon = line.find(':');
         if (colon == std::string::npos) {
             // Blank line: end of one processor block.
-            if (pkg >= 0 && core >= 0) cores.insert(std::make_pair(pkg, core));
+            if (pkg >= 0 && core >= 0) cores.insert(std::pair(pkg, core));
             pkg = core = -1;
             continue;
         }
@@ -398,7 +387,7 @@ void read_proc_cpuinfo(std::string& model, int& physical_cores,
             if (arm_part.empty()) arm_part = value;
         }
     }
-    if (pkg >= 0 && core >= 0) cores.insert(std::make_pair(pkg, core));
+    if (pkg >= 0 && core >= 0) cores.insert(std::pair(pkg, core));
 
     if (!cores.empty()) physical_cores = static_cast<int>(cores.size());
 }
@@ -422,8 +411,8 @@ int read_sysfs_physical_cores()
         if (core.empty()) continue;
         const std::string pkg =
             read_first_line((topo + "physical_package_id").c_str());
-        cores.insert(std::make_pair(pkg.empty() ? 0 : std::atoi(pkg.c_str()),
-                                    std::atoi(core.c_str())));
+        cores.insert(std::pair(pkg.empty() ? 0 : std::atoi(pkg.c_str()),
+                               std::atoi(core.c_str())));
     }
     closedir(dir);
 
@@ -468,7 +457,7 @@ std::string read_os_release()
     std::string id, version, line;
     while (std::getline(f, line)) {
         // Values may be quoted; both fields are single-word by spec.
-        std::string* out = NULL;
+        std::string* out = nullptr;
         std::string value;
         if (line.compare(0, 3, "ID=") == 0) { out = &id; value = line.substr(3); }
         else if (line.compare(0, 11, "VERSION_ID=") == 0) { out = &version; value = line.substr(11); }
@@ -594,7 +583,7 @@ int omp_team_size_now()
 
 std::string local_now()
 {
-    return local_stamp(std::time(NULL));
+    return local_stamp(std::time(nullptr));
 }
 
 // Free+inactive pages on macOS (free_count includes the speculative ones), MemAvailable
@@ -660,7 +649,7 @@ double ru_maxrss_gib()
 double sample_rss_gib(double& peak_rss_gib)
 {
     const double rss_gib = host_mem_rss_gib();
-    peak_rss_gib = std::max(peak_rss_gib, std::max(ru_maxrss_gib(), rss_gib));
+    peak_rss_gib = std::max({peak_rss_gib, ru_maxrss_gib(), rss_gib});
     return rss_gib;
 }
 
@@ -687,7 +676,7 @@ double host_load_avg_1m()
 #endif
 }
 
-double device_mem_used_dev_gib(const DeviceInfo& dev)
+double device_mem_used_dev_gib([[maybe_unused]] const DeviceInfo& dev)
 {
 #ifdef ACC
     if (dev.using_gpu && dev.mem_total_gib > 0) {
@@ -697,8 +686,6 @@ double device_mem_used_dev_gib(const DeviceInfo& dev)
         if (free_now)
             return dev.mem_total_gib - static_cast<double>(free_now) / BYTES_PER_GIB;
     }
-#else
-    (void)dev;
 #endif
     return 0;
 }
@@ -796,7 +783,8 @@ CpuInfo probe_cpu_info(bool wait_policy_from_des)
 }
 
 Manifest compose_manifest(const Param& param, const BuildInfo& build,
-                          const CpuInfo& cpu, const DeviceInfo& dev)
+                          const CpuInfo& cpu, const DeviceInfo& dev,
+                          const std::vector<std::pair<std::string, std::string> >* mpi)
 {
     Manifest m;
     Fields run;
@@ -823,6 +811,13 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
 
     Fields device;
     add(device, "kernel", dev.kernel);
+    // The neighbour-search structure of the remesh. No library name: "nano..." matches a
+    // case-blind search of the log for NaN.
+#if defined(ACC) && !defined(USEMPI)
+    add(device, "knn", "lbvh");
+#else
+    add(device, "knn", "kdtree");
+#endif
     // Outside the using_gpu block: "none" is why a run found no device.
     if (dev.acc_build)
         add(device, "visible_devices", dev.visible_devices);
@@ -854,6 +849,7 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
         add(threads, "omp_wait_policy_src", cpu.wait_policy_src);
     }
     add_section(m, "runtime.threads", threads);
+    if (mpi) add_section(m, "runtime.mpi", *mpi);
 
     // Only the variables that are set, OMP_WAIT_POLICY included where main() set it.
     const char* const env_names[] = {
@@ -866,11 +862,11 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
         "NVCOMPILER_ACC_DEVICE_TYPE", "NVCOMPILER_ACC_DEVICE_NUM"
     };
     Fields env;
-    for (std::size_t i = 0; i < sizeof(env_names) / sizeof(env_names[0]); ++i)
+    for (std::size_t i = 0; i < std::size(env_names); ++i)
         if (const char* v = std::getenv(env_names[i]))
             add(env, env_names[i], v);
     if (dev.acc_build)
-        for (std::size_t i = 0; i < sizeof(acc_env_names) / sizeof(acc_env_names[0]); ++i)
+        for (std::size_t i = 0; i < std::size(acc_env_names); ++i)
             if (const char* v = std::getenv(acc_env_names[i]))
                 add(env, acc_env_names[i], v);
     add_section(m, "runtime.env", env);
@@ -936,7 +932,7 @@ void write_manifest(const Param& param, const Manifest& manifest, bool keep_exis
     // replaces no frames, so it must not replace their record.
     const bool append = param.sim.is_restarting || keep_existing;
     std::FILE* f = open_manifest(filename, append ? "a" : "w", "run provenance");
-    if (f == NULL) return;
+    if (f == nullptr) return;
 
     // A seam between records, but none before the first (a restart into a new directory).
     std::fseek(f, 0, SEEK_END);
@@ -973,12 +969,14 @@ void write_manifest_end(const Param& param, const Manifest& manifest, const Vari
     // %.3g, not gib_or_unknown's %.1f: a small run's peak would read 0.0.
     if (peak_rss_gib > 0) add(end, "mem_peak_rss_gib", format_double("%.3g", peak_rss_gib));
 
-    // The screen's time summary: wall = init + compute + remesh + output + phase changes,
-    // compute being the remainder. Per step divides by this run's steps, not the resumed count
+    // The screen's time summary: wall = init + compute + remesh + output + phase changes
+    // + surface processes, compute being the remainder. Per step divides by this run's steps, not the resumed count
     // the screen uses.
     add_duration(end, "init_time", init_ns * 1e-9);
     add_duration(end, "compute_time", compute_ns * 1e-9);
-    add(end, "compute_sec_per_step", format_double("%.6g", compute_ns * 1e-9 / steps_this_run));
+    // Absent when this run made no step: max_steps = 0, or a restart from the last frame.
+    if (steps_this_run > 0)
+        add(end, "compute_sec_per_step", format_double("%.6g", compute_ns * 1e-9 / steps_this_run));
     add_duration(end, "remesh_time", var.func_time.remesh_time * 1e-9);
     // this run's, as remesh_time is; the log's "Remeshing starts (#N" counts the model's
     add(end, "remeshings", std::to_string(var.nremesh));
@@ -990,18 +988,25 @@ void write_manifest_end(const Param& param, const Manifest& manifest, const Vari
     add(end, "outputs", std::to_string(var.noutput));
     add(end, "output_sec_per_output",
         format_double("%.6g", var.func_time.output_time * 1e-9 / var.noutput));
-    // Absent when no phase change was timed (only mat.phase_change_option 3 is), as on screen.
-    if (var.nphasechange > 0) {
+    // As on screen: the time whenever it is nonzero, the count and average after a phase change.
+    if (var.nphasechange > 0 || var.func_time.phase_change_time > 0)
         add_duration(end, "phase_change_time", var.func_time.phase_change_time * 1e-9);
+    if (var.nphasechange > 0) {
         add(end, "phase_changes", std::to_string(var.nphasechange));
         add(end, "phase_change_sec_per_call",
             format_double("%.6g", var.func_time.phase_change_time * 1e-9 / var.nphasechange));
+    }
+    if (var.nsurface > 0) {
+        add_duration(end, "surface_time", var.func_time.surface_time * 1e-9);
+        add(end, "surface_process_calls", std::to_string(var.nsurface));
+        add(end, "surface_sec_per_call",
+            format_double("%.6g", var.func_time.surface_time * 1e-9 / var.nsurface));
     }
 
     // Appended to this run's record: after its start sections, before any restart's seam.
     const std::string filename(param.sim.modelname + ".manifest");
     std::FILE* f = open_manifest(filename, "a", "run end");
-    if (f == NULL) return;
+    if (f == nullptr) return;
     // The start record exists only in this file: one deleted or emptied during the run
     // gets it back from memory, so the end never stands alone.
     std::fseek(f, 0, SEEK_END);

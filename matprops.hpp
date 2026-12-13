@@ -2,20 +2,89 @@
 #define DYNEARTHSOL3D_MATPROPS_HPP
 
 #include "parameters.hpp"
+#include "unsaturated.hpp"
 
+
+// Depth of the last row of the PREM tables behind control.ref_pressure_option 1 and 2;
+// ref_pressure() extrapolates their last segment below it.
+constexpr double prem_max_depth = 2891e3;
 
 #pragma acc routine seq
 double ref_pressure(const Param& param, double z);
+double initial_porosity(const IC &ic, const int_vec &marker_counts);
+void initialize_porosity(const Param &param, Variables &var);
 
+// Cartesian shape of a Darcy or Fourier conductivity: the element's scalar
+// material coefficient times this symmetric positive-definite matrix.
+struct DiffusionShape {
+    DiffusionShape();
+    explicit DiffusionShape(const double_vec &components);
+    bool is_positive_definite() const;
+    void update_bound();
+
+    double matrix[NDIMS][NDIMS] = {};
+    double bound = 1;  // Largest absolute row sum, which bounds the eigenvalues.
+    bool anisotropic = false;
+
+    #pragma acc routine seq
+    void apply(const double *gradient, double scale, double *flux) const
+    {
+        for (int d = 0; d < NDIMS; ++d) {
+            if (!anisotropic) {
+                flux[d] = scale * gradient[d];
+            } else {
+                double sum = 0;
+                for (int k = 0; k < NDIMS; ++k) sum += matrix[d][k] * gradient[k];
+                flux[d] = scale * sum;
+            }
+        }
+    }
+
+    #pragma acc routine seq
+    double row_sum(const double g[NDIMS][NODES_PER_ELEM], int i) const
+    {
+        double gradient[NDIMS], projected[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) gradient[d] = g[d][i];
+        apply(gradient, 1, projected);
+        double row = 0;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            double a = 0;
+            for (int d = 0; d < NDIMS; ++d) a += projected[d] * g[d][j];
+            row += std::abs(a);
+        }
+        return row;
+    }
+};
+
+// True if two of the Cartesian shapes [xx, yy, zz, xy, xz, yz] differ in the
+// modeled dimensions; in 2D only the x-z plane counts.
+bool shapes_differ(const std::vector<double_vec> &shapes);
+
+using KelvinVector = std::array<double, KELVIN_DIM>;
+// TI rheology and transport shapes that differ between materials, on the host.
+struct MaterialAnisotropy;
 
 class MatProps
 {
 public:
     MatProps(const Param& param, const Variables& var);
+    MatProps(const MatProps&) = delete;
+    MatProps& operator=(const MatProps&) = delete;
     ~MatProps();
 
     const int rheol_type;
     const int nmat;
+    // Transport shape shared by all elements; conductivity_shape_at() and
+    // permeability_shape_at() give each element's own.
+    const DiffusionShape permeability_shape, conductivity_shape;
+    const bool has_conductivity_shape;
+    double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
+    double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
+
+    #pragma acc routine seq
+    const DiffusionShape& permeability_shape_at(int e) const;
+    #pragma acc routine seq
+    const DiffusionShape& conductivity_shape_at(int e) const;
 
     #pragma acc routine seq
     double bulkm(int e) const;
@@ -24,10 +93,24 @@ public:
     #pragma acc routine seq
     double visc(int e) const;
 
+    // TI rheology on the host. The stiffness bound is a row-sum norm of the
+    // element's stiffness on the Kelvin basis; the minimum viscosity ratio is
+    // over the modes of the element's materials.
+    double ti_stiffness_bound(int e) const;
+    double ti_min_viscosity_ratio(int e) const;
+    // Viscous work, when requested, is per unit volume over dt.
+    KelvinVector ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& stress,
+                                     double dt, double pressure_shift, double& viscosity,
+                                     double* viscous_work) const;
+
     #pragma acc routine seq
     double rho(int e) const;
     #pragma acc routine seq
     double cp(int e) const;
+    #pragma acc routine seq
+    double cp_fluid(int e) const;
+    #pragma acc routine seq
+    double vol_heat_capacity(int e) const;
     #pragma acc routine seq
     double k(int e) const;
 
@@ -35,19 +118,48 @@ public:
     #pragma acc routine seq
     double phi(int e) const;
     #pragma acc routine seq
+    double phi0(int e) const;
+    #pragma acc routine seq
     double perm(int e) const;
     #pragma acc routine seq
     double alpha_fluid(int e) const;
     #pragma acc routine seq
-    double beta_fluid(int e) const;
+    double alpha_solid(int e) const;
     #pragma acc routine seq
-    double rho_fluid(int e) const;
+    double beta_fluid(int e) const;
+    // Constant material reference density for Darcy gravity and mixture weight.
+    #pragma acc routine seq
+    double rho_fluid_reference(int e) const;
+    #pragma acc routine seq
+    static double rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
+                                      const double_vec *porosity);
     #pragma acc routine seq
     double mu_fluid(int e) const;
     #pragma acc routine seq
     double alpha_biot(int e) const;
     #pragma acc routine seq
+    double failure_pressure_coeff(int e) const;
+    #pragma acc routine seq
     double beta_mineral(int e) const;
+    bool has_nonporous_material = false;
+    #pragma acc routine seq
+    bool porous_material(int m) const { return porosity0[m] > 0; }
+    // Weight of material m in sharing an element's pores among its materials:
+    // its reference porosity, the pore volume per unit volume of its markers.
+    // Saturation and content weights read it here, so that a porosity that
+    // evolves per material changes only this accessor.
+    #pragma acc routine seq
+    double pore_share(int m) const { return porosity0[m]; }
+    // Intrinsic permeability of material m (m^2).
+    #pragma acc routine seq
+    double material_permeability(int m) const { return hydraulic_perm[m]; }
+    // Saturation law of material m; has_partial_saturation when any law is unsaturated.
+    #pragma acc routine seq
+    const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
+    const bool has_partial_saturation;
+    const bool use_saturated_heat_capacity;
+    // Partly saturated pores store fluid compressibility only in their water.
+    const bool saturation_weighted_storage;
 
     // rate-and-state friction parameters
     #pragma acc routine seq
@@ -59,16 +171,82 @@ public:
     #pragma acc routine seq
     double d_c(int e) const;
 
+    // The Mohr-Coulomb strength: amc = 2 c sqrt(N_phi), N_phi = (1+sin phi)/(1-sin phi), N_psi
+    // likewise for the dilation angle, and the tension cutoff.
+    struct Strength {
+        double amc, anphi, anpsi, ten_max;
+    };
+    // The strength and hardn, the change of cohesion per unit plastic strain.
+    struct PlasticProps {
+        Strength strength;
+        double hardn;
+    };
+
+    // Factors of the strength that depend only on the friction and dilation
+    // angles, so that a strength with fixed angles needs no trigonometry.
+    struct AngleFactors {
+        double anphi, anpsi, sqrt_anphi, tan_phi;
+        bool zero_friction;
+    };
+    // One linear piece of an element's weakening law, starting at plastic
+    // strain pls: the cohesion and the friction and dilation angles at pls,
+    // their change per unit plastic strain, and the plastic strain where the
+    // piece ends (the next pls0 or pls1 of the element's materials, or the
+    // largest double). A rate-and-state piece also keeps this step's rate and
+    // state terms, which stay fixed along it.
+    struct StrengthPiece {
+        double pls, end;
+        double cohesion, friction, dilation;
+        double dcohesion, dfriction, ddilation;
+        int rsf;              // 0: none; 1: rate and state; 2: frozen friction
+        double rsf_terms[2];  // added to tan(friction), in this order
+        AngleFactors factors;               // at pls
+        Strength strength;                  // at pls
+        bool has_slopes;                    // dfriction, ddilation and end are set
+
+        // Whether the friction or dilation angle changes along the piece.
+        #pragma acc routine seq
+        bool angles_change() const
+        {
+            return (rsf != 2 && dfriction != 0) || ddilation != 0;
+        }
+    };
     #pragma acc routine seq
-    void plastic_props(int e, double pls,
-                       double& amc, double& anphi, double& anpsi,
-                       double& hardn, double& ten_max) const;
+    StrengthPiece strength_piece(int e, double pls) const;
+    // The strength at pls only, for every element; complete_piece adds the
+    // angle slopes and the end once the element yields.
     #pragma acc routine seq
-    void plastic_props_rsf(int e, double pls,
-                       double& amc, double& anphi, double& anpsi,
-                       double& hardn, double& ten_max, double& slip_rate,
-                       double& dyn_fric_coeff, double& state_variable,
-                       double dt, int state_model, bool frozen_history = false) const;
+    StrengthPiece strength_here(int e, double pls) const;
+    #pragma acc routine seq
+    void complete_piece(int e, StrengthPiece& piece) const;
+    // Without frozen_history, advances state_variable by dt and sets dyn_fric_coeff from the
+    // rate and state. With it, an element with markers takes its friction angle from the stored
+    // dyn_fric_coeff and changes neither. An element without markers gets dyn_fric_coeff 0.
+    #pragma acc routine seq
+    PlasticProps plastic_props_rsf(int e, double pls, double slip_rate,
+                                   double& dyn_fric_coeff, double& state_variable,
+                                   double dt, int state_model, bool frozen_history = false) const;
+    // The rate-and-state piece at pls with this step's rate and state held
+    // fixed: no state update and no change to the stored friction coefficient.
+    #pragma acc routine seq
+    StrengthPiece rsf_strength_piece(int e, double pls, double slip_rate, double state_variable,
+                                     double dyn_fric_coeff, int state_model,
+                                     bool frozen_history) const;
+    // Strength at plastic strain piece.pls + offset, within the piece.
+    #pragma acc routine seq
+    Strength piece_strength(const StrengthPiece& piece, double offset) const;
+    // The strength of a piece over the offsets from x to y, for a cohesion that is not
+    // negative: the lowest and highest amc, anphi and ten_max, and bounds of the size of
+    // their second derivatives per unit plastic strain (for ten_max, of cohesion/tan_phi
+    // before the cap at tension_max; -1 where not known) and of the error of the lookup
+    // tables in them.
+    struct StrengthRange {
+        double amc[2], anphi[2], ten_max[2];
+        double curvature_amc, curvature_anphi, curvature_ten;
+        double error_amc, error_anphi, error_ten;
+    };
+    #pragma acc routine seq
+    StrengthRange piece_strength_range(const StrengthPiece& piece, double x, double y) const;
     #pragma acc routine seq
     void rsf_friction_from_state(int e, double pls, double slip_rate,
                                  double state_variable, double& dyn_fric_coeff,
@@ -76,25 +254,25 @@ public:
 
     // Rebuild the per-element property means if elemmarkers changed since the last call.
     // Must be called after ANYTHING that mutates elemmarkers, before the next read.
-    void refresh_elem_cache();
+    bool refresh_elem_cache();
 
     const bool is_plane_strain;
     const double visc_min;
     const double visc_max;
     const double tension_max;
     const double therm_diff_max;
-    double hydro_diff_max;
 
-    const static int rh_elastic = 1 << 0; // Decimal value 1
-    const static int rh_viscous = 1 << 1; // Decimal value 2
-    const static int rh_plastic = 1 << 2; // Decimal value 4
-    const static int rh_plastic2d = rh_plastic | 1 << 3; // Decimal value 12
-    const static int rh_rsf = 1 << 4; // Decimal value 16
-    const static int rh_maxwell = rh_elastic | rh_viscous; // Decimal value 3
-    const static int rh_ep = rh_elastic | rh_plastic; // Decimal value 5
-    const static int rh_evp = rh_elastic | rh_viscous | rh_plastic; // Decimal value 7
-    const static int rh_ep_rsf = rh_elastic | rh_plastic | rh_rsf;  // Decimal value 21
-    const static int rh_evp_rsf = rh_elastic | rh_viscous | rh_plastic | rh_rsf; // Decimal value 23
+    // rheol_type is a sum of these bits; the combinations are the cases of the stress update.
+    static constexpr int rh_elastic = 1 << 0;                   // 1
+    static constexpr int rh_viscous = 1 << 1;                   // 2
+    static constexpr int rh_plastic = 1 << 2;                   // 4
+    static constexpr int rh_plastic2d = rh_plastic | 1 << 3;    // 12
+    static constexpr int rh_rsf = 1 << 4;                       // 16
+    static constexpr int rh_maxwell = rh_elastic | rh_viscous;  // 3
+    static constexpr int rh_ep = rh_elastic | rh_plastic;       // 5
+    static constexpr int rh_evp = rh_elastic | rh_viscous | rh_plastic;           // 7
+    static constexpr int rh_ep_rsf = rh_elastic | rh_plastic | rh_rsf;            // 21
+    static constexpr int rh_evp_rsf = rh_elastic | rh_viscous | rh_plastic | rh_rsf;  // 23
 
 private:
 
@@ -109,6 +287,16 @@ private:
 
     double_vec rho0, alpha;
     double_vec bulk_modulus, shear_modulus;
+    MaterialAnisotropy *anisotropy = nullptr;  // null without TI rheology or per-material shapes
+    void refresh_anisotropy(int nelem);
+    struct CreepState { double temperature, pressure, rate; };
+    #pragma acc routine seq
+    CreepState creep_state(int e) const;
+    #pragma acc routine seq
+    double material_visc(int m, CreepState state) const;
+    // Marker mixture of the TI fluidities of element e, on the host.
+    template <class Add, class Scale>
+    double mix_fluidity(int e, Add add, Scale scale) const;
     double_vec visc_exponent, visc_coefficient, visc_activation_energy;
     double_vec visc_activation_volume;
 
@@ -116,53 +304,84 @@ private:
     // Pure function of visc_exponent / visc_coefficient, never mutated.
     double_vec visc_pow_edot, visc_coef_term, visc_nR;
 
-    // The hot means, rebuilt by refresh_elem_cache(): pure functions of elemmarkers.
-    // Not exhaustive -- rho/visc CANNOT be cached (T, stress, edot). Stride 8 keeps one
-    // element's slots in a 64 B line; seven separate arrays measured 1.6x slower.
-    static const int MP_STRIDE = 8;
-    enum { MPC_BULKM = 0, MPC_SHEARM, MPC_PHI, MPC_ALPHA_BIOT,
-           MPC_CP, MPC_K, MPC_BETA_FLUID };
+    // refresh_elem_cache() updates these material means from marker counts.
+    // Density and viscosity also depend on evolving fields.
+    static constexpr int MP_STRIDE = 8;  // One 64-byte stride per element.
+    enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
+                           MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
 
     // Flat copy of elemmarkers, kept ONLY to detect that it moved. A version counter
     // bumped by each mutation site would go stale the first time one is added.
     int_vec cache_markers;
     double_vec heat_capacity, therm_cond;
+    double_vec fluid_heat_capacity;
     double_vec pls0, pls1;
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1;
-
-    // hydraulic process
-    const double_vec &ppressure;
-    const double_vec &dppressure;
+    // Change of cohesion and friction and dilation angles per unit plastic
+    // strain on each material's weakening segment, built by the constructor.
+    double_vec cohesion_slope, friction_slope, dilation_slope;
 
     const double_vec &log_table;
     const double_vec &tan_table;
     const double_vec &sin_table;
 
-    double_vec porosity, hydraulic_perm, fluid_rho0;
+    const double_vec *porosity;
+    double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
-    double_vec biot_coeff, bulk_modulus_s;
+    double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
+    std::vector<SaturationLaw> saturation_laws;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;
     // double_vec static_friction_coefficient;
 
+    // Marker means at pls over n markers: cohesion, friction and dilation angles in degrees,
+    // and the cohesion slope; all zero without markers.
+    struct Weakening {
+        double cohesion, friction, dilation, hardening;
+        int n;
+    };
     #pragma acc routine seq
-    void plastic_weakening(int e, double pls,
-                           double &cohesion, double &friction_angle,
-                           double &dilation_angle, double &hardening) const;
+    Weakening weakening_means(int e, double pls) const;
 
+    // The means with the friction angle of rate and state; sets dyn_fric_coeff unless
+    // frozen_history, which takes the angle from it.
     #pragma acc routine seq
-    void plastic_weakening_rsf(int e, double pls,
-                           double &cohesion, double &dynamic_friction_angle,
-                           double &dilation_angle, double &hardening,
-                           double &slip_rate, double& dyn_fric_coeff,
-                           double& state_variable, int state_model, double dt, bool frozen_history = false) const;
+    Weakening plastic_weakening_rsf(int e, double pls, double slip_rate,
+                                    double& dyn_fric_coeff, double state_variable,
+                                    int state_model, bool frozen_history = false) const;
     #pragma acc routine seq
     void update_state_variable(int e, double slip_rate, double& state_variable,
                                double dt, int state_model) const;
+    // The rate and state terms added to tan(static friction).
+    #pragma acc routine seq
+    void rsf_terms(int e, double slip_rate, double state_variable, int state_model,
+                   double terms[2]) const;
+    // rsf selects the library trigonometry of rate-and-state instead of the
+    // tables of Mohr-Coulomb.
+    #pragma acc routine seq
+    AngleFactors angle_factors(double phi, double psi, bool rsf) const;
+    // The angle factors of the piece at friction angle phi and dilation angle
+    // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
+    #pragma acc routine seq
+    AngleFactors piece_factors(const StrengthPiece& piece, double phi, double psi) const;
+    // The cohesion and angle factors at plastic strain piece.pls + offset.
+    struct PiecePoint {
+        double cohesion;
+        AngleFactors factors;
+    };
+    #pragma acc routine seq
+    PiecePoint piece_point(const StrengthPiece& piece, double offset) const;
+    #pragma acc routine seq
+    Strength strength_from(double cohesion, const AngleFactors& factors) const;
+    #pragma acc routine seq
+    void finish_piece(StrengthPiece& piece) const;
+    // The strength of cohesion and angles phi and psi in degrees; rsf as for angle_factors.
+    #pragma acc routine seq
+    Strength derived_strength(double cohesion, double phi, double psi, bool rsf) const;
 };
 
 

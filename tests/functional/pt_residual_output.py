@@ -65,7 +65,7 @@ def before_rotation(coordinate, connectivity, stress, velocity, dt):
         else:
             spin = (gradient - gradient.T) / 2
             operator = np.column_stack([
-                stress_components(stress_tensor(basis) @ spin - spin @ stress_tensor(basis))
+                stress_components(spin @ stress_tensor(basis) - stress_tensor(basis) @ spin)
                 for basis in np.eye(6)])
         result[element] = np.linalg.solve(np.eye(len(stress[element])) + dt*operator, stress[element])
     return result

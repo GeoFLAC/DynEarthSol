@@ -4,6 +4,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "mpi_simulation.hpp"
 #include "markerset.hpp"
 #include "utils.hpp"
 #include "mesh.hpp"
@@ -13,17 +14,15 @@
 
 namespace {
 
-    void simple_subduction(const Param& param, const Variables& var, const MarkerSet& ms, int m, int& new_mt, int& hyd_inc)
-    {
-        const int mt_mantle = 0;
-        const int mt_serpentinized_mantle = 1;
-        const int mt_oceanic_crust = 2;
-        const int mt_eclogite = 3;
-        const int mt_sediment = 4;
-        const int mt_schist = 5;
-        const int mt_upper_continental_crust = 6;
-        const int mt_lower_continental_crust = 7;
+    constexpr int mt_mantle = 0;
+    constexpr int mt_serpentinized_mantle = 1;
+    constexpr int mt_oceanic_crust = 2;
+    constexpr int mt_eclogite = 3;
+    constexpr int mt_sediment = 4;
+    constexpr int mt_schist = 5;
 
+    void simple_subduction(const Param& param, const Variables& var, const MarkerSet& ms, int m, int& new_mt)
+    {
         double Z, P, T;
         ms.get_ZPT(param, var, m, Z, P, T);
 
@@ -36,12 +35,8 @@ namespace {
                 // Phase diagram from Hacker, 1996, Subduction: Top to Bottom
                 const double min_eclogite_T = 500 + 273;
                 const double transition_pressure = -0.3e9 + 2.2e6*T;
-                const double dehydration_T = 150 + 273;
                 if (T > min_eclogite_T && P > transition_pressure) {
                     new_mt = mt_eclogite;
-                }
-                else if (T > dehydration_T) {
-                    hyd_inc = 1;
                 }
             }
             break;
@@ -51,12 +46,8 @@ namespace {
                 // from sediment solidus in Nichols et al, 1994, Nature
                 const double min_schist_T = 650 + 273;
                 const double min_schist_Z = -20e3;
-                const double dehydration_T = 150 + 273;
                 if (T > min_schist_T && Z < min_schist_Z) {
                     new_mt = mt_schist;
-                }
-                else if (T > dehydration_T) {
-                    hyd_inc = 1;
                 }
             }
             break;
@@ -69,20 +60,6 @@ namespace {
                 const double min_serpentine_T = 550 + 273;
                 if (T > min_serpentine_T && P > transition_pressure) {
                     new_mt = mt_mantle;
-                    hyd_inc = 1;
-                }
-            }
-            break;
-        case mt_mantle:
-            {
-                const double min_serpentine_T = 550 + 273;
-                const int el = ms.get_elem(m);
-                // The hydrous marker set exists only with has_hydration_processes;
-                // without it no water is present, so the mantle stays dry.
-                if (T <= min_serpentine_T && param.control.has_hydration_processes &&
-                    (*var.hydrous_elemmarkers)[el][0]) {
-                    new_mt = mt_serpentinized_mantle;
-                    //hyd_inc = -1;
                 }
             }
             break;
@@ -176,7 +153,7 @@ namespace {
     }
 
     // serpentinite -> mantle (antigorite dehydration): outside the stability
-    // wedge, above 550 C (geoflac's threshold, which it gives no source for).
+    // wedge, at 550 C or hotter (geoflac's threshold; geoflac gives no source).
     #pragma acc routine seq
     bool serpentinite_to_mantle(double depth, double press, double T)
     {
@@ -196,9 +173,8 @@ namespace {
     }
 
     // unconsolidated sediment -> sedimentary rock (compaction/lithification).
-    // 80 C and 2 km: geoflac's thresholds, which it gives no source for. Both
-    // must hold, as in geoflac master until July 2026; geoflac now converts
-    // on either. Heuristic, untuned.
+    // The heuristic cutoffs come from geoflac. DES requires both 80 C and
+    // 2 km depth. geoflac converts when either cutoff is met.
     #pragma acc routine seq
     bool sediment_compaction(double depth, double press, double T)
     {
@@ -369,6 +345,8 @@ namespace {
     // rebuild, at the next quality check or remesh.
     void subduction_phase_changes(const Param& param, Variables& var, MarkerSet& ms)
     {
+        const int mpi_eb=0, mpi_ee=mpi_element_end(var);
+
         int n = ms.get_nmarkers();
         if (n == 0) return;
 
@@ -425,10 +403,10 @@ namespace {
         // this pass converts; see the function doc above).
 #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(param, var, ms, rule_kind, rule_to, serpentinize, vt, topo, lost)
+            shared(param, var, ms, rule_kind, rule_to, serpentinize, vt, topo, lost) firstprivate(mpi_eb,mpi_ee)
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int e=0; e<var.nelem; e++) {
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
+        for (int e=mpi_eb; e<mpi_ee; e++) {
             int nmarkers = (*var.markers_in_elem)[e].size();
             #pragma acc loop seq
             for (int i=0; i<nmarkers; i++) {
@@ -477,6 +455,9 @@ namespace {
 
         if (!serpentinize) return;
 
+#ifdef USEMPI
+        if (var.mpi && var.mpi->in_kernel()) var.mpi->maximum(wet_crust_lost.data(),wet_crust_lost.size());
+#endif
         // Between the passes, on the host: drop the flagged cells, then build
         // the wet-crust-below map pass 2 reads.
         for (int cell = 0; cell < vt->num_cells(); ++cell)
@@ -487,10 +468,10 @@ namespace {
         // Pass 2: mantle -> serpentinite.
 #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(param, var, ms, vt, topo, nsteps, wet_crust_below)
+            shared(param, var, ms, vt, topo, nsteps, wet_crust_below) firstprivate(mpi_eb,mpi_ee)
 #endif
-        #pragma acc parallel loop gang vector async
-        for (int e=0; e<var.nelem; e++) {
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
+        for (int e=mpi_eb; e<mpi_ee; e++) {
             int nmarkers = (*var.markers_in_elem)[e].size();
             #pragma acc loop seq
             for (int i=0; i<nmarkers; i++) {
@@ -589,6 +570,23 @@ void check_phase_transition_rules(const Param& param)
     }
 }
 
+
+void check_phase_transition_porosity(const Param& param)
+{
+    const auto check = [&](int from, int to) {
+        if (param.ic.porosity[from] != param.ic.porosity[to])
+            die_error(EXIT_CONFIG_VALUE, "Saturated hydraulics requires the same reference porosity ",
+                      "across phase transitions. Material ", from, " can convert to ", to, ".");
+    };
+    if (param.mat.phase_change_option == 1) {
+        check(mt_oceanic_crust, mt_eclogite);
+        check(mt_sediment, mt_schist);
+        check(mt_serpentinized_mantle, mt_mantle);
+    } else if (param.mat.phase_change_option == 3) {
+        for (const PhaseTransition &rule : build_phase_transition_rules(param))
+            check(rule.from, rule.to);
+    }
+}
 
 std::vector<const char*> phase_change_keys(const Param& param)
 {
@@ -710,48 +708,34 @@ void build_serpentinization_grid(const Param& param, Variables& var)
 }
 
 
-void phase_changes(const Param& param, Variables& var)
+static void change_phases(const Param& param, Variables& var)
 {
-    if (param.mat.nmat == 1 || param.mat.phase_change_option == 0) return; // no phase change        
-
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
 
     MarkerSet& ms = *(var.markersets[0]);
 
     if (param.mat.phase_change_option == 3) {
         // Its own two marker loops (device kernels in an ACC build), and
-        // geometric serpentinization needs the VirtualTopology grid. Timed on
-        // its own (rather than folded into a generic phase_changes timer), so
-        // its cost shows in the run summary.
-        const int64_t time_tmp = get_nanoseconds();
+        // geometric serpentinization needs the VirtualTopology grid.
         subduction_phase_changes(param, var, ms);
-        var.func_time.phase_change_time += get_nanoseconds() - time_tmp;
-        ++var.nphasechange;
-#ifdef NPROF
-        nvtxRangePop();
-#endif
         return;
     }
 
+    const int mpi_eb=0, mpi_ee=mpi_element_end(var);
     int is_error = 0;
 
-    #pragma acc parallel loop gang vector reduction(+:is_error) async
-    for (int e=0; e<var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:is_error) async firstprivate(mpi_eb,mpi_ee)
+    for (int e=mpi_eb; e<mpi_ee; ++e) {
         int nmarkers = (*var.markers_in_elem)[e].size();
         #pragma acc loop seq
         for (int i=0; i<nmarkers; ++i) {
             int m = (*var.markers_in_elem)[e][i];
             int current_mt = ms.get_mattype(m);
             int new_mt = current_mt;
-            int hyd_inc = 0;
-
 
             switch (param.mat.phase_change_option) {
             case 1:
-                simple_subduction(param, var, ms, m, new_mt, hyd_inc);
-                ms.set_tmp(m, hyd_inc);
+                simple_subduction(param, var, ms, m, new_mt);
                 // marker_loop_wrapper(param, var, ms, *var.elemmarkers, simple_subduction);
                 break;
             case 101:
@@ -772,59 +756,35 @@ void phase_changes(const Param& param, Variables& var)
 
     #pragma acc wait
 
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        is_error=var.mpi->sum(is_error);
+
+    }
+#endif
     if (is_error) {
         // validate_parameters() admits only the options this dispatch implements.
-        std::cerr << "Error: unknown phase_change_option: " << param.mat.phase_change_option << '\n';
-        die(EXIT_INTERNAL_UNREACHABLE);
+        die_error(EXIT_INTERNAL_UNREACHABLE, "unknown phase_change_option: ",
+                  param.mat.phase_change_option);
     }
 
-    if (param.control.has_hydration_processes) {
-        MarkerSet& hydms = *var.markersets[var.hydrous_marker_index];
-        auto& hydem = *var.hydrous_elemmarkers;
+}
 
-        for (int e=0; e<var.nelem; ++e) {
-            int nmarkers = (*var.markers_in_elem)[e].size();
-            for (int i=0; i<nmarkers; ++i) {
-                int m = (*var.markers_in_elem)[e][i];
 
-                if( ms.get_tmp(m) == 0) continue; 
+void phase_changes(const Param& param, Variables& var)
+{
+    if (param.mat.nmat == 1 || param.mat.phase_change_option == 0) return; // no phase change
 
-                // Dehydration metamorphism, hydrous marker is released.
-                const int el = ms.get_elem(m);
-                ConstShapefnAccessor eta = ms.get_eta(m);
-
-                // #pragma omp critical(phase_change_simple_subduction)
-                {
-                    // Add new marker, which has the same coordinate as the dehydrated marker
-                    hydms.append_marker(eta, el, 0, 0., 0., 0., 0., 0.);
-                    ++hydem[el][0];
-                }
-
-                /*** Disable hyd marker deletion
-                else if (param.control.has_hydration_processes && hyd_inc == -1) {
-                    const int el = ms.get_elem(m);
-                    // Find the hydrous marker belong to el
-                    int mh;
-                    for (mh=0; mh<hydms.get_nmarkers(); mh++) {
-                        if (hydms.get_elem(mh) == el) break;
-                    }
-                    if (mh >= hydms.get_nmarkers()) {
-                        die(EXIT_RUNTIME_LOOKUP, "hydrous marker phase change");
-                    }
-                    #pragma omp critical(phase_change_simple_subduction)
-                    {
-                        // delete the marker
-                        hydms.remove_marker(mh);
-                        --hydem[el][0];
-                    }
-                }
-                */
-            }
-        }
+    // Timed whole, for every option, so the run summary shows its cost. Under MPI
+    // that includes the op's gather to root and its redistribution: the time of the
+    // whole op replaces what the call on root's mesh inside it has added.
+    ScopedTimer timer(var.func_time.phase_change_time);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::PhaseChange, var, 0.0)) {
+        timer.exclusive();
+        return;
     }
-
-
-#ifdef NPROF
-    nvtxRangePop();
 #endif
+    change_phases(param, var);
+    ++var.nphasechange;
 }

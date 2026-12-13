@@ -4,11 +4,13 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <string>
 #include <sstream>
 #include <set>
+#include <utility>
 
 #ifdef THREED
 
@@ -16,15 +18,11 @@
 #include "tetgen/tetgen.h"
 #undef TETLIBRARY
 
-#ifdef USEMMG
 #include "mmg/mmg3d/libmmg3d.h"
-#endif
 
 #else // !THREED
 
-#ifdef USEMMG
 #include "mmg/mmg2d/libmmg2d.h"
-#endif
 
 #endif // THREED
 
@@ -59,6 +57,14 @@ const double sizefactor = 0.118;
 const double sizefactor = 0.433;
 #endif
 
+static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *points,
+                               int n_init_segments, const int *init_segments,
+                               const int *init_segflags, int n_regions, const double *regattr,
+                               double max_elem_size, int vertex_per_polygon,
+                               int &nnode, int &nelem, int &nseg, double *&pcoord,
+                               int *&pconnectivity, int *&psegment, int *&psegflag,
+                               double *&pregattr);
+
 
 namespace { // anonymous namespace
 
@@ -87,12 +93,17 @@ void set_verbosity_str(std::string &verbosity, int meshing_verbosity)
 }
 
 
+// Use fixed-point notation for both meshers because Triangle's -a parser
+// reads only digits and a decimal point.
 void set_volume_str(std::string &vol, double max_volume)
 {
     vol.clear();
     if (max_volume > 0) {
-        vol += 'a';
-        vol += std::to_string((long double)max_volume);
+        int decimals = 6;
+        if (max_volume < 0.1) decimals = 5 - static_cast<int>(std::floor(std::log10(max_volume)));
+        std::ostringstream s;
+        s << 'a' << std::fixed << std::setprecision(decimals) << (long double)max_volume;
+        vol += s.str();
     }
     else if (max_volume == 0) {
         // max_volume is set inside regional attributes (usu. read from poly files)
@@ -702,14 +713,14 @@ void triangulate_polygon
         std::cout << "The meshing option is: " << options << '\n';
 
     in.pointlist = const_cast<double*>(points);
-    in.pointattributelist = NULL;
-    in.pointmarkerlist = NULL;
+    in.pointattributelist = nullptr;
+    in.pointmarkerlist = nullptr;
     in.numberofpoints = npoints;
     in.numberofpointattributes = 0;
 
-    in.trianglelist = NULL;
-    in.triangleattributelist = NULL;
-    in.trianglearealist = NULL;
+    in.trianglelist = nullptr;
+    in.triangleattributelist = nullptr;
+    in.trianglearealist = nullptr;
     in.numberoftriangles = 0;
     in.numberofcorners = 3;
     in.numberoftriangleattributes = 0;
@@ -718,28 +729,28 @@ void triangulate_polygon
     in.segmentmarkerlist = const_cast<int*>(segflags);
     in.numberofsegments = nsegments;
 
-    in.holelist = NULL;
+    in.holelist = nullptr;
     in.numberofholes = 0;
 
     in.numberofregions = nregions;
     if( nregions > 0 )
         in.regionlist = const_cast<double*>(regionattributes);
     else
-        in.regionlist = NULL;
+        in.regionlist = nullptr;
 
-    out.pointlist = NULL;
-    out.pointattributelist = NULL;
-    out.pointmarkerlist = NULL;
-    out.trianglelist = NULL;
-    out.triangleattributelist = NULL;
-    out.neighborlist = NULL;
-    out.segmentlist = NULL;
-    out.segmentmarkerlist = NULL;
-    out.edgelist = NULL;
-    out.edgemarkerlist = NULL;
+    out.pointlist = nullptr;
+    out.pointattributelist = nullptr;
+    out.pointmarkerlist = nullptr;
+    out.trianglelist = nullptr;
+    out.triangleattributelist = nullptr;
+    out.neighborlist = nullptr;
+    out.segmentlist = nullptr;
+    out.segmentmarkerlist = nullptr;
+    out.edgelist = nullptr;
+    out.edgemarkerlist = nullptr;
 
     /*******************************/
-    triangulate(options.data(), &in, &out, NULL);
+    triangulate(options.data(), &in, &out, nullptr);
     /*******************************/
 
     *noutpoints = out.numberofpoints;
@@ -771,7 +782,6 @@ void set_3d_quality_str(std::string &quality, double max_ratio,
     }
 }
 
-#ifdef USEMMG
 struct CentroidCloud {
     const double *pts;  // AoS layout: x0,y0,z0, x1,y1,z1, ...
     int n;
@@ -896,7 +906,8 @@ static void compute_init_metric(
             if (r < 0 || r >= n_regions) r = 0;
             double vol = regattr[r * attr_stride + NDIMS + 1];
             // A region without a size constraint (.poly size <= 0) keeps each element's as-meshed
-            // size, as on the non-MMG path (a mesh.resolution fallback would refine the region).
+            // size, as a plain Triangle/TetGen initial mesh does (a mesh.resolution fallback would
+            // refine the region).
             double target = (vol > 0)
                 ? std::pow(vol / sizefactor, 1.0 / NDIMS)
                 : std::pow(elem_measure(coord, conn, e) / sizefactor, 1.0 / NDIMS);
@@ -1054,7 +1065,7 @@ static void mmg_refine_init_mesh_2d(
                 const int n = ck[e*NODES_PER_ELEM + k];
                 if (node_ref[n] != eref[e]) on_iface[n] = 1;
             }
-        typedef std::array<double, NDIMS> Point;
+        using Point = std::array<double, NDIMS>;
         auto point_at = [](const double *x) -> Point {
             Point p; std::copy(x, x + NDIMS, p.begin()); return p; };
         std::set<Point> vertex;   // exact: Triangle copies the input coordinates
@@ -1221,10 +1232,10 @@ static double signed_vol6(const double *a, const double *b, const double *c, con
          + u[2] * (v[0]*w[1] - v[1]*w[0]);
 }
 
-// 3D regions after an initial MMG pass: the nearest old centroid (adopt_initial_mmg_output) can
-// lie across a region boundary beside a flat element, so each element takes the region of the old
-// element containing its centroid, searched among the 64 nearest old centroids (heuristic: the
-// containing one ranked at most 26 in the meshes measured); none found keeps the nearest one's.
+// Transfer 3D region labels from the old element containing each new centroid.
+// Search up to 64 nearest old centroids as a heuristic (worst observed rank 26).
+// Keep the nearest old centroid's label if no containing element is found.
+// The containment check avoids crossing a region boundary beside a flat element.
 static void regions_by_containing_element(const std::vector<double> &old_coord,
                                           const std::vector<int> &old_conn,
                                           const std::vector<double> &old_reg,
@@ -1598,7 +1609,6 @@ static void refine_initial_side_walls(const Param &param, Variables &var,
     std::cout << "  Refined restored side walls of the initial mesh to ~resolution: "
               << nnode << " nodes, " << nelem << " elements\n";
 }
-#endif // USEMMG
 
 
 #ifdef THREED
@@ -1635,14 +1645,14 @@ void tetrahedralize_polyhedron
     //
 
     // NOTE: all tetgenio pointers will need to be
-    // reset to NULL to prevent double-free error
+    // reset to null to prevent double-free error
     tetgenio in;
     in.pointlist = const_cast<double*>(points);
     in.numberofpoints = npoints;
 
-    tetgenio::polygon *polys = NULL;
+    tetgenio::polygon *polys = nullptr;
     tetgenio::facet *fl;
-    if (facets == NULL) {
+    if (facets == nullptr) {
         polys = new tetgenio::polygon[nsegments];
         for (int i=0; i<nsegments; ++i) {
             polys[i].vertexlist = const_cast<int*>(&segments[i*vertex_per_polygon]);
@@ -1653,7 +1663,7 @@ void tetrahedralize_polyhedron
         for (int i=0; i<nsegments; ++i) {
             fl[i].polygonlist = &polys[i];
             fl[i].numberofpolygons = 1;
-            fl[i].holelist = NULL;
+            fl[i].holelist = nullptr;
             fl[i].numberofholes = 0;
         }
     }
@@ -1665,46 +1675,46 @@ void tetrahedralize_polyhedron
     in.facetmarkerlist = const_cast<int*>(segflags);
     in.numberoffacets = nsegments;
 
-    in.holelist = NULL;
+    in.holelist = nullptr;
     in.numberofholes = 0;
 
     in.numberofregions = nregions;
     if( nregions > 0 )
         in.regionlist = const_cast<double*>(regionattributes);
     else
-        in.regionlist = NULL;
+        in.regionlist = nullptr;
 
     tetgenio out;
     /*******************************/
-    tetrahedralize(options.data(), &in, &out, NULL, NULL);
+    tetrahedralize(options.data(), &in, &out, nullptr, nullptr);
     /*******************************/
 
-    // the destructor of tetgenio will free any non-NULL pointer
-    // set in.pointers to NULL to prevent double-free
-    in.pointlist = NULL;
-    in.facetmarkerlist = NULL;
-    in.facetlist = NULL;
-    in.regionlist = NULL;
-    if (facets == NULL) {
+    // the destructor of tetgenio will free any non-null pointer
+    // set in.pointers to null to prevent double-free
+    in.pointlist = nullptr;
+    in.facetmarkerlist = nullptr;
+    in.facetlist = nullptr;
+    in.regionlist = nullptr;
+    if (facets == nullptr) {
         delete [] polys;
         delete [] fl;
     }
 
     *noutpoints = out.numberofpoints;
     *outpoints = out.pointlist;
-    out.pointlist = NULL;
+    out.pointlist = nullptr;
 
     *ntriangles = out.numberoftetrahedra;
     *triangles = out.tetrahedronlist;
-    out.tetrahedronlist = NULL;
+    out.tetrahedronlist = nullptr;
 
     *noutsegments = out.numberoftrifaces;
     *outsegments = out.trifacelist;
     *outsegflags = out.trifacemarkerlist;
     *outregattr = out.tetrahedronattributelist;
-    out.trifacelist = NULL;
-    out.trifacemarkerlist = NULL;
-    out.tetrahedronattributelist = NULL;
+    out.trifacelist = nullptr;
+    out.trifacemarkerlist = nullptr;
+    out.tetrahedronattributelist = nullptr;
 
 }
 #endif
@@ -1712,18 +1722,18 @@ void tetrahedralize_polyhedron
 
 // Shared tail of every Triangle/TetGen-built initial mesh (points_to_mesh, the 3D .poly path):
 // refine_initial_weak_zone, refine_initial_side_walls (option 13), then var copies the buffers and
-// this function frees them. An imported .exo mesh (meshing_option 95) skips it.
+// this function frees them. An imported .exo mesh (meshing_option 95) skips it. delete[] is right
+// for the mesher's arrays: TetGen allocates them with new[], and the vendored Triangle's trimalloc
+// (triangle/triangle.c) with operator new[].
 void adopt_initial_mesh(const Param &param, Variables &var,
                         double *pcoord, int *pconnectivity, int *psegment, int *psegflag,
                         double *pregattr)
 {
-#ifdef USEMMG
     refine_initial_weak_zone(param, var, var.nnode, var.nelem, var.nseg,
                              pcoord, pconnectivity, psegment, psegflag, pregattr);
     if (param.mesh.remeshing_option == 13 && param.mesh.meshing_elem_shape == 0)
         refine_initial_side_walls(param, var, var.nnode, var.nelem, var.nseg,
                                   pcoord, pconnectivity, psegment, psegflag, pregattr);
-#endif
 
     var.coord = new array_t(pcoord, var.nnode);
     var.connectivity = new conn_t(pconnectivity, var.nelem);
@@ -1752,7 +1762,6 @@ void points_to_mesh(const Param &param, Variables &var,
     std::vector<double> coarse_regattr_vec;
     const double *coarse_regattr_ptr = regattr;
 
-#ifdef USEMMG
     if (param.mesh.use_mmg_init) {
         // Step 1: scale volume for coarse TetGen mesh
         if (max_elem_size > 0) {
@@ -1818,14 +1827,6 @@ void points_to_mesh(const Param &param, Variables &var,
                            var.nnode, var.nelem, var.nseg,
                            pcoord, pconnectivity, psegment, psegflag, pregattr);
     }
-#else // !USEMMG
-    points_to_new_mesh(param.mesh, npoints, points,
-                       n_init_segments, init_segments, init_segflags,
-                       nregions, regattr,
-                       max_elem_size, vertex_per_polygon,
-                       var.nnode, var.nelem, var.nseg,
-                       pcoord, pconnectivity, psegment, psegflag, pregattr);
-#endif
 
     adopt_initial_mesh(param, var, pcoord, pconnectivity, psegment, psegflag, pregattr);
 }
@@ -2065,6 +2066,20 @@ void new_mesh_refined_zone(const Param& param, Variables& var)
     const double z0 = std::max(m.refined_zonez.first, d / Lz);
     const double z1 = std::min(m.refined_zonez.second, 1 - d / Lz);
 
+    // An empty zone gives the mesher coincident corners and zero-length segments.
+    auto check_width = [d](const char *axis, double lo, double hi, double length) {
+        if (lo < hi) return;
+        die_error(EXIT_CONFIG_VALUE, "mesh.resolution = ", d, " leaves no refined zone along ",
+                  axis, ": the zone keeps one resolution from each end of mesh.", axis,
+                  "length = ", length, ". Lower mesh.resolution or widen mesh.refined_zone", axis,
+                  ".");
+    };
+    check_width("x", x0, x1, Lx);
+#ifdef THREED
+    check_width("y", y0, y1, Ly);
+#endif
+    check_width("z", z0, z1, Lz);
+
     const int npoints = 2 * 4 * (NDIMS - 1);
     double *points = new double[npoints*NDIMS];
 
@@ -2249,6 +2264,18 @@ void new_mesh_refined_zone(const Param& param, Variables& var)
 }
 
 
+// A segment's boundary flag is 0 or one of the nbdrytypes bits.
+static void check_bdryflag(int bdryflag, int lineno, const std::string &filename)
+{
+    if (bdryflag == 0) return;
+    for (int j=0; j<nbdrytypes; j++) {
+        if (bdryflag == 1 << j) return;
+    }
+    die_error(EXIT_CONFIG_DATA, "bdry_flag has multiple bits set in line ", lineno, " of '",
+              filename, "'");
+}
+
+
 void my_fgets(char *buffer, std::size_t size, std::FILE *fp,
               int &lineno, const std::string &filename)
 {
@@ -2257,14 +2284,11 @@ void my_fgets(char *buffer, std::size_t size, std::FILE *fp,
         ++ lineno;
         s = std::fgets(buffer, size, fp);
         if (! s) {
-            std::cerr << "Error: reading line " << lineno
-                      << " of '" << filename << "'\n";
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "reading line ", lineno, " of '", filename, "'");
         }
         if (std::strlen(buffer) == size-1 && buffer[size-2] != '\n') {
-            std::cerr << "Error: reading line " << lineno
-                      << " of '" << filename << "', line is too long.\n";
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "reading line ", lineno, " of '", filename,
+                      "', line is too long.");
         }
 
         // check for blank lines and comments
@@ -2297,40 +2321,37 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
 
     std::FILE *fp = std::fopen(param.mesh.poly_filename.c_str(), "r");
     if (! fp) {
-        std::cerr << "Error: Cannot open poly_filename '" << param.mesh.poly_filename << "'\n";
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "Cannot open poly_filename '", param.mesh.poly_filename, "'");
     }
 
     int lineno = 0;
     int n;
-    char buffer[2550];
+    char buffer[4096];
 
     // get header of node list
     int npoints;
     {
-        my_fgets(buffer, 2550, fp, lineno, param.mesh.poly_filename);
+        my_fgets(buffer, sizeof(buffer), fp, lineno, param.mesh.poly_filename);
 
         int dim, nattr, nbdrym;
         n = std::sscanf(buffer, "%d %d %d %d", &npoints, &dim, &nattr, &nbdrym);
         if (n != 4) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
 
         if (dim != NDIMS ||
             nattr != 0 ||
             nbdrym != 0) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
     // get node list
     double *points = new double[npoints * NDIMS];
     for (int i=0; i<npoints; i++) {
-        my_fgets(buffer, 2550, fp, lineno, param.mesh.poly_filename);
+        my_fgets(buffer, sizeof(buffer), fp, lineno, param.mesh.poly_filename);
 
         int k;
         double *x = &points[i*NDIMS];
@@ -2340,34 +2361,30 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         n = std::sscanf(buffer, "%d %lf %lf", &k, x, x+1);
 #endif
         if (n != NDIMS+1) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (k != i) {
-            std::cerr << "Error: node number is continuous from 0 at line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "node number is continuous from 0 at line ", lineno,
+                      " of '", param.mesh.poly_filename, "'");
         }
     }
 
     // get header of segment (facet) list
     int n_init_segments;
     {
-        my_fgets(buffer, 2550, fp, lineno, param.mesh.poly_filename);
+        my_fgets(buffer, sizeof(buffer), fp, lineno, param.mesh.poly_filename);
 
         int has_bdryflag;
         n = std::sscanf(buffer, "%d %d", &n_init_segments, &has_bdryflag);
         if (n != 2) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
 
         if (has_bdryflag != 1) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2376,59 +2393,55 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
     auto facets = new tetgenio::facet[n_init_segments];
     int *init_segflags = new int[n_init_segments];
     for (int i=0; i<n_init_segments; i++) {
-        my_fgets(buffer, 2550, fp, lineno, param.mesh.poly_filename);
+        my_fgets(buffer, sizeof(buffer), fp, lineno, param.mesh.poly_filename);
 
         auto &f = facets[i];
         int npolygons, nholes, bdryflag;
         n = std::sscanf(buffer, "%d %d %d", &npolygons, &nholes, &bdryflag);
         if (n != 3) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (npolygons <= 0 ||
             nholes != 0) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
-        if (bdryflag == 0) goto flag_ok;
-        for (int j=0; j<nbdrytypes; j++) {
-            if (bdryflag == 1 << j) goto flag_ok;
-        }
-        std::cerr << "Error: bdry_flag has multiple bits set in line " << lineno
-                  << " of '" << param.mesh.poly_filename << "'\n";
-        die(EXIT_CONFIG_DATA);
-    flag_ok:
+        check_bdryflag(bdryflag, lineno, param.mesh.poly_filename);
         init_segflags[i] = bdryflag;
 
         f.polygonlist = new tetgenio::polygon[npolygons];
         f.numberofpolygons = npolygons;
-        f.holelist = NULL;
+        f.holelist = nullptr;
         f.numberofholes = 0;
 
         for (int j=0; j<npolygons; j++) {
-            my_fgets(buffer, 4096, fp, lineno, param.mesh.poly_filename);
+            my_fgets(buffer, sizeof(buffer), fp, lineno, param.mesh.poly_filename);
 
-            std::istringstream inbuf(std::string(buffer, 4096));
+            std::istringstream inbuf(buffer);
             int nvertex;
-            inbuf >> nvertex;
+            // A failed read leaves its int unset, and every read after it too.
+            if (!(inbuf >> nvertex)) {
+                die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '",
+                          param.mesh.poly_filename, "'");
+            }
             if (nvertex < NODES_PER_FACET || nvertex > 9999) {
-                std::cerr << "Error: unsupported number of polygon points in line " << lineno
-                          << " of '" << param.mesh.poly_filename << "'\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "unsupported number of polygon points in line ",
+                          lineno, " of '", param.mesh.poly_filename, "'");
             }
 
             f.polygonlist[j].vertexlist = new int[nvertex];
             f.polygonlist[j].numberofvertices = nvertex;
             for (int k=0; k<nvertex; k++) {
-                inbuf >> f.polygonlist[j].vertexlist[k];
+                if (!(inbuf >> f.polygonlist[j].vertexlist[k])) {
+                    die_error(EXIT_CONFIG_DATA, "line ", lineno, " of '", param.mesh.poly_filename,
+                              "' has fewer than the ", nvertex, " polygon points it announces");
+                }
                 if (f.polygonlist[j].vertexlist[k] < 0 ||
                     f.polygonlist[j].vertexlist[k] >= npoints) {
-                    std::cerr << "Error: segment contains out-of-range node # [0-" << npoints
-                              <<"] in line " << lineno << " of '"
-                              << param.mesh.poly_filename << "'\n";
-                    die(EXIT_CONFIG_DATA);
+                    die_error(EXIT_CONFIG_DATA, "segment contains out-of-range node # [0-",
+                              npoints, "] in line ", lineno, " of '", param.mesh.poly_filename,
+                              "'");
                 }
             }
         }
@@ -2443,28 +2456,18 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int junk, bdryflag;
         n = std::sscanf(buffer, "%d %d %d %d", &junk, x, x+1, &bdryflag);
         if (n != NODES_PER_FACET+2) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
-        if (bdryflag == 0) goto flag_ok;
-        for (int j=0; j<nbdrytypes; j++) {
-            if (bdryflag == 1 << j) goto flag_ok;
-        }
-        std::cerr << "Error: bdry_flag has multiple bits set in line " << lineno
-                  << " of '" << param.mesh.poly_filename << "'\n";
-        die(EXIT_CONFIG_DATA);
-    flag_ok:
+        check_bdryflag(bdryflag, lineno, param.mesh.poly_filename);
         init_segflags[i] = bdryflag;
     }
     for (int i=0; i<n_init_segments; i++) {
         int *x = &init_segments[i*NODES_PER_FACET];
         for (int j=0; j<NODES_PER_FACET; j++) {
             if (x[j] < 0 || x[j] >= npoints) {
-                std::cerr << "Error: segment contains out-of-range node # [0-" << npoints
-                          <<"] in line " << lineno << " of '"
-                          << param.mesh.poly_filename << "'\n";
-                die(EXIT_CONFIG_DATA);
+                die_error(EXIT_CONFIG_DATA, "segment contains out-of-range node # [0-", npoints,
+                          "] in line ", lineno, " of '", param.mesh.poly_filename, "'");
             }
         }
     }
@@ -2477,15 +2480,13 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         int nholes;
         n = std::sscanf(buffer, "%d", &nholes);
         if (n != 1) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
 
         if (nholes != 0) {
-            std::cerr << "Error: unsupported value in line " << lineno
-                      << " of '" << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "unsupported value in line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2496,14 +2497,12 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
 
         n = std::sscanf(buffer, "%d", &nregions);
         if (n != 1) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'");
         }
         if (nregions <= 0) {
-            std::cerr << "Error: nregions <= 0, at line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "nregions <= 0, at line ", lineno, " of '",
+                      param.mesh.poly_filename, "'");
         }
     }
 
@@ -2521,9 +2520,8 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
         n = std::sscanf(buffer, "%d %lf %lf %lf %lf", &junk, x, x+1, x+2, x+3);
 #endif
         if (n != NDIMS+3) {
-            std::cerr << "Error: parsing line " << lineno << " of '"
-                      << param.mesh.poly_filename << "'. "<<NDIMS+3<<" values should be given but only "<<n<<" found.\n";
-            die(EXIT_CONFIG_DATA);
+            die_error(EXIT_CONFIG_DATA, "parsing line ", lineno, " of '", param.mesh.poly_filename,
+                      "'. ", NDIMS+3, " values should be given but only ", n, " found.");
         }
 
         if ( x[NDIMS] < 0 || x[NDIMS] >= param.mat.nmat ) {
@@ -2548,7 +2546,6 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
     double *pcoord, *pregattr;
     int *pconnectivity, *psegment, *psegflag;
 
-#ifdef USEMMG
     if (param.mesh.use_mmg_init) {
         // Step 1: scale volume for coarse TetGen mesh
         double coarse_max_elem_size = max_elem_size;
@@ -2579,7 +2576,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
                                   param.mesh.meshing_verbosity,
                                   0, // HARDCODED optlevel=0 for coarse mesh
                                   npoints, n_init_segments, points,
-                                  NULL, init_segflags,
+                                  nullptr, init_segflags,
                                   facets,
                                   nregions, coarse_regattr_ptr,
                                   &var.nnode, &var.nelem, &var.nseg,
@@ -2598,27 +2595,13 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
                                   param.mesh.meshing_verbosity,
                                   param.mesh.tetgen_optlevel,
                                   npoints, n_init_segments, points,
-                                  NULL, init_segflags,
+                                  nullptr, init_segflags,
                                   facets,
                                   nregions, regattr,
                                   &var.nnode, &var.nelem, &var.nseg,
                                   &pcoord, &pconnectivity,
                                   &psegment, &psegflag, &pregattr);
     }
-#else // !USEMMG
-    tetrahedralize_polyhedron(param.mesh.max_ratio,
-                              param.mesh.min_tet_angle, max_elem_size,
-                              0,
-                              param.mesh.meshing_verbosity,
-                              param.mesh.tetgen_optlevel,
-                              npoints, n_init_segments, points,
-                              NULL, init_segflags,
-                              facets,
-                              nregions, regattr,
-                              &var.nnode, &var.nelem, &var.nseg,
-                              &pcoord, &pconnectivity,
-                              &psegment, &psegflag, &pregattr);
-#endif
 
     adopt_initial_mesh(param, var, pcoord, pconnectivity, psegment, psegflag, pregattr);
 #else
@@ -2662,8 +2645,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
                          &IO_word_size, /* IO word size */
                          &version); /* ExodusII library version */
     if (exoid < 0) {
-        std::cerr << "Error: Cannot open exo_filename '" << param.mesh.exo_filename << "'\n";
-        die(EXIT_IO_OPEN);
+        die_error(EXIT_IO_OPEN, "Cannot open exo_filename '", param.mesh.exo_filename, "'");
     }
 
     // Read database parameters.
@@ -2674,8 +2656,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     error = ex_get_init (exoid, title, &num_dim, &num_nodes, &num_elem,
                          &num_elem_blk, &num_node_sets, &num_side_sets);
     if( error != 0 ) {
-        std::cerr << "Error: Unable to read database parameters from '" << param.mesh.exo_filename << std::endl;
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "Unable to read database parameters from '", param.mesh.exo_filename);
     }
     var.nnode = num_nodes;
     var.nelem = num_elem;
@@ -2697,8 +2678,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
 
     error = ex_get_coord (exoid, x, y, z);
     if( error != 0 ) {
-        std::cerr << "Error: Unable to read coordinates from '" << param.mesh.exo_filename << "'\n";
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "Unable to read coordinates from '", param.mesh.exo_filename, "'");
     }
 
     // assign node coordinates to var.coord.
@@ -2728,8 +2708,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     // - Read element block ids.
     error = ex_get_ids (exoid, EX_ELEM_BLOCK, ids);
     if( error != 0 ) {
-        std::cerr << "Error: Unable to get element block ids." << std::endl;
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "Unable to get element block ids.");
     }
     // - Read element block parameters.
     for (int i=0; i<num_elem_blk; i++) {
@@ -2743,8 +2722,9 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
             die(EXIT_IO_RW);
         }
         if( NODES_PER_ELEM != num_nodes_per_elem[i] ) {
-            std::cerr << "Error: Element has " << num_nodes_per_elem[i] << " nodes per element but should have "<<NODES_PER_ELEM<<" because element type should be uniformly tetrahedral."<< std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Element has ", num_nodes_per_elem[i],
+                      " nodes per element but should have ", NODES_PER_ELEM,
+                      " because element type should be uniformly tetrahedral.");
         }
     }
 
@@ -2767,7 +2747,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     }
 
     // - Read and append element connectivity
-    int* connect[num_elem_blk];
+    std::vector<int*> connect(num_elem_blk);
     for (int i=0; i<num_elem_blk; i++) {
         connect[i] = (int *) calloc((num_nodes_per_elem[i] * num_elem_in_block[i]), sizeof(int));
         error = ex_get_conn (exoid, EX_ELEM_BLOCK, ids[i], connect[i], 0, 0);
@@ -2811,31 +2791,29 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
     // - Read side set ids.
     error = ex_get_ids (exoid, EX_SIDE_SET, ids);
     if( error != 0 ) {
-            std::cerr << "Error: Unable to get side set ids." << std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Unable to get side set ids.");
     }
     var.nseg = 0;
     for(int i=0; i<num_side_sets; i++) {
         error = ex_get_set_param (exoid, EX_SIDE_SET, ids[i], &(num_sides_in_set[i]),
                                        &(num_df_in_set[i]));
         if( error != 0 ) {
-            std::cerr << "Error: Unable to read "<<i<<"-th side set parameters." << std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Unable to read ", i, "-th side set parameters.");
         }
         var.nseg += num_sides_in_set[i];
     }
     std::cerr <<" Numbers of segments are " << var.nseg <<"."<<std::endl;
 
     // list of elements in the side set
-    int *elem_list[num_side_sets];
+    std::vector<int*> elem_list(num_side_sets);
     // list of facets (sides) of a corresponding element in the side set
-    int *side_list[num_side_sets];
+    std::vector<int*> side_list(num_side_sets);
     // list of the number of nodes of a facet. Uniformly 3 in DES.
-    int *node_cnt_list[num_side_sets];
+    std::vector<int*> node_cnt_list(num_side_sets);
     // list of node IDs of the facet-composing nodes
-    int *node_list[num_side_sets];
+    std::vector<int*> node_list(num_side_sets);
     // list of distribution factors
-    float *dist_fact[num_side_sets];
+    std::vector<float*> dist_fact(num_side_sets);
 
     for(int i=0; i<num_side_sets; i++) {
         elem_list[i]     = (int *) calloc(num_sides_in_set[i], sizeof(int));
@@ -2848,10 +2826,9 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
         // Note: The # of elements is same as # of sides!
         error = ex_get_set (exoid, EX_SIDE_SET, ids[i], elem_list[i], side_list[i]);
         if( error != 0 ) {
-            std::cerr << "Error: Unable to read "<< i <<"-th side set." << std::endl;
-            die(EXIT_IO_RW);
+            die_error(EXIT_IO_RW, "Unable to read ", i, "-th side set.");
         }
-        if (num_df_in_set != NULL) {
+        if (num_df_in_set != nullptr) {
             error = ex_get_set_dist_fact (exoid, EX_SIDE_SET, ids[i], dist_fact[i]);
             if( error != 0 ) {
                 std::cerr << "Error: Unable to read "<< i;
@@ -2879,7 +2856,7 @@ void new_mesh_from_exofile(const Param& param, Variables& var)
             const int side_num = side_list[i][j] - 1;
             for (int k=0; k<NODES_PER_FACET; k++) { // 3 nodes per triangular facet
                 const int local_node_number = local_node_list[side_num][k] - 1;
-                (*var.segment)[ start + j][k] = (*var.connectivity)[elem_num][local_node_number] - 1;
+                (*var.segment)[ start + j][k] = (*var.connectivity)[elem_num][local_node_number];
             }
             (*var.segflag)[start + j][0] = ids[i];
         }
@@ -2990,12 +2967,13 @@ void create_equilateral_segments(const Variables& var, int_vec &segments, int_ve
     }
 }
 
-void points_to_new_mesh(const Mesh &mesh, int npoints, const double *points,
-                        int n_init_segments, const int *init_segments, const int *init_segflags,
-                        int n_regions, const double *regattr,
-                        double max_elem_size, int vertex_per_polygon,
-                        int &nnode, int &nelem, int &nseg, double *&pcoord,
-                        int *&pconnectivity, int *&psegment, int *&psegflag, double *&pregattr)
+static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *points,
+                               int n_init_segments, const int *init_segments,
+                               const int *init_segflags, int n_regions, const double *regattr,
+                               double max_elem_size, int vertex_per_polygon,
+                               int &nnode, int &nelem, int &nseg, double *&pcoord,
+                               int *&pconnectivity, int *&psegment, int *&psegflag,
+                               double *&pregattr)
 {
 #ifdef THREED
 
@@ -3006,7 +2984,7 @@ void points_to_new_mesh(const Mesh &mesh, int npoints, const double *points,
                               mesh.tetgen_optlevel,
                               npoints, n_init_segments, points,
                               init_segments, init_segflags,
-                              NULL,
+                              nullptr,
                               n_regions, regattr,
                               &nnode, &nelem, &nseg,
                               &pcoord, &pconnectivity,
@@ -3037,32 +3015,6 @@ void points_to_new_mesh(const Mesh &mesh, int npoints, const double *points,
 }
 
 
-void points_to_new_surface(const Mesh &mesh, int npoints, const double *points,
-                           int n_init_segments, const int *init_segments, const int *init_segflags,
-                           int n_regions, const double *regattr,
-                           double max_elem_size, int vertex_per_polygon,
-                           int &nnode, int &nelem, int &nseg, double *&pcoord,
-                           int *&pconnectivity, int *&psegment, int *&psegflag, double *&pregattr)
-{
-#ifdef THREED
-    /* For triangulation of boundary surfaces in 3D */
-
-    triangulate_polygon(mesh.min_angle, max_elem_size,
-                        mesh.meshing_verbosity, mesh.max_steiner_factor,
-                        npoints, n_init_segments, points,
-                        init_segments, init_segflags,
-                        n_regions, regattr,
-                        &nnode, &nelem, &nseg,
-                        &pcoord, &pconnectivity,
-                        &psegment, &psegflag, &pregattr);
-
-    if (nelem <= 0) {
-        die(EXIT_MESH_TETGEN, "surface triangulation failed");
-    }
-#endif
-}
-
-
 void discard_internal_segments(int &nseg, segment_t &segment, segflag_t &segflag)
 {
     int n = 0;
@@ -3090,7 +3042,7 @@ void discard_internal_segments(int &nseg, segment_t &segment, segflag_t &segflag
 void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
                       segment_t &segment, regattr_t *regattr, double_vec *init_elem_size_n)
 /* Note: the last argument is a pointer to regional attribute. If the pointer
- * is not NULL (when the initial mesh is created, before creating markers),
+ * is not null (when the initial mesh is created, before creating markers),
  * regattr is renumbered.
  */
 {
@@ -3173,7 +3125,7 @@ void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
         for(int j=0; j<NDIMS; j++)
             coord2[i][j] = coord[n][j];
     }
-    coord.steal_ref(coord2);
+    coord = std::move(coord2);
 
     conn_t conn2(nelem);
     for(int i=0; i<nelem; i++) {
@@ -3183,7 +3135,7 @@ void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
             conn2[i][j] = nd_inv[k];
         }
     }
-    connectivity.steal_ref(conn2);
+    connectivity = std::move(conn2);
 
     segment_t seg2(nseg);
     for(int i=0; i<nseg; i++) {
@@ -3192,15 +3144,15 @@ void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
             seg2[i][j] = nd_inv[k];
         }
     }
-    segment.steal_ref(seg2);
+    segment = std::move(seg2);
 
-    if (regattr != NULL) {
+    if (regattr != nullptr) {
         regattr_t regattr2(nelem);
         for(int i=0; i<nelem; i++) {
             int n = el_idx[i];
             regattr2[i][0] = (*regattr)[n][0];
         }
-        regattr->steal_ref(regattr2);
+        *regattr = std::move(regattr2);
     }
 
     if (init_elem_size_n != nullptr) {
@@ -3230,26 +3182,19 @@ void create_boundary_flags2(uint_vec &bcflag, int nseg,
 
 void create_boundary_flags(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // allocate and init to 0
     if (var.bcflag) delete var.bcflag;
     var.bcflag = new uint_vec(var.nnode);
 
     create_boundary_flags2(*var.bcflag, var.segment->size(),
                            *var.segment, *var.segflag);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void create_boundary_nodes(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     /* var.bnodes[i] contains a list of nodes on the i-th boundary.
      * (See constants.hpp for the order of boundaries.)
      */
@@ -3268,16 +3213,11 @@ void create_boundary_nodes(Variables& var)
     //     print(std::cout, var.bnodes[j]);
     //     std::cout << '\n';
     // }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void create_top_elems(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     const int top_bdry = iboundz1;
     const int_vec& top_tmp = *var.bnodes[top_bdry];
     const std::size_t ntop = top_tmp.size();
@@ -3323,9 +3263,6 @@ void create_top_elems(Variables& var)
     else
         var.top_elems = new int_vec(telems.begin(), telems.end());
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Inverse of elem_and_nodes, which the caller must have filled. Same two passes
@@ -3384,28 +3321,26 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
     );
     for (size_t i=0;i<ntop;i++)
         top_nodes[i] = top_tmp[top_ind[i]];
-    delete surfinfo.top_nodes;
-    surfinfo.top_nodes =  new int_vec(top_nodes.begin(),top_nodes.end());
+    renew(surfinfo.top_nodes, top_nodes.begin(),top_nodes.end());
 
-    // create globle --> local map
+    renew(surfinfo.dh, ntop,0.);
+    renew(surfinfo.dhacc, var.nnode,0);
+    renew(surfinfo.top_facet_elems, etop,0);
+    renew(surfinfo.elem_and_nodes, etop);
+
+    renew(surfinfo.total_dx, var.nnode,0.);
+    renew(surfinfo.total_slope, var.nnode,0.);
+
+    index_surface(var, surfinfo);
+}
+
+
+void index_surface(const Variables& var, SurfaceInfo& surfinfo)
+{
+    const size_t etop = var.bfacets[iboundz1]->size();
     surfinfo.arctop_nodes.clear();
-    for (size_t i=0; i<ntop; i++)
+    for (int i=0; i<surfinfo.ntop; i++)
         surfinfo.arctop_nodes[(*surfinfo.top_nodes)[i]] = i;
-    
-    delete surfinfo.dh;
-    surfinfo.dh = new double_vec(ntop,0.);
-    delete surfinfo.dhacc;
-    surfinfo.dhacc = new double_vec(var.nnode,0);
-    delete surfinfo.top_facet_elems;
-    surfinfo.top_facet_elems = new int_vec(etop,0);
-    delete surfinfo.elem_and_nodes;
-    surfinfo.elem_and_nodes = new segment_t(etop);
-
-    delete surfinfo.total_dx;
-    surfinfo.total_dx = new double_vec(var.nnode,0.);
-    delete surfinfo.total_slope;
-    surfinfo.total_slope = new double_vec(var.nnode,0.);
-
 
     for (size_t i=0; i<etop; i++) {
         (*surfinfo.top_facet_elems)[i] = (*(var.bfacets[iboundz1]))[i].first;
@@ -3417,9 +3352,35 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
             (*surfinfo.elem_and_nodes)[i][k] =
                 surfinfo.arctop_nodes[(*var.connectivity_surface)[i][k]];
     }
-    create_support_surf(surfinfo, ntop, etop);
-
+    create_support_surf(surfinfo, surfinfo.ntop, etop);
 }
+
+void create_surface_connectivity(Variables& var)
+{
+    int etop = var.bfacets[iboundz1]->size();
+    // first call: allocate; after a remesh: replace the contents, keeping the object
+    if (var.connectivity_surface)
+        *var.connectivity_surface = conn_t(etop);
+    else
+        var.connectivity_surface = new conn_t(etop);
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var,NODE_OF_FACET,etop)
+#endif
+    // MPI mesh management runs on the root CPU; the compact GPU fields are
+    // populated after topology and boundary facets have been constructed.
+#if !defined(ACC) || !defined(USEMPI)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+#endif
+    for (int i=0; i<etop; ++i) {
+        int e = (*var.bfacets[iboundz1])[i].first;
+        int f = (*var.bfacets[iboundz1])[i].second;
+        for (int j=0; j<NODES_PER_FACET; ++j) {
+            (*var.connectivity_surface)[i][j] = (*var.connectivity)[e][ NODE_OF_FACET[f][j] ];
+        }
+    }
+}
+
 
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo)
 {
@@ -3455,14 +3416,9 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.surf_diff = param.control.surface_diffusivity;
     surfinfo.diff_ratio_terrig = param.control.surf_diff_ratio_terrig;
     surfinfo.diff_ratio_marine = param.control.surf_diff_ratio_marine;
-    surfinfo.depo_universal = param.control.surf_depo_universal;
     surfinfo.terrig_diffusivity = param.control.terrig_sediment_diffusivity;
     surfinfo.terrig_dpeth_coeff = param.control.terrig_depth_coefficient;
 
-    // create globle --> local map
-    surfinfo.arctop_nodes.clear();
-    for (size_t i=0; i<ntop; i++)
-        surfinfo.arctop_nodes[(*surfinfo.top_nodes)[i]] = i;
     surfinfo.dh = new double_vec(ntop,0.);
     surfinfo.dhacc = new double_vec(var.nnode,0);
     surfinfo.edvacc_surf = new double_vec(etop,0);
@@ -3474,185 +3430,89 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.total_dx = new double_vec(var.nnode,0.);
     surfinfo.total_slope = new double_vec(var.nnode,0.);
 
-    for (size_t i=0; i<etop; i++) {
-        (*surfinfo.top_facet_elems)[i] = (*(var.bfacets[iboundz1]))[i].first;
-
-        // Same facets in the same order, so connectivity_surface has already gathered
-        // this facet's global node ids: elem_and_nodes is just those mapped into the
-        // surface numbering -- one contiguous read, not a second random gather.
-        for (int k=0; k<NDIMS; k++)
-            (*surfinfo.elem_and_nodes)[i][k] =
-                surfinfo.arctop_nodes[(*var.connectivity_surface)[i][k]];
-    }
-    create_support_surf(surfinfo, ntop, etop);
+    index_surface(var, surfinfo);
 
     //***** to do *****
 //    surface_edhacc_geometry_interpolation(var,info);
 
 }
-namespace {
-
-    struct OrderedInt
-    {
-#ifdef THREED
-        int a, b, c;
-        OrderedInt(int x, int y, int z)
-        {
-            // ensure that a < b < c
-            if (x < y) {
-                if (y < z)
-                    a = x, b = y, c = z;
-                else {
-                    if (x < z)
-                        a = x, b = z, c = y;
-                    else
-                        a = z, b = x, c = y;
-                }
-            }
-            else {
-                if (x < z)
-                    a = y, b = x, c = z;
-                else {
-                    if (y < z)
-                        a = y, b = z, c = x;
-                    else
-                        a = z, b = y, c = x;
-                }
-            }
-        }
-
-        bool operator==(OrderedInt &rhs)
-        {
-            return a==rhs.a && b==rhs.b && c==rhs.c;
-        }
-
-#else
-
-        int a, b;
-        OrderedInt(int x, int y)
-        {
-            // ensure that a < b
-            if (x < y)
-                a = x, b = y;
-            else
-                a = y, b = x;
-        }
-
-        bool operator==(OrderedInt &rhs)
-        {
-            return a==rhs.a && b==rhs.b;
-        }
-#endif
-    };
-}
 
 
 void create_boundary_facets(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     /* var.bfacets[i] contains a list of facets (or segments in 2D)
      * on the i-th boundary. (See constants.hpp for the order of boundaries.)
      */
 
-    // Looping through var.segment
-    #pragma omp parallel default(none) shared(var, NODE_OF_FACET, std::cerr) // TODO: fix no deterministic behavior
-    {
-        // local storage for each thread
-        int_pair_vec bfacet_local[nbdrytypes];
-
-        #pragma omp for nowait
-        for (int i=0; i<var.nseg; ++i) {
-            uint flag = static_cast<uint>((*var.segflag)[i][0]);
-            if ((flag & BOUND_ANY) == 0) continue; // not a boundary facet
-            // Nodes of this facet
-            OrderedInt af((*var.segment)[i][0], (*var.segment)[i][1]
-#ifdef THREED
-                          , (*var.segment)[i][2]
-#endif
-                          );
-
-            // Finding the corresponding element and facet #
-            bool found = false;
-            for (int e=0; e<var.nelem && !found; ++e) {
-                ConstConnAccessor conn = (*var.connectivity)[e];
-                for (int f=0; f<FACETS_PER_ELEM && !found; ++f) {
-                    uint facet_flag = (*var.bcflag)[conn[NODE_OF_FACET[f][0]]] &
-                                      (*var.bcflag)[conn[NODE_OF_FACET[f][1]]]
-#ifdef THREED
-                                      & (*var.bcflag)[conn[NODE_OF_FACET[f][2]]]
-#endif
-                                      ;
-
-                    if ((flag & facet_flag) == 0U) continue; // skip
-
-                    OrderedInt bf(conn[NODE_OF_FACET[f][0]], conn[NODE_OF_FACET[f][1]]
-#ifdef THREED
-                                  , conn[NODE_OF_FACET[f][2]]
-#endif
-                                  );
-                    if (af == bf) {
-                        for (int k=0; k<nbdrytypes; ++k) {
-                            if (flag == (1U << k)) {
-                                bfacet_local[k].emplace_back(e, f);
-                                found = true; // break out of nested loops
-                                break;
-                            }
-                        }
-                    }
-                }
+    // Element facets whose nodes share a boundary flag, sorted by their node
+    // ids, then by element and facet: the first match of a key is the one a
+    // scan over all elements would find.
+    using facet_key = std::array<int,NODES_PER_FACET>;
+    struct Candidate {
+        facet_key key;
+        int e, f;
+        uint flag;
+    };
+    std::vector<Candidate> candidates;
+    for (int e=0; e<var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        for (int f=0; f<FACETS_PER_ELEM; ++f) {
+            Candidate c;
+            c.flag = (*var.bcflag)[conn[NODE_OF_FACET[f][0]]];
+            for (int j=0; j<NODES_PER_FACET; ++j) {
+                c.key[j] = conn[NODE_OF_FACET[f][j]];
+                c.flag &= (*var.bcflag)[c.key[j]];
             }
-            // not found
-            if (!found) {
-                #pragma omp critical
-                {
-                    std::cerr << "Error: " << i << "-th segment is not on any element\n";
-                    die(EXIT_INTERNAL_UNREACHABLE);
+            if ((c.flag & BOUND_ANY) == 0U) continue;
+            std::sort(c.key.begin(), c.key.end());
+            c.e = e;
+            c.f = f;
+            candidates.push_back(c);
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) {
+                  if (a.key != b.key) return a.key < b.key;
+                  return a.e < b.e || (a.e == b.e && a.f < b.f);
+              });
+
+    // Looping through var.segment, in its order
+    for (int i=0; i<var.nseg; ++i) {
+        uint flag = static_cast<uint>((*var.segflag)[i][0]);
+        if ((flag & BOUND_ANY) == 0) continue; // not a boundary facet
+        facet_key af;
+        for (int j=0; j<NODES_PER_FACET; ++j)
+            af[j] = (*var.segment)[i][j];
+        std::sort(af.begin(), af.end());
+
+        // Finding the corresponding element and facet #
+        bool found = false;
+        auto c = std::lower_bound(candidates.begin(), candidates.end(), af,
+                                  [](const Candidate &a, const facet_key &k) { return a.key < k; });
+        for (; c != candidates.end() && c->key == af && !found; ++c) {
+            if ((flag & c->flag) == 0U) continue; // skip
+            for (int k=0; k<nbdrytypes; ++k) {
+                if (flag == (1U << k)) {
+                    var.bfacets[k]->emplace_back(c->e, c->f);
+                    found = true;
+                    break;
                 }
             }
         }
-
-        // Merge local results into global results
-        #pragma omp critical
-        {
-            for (int k = 0; k < nbdrytypes; ++k) {
-                var.bfacets[k]->insert(
-                    var.bfacets[k]->end(),
-                    bfacet_local[k].begin(),
-                    bfacet_local[k].end());
-            }
-        }
-
-        #pragma omp barrier
-
-        #pragma omp for
-        for (int n=0; n<nbdrytypes; ++n) {
-            std::sort(var.bfacets[n]->begin(), var.bfacets[n]->end(),
-                    [](const int_pair &a, const int_pair &b) {
-                        return a.first < b.first;
-                    });
+        if (!found) {
+            die_error(EXIT_INTERNAL_UNREACHABLE, i, "-th segment is not on any element");
         }
     }
 
-    int etop = var.bfacets[iboundz1]->size();
-    // first call: allocate; after a remesh: replace the contents, keeping the object
-    if (var.connectivity_surface)
-        *var.connectivity_surface = conn_t(etop);
-    else
-        var.connectivity_surface = new conn_t(etop);
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var,NODE_OF_FACET,etop)
-#endif
-    #pragma acc parallel loop gang vector
-    for (int i=0; i<etop; ++i) {
-        int e = (*var.bfacets[iboundz1])[i].first;
-        int f = (*var.bfacets[iboundz1])[i].second;
-        for (int j=0; j<NODES_PER_FACET; ++j) {
-            (*var.connectivity_surface)[i][j] = (*var.connectivity)[e][ NODE_OF_FACET[f][j] ];
-        }
+    for (int n=0; n<nbdrytypes; ++n) {
+        std::sort(var.bfacets[n]->begin(), var.bfacets[n]->end(),
+                [](const int_pair &a, const int_pair &b) {
+                    return a.first < b.first;
+                });
     }
+
+    create_surface_connectivity(var);
 
     // for (int n=0; n<nbdrytypes; ++n) {
     //     std::cout << "boundary facet " << n << ":\n";
@@ -3670,18 +3530,22 @@ void create_boundary_facets(Variables& var)
     //     }
     //     std::cout << '\n';
     // }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
+
+int_vec top_facet_ids(const Variables& var)
+{
+    const auto& top = *var.bfacets[iboundz1];
+    int_vec ids(top.size());
+    for (std::size_t i=0; i<top.size(); ++i)
+        ids[i] = top[i].first * FACETS_PER_ELEM + top[i].second;
+    return ids;
+}
 
 
 void create_support(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // assign, not resize: pass 1 accumulates, so idx must start zeroed.
     var.support.idx_data.assign(var.nnode + 1, 0);
 
@@ -3716,18 +3580,13 @@ void create_support(Variables& var)
     }
     var.support.rebind();
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Currently unused: all three call sites are commented out, so var.neighbor /
 // var.contact / var.ctmp are written and read by nobody.
 void create_neighbor(Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     var.neighbor = new conn_t(var.nelem, -1);
     var.contact = new int_pair_vec(var.nelem*4);
@@ -3745,7 +3604,7 @@ void create_neighbor(Variables& var)
         shared(var, NODE_OF_FACET, ncontact) collapse(2)
 #endif
 #endif
-    #pragma acc parallel loop collapse(2) copy(ncontact) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) collapse(2) copy(ncontact) async
     for (int e=0; e<var.nelem; ++e) {
         for (int i=0; i<NODES_PER_ELEM; ++i) {
             // No "already set" early-exit: it would race the cross-row write below, and the
@@ -3817,36 +3676,20 @@ void create_neighbor(Variables& var)
     var.ncontact = ncontact;
     var.ctmp = new double_vec(ncontact);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 void create_elemmarkers(const Param& param, Variables& var)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     var.elemmarkers = new int_vec2D( var.nelem, int_vec(param.mat.nmat, 0) );
     var.markers_in_elem = new int_vec2D(var.nelem, int_vec(0));
-    if (param.control.has_hydration_processes) {
-        var.hydrous_elemmarkers = new Array2D<int,1>( var.nelem, 0 );
-        var.hydrous_markers_in_elem = new int_vec2D(var.nelem, int_vec(0));   
-    }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void create_markers(const Param& param, Variables& var)
 {
     var.markersets.push_back(new MarkerSet(param, var, std::string("markerset")));
-    if (param.control.has_hydration_processes) {
-        var.hydrous_marker_index = var.markersets.size();
-        var.markersets.push_back(new MarkerSet(std::string("hydrous-markerset")));
-    }
 }
 
 
@@ -3885,8 +3728,7 @@ void create_new_mesh(const Param& param, Variables& var)
         die(EXIT_CONFIG_VALUE);
     }
 
-    if (param.mesh.is_discarding_internal_segments)
-        discard_internal_segments(var.nseg, *var.segment, *var.segflag);
+    discard_internal_segments(var.nseg, *var.segment, *var.segflag);
 
     renumbering_mesh(param, *var.coord, *var.connectivity, *var.segment, var.regattr, var.init_elem_size_n);
 
@@ -3903,9 +3745,7 @@ template<typename T_in, typename T_out>
 void average_nodal_to_elem(T_in nodal, const conn_t &connectivity,
                                    int nelem, T_out elem, bool is_surface)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     int nnodes_per_elem = is_surface ? NODES_PER_FACET : NODES_PER_ELEM;
 
@@ -3913,7 +3753,7 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity,
     #pragma omp parallel for default(none) \
             shared(nodal, connectivity, nelem, elem, nnodes_per_elem)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < nelem; ++e) {
         ConstConnAccessor conn = connectivity[e];
         double avg = 0.0;
@@ -3921,9 +3761,6 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity,
             avg += nodal[conn[k]];
         elem[e] = avg / nnodes_per_elem;
     }
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 template
@@ -4093,7 +3930,7 @@ int VirtualTopology::column_index(const double* p) const
     int col = 0;
     for (int d=0; d<NDIMS-1; d++) {
         int i = static_cast<int>((p[d] - lo_[d]) / dx_);
-        i = std::min(std::max(i, 0), dims_[d] - 1);
+        i = std::clamp(i, 0, dims_[d] - 1);
         col = col * dims_[d] + i;
     }
     return col;
@@ -4103,7 +3940,7 @@ int VirtualTopology::column_index(const double* p) const
 int VirtualTopology::vertical_index(const double* p) const
 {
     int k = static_cast<int>((p[NDIMS-1] - lo_[NDIMS-1]) / dx_);
-    return std::min(std::max(k, 0), nz_ - 1);
+    return std::clamp(k, 0, nz_ - 1);
 }
 
 

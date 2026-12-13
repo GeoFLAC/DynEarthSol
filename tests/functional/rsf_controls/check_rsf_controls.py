@@ -187,11 +187,6 @@ def check_invariant_restart_refresh(exe: Path, root: Path) -> None:
         rate_option=1,
         max_steps=1,
     )
-    seed_cfg = replace_once(
-        seed_cfg,
-        "output_step_interval = 1",
-        "output_step_interval = 1\ncheckpoint_frame_interval = 1",
-    )
     seed_dir, _ = run_cfg(exe, root, "invariant_restart_seed", seed_cfg)
     seed_save = seed_dir / "result.save.000001.vtkhdf"
     with h5py.File(seed_save, "r") as output:

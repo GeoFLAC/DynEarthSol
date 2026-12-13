@@ -22,9 +22,7 @@ namespace {
                                int_vec &idx_changed, int_vec &changed,
                                bool is_surface)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         double eps = 1e-15;
         int nqueries = is_surface ? var.bfacets[iboundz1]->size() : var.nelem;
@@ -43,14 +41,8 @@ namespace {
         {
             printf(is_surface ? "    Top surface:      "
                               : "    Element:          ");  fflush(stdout);
-            char knn_be[64]; kdtree.backend_str(knn_be, sizeof(knn_be));
-            char mem_str[32] = "";
-            size_t qm = KNN::query_mem_bytes(nqueries, 1);
-            if (qm) snprintf(mem_str, sizeof(mem_str), ", %6.1f MB", qm / 1048576.0);
-
-            printf("knn: %10s pts (%s) for %11s q w/  1 k%s\n",
-                    format_with_commas((unsigned long)kdtree.get_npoints()).c_str(), knn_be, 
-                    format_with_commas((unsigned long)nqueries).c_str(), mem_str);
+            kdtree.print_search("", nqueries, 1, nqueries);
+            printf("\n");
         }
 
         neighbor* neighbors = kdtree.search(queries, nqueries, 1, false);
@@ -58,7 +50,7 @@ namespace {
 #ifndef ACC
         #pragma omp parallel for default(none) shared(neighbors,idx,is_changed,nqueries,eps)
 #endif
-        #pragma acc parallel loop gang vector deviceptr(neighbors)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
         for (int i=0; i<nqueries; i++) {
             idx[i] = int(neighbors[i].idx);
             is_changed[i] = (neighbors[i].dist2 < eps) ? 0 : 1;
@@ -73,9 +65,6 @@ namespace {
             }
         }
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     void find_acm_elem_ratios(const Variables &var,
@@ -89,9 +78,7 @@ namespace {
                               int_vec &changed,
                               bool is_surface)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         const int neta0 = is_surface ? 20 : 10; // larger neta0, more accurate mapping
         const int neta1 = neta0 + 1; // different from neta0 to prevent the temporary point falling the edge of elements
         const int neta2 = neta0;
@@ -168,17 +155,7 @@ namespace {
         int nblocks = (nchanged + elems_per_block - 1) / elems_per_block;
 
         {
-            char knn_be[64]; kdtree.backend_str(knn_be, sizeof(knn_be));
-            int nq_nn = is_surface ? (int)(*var.bfacets[iboundz1]).size() : var.nelem;
-            char mem_str[32] = "";
-            size_t qm = KNN::query_mem_bytes(elems_per_block * nsample, max_el);
-            if (qm) snprintf(mem_str, sizeof(mem_str), ", %6.1f MB", qm / 1048576.0);
-
-            printf("knn: %10s pts (%s) for %11s q w/ %2d k%s",
-                    format_with_commas((unsigned long)kdtree.get_npoints()).c_str(), knn_be,
-                    format_with_commas((unsigned long)nchanged * nsample).c_str(),
-                    max_el, mem_str
-                    ); fflush(stdout);
+            kdtree.print_search("", (long)nchanged * nsample, max_el, elems_per_block * nsample);
 
             if (nblocks > 1) {
                 printf("/blk (%d x %sq|%se)", nblocks,
@@ -215,7 +192,7 @@ namespace {
             #pragma omp parallel for default(none) shared(var, ptr_conn, nnode_cell, start, end, \
                 sample_eta, nsample, queries, changed)
 #endif
-            #pragma acc parallel loop gang vector
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i=start; i<end; i++) {
                 int e = changed[i];
                 int query_start = i - start;
@@ -239,13 +216,16 @@ namespace {
                 elems_vec, ratios_vec, empty_vec, sample_eta, \
                 nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el)
 #endif
-            #pragma acc parallel loop gang vector deviceptr(neighbors)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
             for (int i=start; i<end; i++) {
                 int query_start = (i - start) * nsample;
                 int e = changed[i];
                 int elem_count_buf[32] = {0};
                 int elem_keys[32] = {0};
                 int elem_size = 0;
+                // Samples inside the old mesh. It includes the samples in an old element past
+                // the 32 slots of elems_vec, which are not stored but are not outside either.
+                int ninside = 0;
                 /* Procedure:
                 *   1. Create a bunch of temporary points, uniformly distributed in the element.
                 *   2. Locate these points on old elements.
@@ -263,6 +243,7 @@ namespace {
 
                         bary.transform(queries[query_start + j], old_e, r);
                         if (bary.is_inside(r)) {
+                            ++ninside;
                             bool found = false;
                             for (int ei = 0; ei < elem_size; ++ei) {
                                 if (elem_keys[ei] == old_e) {
@@ -293,7 +274,7 @@ namespace {
                 // std::cout << "  has " << total_count << " points\n";
 
                 // count ratio of new element volume outside the old boundary
-                empty_vec[i] = double(nsample - total_count) / nsample;
+                empty_vec[i] = double(nsample - ninside) / nsample;
 
                 if (total_count == 0) {
                     // This happens when new material is added during remeshing,
@@ -328,13 +309,10 @@ namespace {
         
         if (nblocks > 1) printf("\n");
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
-    void prepare_interpolation(const Param& param, Variables &var,
+    void prepare_interpolation(Variables &var,
                                const Barycentric_transformation &bary,
                                const array_t &old_coord,
                                const conn_t &old_connectivity,
@@ -346,9 +324,7 @@ namespace {
                                double_vec &empty_vec,
                                bool is_surface)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         int_vec changed;
         int old_npoint = old_connectivity.size();
@@ -368,7 +344,7 @@ namespace {
 
         #pragma acc wait
 
-#ifdef ACC
+#if defined(ACC) && !defined(USEMPI)
         array_t point_tmp(1);
         PointCloud cloud(point_tmp);
 #else
@@ -376,7 +352,7 @@ namespace {
 #endif
 
         NANOKDTree nano_kdtree(NDIMS, cloud);
-        KNN kdtree(param, points, nano_kdtree, false);
+        KNN kdtree(points, nano_kdtree);
 
 #ifdef NPROF_DETAIL
         nvtxRangePop();
@@ -386,9 +362,6 @@ namespace {
 
         find_acm_elem_ratios(var, bary, is_changed, kdtree, old_npoint, elems_vec, ratios_vec, empty_vec, changed, is_surface);
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -404,7 +377,7 @@ namespace {
         #pragma omp parallel for default(none) shared(target, is_changed, \
             idx_changed, empty_vec, value, ntarget, eps)
 #endif
-        #pragma acc parallel loop gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int i=0; i<ntarget; i++) {
             if (is_changed[i] != 0) {
                 int n = idx_changed[i];
@@ -428,7 +401,7 @@ namespace {
         #pragma omp parallel for default(none) shared(target, is_changed, \
             idx_changed, empty_vec, value, ntarget, eps)
 #endif
-        #pragma acc parallel loop gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int i=0; i<ntarget; i++) {
             if (is_changed[i] != 0) {
                 int n = idx_changed[i];
@@ -451,9 +424,7 @@ namespace {
                       double_vec &target,
                       int ntarget)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
         #pragma omp parallel default(none) shared(idx, source, \
@@ -463,7 +434,7 @@ namespace {
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<ntarget; i++) {
                 int n = idx[i];
                 target[i] = source[n];
@@ -472,7 +443,7 @@ namespace {
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<ntarget; i++) {
                 if (is_changed[i]>0) {
                     int n = idx_changed[i];
@@ -485,9 +456,6 @@ namespace {
                 }
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -500,9 +468,7 @@ namespace {
                       tensor_t &target,
                       int ntarget)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
         #pragma omp parallel default(none) shared(idx, source, \
@@ -512,7 +478,7 @@ namespace {
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<ntarget; i++) {
                 int n = idx[i];
                 for (int d=0; d<NSTR; d++) {
@@ -523,7 +489,7 @@ namespace {
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
             for (int i=0; i<ntarget; i++) {
                 if (is_changed[i]>0) {
                     int n = idx_changed[i];
@@ -538,9 +504,6 @@ namespace {
                 }
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
@@ -553,9 +516,7 @@ namespace {
                                     const double_vec &empty_vec,
                                     bool is_surface = false)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         if (is_surface) {
             const int nfacet = idx.size();
 
@@ -570,7 +531,8 @@ namespace {
             const int e = var.nelem;
 
             double_vec *new_plstrain = new double_vec(e);
-            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.plstrain, *new_plstrain, e);
+            if (!rs.conservative_plstrain_remap)
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.plstrain, *new_plstrain, e);
 
             double_vec *new_delta_pls = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.delta_plstrain, *new_delta_pls, e);
@@ -578,11 +540,10 @@ namespace {
             tensor_t *new_strain = new tensor_t(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.strain, *new_strain, e);
 
-            // Zero out plastic strain and accumulated strain for elements that lie
-            // fully or partially outside the old mesh (empty_vec > 0).  This prevents
-            // spurious non-zero plastic strain on freshly created elements, e.g. the
-            // gap elements introduced by remeshing_option=11 (restore_bottom).
-            boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_plstrain, e);
+            // Blend interpolated strain with zero strain on the part of the cell
+            // outside the old mesh.
+            if (!rs.conservative_plstrain_remap)
+                boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_plstrain, e);
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_delta_pls, e);
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_strain, e);
 
@@ -600,7 +561,10 @@ namespace {
             double_vec *new_volume_old = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.volume_old, *new_volume_old, e);
 
-            delete var.plstrain;
+            if (rs.conservative_plstrain_remap)
+                rs.old_plstrain.reset(var.plstrain);
+            else
+                delete var.plstrain;
             var.plstrain = new_plstrain;
 
             delete var.delta_plstrain;
@@ -657,30 +621,38 @@ namespace {
             rs.spr_blend_weight = std::move(new_blend_w);
             rs.spr_p_ref_old = std::move(new_p_ref_old);
 
-            // b = new tensor_t(e);
-            // inject_field(idx, is_changed, elems_vec, ratios_vec, *var.stress_old, *b);
-            // delete var.stress_old;
-            // var.stress_old = b;
+            // The averaged fields, as the fields above; the plastic rate, as the plastic
+            // increment, is 0 outside the old mesh. The averaged strain rate keeps its copy
+            // there, as the stress does: the live strain rate comes again from the velocity,
+            // which no average can.
+            if (rs.averages) {
+                AveragedFields &a = *rs.averages;
+                tensor_t new_strain_rate(e), new_avg_stress(e);
+                double_vec new_plastic_rate(e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, a.strain_rate, new_strain_rate, e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, a.stress, new_avg_stress, e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, a.plastic_strain_rate, new_plastic_rate, e);
+                boundary_field(is_changed, idx_changed, empty_vec, 0.0, new_plastic_rate, e);
+                #pragma acc wait
+                a.strain_rate = std::move(new_strain_rate);
+                a.stress = std::move(new_avg_stress);
+                a.plastic_strain_rate.swap(new_plastic_rate);
+            }
         }
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 } // anonymous namespace
 
 
-void nearest_neighbor_interpolation(const Param& param, Variables &var,
+void nearest_neighbor_interpolation(Variables &var,
                                     const Barycentric_transformation &bary,
                                     const array_t &old_coord,
                                     const conn_t &old_connectivity,
                                     RemeshScratch &rs,
                                     const bool is_surface)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     {
         int nqueries;
 
@@ -704,7 +676,7 @@ void nearest_neighbor_interpolation(const Param& param, Variables &var,
         ratio_t ratios_vec;
         double_vec empty_vec; // radio between old element and boundary empty
 
-        prepare_interpolation(param, var, bary, old_coord, old_connectivity, \
+        prepare_interpolation(var, bary, old_coord, old_connectivity, \
                 idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
 
         // rs.split_parent, so the replenisher assigns a one-ancestor element its parent's
@@ -740,10 +712,16 @@ void nearest_neighbor_interpolation(const Param& param, Variables &var,
             }
         }
 
+        if (!is_surface && var.shear_heating_rate) {
+            #pragma acc wait
+            double_vec *power = new double_vec(var.nelem);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec,
+                         *var.shear_heating_rate, *power, var.nelem);
+            #pragma acc wait
+            delete var.shear_heating_rate;
+            var.shear_heating_rate = power;
+        }
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }

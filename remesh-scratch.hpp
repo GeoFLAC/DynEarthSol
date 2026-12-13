@@ -23,7 +23,7 @@ struct RemeshScratch {
     // no viscous component, and each consumer skips its part of the chain on that.
     // - stress_n, stressyy_n: SPR-recovered nodal stress
     // - spr_blend_weight: Deborah weight toward the NN-remapped stress (1 = NN, 0 = SPR)
-    // - spr_p_ref_old: reference pressure added at pressure-centering, per element
+    // - spr_p_ref_old: old lithostatic reference pressure, per element
     // - remesh_is_changed: the NN pass's per-NEW-element is_changed mapping
     //   (0 = geometry identical to an old element, 1 = remapped, -1 = ACM failed)
     std::unique_ptr<tensor_t> stress_n;
@@ -32,8 +32,18 @@ struct RemeshScratch {
     std::unique_ptr<double_vec> spr_p_ref_old;
     std::unique_ptr<int_vec> remesh_is_changed;
 
+    // The averaged fields the frame after this remesh writes (Output's held averages), carried
+    // to the new mesh as their live fields are; null if that frame holds none. avg_stress_n: the
+    // SPR-recovered nodal averaged stress, null when stress_n is.
+    AveragedFields *averages = nullptr;
+    std::unique_ptr<tensor_t> avg_stress_n;
+
+    // Keep the old field through NN interpolation when the overlap pass supplies plastic strain.
+    bool conservative_plstrain_remap = false;
+    std::unique_ptr<double_vec> old_plstrain;
+
     // Per OLD node: 1 if this remesh moved (flatten_*), deleted or collapsed it
-    // (record_affected_old_nodes); read by barycentric_node_interpolation's "interior node not
+    // (detect_flatten_broken); read by barycentric_node_interpolation's "interior node not
     // found" warning.
     std::vector<char> affected_old_node;
 

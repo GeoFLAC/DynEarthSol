@@ -1,6 +1,9 @@
 #include <algorithm>  // For std::is_sorted
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -8,8 +11,44 @@
 #include "options.hpp"
 #include "parameters.hpp"
 #include "matprops.hpp"
+#include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
 #include "utils.hpp"
+#include "bc.hpp"
+#include "fields.hpp"
+
+
+static void declare_point_source(opt::Registry &cfg, const char *section,
+                                 Injection &source, bool fluid)
+{
+    const std::string group = std::string(section) + ".";
+    const std::string point = group + "point_";
+    cfg.add_options()
+        ((group+"num_points").c_str(), opt::value<int>(&source.num_points)->default_value(0),
+         fluid ? "Number of fluid point sources. Zero disables them."
+               : "Number of heat point sources. Zero disables them.")
+        ((point+"x").c_str(), opt::list()->default_value("[]"),
+         "x coordinate of each point in metres.")
+        ((point+"y").c_str(), opt::list()->default_value("[]"),
+         "y coordinate of each point in metres (3D only).")
+        ((point+"z").c_str(), opt::list()->default_value("[]"),
+         "z coordinate of each point in metres.")
+        ((point+"rate_model").c_str(), opt::value<std::string>()->default_value("constant_rate"),
+         "Source schedule: constant_rate or total_amount.")
+        ((point+"rate").c_str(), opt::list()->default_value("[0]"),
+         fluid ? "Positive rates supply fluid volume and negative rates extract it."
+               : "Heat rate in W (W/m per unit thickness in 2D). Positive supplies heat and negative removes it.")
+        ((point+"total_amount").c_str(), opt::list()->default_value("[0]"),
+         fluid ? "Signed fluid volume over the scheduled interval (positive supplies fluid)."
+               : "Signed heat supplied over the scheduled interval, in J (J/m in 2D).")
+        ((point+"start_time_in_yr").c_str(), opt::list()->default_value("[0]"),
+         "Source start time in years.")
+        ((point+"end_time_in_yr").c_str(), opt::list()->default_value("[]"),
+         "Finite end times in years; alternative to duration.")
+        ((point+"duration_in_yr").c_str(), opt::list()->default_value("[]"),
+         "Positive schedule durations in years.")
+        ;
+}
 
 
 static void declare_parameters(opt::Registry &cfg,
@@ -31,15 +70,47 @@ static void declare_parameters(opt::Registry &cfg,
      */
 
     cfg.add_options()
+        ("fluid_source.num_wells", opt::value<int>(&p.bc.num_wells)->default_value(0),
+         "Number of vertical rate-controlled wells. Requires control.has_hydraulic_diffusion.")
+        ("fluid_source.well_x", opt::list()->default_value("[]"),
+         "x coordinate of each well (in m).")
+        ("fluid_source.well_y", opt::list()->default_value("[]"),
+         "y coordinate of each well (in m, 3D only).")
+        ("fluid_source.well_screen_top", opt::list()->default_value("[]"),
+         "Top of each well screen (in m).")
+        ("fluid_source.well_screen_bottom", opt::list()->default_value("[]"),
+         "Bottom of each well screen (in m), below its top.")
+        ("fluid_source.well_rate", opt::list()->default_value("[]"),
+         "Supply rate of each well at period ratio 1, distributed over the screen "
+         "(m^3/s in 3D, m^2/s per unit out-of-plane length in 2D). Positive injects, negative extracts.")
+        ("fluid_source.num_well_period", opt::value<int>(&p.bc.num_well_period)->default_value(1),
+         "Number of entries in the period table shared by all wells.")
+        ("fluid_source.well_period_time_in_yr", opt::list()->default_value("[0]"),
+         "Non-decreasing times of the shared well period table (in yr). Repeated times are steps.")
+        ("fluid_source.well_period_ratio", opt::list()->default_value("[1]"),
+         "Multiplier applied to every well rate, linear between the period times and held "
+         "outside them. Each hydraulic substep uses its exact time average.")
+        ;
+    declare_point_source(cfg, "fluid_source", p.fluid_point_sources, true);
+    declare_point_source(cfg, "heat_source", p.heat_point_sources, false);
+    cfg.add_options()
+        ("fluid_source.point_temperature", opt::list()->default_value("[]"),
+         "Temperature (K) of the injected fluid of each point; requires has_darcy_heat_advection. "
+         "The linear-content heat input is rho_f*c_f*Q*(T_in - T), using fluid properties of mat.mattype_ref. "
+         "Injection with no temperature supplied and all extraction use the local fluid temperature.")
+        ;
+    cfg.add_options()
         ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
          "Prefix for the output files")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),
-         "Max. number of time steps")
+         "Max. number of time steps. The run ends on this step and writes a frame of its last step "
+         "(see sim.is_waiting_for_full_window).")
         ("sim.max_time_in_yr", opt::value<double>(&p.sim.max_time_in_yr),
-         "Max. time (in years)")
+         "Max. time (in years). The run ends on the first step past it and writes a frame of its "
+         "last step (see sim.is_waiting_for_full_window).")
         ("sim.output_step_interval", opt::value<int>(&p.sim.output_step_interval),
-         "Output step interval")
+         "Output step interval; 0 writes no frames by step, as when unset")
         ("sim.output_time_interval_in_yr", opt::value<double>(&p.sim.output_time_interval_in_yr),
          "Output time interval (in years)")
         ("sim.info_display_step_interval", opt::value<int>(&p.sim.info_display_step_interval)->default_value(0),
@@ -51,25 +122,64 @@ static void declare_parameters(opt::Registry &cfg,
          "[build] then [runtime]. On by default: it is the start-of-run report every\n"
          "run printed before this option. The .manifest is written regardless.")
 
-        ("sim.checkpoint_frame_interval", opt::value<int>(&p.sim.checkpoint_frame_interval)->default_value(10),
-         "How frequent to write checkpoint file (used for restarting simulation)?")
         ("sim.restarting_from_modelname", opt::value<std::string>(&p.sim.restarting_from_modelname),
-         "Prefix for the checkpoint and save files for restarting.")
+         "Prefix of the frame files to restart from.")
         ("sim.restarting_from_frame", opt::value<int>(&p.sim.restarting_from_frame),
-         "Which output frame to read for restarting?")
+         "Which frame to restart from? Every frame holds the checkpoint data a restart needs.")
         ("sim.is_restarting", opt::value<bool>(&p.sim.is_restarting)->default_value(false),
-         "Restarting from previous checkpoint file?")
+         "Restart from a frame?")
 
-        ("sim.has_initial_checkpoint", opt::value<bool>(&p.sim.has_initial_checkpoint)->default_value(true),
-         "Output checkpoint file at 0th step?")
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
-         "Output marker coordinate and material?")
+         "Output the markers in every frame? With no, no frame holds them, so the run cannot "
+         "restart.")
+        ("sim.has_separate_marker_file", opt::value<bool>(&p.sim.has_separate_marker_file)->default_value(false),
+         "Write the markers of a frame into their own file, modelname.marker.NNNNNN.vtkhdf, beside the mesh in "
+         "modelname.save.NNNNNN.vtkhdf? With no, the frame holds them. A restart reads the markers from the "
+         "frame that holds them or from its marker file, whatever this switch is. Every frame "
+         "holds a random id of its write, and its marker file the same, so a restart refuses a marker "
+         "file of any other write; the marker properties may be edited before a restart.")
+        ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
+         "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
+         "2vtk.py -u can add them later.")
+        ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
+         "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
+         "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
+         "2vtk.py calculates without -p or -melt.\n"
+         "initial-position: horizon (each node's initial depth coordinate), location_x and, in 3D, location_y.\n"
+         "invariants: strain I and II, stress I and II, strain-rate II log10, and effective viscosity "
+         "(stress II / strain-rate II, twice the viscosity of a viscous element).\n"
+         "tensor-components: each component of strain-rate, strain and stress as a scalar field (\"stress XX\", ...).\n"
+         "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
+         "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
+         "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
+         "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
+         "tensor, which add no data to the frame.")
         ("sim.has_output_during_remeshing", opt::value<bool>(&p.sim.has_output_during_remeshing)->default_value(false),
-         "Output immediately before and after remeshing?")
+         "Output immediately before and after remeshing? A run restarts from these frames too.")
         ("sim.is_outputting_averaged_fields", opt::value<bool>(&p.sim.is_outputting_averaged_fields)->default_value(true),
-         "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, and stress.\n"
-         "no: output instantaneous fields. The velocity and strain-rate might oscillate temporally.\n"
-         "yes: output field variables averaged over mesh.quality_check_step_interval time steps.\n")
+         "Output time-averaged (smoothed) field variables or not. These fields are: velocity, strain rate, "
+         "plastic strain rate and stress.\n"
+         "no: output instantaneous fields only. The velocity and strain-rate might oscillate temporally.\n"
+         "yes: also output them averaged over mesh.quality_check_step_interval time steps, as \"velocity "
+         "averaged\", \"strain-rate averaged\", \"plastic strain-rate averaged\" and \"stress averaged\". "
+         "The frame before a remesh holds the averages of the window that ends on its step, the frame "
+         "after it those averages carried to the new mesh as the fields are, and a restart's first "
+         "frame those of the frame it read. A frame with none (a run's first frame, a remesh's frames "
+         "without them, a frame that no full window precedes) holds the step's own fields under "
+         "these names. With mesh.quality_check_step_interval = 1, no frame holds them. Regular frames "
+         "come only on mesh checks (see sim.is_waiting_for_full_window).\n")
+        ("sim.is_waiting_for_full_window", opt::value<bool>(&p.sim.is_waiting_for_full_window)->default_value(false),
+         "With averaged fields, whether frames wait for a mesh check that ends a full averaging "
+         "window.\n"
+         "no: the regular frames come on schedule, and the run ends at sim.max_steps or on the first "
+         "step past sim.max_time_in_yr. A frame that no full window precedes (after a restart "
+         "between mesh checks, or a run's last frame between mesh checks) holds the step's own "
+         "fields under the averaged names.\n"
+         "yes: a regular frame due before the first full window after a restart between mesh checks "
+         "waits for it, and the run goes on past its limit to the first mesh check that ends a full "
+         "window, which may be a window or more later. Every regular frame then holds averages. A "
+         "restart with the same limits from the last frame of a run with this switch on runs no step.\n"
+         "No effect without averaged fields.")
         // For rate-and-state + earthquake output control
         ("sim.earthquake_output_step_interval", opt::value<int>(&p.sim.earthquake_output_step_interval)->default_value(50),
          "Output step interval while earthquake mode is active.")
@@ -78,7 +188,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("sim.earthquake_end_factor", opt::value<double>(&p.sim.earthquake_end_factor)->default_value(2.0),
          "Earthquake end threshold factor: vmax < factor * max_vbc_val.")
         ("sim.seismic_moment_calculate_output", opt::value<bool>(&p.sim.seismic_moment_calculate_output)->default_value(false),
-         "If true, seismic moment and magnitude are accumulated during earthquake mode.")
+         "If true, the seismic moment, sum of 2 G V times the plastic-strain increment over\n"
+         "all elements, is accumulated during earthquake mode and written with Mw at its end.\n"
+         "In 2D V is the element area and M0 is per unit length out of the plane, without Mw.")
         ("sim.hdf5_compression_level", opt::value<int>(&p.sim.hdf5_compression_level)->default_value(4),
             "HDF5 compression level (0-9). 0: no compression; 9: max. compression. \n"
             "A higher compression level could slow down the output speed.")
@@ -94,13 +206,18 @@ static void declare_parameters(opt::Registry &cfg,
         ("monitor.points_x", opt::list()->default_value("[]"),
          "Monitoring x coordinates array '[x0, x1, ...]'.")
         ("monitor.points_y", opt::list()->default_value("[]"),
-         "Monitoring y coordinates array '[y0, y1, ...]' (3D only; 2D legacy alias for monitor.points_z).")
+         "Monitoring y coordinates array '[y0, y1, ...]' (3D; in 2D, used as monitor.points_z when that is not given).")
         ("monitor.points_z", opt::list()->default_value("[]"),
          "Monitoring z coordinates array '[z0, z1, ...]' (2D second coordinate or 3D third coordinate).")
         ("monitor.points_unit", opt::value<std::string>(&p.monitor.points_unit)->default_value("m"),
          "Unit of monitor.points_x/z in 2D, or monitor.points_x/y/z in 3D: mm, cm, m, km.")
-        ("monitor.remesh_rebind_mode", opt::value<std::string>()->default_value("pre_remesh_coord"),
-         "Rebind mode after remesh: initial_coord or pre_remesh_coord.")
+        ("monitor.point_type", opt::value<std::string>()->default_value("particle"),
+         "Each point follows the material through deformation, remeshing and restart. particle: values "
+         "interpolated at the point; grid: values of the node and element nearest it.")
+        ("monitor.remesh_output", opt::value<std::string>()->default_value("before"),
+         "Rows at a remesh, marked in the last CSV column, row. before: the state before each remesh "
+         "(row 1) unless that step already has a regular row (row 0); both: also the remapped state "
+         "after it (row 2).")
         ("monitor.output_prefix", opt::value<std::string>(&p.monitor.output_prefix)->default_value("monitor"),
          "Prefix of monitoring output files.")
         ("monitor.write_header", opt::value<bool>(&p.monitor.write_header)->default_value(true),
@@ -153,17 +270,17 @@ static void declare_parameters(opt::Registry &cfg,
          "95: read the mesh from from a .exo file\n"
          )
         ("mesh.meshing_elem_shape", opt::value<int>(&p.mesh.meshing_elem_shape)->default_value(0),
-         "Element shape for meshing. 0: tetrahedra; 1: hexahedra.; 2: equilateral tetrahedra.")
+         "Mesh layout. 0: unstructured triangles (2D) or tetrahedra (3D); 1: regular rectangular "
+         "cells split into triangles/tetrahedra; 2: equilateral triangles (2D) or a regular "
+         "tetrahedral layout (3D). All solver elements are simplices.")
         ("mesh.meshing_verbosity", opt::value<int>(&p.mesh.meshing_verbosity)->default_value(-1),
          "Screen output of meshing and remeshing. -1: no stage log (default). 0: the stage log "
          "([metric], [collapse], [freeze], [unfreeze], [require], [corner], [mmg], "
          "[restore], [GPU mem] lines: what a remesh re-sized, collapsed, froze, freed and restored) "
-         "and the mesher's standard report. 1-3: Triangle/TetGen -V levels on top. Warnings print "
-         "at every level.")
-        ("mesh.meshing_sediment", opt::value<bool>(&p.mesh.meshing_sediment)->default_value(false),
-         "Refine the elements with sediment marker during remeshing.")
+         "and the mesher's standard report. 1-3: Triangle/TetGen -V levels on top, for the initial "
+         "mesh. Warnings print at every level.")
         ("mesh.tetgen_optlevel", opt::value<int>(&p.mesh.tetgen_optlevel)->default_value(3),
-         "Optimization level for tetgen. 0: no optimization; 1: multiple edge filps; 2: 1 & free vertex deletion; 3: 2 & new vertex insertion. High optimization level could slow down the speed of mesh generation. For 3D only.")
+         "Optimization level for tetgen. 0: no optimization; 1: multiple edge filps; 2: 1 & free vertex deletion; 3: 2 & new vertex insertion. High optimization level could slow down the speed of mesh generation. For the 3D initial mesh only.")
 
         ("mesh.xlength", opt::value<double>(&p.mesh.xlength)->required(),
          "Length of x (in meters)")
@@ -179,39 +296,35 @@ static void declare_parameters(opt::Registry &cfg,
          "tiny-element remesh trigger smallest_vol = smallest_size * sizefactor * resolution^NDIMS "
          "(sizefactor 0.433 in 2D, 0.118 in 3D: a unit-edge equilateral element's measure) and two "
          "lengths, hmin = smallest_size^(1/NDIMS) * resolution and min_dist = (smallest_size * "
-         "sizefactor)^(1/NDIMS) * resolution. hmin is the Triangle/TetGen node-spacing floor (a "
-         "remesh deletes interior nodes closer than hmin to a retained node), with MMG in 2D the "
-         "boundary-segment length below which a remesh merges the segment's two nodes (never a "
-         "domain corner), and the necking-stop distance of remeshing_option 1, 11 and 13 (see "
-         "remeshing_option). With options 1, 11 and 13 a remesh removes the nodes off a restored "
-         "boundary that lie past it or within min_dist of it, and option 2 the interior nodes within "
-         "min_dist of the new bottom; with options 1 and 10-12 Triangle keeps a boundary node whose "
-         "two segments are both longer than min_dist, and in 3D TetGen's boundary edge flips move a "
-         "boundary by at most min_dist; at a receiving wall, option 13 gives the side profile to new "
-         "material up to min_dist inland of the old wall. With MMG it also sets MMG's size floors "
+         "sizefactor)^(1/NDIMS) * resolution. hmin is, with MMG in 2D, the boundary-segment length "
+         "below which a remesh merges the segment's two nodes (never a domain corner), and the "
+         "necking-stop distance of remeshing_option 1 and 13 (see remeshing_option). With "
+         "options 1 and 13 a remesh removes the nodes off a restored boundary that lie past it "
+         "or within min_dist of it; at a receiving wall, option 13 gives the side profile to new "
+         "material up to min_dist inland of the old wall. It also sets MMG's size floors "
          "(see mmg_remesh_defensive_tiny_ratio).")
         ("mesh.largest_size", opt::value<double>(&p.mesh.largest_size)->default_value(30),
          "The size of largest element relative to an element with typical resolution, which also "
-         "caps the coarse zone of a meshing_option = 2 mesh. With MMG it also sets the maximum edge "
+         "caps the coarse zone of a meshing_option = 2 mesh. It also sets MMG's maximum edge "
          "length, hmax = largest_size^(1/NDIMS) * resolution")
-        ("mesh.sediment_size", opt::value<double>(&p.mesh.sediment_size)->default_value(1.),
-         "The size threshold of the refined sediment elements")
         // for 2D only
         ("mesh.min_angle", opt::value<double>(&p.mesh.min_angle)->default_value(32.),
-         "Min. angle of all triangles (in degrees), for 2D only")
+         "Min. angle of the initial mesh's triangles (in degrees), for 2D only. Finite and at most 34: "
+         "above it Triangle's refinement need not end. A nonpositive value turns the bound off.")
         ("mesh.max_steiner_factor", opt::value<double>(&p.mesh.max_steiner_factor)->default_value(30.),
-         "Cap on the number of Steiner points Triangle may insert while (re)meshing, "
+         "Cap on the number of Steiner points Triangle may insert while meshing the initial mesh, "
          "expressed as a multiple of the number of input nodes (2D only). This bounds the "
          "pathological, non-terminating segment splitting that Triangle can enter when two "
-         "boundary segments meet at a very small angle (e.g. a highly distorted mesh at "
-         "extreme strain), which would otherwise spin forever and exhaust memory. The cap is "
-         "far above any healthy remesh, so normal meshing is unaffected. Set <= 0 to disable "
-         "the cap (Triangle default: unlimited).")
+         "boundary segments meet at a very small angle, which would otherwise spin forever and "
+         "exhaust memory. The cap is far above any healthy mesh, so normal meshing is unaffected. "
+         "Set <= 0 to disable the cap (Triangle default: unlimited).")
         // for 3D only
         ("mesh.min_tet_angle", opt::value<double>(&p.mesh.min_tet_angle)->default_value(22.),
-         "Min. dihedral angle of all tetrahedra (in degrees), for 3D only")
+         "Min. dihedral angle of the initial mesh's tetrahedra (in degrees), 3D only. "
+         "Must be finite. With mesh.max_ratio > 0, the angle must be in [0, 45).")
         ("mesh.max_ratio", opt::value<double>(&p.mesh.max_ratio)->default_value(2.),
-         "Max. radius / length ratio of all tetrahedra, for 3D only")
+         "Max. radius / length ratio of the initial mesh's tetrahedra, for 3D only. A finite nonpositive "
+         "value turns the bound off. A positive value must be finite and at least 1.2.")
 
         // for meshing_option = 2 only
         /* read the value as string, then parse as two numbers later */
@@ -220,17 +333,15 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.refined_zoney", opt::list()->default_value("[0.4, 0.6]"),
          "Refining portion of ylength ([d0,d1]; 0<=d0<=d1<=1), for meshing_option=2 only, for 3D only")
         ("mesh.refined_zonez", opt::list()->default_value("[0.8, 1]"),
-         "Refining portion of zlength ([d0,d1]; 0<=d0<=d1<=1), for meshing_option=2 only")
+         "Refined depth interval [d0,d1] as fractions of zlength measured downward from the top "
+         "(0 <= d0 <= d1 <= 1); meshing_option=2 only.")
 
         // for meshing_option = 90 only
         ("mesh.poly_filename", opt::value<std::string>(&p.mesh.poly_filename)->default_value("mesh.poly"),
-         "Filename of the input polygon, for meshing_option=90 or 91 only.\n"
-         "The file format is described in\n"
-         "http://www.cs.cmu.edu/~quake/triangle.poly.html (2D) and\n"
-         "http://wias-berlin.de/software/tetgen/fformats.poly.html (3D).\n"
-         "Limitation: no point attributes, no boundary marker for points, no holes, "
-         "and no regional attributes.\n"
-         "Users still need to provide these parameters: mesh.xlength, mesh.ylength, and mesh.zlength.")
+         "Input polygon filename for meshing_option=90 or 91. Triangle .poly format in 2D; "
+         "TetGen .poly format in 3D. Region attributes select materials when "
+         "ic.mattype_option=0. Point attributes, point boundary markers and holes are not "
+         "supported. Also supply mesh.xlength, mesh.ylength and mesh.zlength.")
 
         // for meshing_option = 95 only
         ("mesh.exo_filename", opt::value<std::string>(&p.mesh.exo_filename)->default_value("mesh.exo"),
@@ -251,17 +362,11 @@ static void declare_parameters(opt::Registry &cfg,
          " 0: no modification on any boundary.\n"
          " 1: move all bottom nodes to initial depth and delete the side-wall nodes left just "
          "above or below it; other boundaries are intact.\n"
-         " 2: create a new bottom boundary at the initial depth, other boundaries are intact "
-         "(2D only, not with MMG remeshing).\n"
-         "10: no modification on any boundary, except small boundary segments might get merged "
-         "(in 3D with TetGen, see smallest_size).\n"
-         "11: move all bottom nodes to initial depth and delete the side-wall nodes left just "
-         "above or below it; other boundaries are intact, except small boundary segments might "
-         "get merged.\n"
          "12: move all x0 (left) wall nodes to the x of the wall's top corner and delete the "
          "nodes left outside, other boundaries are intact. For a wall pushed over a fixed bottom "
          "with its push tapered toward it (vbc_x0 = 3 with bottom_shear_zone_thickness), whose "
-         "foot lags its top. With MMG remeshing, 2D only.\n"
+         "foot lags its top. 2D only on an unstructured mesh (meshing_elem_shape = 0); a uniform "
+         "mesh treats it as 0.\n"
          "13: move all bottom and side-wall nodes (left/right; also front/back in 3D) to initial "
          "dimensions, and give material entering through a side wall the structure recorded at that "
          "wall (its side profile). A wall receives while its nodes drift inward between remeshes (by "
@@ -277,19 +382,38 @@ static void declare_parameters(opt::Registry &cfg,
          "element's centroid and time 0; in an element centred in the deposit, mattype_sediment and the "
          "time of a sediment marker of the element, else the remesh time. Temperatures are not "
          "re-conducted under a risen surface, so they can differ from the domain beside the wall by "
-         "up to the near-surface temperature gradient times the rise. Requires MMG when "
-         "meshing_elem_shape = 0: the restored wall accumulates sub-hmin elements that only MMG "
-         "collapses. With MMG on an unstructured mesh, a Triangle/TetGen initial mesh first gets its "
+         "up to the near-surface temperature gradient times the rise. On an unstructured mesh, a "
+         "Triangle/TetGen initial mesh first gets its "
          "restored-wall elements refined to ~resolution, whatever use_mmg_init says (in 3D under "
          "mattype_option 0 this can move a regional-attribute boundary inside the wall band), and "
          "every remesh caps the size target at every restored-wall node at resolution (see "
          "mmg_aniso_wall_ratio), so the walls can carry more elements than the cfg's sizes give.\n"
-         "On an unstructured mesh (meshing_elem_shape = 0), options 1, 11 and 13 stop the run at a "
+         "Options 1 and 13 also set every bottom node to the highest initial temperature of the "
+         "bottom unless face temperatures are specified or temperature_option is 4 or 5.\n"
+         "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
 
+        ("mesh.conservative_plstrain_remap", opt::value<bool>(&p.mesh.conservative_plstrain_remap)->default_value(false),
+         "Experimental overlap-weighted transfer of accumulated plastic strain as a cell average. "
+         "New volume outside the old mesh has zero accumulated plastic strain, including side-profile inflow.\n")
+
+        ("mesh.conservative_radiogenic_remap", opt::value<bool>(&p.mesh.conservative_radiogenic_remap)->default_value(false),
+         "Experimental overlap-weighted transfer of radiogenic power per unit volume. "
+         "At a single flat receiving wall with uniform material and volumetric heating, its "
+         "added volume uses the wall material density and source. Other uncovered volume "
+         "inherits the interpolated or restored source and the receiving cell density. "
+         "Specific heating is recovered using the new density.\n")
+
+        ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
+         "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
+         "and 13. Applies to the conservative radiogenic remap, using the "
+         "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
+         "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
+         "existing transfer and replenishment rules.\n")
+
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
-         "Conservative MMG remeshing (always on with MMG): a remesh keeps quiet elements as they are "
+         "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
          "(frozen) and rebuilds the rest. This key is the plastic-strain increment since the last "
          "remesh above which an element is refined: MMG may split it (not along an edge it shares "
          "with a frozen, MMG-required element) but keeps its existing nodes, so the band's plastic "
@@ -309,7 +433,7 @@ static void declare_parameters(opt::Registry &cfg,
          "band's increment over a remesh interval.")
         ("mesh.mmg_remesh_defensive_tiny_ratio", opt::value<double>(&p.mesh.mmg_remesh_defensive_tiny_ratio)->default_value(1.5),
          "Gap, in element measure, between the tiny-element remesh trigger smallest_vol (see "
-         "smallest_size) and the smallest elements MMG builds (usemmg=1, meshing_elem_shape = 0; "
+         "smallest_size) and the smallest elements MMG builds (meshing_elem_shape = 0; "
          "remeshing and MMG-built initial meshes). MMG's minimum edge length is hmin * "
          "ratio^(1/NDIMS) (hmin: see smallest_size), so MMG aims to build every element at "
          "smallest_vol * ratio or more, which must shrink by this factor before it re-triggers, and "
@@ -324,7 +448,7 @@ static void declare_parameters(opt::Registry &cfg,
          "bodies meet) every element of quality below "
          "min_quality * this ratio, so a marginal element is rebuilt before it crosses the "
          "min_quality remesh trigger instead of triggering another remesh a few steps later. The "
-         "trigger itself stays at min_quality. Must be >= 1 (1: repair only below the trigger). "
+         "trigger itself stays at min_quality. Must be finite and >= 1 (1: repair only below the trigger). "
          "Default 1.5, heuristic.")
         ("mesh.mmg_remesh_size_recovery_ratio", opt::value<double>(&p.mesh.mmg_remesh_size_recovery_ratio)->default_value(1.4),
          "Size recovery in MMG remeshing. A quiet element (e.g. one that entered at ~resolution "
@@ -339,7 +463,7 @@ static void declare_parameters(opt::Registry &cfg,
          "and wall-band skips. On a moving "
          "mesh, a Triangle/TetGen initial mesh also gets the 2x split in its weak zone before any "
          "field exists, except on a top-surface node or a region boundary ('[weakzone]' log lines). "
-         "0 disables all three; otherwise must be > 1 (a margin against re-freeing the legal size "
+         "0 disables all three; otherwise must be finite and > 1 (a margin against re-freeing the legal size "
          "transition). Default 1.4 ~ sqrt(2) in edge length (one 2D bisection level), heuristic.")
 
         ("mesh.remesh_deborah_min", opt::value<double>(&p.mesh.remesh_deborah_min)->default_value(1e0),
@@ -353,19 +477,11 @@ static void declare_parameters(opt::Registry &cfg,
          "stress is purely the SPR recovery.")
 
         ("mesh.remesh_deborah_max", opt::value<double>(&p.mesh.remesh_deborah_max)->default_value(1e2),
-         "De at or above which the remeshed stress is purely the NN-remapped stress. "
+         "Finite De at or above which the remeshed stress is purely the NN-remapped stress. "
          "The default puts the two limits two decades apart, which keeps them clear of "
          "the De = 1 crossover while remesh intervals themselves vary by a factor of a "
          "few between events; widen it to blend more of the domain, narrow it to make "
          "the switch sharper. The window width is otherwise untuned.")
-
-        ("mesh.is_discarding_internal_segments", opt::value<bool>(&p.mesh.is_discarding_internal_segments)->default_value(true),
-         "Discard the initial mesh's internal segments (refined-zone box, .poly internal facets)? "
-         "'no' keeps them as Triangle/TetGen constraints across remeshes, but a remesh that deletes "
-         "one of their nodes (tiny-element repair, node cleanup near a restored boundary) misroutes "
-         "them, which can make the mesher fail or hang; in 3D with remeshing_option 1 or 10-12 the "
-         "first remesh that deletes a boundary node drops them all. MMG remeshing (usemmg=1, "
-         "meshing_elem_shape = 0) requires 'yes': MMG keeps no internal segment.")
 
         // for mesh optimization with MMG2D/3D
         ("mesh.mmg_debug", opt::value<int>(&p.mesh.mmg_debug)->default_value(0),
@@ -382,9 +498,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.mmg_init_coarsening_factor", opt::value<double>(&p.mesh.mmg_init_coarsening_factor)->default_value(10.0),
          "Coarsening factor for the two-stage TetGen+MMG init mesh. TetGen creates a mesh "
          "with element volumes scaled by factor^NDIMS; MMG then refines to target resolution. "
-         "Higher values = smaller coarse mesh = faster TetGen but more MMG work. Default: 10.")
+         "Higher values = smaller coarse mesh = faster TetGen but more MMG work. At least 1. "
+         "Default: 10.")
         ("mesh.use_mmg_init", opt::value<bool>(&p.mesh.use_mmg_init)->default_value(false),
-         "Use two-stage TetGen+MMG initialization? Requires compilation with USEMMG. "
+         "Use two-stage TetGen+MMG initialization? "
          "Set to yes for metric-aware refinement; no (default) uses plain triangle/tetgen init "
          "(MMG still refines its restored walls under remeshing_option 13 and, on a moving mesh, "
          "its weak zone: see mmg_remesh_size_recovery_ratio). Under "
@@ -421,8 +538,7 @@ static void declare_parameters(opt::Registry &cfg,
          "off, isotropic. >= 1: aspect ratio; the inflow-wall elements are coarsened by this factor "
          "normal to the wall and kept fine along it, so the incoming column is carried by thin, wide "
          "elements. MMG's hmax (see largest_size) caps the aspect (~5.5 in 2D, "
-         "~3.1 in 3D at the default largest_size). Other values below 1 are rejected. Requires "
-         "USEMMG.")
+         "~3.1 in 3D at the default largest_size). Other values below 1 are rejected.")
 
         // for virtual topology
         ("mesh.vt_size", opt::value<double>(&p.mesh.vt_size)->default_value(0.5),
@@ -524,27 +640,38 @@ static void declare_parameters(opt::Registry &cfg,
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
          "1: computing reference pressure from the PREM model.\n"
          "2: computing reference pressure from the PREM model, modified for continent.\n"
+         "Options 1 and 2 need mesh.zlength, and the depth of the mesh, <= 2891 km, the depth of the last row of the PREM table.\n"
          "Any other value is rejected at startup.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
          "If use Nodal Mixed Discretization For Stress")
+        ("control.iterative_return_mapping_option",
+         opt::value<int>(&p.control.iterative_return_mapping_option)->default_value(0),
+         "Strength used by the Mohr-Coulomb return mapping when the friction or\n"
+         "dilation angle weakens with plastic strain.\n"
+         "0: friction and dilation at the start of the step; cohesion follows the\n"
+         "   plastic strain of the step (default).\n"
+         "1: (experimental) iterate until cohesion, friction and dilation all match the\n"
+         "   plastic strain at the end of the step (backward Euler). Slower where\n"
+         "   friction or dilation weakens; less dependent on the step size. Where more\n"
+         "   than one plastic increment matches, it can take a later one than the\n"
+         "   smallest, with more plastic strain in the step.\n"
+         "Both give the same result when only cohesion weakens.\n")
 
         ("control.surface_process_option", opt::value<int>(&p.control.surface_process_option)->default_value(0),
          "What kind of surface processes? 0: no surface processes. "
          "1: using simple diffusion to modify surface topography. "
-         "2: using simple deposition. "
          "11: using GoSPL landscape evolution model. "
          "101: custom function. "
-         "102: using simple deposition and diffusion.")
+         "102: diffusion plus terrigenous and, when their rates are positive, hemipelagic and pelagic "
+         "deposition (2D only).")
         ("control.surface_diffusivity", opt::value<double>(&p.control.surface_diffusivity)->default_value(1e-6),
-         "Standard diffusition coefficient of surface topography (m^2/s)")
+         "Finite nonnegative diffusivity of surface topography (m^2/s).")
         ("control.surf_diff_ratio_terrig", opt::value<double>(&p.control.surf_diff_ratio_terrig)->default_value(1.),
-         "Ratio between terrigenous and standard Diffusition coefficients.")
+         "Finite nonnegative ratio of terrigenous to standard diffusivity in 2D.")
         ("control.surf_diff_ratio_marine", opt::value<double>(&p.control.surf_diff_ratio_marine)->default_value(1.),
-         "Ratio between marine and standard Diffusition coefficients.")
-        ("control.surf_depo_universal", opt::value<double>(&p.control.surf_depo_universal)->default_value(0.),
-         "Sedimentation rate of universal suspended deposite (in m/s).")
+         "Finite nonnegative ratio of marine to standard diffusivity in 2D.")
         ("control.surf_base_level",opt::value<double>(&p.control.surf_base_level)->default_value(0.e0),
-         "Base level of surface processes.")
+         "Base level of surface processes (m); also the sea level used by bc.has_water_loading.")
         ("control.surface_process_gospl_config_file", opt::value<std::string>(&p.control.surface_process_gospl_config_file)->default_value(""),
          "Configuration file path for GoSPL surface processes (used with surface_process_option = 11).")
         ("control.gospl_coupling_frequency", opt::value<int>(&p.control.gospl_coupling_frequency)->default_value(1),
@@ -586,15 +713,32 @@ static void declare_parameters(opt::Registry &cfg,
          "The are of the sediment bring from continent source (=10 m^2/yr) (in m^2/s). "
          "Assuming the width of the channel is 50 km, 5e7 ton/yr ~= 2.e-5 m^2/s")
 
+        ("control.has_thermal_pressurization", opt::value<bool>(&p.control.has_thermal_pressurization)->default_value(false),
+         "Apply drained thermal expansion stress to the solid skeleton and thermal expansion to fluid content. "
+         "Requires hydraulic and thermal diffusion and an elastic bulk response.")
+        ("control.has_shear_heating", opt::value<bool>(&p.control.has_shear_heating)->default_value(false),
+         "Convert accepted viscous, plastic and frictional work to heat, including with conduction off. "
+         "Pending energy is deposited at the next "
+         "physical thermal update, independently of changes in timestep; initial PT equilibration "
+         "does not generate heat. Nonnegative dissipation is converted with unit heat fraction.")
+        ("control.has_darcy_heat_advection", opt::value<bool>(&p.control.has_darcy_heat_advection)->default_value(false),
+         "Transport heat with Darcy flow. Requires saturated hydraulics. The low-order spatial scheme "
+         "adds numerical diffusion which increases with the cell Peclet number.")
+        ("control.has_darcy_thermal_buoyancy", opt::value<bool>(&p.control.has_darcy_thermal_buoyancy)->default_value(false),
+         "Use Boussinesq fluid density relative to bc.surface_temperature in Darcy gravity "
+         "and hydrostatic initialization. Requires hydraulics.")
+        ("control.has_poroelastic_pressure_feedback", opt::value<bool>(&p.control.has_poroelastic_pressure_feedback)->default_value(true),
+         "Include mechanical changes in the hydraulic source. With false, use the constant mean total stress capacity "
+         "1/M + alpha^2/K, with K + G/3 for the in-plane mean in 2D.")
         ("control.has_thermal_diffusion", opt::value<bool>(&p.control.has_thermal_diffusion)->default_value(true),
-         "Does the model have thermal diffusion? If not, temperature is advected, but not diffused.\n")
+         "Solve heat conduction. A moving mesh still advects temperature with conduction off. "
+         "Darcy heat advection is controlled by control.has_darcy_heat_advection. "
+         "Radiogenic heat is active with conduction or Darcy heat advection. Saturated hydraulic models "
+         "use rock/water heat capacity and weight radiogenic heat by the solid volume fraction.")
         ("control.has_hydraulic_diffusion", opt::value<bool>(&p.control.has_hydraulic_diffusion)->default_value(false),
-         "Does the model have hydraulic diffusion? If not, pore pressure is advected, but not diffused.\n") 
-
-        ("control.has_hydration_processes", opt::value<bool>(&p.control.has_hydration_processes)->default_value(false),
-         "Does the model have hydration processes? It is required to model some types of phase changes.")
-        ("control.hydration_migration_speed", opt::value<double>(&p.control.hydration_migration_speed)->default_value(3e-9),
-         "The upward migration speed of hydrous fluid (in m/s).\n")
+         "Does the model have hydraulic diffusion? If not, pore pressure is advected, but not diffused. "
+         "The third entry (index 2) of 'fluid balance' is net extraction by wells and point sources. "
+         "Positive values count fluid removed.\n")
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
          "Does the model have Pseudo-transient (PT) loop?\n")
@@ -603,7 +747,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.PT_max_iter", opt::value<int>(&p.control.PT_max_iter)->default_value(5000),
          "Maximum iteration for PT loop")
         ("control.PT_relative_tolerance",opt::value<double>(&p.control.PT_relative_tolerance)->default_value(1e-6),
-         "Relative tolerance on projected physical-force RMS, scaled by the first warm trial")
+         "Relative tolerance on projected physical-force RMS, scaled by the first warm trial. "
+         "The threshold is never below 1000 * machine epsilon * the absolute force RMS.")
         ("control.PT_absolute_tolerance", opt::value<double>(&p.control.PT_absolute_tolerance)->default_value(0.0),
          "Absolute projected-force RMS tolerance (N/m in 2D, N in 3D)")
         ("control.PT_option", opt::value<int>(&p.control.PT_option)->default_value(0),
@@ -627,7 +772,7 @@ static void declare_parameters(opt::Registry &cfg,
          opt::value<std::string>()->default_value("shear"),
          "Elastic-speed ceiling used by global velocity scaling. It sets the floor of\n"
          "the fictitious density rho_fict = K / v_elastic^2.\n"
-         "shear: sqrt(G/rho), giving rho_fict >= rho K/G (historical default).\n"
+         "shear: sqrt(G/rho), giving rho_fict >= rho K/G (default).\n"
          "bulk : sqrt(K/rho), giving rho_fict >= rho and restoring physical density\n"
          "       when the pseudo-wave speed reaches the bulk-wave ceiling.\n")
         ("control.rsf_slip_rate_projection_option",
@@ -635,7 +780,7 @@ static void declare_parameters(opt::Registry &cfg,
              ->default_value(rsf_slip_rate_projection_maximum_shear),
          "Velocity-dimensional rate supplied to the RSF update.\n"
          "0: project the element velocity onto the maximum-shear direction inferred from stress\n"
-         "   (default; the historical behavior).\n"
+         "   (default).\n"
          "1: use V = 2 w eps_II from the total deviatoric strain rate, where w is the\n"
          "   element's minimum altitude.\n")
         ("control.rsf_dtheta_max",
@@ -646,13 +791,29 @@ static void declare_parameters(opt::Registry &cfg,
          "f must be in [0, 2); 0 (default) disables this state-update limit.\n")
         ;
 
+    const char *thermal_boundary_help = "Thermal boundary: 0 insulated, 1 fixed temperature.";
+    const char *thermal_value_help = "Fixed boundary temperature in K; defaults to surface_temperature (mantle_temperature at z0). "
+         "Explicit face and legacy values at z0 or z1 must agree. "
+         "It is applied at initialization, so a value that differs from the initial temperature is part "
+         "of the initial state, not a thermal load; to heat a boundary at t > 0, restart with the new value.";
+    // Only the top boundary holds a fixed temperature by default.
+    for (int i = 0; i < nbdrytypes_hydro; ++i) {
+        const std::string side = side_name[i];
+        cfg.add_options()
+            (("bc.tbc_" + side).c_str(), opt::value<int>(&p.bc.tbc[i])->default_value(i == iboundz1 ? 1 : 0),
+             thermal_boundary_help)
+            (("bc.tbc_val_" + side).c_str(), opt::value<double>(&p.bc.tbc_value[i])->default_value(std::numeric_limits<double>::quiet_NaN()),
+             thermal_value_help)
+            ;
+    }
     cfg.add_options()
         ("bc.surface_temperature", opt::value<double>(&p.bc.surface_temperature)->default_value(273),
          "Surface temperature (in Kelvin)")
         ("bc.mantle_temperature", opt::value<double>(&p.bc.mantle_temperature)->default_value(1600),
          "Mantle temperature (in Kelvin)")
         ("bc.has_winkler_foundation", opt::value<bool>(&p.bc.has_winkler_foundation)->default_value(true),
-         "Using Winkler foundation for the bottom boundary?")
+         "Using Winkler foundation for the bottom boundary? It carries a free z0 normal: an integer "
+         "code becomes 0, and letters must give the normal as f.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
 
@@ -662,91 +823,114 @@ static void declare_parameters(opt::Registry &cfg,
          "Elastic constant for elastic foundation.")
 
         ("bc.has_water_loading", opt::value<bool>(&p.bc.has_water_loading)->default_value(true),
-         "Applying water loading for top boundary that is below sea level?")
+         "Applying water loading for top boundary that is below sea level? It carries a free z1 "
+         "normal: an integer code becomes 0, and letters must give the normal as f.")
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
          "water load and for the free-surface stress pin that must match it.")
+        ;
 
-         // pore pressure boundary condition
-        ("bc.hbc_x0", opt::value<int>(&p.bc.hbc_x0)->default_value(0),
-         "Type of boundary condition for the left/western side"
-         "0 indicates no flow boundary condition."
-         "1 indicates initial pore pressure is fixed.")
-        ("bc.hbc_x1", opt::value<int>(&p.bc.hbc_x1)->default_value(0),
-         "Type of boundary condition for the right/eastern side")
-        ("bc.hbc_y0", opt::value<int>(&p.bc.hbc_y0)->default_value(0),
-         "Type of boundary condition for the front/southern side")
-        ("bc.hbc_y1", opt::value<int>(&p.bc.hbc_y1)->default_value(0),
-         "Type of boundary condition for the back/northern side")
-        ("bc.hbc_z0", opt::value<int>(&p.bc.hbc_z0)->default_value(0),
-         "Type of boundary condition for the bottom side")
-        ("bc.hbc_z1", opt::value<int>(&p.bc.hbc_z1)->default_value(0),
-         "Type of boundary condition for the top side")
+    // pore pressure boundary condition
+    const char *hydraulic_boundary_help = "Hydraulic boundary type. 0: no normal flow; "
+         "1: hold the initial nodal pressure; 2: prescribed pressure; 3: prescribed Darcy flux. "
+         "Types 2 and 3 use the face's value and period table. Y faces apply only in 3D.";
+    for (int i = 0; i < nbdrytypes_hydro; ++i) {
+        const std::string side = side_name[i];
+        cfg.add_options()
+            (("bc.hbc_" + side).c_str(), opt::value<int>(&p.bc.hbc_type[i])->default_value(hbc_no_flow),
+             hydraulic_boundary_help)
+            (("bc.hbc_val_" + side).c_str(), opt::value<double>(&p.bc.hbc_val[i])->default_value(0),
+             "Face value at ratio 1: pressure in Pa for type 2 or outward Darcy flux in m/s for type 3.")
+            (("bc.num_hbc_period_" + side).c_str(), opt::value<int>(&p.bc.num_hbc_period[i])->default_value(1),
+             "Number of entries in the face's period table.")
+            (("bc.hbc_period_" + side + "_time_in_yr").c_str(), opt::list()->default_value("[0]"),
+             "Non-decreasing times in years. Repeated times give a step.")
+            (("bc.hbc_period_" + side + "_ratio").c_str(), opt::list()->default_value("[1]"),
+             "Multipliers of the face value, linear between times and held outside them. "
+             "Pressure uses the end of each substep and flux uses the exact time average.")
+            ;
+    }
 
-         // General stress (Neumann) boundary conditions 
+    cfg.add_options()
+        // General stress (Neumann) boundary conditions
         ("bc.stress_bc_x0", opt::value<int>(&p.bc.stress_bc_x0)->default_value(0),
-         "Type of boundary condition for the left/western side. "
-         "0: no traction boundary condition, "
-         "1: traction in the x direction, "
-         "2: traction in the y direction, "
-         "3: traction in the z direction.")
+         "Stress boundary condition for the left/western side, with an integer code in bc.vbc_x0. "
+         "0: none; 1, 2 or 3: the normal stress xx, yy or zz given by bc.stress_val_x0 (2D: 1 or 3). "
+         "Codes 1 to 3 load each facet along the selected axis with the stress times that component of "
+         "the facet's area-weighted outward normal, so an axis along the side loads tilted facets "
+         "only. Code 4 applies stress along the actual normal of each facet. "
+         "With letters in bc.vbc_x0, give a traction as t instead.")
         ("bc.stress_bc_x1", opt::value<int>(&p.bc.stress_bc_x1)->default_value(0),
-         "Type of boundary condition for the right/eastern side")
+         "Stress boundary condition for the right/eastern side, as for bc.stress_bc_x0")
         ("bc.stress_bc_y0", opt::value<int>(&p.bc.stress_bc_y0)->default_value(0),
-         "Type of boundary condition for the front/southern side")
+         "Stress boundary condition for the front/southern side, as for bc.stress_bc_x0")
         ("bc.stress_bc_y1", opt::value<int>(&p.bc.stress_bc_y1)->default_value(0),
-         "Type of boundary condition for the back/northern side")
+         "Stress boundary condition for the back/northern side, as for bc.stress_bc_x0")
         ("bc.stress_bc_z0", opt::value<int>(&p.bc.stress_bc_z0)->default_value(0),
-         "Type of boundary condition for the bottom side")
+         "Stress boundary condition for the bottom side, as for bc.stress_bc_x0")
         ("bc.stress_bc_z1", opt::value<int>(&p.bc.stress_bc_z1)->default_value(0),
-         "Type of boundary condition for the top side")
+         "Stress boundary condition for the top side, as for bc.stress_bc_x0")
 
         ("bc.stress_val_x0", opt::value<double>(&p.bc.stress_val_x0)->default_value(0.0),
-         "Magnitude of stress at the left/western side (in Pa).")
+         "Stress at the left/western side for bc.stress_bc_* (Pa, tension positive).")
         ("bc.stress_val_x1", opt::value<double>(&p.bc.stress_val_x1)->default_value(0.0),
-         "Magnitude of stress at the right/eastern side (in Pa).")
+         "Stress at the right/eastern side for bc.stress_bc_* (Pa, tension positive).")
         ("bc.stress_val_y0", opt::value<double>(&p.bc.stress_val_y0)->default_value(0.0),
-         "Magnitude of stress at the front/southern side (in Pa).")
+         "Stress at the front/southern side for bc.stress_bc_* (Pa, tension positive).")
         ("bc.stress_val_y1", opt::value<double>(&p.bc.stress_val_y1)->default_value(0.0),
-         "Magnitude of stress at the back/northern side (in Pa).")
+         "Stress at the back/northern side for bc.stress_bc_* (Pa, tension positive).")
         ("bc.stress_val_z0", opt::value<double>(&p.bc.stress_val_z0)->default_value(0.0),
-         "Magnitude of stress at the bottom side (in Pa).")
+         "Stress at the bottom side for bc.stress_bc_* (Pa, tension positive).")
         ("bc.stress_val_z1", opt::value<double>(&p.bc.stress_val_z1)->default_value(0.0),
-         "Magnitude of stress at the top side (in Pa).")
+         "Stress at the top side for bc.stress_bc_* (Pa, tension positive).")
 
-        ("bc.vbc_x0", opt::value<int>(&p.bc.vbc_x0)->default_value(1),
-         "Type of velocity boundary condition for the left/western side. "
-         "Odd number indicates the normal component of the velocity is fixed. "
-         "Possible type is \n"
-         "0: all velocity components free;\n"
-         "1: normal component fixed, shear components free;\n"
-         "2: normal component free, shear components fixed at 0;\n"
-         "3: normal component fixed, shear components fixed at 0;\n"
-         "4: normal component free, shear component (not z) fixed, z component fixed at 0, only in 3D;\n"
-         "5: normal component fixed at 0, shear component (not z) fixed, z component fixed at 0, only in 3D;\n"
-         "6: normal component fixed (bc.vbc_val_*), shear component (not z) fixed (bc.vbc_val_*_l), z component free;\n"
-         "7: normal component fixed, shear component (not z) fixed at 0, z component free, only in 3D;\n"
-         "11: horizontal normal component fixed, z component and horizontal shear component free, only in 3D;\n"
-         "13: horizontal normal component fixed, z component and horizontal shear component fixed at 0, only in 3D;\n")
-        ("bc.vbc_x1", opt::value<int>(&p.bc.vbc_x1)->default_value(1),
-         "Type of boundary condition for the right/eastern side")
-        ("bc.vbc_val_x0", opt::value<double>(&p.bc.vbc_val_x0)->default_value(-1e-9),
-         "Value of boundary condition for left/western side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_x0", opt::value<std::string>(&p.bc.vbc_text[iboundx0])->default_value("1"),
+         "Velocity boundary condition for the left/western side: an integer code or letters. A code "
+         "holds these components, with values along the global axes:\n"
+         "0: all components free;\n"
+         "1: normal fixed at bc.vbc_val_x0, the others free;\n"
+         "2: normal free, the others fixed at 0;\n"
+         "3: normal fixed at bc.vbc_val_x0, the others fixed at 0;\n"
+         "4: 3D: normal free, horizontal shear fixed at bc.vbc_val_x0, z fixed at 0; 2D: normal fixed "
+         "at 0, z fixed at bc.vbc_val_x0;\n"
+         "5: 3D only: normal fixed at 0, horizontal shear fixed at bc.vbc_val_x0, z fixed at 0;\n"
+         "6: normal fixed at bc.vbc_val_x0, horizontal shear fixed at bc.vbc_val_x0_l, z free; 2D: "
+         "normal fixed at bc.vbc_val_x0, z fixed at bc.vbc_val_x0_l;\n"
+         "7: 3D only: normal fixed at bc.vbc_val_x0, horizontal shear fixed at 0, z free.\n"
+         "Other codes set no component and are refused; 11 and 13 are for the n boundaries. On a side "
+         "wall, a normal fixed at bc.vbc_val_x0 follows the period table and, in 2D, the depth "
+         "profile; in 2D, code 3 on x0 also tapers it over the bottom shear zone.\n"
+         "Or one letter per component of the side's frame (n, t_h, t_v): n is the outward normal, "
+         "t_h = up x n (+x on the top and bottom) and t_v = n x t_h; here (-x, -y, +z), in 2D (-x, +z). "
+         "'v' holds the component at its value in bc.vbc_val_x0, then a list such as '[1e-9, 0, 0]' "
+         "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
+         "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
+         "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
+         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
+         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
+         "is the whole normal traction, without the support. On a side wall, only a held normal value "
+         "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
+         "over the bottom shear zone. With letters, "
+         "bc.stress_bc_* is refused; give a traction as t.")
+        ("bc.vbc_x1", opt::value<std::string>(&p.bc.vbc_text[iboundx1])->default_value("1"),
+         "Type of boundary condition for the right/eastern side, as for bc.vbc_x0: an integer code or one letter per component of the frame (+x, +y, +z), in 2D (+x, +z)")
+        ("bc.vbc_val_x0", opt::list()->scalar_too()->default_value("-1e-9"),
+         "Value of boundary condition for the left/western side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_x0_l", opt::value<double>(&p.bc.vbc_val_x0_l)->default_value(0),
-         "Lateral shear velocity for left/western side (used with bc type 6, unit is m/s)")
+         "Horizontal shear velocity for the left/western side with code 6 (m/s, along the global axis; in 2D, the z velocity); with letters, give it in the side's list instead")
         ("bc.vbc_val_division_x0_min", opt::value<double>(&p.bc.vbc_val_division_x0_min)->default_value(1.),
-         "Ratio of first rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of first rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_division_x0_max", opt::value<double>(&p.bc.vbc_val_division_x0_max)->default_value(1.),
-         "Ratio of second rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of second rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio0", opt::value<double>(&p.bc.vbc_val_x0_ratio0)->default_value(1.),
-         "Ratio of the velocity at the surface of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the surface of the left boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio1", opt::value<double>(&p.bc.vbc_val_x0_ratio1)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x0_min of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x0_min of the left boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio2", opt::value<double>(&p.bc.vbc_val_x0_ratio2)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x1_max of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x1_max of the left boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x0_ratio3", opt::value<double>(&p.bc.vbc_val_x0_ratio3)->default_value(1.),
-         "Ratio of the velocity at the bottom of the left boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the bottom of the left boundary width (2D depth profile of a held normal)")
 
         ("bc.num_vbc_period_x0", opt::value<int>(&p.bc.num_vbc_period_x0)->default_value(1),
          "Number of points in the x0 velocity period table")
@@ -764,35 +948,35 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.vbc_period_x1_ratio", opt::list()->default_value("[1.]"),
          "Ratio of vbc_val_x1 at each time of the x1 period table, as for x0")
 
-        ("bc.vbc_val_x1", opt::value<double>(&p.bc.vbc_val_x1)->default_value(1e-9),
-         "Value of boundary condition for the right/eastern side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_val_x1", opt::list()->scalar_too()->default_value("1e-9"),
+         "Value of boundary condition for the right/eastern side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_x1_l", opt::value<double>(&p.bc.vbc_val_x1_l)->default_value(0),
-         "Lateral shear velocity for right/eastern side (used with bc type 6, unit is m/s)")
+         "Horizontal shear velocity for the right/eastern side with code 6 (m/s, along the global axis; in 2D, the z velocity); with letters, give it in the side's list instead")
         ("bc.vbc_val_division_x1_min", opt::value<double>(&p.bc.vbc_val_division_x1_min)->default_value(1.),
-         "Ratio of first rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of first rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_division_x1_max", opt::value<double>(&p.bc.vbc_val_division_x1_max)->default_value(1.),
-         "Ratio of second rate change division from the top to the right boundary width (for option = 8)")
+         "Ratio of second rate change division from the top to the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio0", opt::value<double>(&p.bc.vbc_val_x1_ratio0)->default_value(1.),
-         "Ratio of the velocity at the surface of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the surface of the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio1", opt::value<double>(&p.bc.vbc_val_x1_ratio1)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x0_min of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x0_min of the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio2", opt::value<double>(&p.bc.vbc_val_x1_ratio2)->default_value(1.),
-         "Ratio of the velocity at the vbc_val_division_x1_max of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the vbc_val_division_x1_max of the right boundary width (2D depth profile of a held normal)")
         ("bc.vbc_val_x1_ratio3", opt::value<double>(&p.bc.vbc_val_x1_ratio3)->default_value(1.),
-         "Ratio of the velocity at the bottom of the right boundary width (for option = 1 and 3)")
+         "Ratio of the velocity at the bottom of the right boundary width (2D depth profile of a held normal)")
 
-        ("bc.vbc_y0", opt::value<int>(&p.bc.vbc_y0)->default_value(0),
-         "Type of boundary condition for the southern side")
-        ("bc.vbc_y1", opt::value<int>(&p.bc.vbc_y1)->default_value(0),
-         "Type of boundary condition for the northern side")
-        ("bc.vbc_val_y0", opt::value<double>(&p.bc.vbc_val_y0)->default_value(0),
-         "Value of boundary condition for the southern side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_y0", opt::value<std::string>(&p.bc.vbc_text[iboundy0])->default_value("0"),
+         "Type of boundary condition for the southern side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-y, +x, +z)")
+        ("bc.vbc_y1", opt::value<std::string>(&p.bc.vbc_text[iboundy1])->default_value("0"),
+         "Type of boundary condition for the northern side, as for bc.vbc_x0: an integer code or one letter per component of the frame (+y, -x, +z)")
+        ("bc.vbc_val_y0", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the southern side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_y0_l", opt::value<double>(&p.bc.vbc_val_y0_l)->default_value(0),
-         "Lateral shear velocity for southern side (used with bc type 6, unit is m/s)")
-        ("bc.vbc_val_y1", opt::value<double>(&p.bc.vbc_val_y1)->default_value(0),
-         "Value of boundary condition for the northern side (if velocity, unit is m/s; if stress, unit is Pa)")
+         "Horizontal shear velocity for the southern side with code 6 (m/s, along the global axis); with letters, give it in the side's list instead")
+        ("bc.vbc_val_y1", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the northern side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_y1_l", opt::value<double>(&p.bc.vbc_val_y1_l)->default_value(0),
-         "Lateral shear velocity for northern side (used with bc type 6, unit is m/s)")
+         "Horizontal shear velocity for the northern side with code 6 (m/s, along the global axis); with letters, give it in the side's list instead")
         ("bc.num_vbc_period_y0", opt::value<int>(&p.bc.num_vbc_period_y0)->default_value(1),
          "Number of points in the y0 velocity period table (3D only)")
         ("bc.num_vbc_period_y1", opt::value<int>(&p.bc.num_vbc_period_y1)->default_value(1),
@@ -806,41 +990,57 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.vbc_period_y1_ratio", opt::list()->default_value("[1.]"),
          "Ratio of vbc_val_y1 at each time of the y1 period table (3D only), as for x0")
 
-        ("bc.vbc_z0", opt::value<int>(&p.bc.vbc_z0)->default_value(0),
-         "Type of boundary condition for the bottom side")
-        ("bc.vbc_z1", opt::value<int>(&p.bc.vbc_z1)->default_value(0),
-         "Type of boundary condition for the top side")
-        ("bc.vbc_val_z0", opt::value<double>(&p.bc.vbc_val_z0)->default_value(0),
-         "Value of boundary condition for the bottom side (if velocity, unit is m/s; if stress, unit is Pa)")
-        ("bc.vbc_val_z1", opt::value<double>(&p.bc.vbc_val_z1)->default_value(0),
-         "Value of boundary condition for the top side (if velocity, unit is m/s; if stress, unit is Pa)")
+        ("bc.vbc_z0", opt::value<std::string>(&p.bc.vbc_text[iboundz0])->default_value("0"),
+         "Type of boundary condition for the bottom side, as for bc.vbc_x0: an integer code or one letter per component of the frame (-z, +x, -y), in 2D (-z, +x)")
+        ("bc.vbc_z1", opt::value<std::string>(&p.bc.vbc_text[iboundz1])->default_value("0"),
+         "Velocity boundary condition for the top side: an integer code or one letter per component "
+         "of the frame (+z, +x, +y), in 2D (+z, +x). Code 8 is a rigid frictionless platen with "
+         "one shared vertical velocity. Load it with bc.stress_bc_z1.")
+        ("bc.vbc_val_z0", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the bottom side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
+        ("bc.vbc_val_z1", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for the top side: with an integer code, one velocity (m/s) along the global axes; with letters, one value per letter along the frame axes (m/s for v, Pa for t, outward positive).")
         ("bc.vbc_val_z1_loading_period", opt::value<double>(&p.bc.vbc_val_z1_loading_period)->default_value(std::numeric_limits<double>::max()),
-         "Loading period for the velocity on the top side")
+         "Time (s) after which bc.vbc_z1 no longer holds the velocity of the top side; a traction t "
+         "stays.")
 
-        ("bc.vbc_n0", opt::value<int>(&p.bc.vbc_n0)->default_value(1),
-         "Type of boundary condition for slant boundary #0 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n0", opt::value<double>(&p.bc.vbc_val_n0)->default_value(0),
-         "Value of boundary condition for slant boundary #0 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
-        ("bc.vbc_n1", opt::value<int>(&p.bc.vbc_n1)->default_value(1),
-         "Type of boundary condition for slant boundary #1 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n1", opt::value<double>(&p.bc.vbc_val_n1)->default_value(0),
-         "Value of boundary condition for slant boundary #1 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
-        ("bc.vbc_n2", opt::value<int>(&p.bc.vbc_n2)->default_value(1),
-         "Type of boundary condition for slant boundary #2 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n2", opt::value<double>(&p.bc.vbc_val_n2)->default_value(0),
-         "Value of boundary condition for slant boundary #2 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
-        ("bc.vbc_n3", opt::value<int>(&p.bc.vbc_n3)->default_value(1),
-         "Type of boundary condition for slant boundary #3 (only type 1, 3, 11, 13 are supported).")
-        ("bc.vbc_val_n3", opt::value<double>(&p.bc.vbc_val_n3)->default_value(0),
-         "Value of boundary condition for slant boundary #3 (if velocity, unit is m/s, "
-         "outward normal direction is positive; if stress, unit is Pa)")
+        ("bc.vbc_n0", opt::value<std::string>(&p.bc.vbc_text[iboundn0])->default_value("1"),
+         "Type of boundary condition for slant boundary #0: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n0", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #0: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
+        ("bc.vbc_n1", opt::value<std::string>(&p.bc.vbc_text[iboundn1])->default_value("1"),
+         "Type of boundary condition for slant boundary #1: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n1", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #1: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
+        ("bc.vbc_n2", opt::value<std::string>(&p.bc.vbc_text[iboundn2])->default_value("1"),
+         "Type of boundary condition for slant boundary #2: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n2", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #2: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
+        ("bc.vbc_n3", opt::value<std::string>(&p.bc.vbc_text[iboundn3])->default_value("1"),
+         "Type of boundary condition for slant boundary #3: 1, 3, 11 or 13, or letters as for bc.vbc_x0 in the frame of its normal in the starting mesh, "
+         "which the run and its checkpoints keep: v on the normal with f or t on the tangents, v on every component with "
+         "tangential values 0, or f or t on every component.")
+        ("bc.vbc_val_n3", opt::list()->scalar_too()->default_value("0"),
+         "Value of boundary condition for slant boundary #3: with an integer code, "
+         "one velocity (m/s) along the outward normal; with letters, one value per letter "
+         "along the frame axes (m/s for v, Pa for t, outward positive)")
         
         ("bc.bottom_shear_zone_thickness", opt::value<double>(&p.bc.bottom_shear_zone_thickness)->default_value(0.),
-         "Thickness of the bottom shear zone for bc_x0 = 3 and ndims = 2, in m: the x0 wall velocity "
-         "tapers linearly to 0 from this height above the bottom down to the bottom. 0 disables it.")
+         "Thickness of the bottom shear zone for ndims = 2 and bc.vbc_x0 = 3 or an x0 normal held by "
+         "letters, in m: the x0 wall velocity tapers linearly to 0 from this height above the bottom "
+         "down to the bottom. 0 disables it.")
         ;
 
     cfg.add_options()
@@ -848,11 +1048,14 @@ static void declare_parameters(opt::Registry &cfg,
          "How to set the initial material type of markers?\n"
          "0: marker's mattype is determined by regional attribute (currently can be modified only in the code or in a poly file).\n"
          "1: marker's mattype is layered.\n"
-         "101: custom mattype.")
+         "101: custom mattype.\n"
+         "936: from the Geodynamic World Builder world ic.gwb_filename (needs a build with usegwb=1): "
+         "a marker takes mattype i where GWB composition i is at least 0.5, i < mat.num_materials. "
+         "The world must define a material at every marker; a marker without one is an error.")
         ("ic.num_mattype_layers", opt::value<int>(&p.ic.num_mattype_layers)->default_value(2),
          "Number of material layers")
         ("ic.layer_mattypes", opt::list()->default_value("[0,1]"),
-         "Material type of each material layer '[d0, d1, d2, ...]', d0<=d1<=d2...")
+         "Material type of each material layer '[d0, d1, d2, ...]', each in [0, mat.num_materials-1]")
         ("ic.mattype_layer_depths", opt::list()->default_value("[0.5]"),
          "Depths of the interfaces of each material layer '[d0, d1, d2, ...]', d0<=d1<=d2..., (in unit of zlength)")
 
@@ -862,7 +1065,9 @@ static void declare_parameters(opt::Registry &cfg,
          "1: planar weak zone with specified azimuth, inclination, halfwidth, min/max depth range, and center location.\n"
          "2: ellipsoidal weak zone with specified center location and semi-axes.\n"
          "3: Gaussian distribution point weak zone with specified center location and standard deviation.\n"
-         "4: multiple planar segments; each segment uses the same parameters as option 1 but given as '[v0, v1, ...]' arrays.\n")
+         "4: multiple planar segments; each segment uses the same parameters as option 1 but given as '[v0, v1, ...]' arrays.\n"
+         "936: the fault features of the Geodynamic World Builder world ic.gwb_filename (needs a build with "
+         "usegwb=1): weakzone_plstrain in the elements whose centroid lies in one.\n")
         ("ic.is_restarting_weakzone", opt::value<bool>(&p.ic.is_restarting_weakzone)->default_value(false),
          "Create a new weakzone when restarting?")
         ("ic.weakzone_plstrain", opt::value<double>(&p.ic.weakzone_plstrain)->default_value(0.1),
@@ -895,7 +1100,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Length of weak zone semi-axis in z direction (in meters)\n")
         ("ic.weakzone_standard_deviation", opt::value<double>(&p.ic.weakzone_standard_deviation)->default_value(1e3),
          "Standard deviation of Gaussian weak zone (in meters).\n"
-         "Used as point-Gaussian std dev (option 3) and as along-strike sigma (option 4).\n")
+         "Used as point-Gaussian std dev (option 3), as along-strike sigma (option 4), and across "
+         "a fault for option 936 with ic.gwb_fault_is_gaussian.\n")
         ("ic.weakzone_gaussian_amplitude", opt::value<double>(&p.ic.weakzone_gaussian_amplitude)->default_value(0),
          "Amplitude of the Gaussian x-shift for weakzone_option=4 (in meters).\n"
          "The fault x-position is offset by A*exp(-(y-y0)^2/(2*sigma^2)) where\n"
@@ -935,7 +1141,13 @@ static void declare_parameters(opt::Registry &cfg,
          "1: continental thermal gradient.\n"
          "2: equilibrium temperature for crustal radiogenic heating.\n"
          "3: continental thermal gradient with adiabatic mantle.\n"
-         "90: temperature read from an external grid\n")
+         "4: uniform ic.temperature_background plus a Gaussian anomaly.\n"
+         "5: linear conduction from bc.surface_temperature at the top to bc.mantle_temperature\n"
+         "   at the bottom (mesh.zlength), plus the same Gaussian anomaly.\n"
+         "91: the temperature at the nodes of another mesh (ic.Nodes_filename, ic.Connectivity_filename,\n"
+         "    ic.Temp_filename), interpolated to the nodes; blank lines and lines starting with # are\n"
+         "    skipped.\n"
+         "936: from the Geodynamic World Builder world ic.gwb_filename (needs a build with usegwb=1).\n")
 
         // for temperature_option = 0
 	    ("ic.oceanic_plate_age_in_yr", opt::value<double>(&p.ic.oceanic_plate_age_in_yr)->default_value(60e6),
@@ -979,31 +1191,74 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.radiogenic_heat_dome_azimuth", opt::value<double>(&p.ic.radiogenic_heat_dome_azimuth)->default_value(0),
          "Dome azimuth (rotation angle), used for the temperature profile on the plate (in degree) (3D).\n")
 
-        // for temperature_option = 90
+        // for temperature_option, mattype_option and/or weakzone_option = 936
+        ("ic.gwb_filename", opt::value<std::string>(&p.ic.gwb_filename)->default_value(""),
+         "Geodynamic World Builder world (.wb) for ic.temperature_option, ic.mattype_option "
+         "and/or ic.weakzone_option 936. It is queried at each node, marker and element "
+         "centroid of the initial mesh at depth -z; a 2D DES model needs a world with a cross "
+         "section, x running along it.")
+        ("ic.gwb_fault_is_gaussian", opt::value<bool>(&p.ic.gwb_fault_is_gaussian)->default_value(false),
+         "For ic.weakzone_option 936. no: every element in a GWB fault gets weakzone_plstrain. "
+         "yes: an element in a fault gets weakzone_plstrain * exp(-d^2 / (2 sigma^2)), d being "
+         "its centroid's distance from the fault's plane and sigma ic.weakzone_standard_deviation; "
+         "the fault's GWB thickness still bounds the zone, so make it about 4 to 6 sigma. The "
+         "world's faults then need distinct names.\n")
+
+        ("ic.temperature_background", opt::value<double>(&p.ic.temperature_background)->default_value(273),
+         "Uniform background temperature in K for temperature_option=4.")
+        ("ic.temperature_anomaly_amplitude", opt::value<double>(&p.ic.temperature_anomaly_amplitude)->default_value(0),
+         "Gaussian temperature amplitude in K.")
+        ("ic.temperature_anomaly_xcenter", opt::value<double>(&p.ic.temperature_anomaly_xcenter)->default_value(0),
+         "Gaussian thermal anomaly x coordinate in m.")
+        ("ic.temperature_anomaly_ycenter", opt::value<double>(&p.ic.temperature_anomaly_ycenter)->default_value(0),
+         "Gaussian thermal anomaly y coordinate in m.")
+        ("ic.temperature_anomaly_zcenter", opt::value<double>(&p.ic.temperature_anomaly_zcenter)->default_value(0),
+         "Gaussian thermal anomaly z coordinate in m.")
+        ("ic.temperature_anomaly_xwidth", opt::value<double>(&p.ic.temperature_anomaly_xwidth)->default_value(1),
+         "Positive x distance in m at which the Gaussian falls to 1/e of its peak.")
+        ("ic.temperature_anomaly_ywidth", opt::value<double>(&p.ic.temperature_anomaly_ywidth)->default_value(1),
+         "Positive y distance in m at which the Gaussian falls to 1/e of its peak.")
+        ("ic.temperature_anomaly_zwidth", opt::value<double>(&p.ic.temperature_anomaly_zwidth)->default_value(1),
+         "Positive z distance in m at which the Gaussian falls to 1/e of its peak.")
+
+        // for temperature_option = 91
         ("ic.Temp_filename", opt::value<std::string>(&p.ic.Temp_filename)->default_value("Thermal.dat"),
-         "Filename of the input thermal field, for temperature_option=90.\n"
-         "The file format is: <x-coord y-coord (if 3D) z-coord temperature>.\n"
-	    "Can be generated by COMSOL.")
-	    ("ic.Nodes_filename", opt::value<std::string>(&p.ic.Nodes_filename)->default_value("Coord.dat"),
-         "Filename of the mesh coordinates, for temperature_option=90.\n"
-         "The nodes may be ordered differently with the thermal file. The file format is: "
-         "<x-coord y-coord (if 3D) z-coord>.\n"
-         "Can be generated by COMSOL.")
-	    ("ic.Connectivity_filename", opt::value<std::string>(&p.ic.Connectivity_filename)->default_value("Connectivity.dat"),
-         "Filename of the mesh connectivity, for temperature_option = 90 only.\n"
-         "The file format is: <#ofnode0 #ofnode1 #ofnode2 #ofnode3 (if 3D)>.\n"
-         "Can be generated by COMSOL.\n")
+         "Temperatures for ic.temperature_option = 91: one per line, in the order of the nodes of "
+         "ic.Nodes_filename. At points outside the source mesh, use its nearest node.\n")
+        ("ic.Nodes_filename", opt::value<std::string>(&p.ic.Nodes_filename)->default_value("Coord.dat"),
+         "Nodes of the mesh for ic.temperature_option = 91: x z (2D) or x y z (3D) per line.\n")
+        ("ic.Connectivity_filename", opt::value<std::string>(&p.ic.Connectivity_filename)->default_value("Connectivity.dat"),
+         "Elements of the mesh for ic.temperature_option = 91: 3 (2D) or 4 (3D) node numbers per "
+         "line, counted from 0 in the order of ic.Nodes_filename, in either orientation.\n")
 
         ("ic.isostasy_adjustment_time_in_yr", opt::value<double>(&p.ic.isostasy_adjustment_time_in_yr)->default_value(0),
          "Time for spinning up isostasy adjustment.\n")
         
-        ("ic.excess_pore_pressure", opt::value<double>(&p.ic.excess_pore_pressure)->default_value(0.0),
-         "Initial excess_pore_pressure except for boundary.\n")
+        ("ic.undrained_uniaxial_load", opt::value<double>(&p.ic.undrained_uniaxial_load)->default_value(0.0),
+         "Compressive uniaxial load in Pa for pore_pressure_option=0. Initializes the uniform "
+         "undrained pressure increment of a laterally confined column using a reference material. "
+         "Set a top traction to load the solid. With a pore saturation law, every loaded node must stay "
+         "at or above the air entry pressure.")
+        ("ic.excess_pore_pressure", opt::value<double>()->default_value(0.0),
+         "Legacy alias for ic.undrained_uniaxial_load.")
+        ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
+         "Initial pressure: 0 hydrostatic plus the undrained response to ic.undrained_uniaxial_load, "
+         "1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
+        ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
+         "Uniform initial pressure in Pa for pore_pressure_option=2.")
+        ("ic.porosity_option", opt::value<int>()->default_value(0),
+         "Porosity initialization: 0 by material type.")
+        ("ic.porosity_by_mattype", opt::list()->default_value("[0.0]"),
+         "Initial pore volume fraction, one value for all materials or one per material.")
+        ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
+         "Hydrostatic zero-pressure elevation in m for pore_pressure_option=0. Pressure is rho_f*g*(hydrostatic_head - z).")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
-         "Conducting PT loop to get initial stress field from inital guess")
+         "With control.has_PT, solve for an initial stress in equilibrium before the first step. "
+         "Boundary tractions (stress_bc_* and t) are left out of that solve and apply from the first "
+         "step.")
         ("ic.initial_stress_option", opt::value<int>(&p.ic.initial_stress_option)->default_value(0),
          "How to initialize stress?\n"
-         "0: use the legacy gravity-dependent initialization.\n"
+         "0: lithostatic stress and strain from gravity; zero stress when gravity = 0.\n"
          "1: prescribe a homogeneous absolute Cauchy stress tensor; requires gravity=0.\n")
 #ifdef THREED
         ("ic.initial_stress", opt::list()->default_value("[0,0,0,0,0,0]"),
@@ -1025,6 +1280,27 @@ static void declare_parameters(opt::Registry &cfg,
          "(short '-rsf' aliases are also accepted)")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
          "Use plane-strain constitutive updates in 2D (elastic and elasto-plastic paths).\n")
+        ("mat.ti_axis", opt::list(),
+         "Transverse-isotropy symmetry axis [x,y,z], one triplet for all materials or one per "
+         "material (default [0,0,1]). It stays fixed in model coordinates as the material deforms or rotates.")
+        ("mat.ti_stiffness", opt::list(),
+         "Love's TI stiffnesses in Pa [A=C11, C=C33, L=C44, N=C66, F=C13] in the axis frame, one set for all "
+         "materials or one per material. They set bulk_modulus and shear_modulus, which must be omitted.")
+        ("mat.ti_viscosity_ratios", opt::list(),
+         "Dimensionless Maxwell viscosity multipliers [axis-containing shear, in-plane shear, axial "
+         "extension], one triplet for all materials or one per material. Omit for isotropic viscosity.")
+        ("mat.ti_permeability_ratios", opt::list(),
+         "Dimensionless multipliers of hydraulic_perm [in-plane, along ti_axis], one pair for all "
+         "materials or one per material.")
+        ("mat.permeability_factor_tensor", opt::list(),
+         "Dimensionless multipliers of hydraulic_perm in model coordinates [xx,yy,zz,xy,xz,yz], one "
+         "tensor for all materials or one per material. Use instead of ti_permeability_ratios.")
+        ("mat.ti_conductivity_ratios", opt::list(),
+         "Dimensionless multipliers of therm_cond [in-plane, along ti_axis], one pair for all "
+         "materials or one per material.")
+        ("mat.conductivity_factor_tensor", opt::list(),
+         "Dimensionless multipliers of therm_cond in model coordinates [xx,yy,zz,xy,xz,yz], one "
+         "tensor for all materials or one per material. Use instead of ti_conductivity_ratios.")
 
         ("mat.phase_change_option", opt::value<int>(&p.mat.phase_change_option)->default_value(0),
          "What kind of phase changes?\n"
@@ -1103,9 +1379,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.mattype_asthenosphere", opt::value<int>(&p.mat.mattype_asthenosphere)->default_value(0),
          "Index of asthenosphere.")
         ("mat.max_viscosity", opt::value<double>(&p.mat.visc_max)->default_value(1e24),
-         "Max. value of viscosity (in Pa.s)")
+         "Max. value of viscosity (in Pa.s); not below mat.min_viscosity")
         ("mat.min_viscosity", opt::value<double>(&p.mat.visc_min)->default_value(1e18),
-         "Min. value of viscosity (in Pa.s)")
+         "Min. value of viscosity (in Pa.s); not above mat.max_viscosity")
         ("mat.max_tension", opt::value<double>(&p.mat.tension_max)->default_value(1e9),
          "Max. value of tensile stress (in Pa)")
         ("mat.max_thermal_diffusivity", opt::value<double>(&p.mat.therm_diff_max)->default_value(5e-6),
@@ -1166,7 +1442,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         // these parameters need to parsed later
         ("mat.rho0", opt::list()->default_value("[3210]"),
-         "Density of the materials at 0 Pa and 273 K '[d0, d1, d2, ...]' (in kg/m^3)")
+         "Material density at 0 Pa and 273 K '[d0, d1, d2, ...]' (kg/m^3). "
+         "With hydraulics enabled this is the solid grain density used in the saturated mixture.")
         ("mat.alpha", opt::list()->default_value("[3e-5]"),
          "Volumetic thermal expansion of the materials '[d0, d1, d2, ...]' (in 1/Kelvin)")
 
@@ -1182,15 +1459,16 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.visc_activation_energy", opt::list()->default_value("[3.76e5]"),
          "Activation energy of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in J/mol)")
         ("mat.visc_activation_volume", opt::list()->default_value("[0.e-6]"),
-         "Activation volume of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in m^3/mol)")
+         "Activation volume of non-linear viscosity of the materials '[d0, d1, d2, ...]' (in m^3/mol). "
+         "The creep law uses E + P*V, with P the pressure of the element, positive in compression.")
 
         ("mat.heat_capacity", opt::list()->default_value("[1e3]"),
          "Heat capacity (isobaric) of the materials '[d0, d1, d2, ...]' (in J/kg/Kelvin)")
         ("mat.therm_cond", opt::list()->default_value("[3]"),
          "Thermal conductivity of the materials '[d0, d1, d2, ...]' (in W/m/Kelvin)")
         ("mat.radiogenic_heat_prod", opt::list()->default_value("[0]"),
-         "Radiogenic heat production rate of the materials '[d0, d1, d2, ...]' (in W/kg)"
-         "Only for initial temperature condition")
+         "Radiogenic heat production rate of the materials '[d0, d1, d2, ...]' (in W/kg). "
+         "Used to initialize radiogenic heating and to prescribe heating for mesh.remesh_bottom_material.")
 
         ("mat.pls0", opt::list()->default_value("[0]"),
          "Plastic strain of the materials where weakening starts '[d0, d1, d2, ...]' (no unit)")
@@ -1210,21 +1488,48 @@ static void declare_parameters(opt::Registry &cfg,
          "Dilation angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
 
         ("mat.porosity", opt::list()->default_value("[0.0]"),
-         "Porosity of the materials '[d0, d1, d2, ...]' (no unit)")
+         "Legacy alias for ic.porosity_by_mattype.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
-         "Intrinsic permeability of the materials '[d0, d1, d2, ...]' (m^2)")
+         "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
         ("mat.fluid_rho0", opt::list()->default_value("[1000]"),
-         "Density of the fluids at 0 Pa and 273 K '[d0, d1, d2, ...]' (in kg/m^3)")
+         "Reference fluid density for Darcy gravity and saturated mixture weight '[d0, d1, d2, ...]' (kg/m^3)")
+        ("mat.fluid_heat_capacity", opt::list()->default_value("[4180]"),
+         "Fluid heat capacity '[d0, d1, ...]' in J/kg/K, for groundwater heat transport.")
         ("mat.fluid_alpha", opt::list()->default_value("[2.07e-4]"),
          "Thermal expansivity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in K^-1)")
         ("mat.fluid_bulk_modulus", opt::list()->default_value("[2.17e9]"),
          "Bulk modulus of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in Pa)")
         ("mat.fluid_visc", opt::list()->default_value("[1.002e-3]"),
-         "Dynamic viscosity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in Pa)")
+         "Dynamic viscosity of the fluids at 0 Pa and 293 K '[d0, d1, d2, ...]' (in Pa s).")
         ("mat.biot_coeff", opt::list()->default_value("[1.0]"),
-         "Biot-Willis coefficient (HM coupling coeff) '[d0, d1, d2, ...]' (no unit)")
-        ("mat.bulk_modulus_s", opt::list()->default_value("[37e9]"),
-         "Bulk modulus of the solid grains or minerals '[d0, d1, d2, ...]' (Pa)")
+         "Biot-Willis coefficient '[d0, d1, ...]'. Optional alternative to specifying bulk_modulus_s.")
+        ("mat.failure_pressure_coeff", opt::list()->default_value("[1.0]"),
+         "Dimensionless pore-pressure coefficient for yield '[d0, d1, ...]'. One gives Terzaghi effective stress. "
+         "With saturated poroelastic feedback it also weights the plastic volume change in the fluid content and shear work.")
+        ("mat.bulk_modulus_s", opt::list(),
+         "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
+        ("mat.pore_saturation_option", opt::list()->default_value("[0]"),
+         "Pore saturation law of the materials '[m0, m1, ...]', with suction s = -p "
+         "and relative permeability kr: 0 saturated; 1 van Genuchten-Mualem, "
+         "Se = (1 + (alpha*s)^n)^(-m), m = 1 - 1/n, kr = Se^(1/2)*(1 - (1 - Se^(1/m))^m)^2; "
+         "2 Brooks-Corey-Burdine, Se = (alpha*s)^(-n) above the air-entry suction 1/alpha, "
+         "kr = Se^(3 + 2/n); 3 Gardner, Se = kr = exp(-alpha*s), one alpha for both. "
+         "Saturation S = Sr + (1 - Sr)*Se. A phase change must join materials that hold "
+         "the same saturation at the pressure where it occurs.")
+        ("mat.pore_saturation_alpha", opt::list()->default_value("[1e-4]"),
+         "Pore saturation alpha of the materials '[d0, d1, ...]' (1/Pa). An alpha per metre "
+         "of pressure head converts as alpha/(rho_f*g).")
+        ("mat.pore_saturation_n", opt::list()->default_value("[2]"),
+         "Pore saturation exponent '[d0, d1, ...]': van Genuchten n > 1, "
+         "or the Brooks-Corey pore-size index > 0. Unused by Gardner.")
+        ("mat.pore_saturation_residual", opt::list()->default_value("[0]"),
+         "Residual saturation of the materials '[d0, d1, ...]', 0 <= Sr < 1.")
+        ("mat.pore_saturation_storage_option", opt::value<int>(&p.mat.pore_saturation_storage_option)->default_value(0),
+         "Fluid storage of partly saturated pores: 0 keeps the saturated phi0/K_f at every saturation; "
+         "1 (experimental) weights it by the saturation S, so the content is "
+         "(alpha - phi0)/K_s*p + phi*S + phi0/K_f*S*p plus the fixed-stress terms. Option 1 needs "
+         "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
+         "shrinks by the smallest ratio of that storage, with the fixed-stress term, to the saturated one.")
         // for rate-and-state friction
         ("mat.direct_a", opt::list()->default_value("[0.020]"),
          "rate-and-state friction parameter a '[d0, d1, d2, ...]' (-)")
@@ -1252,6 +1557,56 @@ static void declare_parameters(opt::Registry &cfg,
     Dolomite (CaMg(CO₃)₂) 90 GPa
     Amphibole (e.g., Hornblende) 80-90 GPa
     */
+    cfg.add_options()
+        ("slip_source.slip_option", opt::value<int>(&p.source.slip_option)->default_value(0),
+         "Prescribed fault slip, applied as an eigenstrain in a band of elements around the fault.\n"
+         "0: none.\n"
+         "1: one rectangular patch (a segment in 2D) set by the slip_source.patch_* parameters.\n"
+         "2: one patch from an earthquake: slip_source.magnitude, slip_source.hypocenter and the mechanism\n"
+         "   slip_source.patch_strike/dip/rake; slip_source.scaling_relation_option sizes it, and the slip\n"
+         "   gives the moment with the band's shear modulus.\n"
+         "3: the patches listed in slip_source.subfault_filename (utils/slip_source.py writes one\n"
+         "   from a finite-fault model).\n"
+         "Coordinates: x east, y north, z up. In 2D only in-plane dip slip can be prescribed.")
+        ("slip_source.slip_start_time_in_yr", opt::value<double>(&p.source.slip_start_time_in_yr)->default_value(0),
+         "Time when the slip starts (in years, >= 0).")
+        ("slip_source.slip_duration_in_yr", opt::value<double>(&p.source.slip_duration_in_yr)->default_value(0),
+         "Duration of the linear ramp of the slip (in years). 0: all of it in the first step after the start.")
+        ("slip_source.band_halfwidth", opt::value<double>(&p.source.band_halfwidth)->default_value(1.0),
+         "Half-width of the band of elements that carries the slip, as multiples of mesh.resolution. "
+         "The elements whose centroids lie this close to the patch plane are selected, and the "
+         "eigenstrain is scaled by their total volume, so the moment does not depend on the mesh.")
+        ("slip_source.patch_center", opt::list()->default_value("[]"),
+         "Center of the patch '[x, y, z]' (2D: '[x, z]'), in meters; z is negative below the surface.")
+        ("slip_source.patch_strike", opt::value<double>(&p.source.patch_strike)->default_value(0),
+         "Strike of the patch (in degrees, clockwise from north, the +y direction). "
+         "In 2D, 0 dips toward +x and 180 toward -x.")
+        ("slip_source.patch_dip", opt::value<double>(&p.source.patch_dip)->default_value(90),
+         "Dip of the patch (in degrees from the horizontal, in (0, 90]).")
+        ("slip_source.patch_rake", opt::value<double>(&p.source.patch_rake)->default_value(0),
+         "Rake of the slip (in degrees, Aki and Richards: 0 left-lateral, 90 thrust, -90 normal). "
+         "In 2D it must be 90 or -90.")
+        ("slip_source.patch_length", opt::value<double>(&p.source.patch_length)->default_value(0),
+         "Length of the patch along strike (in meters). 3D only.")
+        ("slip_source.patch_width", opt::value<double>(&p.source.patch_width)->default_value(0),
+         "Width of the patch down dip (in meters).")
+        ("slip_source.patch_slip", opt::value<double>(&p.source.patch_slip)->default_value(0),
+         "Slip of the hanging wall relative to the footwall (in meters).")
+        ("slip_source.magnitude", opt::value<double>(&p.source.magnitude)->default_value(0),
+         "Moment magnitude Mw of the earthquake (slip_option 2).")
+        ("slip_source.hypocenter", opt::list()->default_value("[]"),
+         "Hypocenter '[x, y, z]' (2D: '[x, z]'), in meters (slip_option 2). The patch is centered "
+         "on it, or moved down dip until its top edge is at z = 0 if it would reach above.")
+        ("slip_source.scaling_relation_option", opt::value<int>(&p.source.scaling_relation_option)->default_value(1),
+         "Size of the patch of slip_option 2 from the magnitude.\n"
+         "1: Wells and Coppersmith (1994, table 2A): subsurface rupture length and down-dip width "
+         "for strike-slip, reverse or normal faulting, by the rake.")
+        ("slip_source.subfault_filename", opt::value<std::string>(&p.source.subfault_filename)->default_value(""),
+         "Table of patches (slip_option 3): one per line, 'x y z strike dip rake slip length width' "
+         "in meters and degrees, (x, y, z) the patch center in the model; '#' starts a comment. "
+         "In 2D y and length are ignored.")
+        ;
+
     /* These parameters will enable additional debugging output. DO NOT document these parameters
        in defaults.cfg. */
     cfg.add_options()
@@ -1327,13 +1682,10 @@ static void get_numbers(const opt::Registry &vm, const char *name,
                         bool one_for_all=false)
 {
     if ( ! vm.count(name) ) {
-        std::cerr << "Error: " << name << " is not provided.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " is not provided.");
     }
     if (len < 0) {
-        std::cerr << "Error: " << name << " cannot list " << len << " numbers ("
-                  << len_name << ").\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " cannot list ", len, " numbers (", len_name, ").");
     }
 
     std::string str = vm.str(name);
@@ -1347,20 +1699,556 @@ static void get_numbers(const opt::Registry &vm, const char *name,
     }
 
     if (err) {
-        std::cerr << "Error: " << name << " must list " << len
-                  << (len == 1 ? " number (" : " numbers (") << len_name << ")"
-                  << (one_for_all && len != 1 ? " or 1 for all" : "")
-                  << " as '[d0, d1, ...]', got '" << str << "'.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, name, " must list ", len,
+                  (len == 1 ? " number (" : " numbers ("), len_name, ")",
+                  (one_for_all && len != 1 ? " or 1 for all" : ""), " as '[d0, d1, ...]', got '",
+                  str, "'.");
     }
 }
 
 
+// Read count numbers per material from key: one group for all materials, or
+// one group per material in material ID order.
+static void get_material_groups(const opt::Registry &vm, const char *key, int count, int nmat,
+                                double_vec &values, const char *group_name)
+{
+    if (read_numbers(vm.str(key), values, count) == 0) {
+        values.resize(std::size_t(count) * nmat);
+        for (int m = 1; m < nmat; ++m)
+            std::copy_n(values.begin(), count, values.begin() + std::size_t(m) * count);
+        return;
+    }
+    get_numbers(vm, key, values, count * nmat, group_name);
+}
+
+// Cartesian factors [xx, yy, zz, xy, xz, yz] of one transport law. TI factors
+// [plane, axial] give plane*I + (axial - plane)*n*n^T for the unit axis n.
+static double_vec diffusion_shape(const char *key, const double *entries, const double *axis)
+{
+    double_vec components;
+    if (axis) {
+        const double plane = entries[0], axial = entries[1];
+        if (!(plane > 0 && axial > 0 && std::isfinite(plane) && std::isfinite(axial)))
+            die_error(EXIT_CONFIG_VALUE, key, " requires positive finite TI multipliers.");
+        const double contrast = axial - plane;
+        const double x = axis[0], y = axis[1], z = axis[2];
+        components = {plane + contrast*x*x, plane + contrast*y*y, plane + contrast*z*z,
+                      contrast*x*y, contrast*x*z, contrast*y*z};
+    } else {
+        components.assign(entries, entries + KELVIN_DIM);
+    }
+    if (!std::all_of(components.begin(), components.end(), [](double x) { return std::isfinite(x); }) ||
+        !DiffusionShape(components).is_positive_definite())
+        die_error(EXIT_CONFIG_VALUE, key, " must be finite and positive definite in the modeled dimensions.");
+    return components;
+}
+
+// One Cartesian shape per material from the TI ratios or the factor tensor of
+// a transport law; without either key the law stays isotropic.
+static void read_transport_shapes(const opt::Registry &vm, const char *ti_key, const char *tensor_key,
+                                  const Mat &mat, std::vector<double_vec> &shapes)
+{
+    const bool ti = vm.count(ti_key) != 0;
+    if (ti && vm.count(tensor_key))
+        die_error(EXIT_CONFIG_VALUE, "Specify only one of ", ti_key, " and ", tensor_key, ".");
+    const char *key = ti ? ti_key : tensor_key;
+    if (!vm.count(key)) return;
+    constexpr int ti_factors = 2;
+    const int width = ti ? ti_factors : KELVIN_DIM;
+    double_vec entries;
+    get_material_groups(vm, key, width, mat.nmat, entries,
+                        ti ? "a pair for all materials or one per material"
+                           : "six for all materials or six per material");
+    for (int m = 0; m < mat.nmat; ++m)
+        shapes.push_back(diffusion_shape(key, &entries[std::size_t(m) * width],
+                                         ti ? mat.ti_axes[m].data() : nullptr));
+#ifdef ACC
+    if (shapes_differ(shapes))
+        die_error(EXIT_CONFIG_VALUE, key, " with shapes that differ between materials requires a CPU executable.");
+#endif
+}
+
+static void read_anisotropy(const opt::Registry &vm, Param &p)
+{
+    Mat &mat = p.mat;
+    const bool elasticity = vm.count("mat.ti_stiffness") != 0;
+    const bool viscosity = vm.count("mat.ti_viscosity_ratios") != 0;
+    const bool uses_axis = elasticity || viscosity || vm.count("mat.ti_permeability_ratios") ||
+                           vm.count("mat.ti_conductivity_ratios");
+    if (vm.count("mat.ti_axis") && !uses_axis)
+        die(EXIT_CONFIG_VALUE, "mat.ti_axis requires TI stiffness, viscosity, permeability or conductivity ratios.");
+    if (uses_axis) {
+        double_vec a;
+        if (vm.count("mat.ti_axis"))
+            get_material_groups(vm, "mat.ti_axis", FULL_NDIMS, mat.nmat, a,
+                                "x, y, z for all materials or for each material");
+        else
+            for (int m = 0; m < mat.nmat; ++m) a.insert(a.end(), {0, 0, 1});
+        for (std::size_t i = 0; i < a.size(); i += FULL_NDIMS) {
+            const double norm = std::hypot(a[i], a[i+1], a[i+2]);
+            if (!(norm > 0 && std::isfinite(norm)))
+                die(EXIT_CONFIG_VALUE, "mat.ti_axis must be nonzero and finite.");
+#ifndef THREED
+            if (a[i+1] != 0) die(EXIT_CONFIG_VALUE, "2D TI requires the axis to lie in the x-z plane.");
+#endif
+            mat.ti_axes.push_back({a[i]/norm, a[i+1]/norm, a[i+2]/norm});
+        }
+    }
+    read_transport_shapes(vm, "mat.ti_permeability_ratios", "mat.permeability_factor_tensor",
+                          mat, mat.permeability_shapes);
+    read_transport_shapes(vm, "mat.ti_conductivity_ratios", "mat.conductivity_factor_tensor",
+                          mat, mat.conductivity_shapes);
+    if (!elasticity && !viscosity) return;
+#if defined(ACC) || defined(USEMPI)
+    die(EXIT_CONFIG_VALUE, "TI rheology requires a non-MPI CPU executable.");
+#endif
+    const bool maxwell = mat.rheol_type == MatProps::rh_maxwell;
+    if (!maxwell && (mat.rheol_type != MatProps::rh_elastic || viscosity))
+        die(EXIT_CONFIG_VALUE, "TI stiffness requires elastic or maxwell rheology. TI viscosity requires maxwell.");
+    if (elasticity && p.control.has_thermal_pressurization)
+        die(EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness.");
+    if (maxwell && !(mat.visc_min > 0 && std::isfinite(mat.visc_max)))
+        die(EXIT_CONFIG_VALUE, "TI Maxwell rheology requires finite positive viscosity limits.");
+    if (p.control.has_PT || p.control.use_global_velocity_scaling)
+        die(EXIT_CONFIG_VALUE, "TI rheology requires explicit mechanics without global velocity scaling.");
+    if (p.control.is_using_mixed_stress)
+        die(EXIT_CONFIG_VALUE, "TI rheology requires mixed stress to be off.");
+    if (p.control.has_hydraulic_diffusion && !p.control.has_poroelastic_pressure_feedback)
+        die(EXIT_CONFIG_VALUE, "TI rheology with hydraulics requires strain-coupled Biot pressure feedback.");
+#ifndef THREED
+    if (!mat.is_plane_strain)
+        die(EXIT_CONFIG_VALUE, "2D TI rheology requires mat.is_plane_strain = yes.");
+#endif
+    if (elasticity) {
+        if (!vm.defaulted("mat.bulk_modulus") || !vm.defaulted("mat.shear_modulus"))
+            die(EXIT_CONFIG_VALUE, "mat.ti_stiffness sets the elastic moduli: omit mat.bulk_modulus and mat.shear_modulus.");
+        constexpr int love_coefficients = 5;
+        double_vec values;
+        get_material_groups(vm, "mat.ti_stiffness", love_coefficients, mat.nmat, values,
+                            "five for all materials or five per material");
+        for (int m = 0; m < mat.nmat; ++m) {
+            const double *x = &values[std::size_t(m) * love_coefficients];
+            const TIStiffness c{x[0], x[1], x[2], x[3], x[4]};
+            // Positive elastic energy of hexagonal symmetry (Mouhat and Coudert, 2014):
+            // C11 > |C12|, C44 > 0 and C13^2 < C33 (C11 + C12) / 2.
+            if (!std::all_of(x, x + love_coefficients, [](double v) { return std::isfinite(v); }) ||
+                !(c.a > c.n && c.c > 0 && c.l > 0 && c.n > 0 &&
+                  std::abs(c.f) / std::sqrt(c.c) < std::sqrt(c.a - c.n)))
+                die_error(EXIT_CONFIG_VALUE, "TI stiffness must have positive elastic energy for material ", m, ".");
+            const double k = c.reuss_bulk_modulus(), g = c.reuss_shear_modulus();
+            if (!(k > 0 && std::isfinite(k) && g > 0 && std::isfinite(g)))
+                die_error(EXIT_CONFIG_VALUE, "TI stiffness of material ", m, " exceeds the floating-point range.");
+            mat.ti_stiffness.push_back(c);
+            mat.bulk_modulus[m] = k;
+            mat.shear_modulus[m] = g;
+        }
+    } else {
+        for (int m = 0; m < mat.nmat; ++m) {
+            const double k = mat.bulk_modulus[m], g = mat.shear_modulus[m];
+            if (!(k > 0 && std::isfinite(k) && g > 0 && std::isfinite(g)))
+                die(EXIT_CONFIG_VALUE, "TI viscosity requires a positive finite bulk_modulus and shear_modulus.");
+        }
+    }
+    if (viscosity) {
+        get_material_groups(vm, "mat.ti_viscosity_ratios", FULL_NDIMS, mat.nmat, mat.ti_viscosity_ratios,
+                            "three for all materials or three per material");
+        for (double ratio : mat.ti_viscosity_ratios)
+            if (!(ratio > 0 && ratio * mat.visc_min > 0 && std::isfinite(ratio * mat.visc_max)))
+                die(EXIT_CONFIG_VALUE, "TI viscosity ratios must produce finite positive mode viscosities.");
+    }
+}
+
+// Read n coordinates per point. In 2D z_list() names the vertical list so
+// callers can handle the monitor's legacy coordinate alias.
+template<class F>
+static void get_points(const opt::Registry &vm, const std::string &section, int n,
+                       double_vec &x, double_vec &y, double_vec &z, const F &z_list,
+                       const std::string &prefix = "points_")
+{
+    const std::string count = section + ".num_points";
+    const auto read = [&](const std::string &name, double_vec &v) {
+        get_numbers(vm, (section + "." + name).c_str(), v, n, count.c_str());
+    };
+    read(prefix+"x", x);
+#ifdef THREED
+    read(prefix+"y", y);
+    read(prefix+"z", z);
+#else
+    read(z_list(), z);
+#endif
+}
+
+
+// Convert n points from unit (mm, cm, m or km) to metres. Returns the factor, or 0
+// for any other unit, leaving the points unchanged.
+static double points_to_metres(const std::string &unit, int n,
+                               double_vec &x, double_vec &y, double_vec &z)
+{
+    double scale;
+    if (unit == "mm") scale = 1e-3;
+    else if (unit == "cm") scale = 1e-2;
+    else if (unit == "m") scale = 1;
+    else if (unit == "km") scale = 1e3;
+    else return 0;
+    for (int i = 0; i < n; ++i) {
+        x[i] *= scale;
+#ifdef THREED
+        y[i] *= scale;
+#endif
+        z[i] *= scale;
+    }
+    return scale;
+}
+
+
+static void parse_period(const opt::Registry &vm, int count, const std::string &count_name,
+                         const std::string &name, double_vec &times, double_vec &ratios,
+                         double time_scale = 1)
+{
+    if (count < 1)
+        die_error(EXIT_CONFIG_VALUE, count_name, " must be positive.");
+    const std::string time_name = name + "_time_in_yr";
+    get_numbers(vm, time_name.c_str(), times, count, count_name.c_str());
+    get_numbers(vm, (name + "_ratio").c_str(), ratios, count, count_name.c_str());
+    if (!std::is_sorted(times.begin(), times.end()))
+        die_error(EXIT_CONFIG_VALUE, time_name, " must be non-decreasing.");
+    if (time_scale != 1)
+        for (double &t : times) t *= time_scale;
+}
+
+
+// Stop with msg unless every value in the lists is finite.
+static void require_finite(std::initializer_list<const double_vec*> lists, const char *msg)
+{
+    for (const double_vec *v : lists)
+        for (double x : *v)
+            if (! std::isfinite(x)) die(EXIT_CONFIG_VALUE, msg);
+}
+
+
+// stress_bc_* loads global component k of each facet with S n_k, n being the facet's
+// area-weighted normal. Refuse what adds nothing: an unknown type and the
+// y walls in 2D. A tangential component stays: it is zero on a flat side but loads a
+// tilted facet. So does a component the velocity code holds: where the side meets an n
+// boundary, the edge map passes the load on to the other components.
+static void check_stress_bcs(const Param &p)
+{
+    for (int i=0; i<nbdrytypes_hydro; ++i) {
+        const int code = p.bc.*side_stress_code[i];
+        if (code == 0) continue;
+        const std::string key = std::string("bc.stress_bc_") + side_name[i];
+#ifndef THREED
+        if (i == iboundy0 || i == iboundy1) {
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, ": 2D has no y walls.");
+        }
+        const int axis = (code == 1) ? 0 : (code == 3) ? 1 : -1;
+#else
+        const int axis = (code >= 1 && code <= 3) ? code - 1 : -1;
+#endif
+        if (axis < 0 && code != 4) {
+            die_error(EXIT_CONFIG_VALUE, key, " = ", code, " is not ",
+                      (NDIMS == 3 ? "1 (x), 2 (y), 3 (z) or 4 (facet normal)"
+                                  : "1 (x), 3 (z) or 4 (facet normal)"), ".");
+        }
+    }
+}
+
+
+// One line per side, which tests/functional/bc/run_bc_cases.py checks.
+static void print_bc_table(const Param &p)
+{
+    const char *axes = (NDIMS == 3) ? "xyz" : "xz";
+    for (int i=0; i<nbdrytypes; ++i) {
+#ifndef THREED
+        if (i == iboundy0 || i == iboundy1) continue;
+#endif
+        const SideBC &s = p.bc.side[i];
+        std::cout << "[bc][side] name=" << side_name[i] << " frame=";
+        if (i >= iboundn0)
+            std::cout << (s.horizontal_normal ? "horizontal-normal" : "normal");
+        else
+            for (int d=0; d<NDIMS; ++d)
+                std::cout << (d ? "," : "") << (frame_sign(i, d) < 0 ? '-' : '+')
+                          << axes[frame_axis(i, d)];
+        std::cout << " types=" << std::string(s.type, NDIMS) << " values=";
+        for (int d=0; d<NDIMS; ++d) std::cout << (d ? "," : "") << s.value[d];
+        std::cout << " normal_follows_period=" << s.normal_follows_period << " taper=" << s.taper
+                  << " support=" << s.support << " max_speed=" << s.max_speed
+                  << " release_time=";
+        if (s.release_time == std::numeric_limits<double>::max()) std::cout << "none";
+        else std::cout << s.release_time;
+        std::cout << " stress=";
+        if (s.stress_axis < 0) std::cout << "none";
+        else if (s.stress_axis == SideBC::facet_normal_stress)
+            std::cout << "facet-normal:" << s.stress_value;
+        else std::cout << axes[s.stress_axis] << ':' << s.stress_value;
+        std::cout << '\n';
+    }
+}
+
+
+// Keep a parsed integer code and its scalar in the legacy fields. A nonempty vbc_text
+// after parsing contains the component letters, with values in vbc_component_values.
+static void read_side_bcs(const opt::Registry &vm, Param &p)
+{
+    BC &bc = p.bc;
+    for (int i=0; i<nbdrytypes; ++i) {
+        const std::string key = std::string("bc.vbc_") + side_name[i];
+        const std::string value_key = std::string("bc.vbc_val_") + side_name[i];
+        // The raw text, without the quotes a code may carry.
+        std::string &text = bc.vbc_text[i];
+        text = opt::detail::unquoted(text);
+        const std::string list = vm.str(value_key);
+        std::vector<double> numbers;
+        char *end = nullptr;
+        const long code = std::strtol(text.c_str(), &end, 10);
+        if (!text.empty() && *end == '\0') {
+            if (code < std::numeric_limits<int>::min() || code > std::numeric_limits<int>::max()) {
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, " is out of range.");
+            }
+            if (read_numbers(list, numbers, 1)) {
+                die_error(EXIT_CONFIG_VALUE, value_key, " takes one number with an integer ", key,
+                          ", got '", list, "'.");
+            }
+            bc.*side_vbc_code[i] = static_cast<int>(code);
+            bc.*side_vbc_value[i] = numbers[0];
+            for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = 0;
+            text.clear();
+            continue;
+        }
+        // Letters leave the code and its scalar unused; give them a value, as
+        // validate_parameters and convert_bc_codes copy every side's.
+        bc.*side_vbc_code[i] = 0;
+        bc.*side_vbc_value[i] = 0;
+
+        if (text.size() != NDIMS || text.find_first_not_of("vft") != std::string::npos) {
+            die_error(EXIT_CONFIG_VALUE, key, " must be an integer code or ", NDIMS,
+                      " letters from v (velocity), t (traction) and f (free), one per component "
+                      "of the side's frame, got '", text, "'.");
+        }
+#ifndef THREED
+        if (i == iboundy0 || i == iboundy1) {
+            die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": 2D has no y walls.");
+        }
+#endif
+        if (read_numbers(list, numbers, NDIMS)) {
+            die_error(EXIT_CONFIG_VALUE, value_key, " must list ", NDIMS, " numbers, one per letter of ",
+                      key, " = ", text, ", got '", list, "'.");
+        }
+        for (int d=0; d<NDIMS; ++d) bc.vbc_component_values[i][d] = numbers[d];
+        if (i < 4 && bc.*side_vbc_lateral[i] != 0) {
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_val_", side_name[i], "_l is for the integer codes; with ",
+                      key, " = ", text, ", give the tangential values in ", value_key, ".");
+        }
+        if (i < nbdrytypes_hydro && bc.*side_stress_code[i] != 0) {
+            die_error(EXIT_CONFIG_VALUE, "bc.stress_bc_", side_name[i], " is for the integer codes; with ",
+                      key, " = ", text, ", give a traction as t.");
+        }
+        if (i >= iboundn0) {
+            // An n boundary holds the velocity of its normal, of every component with the
+            // tangential values 0, or of none; the others can carry tractions.
+            std::string held = text;
+            for (char &c : held) c = (c == 'v') ? 'v' : '-';
+            const std::string normal = "v" + std::string(NDIMS - 1, '-');
+            const std::string all(NDIMS, 'v'), none(NDIMS, '-');
+            bool zero_tangents = true;
+            for (int d=1; d<NDIMS; ++d) zero_tangents = zero_tangents && numbers[d] == 0;
+            if (!(held == normal || held == none || (held == all && zero_tangents))) {
+                die_error(EXIT_CONFIG_VALUE, key, " = ", text, ": an n boundary holds the velocity of "
+                          "its normal only, of every component with tangential values 0, or of none.");
+            }
+        }
+    }
+}
+
+
+#ifdef USEMPI
+// The values of the options that choose code inside the distributed kernels, each
+// checked against the MPI backend: its fields are in mpi_local_fields.hpp and
+// tests/functional/mpi compares it with a serial run. An MPI build refuses any other
+// value, which would otherwise run without the fields it needs on the compute ranks.
+// Add a value here only once it passes those checks (doc/mpi.md, "Adding a
+// distributed kernel"). Work on rank zero's full mesh (remeshing, phase changes,
+// surface processes, markers) needs no entry.
+static void check_mpi_support(const Param& p)
+{
+    struct Checked { const char* name; int value; int first, last; };
+    const Checked options[] = {
+        {"control.damping_option", p.control.damping_option, 0, 4},
+        {"control.PT_option", p.control.PT_option, 0, 1},
+        {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
+        {"slip_source.slip_option", p.source.slip_option, 0, 3},
+    };
+    for (const Checked& option : options) {
+        if (option.value < option.first || option.value > option.last) {
+            die_error(EXIT_CONFIG_VALUE, option.name, " = ", option.value,
+                      " has not been checked with MPI; this build accepts ", option.first, " to ",
+                      option.last, ".");
+        }
+    }
+    // Pore pressure, saturated or partly saturated, wells, fluid point sources
+    // and hydraulic boundaries run distributed. The coupled models below
+    // advance fields that only the serial kernels update.
+    const int stress_bc[] = {p.bc.stress_bc_x0, p.bc.stress_bc_x1, p.bc.stress_bc_y0,
+                             p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
+    struct Feature { const char* name; bool used; };
+    const Feature features[] = {
+        {"control.has_thermal_pressurization", p.control.has_thermal_pressurization},
+        {"control.has_shear_heating", p.control.has_shear_heating},
+        {"control.has_darcy_heat_advection", p.control.has_darcy_heat_advection},
+        {"control.has_darcy_thermal_buoyancy", p.control.has_darcy_thermal_buoyancy},
+        {"heat point sources", p.heat_point_sources.enabled},
+        {"fluid injected at a temperature", !p.fluid_point_sources.temperature.empty()},
+        {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
+        {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
+    };
+    for (const Feature& feature : features) {
+        if (feature.used) {
+            std::cerr << "Error: " << feature.name << " has not been checked with MPI; "
+                      << "use a build without MPI.\n";
+            die(EXIT_CONFIG_VALUE);
+        }
+    }
+}
+#endif
+
+static void parse_point_source(const opt::Registry &vm, const Param &p,
+                               const char *section, Injection &source, bool fluid)
+{
+    const std::string group = std::string(section)+".";
+    const std::string point = group+"point_";
+    const auto key = [&point](const char *name) { return point+name; };
+    const auto fail = [section](const char *why) {
+        const std::string text = std::string(section)+": "+why;
+        die(EXIT_CONFIG_VALUE,text.c_str());
+    };
+    if (source.num_points < 0) fail("num_points must be nonnegative.");
+    source.enabled = source.num_points > 0;
+    if (!source.enabled) return;
+    if (fluid && !p.control.has_hydraulic_diffusion)
+        fail("fluid sources require has_hydraulic_diffusion=true.");
+    const int n = source.num_points;
+    const std::string count = group+"num_points";
+    const auto list = [&](const char *name, double_vec &v, bool broadcast=false) {
+        const std::string name_key = key(name);
+        get_numbers(vm, name_key.c_str(), v, n, count.c_str(), broadcast);
+    };
+    get_points(vm, section, n, source.points_x, source.points_y, source.points_z,
+               []() { return "point_z"; }, "point_");
+    const bool box = p.mesh.meshing_option == 1 || p.mesh.meshing_option == 2;
+    const auto coordinate = [&](double &v,double lo,double hi) {
+        if (!std::isfinite(v)) fail("point coordinates must be finite.");
+        if (box) {
+            const double tol = 5e-11*std::abs(hi-lo);
+            if (v < lo-tol || v > hi+tol) fail("source point lies outside the box mesh.");
+            v = std::max(lo,std::min(v,hi));
+        }
+    };
+    for (int i=0;i<n;++i) {
+        coordinate(source.points_x[i],0,p.mesh.xlength);
+#ifdef THREED
+        coordinate(source.points_y[i],0,p.mesh.ylength);
+#endif
+        coordinate(source.points_z[i],-p.mesh.zlength,0);
+    }
+    const std::string model = vm.str(key("rate_model"));
+    const bool use_total_amount = model == "total_amount";
+    if (model != "constant_rate" && !use_total_amount)
+        fail("point_rate_model must be constant_rate or total_amount.");
+    double_vec total_amount;
+    list("rate", source.rate, true);
+    list("total_amount", total_amount, true);
+    list("start_time_in_yr",source.start_time,true);
+    const bool end = !vm.defaulted(key("end_time_in_yr"));
+    const bool duration = !vm.defaulted(key("duration_in_yr"));
+    if (end && duration) fail("point_end_time_in_yr and point_duration_in_yr are mutually exclusive.");
+    if (use_total_amount && !end && !duration)
+        fail("point_total_amount requires an end time or duration.");
+    if (end) list("end_time_in_yr",source.end_time,true);
+    else if (duration) {
+        double_vec span;list("duration_in_yr",span,true);
+        source.end_time.resize(n);
+        for (int i=0;i<n;++i) {
+            if (!(span[i]>0 && std::isfinite(span[i]))) fail("durations must be finite and positive.");
+            source.end_time[i]=source.start_time[i]+span[i];
+        }
+    } else source.end_time.assign(n,std::numeric_limits<double>::infinity());
+    if (fluid && !vm.defaulted(key("temperature"))) {
+        if (!p.control.has_darcy_heat_advection)
+            fail("point_temperature requires control.has_darcy_heat_advection=true.");
+        list("temperature",source.temperature,true);
+        for (int i=0;i<n;++i)
+            if (!(source.temperature[i] > 0 && std::isfinite(source.temperature[i])))
+                fail("injection temperatures must be finite and positive (K).");
+    }
+    for (int i=0;i<n;++i) {
+        if (!std::isfinite(source.rate[i]) || !std::isfinite(total_amount[i]) ||
+            !std::isfinite(source.start_time[i]) ||
+            ((end || duration) && !std::isfinite(source.end_time[i])))
+            fail("source strengths and supplied times must be finite.");
+        source.start_time[i] *= YEAR2SEC;
+        if (end || duration) source.end_time[i] *= YEAR2SEC;
+        if (!std::isfinite(source.start_time[i]) ||
+            ((end || duration) && !std::isfinite(source.end_time[i])) ||
+            !(source.end_time[i]>source.start_time[i])) fail("invalid or overflowing source interval.");
+        if (use_total_amount) {
+            const double span = source.end_time[i] - source.start_time[i];
+            source.rate[i] = total_amount[i] / span;
+            if (!std::isfinite(span) || !std::isfinite(source.rate[i]))
+                fail("point_total_amount requires a finite interval and resulting rate.");
+        }
+    }
+}
+
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
+    parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
+    parse_point_source(vm,p,"heat_source",p.heat_point_sources,false);
     std::cout << "Checking consistency of input parameters...\n";
 
+    {
+        const std::pair<const char*, DerivedField> groups[] = {
+            {"initial-position", derived_initial_position},
+            {"invariants", derived_invariants},
+            {"tensor-components", derived_tensor_components},
+            {"principal-stress", derived_principal_stress},
+            {"heat-flux", derived_heat_flux}};
+        p.sim.derived_fields = 0;
+        for (const std::string& name : vm.tokens("sim.derived_fields")) {
+            unsigned bit = 0;
+            std::string names;
+            for (const auto& group : groups) {
+                if (name == group.first) bit = group.second;
+                names += std::string(" ") + group.first;
+            }
+            if (bit == 0)
+                die_error(EXIT_CONFIG_VALUE, "sim.derived_fields lists '", name, "'. The names are:", names);
+            p.sim.derived_fields |= bit;
+        }
+        // The list is checked also with the switch off, so a wrong name fails before the run
+        // that turns the switch on.
+        if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
+    }
+
     //
+    // Unspecified thermal side values use bc.surface_temperature and bc.mantle_temperature.
+    {
+        for (int i = 0; i < nbdrytypes_hydro; ++i) {
+            const std::string value = std::string("bc.tbc_val_") + side_name[i];
+            const bool bottom = i == iboundz0, top = i == iboundz1;
+            const char *legacy_key = bottom ? "bc.mantle_temperature" : "bc.surface_temperature";
+            const double legacy_value = bottom ? p.bc.mantle_temperature : p.bc.surface_temperature;
+            const bool supplied = !vm.defaulted(value);
+            if (p.bc.tbc[i] < 0 || p.bc.tbc[i] > 1 ||
+                (supplied && !std::isfinite(p.bc.tbc_value[i])))
+                die(EXIT_CONFIG_VALUE, "Thermal boundaries require tbc=0/1 and finite supplied temperatures.");
+            const bool different_value = supplied && p.bc.tbc_value[i] != legacy_value;
+            if ((bottom || top) && different_value && !vm.defaulted(legacy_key))
+                die_error(EXIT_CONFIG_VALUE, "Conflicting boundary temperatures in ", legacy_key, " and ", value, ".");
+            p.bc.has_nondefault_temperature_boundary |= p.bc.tbc[i] != int(top) ||
+                (p.bc.tbc[i] == 1 && different_value);
+        }
+    }
     // stopping condition and output interval are based on either model time or step
     //
     if ( ! (vm.count("sim.max_steps") || vm.count("sim.max_time_in_yr")) ) {
@@ -1371,19 +2259,25 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if ( ! vm.count("sim.max_time_in_yr") )
         p.sim.max_time_in_yr = std::numeric_limits<double>::max();
 
-#ifdef USEMMG
-    // An aspect ratio: in (0,1) it would refine the wall-normal axis; a negative one means nothing.
-    if ( p.mesh.mmg_aniso_wall_ratio != 0.0 && p.mesh.mmg_aniso_wall_ratio < 1.0 ) {
-        std::cerr << "mesh.mmg_aniso_wall_ratio must be 0 (off) or >= 1 (aspect ratio); "
+    // An aspect ratio: in (0,1) it would refine the wall-normal axis; a negative one means nothing,
+    // and a NaN or an infinite one leaves no wall-normal size.
+    if (!(p.mesh.mmg_aniso_wall_ratio == 0.0 ||
+          (p.mesh.mmg_aniso_wall_ratio >= 1.0 && std::isfinite(p.mesh.mmg_aniso_wall_ratio)))) {
+        std::cerr << "mesh.mmg_aniso_wall_ratio must be 0 (off) or a finite value >= 1 (aspect ratio); "
                      "a smaller ratio would refine the wall or mean nothing.\n";
         die(EXIT_CONFIG_VALUE);
     }
-#endif
+
+    // The viscosity limits are the two ends of a clamp; the test also stops a NaN.
+    if ( ! (p.mat.visc_min <= p.mat.visc_max) ) {
+        die_error(EXIT_CONFIG_VALUE, "mat.min_viscosity (", p.mat.visc_min,
+                  ") must not be above mat.max_viscosity (", p.mat.visc_max, ").");
+    }
 
     if ( ! (vm.count("sim.output_step_interval") || vm.count("sim.output_time_interval_in_yr")) ) {
         die(EXIT_CONFIG, "Must provide either sim.output_step_interval or sim.output_time_interval_in_yr");
     }
-    if ( ! vm.count("sim.output_step_interval") )
+    if ( ! vm.count("sim.output_step_interval") || p.sim.output_step_interval == 0)
         p.sim.output_step_interval = std::numeric_limits<int>::max();
     if ( ! vm.count("sim.output_time_interval_in_yr") )
         p.sim.output_time_interval_in_yr = std::numeric_limits<double>::max();
@@ -1404,12 +2298,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.quality_check_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "mesh.quality_check_step_interval must be positive.");
     }
-    if (p.sim.checkpoint_frame_interval < 1) {
-        die(EXIT_CONFIG_VALUE, "sim.checkpoint_frame_interval must be positive.");
-    }
+    // A restart reads the markers from a frame, so a run without them cannot restart.
+    if (! p.sim.has_marker_output)
+        std::cerr << "Warning: sim.has_marker_output = no: no frame holds the markers, so the run "
+                     "cannot restart from any of its frames.\n";
 
     if (p.sim.is_outputting_averaged_fields == true)
-        if (vm.count("sim.output_step_interval") &&
+        if (p.sim.output_step_interval != std::numeric_limits<int>::max() &&
             p.sim.output_step_interval%p.mesh.quality_check_step_interval !=0) {
             die(EXIT_CONFIG_VALUE, "sim.output_step_interval must be a multiple of mesh.quality_check_step_interval!.");
     }
@@ -1460,9 +2355,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zonex");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zonex,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zonex,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zonex.first = tmp[0];
         p.mesh.refined_zonex.second = tmp[1];
@@ -1470,9 +2364,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zoney");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zoney,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zoney,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zoney.first = tmp[0];
         p.mesh.refined_zoney.second = tmp[1];
@@ -1480,30 +2373,67 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         str = vm.str("mesh.refined_zonez");
         err = read_numbers(str, tmp, 2);
         if (err || tmp[0] < 0 || tmp[1] > 1 || tmp[0] > tmp[1]) {
-            std::cerr << "Error: incorrect value for mesh.refined_zonez,\n"
-                      << "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "incorrect value for mesh.refined_zonez,\n",
+                      "       must be in this format '[d0, d1]', 0 <= d0 <= d1 <= 1.");
         }
         p.mesh.refined_zonez.first = tmp[0];
         p.mesh.refined_zonez.second = tmp[1];
     }
 
+    // Each range test below is written so that a NaN fails it too.
+    if (!(p.mesh.smallest_size >= 0 && std::isfinite(p.mesh.smallest_size)))
+        die(EXIT_CONFIG_VALUE, "mesh.smallest_size must be finite and nonnegative.");
+    if (!(p.mesh.largest_size > 0 && std::isfinite(p.mesh.largest_size)))
+        die(EXIT_CONFIG_VALUE, "mesh.largest_size must be finite and positive.");
     if (p.mesh.smallest_size > p.mesh.largest_size) {
         die(EXIT_CONFIG_VALUE, "mesh.smallest_size is greater than mesh.largest_size.");
     }
+#ifndef THREED
+    // MMG2D needs a positive hmin when initializing or remeshing an unstructured mesh.
+    const bool may_use_mmg2d = p.control.has_moving_mesh ||
+        (!p.sim.is_restarting && (p.mesh.use_mmg_init || p.mesh.remeshing_option == 13));
+    if (p.mesh.meshing_elem_shape == 0 && may_use_mmg2d && p.mesh.smallest_size == 0)
+        die(EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D when MMG2D can run.");
+#endif
 
-#ifdef USEMMG
-    // Only MMG reads the mmg_* keys checked in this block.
-    if (p.mesh.mmg_metric_refine_coeff < 0) {
+    if (!(p.mesh.min_quality >= 0 && p.mesh.min_quality <= 1))
+        die(EXIT_CONFIG_VALUE, "mesh.min_quality must be between 0 and 1.");
+
+#ifdef THREED
+    // TetGen's radius-edge bound: no tetrahedron is below sqrt(6)/4 ~ 0.61, and as the bound nears 1
+    // the refinement need not end. 0 or less leaves the quality switch off.
+    if (!std::isfinite(p.mesh.max_ratio) || (p.mesh.max_ratio > 0 && p.mesh.max_ratio < 1.2))
+        die(EXIT_CONFIG_VALUE, "mesh.max_ratio must be finite and either nonpositive (off) or >= 1.2.");
+    // The TetGen quality request sets the maximum to 180 - 3*min_tet_angle.
+    const double min_tet_angle = p.mesh.min_tet_angle;
+    if (!std::isfinite(min_tet_angle) ||
+        (p.mesh.max_ratio > 0 && (min_tet_angle < 0 || min_tet_angle >= 45)))
+        die(EXIT_CONFIG_VALUE, "mesh.min_tet_angle must be finite and must be in [0, 45) when mesh.max_ratio > 0.");
+#else
+    // Triangle's refinement ends in practice for angle bounds up to 34 degrees. 0 or less leaves
+    // the quality switch off.
+    if (!std::isfinite(p.mesh.min_angle) || p.mesh.min_angle > 34)
+        die(EXIT_CONFIG_VALUE, "mesh.min_angle must be finite and at most 34 degrees.");
+#endif
+
+    if (!(p.mesh.mmg_hausd_factor > 0 && std::isfinite(p.mesh.mmg_hausd_factor)))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_hausd_factor must be finite and positive.");
+
+    // factor^NDIMS scales TetGen's target volume up; below 1 TetGen would mesh finer than MMG's target.
+    if (!(p.mesh.mmg_init_coarsening_factor >= 1 && std::isfinite(p.mesh.mmg_init_coarsening_factor)))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_init_coarsening_factor must be finite and >= 1.");
+
+    if (!(p.mesh.mmg_metric_refine_coeff >= 0 && std::isfinite(p.mesh.mmg_metric_refine_coeff))) {
         // 1 + coeff*plstrain divides the target volume: it must stay positive.
-        std::cerr << "Error: mesh.mmg_metric_refine_coeff must be non-negative "
-                     "(0 disables plastic-strain refinement).\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE,
+                  "mesh.mmg_metric_refine_coeff must be finite and non-negative "
+                     "(0 disables plastic-strain refinement).");
     }
 
     // ratio < 1 puts MMG's floor below the trigger: a just-remeshed element re-triggers at once.
-    if (p.mesh.mmg_remesh_defensive_tiny_ratio < 1.0)
-        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_defensive_tiny_ratio must be >= 1 "
+    if (!(p.mesh.mmg_remesh_defensive_tiny_ratio >= 1.0 &&
+          std::isfinite(p.mesh.mmg_remesh_defensive_tiny_ratio)))
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_defensive_tiny_ratio must be finite and >= 1 "
             "(1 = MMG builds at the trigger; larger = a wider gap above it).");
 
     // MMG needs hmin < hmax: cap the ratio just under largest_size/smallest_size. 1e-9 clears the
@@ -1521,10 +2451,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         p.mesh.mmg_remesh_defensive_tiny_ratio = cap;
     }
 
-    if (p.mesh.mmg_remesh_defensive_quality_ratio < 1.0) {
+    if (!(p.mesh.mmg_remesh_defensive_quality_ratio >= 1.0 &&
+          std::isfinite(p.mesh.mmg_remesh_defensive_quality_ratio))) {
         // ratio < 1 can leave a below-trigger element frozen, re-triggering at every remesh.
-        std::cerr << "Error: mesh.mmg_remesh_defensive_quality_ratio must be >= 1 (1 = repair only below the trigger).\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE,
+                  "mesh.mmg_remesh_defensive_quality_ratio must be finite and >= 1 (1 = repair only below the trigger).");
     }
 
     // Quality <= 1, so near a product of 1 R1 frees almost every element at every remesh.
@@ -1538,16 +2469,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                      "(low-quality/tiny)' count gives their number, tiny elements included.\n";
     }
 
-    if (p.mesh.mmg_remesh_size_recovery_ratio != 0.0 && p.mesh.mmg_remesh_size_recovery_ratio <= 1.0) {
+    if (!(p.mesh.mmg_remesh_size_recovery_ratio == 0.0 ||
+          (p.mesh.mmg_remesh_size_recovery_ratio > 1.0 && std::isfinite(p.mesh.mmg_remesh_size_recovery_ratio)))) {
         // ratio <= 1 frees elements on the gradation envelope itself, at every remesh.
-        std::cerr << "Error: mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or > 1.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite value > 1.");
     }
-#endif
 
-    if (p.mesh.remesh_deborah_min <= 0 ||
-        p.mesh.remesh_deborah_min >= p.mesh.remesh_deborah_max) {
-        die(EXIT_CONFIG_VALUE, "mesh.remesh_deborah_min must be positive and less than mesh.remesh_deborah_max.");
+    if (!(p.mesh.remesh_deborah_min > 0 &&
+          p.mesh.remesh_deborah_min < p.mesh.remesh_deborah_max &&
+          std::isfinite(p.mesh.remesh_deborah_max))) {
+        die(EXIT_CONFIG_VALUE, "mesh.remesh_deborah_min must be positive and less than a finite mesh.remesh_deborah_max.");
     }
 
     //
@@ -1561,53 +2492,39 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "monitor.num_points must be >= 0.");
         }
 
-        const char *npts = "monitor.num_points";
-        get_numbers(vm, "monitor.points_x", p.monitor.points_x, p.monitor.num_points, npts);
-#ifdef THREED
-        get_numbers(vm, "monitor.points_y", p.monitor.points_y, p.monitor.num_points, npts);
-        get_numbers(vm, "monitor.points_z", p.monitor.points_z, p.monitor.num_points, npts);
-#else
-        // 2D legacy alias: points_y means z when points_z is not given
-        const bool z_from_y = vm.str("monitor.points_z") == "[]" &&
-                              vm.str("monitor.points_y") != "[]";
-        get_numbers(vm, z_from_y ? "monitor.points_y" : "monitor.points_z", p.monitor.points_z,
-                    p.monitor.num_points, npts);
-#endif
+        // 2D: points_y supplies z when points_z is not given
+        get_points(vm, "monitor", p.monitor.num_points,
+                   p.monitor.points_x, p.monitor.points_y, p.monitor.points_z, [&]() {
+            return vm.str("monitor.points_z") == "[]" && vm.str("monitor.points_y") != "[]" ?
+                   "points_y" : "points_z";
+        });
 
         if (p.monitor.enabled && p.monitor.num_points <= 0) {
             die(EXIT_CONFIG_VALUE, "monitor.enabled=true requires monitor.num_points > 0.");
         }
 
-        if (p.monitor.points_unit == "mm")
-            p.monitor.points_scale_to_m = 1e-3;
-        else if (p.monitor.points_unit == "cm")
-            p.monitor.points_scale_to_m = 1e-2;
-        else if (p.monitor.points_unit == "m")
-            p.monitor.points_scale_to_m = 1.0;
-        else if (p.monitor.points_unit == "km")
-            p.monitor.points_scale_to_m = 1e3;
-        else {
+        p.monitor.points_scale_to_m = points_to_metres(p.monitor.points_unit, p.monitor.num_points,
+                                                       p.monitor.points_x, p.monitor.points_y,
+                                                       p.monitor.points_z);
+        if (p.monitor.points_scale_to_m == 0) {
             die(EXIT_CONFIG_VALUE, "monitor.points_unit must be one of mm, cm, m, km.");
         }
 
-        for (int i = 0; i < p.monitor.num_points; ++i) {
-            p.monitor.points_x[i] *= p.monitor.points_scale_to_m;
-#ifdef THREED
-            p.monitor.points_y[i] *= p.monitor.points_scale_to_m;
-            p.monitor.points_z[i] *= p.monitor.points_scale_to_m;
-#else
-            p.monitor.points_z[i] *= p.monitor.points_scale_to_m;
-#endif
-        }
+        const std::string point_type = vm.str("monitor.point_type");
+        if (point_type == "particle")
+            p.monitor.point_type = monitor_point_particle;
+        else if (point_type == "grid")
+            p.monitor.point_type = monitor_point_grid;
+        else
+            die(EXIT_CONFIG_VALUE, "monitor.point_type must be particle or grid.");
 
-        const std::string rebind_mode = vm.str("monitor.remesh_rebind_mode");
-        if (rebind_mode == "initial_coord")
-            p.monitor.remesh_rebind_mode = monitor_rebind_initial_coord;
-        else if (rebind_mode == "pre_remesh_coord")
-            p.monitor.remesh_rebind_mode = monitor_rebind_pre_remesh_coord;
-        else {
-            die(EXIT_CONFIG_VALUE, "monitor.remesh_rebind_mode must be initial_coord or pre_remesh_coord.");
-        }
+        const std::string remesh_output = vm.str("monitor.remesh_output");
+        if (remesh_output == "before")
+            p.monitor.remesh_output = monitor_remesh_before;
+        else if (remesh_output == "both")
+            p.monitor.remesh_output = monitor_remesh_both;
+        else
+            die(EXIT_CONFIG_VALUE, "monitor.remesh_output must be before or both.");
 
         const bool any_monitor_output =
             p.monitor.output_coord ||
@@ -1634,116 +2551,95 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
     }
 
-#ifdef THREED
-    if (p.mesh.remeshing_option == 2) {
-        die(EXIT_UNSUPPORTED_DIM, "mesh.remeshing_option=2 is not available in 3D.");
+    switch (p.mesh.remeshing_option) {
+    case 0: case 1: case 12: case 13:
+        break;
+    default:
+        die(EXIT_CONFIG_VALUE, "mesh.remeshing_option must be 0, 1, 12 or 13 (see --help).");
     }
-#endif
-#if defined(USEMMG) && defined(THREED)
+#ifdef THREED
     // optimize_mesh (3D MMG) has no flatten_x0_corner case.
     if (p.mesh.remeshing_option == 12 && p.mesh.meshing_elem_shape == 0)
-        die(EXIT_UNSUPPORTED_DIM, "mesh.remeshing_option = 12 is not available with MMG remeshing "
-            "in 3D (usemmg=1, mesh.meshing_elem_shape = 0); use a build without MMG.");
+        die(EXIT_UNSUPPORTED_DIM, "mesh.remeshing_option = 12 is not available in 3D on an "
+            "unstructured mesh (mesh.meshing_elem_shape = 0).");
 #endif
-#ifdef USEMMG
-    // Only new_mesh (Triangle) consumes option 2's new_bottom segment rewrite and deletion list.
-    if (p.mesh.remeshing_option == 2 && p.mesh.meshing_elem_shape == 0)
-        die(EXIT_CONFIG_VALUE, "mesh.remeshing_option = 2 is not available with MMG remeshing "
-            "(usemmg=1, mesh.meshing_elem_shape = 0); use 1 or 11, or a build without MMG.");
-#endif
-    // MMG remeshing needs boundary-only segments (see drop_unflagged_facets).
-    if (!p.mesh.is_discarding_internal_segments && p.mesh.meshing_elem_shape == 0) {
-#ifdef USEMMG
-        die(EXIT_CONFIG_VALUE, "mesh.is_discarding_internal_segments = no is not available with "
-            "MMG remeshing (usemmg=1, mesh.meshing_elem_shape = 0): MMG keeps no internal "
-            "segment. Use yes, or a build without MMG.");
-#else
-        std::cerr << "Warning: mesh.is_discarding_internal_segments = no: a remesh that deletes a "
-                     "node of an internal segment (tiny-element repair, node cleanup near a "
-                     "restored boundary) misroutes it, which can make the mesher fail or hang; "
-                     "in 3D with remeshing_option 1 or 10-12, the first remesh that deletes a "
-                     "boundary node drops them all.\n";
-#endif
-    }
 
-#ifndef USEMMG
-    if (p.mesh.use_mmg_init) {
-        p.mesh.use_mmg_init = false;
-        std::cerr << "Warning: MMG not compiled in (no USEMMG), mesh.use_mmg_init turned off.\n";
-    }
-    // Without USEMMG nothing reads the mmg_* keys: name the ones the cfg set, not the defaulted ones.
-    {
-        const char *mmg_only[] = {
-            "mesh.mmg_remesh_active_plstrain", "mesh.mmg_remesh_defensive_quality_ratio",
-            "mesh.mmg_remesh_size_recovery_ratio", "mesh.mmg_debug", "mesh.mmg_verbose",
-            "mesh.mmg_hausd_factor", "mesh.mmg_init_coarsening_factor",
-            "mesh.mmg_metric_refine_coeff", "mesh.mmg_metric_refine_recover",
-            "mesh.mmg_aniso_wall_ratio",
-            "mesh.mmg_remesh_defensive_tiny_ratio",
-        };
-        for (const char *name : mmg_only)
-            if (vm.count(name) && ! vm.defaulted(name))
-                std::cerr << "Warning: MMG not compiled in (no USEMMG), " << name
-                          << " has no effect.\n";
-    }
-    // Option 13 re-flattens the side walls at every remesh, which breeds sub-hmin wall elements. Only
-    // MMG collapses them: decimate_below_hmin keeps boundary nodes, and the tiny-element repair
-    // skips corners.
-    if (p.mesh.remeshing_option == 13 && p.mesh.meshing_elem_shape == 0)
-        die(EXIT_UNSUPPORTED_LIB, "mesh.remeshing_option = 13 requires MMG (build with usemmg=1). "
-            "Without it the restored side wall accumulates sub-hmin elements that the "
-            "Triangle/TetGen path cannot collapse. Uniform meshes (mesh.meshing_elem_shape > 0) "
-            "are unaffected.");
-#endif
 
     //
     // bc
     //
     {
-        if ( p.bc.has_winkler_foundation && p.control.gravity == 0 ) {
-            p.bc.has_winkler_foundation = 0;
-            std::cerr << "Warning: no gravity, Winkler foundation is turned off.\n";
+        read_side_bcs(vm, p);
+        BC &bc = p.bc;
+        // The support carries a free normal. An integer code becomes 0, which frees every
+        // component; letters must give the normal as f, and keep their tangents.
+        auto free_supported_velocity = [&bc, &p](int i, bool &enabled, const char *support,
+                                                 const char *key) {
+            if (!enabled) return;
+            if (p.control.gravity == 0) {
+                enabled = false;
+                std::cerr << "Warning: no gravity, " << support << " is turned off.\n";
+                return;
+            }
+            const std::string &text = bc.vbc_text[i];
+            if (!text.empty()) {
+                if (text[0] != 'f')
+                    die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", text, ": ", support,
+                              " (", key, ", on by default) carries the ", side_name[i],
+                              " normal; give it as f, or set ", key, " = no.");
+                return;
+            }
+            int &code = bc.*side_vbc_code[i];
+            if (code == 0) return;
+            code = 0;
+            std::cerr << "Warning: " << support << " is turned on, setting bc.vbc_"
+                      << side_name[i] << " to 0.\n";
+        };
+        free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation",
+                                "bc.has_winkler_foundation");
+        free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
+
+        // A side-wall or z code that sets no component is refused: it left the side free
+        // without the support code 0 gives.
+        for (int i=iboundx0; i<=iboundy1; ++i) {
+#ifndef THREED
+            if (i == iboundy0 || i == iboundy1) continue;  // 2D has no y walls
+#endif
+            if (!bc.vbc_text[i].empty()) continue;
+            const int code = bc.*side_vbc_code[i];
+            bool sets_something = code >= 0 && code <= 7;
+#ifndef THREED
+            sets_something = sets_something && code != 5 && code != 7;
+#endif
+            if (sets_something) continue;
+            die_error(EXIT_CONFIG_VALUE, "bc.vbc_", side_name[i], " = ", code, " sets no velocity "
+                      "component. Use 0 for a free side with lithostatic support, another code ",
+                      (NDIMS == 3 ? "from 1 to 7" : "from 1, 2, 3, 4 and 6"),
+                      ", or one letter per component; 11 and 13 are for the n boundaries.");
         }
-        if ( p.bc.has_winkler_foundation && p.bc.vbc_z0 != 0 ) {
-            p.bc.vbc_z0 = 0;
-            std::cerr << "Warning: Winkler foundation is turned on, setting bc.vbc_z0 to 0.\n";
+        if (bc.vbc_z0 < 0 || bc.vbc_z1 < 0) {
+            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 and bc.vbc_z1 cannot be negative.");
         }
-        if ( p.bc.has_water_loading && p.control.gravity == 0 ) {
-            p.bc.has_water_loading = 0;
-            std::cerr << "Warning: no gravity, water loading is turned off.\n";
+        const int max_z_code = NDIMS == 2 ? 4 : 3;
+        for (int i=iboundz0; i<=iboundz1; ++i) {
+            const int code = bc.*side_vbc_code[i];
+            if (code <= max_z_code || (i == iboundz1 && code == 8)) continue;
+            const std::string msg = std::string("bc.vbc_") + side_name[i] + " is not "
+                                  + (NDIMS == 2 ? "0, 1, 2, 3, or 4" : "0, 1, 2, or 3")
+                                  + (i == iboundz1 ? ", or 8 (rigid platen)." : ".");
+            die(EXIT_CONFIG_VALUE, msg.c_str());
         }
-        if ( p.bc.has_water_loading && p.bc.vbc_z1 != 0 ) {
-            p.bc.vbc_z1 = 0;
-            std::cerr << "Warning: water loading is turned on, setting bc.vbc_z1 to 0.\n";
+        for (int i=iboundn0; i<=iboundn3; ++i) {
+            if (!bc.vbc_text[i].empty()) continue;
+            const int code = bc.*side_vbc_code[i];
+            if (code == 1 || code == 3 || code == 11 || code == 13) continue;
+            const std::string msg = std::string("bc.vbc_") + side_name[i] + " is not 1, 3, 11, or 13.";
+            die(EXIT_CONFIG_VALUE, msg.c_str());
         }
 
-#ifdef THREED
-        if ( p.bc.vbc_z0 > 3) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 is not 0, 1, 2, or 3.");
-        }
-        if ( p.bc.vbc_z1 > 3) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z1 is not 0, 1, 2, or 3.");
-        }
-#else
-        if ( p.bc.vbc_z0 > 4) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z0 is not 0, 1, 2, 3, or 4.");
-        }
-        if ( p.bc.vbc_z1 > 4) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_z1 is not 0, 1, 2, 3, or 4.");
-        }
-#endif
-        if ( p.bc.vbc_n0 != 1 && p.bc.vbc_n0 != 3 && p.bc.vbc_n0 != 11 && p.bc.vbc_n0 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n0 is not 1, 3, 11, or 13.");
-        }
-        if ( p.bc.vbc_n1 != 1 && p.bc.vbc_n1 != 3 && p.bc.vbc_n1 != 11 && p.bc.vbc_n1 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n1 is not 1, 3, 11, or 13.");
-        }
-        if ( p.bc.vbc_n2 != 1 && p.bc.vbc_n2 != 3 && p.bc.vbc_n2 != 11 && p.bc.vbc_n2 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n2 is not 1, 3, 11, or 13.");
-        }
-        if ( p.bc.vbc_n3 != 1 && p.bc.vbc_n3 != 3 && p.bc.vbc_n3 != 11 && p.bc.vbc_n3 != 13 ) {
-            die(EXIT_CONFIG_VALUE, "bc.vbc_n3 is not 1, 3, 11, or 13.");
-        }
+        convert_bc_codes(p);
+        check_stress_bcs(p);
+        print_bc_table(p);
     }
 
     //
@@ -1775,9 +2671,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {
-            std::cerr << "Error: control.ref_pressure_option must be 0, 1, or 2 (got "
-                      << p.control.ref_pressure_option << ").\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "control.ref_pressure_option must be 0, 1, or 2 (got ",
+                      p.control.ref_pressure_option, ").");
+        }
+        if (p.control.iterative_return_mapping_option != 0 &&
+            p.control.iterative_return_mapping_option != 1) {
+            die(EXIT_CONFIG_VALUE,
+                "control.iterative_return_mapping_option must be 0 or 1.");
         }
         if (p.control.rsf_slip_rate_projection_option !=
                 rsf_slip_rate_projection_maximum_shear &&
@@ -1826,12 +2726,36 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             get_numbers(vm, "ic.mattype_layer_depths", p.ic.mattype_layer_depths, p.ic.num_mattype_layers-1, "ic.num_mattype_layers - 1");
             // mattype_layer_depths must be already sorted
             if (! std::is_sorted(p.ic.mattype_layer_depths.begin(), p.ic.mattype_layer_depths.end())) {
-                std::cerr << "Error: the content of ic.mattype_layer_depths is not ordered from"
-                    " small to big values.\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE,
+                          "the content of ic.mattype_layer_depths is not ordered from"
+                    " small to big values.");
             }
         }
 
+        if (!vm.defaulted("ic.excess_pore_pressure")) {
+            if (!vm.defaulted("ic.undrained_uniaxial_load"))
+                die(EXIT_CONFIG_VALUE, "Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.");
+            p.ic.undrained_uniaxial_load = vm.as<double>("ic.excess_pore_pressure");
+        }
+
+        if (!std::isfinite(p.ic.hydrostatic_head))
+            die(EXIT_CONFIG_VALUE, "ic.hydrostatic_head must be finite.");
+        if (p.ic.temperature_option == 4 || p.ic.temperature_option == 5) {
+            if (p.ic.temperature_option == 5 &&
+                !(std::isfinite(p.bc.surface_temperature) && std::isfinite(p.bc.mantle_temperature)))
+                die(EXIT_CONFIG_VALUE, "Linear conduction requires finite top and bottom temperatures.");
+            const double base = p.ic.temperature_option == 4 ? p.ic.temperature_background :
+                std::min(p.bc.surface_temperature, p.bc.mantle_temperature);
+            const double values[] = {base,p.ic.temperature_anomaly_amplitude,
+                p.ic.temperature_anomaly_xcenter,p.ic.temperature_anomaly_ycenter,p.ic.temperature_anomaly_zcenter,
+                p.ic.temperature_anomaly_xwidth,p.ic.temperature_anomaly_ywidth,p.ic.temperature_anomaly_zwidth};
+            for (double v : values)
+                if (!std::isfinite(v)) die(EXIT_CONFIG_VALUE, "Gaussian temperature parameters must be finite.");
+            if (!(base+std::min(0.0,p.ic.temperature_anomaly_amplitude) > 0 &&
+                  p.ic.temperature_anomaly_xwidth > 0 && p.ic.temperature_anomaly_ywidth > 0 &&
+                  p.ic.temperature_anomaly_zwidth > 0))
+                die(EXIT_CONFIG_VALUE, "Gaussian temperature requires positive Kelvin values and scales.");
+        }
         if (p.ic.initial_stress_option != 0 &&
             p.ic.initial_stress_option != 1) {
             die(EXIT_CONFIG_VALUE,
@@ -1844,12 +2768,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     "ic.initial_stress_option=1 prescribes an absolute stress "
                     "tensor and requires control.gravity=0.");
             }
-            for (int i = 0; i < NSTR; ++i) {
-                if (!std::isfinite(p.ic.initial_stress[i])) {
-                    die(EXIT_CONFIG_VALUE,
-                        "ic.initial_stress must contain only finite values.");
-                }
-            }
+            require_finite({&p.ic.initial_stress}, "ic.initial_stress must contain only finite values.");
         }
 
         if (p.ic.temperature_option == 3) {
@@ -1857,6 +2776,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "ic.radiogenic_heat_dome_width must be greater than 0 for ic.temperature_option=3.");
             }
         }
+        // A restart takes its temperatures from the checkpoint and reads none of the files.
+        if (p.ic.temperature_option == 90 && ! p.sim.is_restarting)
+            die(EXIT_CONFIG_VALUE, "ic.temperature_option 90 is retired: use 91, whose "
+                "ic.Temp_filename holds one temperature per line, in the order of ic.Nodes_filename, "
+                "without coordinates.");
     }
 
     //
@@ -1905,8 +2829,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                  str == std::string("elasto-visco-plastic-rsf"))
             p.mat.rheol_type = MatProps::rh_evp_rsf;
         else {
-            std::cerr << "Error: unknown rheology: '" << str << "'\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown rheology: '", str, "'");
         }
 
         if ((p.mat.rheol_type & MatProps::rh_rsf) && !p.control.use_global_velocity_scaling) {
@@ -2045,10 +2968,19 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         };
         for (const auto& m : mattypes) {
             if (m.second < 0 || m.second >= p.mat.nmat) {
-                std::cerr << "Error: mat." << m.first << " (" << m.second
-                          << ") must be within [0, mat.num_materials-1] = [0, "
-                          << p.mat.nmat - 1 << "].\n";
-                die(EXIT_CONFIG_VALUE);
+                die_error(EXIT_CONFIG_VALUE, "mat.", m.first, " (", m.second,
+                          ") must be within [0, mat.num_materials-1] = [0, ", p.mat.nmat - 1, "].");
+            }
+        }
+        // Each layer's mattype is counted into the per-material marker arrays, like the base ones above.
+        if (p.ic.mattype_option == 1) {
+            for (std::size_t i = 0; i < p.ic.layer_mattypes.size(); ++i) {
+                const int mt = p.ic.layer_mattypes[i];
+                if (mt < 0 || mt >= p.mat.nmat) {
+                    die_error(EXIT_CONFIG_VALUE, "ic.layer_mattypes[", i, "] (", mt,
+                              ") must be within [0, mat.num_materials-1] = [0, ", p.mat.nmat - 1,
+                              "].");
+                }
             }
         }
         // The continental geotherm indexes rho0 and therm_cond with it.
@@ -2059,40 +2991,135 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, msg.c_str());
         }
 
+        // Geodynamic World Builder initial conditions
+        if (p.sim.is_restarting && p.ic.is_restarting_weakzone && p.ic.weakzone_option == 936)
+            die(EXIT_CONFIG_VALUE, "ic.weakzone_option 936 cannot re-seed the weak zone of a restart: "
+                "set ic.is_restarting_weakzone = no, or choose another ic.weakzone_option.");
+        if (p.ic.temperature_option == 936 || p.ic.mattype_option == 936 || p.ic.weakzone_option == 936) {
+#ifndef USEGWB
+            die(EXIT_UNSUPPORTED_LIB, "ic.temperature_option, ic.mattype_option or ic.weakzone_option "
+                "936 needs the Geodynamic World Builder: build with usegwb=1.");
+#endif
+            if (p.ic.gwb_filename.empty())
+                die(EXIT_CONFIG_VALUE, "ic.temperature_option, ic.mattype_option or ic.weakzone_option "
+                    "936 needs ic.gwb_filename.");
+            if (! std::ifstream(p.ic.gwb_filename)) {
+                die_error(EXIT_IO_OPEN, "cannot open ic.gwb_filename '", p.ic.gwb_filename, "'.");
+            }
+        }
+        if (p.ic.weakzone_option == 936 && p.ic.gwb_fault_is_gaussian && p.ic.weakzone_standard_deviation <= 0)
+            die(EXIT_CONFIG_VALUE, "ic.gwb_fault_is_gaussian needs ic.weakzone_standard_deviation > 0.");
+
         if (p.mat.nmat == 1 && p.control.ref_pressure_option != 0) {
             p.control.ref_pressure_option = 0;
             std::cerr << "Warning: mat.num_materials is 1, using simplest control.ref_pressure_option.\n";
+        }
+        // The values surface_processes() handles in this build; another one would stop the run at
+        // its first surface update, and a fixed mesh never reaches one.
+        {
+            const int s = p.control.surface_process_option;
+            if (s != 0 && s != 1 && s != 11 && s != 101 && s != 102) {
+                std::ostringstream msg;
+                msg << "control.surface_process_option = " << s << " is not one of 0, 1, 11, 101 and 102.";
+                die(EXIT_CONFIG_VALUE, msg.str().c_str());
+            }
+#ifndef HAS_GOSPL_CPP_INTERFACE
+            if (s == 11)
+                die(EXIT_UNSUPPORTED_LIB, "control.surface_process_option = 11 (GoSPL) needs a build with usegospl=1.");
+#endif
+#ifdef THREED
+            if (s == 102)
+                die(EXIT_UNSUPPORTED_DIM, "control.surface_process_option = 102 is not available in 3D.");
+#endif
+            if (s == 1 || s == 102) {
+                const Control& c = p.control;
+                if (!std::isfinite(c.surface_diffusivity) || c.surface_diffusivity < 0)
+                    die(EXIT_CONFIG_VALUE, "control.surface_diffusivity must be finite and nonnegative.");
+#ifndef THREED
+                if (!std::isfinite(c.surf_diff_ratio_terrig) || c.surf_diff_ratio_terrig < 0)
+                    die(EXIT_CONFIG_VALUE, "control.surf_diff_ratio_terrig must be finite and nonnegative.");
+                if (!std::isfinite(c.surf_diff_ratio_marine) || c.surf_diff_ratio_marine < 0)
+                    die(EXIT_CONFIG_VALUE, "control.surf_diff_ratio_marine must be finite and nonnegative.");
+                if (!std::isfinite(c.surface_diffusivity *
+                                   std::max({1.0, c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine})))
+                    die(EXIT_CONFIG_VALUE, "control.surface_diffusivity times the largest diffusion ratio must be finite.");
+#endif
+            }
+        }
+        if (p.control.ref_pressure_option != 0 && p.mesh.zlength > prem_max_depth) {
+            std::ostringstream msg;
+            msg << std::setprecision(10) << "control.ref_pressure_option " << p.control.ref_pressure_option
+                << " takes the PREM table, which ends at " << prem_max_depth << " m depth, but mesh.zlength = "
+                << p.mesh.zlength << " m. Lower mesh.zlength or use control.ref_pressure_option 0.";
+            die(EXIT_CONFIG_VALUE, msg.str().c_str());
         }
         if (p.mat.nmat == 1 && p.markers.replenishment_option != 1) {
             p.markers.replenishment_option = 1;
             std::cerr << "Warning: mat.num_materials is 1, using simplest markers.replenishment_option.\n";
         }
+        if (p.markers.init_marker_option == 2 && !(p.markers.init_marker_spacing > 0))
+            die(EXIT_CONFIG_VALUE, "markers.init_marker_spacing must be positive.");
 
-        // Each period table lists exactly num_vbc_period_* (>= 1) points in non-decreasing time:
-        // interp1 reads t[0] and ratio[i+1] for each time but the last; a repeated time is a step.
-        if (std::min({p.bc.num_vbc_period_x0, p.bc.num_vbc_period_x1,
-                      p.bc.num_vbc_period_y0, p.bc.num_vbc_period_y1}) < 1) {
-            die(EXIT_CONFIG_VALUE, "bc.num_vbc_period_* must be positive.");
+        parse_period(vm, p.bc.num_vbc_period_x0, "bc.num_vbc_period_x0", "bc.vbc_period_x0",
+                     p.bc.vbc_period_x0_time_in_yr, p.bc.vbc_period_x0_ratio);
+        parse_period(vm, p.bc.num_vbc_period_x1, "bc.num_vbc_period_x1", "bc.vbc_period_x1",
+                     p.bc.vbc_period_x1_time_in_yr, p.bc.vbc_period_x1_ratio);
+        parse_period(vm, p.bc.num_vbc_period_y0, "bc.num_vbc_period_y0", "bc.vbc_period_y0",
+                     p.bc.vbc_period_y0_time_in_yr, p.bc.vbc_period_y0_ratio);
+        parse_period(vm, p.bc.num_vbc_period_y1, "bc.num_vbc_period_y1", "bc.vbc_period_y1",
+                     p.bc.vbc_period_y1_time_in_yr, p.bc.vbc_period_y1_ratio);
+
+        if (p.bc.num_wells < 0) {
+            die(EXIT_CONFIG_VALUE, "fluid_source.num_wells must be >= 0.");
         }
-        get_numbers(vm, "bc.vbc_period_x0_time_in_yr", p.bc.vbc_period_x0_time_in_yr, p.bc.num_vbc_period_x0, "bc.num_vbc_period_x0");
-        get_numbers(vm, "bc.vbc_period_x1_time_in_yr", p.bc.vbc_period_x1_time_in_yr, p.bc.num_vbc_period_x1, "bc.num_vbc_period_x1");
-        get_numbers(vm, "bc.vbc_period_y0_time_in_yr", p.bc.vbc_period_y0_time_in_yr, p.bc.num_vbc_period_y0, "bc.num_vbc_period_y0");
-        get_numbers(vm, "bc.vbc_period_y1_time_in_yr", p.bc.vbc_period_y1_time_in_yr, p.bc.num_vbc_period_y1, "bc.num_vbc_period_y1");
-        get_numbers(vm, "bc.vbc_period_x0_ratio", p.bc.vbc_period_x0_ratio, p.bc.num_vbc_period_x0, "bc.num_vbc_period_x0");
-        get_numbers(vm, "bc.vbc_period_x1_ratio", p.bc.vbc_period_x1_ratio, p.bc.num_vbc_period_x1, "bc.num_vbc_period_x1");
-        get_numbers(vm, "bc.vbc_period_y0_ratio", p.bc.vbc_period_y0_ratio, p.bc.num_vbc_period_y0, "bc.num_vbc_period_y0");
-        get_numbers(vm, "bc.vbc_period_y1_ratio", p.bc.vbc_period_y1_ratio, p.bc.num_vbc_period_y1, "bc.num_vbc_period_y1");
-        const std::pair<const char*, const double_vec*> period_times[] = {
-            {"vbc_period_x0_time_in_yr", &p.bc.vbc_period_x0_time_in_yr},
-            {"vbc_period_x1_time_in_yr", &p.bc.vbc_period_x1_time_in_yr},
-            {"vbc_period_y0_time_in_yr", &p.bc.vbc_period_y0_time_in_yr},
-            {"vbc_period_y1_time_in_yr", &p.bc.vbc_period_y1_time_in_yr},
-        };
-        for (const auto& t : period_times) {
-            if (! std::is_sorted(t.second->begin(), t.second->end())) {
-                std::cerr << "Error: bc." << t.first << " must be non-decreasing.\n";
-                die(EXIT_CONFIG_VALUE);
+        {
+            if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 2 ||
+                !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
+                die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
+            if (p.ic.pore_pressure_option == 1 &&
+                (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
+                 p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))
+                die(EXIT_CONFIG_VALUE, "Linear initial pressure needs prescribed pressures on x0 and x1.");
+        }
+        for (int i = 0; i < nbdrytypes_hydro; ++i) {
+            if (p.bc.hbc_type[i] < hbc_no_flow || p.bc.hbc_type[i] > hbc_outward_flux)
+                die(EXIT_CONFIG_VALUE, "Hydraulic boundary types must be 0, 1, 2 or 3.");
+            const std::string side = side_name[i];
+            parse_period(vm, p.bc.num_hbc_period[i], "bc.num_hbc_period_" + side,
+                         "bc.hbc_period_" + side, p.bc.hbc_period_time[i],
+                         p.bc.hbc_period_ratio[i], YEAR2SEC);
+            if (!std::isfinite(p.bc.hbc_val[i]))
+                die(EXIT_CONFIG_VALUE, "Hydraulic face values must be finite.");
+            require_finite({&p.bc.hbc_period_time[i], &p.bc.hbc_period_ratio[i]},
+                           "Hydraulic period data must be finite.");
+        }
+        if (p.bc.num_wells > 0) {
+            if (! p.control.has_hydraulic_diffusion) {
+                die(EXIT_CONFIG_VALUE, "fluid_source.num_wells > 0 requires control.has_hydraulic_diffusion.");
             }
+            const char *nw = "fluid_source.num_wells";
+            get_numbers(vm, "fluid_source.well_x", p.bc.well_x, p.bc.num_wells, nw);
+#ifdef THREED
+            get_numbers(vm, "fluid_source.well_y", p.bc.well_y, p.bc.num_wells, nw);
+#endif
+            get_numbers(vm, "fluid_source.well_screen_top", p.bc.well_z_top, p.bc.num_wells, nw);
+            get_numbers(vm, "fluid_source.well_screen_bottom", p.bc.well_z_bottom, p.bc.num_wells, nw);
+            get_numbers(vm, "fluid_source.well_rate", p.bc.well_rate, p.bc.num_wells, nw);
+            for (int w = 0; w < p.bc.num_wells; ++w) {
+                if (! (p.bc.well_z_bottom[w] < p.bc.well_z_top[w]) ||
+                    ! std::isfinite(p.bc.well_z_top[w] - p.bc.well_z_bottom[w]) ||
+                    ! std::isfinite(p.bc.well_rate[w])) {
+                    std::cerr << "Error: well " << w << " needs well_screen_bottom < well_screen_top and a finite well_rate.\n";
+                    die(EXIT_CONFIG_VALUE);
+                }
+            }
+            parse_period(vm, p.bc.num_well_period, "fluid_source.num_well_period",
+                         "fluid_source.well_period", p.bc.well_period_time,
+                         p.bc.well_period_ratio, YEAR2SEC);
+            require_finite({&p.bc.well_x, &p.bc.well_y, &p.bc.well_z_top,
+                            &p.bc.well_z_bottom, &p.bc.well_rate,
+                            &p.bc.well_period_time, &p.bc.well_period_ratio},
+                           "Well coordinates, rates and period table entries must be finite.");
         }
 
         if (p.ic.nhlayer < 0) {
@@ -2109,9 +3136,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         const char *nmat_key = "mat.num_materials";
         get_numbers(vm, "mat.rho0", p.mat.rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
+        if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
+            die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);
+        read_anisotropy(vm, p);
 
         get_numbers(vm, "mat.visc_exponent", p.mat.visc_exponent, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.visc_coefficient", p.mat.visc_coefficient, p.mat.nmat, nmat_key, true);
@@ -2120,6 +3150,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
         get_numbers(vm, "mat.heat_capacity", p.mat.heat_capacity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.therm_cond", p.mat.therm_cond, p.mat.nmat, nmat_key, true);
+        if (!p.mat.conductivity_shapes.empty())
+            for (double k : p.mat.therm_cond)
+                if (!(k >= 0 && std::isfinite(k)))
+                    die(EXIT_CONFIG_VALUE, "Tensor heat conduction requires finite nonnegative thermal conductivity.");
         get_numbers(vm, "mat.radiogenic_heat_prod", p.mat.radiogenic_heat_prod, p.mat.nmat, nmat_key, true);
 
         get_numbers(vm, "mat.pls0", p.mat.pls0, p.mat.nmat, nmat_key, true);
@@ -2132,14 +3166,173 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.dilation_angle1", p.mat.dilation_angle1, p.mat.nmat, nmat_key, true);
 
         // Hydraulic parameters
-        get_numbers(vm, "mat.porosity", p.mat.porosity, p.mat.nmat, nmat_key, true);
+        const bool legacy_porosity = !vm.defaulted("mat.porosity");
+        if (vm.as<int>("ic.porosity_option") != 0)
+            die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type).");
+        if (legacy_porosity && !vm.defaulted("ic.porosity_by_mattype"))
+            die(EXIT_CONFIG_VALUE, "Specify only ic.porosity_by_mattype or mat.porosity.");
+        get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity_by_mattype",
+                    p.ic.porosity, p.mat.nmat, nmat_key, true);
+        if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
+                         [](double phi) { return phi >= 0 && phi <= 1; }))
+            die(EXIT_CONFIG_VALUE, "Initial porosity must be between 0 and 1.");
+        if (p.control.has_hydraulic_diffusion)
+            check_phase_transition_porosity(p);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_rho0", p.mat.fluid_rho0, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.fluid_heat_capacity", p.mat.fluid_heat_capacity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.bulk_modulus_s", p.mat.bulk_modulus_s, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
+        const bool has_grain_bulk = vm.count("mat.bulk_modulus_s") != 0;
+        const bool has_biot = !vm.defaulted("mat.biot_coeff");
+        double_vec grain_bulk;
+        if (has_grain_bulk)
+            get_numbers(vm, "mat.bulk_modulus_s", grain_bulk, p.mat.nmat, nmat_key, true);
+        for (int m = 0; m < p.mat.nmat; ++m)
+            if (p.control.has_thermal_pressurization &&
+                !(std::isfinite(p.mat.alpha[m]) && std::isfinite(p.mat.fluid_alpha[m])))
+                die(EXIT_CONFIG_VALUE, "Thermal expansivities must be finite.");
+        if (p.control.has_thermal_pressurization && !(p.mat.rheol_type & MatProps::rh_elastic))
+            die(EXIT_CONFIG_VALUE, "Thermal pressurization requires a rheology with elastic bulk response.");
+        if (p.control.has_darcy_heat_advection && !p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "Darcy heat advection requires has_hydraulic_diffusion=true.");
+        if (p.control.has_darcy_thermal_buoyancy) {
+            if (!p.control.has_hydraulic_diffusion)
+                die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires has_hydraulic_diffusion=true.");
+            for (int m = 0; m < p.mat.nmat; ++m)
+                if (!std::isfinite(p.mat.fluid_alpha[m]))
+                    die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires finite mat.fluid_alpha.");
+        }
+        if (p.control.has_thermal_pressurization &&
+            !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
+            die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
+        if (p.control.has_hydraulic_diffusion) {
+            const auto positive = [](double x) { return x > 0 && std::isfinite(x); };
+            p.mat.grain_compressibility.resize(p.mat.nmat);
+            for (int m = 0; m < p.mat.nmat; ++m) {
+                const double phi = p.ic.porosity[m];
+                const double kd = p.mat.bulk_modulus[m];
+                const double failure_coeff = p.mat.failure_pressure_coeff[m];
+                if (!positive(kd) ||
+                    !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
+                    !positive(p.mat.fluid_bulk_modulus[m]) ||
+                    !positive(p.mat.fluid_visc[m]) ||
+                    !positive(p.mat.fluid_rho0[m]) ||
+                    !(p.mat.hydraulic_perm[m] >= 0 && std::isfinite(p.mat.hydraulic_perm[m])) ||
+                    !(failure_coeff >= 0 && std::isfinite(failure_coeff))) {
+                    std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE,
+                        "Hydraulics requires nonnegative finite failure_pressure_coeff, "
+                        "positive finite bulk moduli, fluid_visc and fluid_rho0, "
+                        "and nonnegative finite shear_modulus and hydraulic_perm.");
+                }
+                double &alpha = p.mat.biot_coeff[m];
+                if (phi == 0) {
+                    alpha = 0;
+                    p.mat.failure_pressure_coeff[m] = 0;
+                    p.mat.hydraulic_perm[m] = 0;
+                    continue;
+                }
+                // A TI skeleton has the Biot tensor alpha_ij = delta_ij - C_ijkk / (3 K_s)
+                // (Cheng, 1997), which is the scalar delta_ij only for incompressible grains.
+                if (!p.mat.ti_stiffness.empty() && (has_grain_bulk || alpha != 1))
+                    die(EXIT_CONFIG_VALUE, "TI stiffness with hydraulics requires incompressible grains: "
+                                           "biot_coeff = 1 and no bulk_modulus_s.");
+                double &beta_s = p.mat.grain_compressibility[m];
+                if (has_grain_bulk) {
+                    const double ks = grain_bulk[m];
+                    if (!positive(ks) || ks < kd)
+                        die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < bulk_modulus <= bulk_modulus_s, both finite.");
+                    const double derived_alpha = (ks - kd) / ks;
+                    const double roundoff = 8 * std::numeric_limits<double>::epsilon();
+                    if (has_biot && !(std::fabs(alpha - derived_alpha) <= roundoff)) {
+                        std::cerr << "Inconsistent Biot coefficient for material " << m << ".\n";
+                        die(EXIT_CONFIG_VALUE, "mat.biot_coeff and mat.bulk_modulus_s must satisfy alpha = 1 - Kd/Ks.");
+                    }
+                    alpha = derived_alpha;
+                    beta_s = 1 / ks;
+                } else {
+                    beta_s = (1 - alpha) / kd;
+                }
+                if (!(phi <= alpha && alpha <= 1 && std::isfinite(beta_s))) {
+                    std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < porosity <= biot_coeff <= 1 and finite grain compressibility.");
+                }
+            }
+        }
+        get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_alpha", p.mat.pore_saturation_alpha, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_n", p.mat.pore_saturation_n, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_saturation_residual", p.mat.pore_saturation_residual, p.mat.nmat, nmat_key, true);
+        {
+            bool active = false;
+            for (int m = 0; m < p.mat.nmat; ++m) {
+                const int model = p.mat.pore_saturation_option[m];
+                if (model < 0 || model > 3)
+                    die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option must be 0, 1, 2 or 3.");
+                if (model == 0) continue;
+                active = true;
+                const double a = p.mat.pore_saturation_alpha[m], n = p.mat.pore_saturation_n[m];
+                const double sr = p.mat.pore_saturation_residual[m];
+                if (!(a > 0 && std::isfinite(a)) || !(sr >= 0 && sr < 1) ||
+                    (model == 1 && !(n > 1 && std::isfinite(n))) ||
+                    (model == 2 && !(n > 0 && std::isfinite(n))) ||
+                    !(p.ic.porosity[m] > 0)) {
+                    std::cerr << "Invalid pore saturation properties for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE,
+                        "Pore saturation laws require finite alpha > 0, 0 <= pore_saturation_residual < 1, "
+                        "porosity > 0, and pore_saturation_n > 1 (van Genuchten) or > 0 (Brooks-Corey).");
+                }
+            }
+            if (active && !p.control.has_hydraulic_diffusion)
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
+            if (active && (!p.mat.ti_stiffness.empty() || !p.mat.ti_viscosity_ratios.empty() ||
+                           !p.mat.permeability_shapes.empty()))
+                die(EXIT_CONFIG_VALUE,
+                    "TI rheology and permeability tensors require fully saturated pores.");
+            const int storage = p.mat.pore_saturation_storage_option;
+            if (storage != 0 && storage != 1)
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
+            // With option 1 the content slope of a node at residual saturation
+            // keeps this storage, which must stay positive.
+            for (int m = 0; active && storage == 1 && m < p.mat.nmat; ++m) {
+                if (p.mat.pore_saturation_option[m] == 0) continue;
+                const double phi = p.ic.porosity[m];
+                const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
+                                     phi * p.mat.pore_saturation_residual[m] / p.mat.fluid_bulk_modulus[m];
+                if (!(floor > 0)) {
+                    std::cerr << "Invalid pore saturation storage for material " << m << ".\n";
+                    die(EXIT_CONFIG_VALUE,
+                        "mat.pore_saturation_storage_option = 1 requires (biot_coeff - porosity)/bulk_modulus_s "
+                        "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
+                }
+            }
+            // The unsaturated content balance does not account for thermal coupling.
+            if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection))
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling.");
+            if (!active && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
+                for (int m = 0; m < p.mat.nmat; ++m) {
+                    const double phi = p.ic.porosity[m];
+                    const double cs = p.mat.heat_capacity[m], cf = p.mat.fluid_heat_capacity[m];
+                    const double solid = p.mat.rho0[m] * cs;
+                    const double capacity = phi > 0 ? (1-phi)*solid + phi*p.mat.fluid_rho0[m]*cf : solid;
+                    if (!(cs >= 0 && std::isfinite(cs) &&
+                          (phi == 0 || (cf > 0 && std::isfinite(cf))) &&
+                          capacity > 0 && std::isfinite(capacity) &&
+                          p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
+                        die(EXIT_CONFIG_VALUE, "Saturated heat transport requires nonnegative solid capacity and conductivity, positive fluid capacity in porous material, and positive bulk capacity.");
+                }
+            } else if (p.heat_point_sources.enabled) {
+                for (int m = 0; m < p.mat.nmat; ++m)
+                    if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
+                          p.mat.heat_capacity[m] > 0 && std::isfinite(p.mat.heat_capacity[m]) &&
+                          p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
+                        die(EXIT_CONFIG_VALUE, "Heat sources require positive finite solid density/capacity and nonnegative conductivity.");
+            }
+        }
         // Rate-and-state friction parameters
         get_numbers(vm, "mat.direct_a", p.mat.direct_a, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.evolution_b", p.mat.evolution_b, p.mat.nmat, nmat_key, true);
@@ -2205,20 +3398,100 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (int m = 0; m < p.mat.nmat; ++m) {
                 if (!std::isfinite(p.mat.characteristic_velocity[m]) ||
                     p.mat.characteristic_velocity[m] <= 0.0) {
-                    std::cerr << "Error: mat.characteristic_velocity must be > 0 for RSF materials "
-                              << "(material index " << m << ").\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE,
+                              "mat.characteristic_velocity must be > 0 for RSF materials ",
+                              "(material index ", m, ").");
                 }
                 if (!std::isfinite(p.mat.characteristic_distance[m]) ||
                     p.mat.characteristic_distance[m] <= 0.0) {
-                    std::cerr << "Error: mat.characteristic_distance must be > 0 for RSF materials "
-                              << "(material index " << m << ").\n";
-                    die(EXIT_CONFIG_VALUE);
+                    die_error(EXIT_CONFIG_VALUE,
+                              "mat.characteristic_distance must be > 0 for RSF materials ",
+                              "(material index ", m, ").");
                 }
             }
         }
     }
 
+    //
+    // source
+    //
+    {
+        const auto finite_positive = [](double value) { return std::isfinite(value) && value > 0; };
+        const auto finite = [](double value) { return std::isfinite(value); };
+        if (p.source.slip_option < 0 || p.source.slip_option > 3) {
+            die(EXIT_CONFIG_VALUE, "slip_source.slip_option must be 0, 1, 2 or 3.");
+        }
+        p.source.slip_start_time = p.source.slip_start_time_in_yr * YEAR2SEC;
+        p.source.slip_duration = p.source.slip_duration_in_yr * YEAR2SEC;
+        if (p.source.slip_option != 0) {
+            if (p.mat.rheol_type == MatProps::rh_viscous) {
+                die(EXIT_CONFIG_VALUE, "slip_source.slip_option needs a rheology with elasticity; "
+                    "a viscous material has no elastic strain for the slip to load.");
+            }
+            const double end_time = p.source.slip_start_time + p.source.slip_duration;
+            if (!std::isfinite(end_time) || p.source.slip_start_time_in_yr < 0 ||
+                p.source.slip_duration_in_yr < 0) {
+                die(EXIT_CONFIG_VALUE, "slip_source.slip_start_time_in_yr and slip_source.slip_duration_in_yr "
+                    "must be finite, non-negative and have a finite end time in seconds.");
+            }
+            if (!finite_positive(p.source.band_halfwidth) ||
+                !finite_positive(p.source.band_halfwidth * p.mesh.resolution)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.band_halfwidth must give a finite, positive width in metres.");
+            }
+        }
+        if (p.source.slip_option == 1) {
+            get_numbers(vm, "slip_source.patch_center", p.source.patch_center, NDIMS,
+                        "the number of dimensions");
+#ifdef THREED
+            if (!finite_positive(p.source.patch_length)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_length must be finite and > 0.");
+            }
+#endif
+            if (!finite_positive(p.source.patch_width) || !finite_positive(p.source.patch_slip)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_width and slip_source.patch_slip must be finite and > 0.");
+            }
+            if (!representable_slip_potency(p.source.patch_length, p.source.patch_width, p.source.patch_slip))
+                die(EXIT_CONFIG_VALUE, "source patch dimensions and slip must give a finite, positive area and slip potency.");
+            if (!std::all_of(p.source.patch_center.begin(), p.source.patch_center.end(), finite))
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_center coordinates must be finite.");
+        }
+        if (p.source.slip_option == 2) {
+            get_numbers(vm, "slip_source.hypocenter", p.source.hypocenter, NDIMS,
+                        "the number of dimensions");
+            if (!finite_positive(p.source.magnitude)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.magnitude must be finite and > 0.");
+            }
+            if (!std::all_of(p.source.hypocenter.begin(), p.source.hypocenter.end(), finite))
+                die(EXIT_CONFIG_VALUE, "slip_source.hypocenter coordinates must be finite.");
+            if (p.source.scaling_relation_option != 1) {
+                die(EXIT_CONFIG_VALUE, "slip_source.scaling_relation_option must be 1.");
+            }
+        }
+        if (p.source.slip_option == 3) {
+            if (p.source.subfault_filename.empty()) {
+                die(EXIT_CONFIG_VALUE, "slip_source.subfault_filename must be given.");
+            }
+            p.source.subfaults = read_subfault_table(p.source.subfault_filename);
+        }
+        if (p.source.slip_option == 1 || p.source.slip_option == 2) {
+            if (!std::isfinite(p.source.patch_strike) || !std::isfinite(p.source.patch_rake))
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_strike and slip_source.patch_rake must be finite.");
+            if (!(p.source.patch_dip > 0 && p.source.patch_dip <= 90)) {
+                die(EXIT_CONFIG_VALUE, "slip_source.patch_dip must be in (0, 90].");
+            }
+#ifndef THREED
+            if (!slip_patch_is_in_plane(p.source.patch_strike, p.source.patch_dip,
+                                        p.source.patch_rake)) {
+                die(EXIT_CONFIG_VALUE, "In 2D, slip_source.patch_strike must be 0 or 180 and "
+                    "slip_source.patch_rake 90 or -90 (in-plane dip slip).");
+            }
+#endif
+        }
+    }
+
+#ifdef USEMPI
+    check_mpi_support(p);
+#endif
 }
 
 

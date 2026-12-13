@@ -2,6 +2,7 @@ name: C++20 compatibility
 
 permissions:
   contents: read
+  packages: read
 
 # The code is C++17 but must also compile as C++20 (CONTRIBUTING.md). Each job
 # builds 2D and 3D with the Makefile's standard switched to C++20 and fails on
@@ -18,8 +19,13 @@ on:
       - '**.c'
       - '**.h'
       - 'Makefile'
+      - 'tests/functional/mpi/**'
       - '.github/workflows/cxx20-compat.yml'
       - '.github/workflows/scripts/cxx20-check.sh'
+      - '.github/workflows/scripts/install-debian-deps.sh'
+      - '.github/workflows/ci-image.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -27,11 +33,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
   gcc:
     runs-on: ubuntu-latest
-    container: gcc:15
+    # From ECR Public, as in omp-gcc-matrix.
+    container: public.ecr.aws/docker/library/gcc:15
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       # As in omp-gcc-matrix; `|| true` tolerates act runs from a git worktree.
       - name: Fix git safe directory
@@ -40,21 +57,104 @@ jobs:
       - name: g++ version
         run: g++ --version
 
+      - name: install build dependencies
+        run: bash .github/workflows/scripts/install-debian-deps.sh
+
       - name: build as C++20
-        run: bash .github/workflows/scripts/cxx20-check.sh opt=2 openmp=1 hdf5=0
+        run: bash .github/workflows/scripts/cxx20-check.sh opt=2 openmp=1
 
   clang:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: install clang and libomp
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libomp-dev
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+          compiler: clang
 
       - name: clang version
         run: clang++ --version
 
       - name: build as C++20
-        run: bash .github/workflows/scripts/cxx20-check.sh CXX=clang++ opt=2 openmp=1 hdf5=0
+        run: bash .github/workflows/scripts/cxx20-check.sh CXX=clang++ opt=2 openmp=1
+
+  mpi:
+    needs: ci-image
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+      # Docker's 64 MB /dev/shm is too small for OpenMPI.
+      options: --shm-size=2g
+    env:
+      # A container job runs as root.
+      OMPI_ALLOW_RUN_AS_ROOT: 1
+      OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+
+      - name: build MPI as C++17
+        run: |
+          for nd in 2 3; do
+            make -j4 ndims=$nd usempi=1 openmp=1
+          done
+
+      - name: build MPI as C++20 without first-party deprecations
+        run: |
+          bash .github/workflows/scripts/cxx20-check.sh usempi=1 openmp=1
+
+      # Explicit host mode validates transport/indexing, not GPU execution.
+      - name: check host halo kernels in both standards
+        run: |
+          for cpp_std in c++17 c++20; do
+            python3 tests/functional/mpi/run_accelerator_checks.py --mode host \
+              --std "$cpp_std" --ranks 1 2 3 4 \
+              --launcher 'mpiexec --oversubscribe --bind-to none' \
+              --workdir "$RUNNER_TEMP/des-halo-$cpp_std"
+          done
+
+      - name: compare PT mechanics with the serial solver
+        run: |
+          for nd in 2 3; do
+            make -j4 ndims=$nd
+          done
+          /usr/bin/python3 tests/functional/mpi/run_pt_mpi.py \
+            --serial ./dynearthsol2d --mpi ./dynearthsol2d.mpi \
+            --serial3d ./dynearthsol3d --mpi3d ./dynearthsol3d.mpi \
+            --ranks 3 4 --cases elastic maxwell hydrostatic dynamic failure \
+            --launcher 'mpiexec --oversubscribe --bind-to none' \
+            --workdir "$RUNNER_TEMP/des-pt-mpi"
+
+      - name: retain compatibility logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpi-cxx-compatibility
+          retention-days: 7
+          path: |
+            build-cxx20-*.log
+            cxx20-*.txt
+            ${{ runner.temp }}/des-halo-*/accelerator-*/results.json
+            ${{ runner.temp }}/des-halo-*/accelerator-*/*.log
+            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/results.json
+            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/*.log
+            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/*/*.log

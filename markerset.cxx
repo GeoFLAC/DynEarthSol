@@ -2,8 +2,8 @@
 #include <iostream> // for std::cerr
 #include <time.h> // for time()
 #include <assert.h>
-#include <unordered_map>
 #include <set>
+#include <limits>
 #include <numeric>
 #include <random>
 
@@ -16,9 +16,11 @@
 #include "mesh.hpp"
 #include "geometry.hpp"
 #include "utils.hpp"
+#include "gwb.hpp"
 #include "knn.hpp"
 #include "matprops.hpp"
 #include "remeshing.hpp"
+#include "mpi_simulation.hpp"
 
 
 namespace {
@@ -26,14 +28,6 @@ namespace {
     const int DEBUG = 0;
     const double over_alloc_ratio = 2.0;  // how many extra space to allocate for future expansion
 
-}
-
-
-MarkerSet::MarkerSet(const std::string& name) :
-    _name(name)
-{
-    _last_id = _nmarkers = 0;
-    allocate_markerdata(4 * 1024); // pre-allocate a small amount of markers
 }
 
 
@@ -50,8 +44,8 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
         regularly_spaced_markers(param, var);
         break;
     default:
-        std::cerr << "Error: unknown init_marker_option: " << param.markers.init_marker_option << ". The only valid option is '1'.\n";
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown init_marker_option: ",
+                  param.markers.init_marker_option, ". The only valid option is '1'.");
         break;
     }
 
@@ -82,34 +76,22 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
                   << " marker(s) of its initial material.\n";
 }
 
-#ifdef HDF5
 template
-MarkerSet::MarkerSet(const Param& param, Variables& var, HDF5Input& bin_save, HDF5Input& bin_chkpt, const std::string& name);
-#else
-template
-MarkerSet::MarkerSet(const Param& param, Variables& var, BinaryInput& bin_save, BinaryInput& bin_chkpt, const std::string& name);
-#endif
+MarkerSet::MarkerSet(const Param& param, Variables& var, HDF5Input& bin, const std::string& name);
 
 template <class T>
-MarkerSet::MarkerSet(const Param& param, Variables& var, T& bin_save, T& bin_chkpt, const std::string& name) :
+MarkerSet::MarkerSet(const Param& param, Variables& var, T& bin, const std::string& name) :
     _name(name)
 {
-    // init from checkpoint file
-    read_chkpt_file(var, bin_save, bin_chkpt);
+    // init from a frame file
+    read_save_file(var, bin);
 
-    if (_name == "markerset")
-        for( int i = 0; i < _nmarkers; i++ ) {
-            int e = (*_elem)[i];
-            int mt = (*_mattype)[i];
-            ++(*var.elemmarkers)[e][mt];
-            (*var.markers_in_elem)[e].push_back(i);
-        }
-    else if (_name == "hydrous-markerset")
-        for( int i = 0; i < _nmarkers; i++ ) {
-            int e = (*_elem)[i];
-            ++(*var.hydrous_elemmarkers)[e][0];
-            (*var.hydrous_markers_in_elem)[e].push_back(i);
-        }
+    for( int i = 0; i < _nmarkers; i++ ) {
+        int e = (*_elem)[i];
+        int mt = (*_mattype)[i];
+        ++(*var.elemmarkers)[e][mt];
+        (*var.markers_in_elem)[e].push_back(i);
+    }
 }
 
 
@@ -180,14 +162,12 @@ void MarkerSet::random_eta_seed( T eta, int seed )
 
 void MarkerSet::append_markers(AMD_vec &md)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     int nmarker = md.size();
     // Ensure sufficient array size
     while ( _nmarkers + nmarker > _reserved_space ) {
-        // Resize the marker-related arrays if necessary.
-        const int newsize = _reserved_space * over_alloc_ratio;
+        // Resize the marker-related arrays if necessary. An empty set must still grow.
+        const int newsize = std::max(1, static_cast<int>(_reserved_space * over_alloc_ratio));
         resize( newsize );
     }
 
@@ -203,17 +183,12 @@ void MarkerSet::append_markers(AMD_vec &md)
 
     _nmarkers += nmarker;
     _last_id += nmarker;
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void MarkerSet::append_marker_at_i(AppendMarkerData &md, int idx, int last_id)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     int m = idx;
     (*_eta)[m].copy_from(md.eta);
@@ -226,9 +201,6 @@ void MarkerSet::append_marker_at_i(AppendMarkerData &md, int idx, int last_id)
     (*_slope)[m] = md.slope;
     (*_genesis)[m] = md.genesis;
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 template <typename T>
@@ -236,8 +208,8 @@ void MarkerSet::append_marker(T eta, int el, int mt , double ti, double z, doubl
 {
     // Ensure sufficient array size
     if( _nmarkers == _reserved_space ) {
-        // Resize the marker-related arrays if necessary.
-        const int newsize = _nmarkers * over_alloc_ratio;
+        // Resize the marker-related arrays if necessary. An empty set must still grow.
+        const int newsize = std::max(1, static_cast<int>(_nmarkers * over_alloc_ratio));
         resize( newsize );
     }
 
@@ -273,39 +245,14 @@ void MarkerSet::append_marker<double*>(double* eta, int el, int mt , double ti, 
 template
 void MarkerSet::append_marker<ConstShapefnAccessor>(ConstShapefnAccessor eta, int el, int mt , double ti, double z, double distance, double slope, int genesis );
 
-// set marker  generated by deposit
-void MarkerSet::set_surface_marker(const Param& param,const Variables& var, const double smallest_size, \
-            const int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+void MarkerSet::set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
+                                  int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     double marker_dh_applied_ratio = 0.8;
-    // double_vec &src_locs = *var.surfinfo.src_locs;
-
-    // if (var.steps%1000==0) {
-    //     double max_edvacc = 0.0;
-    //     #pragma omp parallel for reduction(max:max_edvacc)
-    //     for (int i=0; i<var.surfinfo.etop; i++) {
-    //         if (edvacc[i] > max_edvacc) {
-    //             max_edvacc = edvacc[i];
-    //         }
-    //     }
-
-    //     printf("Surface accu mat #%d: ", mattype);
-    //     for (int i=0; i<var.surfinfo.etop; i++) {
-    //         int e = (*var.surfinfo.top_facet_elems)[i];
-    //         if (edvacc[i] > max_edvacc - 1.) {
-    //             double ratio = (param.markers.markers_per_element * edvacc[i]) / (*var.volume)[e];
-    //             printf("elem[%6d] = %.1e, ratio = %5.1f%% ", e, edvacc[i], ratio*100.);
-    //         }
-    //     }
-    //     printf("\n");
-    // }
-
     #pragma omp parallel for default(none) shared(param, var, \
-        edvacc, elemmarkers, markers_in_elem,marker_dh_applied_ratio) firstprivate(mattype)
+        volume, edvacc, elemmarkers, markers_in_elem,marker_dh_applied_ratio) firstprivate(mattype)
     for (int i=0; i<var.surfinfo.etop; i++) {
         int e = (*var.surfinfo.top_facet_elems)[i];
         (*var.etmp_int)[i] = -1;
@@ -324,7 +271,8 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
             nmarkers = (*var.markers_in_elem)[e].size();
         }
 
-        if ((nmarkers * edvacc[i]) < (*var.volume)[e]) continue;
+        const double elem_volume = volume[e];
+        if ((nmarkers * edvacc[i]) < elem_volume) continue;
 
         double eta[NDIMS], mcoord[NDIMS] = {0.};
 
@@ -341,19 +289,14 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
         double base = compute_area_facet(coord_surf);
 
         // height of marker
-        double dv_apply = (*var.volume)[e] / nmarkers;
+        double dv_apply = elem_volume / nmarkers;
         double edh = dv_apply / base;
 
-        // Guard against a DEGENERATE (near-zero-area) surface facet -- e.g. a collapsed "cliff" at a
-        // convergent trench. There dv_apply/base blows up, so the marker (placed edh below the
-        // surface) lands absurdly far down (observed z ~ -2.5e13 m for a 1.5e5 m-deep domain), where
-        // it cannot be located in any element -- the old code then aborted the whole run (exit 168).
-        // A well-formed deposit sits a small fraction of an element below the surface (edh << element
-        // size); only a degenerate facet drives edh past the element's own scale. Skip deposition on
-        // such a facet and KEEP edvacc, so it deposits once the next remesh regularises the surface.
-        double char_size = std::sqrt((*var.volume)[e]);
+        // A near-zero facet area can put the marker outside the mesh.
+        // Leave edvacc pending until remeshing restores the facet.
+        double char_size = std::sqrt(elem_volume);
 #ifdef THREED
-        char_size = std::cbrt((*var.volume)[e]);
+        char_size = std::cbrt(elem_volume);
 #endif
         if (!(base > 0.0) || edh > 2.0 * char_size) {
             (*var.etmp_int)[i] = -1;   // no marker from this facet this step
@@ -365,7 +308,7 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
 
-        Barycentric_transformation bary(coord1, (*var.volume)[e]);
+        Barycentric_transformation bary(coord1, elem_volume);
 
         double eta0[NDIMS];
         bary.transform(mcoord, 0, eta0);
@@ -478,9 +421,6 @@ void MarkerSet::set_surface_marker(const Param& param,const Variables& var, cons
     // if (nnew > 0)
     //     printf("Set surface markers: %d (mat: %d)\n", nnew, mattype);
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 
 }
 
@@ -551,7 +491,7 @@ void MarkerSet::random_markers( const Param& param, Variables &var, int genesis 
     if (param.markers.random_seed)
         srand(param.markers.random_seed);
     else
-        srand(time(NULL));
+        srand(time(nullptr));
 
     // Generate particles in each element.
     for( int e = 0; e < ne; e++ )
@@ -571,7 +511,8 @@ void MarkerSet::random_markers( const Param& param, Variables &var, int genesis 
 
 void MarkerSet::regularly_spaced_markers( const Param& param, Variables &var, int genesis )
 {
-    const int d = param.markers.init_marker_spacing * param.mesh.resolution;
+    // In metres: a sub-metre spacing is valid.
+    const double spacing = param.markers.init_marker_spacing * param.mesh.resolution;
 
     double domain_min[NDIMS], domain_max[NDIMS];
     {
@@ -588,16 +529,26 @@ void MarkerSet::regularly_spaced_markers( const Param& param, Variables &var, in
         // print(std::cout, domain_max, NDIMS);
     }
 
+    // The marker count and the array size over_alloc_ratio times it must fit an int.
+    double ngrid = 1;
+    for (int i=0; i<NDIMS; i++)
+        ngrid *= (domain_max[i] - domain_min[i]) / spacing + 1;
+    if (!(ngrid * over_alloc_ratio < std::numeric_limits<int>::max())) {
+        die_error(EXIT_CONFIG_VALUE, "markers.init_marker_spacing = ",
+                  param.markers.init_marker_spacing, " (", spacing, " m) gives ", ngrid,
+                  " markers. Raise markers.init_marker_spacing.");
+    }
+
     const double xlength = domain_max[0] - domain_min[0];
-    const int nx = xlength / d + 1;
-    const double x0 = domain_min[0] + 0.5 * (xlength - (nx-1)*d);
+    const int nx = xlength / spacing + 1;
+    const double x0 = domain_min[0] + 0.5 * (xlength - (nx-1)*spacing);
     const double zlength = domain_max[NDIMS-1] - domain_min[NDIMS-1];
-    const int nz = zlength / d + 1;
-    const double z0 = domain_min[NDIMS-1] + 0.5 * (zlength - (nz-1)*d);
+    const int nz = zlength / spacing + 1;
+    const double z0 = domain_min[NDIMS-1] + 0.5 * (zlength - (nz-1)*spacing);
 #ifdef THREED
     const double ylength = domain_max[1] - domain_min[1];
-    const int ny = ylength / d + 1;
-    const double y0 = domain_min[1] + 0.5 * (ylength - (ny-1)*d);
+    const int ny = ylength / spacing + 1;
+    const double y0 = domain_min[1] + 0.5 * (ylength - (ny-1)*spacing);
 #else
     const int ny = 1;
 #endif
@@ -632,11 +583,11 @@ void MarkerSet::regularly_spaced_markers( const Param& param, Variables &var, in
         int iz = n / (nx * ny);
 
         // Physical coordinate of new marker
-        double x[NDIMS] = { x0 + ix*d,
+        double x[NDIMS] = { x0 + ix*spacing,
 #ifdef THREED
-                            y0 + iy*d,
+                            y0 + iy*spacing,
 #endif
-                            z0 + iz*d };
+                            z0 + iz*spacing };
         bool found = false;
 
         // Look for nearby elements.
@@ -707,9 +658,11 @@ int MarkerSet::initial_mattype( const Param& param, const Variables &var,
         case 101:
             mt = custom_initial_mattype(param, var, elem, eta, p);
             break;
+        case 936:
+            mt = gwb_mattype(param, p);
+            break;
         default:
-            std::cerr << "Error: unknown ic.mattype_option: " << param.ic.mattype_option << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown ic.mattype_option: ", param.ic.mattype_option);
         }
     }
     return mt;
@@ -746,9 +699,7 @@ void MarkerSet::remove_markers(const Param& param, const Variables &var, int_vec
 {
     if (markers.empty()) return;
 
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::sort(markers.begin(),markers.end());
 
     int n = markers.size();
@@ -779,7 +730,7 @@ void MarkerSet::remove_markers(const Param& param, const Variables &var, int_vec
         #pragma omp for
 #else
         #pragma omp single
-        #pragma acc parallel loop gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
 #endif
         for (int i = 0; i < int(a_out.size()); i++) {
             int_vec& emarkers = markers_in_elem[(*_elem)[b_out[i]]];
@@ -810,23 +761,15 @@ void MarkerSet::remove_markers(const Param& param, const Variables &var, int_vec
 
     _nmarkers -= n;
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void MarkerSet::remove_marker(int i)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Replace marker i by the last marker.
     --_nmarkers;
     remove_marker_data(i, _nmarkers);
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
@@ -883,112 +826,58 @@ void MarkerSet::resize( const int newsize )
     }
 }
 
-#ifdef HDF5
 template
-void MarkerSet::write_chkpt_file(HDF5Output &bin) const;
-#else
-template
-void MarkerSet::write_chkpt_file(BinaryOutput &bin) const;
-#endif
+void MarkerSet::read_save_file(Variables &var, HDF5Input &bin);
 
 template <class T>
-void MarkerSet::write_chkpt_file(T &bin) const
+void MarkerSet::read_save_file(Variables &var, T &bin)
 {
-#ifdef HDF5
-    bin.write_scalar(_last_id, _name + ".last_id");
-    bin.write_scalar(_reserved_space, _name + ".reserved_space");
-#else
-    int_vec itmp(3);
-    itmp[0] = _nmarkers;
-    itmp[1] = _last_id;
-    itmp[2] = _reserved_space;
-    bin.write_array(itmp, (_name + " size").c_str(), itmp.size());
-#endif
-    bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
-}
-
-#ifdef HDF5
-template
-void MarkerSet::read_chkpt_file(Variables &var, HDF5Input &bin_save, HDF5Input &bin_chkpt);
-#else
-template
-void MarkerSet::read_chkpt_file(Variables &var, BinaryInput &bin_save, BinaryInput &bin_chkpt);
-#endif
-
-template <class T>
-void MarkerSet::read_chkpt_file(Variables &var, T &bin_save, T &bin_chkpt)
-{
-#ifdef HDF5
-    bin_save.read_scalar(_nmarkers, _name + ".nmarkers");
-    bin_chkpt.read_scalar(_last_id, _name + ".last_id");
-    bin_chkpt.read_scalar(_reserved_space, _name + ".reserved_space");
-#else
-    int_vec itmp(3);
-    bin_chkpt.read_array(itmp, (_name + " size").c_str());
-    _nmarkers = itmp[0];
-    _last_id = itmp[1];
-    _reserved_space = itmp[2];
-#endif
+    bin.read_scalar(_nmarkers, _name + ".nmarkers");
+    bin.read_scalar(_last_id, _name + ".last_id");
+    bin.read_scalar(_reserved_space, _name + ".reserved_space");
     allocate_markerdata(_reserved_space);
 
     if (_nmarkers != 0) {
-        bin_save.read_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
-        bin_save.read_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
-        bin_save.read_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
-        bin_save.read_array(*_id, (_name + ".id").c_str(), _nmarkers);
-        bin_save.read_array(*_time, (_name + ".time").c_str(), _nmarkers);
-        bin_save.read_array(*_z, (_name + ".z").c_str(), _nmarkers);
-        bin_save.read_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
-        bin_save.read_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
-
-        bin_chkpt.read_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
+        bin.read_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
+        bin.read_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
+        bin.read_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
+        bin.read_array(*_id, (_name + ".id").c_str(), _nmarkers);
+        bin.read_array(*_time, (_name + ".time").c_str(), _nmarkers);
+        bin.read_array(*_z, (_name + ".z").c_str(), _nmarkers);
+        bin.read_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
+        bin.read_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
+        bin.read_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
     }
 }
 
-#ifdef HDF5
 template
 void MarkerSet::write_save_file(const Variables &var, HDF5Output &bin) const;
-#else
-template
-void MarkerSet::write_save_file(const Variables &var, BinaryOutput &bin) const;
-#endif
 
 template <class T>
 void MarkerSet::write_save_file(const Variables &var, T &bin) const
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush("write markersets");
-#endif
+    PROFILE_RANGE_DETAIL("write markersets");
 
-#ifndef HDF5
-    int_vec itmp(1);
-    itmp[0] = _nmarkers;
-    bin.write_array(itmp, (_name + " size").c_str(), itmp.size());
+    bin.write_point_array(*_eta, (_name + ".eta").c_str());
+    bin.write_point_array(*_elem, (_name + ".elem").c_str());
+    bin.write_point_array(*_mattype, (_name + ".mattype").c_str());
+    bin.write_point_array(*_id, (_name + ".id").c_str());
+    bin.write_point_array(*_time, (_name + ".time").c_str());
+    bin.write_point_array(*_z, (_name + ".z").c_str());
+    bin.write_point_array(*_distance, (_name + ".distance").c_str());
+    bin.write_point_array(*_slope, (_name + ".slope").c_str());
 
-    array_t mcoord(_nmarkers);
-    calculate_marker_coord(var, mcoord); // coordinate of markers
-    bin.write_array(mcoord, (_name + ".coord").c_str(), _nmarkers);
-#endif
-    bin.write_array(*_eta, (_name + ".eta").c_str(), _nmarkers);
-    bin.write_array(*_elem, (_name + ".elem").c_str(), _nmarkers);
-    bin.write_array(*_mattype, (_name + ".mattype").c_str(), _nmarkers);
-    bin.write_array(*_id, (_name + ".id").c_str(), _nmarkers);
-    bin.write_array(*_time, (_name + ".time").c_str(), _nmarkers);
-    bin.write_array(*_z, (_name + ".z").c_str(), _nmarkers);
-    bin.write_array(*_distance, (_name + ".distance").c_str(), _nmarkers);
-    bin.write_array(*_slope, (_name + ".slope").c_str(), _nmarkers);
+    bin.write_point_array(*_genesis, (_name + ".genesis").c_str());
 
-    // temporary show results
-    bin.write_array(*_genesis, (_name + ".genesis").c_str(), _nmarkers);
-
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
+    // a restart continues the marker ids and the array capacity from these
+    const typename T::CheckpointScope checkpoint(bin);
+    bin.write_scalar(_last_id, _name + ".last_id");
+    bin.write_scalar(_reserved_space, _name + ".reserved_space");
 }
 
 
 void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const {
-        // Get depth and temperature at the marker
+        // Interpolate the vertical coordinate and temperature at the marker.
         Z = T = 0;
         ConstShapefnAccessor eta = (*_eta)[m];
         ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
@@ -997,8 +886,7 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double 
             T += (*var.temperature)[conn[i]] * eta[i];
         }
 
-        // Get pressure, which is constant in the element
-        // P = - trace((*var.stress)[e]) / NDIMS;
+        // Reference pressure at the marker's elevation relative to the datum.
         P = ref_pressure(param, Z);    
 }
 
@@ -1029,14 +917,12 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
 
 
 void MarkerSet::calculate_marker_coord(const Variables &var, array_t &points) const {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, points)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int n=0; n<_nmarkers; n++) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[(*_elem)[n]]);
 
@@ -1050,39 +936,30 @@ void MarkerSet::calculate_marker_coord(const Variables &var, array_t &points) co
 
     #pragma acc wait
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 namespace {
 
-    template <class T>
     void find_markers_in_element(const Param &param, const Variables& var, MarkerSet& ms,
-                                 T& elemmarkers, int_vec2D& markers_in_elem,
+                                 int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                                  KNN& kdtree, const Barycentric_transformation &bary,
                                  const array_t& old_coord, const conn_t &old_connectivity)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         const int k_neig = std::min((std::size_t) 20, old_connectivity.size());  // how many nearest neighbors to search?
 
         int nmarkers = ms.get_nmarkers();
+        // An empty set has nothing to find, and its block size below would be zero.
+        if (nmarkers == 0) {
+            return;
+        }
 
         int markers_per_block_max = std::max(kdtree.max_batch_size(k_neig), 1);
         int markers_per_block = std::min(markers_per_block_max, nmarkers);
         int nblocks = (nmarkers + markers_per_block - 1) / markers_per_block;
 
         {
-            char knn_be[64]; kdtree.backend_str(knn_be, sizeof(knn_be));
-            char mem_str[32] = "";
-            size_t qm = KNN::query_mem_bytes(markers_per_block, k_neig);
-            if (qm) snprintf(mem_str, sizeof(mem_str), ", %6.1f MB", qm / 1048576.0);
-
-            printf("    Marker remapping: knn: %10s pts (%s) for %11s q w/ %2d k%s",
-                   format_with_commas((unsigned long)kdtree.get_npoints()).c_str(), knn_be,
-                   format_with_commas((unsigned long)nmarkers).c_str(), k_neig, mem_str);
+            kdtree.print_search("    Marker remapping: ", nmarkers, k_neig, markers_per_block);
 
             if (nblocks > 1) {
                 printf("/blk (%d x %sq)", nblocks,
@@ -1107,7 +984,7 @@ namespace {
             #pragma omp parallel for default(none) shared(ms, queries, old_coord, \
                 old_connectivity, start, end)
 #endif
-            #pragma acc parallel loop gang vector
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i = start; i < end; i++) {
                 int idx_q = i - start;
                 // 1. Get physical coordinates, x, of an old marker.
@@ -1128,7 +1005,7 @@ namespace {
             #pragma omp parallel for default(none) shared(param, ms, bary, old_coord, old_connectivity, \
                 nmarkers, queries, neighbors, start, end) firstprivate(k_neig)
 #endif
-            #pragma acc parallel loop gang vector deviceptr(neighbors)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
             for (int i = start; i < end; i++) {
                 int idx_q = i - start;
                 bool found = false;
@@ -1179,7 +1056,7 @@ namespace {
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, ms, markers_in_elem, elemmarkers)
 #endif
-        #pragma acc parallel loop gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int e = 0; e < var.nelem; e++) {
             int_vec &markers = markers_in_elem[e];
             for (int i = 0; i < int(markers.size()); i++) {
@@ -1195,18 +1072,13 @@ namespace {
 
         ms.remove_markers(param, var, removed_markers, markers_in_elem);
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
     void replenish_markers_with_mattype_0(const Param& param, const Variables &var,
                                           int_pair_vec &unplenished_elems, int genesis)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         for (const auto& pair : unplenished_elems) {
             int e = pair.first;
             int num_marker_in_elem = pair.second;
@@ -1224,18 +1096,13 @@ namespace {
                 ++num_marker_in_elem;
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
 
     void replenish_markers_with_mattype_from_cpdf(const Param& param, const Variables &var,
                                                   int_pair_vec &unplenished_elems, int genesis)
     {
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
         for (const auto& pair : unplenished_elems) {
             int e = pair.first;
             int num_marker_in_elem = pair.second;
@@ -1300,9 +1167,6 @@ namespace {
                 ++num_marker_in_elem;
             }
         }
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     double interpolate_nd(const double *p1, double v1, const double *p2, double v2, ConstArrayAccessor pq)
@@ -1367,9 +1231,7 @@ namespace {
     {
         if (unplenished_elems.empty()) return;
 
-#ifdef NPROF_DETAIL
-        nvtxRangePush(__FUNCTION__);
-#endif
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
 
         int k_neig = 1, nnew = 0;
         int ne = unplenished_elems.size();
@@ -1379,7 +1241,7 @@ namespace {
 #ifndef ACC
         #pragma omp parallel for default(none) shared(param, unplenished_elems, ne, nneed_mk)
 #endif
-        #pragma acc parallel loop gang vector
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
         for (int i=0; i<ne; ++i)
             nneed_mk[i] = param.markers.min_num_markers_in_element - unplenished_elems[i].second;
 
@@ -1409,7 +1271,7 @@ namespace {
         #pragma omp parallel for default(none) \
                 shared(var, unplenished_elems, nneed_mk, etas, queries, ne, mk_start)
 #endif
-        #pragma acc parallel loop gang vector async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
         for (int i=0; i<ne; ++i) {
             int e = unplenished_elems[i].first;
             for (int j=0; j<nneed_mk[i]; ++j) {
@@ -1430,7 +1292,7 @@ namespace {
 
         ms.calculate_marker_coord(var, points); // coordinate of markers
 
-#ifdef ACC
+#if defined(ACC) && !defined(USEMPI)
         array_t point_tmp(1);
         PointCloud cloud(point_tmp);
 #else
@@ -1452,16 +1314,11 @@ namespace {
             }
         }
         
-        KNN kdtree(param, points, nano_kdtree, false, MAX_EXPECTED_N);
+        KNN kdtree(points, nano_kdtree, MAX_EXPECTED_N);
 
         if (!is_surface && nnew > 0) {
-            char knn_be[64]; kdtree.backend_str(knn_be, sizeof(knn_be));
-            char mem_str[32] = "";
-            size_t qm = KNN::query_mem_bytes(nnew, k_neig);
-            if (qm) snprintf(mem_str, sizeof(mem_str), ", %6.1f MB", qm / 1048576.0);
-            printf("    Marker replenish: knn: %10s pts (%s) for %11s q w/ %2d k%s\n",
-                    format_with_commas((unsigned long)kdtree.get_npoints()).c_str(), knn_be,
-                    format_with_commas((unsigned long)nnew).c_str(), k_neig, mem_str);
+            kdtree.print_search("    Marker replenish: ", nnew, k_neig, nnew);
+            printf("\n");
         }
 
 #ifdef NPROF_DETAIL
@@ -1487,7 +1344,7 @@ namespace {
                 genesis, nneed_mk, mk_start, neighbors, queries, etas) reduction(||:is_no_nn)
 #endif
 #endif
-        #pragma acc parallel loop gang vector deviceptr(neighbors) reduction(||:is_no_nn)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors) reduction(||:is_no_nn)
         for (int i=0; i<ne; ++i) {
             int e = unplenished_elems[i].first;
             int start = mk_start[i];
@@ -1527,9 +1384,6 @@ namespace {
         for (int i=0; i<nnew; ++i)
             (*var.markers_in_elem)[marker_data_all[i].elem].push_back(nmarkers-nnew+i);
 
-#ifdef NPROF_DETAIL
-        nvtxRangePop();
-#endif
     }
 
     // Fill an element known to be one mattype with that mattype (no nearest-neighbour guess): its
@@ -1697,14 +1551,12 @@ namespace {
 
 void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 {
-#ifdef NPROF
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE(__FUNCTION__);
     int ncount = 0, is_error = 0;
 #ifndef ACC
     #pragma omp parallel for reduction(+:ncount,is_error) default(none) shared(var,std::cerr)
 #endif
-    #pragma acc parallel loop gang vector reduction(+:ncount,is_error)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:ncount,is_error)
     for (int e=0; e<var.nelem; ++e) {
         const int_vec &em = (*var.elemmarkers)[e];
         int nmarker_mat = 0;
@@ -1733,26 +1585,19 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
     }
 
     if (_nmarkers != ncount) {
-        std::cerr << "Error: markers count mismatch: " << _nmarkers << " vs " << ncount << '\n';
-        die(EXIT_INTERNAL_ASSERT);
+        die_error(EXIT_INTERNAL_ASSERT, "markers count mismatch: ", _nmarkers, " vs ", ncount);
     } else if (is_error > 0) {
         die(EXIT_INTERNAL_ASSERT);
     }
 
-#ifdef NPROF
-    nvtxRangePop();
-#endif
 }
 
 
-// surface processes correcttion of marker
-void MarkerSet::correct_surface_marker(const Param &param, const Variables& var, const double_vec& dhacc, int_vec2D &elemmarkers, int_vec2D &markers_in_elem)
+void MarkerSet::correct_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
+                                      const double_vec& dhacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
-    // correct surface marker.
-    Barycentric_transformation bary(*var.top_elems, *var.coord, *var.connectivity, *var.volume);
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    Barycentric_transformation bary(*var.top_elems, *var.coord, *var.connectivity, volume);
 
     array_t coord0s(var.ntop_elems*NODES_PER_ELEM, 0.);
 
@@ -1761,7 +1606,7 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,coord0s,dhacc)
 #endif
-    #pragma acc parallel loop gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0;i<var.ntop_elems;i++) {
         ConstConnAccessor tnodes = (*var.connectivity)[(*var.top_elems)[i]];
         ConstArrayIndirectAccessor coord = var.coord->view_const(tnodes);
@@ -1795,7 +1640,7 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,coord0s,bary,markers_in_elem) reduction(+:nchange)
 #endif
-    #pragma acc parallel loop gang vector reduction(+:nchange) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nchange) async
     for (int i=0; i<var.ntop_elems;i++) {
         int e = (*var.top_elems)[i];
         int_vec &markers = markers_in_elem[e];
@@ -1936,8 +1781,8 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
             replenish_markers_homogeneous_or_nn(param, var, unplenished_elems, 3, true, markers_in_elem_info);
             break;
         default:
-            std::cerr << "Error: unknown markers.replenishment_option: " << param.markers.replenishment_option << '\n';
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
+                      param.markers.replenishment_option);
         }
 
         // for (int i=0; i<var.ntop_elems; i++) {
@@ -1953,25 +1798,16 @@ void MarkerSet::correct_surface_marker(const Param &param, const Variables& var,
         // }
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 
 void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
                    const conn_t &old_connectivity, const SplitParents &split)
 {
-#ifdef NPROF_DETAIL
-    nvtxRangePush(__FUNCTION__);
-#endif
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Re-create elemmarkers
     delete var.elemmarkers;
     delete var.markers_in_elem;
-    if (param.control.has_hydration_processes) {
-        delete var.hydrous_elemmarkers;
-        delete var.hydrous_markers_in_elem;
-    }
     create_elemmarkers( param, var );
 
     // Locating markers in new elements
@@ -1992,7 +1828,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
 
         #pragma acc wait
 
-#ifdef ACC
+#if defined(ACC) && !defined(USEMPI)
         array_t point_tmp(1);
         PointCloud cloud(point_tmp);
 #else
@@ -2000,7 +1836,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
 #endif
 
         NANOKDTree nano_kdtree(NDIMS, cloud);
-        KNN kdtree(param, points, nano_kdtree, false);
+        KNN kdtree(points, nano_kdtree);
 
 #ifdef NPROF_DETAIL
         nvtxRangePop();
@@ -2008,9 +1844,6 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
 
         find_markers_in_element(param, var, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem,
                                 kdtree, bary, old_coord, old_connectivity);
-        if (param.control.has_hydration_processes)
-            find_markers_in_element(param, var, *var.markersets[var.hydrous_marker_index], *var.hydrous_elemmarkers, *var.hydrous_markers_in_elem,
-                                    kdtree, bary, old_coord, old_connectivity);
 
         #pragma acc wait
     }
@@ -2026,7 +1859,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var) reduction(+:nunplenished)
 #endif
-    #pragma acc parallel loop gang vector reduction(+:nunplenished)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nunplenished)
     for (int e = 0; e < var.nelem; e++) {
         int num_marker_in_elem = (*var.markers_in_elem)[e].size();
         if (num_marker_in_elem < param.markers.min_num_markers_in_element) {
@@ -2112,13 +1945,10 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         replenish_markers_homogeneous_or_nn(param, var, *rest, 1);
         break;
     default:
-        std::cerr << "Error: unknown markers.replenishment_option: " << param.markers.replenishment_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
+                  param.markers.replenishment_option);
     }
 
-#ifdef NPROF_DETAIL
-    nvtxRangePop();
-#endif
 }
 
 // Correct STRAY marker mattypes in the inflow band (remeshing_option 13), right after
@@ -2213,98 +2043,3 @@ void correct_inflow_band_marker_mattype(const Param& param, const Variables& var
         std::cout << "      [restore] corrected " << ncorr
                   << " stray marker mattype(s) in the inflow band (element-location rule).\n";
 }
-
-
-namespace {
-
-    Barycentric_transformation* get_bary_from_cache(std::unordered_map<int, Barycentric_transformation*> &cache,
-                                                    int el, const array_t &coordinate, conn_t::ConstAccessor conn,
-                                                    double_vec &volume)
-    {
-        Barycentric_transformation *bary;
-        auto search = cache.find(el);
-        if (search == cache.end()) {
-            ConstArrayIndirectAccessor coord = coordinate.view_const(conn);
-            bary = new Barycentric_transformation(coord, volume[el]);
-            cache[el] =  bary;
-        }
-        else {
-            bary = search->second;
-        }
-        return bary;
-    }
-}
-
-
-void advect_hydrous_markers(const Param& param, const Variables& var, double dt_subtotal,
-                            MarkerSet& hydms, Array2D<int,1>& hydem)
-{
-    std::unordered_map<int, Barycentric_transformation*> cache;
-    Barycentric_transformation *bary;
-
-    #pragma acc wait // here is not ACC parallelized yet
-
-    int last_marker = hydms.get_nmarkers();
-    int m = 0;
-    while (m < last_marker) {
-        // Find physical coordinate of the marker
-        int el = hydms.get_elem(m);
-        double x[NDIMS] = {0};
-        ConstConnAccessor conn = (*var.connectivity)[el];
-        for(int i=0; i<NDIMS; i++) {
-            for(int j=0; j<NODES_PER_ELEM; j++)
-                x[i] += hydms.get_eta(m)[j] * (*var.coord)[ conn[j] ][i];
-        }
-
-        // Advect the marker
-        x[NDIMS-1] += dt_subtotal * param.control.hydration_migration_speed;
-
-        // Transform back to barycentric coordinate
-        double r[NDIMS];
-        bary = get_bary_from_cache(cache, el, *var.coord, conn, *var.volume);
-        bary->transform(x, 0, r); // always (local) 0-th element for bary
-
-        if (bary->is_inside(r)) {
-            hydms.set_eta(m, r);
-            ++m;
-            goto next;
-        }
-        else {
-            // Marker has moved out of el. Find the new containing element.
-            for(int j=0; j<NODES_PER_ELEM; j++) {
-                const int npatch = var.support.size(conn[j]);
-                const int* supp = var.support.patch(conn[j]);
-                for (int k=0; k<npatch; k++) {
-                    int ee = supp[k];
-                    ConstConnAccessor conn2 = (*var.connectivity)[ee];
-                    bary = get_bary_from_cache(cache, ee, *var.coord, conn2, *var.volume);
-                    bary->transform(x, 0, r);
-                    if (bary->is_inside(r)) {
-                        hydms.set_elem(m, ee);
-                        hydms.set_eta(m, r);
-                        --hydem[el][0];
-                        ++hydem[ee][0];
-                        ++m;
-                        goto next;
-                    }
-                }
-            }
-            // Since no containing element has been found, delete this marker.
-            // Note m is not inc'd.
-            if (DEBUG) {
-                std::cout << m << "-th hydrous marker not in any element\n";
-            }
-            --last_marker;
-            hydms.remove_marker(m);
-            --hydem[el][0];
-        }
-    next:;
-    }
-
-    // clean up all Barycentric_transformation instances
-    for (auto i=cache.begin(); i!=cache.end(); ++i) {
-        delete i->second;
-    }
-}
-
-

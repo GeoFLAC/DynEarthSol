@@ -1,8 +1,6 @@
 #ifndef DYNEARTHSOL3D_BINARYIO_HPP
 #define DYNEARTHSOL3D_BINARYIO_HPP
 
-#include <map>
-#ifdef HDF5
 #include "H5Lpublic.h"
 #include "H5Gpublic.h"
 #include "H5Ppublic.h"
@@ -10,15 +8,16 @@
 #include "H5Fpublic.h"
 #include "H5Apublic.h"
 #include "H5Spublic.h"
-#endif
 #include "array2d.hpp"
 
-// Revision number of the binary file format. Bump it whenever the layout
-// of the header or of the data written after it changes.
-#define BINARY_FILE_REVISION 4
-/* Revision notes:
- * 4: Add write/read scalar for binary io
- */
+// Layout revision of the frame files: each file's "revision" attribute, which the readers
+// and a restart check. Bump it whenever the layout changes.
+#define FILE_REVISION 5
+// Revision of the data that a restart reads, within one FILE_REVISION: each file's
+// "restart_revision" attribute, which only a restart checks. Bump it when a restart reads a
+// new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
+// 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
+#define RESTART_REVISION 1
 
 struct BuildInfo;
 struct CpuInfo;
@@ -26,89 +25,52 @@ struct DeviceInfo;
 
 void rename_to_old_backup(const char *filename);
 
-#ifndef HDF5
-
-class BinaryOutput
-{
-private:
-    long eof_pos;
-    char *header;
-    char *hd_pos;
-    std::FILE* f;
-
-    void write_header(const char *name);
-
-public:
-    BinaryOutput(const char *filename, const bool rename_if_exists=false);
-    ~BinaryOutput();
-
-    template <typename T>
-    void write_scalar(const T& A, const std::string& name);
-
-    template <typename T>
-    void write_array(const std::vector<T>& A, const char *name, std::size_t size);
-
-    void write_array(const std::vector<uint>& A, const char *name, std::size_t size);
-
-    template <typename T, int N>
-    void write_array(const Array2D<T,N>& A, const char *name, std::size_t size);
-
-    template <typename T>
-    void write_aux_array(const std::vector<T>& A, const char *name, std::size_t size)
-    { write_array(A, name, size); }
-
-    // peak_rss_gib: the caller's running peak, which this write's rss sample may raise.
-    void write_run_provenance(const BuildInfo& build, const CpuInfo& cpu,
-                              const DeviceInfo& dev, const std::string& restart_from,
-                              double& peak_rss_gib);
-
-    void write_nodal_vec_array(const Array2D<double,NDIMS>& A, const char *name, std::size_t len);
-};
-
-
-class BinaryInput
-{
-private:
-    std::FILE* f;
-    std::map<std::string, std::size_t> offset;
-
-    void read_header();
-    void seek_to_array(const char *name);
-
-public:
-    BinaryInput(const char *filename);
-    ~BinaryInput();
-
-    bool has_array(const char *name) const;
-
-    template <typename T>
-    void read_scalar(T& A, const std::string& name);
-
-    template <typename T>
-    void read_array(std::vector<T>& A, const char *name, std::size_t size = 0);
-
-    template <typename T, int N>
-    void read_array(Array2D<T,N>& A, const char *name, std::size_t size = 0);
-};
-
-#else
 
 class HDF5Output
 {
 private:
     hid_t file_id = -1;
     const int compression_level;
-    long nnode = 0, nelem = 0, nseg = 0, etop = 0, nnode_cell = 0;
+    long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
-    const bool is_checkpoint;
+    bool has_grid = false;   // the file holds the grid block
+    int nmarker_blocks = 0;  // marker blocks written so far
     std::string kind, block_base;
+    std::string field_block;   // the block that holds the file's field data
+    bool in_checkpoint = false;  // a CheckpointScope is open
+
+    // Where a block's array goes: into the block itself (its structure and its scalars), its
+    // PointData or its CellData. Inside a CheckpointScope, every array goes to /Checkpoint.
+    enum class Group { block, point, cell };
 
     void write_header();
+    hsize_t group_length(Group group, std::size_t size, const char *name) const;
+    static std::string group_path(Group group, hsize_t len);
+    std::string dataset_path(Group group, hsize_t len, const std::string& name) const;
+    std::string root_name(const char *name) const;
+
+    template <typename T>
+    void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);
+    template <typename T, int N>
+    void write_dataset(const Array2D<T,N>& A, const char *name, hsize_t len, Group group);
+    void write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *name, hsize_t len,
+                            Group group);
 
 public:
     HDF5Output(const char *filename, const int hdf5_compression_level,
-               const bool is_chkpt=false, const bool rename_if_exists=false);
+               const bool rename_if_exists=false);
     ~HDF5Output();
+
+    // While one lives, the arrays written go to the file's /Checkpoint group, outside /VTKHDF,
+    // so ParaView does not list the restart state; each keeps its root name for the readers. A
+    // point or cell array is still checked against the block's rows.
+    class CheckpointScope
+    {
+        HDF5Output &out;
+    public:
+        explicit CheckpointScope(HDF5Output &o);
+        ~CheckpointScope() { out.in_checkpoint = false; }
+    };
 
     template<typename T>
     void write_fieldData(const T& A, const std::string& name);
@@ -116,16 +78,37 @@ public:
     template <typename T>
     void write_scalar(const T& A, const std::string& name);
 
-    template <typename T>
-    void write_array(const std::vector<T>& A, const char *name, hsize_t len);
+    // The group sets the length: the block's points or cells. A marker array may hold more rows
+    // than markers (its reserved space); the rows past the markers are not written.
 
-    template <typename T>
-    void write_aux_array(const std::vector<T>& A, const char *name, hsize_t len);
+    // One value per node (or per marker, in a marker block), into PointData.
+    template <typename Array>
+    void write_point_array(const Array& A, const char *name)
+    { write_dataset(A, name, group_length(Group::point, A.size(), name), Group::point); }
 
-    template <typename T, int N>
-    void write_array(const Array2D<T,N>& A, const char *name, hsize_t len, int dest_N = -1);
+    // One value per element, into CellData.
+    template <typename Array>
+    void write_cell_array(const Array& A, const char *name)
+    { write_dataset(A, name, group_length(Group::cell, A.size(), name), Group::cell); }
 
-    void write_nodal_vec_array(const Array2D<double,NDIMS>& A, const char *name, hsize_t len);
+    // A checkpoint array of any other length (per segment, per top facet, the side profiles),
+    // whole; written only inside a CheckpointScope, so it goes to /Checkpoint.
+    template <typename Array>
+    void write_aux_array(const Array& A, const char *name)
+    { write_dataset(A, name, A.size(), Group::block); }
+
+    // A nodal vector, into PointData; in 2D with a zero third component, for ParaView's glyphs.
+    void write_point_vec_array(const Array2D<double,NDIMS>& A, const char *name)
+    { write_vec3_dataset(A, name, group_length(Group::point, A.size(), name), Group::point); }
+
+    // name: one column of the len x ncols double array src of the same group, stored as an HDF5
+    // virtual dataset, which holds no data of its own. is_cell: src is an element array.
+    void write_column_alias(const char *src, int ncols, int column, const char *name, hsize_t len,
+                            bool is_cell);
+
+    // name: a second name of the point or cell array src, as an HDF5 hard link, in the group and
+    // at the root. is_cell: src is an element array.
+    void write_array_alias(const char *src, const char *name, bool is_cell);
 
     void write_attribute(const std::string& A, const std::string& name, hid_t& vtkgrpBlock_id);
     template <typename T>
@@ -142,7 +125,7 @@ public:
 
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& src_space_id, hid_t& dtype_id);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len);
-    void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N, int dest_N = -1);
+    void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N);
 
     void add_soft_link(const std::string& assemblyNodePath, const std::string& linkName,
                         const std::string& targetAbsPath);
@@ -161,6 +144,10 @@ public:
     ~HDF5Input();
 
     bool has_array(const char *name) const;
+    // The rows of the array name; 0 if the file has no such array.
+    std::size_t rows(const char *name) const;
+    // Whether the names a and b are links to one object.
+    bool same_object(const char *a, const char *b) const;
 
     template <typename T>
     void read_scalar(T& A, const std::string& name);
@@ -172,6 +159,5 @@ public:
     void read_array(Array2D<T,N>& A, const char *name, std::size_t size = 0);
 };
 
-#endif // HDF5
 
 #endif

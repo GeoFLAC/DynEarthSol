@@ -1,20 +1,6 @@
 #ifndef DYNEARTHSOL3D_MESH_HPP
 #define DYNEARTHSOL3D_MESH_HPP
 
-void points_to_new_mesh(const Mesh &mesh, int npoints, const double *points,
-                        int n_init_segments, const int *init_segments, const int *init_segflags,
-                        int n_regions, const double *regattr,
-                        double max_elem_size, int vertex_per_polygon,
-                        int &nnode, int &nelem, int &nseg,
-                        double *&pcoord, int *&pconnectivity,
-                        int *&psegment, int *&psegflag, double *&pregattr);
-void points_to_new_surface(const Mesh &mesh, int npoints, const double *points,
-                           int n_init_segments, const int *init_segments, const int *init_segflags,
-                           int n_regions, const double *regattr,
-                           double max_elem_size, int vertex_per_polygon,
-                           int &nnode, int &nelem, int &nseg,
-                           double *&pcoord, int *&pconnectivity,
-                           int *&psegment, int *&psegflag, double *&pregattr);
 void renumbering_mesh(const Param& param, array_t &coord, conn_t &connectivity,
                       segment_t &segment, regattr_t *regattr, double_vec *init_elem_size_hint = nullptr);
 void create_boundary_flags2(uint_vec &bcflag, int nseg,
@@ -22,9 +8,17 @@ void create_boundary_flags2(uint_vec &bcflag, int nseg,
 void create_boundary_flags(Variables& var);
 void create_boundary_nodes(Variables& var);
 void create_boundary_facets(Variables& var);
+// var.connectivity_surface: the nodes of each top facet in var.bfacets[iboundz1].
+void create_surface_connectivity(Variables& var);
+// Each top facet as element * FACETS_PER_ELEM + facet, in the order of var.bfacets[iboundz1].
+int_vec top_facet_ids(const Variables& var);
 void create_top_elems(Variables& var);
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
 void update_surface_info(const Variables& var, SurfaceInfo& surfinfo);
+// From surfinfo.top_nodes, ntop and var.connectivity_surface: the top-node numbering, each
+// top facet's element and top nodes, and each top node's facets. The caller allocates
+// surfinfo.top_facet_elems and elem_and_nodes for the top facets.
+void index_surface(const Variables& var, SurfaceInfo& surfinfo);
 void create_support(Variables& var);
 void create_neighbor(Variables& var);
 void create_elemmarkers(const Param&, Variables&);
@@ -70,7 +64,7 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity, int nelem, T_
  * only: build_index() and the dominance and extent setters in
  * build_serpentinization_grid(), and invalidate_dominant_cell() in the host step between
  * the passes of subduction_phase_changes(). serialize() runs in
- * Output::write_checkpoint(), and restart() replaces the object through
+ * Output::write_checkpoint_arrays(), and restart() replaces the object through
  * deserialize(). Only label_cell(), neighbor_cell(),
  * is_dominant() and dominant_xext_ok() run from the passes (OpenMP threads,
  * or device kernels in an ACC build), and they never meet a writer: the
@@ -275,7 +269,7 @@ private:
     // First int of serialize()'s ints; change it whenever the layout changes.
     // A negative tag never equals a cell count (dims_[0] >= 1), so ints that
     // start without a tag never match; nor do ints with another layout's tag.
-    enum { layout_tag = -5 };
+    static constexpr int layout_tag = -5;
 
     // Fill cell_start_ and ids_ from label_ (a counting sort, so each cell's
     // ids stay ascending); a label -1 goes in no bucket.
@@ -309,7 +303,7 @@ private:
     // doubles per cell: lo[0..NDIMS-2], then hi[0..NDIMS-2]. Sized, NaN for a
     // cell without one, at the first set_dominant_xext() or mark_xext_built(),
     // or by deserialize() when xext_built_; empty otherwise.
-    enum { xext_stride = 2 * (NDIMS-1) };
+    static constexpr int xext_stride = 2 * (NDIMS-1);
     double_vec xext_;
     bool xext_built_ = false;       // set by mark_xext_built(); checkpointed as is
 

@@ -2,6 +2,7 @@
 #define DYNEARTHSOL3D_CONSTANTS_HPP
 
 static_assert(__cplusplus >= 201703L, "DynEarthSol needs C++17 or newer (-std=c++17)");
+#include "mpi_acc.hpp"
 
 # include <cmath>
 # include <map>
@@ -25,6 +26,13 @@ const int ELEMS_PER_CELL = (NDIMS-2)*3 + 2;
 // # of indep. components of a symmetric tensor
 // 2D -> 3;  3D -> 6
 const int NSTR = NDIMS * (NDIMS + 1) / 2;
+// Material anisotropy uses the full 3D tensor in both builds (2D is plane
+// strain). Its Kelvin vector holds xx, yy, zz, then sqrt(2) times xy, xz, yz,
+// so that tensor contractions are dot products (Mehrabadi and Cowin, 1990).
+const int FULL_NDIMS = 3;
+const int KELVIN_DIM = FULL_NDIMS * (FULL_NDIMS + 1) / 2;
+// Components of a vector field in a frame file: VTK takes three, also in 2D.
+const int VTK_VECTOR_SIZE = 3;
 
 // Flags for boundary
 const int iboundx0 = 0;
@@ -40,7 +48,7 @@ const int iboundn3 = 9;
 const int nbdrytypes = 10;
 const int nbdrytypes_hydro = 6;
 
-typedef unsigned int uint;
+using uint = unsigned int;
 const uint BOUNDX0 = 1 << iboundx0;  //    1, western (left in 2D)
 const uint BOUNDX1 = 1 << iboundx1;  //    2, eastern (right in 2D)
 const uint BOUNDY0 = 1 << iboundy0;  //    4, southern
@@ -74,6 +82,11 @@ const int NODE_OF_FACET[FACETS_PER_ELEM][NODES_PER_FACET] =
     {{1,2},
      {2,0},
      {0,1}};
+#endif
+#if defined(ACC) && defined(USEMPI)
+// The compact GPU MPI kernels index this static lookup on the device; managed heap
+// allocation does not make a host-side const/global array device-accessible.
+#pragma acc declare copyin(NODE_OF_FACET)
 #endif
 
 const double YEAR2SEC = 365.2422 * 86400;

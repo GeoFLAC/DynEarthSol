@@ -2,6 +2,7 @@ name: Functional tests
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:
@@ -24,53 +25,113 @@ on:
       - '*.py'
 
 jobs:
-  build:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
 
+  # Two jobs, one per dimension, each on its own runner with its own build. They take about
+  # the same time, so a run takes about half as long as one job with both builds.
+  tests-2d:
+    name: 2D build and tests
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
     defaults:
       run:
         working-directory: ./tests/functional
     steps:
     - uses: actions/checkout@v4
-
-    - name: Set up Python
-      uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
-        
-    - name: Install Python dependencies
-      run: python -m pip install --upgrade pip numpy h5py
+        submodules: recursive
 
-    - name: get hdf5
-      run: |
-        echo Install hdf5 ====================
-        sudo apt-get update
-        sudo apt-get install -y libhdf5-serial-dev make pkg-config
-    - name: make 3d hdf5
+    # In a container the workspace belongs to the runner's user, not root.
+    - name: Fix git safe directory
+      run: git config --global --add safe.directory '*'
+
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
+
+    - name: make 2d
       working-directory: .
-      # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
-      run: make -j ndims=3 opt=2 openmp=1 hdf5=1
-
-    - name: test 3d evp regular remesh temp-dome
-      run: ../../dynearthsol3d 3d-evp-regular.cfg && rm -rf functional-test.*
-
-    - name: test 3d restart
-      working-directory: ./benchmarks-cores
-      run: make fresh-restart-cmp CASE=../tests/functional/3d-evp-regular.cfg && rm -rf functional-test.*
-
-    - name: make 2d hdf5
-      working-directory: .
-      run: make -j ndims=2 opt=2 openmp=1 hdf5=1
+      run: make -j ndims=2 opt=2 openmp=1
 
     - name: test elastic plane-strain stress update
       run: python3 plane_strain_elastic/run_plane_strain_elastic.py ../../dynearthsol2d
 
-    - name: test 2d ep irregular remesh
-      run: ../../dynearthsol2d 2d-ep-irregular.cfg && rm -rf functional-test.*
+    - name: test that the stress of surface elements follows their volume change and growth
+      run: python3 surface_volume/check_surface_volume.py ../../dynearthsol2d
 
-    - name: test 2d restart
-      working-directory: ./benchmarks-cores
-      run: make fresh-restart-cmp NDIMS=2 CASE=../tests/functional/2d-ep-irregular.cfg && rm -rf functional-test.*
+    - name: test 2d prescribed-slip surface displacement
+      run: >-
+        python3 check_slip_surface.py ../../dynearthsol2d "$RUNNER_TEMP/slip-surface"
+
+    - name: test monitor CSV restart
+      run: python3 monitor_restart/run_monitor_restart.py --exe ../../dynearthsol2d --threads 1
+
+    - name: test 2d explicit and GVS restart continuation
+      env:
+        OMP_NUM_THREADS: 1
+      run: python3 check_remesh_restart.py ../../dynearthsol2d "$RUNNER_TEMP/remesh-restart-2d"
+
+    - name: test 2d linear Biot content through remeshing
+      run: >-
+        OMP_NUM_THREADS=1 python3 hydromechanics/check_fluid_remap.py
+        ../../dynearthsol2d fluid-remap-2d
+
+    - name: test exact simplex overlap moments
+      run: >-
+        OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3
+        hydromechanics/check_overlap.py overlap
+
+    # One run of 2d-ep-irregular.cfg, restarted from each frame, also those before and after a
+    # remesh; it also checks the Python readers. The geotherm and thermal expansion make the
+    # remesh's bottom-temperature reset change the masses, so the restart from the frame after a
+    # remesh fails if remesh() builds them before that reset. min_quality = 0.99 remeshes at every
+    # quality check; a check interval equal to output_step_interval puts one remesh at each averaged
+    # frame and keeps the restarts few. The viscous law gives about 1e20-1e22 Pa s, inside
+    # the limits, so the resumed remesh's viscosity reads the step's strain rate; it then fails if
+    # the frame holds only the averaged one.
+    - name: test 2d restart from every frame, with remesh frames, averaged output, viscosity, monitor points and a geotherm
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/restart-every-frame" --jobs 4 --set sim.has_output_during_remeshing=yes
+        --set sim.is_outputting_averaged_fields=yes
+        --set monitor.enabled=yes --set monitor.num_points=2 --set 'monitor.points_x=[30e3, 50e3]'
+        --set 'monitor.points_z=[-2e3, -5e3]' --set monitor.remesh_output=both
+        --set monitor.step_interval=500 --set monitor.output_stress=yes
+        --set bc.mantle_temperature=1273 --set 'mat.alpha=[3e-5]'
+        --set mat.rheology_type=elasto-visco-plastic --set mat.min_viscosity=1e18
+        --set 'mat.visc_coefficient=[6e-20]' --set 'mat.visc_activation_energy=[0]'
+        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
+
+    # The ridge's diffusion moves the top at about 1e-7 m/s, 37-72 times the side walls' 1e-9
+    # after the halving in compute_dt, so compute_dt takes the surface speed. A restart from a
+    # frame at a quality check runs that remesh's compute_dt before a surface step: the frame
+    # after the remesh fails if the checkpoint lacks the surface speed.
+    - name: test 2d restart from every frame, with remesh frames and a ridge that diffuses
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/restart-every-frame-ridge" --jobs 4 --restarts-only
+        --set sim.has_output_during_remeshing=yes --set sim.max_steps=4000
+        --set sim.output_step_interval=1000 --set mesh.meshing_option=90
+        --set mesh.poly_filename=2d-ridge.poly --set mesh.quality_check_step_interval=1000
+        --set mesh.min_quality=0.99 --set control.surface_diffusivity=1e-3
+
+    - name: test 2d frame layout, the virtual columns in DES and 2vtk.py and the array groups
+      run: >-
+        OMP_NUM_THREADS=1 python3 frame_layout.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/frame-layout"
+
+    - name: test 2d frames at the end of a run and after a restart between mesh checks
+      run: >-
+        OMP_NUM_THREADS=1 python3 run_end_frames.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/run-end-frames"
 
     - name: test 2d restart with high-pass damping
       working-directory: ./benchmarks-cores
@@ -85,9 +146,64 @@ jobs:
     - name: test that bad config files are rejected
       run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d
 
-    - name: make 3d hdf5 opt=-1
+    - name: test 2d external temperature input
+      run: python3 external_temperature/check_external_temperature.py --exe ../../dynearthsol2d
+
+  tests-3d:
+    name: 3D build and tests
+    needs: ci-image
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+    defaults:
+      run:
+        working-directory: ./tests/functional
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    # In a container the workspace belongs to the runner's user, not root.
+    - name: Fix git safe directory
+      run: git config --global --add safe.directory '*'
+
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
+
+    - name: make 3d
       working-directory: .
-      run: make cleanall && make -j ndims=3 opt=-1 openmp=1 hdf5=1
+      # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
+      run: make -j ndims=3 opt=2 openmp=1
+
+    # One run of 3d-evp-regular.cfg (remeshing temperature dome), restarted from each frame, also
+    # those before and after a remesh. The marker-file, converter and reader parts run in 2D only:
+    # they do not depend on the dimension.
+    - name: test 3d restart from every frame, with remesh frames
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol3d 3d-evp-regular.cfg
+        "$RUNNER_TEMP/restart-every-frame-3d" --jobs 4 --set sim.has_output_during_remeshing=yes
+        --restarts-only
+
+    - name: test seismic moment from plastic strain
+      working-directory: ./tests/earthquake-moment-test
+      run: make ndims=2 check && make ndims=3 check
+
+    - name: test Mohr-Coulomb material returns
+      working-directory: ./tests/residual-assembly-test
+      run: |
+        OMP_NUM_THREADS=1 make check ndims=2 backend=omp
+        OMP_NUM_THREADS=1 make check ndims=3 backend=omp
+
+    - name: test that bad 3d mesh settings are rejected
+      run: python3 bad_input/check_bad_input.py --only-3d --exe3d ../../dynearthsol3d
+
+    - name: test 3d external temperature input
+      run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d
+
+    - name: make 3d opt=-1
+      working-directory: .
+      run: make cleanall && make -j ndims=3 opt=-1 openmp=1
 
     - name: test memory leak 3d evp regular remesh temp-dome
       run: ../../dynearthsol3d 3d-evp-regular.cfg && rm -rf functional-test.*

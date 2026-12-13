@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <array>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -7,6 +10,7 @@
 #include "markerset.hpp"
 
 #include "ic-read-temp.hpp"
+#include "gwb.hpp"
 #include "ic.hpp"
 #include "utils.hpp"
 
@@ -328,7 +332,7 @@ void set_homogeneous_initial_stress(const Param &param, const Variables &var,
         imposed[i] = param.ic.initial_stress[i];
     const bool is_plane_strain = param.mat.is_plane_strain;
 
-    #pragma acc parallel loop gang vector copyin(imposed[0:NSTR]) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(imposed[0:NSTR]) async
     for (int e = 0; e < var.nelem; ++e) {
         TensorAccessor s = stress[e];
         TensorAccessor eps = strain[e];
@@ -341,6 +345,24 @@ void set_homogeneous_initial_stress(const Param &param, const Variables &var,
             stressyy[e] = old_mean_stress[e];
     }
     #pragma acc wait
+}
+
+
+// The PREM table of ref_pressure_option 1 and 2 ends at prem_max_depth. input.cxx checks
+// mesh.zlength against it, but an imported mesh can reach deeper than mesh.zlength, so
+// check the depth of the mesh itself.
+void check_prem_depth(const Param &param, const Variables &var)
+{
+    double zmin = 0;
+    for (int i = 0; i < var.nnode; ++i)
+        zmin = std::min(zmin, (*var.coord)[i][NDIMS-1]);
+    if (-zmin > prem_max_depth) {
+        std::ostringstream msg;
+        msg << std::setprecision(10) << "control.ref_pressure_option " << param.control.ref_pressure_option
+            << " takes the PREM table, which ends at " << prem_max_depth << " m depth, but the mesh reaches "
+            << -zmin << " m. Use a shallower mesh or control.ref_pressure_option 0.";
+        die(EXIT_CONFIG_VALUE, msg.str().c_str());
+    }
 }
 
 
@@ -359,11 +381,15 @@ void initial_stress_state(const Param &param, const Variables &var,
         return;
     }
 
+    if (param.control.ref_pressure_option == 1 ||
+        param.control.ref_pressure_option == 2)
+        check_prem_depth(param, var);
+
     // lithostatic condition for stress and strain
     double rho = var.mat->rho(0);
     double ks = var.mat->bulkm(0);
 
-    #pragma acc parallel loop gang vector
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e=0; e<var.nelem; ++e) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
         double zcenter = 0;
@@ -451,8 +477,8 @@ void initial_stress_state_1d_load(const Param &param, const Variables &var,
         }
         else
         {
-            stress[e][i] = -(p + loading_zz)*lame/(lame + 2 * mu); // sigzz
-            strain[e][i] = 0.0; // e_xx, e_yy = 0
+            stress[e][i] = -(p + loading_zz)*lame/(lame + 2 * mu); // sigma_xx under uniaxial strain (e_xx = 0)
+            strain[e][i] = 0.0;
         }
         }
 
@@ -467,72 +493,27 @@ void initial_stress_state_1d_load(const Param &param, const Variables &var,
     compensation_pressure = ref_pressure(param, -param.mesh.zlength);
 }
 
-// Function to check if a node is a boundary node
-inline bool is_boundary_node_for_pp(const int n, const Variables &var) {
-    int boundary_types[6] = {BOUNDX0, BOUNDX1, BOUNDY0, BOUNDY1, BOUNDZ0, BOUNDZ1};
-    for (int i = 0; i < 6; ++i) {
-        if (((*var.bcflag)[n] & boundary_types[i]) && (var.hbc_types[i] == 1)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void initial_hydrostatic_state(const Param &param, const Variables &var,
-                               double_vec &ppressure, double_vec &dppressure)
-{
-    // Check if gravity is enabled
-    if (param.control.gravity == 0) {
-        return;
-    }
-
-    // Hydrostatic condition for pressure calculation
-    double rho_fluid = var.mat->rho_fluid(0);
-    rho_fluid = 1000.0; // Assuming a standard fluid density (e.g., water)
-    double gravity = param.control.gravity; // Gravitational acceleration
-    double loading = param.ic.excess_pore_pressure;
-    double ks = var.mat->bulkm(0);
-    double mu = var.mat->shearm(0);
-    double lame = ks - (2.0 / 3.0) * mu;
-    double alpha_c = var.mat->alpha_biot(0);
-    double phi = var.mat->phi(0);
-    double beta_w = var.mat->beta_fluid(0);
-    double skempton = 1.0/(phi * beta_w * (lame + 2 * mu) / (alpha_c + phi - phi*alpha_c) + alpha_c);
-    // skempton = 1.0;
-    
-    // Loop over all nodes
-    for (int i = 0; i < var.nnode; ++i) {
-        // Get the z-coordinate (depth) of the current node
-        ConstArrayAccessor coord = (*var.coord)[i];
-        double z = coord[NDIMS - 1];
-
-        // Calculate hydrostatic pressure at the node: p = rho * g * z 
-        // positive for compression (sign is opposite to soild matrix) because measurement of groundwater is postive when stress is negative.
-        // if(z >= 0)
-        // {
-        //     ppressure[i] = 0.0;
-        
-        // }
-        // else
-        // {
-        //     ppressure[i] = -1.0 * rho_fluid * gravity * z + skempton * loading;
-        // }
-
-        ppressure[i] = -1.0 * rho_fluid * gravity * z;
-
-        // Add excess pore pressure for non-boundary nodes
-        if (!is_boundary_node_for_pp(i, var)) ppressure[i] += skempton * loading;
-        
-        // Initialize pressure change (dppressure) to zero
-        dppressure[i] = 0.0;
-    }
-}
-
 // The weak zone on any mesh: sets plstrain of the elements whose centroid lies in the zone and leaves
 // the others untouched.
 void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
                        const conn_t &connectivity, double_vec &plstrain)
 {
+    if (param.ic.weakzone_option == 936) {
+        // the GWB world's fault features, uniform or a Gaussian across each (gwb_fault_weight);
+        // a host loop, since GWB runs only on the CPU
+        for (int e=0; e<nelem; ++e) {
+            ConstArrayIndirectAccessor coord = coord_all.view_const(connectivity[e]);
+            double center[NDIMS] = {0};
+            for (int i=0; i<NODES_PER_ELEM; ++i)
+                for (int d=0; d<NDIMS; ++d)
+                    center[d] += coord[i][d] / NODES_PER_ELEM;
+            const double w = gwb_fault_weight(param, center);
+            if (w > 0)
+                plstrain[e] = param.ic.weakzone_plstrain * w;
+        }
+        return;
+    }
+
     Zone *weakzone;
     Value *weakvalue;
 
@@ -660,11 +641,10 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
         break;
     }
     default:
-        std::cerr << "Error: unknown weakzone_option: " << param.ic.weakzone_option << '\n';
-        die(EXIT_CONFIG_VALUE);
+        die_error(EXIT_CONFIG_VALUE, "unknown weakzone_option: ", param.ic.weakzone_option);
     }
 
-    #pragma acc parallel loop gang vector
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e=0; e<nelem; ++e) {
         ConstArrayIndirectAccessor coord = coord_all.view_const(connectivity[e]);
         // the coordinate of the center of this element
@@ -771,8 +751,8 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
     const double_vec& layer_bdy = param.ic.radiogenic_heat_boundry;
 
     int_vec in_asth(var.nnode, 0);
-    double dT_layer_init[nlayer], thickness[nlayer];
-    double rho[nlayer], cond[nlayer], hp[nlayer];
+    double_vec dT_layer_init(nlayer), thickness(nlayer);
+    double_vec rho(nlayer), cond(nlayer), hp(nlayer);
 
     for (int i=0;i<nlayer;i++) {
         int mat = param.ic.radiogenic_heat_mat_in_layer[i];
@@ -954,8 +934,8 @@ void initial_temperature(const Param &param, const Variables &var,
             const double_vec& mat_hp = param.mat.radiogenic_heat_prod;
             double qm;
 
-            double dT_layer_init[nlayer], thickness[nlayer];
-            double rho[nlayer], cond[nlayer], hp[nlayer], rhohp[nlayer];
+            double_vec dT_layer_init(nlayer), thickness(nlayer);
+            double_vec rho(nlayer), cond(nlayer), hp(nlayer), rhohp(nlayer);
             double total_thickness = layer_bdy[nlayer] - layer_bdy[0];
             double avg_cond = 0.;
             double dTh_sum = 0.;
@@ -996,9 +976,8 @@ void initial_temperature(const Param &param, const Variables &var,
                 bool is_layer = false;
                 for (int j=0;j<nlayer;j++) {
                     if (y >= layer_bdy[j] && y < layer_bdy[j+1]) {
-                        // from book "Geodymanics Second Edition" by Turcotte and Schubert
-                        // heat flux generated by radiogenic heat production
-                        // with H = H0 * exp(-z_in_layer/hr)
+                        // Temperature contribution (K) from H = H0 * exp(-depth_in_layer/hr).
+                        // See Turcotte and Schubert, Geodynamics (2nd ed.).
                         double dTr = rhohp[j] * hr*hr *(1-exp(-(y-layer_bdy[j])/hr)) / cond[j];
                         temperature[i] = t_top + dT_layer_init[j] + qm * (y-layer_bdy[j]) / cond[j] + dTr;
                         is_layer = true;
@@ -1047,17 +1026,44 @@ void initial_temperature(const Param &param, const Variables &var,
     case 3:
         radiogenic_heat_and_adiabat(param, var, temperature, radiogenic_source, ms, elemmarkers, markers_in_elem);
         break;
-    case 90:
-        read_external_temperature_from_comsol(param, var, *var.temperature);
+    case 4:
+    case 5:
+        for (int n = 0; n < var.nnode; ++n) {
+            const auto x = (*var.coord)[n];
+            const double dx = (x[0]-param.ic.temperature_anomaly_xcenter)/param.ic.temperature_anomaly_xwidth;
+            const double dz = (x[NDIMS-1]-param.ic.temperature_anomaly_zcenter)/param.ic.temperature_anomaly_zwidth;
+            double r2 = dx*dx+dz*dz;
+#ifdef THREED
+            const double dy = (x[1]-param.ic.temperature_anomaly_ycenter)/param.ic.temperature_anomaly_ywidth;
+            r2 += dy*dy;
+#endif
+            double t = param.ic.temperature_background;
+            if (param.ic.temperature_option == 5)  // steady conduction across the layer
+                t = param.bc.surface_temperature - (param.bc.mantle_temperature -
+                    param.bc.surface_temperature) * x[NDIMS-1] / param.mesh.zlength;
+            temperature[n] = t+param.ic.temperature_anomaly_amplitude*std::exp(-r2);
+        }
+        break;
+    case 91:
+        read_external_temperature(param, var, *var.temperature);
+        break;
+    case 936:
+        for (int i=0; i<var.nnode; ++i) {
+            double x[NDIMS];
+            for (int d=0; d<NDIMS; ++d) x[d] = (*var.coord)[i][d];
+            temperature[i] = gwb_temperature(param, x);
+        }
         break;
     default:
         std::cout << "Error: unknown ic.temperature option: " << param.ic.temperature_option << '\n';
         die(EXIT_CONFIG_VALUE);
     }
 
+    // Remeshing options 1 and 13 reset the rebuilt bottom nodes to this value, so take it
+    // from the bottom nodes only: a hotter interior must not heat the bottom.
     double max_temp = 0.0;
-    for (int i=0; i<var.nnode; ++i)
-        if (temperature[i] > max_temp) max_temp = temperature[i];
+    for (int n : *var.bnodes[iboundz0])
+        max_temp = std::max(max_temp, temperature[n]);
     bottom_temperature = max_temp;
 }
 

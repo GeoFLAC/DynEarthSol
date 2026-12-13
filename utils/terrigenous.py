@@ -45,7 +45,7 @@ def main(vars):
 
     zi = np.interp(xi, x_surface, z_surface)
 
-    year2sec =  60*60*24*365.25
+    year2sec =  60*60*24*365.2422
     
     print(f'S0 = {vars.S0:.2e} C0 = {vars.C0:.2e} C1 = {vars.C1:.2e} dt = {vars.dt/year2sec:.2f} yr\n')
     print(f'params: flux = {vars.S0:.2e} m^2/s ({vars.S0*year2sec:.2e} m^2/yr)')
@@ -96,7 +96,7 @@ def main(vars):
 
 from types import SimpleNamespace
 
-year2sec = 60*60*24*365.25
+year2sec = 60*60*24*365.2422
 if __name__ == '__main__':
     vars = SimpleNamespace()
     vars.S0 = 1e-7 # terrig_sediment_area

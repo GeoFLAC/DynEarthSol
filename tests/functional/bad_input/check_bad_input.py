@@ -12,7 +12,9 @@ A few cases must be accepted. They guard against the parser getting stricter
 than the old one did: a string value is taken whole, with its commas, spaces and
 quotes, and a decimal integer may carry leading zeros.
 
-Usage: check_bad_input.py [--exe PATH]
+Usage: check_bad_input.py [--exe PATH] [--exe3d PATH] [--only-3d]
+
+--only-3d runs the 3D cases alone, with no 2D executable.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ BASE_CFG = HERE.parent / "plane_strain_elastic" / "plane_strain_elastic.cfg"
 
 EXIT_CONFIG = 10
 EXIT_CONFIG_VALUE = 11
+EXIT_CONFIG_DATA = 12
 
 # Part of the message for a key or section name that is not letters, digits and _
 NAME_RULE = "letters, digits and _"
@@ -151,6 +154,10 @@ REJECTED = [
      replace("rho0 = [1]", "rho0 = [1,,]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("list element with a blank in it",
      replace("rho0 = [1]", "rho0 = [1 2]"), EXIT_CONFIG_VALUE, "must be a list"),
+    ("unknown derived-field name",
+     append("[sim]\nderived_fields = [invariants, heatflux]"), EXIT_CONFIG_VALUE, "The names are"),
+    ("derived-field name with an underscore",
+     append("[sim]\nderived_fields = [heat_flux]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("list of only a comma",
      replace("rho0 = [1]", "rho0 = [,]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("empty bool",
@@ -170,15 +177,134 @@ REJECTED = [
      replace("[bc]", "[bc"), EXIT_CONFIG, "invalid line"),
     ("key with no name",
      replace("[bc]\n", "[bc]\n= 1\n"), EXIT_CONFIG_VALUE, "unrecognised option"),
+    ("surface process option that does not exist (2 was never implemented)",
+     replace("surface_process_option = 0", "surface_process_option = 2"),
+     EXIT_CONFIG_VALUE, "surface_process_option = 2 is not one of"),
+    ("negative surface diffusivity",
+     replace("surface_process_option = 0", "surface_process_option = 1\nsurface_diffusivity = -1"),
+     EXIT_CONFIG_VALUE, "control.surface_diffusivity must be finite and nonnegative"),
+    ("non-finite surface diffusivity",
+     replace("surface_process_option = 0", "surface_process_option = 1\nsurface_diffusivity = nan"),
+     EXIT_CONFIG_VALUE, "control.surface_diffusivity must be finite and nonnegative"),
+    ("negative terrigenous diffusivity ratio",
+     replace("surface_process_option = 0", "surface_process_option = 1\nsurf_diff_ratio_terrig = -1"),
+     EXIT_CONFIG_VALUE, "control.surf_diff_ratio_terrig must be finite and nonnegative"),
+    ("non-finite marine diffusivity ratio",
+     replace("surface_process_option = 0", "surface_process_option = 1\nsurf_diff_ratio_marine = inf"),
+     EXIT_CONFIG_VALUE, "control.surf_diff_ratio_marine must be finite and nonnegative"),
+    ("overflow in scaled surface diffusivity",
+     replace("surface_process_option = 0", "surface_process_option = 1\nsurface_diffusivity = 1e308\n"
+             "surf_diff_ratio_terrig = 2"),
+     EXIT_CONFIG_VALUE, "the largest diffusion ratio must be finite"),
+    ("temperature option 90, retired for 91",
+     replace("[ic]\n", "[ic]\ntemperature_option = 90\n"), EXIT_CONFIG_VALUE,
+     "ic.temperature_option 90 is retired: use 91"),
+    ("viscosity limits in the wrong order",
+     replace("[mat]\n", "[mat]\nmin_viscosity = 1e25\n"), EXIT_CONFIG_VALUE,
+     "must not be above mat.max_viscosity"),
+    ("remeshing_option 2",
+     replace("remeshing_option = 0", "remeshing_option = 2"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
+    ("remeshing_option 11",
+     replace("remeshing_option = 0", "remeshing_option = 11"), EXIT_CONFIG_VALUE, "0, 1, 12 or 13"),
+    ("unreleased fault source section name",
+     append("[source]\nslip_option = 0"),
+     EXIT_CONFIG_VALUE, "unrecognised option 'source.slip_option'"),
+]
+
+
+def mesh_options(**values):
+    """An edit that sets [mesh] options the base cfg leaves at their defaults."""
+    return replace("[mesh]\n", "[mesh]\n" + "".join(f"{k} = {v}\n" for k, v in values.items()))
+
+
+# (mesh option, values it must refuse, part of the message); a NaN must fail every range test
+BAD_MESH_VALUES = [
+    ("smallest_size", ["-0.01", "nan", "inf"], "mesh.smallest_size must be finite and nonnegative"),
+    ("largest_size", ["0", "nan", "inf"], "mesh.largest_size must be finite and positive"),
+    ("min_quality", ["-0.1", "1.5", "nan"], "mesh.min_quality must be between 0 and 1"),
+    ("min_angle", ["60", "nan", "inf", "-inf"], "mesh.min_angle must be finite and at most 34"),
+    ("mmg_hausd_factor", ["0", "-0.01", "nan", "inf"], "mesh.mmg_hausd_factor must be finite and positive"),
+    ("mmg_init_coarsening_factor", ["1e-100", "nan", "inf"],
+     "mesh.mmg_init_coarsening_factor must be finite and >= 1"),
+    ("mmg_metric_refine_coeff", ["-1", "nan", "inf"],
+     "mesh.mmg_metric_refine_coeff must be finite and non-negative"),
+    ("mmg_remesh_defensive_tiny_ratio", ["0.5", "nan", "inf"],
+     "mesh.mmg_remesh_defensive_tiny_ratio must be finite and >= 1"),
+    ("mmg_remesh_defensive_quality_ratio", ["nan", "inf"], "mesh.mmg_remesh_defensive_quality_ratio must be finite"),
+    ("mmg_remesh_size_recovery_ratio", ["nan", "inf"], "mesh.mmg_remesh_size_recovery_ratio must be 0 (off) or a finite"),
+    ("remesh_deborah_min", ["nan"], "mesh.remesh_deborah_min must be positive"),
+    ("remesh_deborah_max", ["inf"], "less than a finite mesh.remesh_deborah_max"),
+    ("mmg_aniso_wall_ratio", ["0.5", "nan", "inf"], "mesh.mmg_aniso_wall_ratio must be 0 (off) or a finite"),
+]
+REJECTED += [(f"mesh.{key} = {v}", mesh_options(**{key: v}), EXIT_CONFIG_VALUE, text)
+             for key, values, text in BAD_MESH_VALUES for v in values]
+REJECTED.append(("mesh.smallest_size = 0 on a moving unstructured 2D mesh",
+                 lambda text: mesh_options(smallest_size="0")(
+                     replace("has_moving_mesh = no", "has_moving_mesh = yes")(text)),
+                 EXIT_CONFIG_VALUE, "mesh.smallest_size must be positive in 2D"))
+
+def chain(*edits):
+    """Apply edits in order."""
+    def edit(text: str) -> str:
+        for e in edits:
+            text = e(text)
+        return text
+    return edit
+
+
+def mat_lines(*lines: str):
+    return replace("[mat]\n", "[mat]\n" + "".join(line + "\n" for line in lines))
+
+
+# Love's A, C, L, N, F in Pa with positive elastic energy.
+TI_STIFFNESS = "ti_stiffness = [4.67e8, 5e8, 1.5e8, 2e8, 1.5e8]"
+TI_ELASTIC = chain(delete("bulk_modulus = [2.0e8]"), delete("shear_modulus = [2.0e8]"),
+                   mat_lines(TI_STIFFNESS))
+REJECTED += [
+    ("TI stiffness beside bulk_modulus and shear_modulus", mat_lines(TI_STIFFNESS),
+     EXIT_CONFIG_VALUE, "omit mat.bulk_modulus and mat.shear_modulus"),
+    ("TI stiffness without positive elastic energy",
+     chain(delete("bulk_modulus = [2.0e8]"), delete("shear_modulus = [2.0e8]"),
+           mat_lines("ti_stiffness = [4.67e8, 5e8, 1.5e8, 2e8, 4e8]")),
+     EXIT_CONFIG_VALUE, "positive elastic energy"),
+    ("TI ratios and a factor tensor for one transport law",
+     mat_lines("ti_permeability_ratios = [1, 3]", "permeability_factor_tensor = [1, 1, 3, 0, 0, 0]"),
+     EXIT_CONFIG_VALUE, "Specify only one of mat.ti_permeability_ratios and mat.permeability_factor_tensor"),
+    ("TI axis with no law that uses it",
+     mat_lines("ti_axis = [1, 0, 0]", "conductivity_factor_tensor = [1, 1, 3, 0, 0, 0]"),
+     EXIT_CONFIG_VALUE, "mat.ti_axis requires"),
+    ("TI stiffness with hydraulics and compressible grains",
+     chain(TI_ELASTIC,
+           replace("has_hydraulic_diffusion = no",
+                   "has_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = yes"),
+           replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]"),
+           mat_lines("biot_coeff = [0.9]")),
+     EXIT_CONFIG_VALUE, "requires incompressible grains"),
+    ("thermal pressurization with TI stiffness",
+     chain(TI_ELASTIC,
+           replace("has_thermal_diffusion = no",
+                   "has_thermal_diffusion = yes\nhas_thermal_pressurization = yes"),
+           replace("has_hydraulic_diffusion = no",
+                   "has_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = yes"),
+           replace("weakzone_option = 0", "weakzone_option = 0\nporosity_by_mattype = [0.2]")),
+     EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness"),
 ]
 
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("unchanged config", lambda t: t, None),
+    ("mesh.smallest_size = 0 on a fixed Triangle mesh", mesh_options(smallest_size="0"), None),
     ("comment after a value and after a list",
      replace("rho0 = [1]", "rho0 = [1]   # density"), None),
     ("leading zeros on a decimal integer",
      replace("max_steps = 2", "max_steps = 02"), None),
+    ("every derived-field name",
+     append("[sim]\nderived_fields = [initial-position, invariants, tensor-components, "
+            "principal-stress, heat-flux]"), None),
+    ("no derived field",
+     append("[sim]\nderived_fields = []"), None),
+    ("derived fields on",
+     append("[sim]\nhas_derived_fields = yes\nderived_fields = [invariants, heat-flux]"), None),
     ("list with a trailing comma and blanks",
      replace("rho0 = [1]", "rho0 = [ 1 , ]"), None),
     ("one section opened twice, its keys split between the blocks",
@@ -191,6 +317,58 @@ ACCEPTED = [
      replace("modelname = plane-strain-elastic", "modelname = 'abc"), "'abc"),
     ("string kept whole: commas, spaces and quotes",
      replace("modelname = plane-strain-elastic", 'modelname = "a,b  c"'), '"a,b  c"'),
+    ("mesh options at the ends of their ranges",
+     mesh_options(smallest_size="1e-6", min_quality="1", min_angle="34", mmg_init_coarsening_factor="1",
+                  mmg_remesh_defensive_tiny_ratio="1", mmg_aniso_wall_ratio="1"), None),
+    ("TI stiffness in place of bulk_modulus and shear_modulus", TI_ELASTIC, None),
+    ("TI transport ratios about a tilted axis",
+     mat_lines("ti_axis = [0.6, 0, 0.8]", "ti_permeability_ratios = [1, 3]",
+               "conductivity_factor_tensor = [1, 1, 3, 0, 0.5, 0]"), None),
+]
+
+
+# A .poly mesh 3000 km deep, below the 2891 km of the PREM table.
+DEEP_POLY = """\
+4 2 0 0
+0 0 0
+1 0 -3000e3
+2 1000e3 -3000e3
+3 1000e3 0
+4 1
+0 0 1 1
+1 1 2 16
+2 2 3 2
+3 3 0 32
+0
+1
+0 500e3 -1500e3 0 1
+"""
+
+# PREM is read only with gravity and more than one material (input resets
+# ref_pressure_option to 0 for one). The first case checks mesh.zlength at input, the
+# second a mesh imported from DEEP_POLY that is deeper than its mesh.zlength.
+def prem(zlength: str, mesh: str = ""):
+    edits = [replace("gravity = 0", "gravity = 10\nref_pressure_option = 1"),
+             replace("zlength = 1", f"zlength = {zlength}"),
+             replace("resolution = 0.25", "resolution = 1e6" + mesh),
+             replace("num_materials = 1", "num_materials = 2"),
+             replace("rho0 = [1]", "rho0 = [1, 1]"),
+             replace("alpha = [0]", "alpha = [0, 0]"),
+             replace("bulk_modulus = [2.0e8]", "bulk_modulus = [2.0e8, 2.0e8]"),
+             replace("shear_modulus = [2.0e8]", "shear_modulus = [2.0e8, 2.0e8]")]
+    def edit(text: str) -> str:
+        for e in edits:
+            text = e(text)
+        return text
+    return edit
+
+
+PREM_REJECTED = [
+    ("mesh.zlength deeper than the PREM table",
+     prem("3000e3"), "but mesh.zlength = 3000000 m"),
+    ("imported mesh deeper than the PREM table and than mesh.zlength",
+     prem("2800e3", "\nmeshing_option = 91\npoly_filename = deep.poly"),
+     "but the mesh reaches 3000000 m"),
 ]
 
 
@@ -203,11 +381,27 @@ def run(exe: Path, cfg_text: str, workdir: Path, filename: str = "case.cfg"):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
+def report(failures: list[str], count: int) -> int:
+    """Print the failed cases, or that all COUNT cases passed; return the exit code."""
+    if failures:
+        print(f"\n{len(failures)} case(s) failed:", file=sys.stderr)
+        for line in failures:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    print(f"\nall {count} cases behave as required")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", type=Path, default=REPO_ROOT / "dynearthsol2d")
-    exe = parser.parse_args().exe.resolve()
-    if not exe.is_file():
+    parser.add_argument("--exe3d", type=Path, help="Optional 3D solver for TetGen input checks")
+    parser.add_argument("--only-3d", action="store_true", help="Run the 3D cases alone")
+    args = parser.parse_args()
+    if args.only_3d and not args.exe3d:
+        parser.error("--only-3d needs --exe3d")
+    exe = args.exe.resolve()
+    if not args.only_3d and not exe.is_file():
         raise FileNotFoundError(f"executable not found: {exe}")
     base = BASE_CFG.read_text()
 
@@ -218,12 +412,70 @@ def main() -> int:
         if not ok:
             failures.append(f"{name}: {detail}")
 
+    tested_3d = 0
+    if args.exe3d:
+        exe3d = args.exe3d.resolve()
+        base3d = (HERE.parent / "3d-evp-regular.cfg").read_text()
+        for key, values in (("max_ratio", ("nan", "inf", "-inf", "0.5")),
+                            ("min_tet_angle", ("nan", "inf", "-inf", "-1", "45", "46", "90"))):
+            for value in values:
+                with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
+                    result = run(exe3d, mesh_options(**{key: value})(base3d), Path(tmp))
+                    check(f"rejects: mesh.{key} = {value} (3D)",
+                          result.returncode == EXIT_CONFIG_VALUE and
+                          f"mesh.{key} must be finite" in result.stdout,
+                          f"want a {key} error (exit {EXIT_CONFIG_VALUE}), got "
+                          f"exit {result.returncode}: {result.stdout.strip().splitlines()[-4:]}")
+                    tested_3d += 1
+
+    if args.only_3d:
+        return report(failures, tested_3d)
+
     for name, edit, code, text in REJECTED:
         with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
             result = run(exe, edit(base), Path(tmp))
             tail = result.stdout.strip().splitlines()[-4:]
             check(f"rejects: {name}", result.returncode == code and text in result.stdout,
                   f"want exit {code} and {text!r}, got exit {result.returncode}: {tail}")
+
+    # Keep a valid first row so silently skipping a malformed row cannot pass as an empty table.
+    patch = "0.5 0 -0.5 0 45 90 0.01 0.4 0.4"
+    malformed = (patch + " junk", "+", patch + " 1", patch.replace("0.01", "nan"))
+    bad_subfaults = [(row, "must list 9 finite numbers") for row in malformed]
+    bad_subfaults.append(("0.5 0 -0.5 0 45 90 1e200 0.4 1e200",
+                          "must give a finite, positive area and slip potency"))
+    for row, diagnostic in bad_subfaults:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            folder = Path(tmp)
+            (folder / "subfaults.txt").write_text(patch + " # valid comment\n" + row + "\n")
+            cfg = append("[slip_source]\nslip_option = 3\nsubfault_filename = subfaults.txt")(base)
+            result = run(exe, cfg, folder)
+            message = f"subfaults.txt:2 {diagnostic}"
+            check(f"rejects: subfault row {row!r}", result.returncode == EXIT_CONFIG_DATA
+                  and message in result.stdout, result.stdout.strip().splitlines()[-4:])
+
+    source = {"slip_option": "1", "patch_center": "[0.5, -0.5]", "patch_dip": "45",
+              "patch_rake": "90", "patch_width": "0.4", "patch_slip": "0.01"}
+    nonfinite_source = (("slip_duration_in_yr", "nan"), ("slip_duration_in_yr", "inf"),
+                        ("slip_start_time_in_yr", "1e308"), ("patch_width", "inf"),
+                        ("band_halfwidth", "inf"), ("patch_strike", "nan"))
+    bad_source = [({key: value}, f"slip_source.{key}") for key, value in nonfinite_source]
+    bad_source.append(({"patch_width": "1e200", "patch_slip": "1e200"}, "area and slip potency"))
+    for invalid, diagnostic in bad_source:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            settings = "\n".join(f"{name} = {setting}" for name, setting in {**source, **invalid}.items())
+            result = run(exe, append("[slip_source]\n" + settings)(base), Path(tmp))
+            label = ", ".join(f"slip_source.{key} = {value}" for key, value in invalid.items())
+            check(f"rejects: {label}", result.returncode == EXIT_CONFIG_VALUE
+                  and diagnostic in result.stdout, result.stdout.strip().splitlines()[-4:])
+
+    for name, edit, text in PREM_REJECTED:
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
+            (Path(tmp) / "deep.poly").write_text(DEEP_POLY)
+            result = run(exe, edit(base), Path(tmp))
+            tail = result.stdout.strip().splitlines()[-4:]
+            check(f"rejects: {name}", result.returncode == EXIT_CONFIG_VALUE and text in result.stdout,
+                  f"want exit {EXIT_CONFIG_VALUE} and {text!r}, got exit {result.returncode}: {tail}")
 
     with tempfile.TemporaryDirectory(prefix="des-bad-input-") as tmp:
         missing = subprocess.run([str(exe), str(Path(tmp) / "nosuch.cfg")], cwd=tmp,
@@ -246,13 +498,9 @@ def main() -> int:
                 detail = f"no output file starts with {prefix!r}"
             check(f"accepts: {name}", ok, detail)
 
-    if failures:
-        print(f"\n{len(failures)} case(s) failed:", file=sys.stderr)
-        for line in failures:
-            print(f"  {line}", file=sys.stderr)
-        return 1
-    print(f"\nall {len(REJECTED) + 2 + len(ACCEPTED)} cases behave as required")
-    return 0
+    count = (len(REJECTED) + len(bad_subfaults) + len(bad_source)
+             + len(PREM_REJECTED) + len(ACCEPTED) + 2 + tested_3d)
+    return report(failures, count)
 
 
 if __name__ == "__main__":

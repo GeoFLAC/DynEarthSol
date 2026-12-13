@@ -1,42 +1,17 @@
 #!/usr/bin/env python3
-"""Check PT initialization and exact binary/HDF5 restart with a short PT config.
+"""Check PT initialization and exact restart with a short PT config.
 
 Usage: pt_initial_checkpoint.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--restart-frame N] [--steps N]
-The output directory retains configs, logs and results for independent review.
+The output directory keeps the configs, logs and results.
 Use --require-remesh with a config that triggers mesh quality control to check
 continuation across an actual mesh change, not just checkpoint serialization.
 """
 import argparse
-import configparser
 import json
 from pathlib import Path
 import struct
-import subprocess
 
-
-def fields(path):
-    hdf_path = Path(str(path) + '.vtkhdf')
-    if not path.is_file() and hdf_path.is_file():
-        import h5py
-        import numpy as np
-        result = {}
-        with h5py.File(hdf_path, 'r') as stream:
-            def read_dataset(name, obj):
-                if isinstance(obj, h5py.Dataset):
-                    value = obj[...]
-                    if np.issubdtype(value.dtype, np.number):
-                        assert np.isfinite(value).all(), (hdf_path, name)
-                    result[name] = value.tobytes()
-                    result['@' + name + '.layout'] = str((value.shape, value.dtype.str)).encode()
-            stream.visititems(read_dataset)
-        return result
-    data = path.read_bytes()
-    entries = []
-    for line in data[:4096].split(b'\0', 1)[0].splitlines()[1:]:
-        name, pos = line.split(b'\t')
-        entries.append((name.decode(), int(pos)))
-    return {name: data[pos:entries[i + 1][1] if i + 1 < len(entries) else len(data)]
-            for i, (name, pos) in enumerate(entries)}
+from des_test_utils import fields, physical_differences, read_config, run_des
 
 
 def main():
@@ -61,16 +36,13 @@ def main():
     if not executable.is_file() or not source.is_file():
         raise FileNotFoundError('Executable and source config must exist')
     output.mkdir(parents=True, exist_ok=False)
-    cfg = configparser.ConfigParser(strict=False)
-    cfg.optionxform = str
-    cfg.read(source)
+    cfg = read_config(source, strict=False)
     assert cfg.getboolean('control', 'has_PT')
     if cfg.getint('mesh', 'meshing_option', fallback=1) in (90, 91):
         poly = Path(cfg['mesh']['poly_filename'])
         if not poly.is_absolute():
             cfg['mesh']['poly_filename'] = str((source.resolve().parent / poly).resolve())
     cfg['sim'].update(modelname='fresh', max_steps=str(args.steps), output_step_interval='1',
-                      checkpoint_frame_interval='1', has_initial_checkpoint='yes',
                       has_output_during_remeshing='no',
                       is_restarting='no')
     for phase in ('fresh', 'restart'):
@@ -78,15 +50,10 @@ def main():
             cfg['sim'].update(modelname='resumed', is_restarting='yes',
                               restarting_from_modelname=str(output / 'fresh'),
                               restarting_from_frame=str(args.restart_frame))
-        with (output / (phase + '.cfg')).open('w') as stream:
-            cfg.write(stream)
-        with (output / (phase + '.log')).open('w') as stream:
-            subprocess.run([str(executable), phase + '.cfg'], cwd=output,
-                           stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
+        run_des(executable, output, phase, cfg, args.timeout, threads=None)
         if phase == 'fresh':
-            initial = fields(output / 'fresh.chkpt.000000')
-            assert struct.unpack('i', initial['initial equilibrium done'])[0] == 1
             saved = fields(output / 'fresh.save.000000')
+            assert struct.unpack('i', saved['initial equilibrium done'])[0] == 1
             velocity = struct.unpack('d' * (len(saved['velocity']) // 8), saved['velocity'])
             if all(value == 0 for value in velocity):
                 rates = struct.unpack('d' * (len(saved['strain-rate']) // 8), saved['strain-rate'])
@@ -97,14 +64,10 @@ def main():
     b = fields(output / f'resumed.save.{args.restart_frame:06d}')
     differences = {'restored_velocity': [] if a['velocity'] == b['velocity'] else ['velocity']}
     for frame in range(args.restart_frame + 1, args.steps + 1):
-        for suffix in ('save', 'chkpt'):
-            a = fields(output / f'fresh.{suffix}.{frame:06d}')
-            b = fields(output / f'resumed.{suffix}.{frame:06d}')
-            assert a.keys() == b.keys()
-            # Runtime/provenance records differ between fresh and restarted
-            # processes. All physical state still requires byte equality.
-            differences[f'{suffix}.{frame}'] = [key for key in a
-                if key.split('/')[-1] not in ('walltime_sec', 'provenance') and a[key] != b[key]]
+        a = fields(output / f'fresh.save.{frame:06d}')
+        b = fields(output / f'resumed.save.{frame:06d}')
+        assert a.keys() == b.keys()
+        differences[f'save.{frame}'] = physical_differences(a, b)
     (output / 'comparison.json').write_text(json.dumps(differences, indent=2) + '\n')
     assert not any(differences.values()), differences
     if args.require_stationary:

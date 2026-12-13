@@ -1,0 +1,95 @@
+name: MPI tests
+
+permissions:
+  contents: read
+  packages: read
+
+# Serial-versus-MPI suite: MMG remeshing, restart, hybrid MPI+OpenMP, empty
+# partitions and root-failure termination. Every saved field of the MPI runs, and
+# every checkpoint dataset of the fixed and remeshing runs, must match the serial
+# build exactly, and a restart reads a checkpoint that MPI wrote. It also catches
+# a field missing from mpi_local_fields.hpp. C++20 compilation of the MPI build
+# stays in cxx20-compat.yml.
+
+on:
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - '**.cxx'
+      - '**.hpp'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - 'Makefile'
+      - 'tests/functional/mpi/**'
+      - '.github/workflows/mpi-tests.yml'
+      - '.github/workflows/ci-image.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
+  serial-vs-mpi:
+    needs: ci-image
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+      # Docker's 64 MB /dev/shm is too small for OpenMPI.
+      options: --shm-size=2g
+    env:
+      # A container job runs as root.
+      OMPI_ALLOW_RUN_AS_ROOT: 1
+      OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+
+      - name: check that every per-mesh field reaches the compute ranks or is listed
+        run: python3 tests/functional/mpi/check_mpi_fields.py
+
+      - name: build serial and MPI executables with HDF5 and MMG
+        run: |
+          for nd in 2 3; do
+            make -j4 ndims=$nd openmp=1
+            make -j4 ndims=$nd usempi=1 openmp=1
+          done
+
+      - name: compare MPI with the serial solver
+        run: |
+          /usr/bin/python3 tests/functional/mpi/run_mpi.py \
+            --serial ./dynearthsol2d --mpi ./dynearthsol2d.mpi \
+            --serial3d ./dynearthsol3d --mpi3d ./dynearthsol3d.mpi \
+            --ranks 1 3 \
+            --launcher 'mpiexec --oversubscribe --bind-to none' \
+            --workdir "$RUNNER_TEMP/des-mpi"
+
+      - name: retain logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpi-tests
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/des-mpi/**/results.json
+            ${{ runner.temp }}/des-mpi/**/*.log

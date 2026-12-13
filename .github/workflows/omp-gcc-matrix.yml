@@ -2,10 +2,13 @@ name: OMP g++ matrix
 
 permissions:
   contents: read
+  packages: read
 
 # Two gates for OpenMP pragma correctness:
 #   1. compile-matrix: g++ 8-15 hard-error on default(none) data-sharing
 #      violations, whose rules changed across versions (gcc 8 vs 9+).
+#      g++ 15 also parses the code inside `#ifdef ACC`
+#      (scripts/acc-syntax-check.sh).
 #   2. thread-count-check: 1-thread vs 4-thread runs compared with
 #      compare.py, which tolerates reduction round-off (<1e-8) but fails
 #      on race-sized divergence or NaN.
@@ -19,6 +22,11 @@ on:
       - '**.cpp'
       - 'Makefile'
       - '.github/workflows/omp-gcc-matrix.yml'
+      - '.github/workflows/scripts/install-debian-deps.sh'
+      - '.github/workflows/scripts/acc-syntax-check.sh'
+      - '.github/workflows/ci-image.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -26,15 +34,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
   compile-matrix:
     strategy:
       fail-fast: false
       matrix:
         gcc: [8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-latest
-    container: gcc:${{ matrix.gcc }}
+    # Docker Hub's official gcc images, from their mirror on Amazon ECR Public:
+    # Docker Hub refuses a pull now and then.
+    container: public.ecr.aws/docker/library/gcc:${{ matrix.gcc }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       # As in nvc-build; `|| true` tolerates act runs from a git worktree.
       - name: Fix git safe directory
@@ -43,32 +63,40 @@ jobs:
       - name: g++ version
         run: g++ --version
 
+      - name: install build dependencies
+        run: bash .github/workflows/scripts/install-debian-deps.sh
+
       - name: make 2d openmp
-        run: make -j4 ndims=2 opt=2 openmp=1 hdf5=0
+        run: make -j4 ndims=2 opt=2 openmp=1
 
       - name: make 3d openmp
-        run: make -j4 ndims=3 opt=2 openmp=1 hdf5=0
+        run: make -j4 ndims=3 opt=2 openmp=1
+
+      # One version is enough: the check is for what nvc++ does not report.
+      - name: parse the OpenACC code
+        if: matrix.gcc == 15
+        run: bash .github/workflows/scripts/acc-syntax-check.sh opt=2 openmp=1
 
   thread-count-check:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          submodules: recursive
 
-      - name: Install Python dependencies
-        run: python -m pip install --upgrade pip numpy h5py
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
 
-      - name: get hdf5
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libhdf5-serial-dev make pkg-config
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
 
-      - name: make 2d openmp hdf5
-        run: make -j4 ndims=2 opt=2 openmp=1 hdf5=1
+      - name: make 2d openmp
+        run: make -j4 ndims=2 opt=2 openmp=1
 
       - name: reference run, 1 thread
         working-directory: ./tests/functional
