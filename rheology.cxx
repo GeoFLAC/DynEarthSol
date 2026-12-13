@@ -2286,7 +2286,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         TensorAccessor es = strain[e];
         TensorAccessor edot = strain_rate[e];
         const double old_s = use_stressyy ? trace(s) + syy : trace(s);
-        if (has_hydraulic_diffusion && var.old_temperature) {
+        if (has_hydraulic_diffusion && param.control.has_thermal_pressurization && var.old_temperature) {
             // alpha_solid is volumetric, consistent with the density law.
             const double thermal = var.mat->bulkm(e) * var.mat->alpha_solid(e) *
                                    hydraulic_temperature_change(var, e);

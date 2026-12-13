@@ -408,10 +408,23 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
-         "and 13. Applies to the conservative radiogenic remap, using the "
+         "and 13. Applies to the enabled conservative radiogenic and material remaps, using the "
          "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
          "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
          "existing transfer and replenishment rules.\n")
+
+        ("mesh.conservative_material_remap", opt::value<bool>(&p.mesh.conservative_material_remap)->default_value(false),
+         "Experimental overlap transfer of cell material volume fractions for constitutive properties. "
+         "Each donor cell that holds more than one material is cut by planes into one region per "
+         "material (nested dissection, at most 9 materials per cell), with normals fitted to the "
+         "fractions of the cells that share a vertex (LVIRA), so that a contact stays about one cell "
+         "wide. Added volume uses the prescribed flat inlet material where available and the replenished "
+         "marker fractions elsewhere. Hydraulic runs transfer pore and solid material volumes together. "
+         "A phase change moves each converted marker's share of its material's volume in its cell; "
+         "volume of a material with no markers in a cell does not convert. Surface deposition adds "
+         "mat.mattype_sediment to the solid of the cell it enlarges, and erosion removes a cell's "
+         "volume at its composition. Under MPI with surface_process_option 1, root then processes "
+         "the surface at every step.\n")
 
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
@@ -1469,13 +1482,15 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mat.porosity_model", opt::value<int>(&p.mat.porosity_model)->default_value(0),
          "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
-         "With a retention law this requires control.hydraulic_content_model=1.")
+         "With a retention law this requires control.hydraulic_content_model=1. "
+         "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
+         "pressure without conserving fluid content.")
         ("mat.permeability_model", opt::value<int>(&p.mat.permeability_model)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
          "Models 1 and 2 require mat.porosity_model=1.")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),
          "Positive dimensionless exponent n in k=k0*(phi/phi0)^n for permeability_model=2. "
-         "Material exponents are averaged by marker count.")
+         "Material exponents use material volume fractions when available and marker counts otherwise.")
         ("mat.pore_healing_time", opt::list()->default_value("[0]"),
          "Reference recovery time of plastic pore dilation (s); 0 disables recovery. Requires porosity_model=1.")
         ("mat.pore_healing_temperature", opt::list()->default_value("[293]"),
@@ -3233,6 +3248,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "Evolving permeability requires mat.porosity_model=1.");
         if (p.control.hydraulic_content_model < 0 || p.control.hydraulic_content_model > 1)
             die(EXIT_CONFIG_VALUE,"control.hydraulic_content_model must be 0 or 1.");
+        if (p.mat.porosity_model && p.control.hydraulic_content_model == 0 &&
+            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh)
+            std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
+                         "interpolates pressure and porosity without conserving fluid content.\n";
         if (p.control.hydraulic_content_model == 1) {
             if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
                   p.control.is_quasi_static && p.mat.porosity_model == 1 &&

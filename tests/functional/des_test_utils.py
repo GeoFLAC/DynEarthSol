@@ -319,3 +319,47 @@ def region_budget(record, planes, inlet_density=None):
         total_mass += rho*volume
         momentum += rho*integral
     return total_volume, total_mass, momentum
+
+
+def intersection_simplices(a, b):
+    """Simplices filling the intersection of two simplices.
+
+    The intersection's vertices are the vertices of each simplex inside the other
+    and the crossings of each simplex's edges with the other's facets. A flat or
+    empty intersection has no volume and returns no simplices.
+    """
+    import numpy as np
+    from scipy.spatial import ConvexHull, QhullError
+
+    dim = a.shape[1]
+    lo, hi = np.maximum(a.min(axis=0), b.min(axis=0)), np.minimum(a.max(axis=0), b.max(axis=0))
+    if np.any(hi - lo <= 0.):
+        return []
+    planes = {0: ConvexHull(a).equations, 1: ConvexHull(b).equations}
+    tolerance = 1e-12*max(np.ptp(a, axis=0).max(), np.ptp(b, axis=0).max())
+
+    def inside(points, which):
+        eq = planes[which]
+        return np.all(points @ eq[:, :dim].T + eq[:, dim] <= tolerance, axis=-1)
+
+    found = [a[inside(a, 1)], b[inside(b, 0)]]
+    for own, other, simplex in ((0, 1, a), (1, 0, b)):
+        eq = planes[other]
+        for i, j in itertools.combinations(range(dim + 1), 2):
+            p, q = simplex[i], simplex[j]
+            dp, dq = eq[:, :dim] @ p + eq[:, dim], eq[:, :dim] @ q + eq[:, dim]
+            cross = dp*dq < 0.
+            if not cross.any():
+                continue
+            t = dp[cross]/(dp[cross] - dq[cross])
+            points = p + t[:, None]*(q - p)
+            found.append(points[inside(points, other)])
+    vertices = np.unique(np.vstack(found), axis=0)
+    if len(vertices) <= dim:
+        return []
+    try:
+        hull = ConvexHull(vertices)
+    except QhullError:
+        return []
+    middle = vertices[hull.vertices].mean(axis=0)
+    return [np.vstack((vertices[facet], middle)) for facet in hull.simplices]

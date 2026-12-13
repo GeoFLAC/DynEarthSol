@@ -36,6 +36,20 @@ struct CellOverlap {
     SimplexOverlap intersection;
 };
 
+// The half-space where offset + normal·(x - origin) is not negative.
+struct HalfSpace {
+    double origin[NDIMS];
+    double normal[NDIMS];
+    double offset;
+};
+constexpr int MAX_OVERLAP_HALF_SPACES = 8;
+
+// Volume of the old simplex within the new simplex and the half-spaces,
+// and, optionally, the integrals of the old shape functions over that region.
+double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
+                              ConstArrayIndirectAccessor new_coordinate,
+                              const HalfSpace *half_spaces, int count, double *donor_moment = nullptr);
+
 // Visit each target cell with its intersections and their total volume.
 // The intersection list is reused between calls.
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
@@ -43,7 +57,15 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                          bool integrate_shape_products, bool integrate_first_moments,
                          const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit);
 
-// Volume-weighted P0 projection with a prescribed value on uncovered volume.
+// The donor that covers a new cell of the given volume but for rounding at shared faces, as an
+// old cell covers the same cell after a remesh, or -1.
+// Match the same simplex regardless of local vertex numbering.
+bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
+                            int *current_to_old = nullptr);
+int covering_donor(const std::vector<CellOverlap> &overlaps, double volume);
+
+// Volume-weighted P0 projection with a prescribed value on uncovered volume. A cell that one
+// donor covers takes that donor's value.
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value);
 

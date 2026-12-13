@@ -41,6 +41,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   and volumetric radiogenic power over old and new cell intersections.
   Newly added volume starts with zero plastic strain and uses its prescribed
   or interpolated heating.
+- Experimental `mesh.conservative_material_remap` keeps the solid volume of each
+  material and the pore volume through remeshing, and checkpoints save the
+  `material volume fractions`. Each cell that holds more than one material is
+  cut by planes into one region per material, with normals fitted to the
+  neighbor fractions (LVIRA), so that a contact stays about one cell wide
+  through repeated remeshing. `mesh.remesh_bottom_material` sets the material
+  added beneath a restored bottom. A phase change moves each converted marker's
+  share of its material's volume in its cell, and surface deposition adds
+  `mattype_sediment` to the cell it enlarges.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -124,6 +133,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `mat.porosity_model=1` evolves Biot porosity. `mat.permeability_model` selects
   Kozeny–Carman or power-law permeability, with the power set by
   `mat.permeability_exponent`. The current porosity and permeability are output.
+  In linear-storage runs, grain thermal expansion enters the porosity update
+  whenever temperature evolves. Remeshing with evolving porosity and linear
+  storage interpolates pressure and porosity without conserving fluid content.
 - `mat.pore_healing_time` enables recovery of accepted plastic pore dilation.
   The other `mat.pore_healing_*` parameters set its temperature dependence.
 - `control.hydraulic_content_model=1` evolves finite-density water mass and

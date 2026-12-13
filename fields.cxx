@@ -54,7 +54,9 @@ void allocate_variables(const Param &param, Variables& var)
     if (std::any_of(param.mat.matrix_exchange.begin(), param.mat.matrix_exchange.end(),
                     [](double h) { return h > 0; }))
         var.matrix_pressure = new double_vec(e, 0);
-    if (param.control.has_thermal_pressurization)
+    if (param.control.has_thermal_pressurization ||
+        (param.mat.porosity_model && param.control.hydraulic_content_model == 0 &&
+         has_temperature_transport(param)))
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
         var.shear_heating_rate = new double_vec(e, 0);
