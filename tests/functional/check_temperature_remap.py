@@ -16,20 +16,21 @@ from Dynearthsol import Dynearthsol, scan_frames
 from des_test_utils import edit_checkpoint, read_config, region_budget, run_des, simplex_volumes
 
 
-def heat_below_floor(x, cells, density, temperature, floor):
+def heat_below_floor(x, cells, density, temperature, floor, tilt=0.):
     """Integrate the reference P1 temperature in the added flat slab."""
     dim = x.shape[1]
     integrated = 0.
     for cell, rho in zip(cells, density):
         vertices = x[cell]
-        below = vertices[:, -1] < floor
+        depth = floor + tilt*vertices[:,0] - vertices[:, -1]
+        below = depth > 0.
         if not below.any():
             continue
         points = np.column_stack((vertices, temperature[cell] - 273.))
         clipped = list(points[below])
         for i, j in combinations(range(dim + 1), 2):
             if below[i] != below[j]:
-                fraction = (floor - vertices[i, -1])/(vertices[j, -1] - vertices[i, -1])
+                fraction = depth[i]/(depth[i]-depth[j])
                 clipped.append(points[i] + fraction*(points[j] - points[i]))
         clipped = np.array(clipped)
         hull = ConvexHull(clipped[:, :dim])
@@ -117,6 +118,11 @@ def check_case(reference, candidate, folder, dim, case):
     expanding = case.startswith('expanding-')
     saturated = case.startswith('saturated-')
     case = case.removeprefix('expanding-').removeprefix('saturated-')
+    legacy = case == 'legacy-insulated-expansion'
+    insulated = case == 'insulated-expansion' or legacy
+    adiabatic = case in ('adiabatic-bottom','tilted-adiabatic-bottom')
+    tilt = 2e-4 if case == 'tilted-adiabatic-bottom' else 0.
+    expanding = expanding or adiabatic
     cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
     cfg['mesh'].update(zlength='1', resolution='.33', smallest_size='.25', largest_size='1', min_quality='.99')
@@ -129,7 +135,7 @@ def check_case(reference, candidate, folder, dim, case):
                            min_quality='.1', remeshing_option='13', mmg_remesh_defensive_quality_ratio='1.1',
                            mmg_remesh_size_recovery_ratio='0')
         cfg['control']['has_moving_mesh'] = 'false'
-    cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
+    cfg['control'].update(gravity='10' if adiabatic else '0', fixed_dt='.001', has_PT='false',
                           has_hydraulic_diffusion='false', has_thermal_diffusion='true')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
     cfg['mat'].update(alpha=json.dumps(list(ALPHA[:1])) if expanding else '[0]', heat_capacity='[1000]')
@@ -141,15 +147,20 @@ def check_case(reference, candidate, folder, dim, case):
         cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2', pore_pressure_value='0')
         cfg['bc'].update(tbc_z0='1', tbc_val_z0='273')
         cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='[1000]', fluid_heat_capacity='[4180]')
-    shift = {'expansion': 1e-4, 'contraction': -1e-4, 'bottom-material': 1e-4}.get(case, 0.)
+    shift = {'expansion': 1e-4, 'contraction': -1e-4, 'bottom-material': 1e-4,
+             'legacy-insulated-expansion': 1e-4, 'insulated-expansion': 1e-4,
+             'adiabatic-bottom': 1e-4, 'tilted-adiabatic-bottom': 1e-4}.get(case, 0.)
     side_shift = 1e-4 if case == 'side-heat' else 0.
     inlet_temperature = 353.
-    bottom_material = case == 'bottom-material'
+    bottom_material = case == 'bottom-material' or adiabatic
+    basal_temperature, reference_depth = 353., .6
     if shift:
         cfg['mesh'].update(remeshing_option='1', resolution='1', min_quality='.01',
                            max_boundary_distortion='1e-9')
         velocity = repr(shift/cfg.getfloat('control', 'fixed_dt'))
         cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_z0=velocity, vbc_val_z1=velocity)
+        if not (insulated or adiabatic):
+            cfg['bc'].update(tbc_z0='1', tbc_val_z0='323', mantle_temperature='323')
         for side in ('x0', 'x1', 'y0', 'y1'):
             cfg['bc'][f'vbc_{side}'] = '1'
     if case == 'layers':
@@ -168,12 +179,12 @@ def check_case(reference, candidate, folder, dim, case):
         for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
             cfg['bc'][f'vbc_{side}'] = '1'
         cfg['bc'].update(vbc_val_x0='1', vbc_val_x1='1')
-    surface = 303. if case == 'uniform' else 273.
+    surface = 303. if case == 'uniform' or insulated else 273.
     cfg['bc']['surface_temperature'] = repr(surface)
     run_des(reference, folder, 'seed', cfg)
     seed = Dynearthsol(str(folder/'seed'))
     x = seed.read_field(0, 'coordinate')
-    temperature = surface - 50.*x[:, -1] if case != 'uniform' else np.full(len(x), surface)
+    temperature = np.full(len(x), surface) if case == 'uniform' or insulated else surface - 50.*x[:, -1]
     if case == 'layers':
         # A non-affine profile in both materials makes the remap correction measurable.
         temperature = 273. + 50.*x[:, -1]**2*(1. + x[:, 0])
@@ -183,6 +194,10 @@ def check_case(reference, candidate, folder, dim, case):
         distance_squared = np.sum((x-center)**2, axis=1)
         temperature = 273. + 100.*np.maximum(1.-distance_squared/.29**2, 0.)**2
     seed_fields = {'temperature': temperature, 'radiogenic source': 0.}
+    if tilt:
+        y = x.copy()
+        y[:, -1] += tilt*y[:,0]
+        seed_fields.update(coordinate=y, coord0=y)
     if case == 'local-repair':
         x = x.copy()
         cells = seed.read_field(0, 'connectivity')
@@ -211,12 +226,19 @@ def check_case(reference, candidate, folder, dim, case):
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
 
     states = {}
+    if legacy:
+        cfg['mesh'].update(conservative_temperature_remap='true', remesh_bottom_material='0')
     for label, exe in (('reference', reference), ('candidate', candidate)):
         cfg['sim']['modelname'] = label
         if label == 'candidate':
             cfg['mesh']['conservative_temperature_remap'] = 'true'
             if bottom_material:
                 cfg['mesh']['remesh_bottom_material'] = '1'
+            if insulated and not legacy:
+                cfg['mesh'].update(remesh_bottom_material='0', remesh_bottom_temperature=repr(surface))
+            if adiabatic:
+                cfg['mesh'].update(remesh_bottom_temperature=repr(basal_temperature),
+                                   remesh_bottom_temperature_reference_depth=repr(reference_depth))
         log = run_des(exe, folder, label, cfg).stdout
         assert log.count('New mesh (MMG):') == 1, log
         model = Dynearthsol(str(folder/label))
@@ -240,8 +262,15 @@ def check_case(reference, candidate, folder, dim, case):
         np.testing.assert_array_equal(got, expected)
 
     corrected = states['candidate'][1]
-    untouched = check_unchanged_support(old, base, corrected)
     x, cells, rho, mapped = corrected
+    if legacy:
+        for expected, got in zip(base, corrected):
+            np.testing.assert_array_equal(got, expected)
+        floor = np.abs(x[:, -1] + 1.) < 1e-10
+        assert floor.any() and old[0][:, -1].min() > -1.
+        np.testing.assert_array_equal(mapped[floor], checkpoint_fields['bottom_temperature'])
+        return dict(bit_exact=True, floor_temperature_k=float(mapped[floor][0]))
+    untouched = check_unchanged_support(old, base, corrected)
     if case == 'local-repair':
         quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
         assert quiet.any() and untouched[quiet].all(), 'The quiet band must separate the repairs'
@@ -275,13 +304,22 @@ def check_case(reference, candidate, folder, dim, case):
         return cell_heat(state).sum()
 
     np.testing.assert_allclose([simplex_volumes(*old[:2]).sum(), simplex_volumes(x, cells).sum()],
-                               [1., 1. + shift], rtol=0, atol=1e-10)
+                               [1., 1. + shift + .5*tilt], rtol=0, atol=1e-10)
     expected = heat(old)
     if shift:
         np.testing.assert_allclose([old[0][:, -1].min(), x[:, -1].min(), x[:, -1].max()],
-                                   [-1. + shift, -1., shift], rtol=0, atol=1e-10)
-        np.testing.assert_array_equal(mapped[np.abs(x[:, -1] + 1.) < 1e-10], 323.)
-    if shift < 0:
+                                   [-1. + shift, -1., shift+tilt], rtol=0, atol=1e-10)
+        if not (insulated or adiabatic):
+            np.testing.assert_array_equal(mapped[np.abs(x[:, -1] + 1.) < 1e-10], 323.)
+    if insulated:
+        np.testing.assert_allclose(mapped, surface, rtol=0, atol=1e-10)
+        expected += shift * old[2][0] * 1000. * (surface - 273.)
+        assert np.max(base[3]) > surface + 1.
+    elif adiabatic:
+        inlet = basal_temperature * np.exp(ALPHA[1] * 10. / 1000. * (-x[:, -1] - reference_depth))
+        specific = (1. - ALPHA[1] * (inlet - 273.)) * (inlet - 273.)
+        expected += heat_below_floor(x, cells, np.full(len(cells), 3200.), 273. + specific, -1. + shift, tilt)
+    elif shift < 0:
         removed = -shift
         expected -= 1000.*old[2][0]*50.*(removed - removed**2/2)
     elif bottom_material:
@@ -296,8 +334,8 @@ def check_case(reference, candidate, folder, dim, case):
         expected = side_shift * 1000. * old[2][0] * (inlet_temperature - 273.)
     np.testing.assert_allclose(heat(states['candidate'][1]), expected, rtol=1e-9, atol=0)
     if not side_shift:
-        np.testing.assert_array_equal(mapped[np.abs(x[:, -1] - shift) < 1e-10], surface)
-    upper = inlet_temperature if side_shift else old[3].max()
+        np.testing.assert_array_equal(mapped[np.abs(x[:, -1] - shift - tilt*x[:,0]) < 1e-10], surface)
+    upper = inlet.max() if adiabatic else inlet_temperature if side_shift else old[3].max()
     assert old[3].min() - 1e-12 <= mapped.min() <= mapped.max() <= upper + 1e-12
     if case in ('uniform', 'affine'):
         exact = surface if case == 'uniform' else 273. - 50.*x[:, -1]
@@ -334,11 +372,12 @@ def check_inlet_corner(exe, folder, dim):
     cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
     cfg['mesh'].update(zlength='1', resolution='.25', smallest_size='.01', largest_size='1',
                        min_quality='.01', remeshing_option='13', max_boundary_distortion='1e-9',
-                       remesh_bottom_material='0')
+                       remesh_bottom_material='0', remesh_bottom_temperature=repr(bottom_t))
     cfg['control'].update(gravity='0', fixed_dt=str(dt), has_PT='false', is_quasi_static='false',
                           has_moving_mesh='false', has_hydraulic_diffusion='false',
                           has_thermal_diffusion='false', damping_option='0')
-    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
+    # Use the free floor of the linear conduction initial condition in both runs.
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', temperature_option='5')
     cfg['mat'].update(alpha='[0]', rho0=f'[{rho}]', heat_capacity=f'[{cp}]',
                       radiogenic_heat_prod=f'[{bottom_h}]')
     for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
@@ -402,6 +441,53 @@ def check_inlet_corner(exe, folder, dim):
                 relative_radiogenic_error=float(power/expected_power - 1.))
 
 
+def check_fixed_temperature_profile(exe, folder, dim):
+    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
+    cfg['mesh'].update(remeshing_option='1', zlength='1', resolution='1', smallest_size='.25', largest_size='1',
+                       min_quality='.01', max_boundary_distortion='1e-9')
+    cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
+                          has_hydraulic_diffusion='false', has_thermal_diffusion='true')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', temperature_option='4',
+                     temperature_background='300', temperature_anomaly_amplitude='0')
+    cfg['mat'].update(alpha='[0]', therm_cond='[0]')
+    for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+        cfg['bc'].update({f'vbc_{face}': '1', f'vbc_val_{face}': '0', f'tbc_{face}': '0',
+                          f'hbc_{face}': '0', f'stress_bc_{face}': '0'})
+    cfg['bc'].update(vbc_val_z0='.1', vbc_val_z1='.1', mantle_temperature='300', tbc_z0='1',
+                     tbc_val_z0='300', tbc_reference_depth_z0='.75', tbc_adiabatic_gradient_z0='.01')
+    run_des(exe,folder,'seed',cfg)
+    seed = Dynearthsol(str(folder/'seed'))
+    velocity = np.zeros_like(seed.read_field(0,'coordinate'))
+    velocity[:,-1] = .1
+    edit_checkpoint(folder/'seed.save.000000',replace={'velocity':velocity})
+    cfg['sim'].update(modelname='profile',max_steps='1',is_restarting='true',
+                      restarting_from_modelname='seed',restarting_from_frame='0')
+    run_des(exe,folder,'profile',cfg)
+    model = Dynearthsol(str(folder/'profile'))
+    assert model.ndims == dim
+    frames = scan_frames(model.modelname)
+    before, after = [row for row in frames if row['steps'] == 1][-2:]
+    assert before['time'] == after['time']
+    cfg['sim'].update(modelname='stationary',max_steps='2',restarting_from_modelname='profile',
+                      restarting_from_frame=str(before['frame']))
+    cfg['control']['has_moving_mesh'] = 'false'
+    run_des(exe,folder,'stationary',cfg)
+    stationary = Dynearthsol(str(folder/'stationary'))
+    last = scan_frames(stationary.modelname)[-1]
+    assert last['steps'] == 2
+    errors = []
+    for result, row in ((model,frames[0]), (model,after), (stationary,last)):
+        n = row['frame']
+        floor = (result.read_field(n,'bcflag').ravel() & 16) != 0
+        z = result.read_field(n,'coordinate')[floor,-1]
+        t = result.read_field(n,'temperature').ravel()[floor]
+        expected = 300.*np.exp(-.01*(z+.75))
+        np.testing.assert_allclose(t,expected,rtol=0,atol=1e-12)
+        errors.append(float(np.max(np.abs(t-expected))))
+    return dict(max_temperature_error_k=max(errors))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path)
@@ -412,8 +498,11 @@ if __name__ == '__main__':
     args.output.mkdir(parents=True, exist_ok=False)
     cases = ('uniform', 'affine', 'layers', 'expansion', 'contraction',
              'localized', 'local-repair', 'saturated-local-repair', 'side-heat', 'bottom-material',
+             'legacy-insulated-expansion', 'insulated-expansion', 'adiabatic-bottom', 'tilted-adiabatic-bottom',
              'expanding-layers', 'expanding-expansion', 'expanding-bottom-material')
     results = {case: check_case(args.reference, args.candidate, args.output/case, args.ndims, case)
                for case in cases}
     results['inlet-corner'] = check_inlet_corner(args.candidate, args.output/'inlet-corner', args.ndims)
+    results['fixed-temperature-profile'] = check_fixed_temperature_profile(
+        args.candidate, args.output/'fixed-temperature-profile', args.ndims)
     print(json.dumps(results, indent=2, allow_nan=False))

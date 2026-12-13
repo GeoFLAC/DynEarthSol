@@ -211,7 +211,7 @@ bool prescribed_temperature(const Param &param, const Variables &var, int n, dou
     const uint flags = (*var.bcflag)[n];
     for (int i = 0; i < nbdrytypes_hydro; ++i)
         if (param.bc.tbc[i] == 1 && (flags & (1u << i))) {
-            value = thermal_boundary_value(param, i);
+            value = thermal_boundary_value(param, i, (*var.coord)[n][NDIMS-1]);
             return true;
         }
     return false;
@@ -226,7 +226,7 @@ void validate_temperature_bcs(const Param &param, const Variables &var, double_v
         double value = 0;
         for (int i = 0; i < nbdrytypes_hydro; ++i) {
             if (param.bc.tbc[i] != 1 || !(flags & (1u << i))) continue;
-            const double next = thermal_boundary_value(param, i);
+            const double next = thermal_boundary_value(param, i, (*var.coord)[n][NDIMS-1]);
             if (!std::isfinite(next) || (fixed && std::abs(next-value) > 1e-12*std::max(1.0, std::abs(value))))
                 die(EXIT_CONFIG_VALUE, "Intersecting temperature boundaries require equal finite values.");
             fixed = true; value = next;

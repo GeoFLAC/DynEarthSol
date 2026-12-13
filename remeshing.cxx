@@ -4762,7 +4762,22 @@ struct PrescribedInlet {
     std::optional<double> density;
     std::optional<double> radiogenic_power;
     std::optional<double> sensible_heat;
+    double temperature_reference_depth = 0.;
+    double adiabatic_gradient = 0.;
+    bool swept = false;
 };
+
+double inlet_temperature(const PrescribedInlet &inlet, double z)
+{
+    return adiabatic_temperature(inlet.temperature,inlet.temperature_reference_depth,inlet.adiabatic_gradient,z);
+}
+
+bool legacy_bottom_temperature(const Param &param)
+{
+    return (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+        (!param.mesh.conservative_temperature_remap || !std::isfinite(param.mesh.remesh_bottom_temperature)) &&
+        param.bc.tbc[iboundz0] == 0 && param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+}
 
 // Density of one material at a temperature, as MatProps::rho evaluates it:
 // mat.rho0 applies at 273 K and mat.alpha is the volumetric thermal expansivity.
@@ -4834,8 +4849,13 @@ PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
     const double heating = profile.elem_radiogenic_source.front();
     const auto source = uniform_side_values(profile.elem_radiogenic_source, heating) ?
         std::optional<double>{heating} : std::nullopt;
-    return prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
-                            prescribed || uniform_side_values(profile.node_temperature, temperature), source);
+    auto inlet = prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
+                                  prescribed || uniform_side_values(profile.node_temperature, temperature), source);
+    if (prescribed) {
+        inlet.temperature_reference_depth = param.bc.tbc_reference_depth[face];
+        inlet.adiabatic_gradient = param.bc.tbc_adiabatic_gradient[face];
+    }
+    return inlet;
 }
 
 PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var, const array_t &old_coord)
@@ -4850,15 +4870,60 @@ PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var
     for (std::size_t n = 0; n < old_coord.size(); ++n)
         plane = std::min(plane, old_coord[n][axis]);
     const double tolerance = 1e-10 * param.mesh.resolution;
-    if (plane <= -param.mesh.zlength ||
-        std::any_of(nodes.begin(), nodes.end(), [&](int n) { return old_coord[n][axis] - plane > tolerance; }))
-        return {};
-    const bool prescribed = param.bc.tbc[iboundz0] == 1;
-    const bool legacy = param.bc.tbc[iboundz0] == 0 &&
-        param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
-    const double temperature = prescribed ? thermal_boundary_value(param, iboundz0) : var.bottom_temperature;
-    return prescribed_inlet(param, {axis, plane, -1.}, material, temperature, prescribed || legacy,
-                            param.mat.radiogenic_heat_prod[material]);
+    const bool flat = std::all_of(nodes.begin(), nodes.end(),
+                                   [&](int n) { return old_coord[n][axis] - plane <= tolerance; });
+    const bool specified = std::isfinite(param.mesh.remesh_bottom_temperature);
+    const bool fixed_face = param.bc.tbc[iboundz0] == 1;
+    const bool legacy = legacy_bottom_temperature(param);
+    if (flat ? plane <= -param.mesh.zlength : !specified) return {};
+    const double temperature = specified ? param.mesh.remesh_bottom_temperature :
+        legacy ? var.bottom_temperature : thermal_boundary_value(param, iboundz0);
+    auto inlet = prescribed_inlet(param, {axis, plane, -1.}, material, temperature, specified || fixed_face || legacy,
+                                  param.mat.radiogenic_heat_prod[material]);
+    inlet.swept = !flat;
+    if (std::isfinite(param.mesh.remesh_bottom_temperature_reference_depth)) {
+        inlet.temperature_reference_depth = param.mesh.remesh_bottom_temperature_reference_depth;
+        // d(log T)/d(depth) = alpha*g/Cp for a reversible adiabat at constant material properties.
+        inlet.adiabatic_gradient = param.mat.alpha[material] * param.control.gravity / param.mat.heat_capacity[material];
+    } else if (!specified && fixed_face) {
+        inlet.temperature_reference_depth = param.bc.tbc_reference_depth[iboundz0];
+        inlet.adiabatic_gradient = param.bc.tbc_adiabatic_gradient[iboundz0];
+    }
+    return inlet;
+}
+
+// Extrude the old floor downward. Each vertical prism is tiled by simplices
+// along the same vertex order at shared edges. Its overlap with the new mesh
+// is the added basal region, including where a tilted floor crosses the new one.
+std::pair<array_t,conn_t> basal_sweep(const Param &param, const Variables &var,
+                                     const array_t &coord, const conn_t &connectivity, double minimum_z)
+{
+    const auto &nodes = *var.bnodes[iboundz0];
+    const auto &facets = *var.bfacets[iboundz0];
+    const int count = nodes.size(), z = NDIMS-1;
+    const double lower = std::min(minimum_z,-param.mesh.zlength);
+    int_vec index(coord.size(),-1);
+    array_t points(2*count);
+    for (int n=0; n<count; ++n) {
+        index[nodes[n]] = n;
+        for (int d=0; d<NDIMS; ++d) points[n][d] = points[n+count][d] = coord[nodes[n]][d];
+        points[n+count][z] = lower;
+    }
+    conn_t cells(facets.size()*NODES_PER_FACET);
+    int ncell = 0;
+    for (const auto &[e,f] : facets) {
+        int face[NODES_PER_FACET];
+        for (int j=0; j<NODES_PER_FACET; ++j) face[j] = index[connectivity[e][NODE_OF_FACET[f][j]]];
+        std::sort(face,face+NODES_PER_FACET);
+        for (int split=0; split<NODES_PER_FACET; ++split) {
+            auto cell = cells[ncell];
+            for (int j=0; j<=split; ++j) cell[j] = face[j];
+            for (int j=split; j<NODES_PER_FACET; ++j) cell[j+1] = face[j]+count;
+            if (std::fabs(compute_volume(points.view_const(cell))) > 0.) ++ncell;
+        }
+    }
+    cells.resize(ncell);
+    return {std::move(points),std::move(cells)};
 }
 
 SimplexValues beyond_inlet_plane(const Variables &var, ConstConnAccessor conn, const InletPlane &plane)
@@ -4889,6 +4954,22 @@ std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccesso
         bottom_fraction = simplex_positive_fraction(beyond_inlet_plane(var, conn, *bottom), bottom_moments,
                                                     side ? &inside_side : nullptr);
     return {side_fraction, bottom_fraction};
+}
+
+double inlet_density_fraction(const Param &param, const Variables &var, ConstConnAccessor conn,
+                              const PrescribedInlet &inlet, const SimplexValues &moments, double fraction)
+{
+    if (inlet.adiabatic_gradient == 0.) return fraction;
+    double weighted = 0.;
+    for (int j=0; j<NODES_PER_ELEM; ++j) {
+        if (moments[j] == 0.) continue;
+        const double t = inlet_temperature(inlet,(*var.coord)[conn[j]][NDIMS-1]);
+        const double density = material_density(param,inlet.material,t);
+        if (!(t > 0. && density > 0.) || !std::isfinite(density))
+            die(EXIT_RUNTIME_NAN,"Adiabatic inflow requires finite positive temperature and density.");
+        weighted += moments[j]*density / *inlet.density;
+    }
+    return weighted;
 }
 
 double checked_heat_capacity(const MatProps &mat, int e)
@@ -4969,8 +5050,9 @@ void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &
     }
 }
 
-long double temperature_cell_target(const Variables &var, int e, const TemperatureCell &cell,
+long double temperature_cell_target(const Param &param, const Variables &var, int e, const TemperatureCell &cell,
                                     const PrescribedInlet &side, const PrescribedInlet &bottom,
+                                    const SimplexValues *swept_bottom,
                                     double_vec &lower_bound, double_vec &upper_bound)
 {
     const auto conn = (*var.connectivity)[e];
@@ -4985,7 +5067,7 @@ long double temperature_cell_target(const Variables &var, int e, const Temperatu
     if (std::none_of(cell.exterior.begin(), cell.exterior.end(), [](double moment) { return moment > 0.; }))
         return target;
 
-    const auto *bottom_plane = bottom.sensible_heat ? &bottom.plane : nullptr;
+    const auto *bottom_plane = bottom.sensible_heat && !swept_bottom ? &bottom.plane : nullptr;
     // The side inlet owns the corner even when its heat uses the fallback.
     const auto *side_plane = (side.sensible_heat || (bottom_plane && side.material >= 0)) ?
         &side.plane : nullptr;
@@ -4993,6 +5075,7 @@ long double temperature_cell_target(const Variables &var, int e, const Temperatu
     if (side_plane || bottom_plane)
         inlet_fractions(var, conn, side_plane, bottom_plane,
                         side.sensible_heat ? &side_moments : nullptr, &bottom_moments);
+    if (swept_bottom && bottom.sensible_heat) bottom_moments = *swept_bottom;
     double incoming_lower = std::numeric_limits<double>::infinity();
     double incoming_upper = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -5001,9 +5084,23 @@ long double temperature_cell_target(const Variables &var, int e, const Temperatu
         const double bottom_volume = volume * bottom_moments[i];
         const auto add_inlet = [&](double supplied, const PrescribedInlet &inlet) {
             if (supplied <= 0.) return;
-            target += static_cast<long double>(*inlet.sensible_heat) * supplied;
-            lower_bound[n] = std::min(lower_bound[n], inlet.temperature);
-            upper_bound[n] = std::max(upper_bound[n], inlet.temperature);
+            double t = inlet.temperature, heat = *inlet.sensible_heat;
+            if (inlet.adiabatic_gradient != 0.) {
+                // Integrate the P1 representation of incoming energy over the clipped volume.
+                t = inlet_temperature(inlet, (*var.coord)[n][NDIMS-1]);
+                const int material = inlet.material;
+                double capacity = material_density(param, material, t) * param.mat.heat_capacity[material];
+                if (var.mat->use_saturated_heat_capacity) {
+                    const double phi = param.ic.porosity[material];
+                    capacity = (1. - phi) * capacity + phi * param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                }
+                heat = capacity * (t - sensible_heat_reference);
+                if (!(t > 0. && capacity > 0.) || !std::isfinite(heat))
+                    die(EXIT_RUNTIME_NAN, "Adiabatic inflow requires finite heat and positive temperature and capacity.");
+            }
+            target += static_cast<long double>(heat) * supplied;
+            lower_bound[n] = std::min(lower_bound[n], t);
+            upper_bound[n] = std::max(upper_bound[n], t);
         };
         add_inlet(side_volume, side);
         add_inlet(bottom_volume, bottom);
@@ -5113,10 +5210,10 @@ void correct_temperature_patch(Variables &var, const int_vec &cells, const int_v
 }
 
 void restore_sensible_heat(const Param &param, Variables &var, const std::vector<TemperatureCell> &cell_heat,
-                           const PrescribedInlet &side, const PrescribedInlet &bottom)
+                           const PrescribedInlet &side, const PrescribedInlet &bottom,
+                           const std::vector<SimplexValues> &swept_bottom)
 {
-    const bool restore_floor = (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
-        param.bc.tbc[iboundz0] == 0 && param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+    const bool restore_floor = legacy_bottom_temperature(param);
     const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
                                      [](double alpha) { return alpha != 0.; });
     auto &temperature = *var.temperature;
@@ -5168,7 +5265,8 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
                     cells.push_back(neighbor);
                 }
             }
-            target += cell_heat[e].changed ? temperature_cell_target(var, e, cell_heat[e], side, bottom, lower, upper)
+            target += cell_heat[e].changed ? temperature_cell_target(param, var, e, cell_heat[e], side, bottom,
+                swept_bottom.empty() ? nullptr : &swept_bottom[e],lower,upper)
                                           : cell_heat[e].retained_heat;
         }
         // Roundoff-sized exterior moments can leave a free node with no donor bounds.
@@ -5342,6 +5440,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
 
     PrescribedInlet side_inlet, bottom_inlet;
+    std::vector<SimplexValues> swept_bottom;
     double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
     const bool remap_temperature = param.mesh.conservative_temperature_remap;
     std::vector<TemperatureCell> cell_heat;
@@ -5373,6 +5472,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         var.mat = nullptr;
 
         OldMesh old(var);
+        std::pair<array_t,conn_t> bottom_geometry;
 
         const int old_nnode = old.coord.size();
         const int old_nelem = old.connectivity.size();
@@ -5385,6 +5485,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (remap_temperature || !old_radiogenic_power.empty()) {
             side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
             bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
+            if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power))
+                bottom_geometry = basal_sweep(param,var,old.coord,old.connectivity,bottom_inlet.plane.position);
             if (saturated_heat) {
                 for (auto *inlet : {&side_inlet, &bottom_inlet}) {
                     if (inlet->material < 0) continue;
@@ -5510,6 +5612,16 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
+        if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power)) {
+            swept_bottom.resize(var.nelem);
+            visit_cell_overlaps(bottom_geometry.first,bottom_geometry.second,*var.coord,*var.connectivity,false,true,
+                [&](int e, const std::vector<CellOverlap> &overlaps, double) {
+                    const double volume = (*var.volume)[e];
+                    for (const auto &overlap : overlaps)
+                        for (int j=0; j<NODES_PER_ELEM; ++j)
+                            swept_bottom[e][j] += overlap.intersection.target_moment[j]/volume;
+                });
+        }
         if (!old_radiogenic_power.empty()) {
             projected_radiogenic_power.resize(var.nelem);
             radiogenic_uncovered_fraction.resize(var.nelem);
@@ -5517,7 +5629,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (remap_temperature) cell_heat.resize(var.nelem);
         ContentRemap::CellTransfer transfer_cells;
         if (rs.old_plstrain || !old_radiogenic_power.empty() || remap_temperature) {
-            const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
+            const auto *bottom_plane = bottom_inlet.radiogenic_power && swept_bottom.empty() ? &bottom_inlet.plane : nullptr;
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
@@ -5529,17 +5641,26 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                     projected_radiogenic_power[e] = project_cell_average(overlaps, old_radiogenic_power,
                                                                          covered, uncovered, 0);
                     double unassigned = uncovered;
-                    if ((uncovered > 0. && side_plane) || bottom_plane) {
+                    if ((uncovered > 0. && side_plane) || bottom_inlet.radiogenic_power) {
                         const auto conn = (*var.connectivity)[e];
-                        const auto [side, bottom] = inlet_fractions(var, conn, side_plane, bottom_plane);
+                        SimplexValues side_moments{}, bottom_moments{};
+                        auto [side, bottom] = inlet_fractions(var,conn,side_plane,bottom_plane,
+                            side_inlet.adiabatic_gradient != 0. ? &side_moments : nullptr,
+                            bottom_inlet.adiabatic_gradient != 0. ? &bottom_moments : nullptr);
+                        if (!swept_bottom.empty() && bottom_inlet.radiogenic_power) {
+                            bottom_moments = swept_bottom[e];
+                            bottom = std::accumulate(bottom_moments.begin(),bottom_moments.end(),0.);
+                        }
                         if (side > 0. && side_inlet.radiogenic_power) {
                             const double supplied = std::min(uncovered, volume * side);
-                            projected_radiogenic_power[e] += supplied / volume * *side_inlet.radiogenic_power;
+                            projected_radiogenic_power[e] += inlet_density_fraction(param,var,conn,side_inlet,
+                                side_moments,supplied/volume) * *side_inlet.radiogenic_power;
                             unassigned -= supplied;
                         }
                         if (bottom > 0.) {
                             const double supplied = (*var.volume)[e] * bottom;
-                            projected_radiogenic_power[e] += supplied / volume * *bottom_inlet.radiogenic_power;
+                            projected_radiogenic_power[e] += inlet_density_fraction(param,var,conn,bottom_inlet,
+                                bottom_moments,supplied/volume) * *bottom_inlet.radiogenic_power;
                             if (unassigned - supplied < -1e-9 * volume)
                                 die(EXIT_MESH_QUALITY, "Bottom inflow exceeds the uncovered volume.");
                             unassigned = std::max(0., unassigned - supplied);
@@ -5639,13 +5760,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (param.mesh.remeshing_option==1 ||
             param.mesh.remeshing_option==13) {
             /* Reset coord0 of the bottom nodes */
-            const bool reset_bottom_temperature = param.bc.tbc[iboundz0] == 0 &&
-                param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+            const bool reset_bottom_temperature = legacy_bottom_temperature(param);
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
             #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_bottom_temperature)
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
@@ -5685,11 +5805,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     validate_temperature_bcs(param, var, var.temperature);
     if (remap_temperature) {
         #pragma acc wait
-        restore_sensible_heat(param, var, cell_heat, side_inlet, bottom_inlet);
+        restore_sensible_heat(param, var, cell_heat, side_inlet, bottom_inlet, swept_bottom);
     }
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
-    // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
+    // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
