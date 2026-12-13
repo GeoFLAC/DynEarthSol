@@ -2,21 +2,16 @@ name: nvc build
 
 permissions:
   contents: read
-  pull-requests: read
   packages: read
 
 # The build jobs run in nvhpc-build-env:<tag>, where <tag> is a hash of the
 # files the image is built from (job ci-image; ci-image-build.yml builds it
 # when a push to master or a pull request changes them). A pull request that
 # changes them runs its own tag, and the tag of every other branch stays as it
-# was.
+# was. A manual run tests a branch that has no pull request.
 on:
   push:
-    branches:
-      - "**gpu**"
-      - "**GPU**"
-      - "**cuda**"
-      - "**CUDA**"
+    branches: [ "master" ]
     paths-ignore:
       - '**/README.md'
       - 'LICENSE'
@@ -36,38 +31,15 @@ on:
       - '*.md'
       - '*.py'
 
+  workflow_dispatch:
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
-  check-duplicate:
-    runs-on: ubuntu-latest
-    outputs:
-      should_skip: ${{ steps.check.outputs.skip }}
-    steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
-        run: |
-          # A push to a branch with an open PR: the PR's run covers it.
-          skip=false
-          if [[ "$EVENT" == "push" ]]; then
-            PR_COUNT=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number | jq length)
-            if [[ "$PR_COUNT" -gt 0 ]]; then
-              echo "Open PR found. Skipping this push CI."
-              skip=true
-            fi
-          fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-
   # The image the build jobs run in; see ci-image-resolve.yml.
   ci-image:
-    needs: check-duplicate
-    if: ${{ needs.check-duplicate.outputs.should_skip != 'true' }}
     uses: ./.github/workflows/ci-image-resolve.yml
     with:
       name: nvhpc-build-env
@@ -77,7 +49,6 @@ jobs:
       actions: read
 
   nvc-build:
-    # A skipped ci-image (a push that an open PR covers) skips this job too.
     needs: ci-image
     runs-on: ubuntu-latest
 
