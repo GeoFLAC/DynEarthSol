@@ -6802,6 +6802,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     validate_temperature_bcs(param, var, var.temperature);
 
+    if (remap_stress) apply_vbcs(param, var, *var.vel);
+
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
     var.dt = compute_dt(param, var);

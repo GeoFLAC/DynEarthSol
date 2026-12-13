@@ -260,6 +260,65 @@ static void test_cancellation() {
     delete m;
 }
 
+static void test_facet_pressure_moments()
+{
+    std::printf("[hydrostatic facet pressure moments]\n");
+    Fixture* m = new Fixture();
+    build_mesh(*m);
+    bind_fields(*m, 273.);
+    m->etmp_int.resize(m->var.nelem);
+    m->var.etmp_int = &m->etmp_int;
+    m->param.mesh.conservative_stress_remap = true;
+    m->param.control.gravity = 1.;
+    m->param.bc.has_water_loading = true;
+    m->param.bc.sea_water_density = 100.;
+    for (int i=0; i<nbdrytypes; ++i) m->param.bc.*side_vbc_code[i] = i == iboundz1 ? 0 : 1;
+    convert_bc_codes(m->param);
+    constexpr int facet = NDIMS;
+    std::vector<std::pair<int,int>> facets{{0,facet}};
+    int_vec nodes;
+    for (int j=0; j<NODES_PER_FACET; ++j) {
+        const int n = m->connectivity[0][NODE_OF_FACET[facet][j]];
+        nodes.push_back(n);
+        for (int d=0; d<NDIMS; ++d) m->coord[n][d] = 0.;
+    }
+    m->coord[nodes[1]][NDIMS-1] = -1.;
+#ifdef THREED
+    m->coord[nodes[2]][1] = 1.;
+#endif
+    m->var.bfacets[iboundz1] = &facets;
+    m->var.bnodes[iboundz1] = &nodes;
+    for (double sea_level : {1., -.5}) {
+        m->param.control.surf_base_level = sea_level;
+        array_t force(m->var.nnode,0.);
+        apply_stress_bcs(m->param,m->var,force);
+        #pragma acc wait
+        for (int j=0; j<NODES_PER_FACET; ++j) {
+            double expected;
+#ifdef THREED
+            // Unit right triangle with p = [100,200,100]. At the lower sea level
+            // a similar triangular cap of area 1/8 is wet, with a 50 Pa peak.
+            expected = sea_level > 0. ? -(j == 1 ? 600. : 500.)/24. : -(j == 1 ? 75. : 12.5)/48.;
+#else
+            // Unit edge. At the lower sea level only its deepest half is wet.
+            expected = sea_level > 0. ? (j == 1 ? 500. : 400.)/6. : (j == 1 ? 62.5 : 12.5)/6.;
+#endif
+            check("hydrostatic nodal pressure load",force[nodes[j]][0],expected);
+        }
+    }
+#ifdef THREED
+    m->coord[nodes[2]][NDIMS-1] = -1.;
+    array_t force(m->var.nnode,0.);
+    apply_stress_bcs(m->param,m->var,force);
+    #pragma acc wait
+    check("hydrostatic quadrilateral dry corner",force[nodes[0]][0],-75./48.);
+    for (int j=1; j<NODES_PER_FACET; ++j)
+        check("hydrostatic quadrilateral wet corners",force[nodes[j]][0],-212.5/48.);
+#endif
+    delete m->var.mat;
+    delete m;
+}
+
 // Case 2: Neumann traction on facet away from shared node.
 // Facet 0 of element 0 (nodes 1..NDIMS): positive outward normal components.
 // type 1 -> x-direction only. Each facet node gets T*normal[d]/NODES_PER_FACET.
@@ -3479,6 +3538,7 @@ int main(int argc, char** argv) {
     test_corner_damping();
 #endif
     test_body_force();
+    test_facet_pressure_moments();
     std::printf("\n%d passed, %d failed\n", npass, nfail);
     return nfail == 0 ? 0 : 1;
 }

@@ -59,6 +59,55 @@ void normal_vector_of_facet(ConstArrayIndirectAccessor facet_coord, double *norm
 #endif
 }
 
+// Integrals of N_i*p over a unit-area P1 facet, with optional clipping at p=0.
+#pragma acc routine seq
+void facet_pressure_weights(const double *p, bool compression_only, double *weight)
+{
+    constexpr int m = NODES_PER_FACET;
+    constexpr double mass = m*(m+1.);
+    double sum = 0.;
+    int positive = 0, high = 0, low = 0;
+    for (int j=0; j<m; ++j) {
+        sum += p[j];
+        positive += p[j] > 0.;
+        if (p[j] > p[high]) high = j;
+        if (p[j] < p[low]) low = j;
+    }
+    const bool full = !compression_only || p[low] >= 0.;
+    if (full || positive == 0) {
+        for (int j=0; j<m; ++j) weight[j] = full ? (sum+p[j])/mass : 0.;
+        return;
+    }
+
+#ifdef THREED
+    if (positive == 2) {
+        // Split the wet quadrilateral into two triangles. Direct integration
+        // avoids cancellation when the isolated dry vertex is far above water.
+        const int i = (low+1)%m, j = (low+2)%m;
+        const double a = p[i]/(p[i]-p[low]), b = p[j]/(p[j]-p[low]);
+        const double pa = p[i], pb = p[j], both = pa+pb;
+        const double other = a*(1.-b)*pa;
+        weight[i] = (b*(both+pa) + other*(3.-a))/mass;
+        weight[j] = (b*((2.-b)*both+pb) + other*(1.-b))/mass;
+        weight[low] = (b*b*both + other*(a+b))/mass;
+        return;
+    }
+#endif
+
+    // The wet simplex about the positive vertex ends at the zero-pressure edge intersections.
+    double area = 1., corner_weight = m+1.;
+    double edge[m] = {};
+    for (int j=0; j<m; ++j) {
+        if (j == high) continue;
+        edge[j] = p[high]/(p[high]-p[j]);
+        area *= edge[j];
+        corner_weight -= edge[j];
+    }
+    edge[high] = corner_weight;
+    for (int j=0; j<m; ++j)
+        weight[j] = area*p[high]*edge[j]/mass;
+}
+
 }
 
 #pragma acc routine seq
@@ -1053,6 +1102,8 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
     #pragma acc wait
 
+    const bool consistent = param.mesh.conservative_stress_remap;
+    static_assert(FACETS_PER_ELEM*NDIMS <= NODES_PER_ELEM*3, "a row holds every facet");
     for (int i=0; i<nbdrytypes; i++) {
         // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading
         if (!param.bc.side[i].support) continue;
@@ -1064,14 +1115,14 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
 #ifndef ACC
         #pragma omp parallel default(none) \
-            shared(param, var, force, i, NODE_OF_FACET, bound, nbdry_nodes, displacement_dt)
+            shared(param, var, force, i, NODE_OF_FACET, bound, nbdry_nodes, displacement_dt) firstprivate(consistent)
 #endif
         {
             // loops over all bdry facets
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(consistent)
             for (int n=0; n<bound; ++n) {
                 // this facet belongs to element e
                 int e = (*var.bfacets[i])[n].first;
@@ -1079,69 +1130,53 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 int f = (*var.bfacets[i])[n].second;
                 ConstConnAccessor conn = (*var.connectivity)[e];
 
-                // the outward-normal vector
-                double normal[NDIMS];
-                // the z-coordinate of the facet center
-                double zcenter;
-
                 int idx[NODES_PER_FACET];
                 for (int j=0; j<NODES_PER_FACET; ++j)
                     idx[j] = conn[NODE_OF_FACET[f][j]];
 
                 ConstArrayIndirectAccessor facet_coord = var.coord->view_const(idx);
 
-                normal_vector_of_facet(facet_coord, normal, zcenter);
-
                 // Incremental PT uses reference facets but evaluates the support
                 // pressure at the candidate height. Never move the actual mesh
                 // or advance surface processes while testing a mechanical trial.
-                if (displacement_dt != 0) {
-                    double vz = 0;
-                    for (int j=0; j<NODES_PER_FACET; ++j)
-                        vz += (*var.vel)[idx[j]][NDIMS-1];
-                    zcenter += displacement_dt * vz / NODES_PER_FACET;
-                }
-
-                double p;
-                if (i==iboundz0 && param.bc.has_winkler_foundation) {
-                    const double density = param.control.has_hydraulic_diffusion
-                        ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
-                    p = var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
-                        param.control.gravity * (zcenter + param.mesh.zlength);
-                }
-                else if (i==iboundz1 && param.bc.has_water_loading) {
-                    // hydrostatic water loading for the surface boundary
-                    p = 0;
-                    if (zcenter < param.control.surf_base_level) {
-                        // below sea level
-                        p = param.bc.sea_water_density * param.control.gravity * (param.control.surf_base_level - zcenter);
-                    }
-                }
-                else {
-                    // Floor exterior lithostatic pressure at zero so extrapolation
-                    // above the datum cannot pull the wall outward: the exterior there is
-                    // air, with zero traction. Only ref_pressure_option 0 goes negative
-                    // above the datum; the PREM options return 0 there.
-                    p = ref_pressure(param, zcenter);
-                    if (p < 0.0) p = 0.0;
-                }
-
-                // An element can have more than one facet on the side, next to each other in
-                // bfacets (sorted by element): the first one stands for them.
+                const bool winkler = i==iboundz0 && param.bc.has_winkler_foundation;
+                const bool water = i==iboundz1 && param.bc.has_water_loading;
+                const double density = !winkler ? 0. : param.control.has_hydraulic_diffusion
+                    ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+                const auto pressure = [&](double z) {
+                    if (winkler) return var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
+                        param.control.gravity * (z + param.mesh.zlength);
+                    if (water) return param.bc.sea_water_density * param.control.gravity * (param.control.surf_base_level - z);
+                    return ref_pressure(param, z);
+                };
                 if (n == 0 || (*var.bfacets[i])[n-1].first != e) (*var.etmp_int)[e] = n;
-                // lithostatc support - Archimed force (normal to the surface)
-                // It is the same at each node of the facet, and kept in the element's row at the
-                // place of facet f: a side can have more facets than the mesh has elements.
-                static_assert(FACETS_PER_ELEM*NDIMS <= NODES_PER_ELEM*3, "a row holds every facet");
                 ElemCacheAccessor tmp = (*var.tmp_result)[e];
-                for (int d=0; d<NDIMS; ++d)
-                    tmp[f*NDIMS + d] = p * normal[d] / NODES_PER_FACET;
+                if (consistent) {
+                    double p[NODES_PER_FACET], weights[NODES_PER_FACET];
+                    for (int j=0; j<NODES_PER_FACET; ++j) {
+                        const double z = facet_coord[j][NDIMS-1];
+                        p[j] = pressure(displacement_dt == 0. ? z : z + displacement_dt * (*var.vel)[idx[j]][NDIMS-1]);
+                    }
+                    facet_pressure_weights(p, !winkler, weights);
+                    for (int j=0; j<NODES_PER_FACET; ++j) tmp[f*NODES_PER_FACET + j] = weights[j];
+                } else {
+                    double normal[NDIMS], zcenter;
+                    normal_vector_of_facet(facet_coord, normal, zcenter);
+                    if (displacement_dt != 0) {
+                        double vz = 0;
+                        for (int j=0; j<NODES_PER_FACET; ++j) vz += (*var.vel)[idx[j]][NDIMS-1];
+                        zcenter += displacement_dt * vz / NODES_PER_FACET;
+                    }
+                    double p = pressure(zcenter);
+                    if (!winkler && p < 0.) p = 0.;
+                    for (int d=0; d<NDIMS; ++d) tmp[f*NDIMS + d] = p * normal[d] / NODES_PER_FACET;
+                }
             }
 
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(consistent)
             for (int j=0; j<nbdry_nodes; ++j) {
                 const int n = (*var.bnodes[i])[j];
                 const int npatch = var.support.size(n);
@@ -1160,8 +1195,17 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                             if (f != g) continue;
                             for (int l=0; l<NODES_PER_FACET; ++l) {
                                 if (n == conn[NODE_OF_FACET[f][l]]) {
-                                    for (int d=0; d<NDIMS; ++d)  // subtract the force from the facet
-                                        force[n][d] -= (*var.tmp_result)[e][f*NDIMS + d];
+                                    const auto tmp = (*var.tmp_result)[e];
+                                    if (consistent) {
+                                        int idx[NODES_PER_FACET];
+                                        for (int j=0; j<NODES_PER_FACET; ++j) idx[j] = conn[NODE_OF_FACET[f][j]];
+                                        double normal[NDIMS], z;
+                                        normal_vector_of_facet(var.coord->view_const(idx), normal, z);
+                                        const double p = tmp[f*NODES_PER_FACET + l];
+                                        for (int d=0; d<NDIMS; ++d) force[n][d] -= p * normal[d];
+                                    } else {
+                                        for (int d=0; d<NDIMS; ++d) force[n][d] -= tmp[f*NDIMS + d];
+                                    }
                                     break;  // found the node in the facet
                                 }
                             }
