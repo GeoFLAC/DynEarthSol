@@ -857,7 +857,31 @@ void prepare_pore_recovery(const Variables &var)
     if (invalid) die(EXIT_RUNTIME_NAN,"Invalid pore recovery temperature or rate.");
 }
 
-void update_porosity(const Variables &var)
+#pragma acc routine seq
+static double plastic_pore_strain_increment(double gap, double volume)
+{
+    if (volume == 0) return 0;
+    if (!(gap > 0 && volume < gap && std::isfinite(volume)))
+        return std::numeric_limits<double>::quiet_NaN();
+    return -std::log1p(-volume/gap);
+}
+
+static void commit_plastic_pore_content(const Variables &var)
+{
+    if (!var.pending_plastic_pore_content) return;
+    const int nelem = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
+    for (int e = 0; e < nelem; ++e) {
+        if (!hydraulic_element(*var.mat, e)) continue;
+        (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
+        (*var.pending_plastic_pore_content)[e] = 0;
+    }
+}
+
+void update_porosity(const Param &param, const Variables &var)
 {
     if (!var.pore_strain) return;
     int invalid = 0;
@@ -870,11 +894,15 @@ void update_porosity(const Variables &var)
         double dp = 0;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             dp -= (*var.dppressure)[conn[i]] / NODES_PER_ELEM;
-        const double eps = (*var.pore_strain)[e] + var.dt * trace((*var.strain_rate)[e])
-                         + var.mat->beta_mineral(e) * dp
-                         - var.mat->alpha_solid(e) * hydraulic_temperature_change(var, e)
-                         - (var.pore_recovery ? (*var.pore_recovery)[e] : 0);
-        const double phi = biot_porosity(var.mat->phi0(e), var.mat->alpha_biot(e), eps);
+        const double alpha = var.mat->alpha_biot(e), phi0 = var.mat->phi0(e);
+        double eps = (*var.pore_strain)[e] + var.dt * trace((*var.strain_rate)[e])
+                   + var.mat->beta_mineral(e) * dp
+                   - var.mat->alpha_solid(e) * hydraulic_temperature_change(var, e)
+                   - (var.pore_recovery ? (*var.pore_recovery)[e] : 0);
+        if (var.pending_plastic_pore_content && (*var.pending_plastic_pore_content)[e] != 0)
+            eps += plastic_pore_strain_increment((alpha-phi0)*std::exp(-eps),
+                                                (*var.pending_plastic_pore_content)[e]);
+        const double phi = biot_porosity(phi0, alpha, eps);
         (*var.etmp)[e] = eps;
         if (!biot_porosity_valid(*var.mat, e, phi) || !std::isfinite(eps))
             invalid = 1;
@@ -891,6 +919,7 @@ void update_porosity(const Variables &var)
         (*var.pore_strain)[e] = (*var.etmp)[e];
         if (var.pore_dilation) update_pore_dilation(var, e, (*var.pore_recovery)[e]);
     }
+    commit_plastic_pore_content(var);
 }
 
 void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& stress,
@@ -1258,21 +1287,6 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
     return nodal * ratio;
 }
 
-static void commit_plastic_pore_content(const Variables &var)
-{
-    if (!var.pending_plastic_pore_content) return;
-    const int nelem = mpi_element_end(var);
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
-    for (int e = 0; e < nelem; ++e) {
-        if (!hydraulic_element(*var.mat, e)) continue;
-        (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
-        (*var.pending_plastic_pore_content)[e] = 0;
-    }
-}
-
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &p, double_vec &dp, double_vec &rate,
                          elem_cache &work, tensor_t &stress, double_vec &old_stress)
@@ -1332,11 +1346,25 @@ void update_pore_pressure(const Param &param, const Variables &var,
                       coefficients.get(), porous_tags, flux, law_table.get());
         start = stop;
     }
-    commit_plastic_pore_content(var);
+    if (!var.pore_strain || hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
 
 namespace {
+
+struct CompensatedSum {
+    double sum = 0, correction = 0;
+
+    void add(double value)
+    {
+        const double term = value - correction;
+        // Keep Kahan's rounding steps ordered with fast-math builds.
+        const volatile double next = sum + term;
+        const volatile double added = next - sum;
+        correction = added - term;
+        sum = next;
+    }
+};
 
 enum FluidReference { fluid_phi, fluid_pressure, fluid_temperature, fluid_volume,
                       fluid_log_volume, fluid_pore_strain, fluid_recovery, fluid_pore_motion };
@@ -1682,25 +1710,41 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 // as a strain so transport and the saved porosity use the same law.
                 const double gap = (var.mat->alpha_biot(e)-r[fluid_phi]) *
                                    std::exp(r[fluid_recovery]-r[fluid_log_volume]);
-                if (!(gap > 0 && plastic < gap && std::isfinite(plastic)))
+                const double increment = plastic_pore_strain_increment(gap,plastic);
+                if (!std::isfinite(increment))
                     die(EXIT_RUNTIME_NAN,"Plastic pore volume leaves the Biot porosity range.");
-                r[fluid_pore_motion] -= std::log1p(-plastic/gap);
+                r[fluid_pore_motion] += increment;
             }
         }
         deformation = std::max(deformation,std::max(std::fabs(r[fluid_log_volume]),
                                                    std::fabs(r[fluid_pore_motion]))+r[fluid_recovery]);
     }
     mass = target = initial_mass;
+    target_roundoff.assign(var.nnode, 0.);
     energy = initial_energy;
     const bool thermal = has_temperature_transport(param);
     const double cf = var.mat->cp_fluid(0);
-    pending_energy.assign(var.nnode,0);
-    for (int n = 0; n < var.nnode; ++n)
-        if (var.pending_shear_heat) {
+    if (thermal) {
+        double_vec solid_weight(var.nelem);
+        for (int e = 0; e < var.nelem; ++e)
+            solid_weight[e] = reference[e][fluid_volume] * (1-reference[e][fluid_phi]) *
+                              var.mat->rho(e) / NODES_PER_ELEM;
+        internal_heat.assign(var.nnode,0);
+        for (int n = 0; n < var.nnode; ++n) {
+            double solid = 0, power = 0, shear = 0;
             const int *patch = var.support.patch(n);
-            for (int k = 0; k < var.support.size(n); ++k)
-                pending_energy[n] += (*var.pending_shear_heat)[patch[k]]/NODES_PER_ELEM;
+            for (int k = 0; k < var.support.size(n); ++k) {
+                const int e = patch[k];
+                solid += solid_weight[e];
+                power += solid_weight[e]*(*var.radiogenic_source)[e];
+                if (var.pending_shear_heat)
+                    shear += (*var.pending_shear_heat)[e]/NODES_PER_ELEM;
+            }
+            // Distribute the conserved nodal solid mass among incident cells
+            // in proportion to their solid mass, then apply their specific heat sources.
+            internal_heat[n] = (solid > 0 ? (*var.solid_mass)[n]*power/solid : 0)+shear/interval;
         }
+    }
     for (double_vec *work : {&rate,&row,&outgoing,&boundary_rate,&source_rate,&candidate,&candidate_mass,
                             &energy_rate,&heat_row,&heat_source,&source_heat,&boundary_heat,
                             &candidate_temperature,&candidate_energy})
@@ -1710,6 +1754,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         double row[NODES_PER_ELEM] = {};
     };
     std::vector<TransportGeometry> geometry(var.nelem);
+    constexpr int pairs = NODES_PER_ELEM*(NODES_PER_ELEM-1)/2;
+    std::vector<std::array<double,pairs>> conduction(param.control.has_thermal_diffusion ? var.nelem : 0);
     for (int e = 0; e < var.nelem; ++e) {
         auto &g = geometry[e];
         get_shape_gradients(var,e,g.grad);
@@ -1720,6 +1766,21 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             total += g.row[i];
         }
         for (int i = 0; i < NODES_PER_ELEM; ++i) g.row[i] += total/NODES_PER_ELEM;
+        if (!conduction.empty()) {
+            const double kv = (*var.volume)[e]*var.mat->k(e);
+            const auto &tensor = var.mat->conductivity_shape_at(e);
+            for (int j = 1; j < NODES_PER_ELEM; ++j) {
+                double gradient[NDIMS], projected[NDIMS];
+                for (int d = 0; d < NDIMS; ++d) gradient[d] = g.grad[d][j];
+                tensor.apply(gradient,kv,projected);
+                for (int i = 0; i < j; ++i) {
+                    double conductance = 0;
+                    for (int d = 0; d < NDIMS; ++d)
+                        conductance -= g.grad[d][i]*projected[d];
+                    conduction[e][j*(j-1)/2+i] = conductance;
+                }
+            }
+        }
     }
     double elapsed = 0, boundary = 0, extraction = 0;
     double supplied_heat = 0, well_heat = 0, carried_heat = 0, thermal_reaction = 0;
@@ -1765,10 +1826,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     if (thermal) {
                         const double ti = (*var.temperature)[conn[i]], tj = (*var.temperature)[conn[j]];
                         const double advected = cf*flux*(flux >= 0 ? ti : tj);
-                        double conductance = 0;
-                        if (param.control.has_thermal_diffusion)
-                            for (int d = 0; d < NDIMS; ++d)
-                                conductance -= volume*var.mat->k(e)*g[d][i]*g[d][j];
+                        const double conductance = conduction.empty() ? 0 : conduction[e][j*(j-1)/2+i];
                         const double heat_flux = advected+conductance*(ti-tj);
                         heat[i] += heat_flux; heat[j] -= heat_flux;
                         const double heat_bound = cf*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
@@ -1861,19 +1919,12 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 FluidSource source{param,var,source_rate,source_heat,false};
                 deposit_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,time,stop,fluid_point_source,&source);
             }
-            std::fill(heat_source.begin(),heat_source.end(),0.0);
             if (thermal) {
-                if (param.heat_point_sources.enabled)
+                if (param.heat_point_sources.enabled) {
                     assemble_point_sources(param.heat_point_sources,var.heat_points,var,var.time,time,stop,heat_source);
-                for (int n = 0; n < var.nnode; ++n) {
-                    double power = 0, volume = 0;
-                    const int *patch = var.support.patch(n);
-                    for (int k = 0; k < var.support.size(n); ++k) {
-                        const int e = patch[k];
-                        power += (*var.volume)[e]*(*var.radiogenic_source)[e];
-                        volume += (*var.volume)[e];
-                    }
-                    heat_source[n] += (*var.solid_mass)[n]*power/volume+pending_energy[n]/interval;
+                    for (int n = 0; n < var.nnode; ++n) heat_source[n] += internal_heat[n];
+                } else {
+                    heat_source = internal_heat;
                 }
             }
             std::fill(boundary_rate.begin(),boundary_rate.end(),0.0);
@@ -1904,7 +1955,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 const double well = density*(wells ? well_ratio*(*var.fluid_source)[n] : 0);
                 step->source_rate[n] += well;
                 step->source_heat[n] += cf*t*well;
-                const double next_target = step->target[n]+dt*(step->rate[n]+step->source_rate[n]+step->boundary_rate[n]);
+                const double change = dt*(step->rate[n]+step->source_rate[n]+step->boundary_rate[n]);
+                const double next_target = step->target[n]+(change-step->target_roundoff[n]);
                 const double predicted_energy = thermal
                     ? step->energy[n]+dt*(step->energy_rate[n]+step->source_heat[n]+step->boundary_heat[n]+step->heat_source[n])
                     : 0;
@@ -1941,10 +1993,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (!accepted) die(EXIT_RUNTIME_NAN,"Finite-density transport leaves its physical state; reduce loading or the physical timestep.");
         for (int n = 0; n < var.nnode; ++n) {
             const double change = dt*(rate[n]+source_rate[n]+boundary_rate[n]);
-            target[n] += change;
+            CompensatedSum inventory{target[n],target_roundoff[n]};
+            inventory.add(change);
+            target[n] = inventory.sum;
+            target_roundoff[n] = inventory.correction;
             boundary += dt*boundary_rate[n];
             extraction -= dt*source_rate[n];
-            const double reaction = pressure_boundary(n, var, faces, porous_tags) >= 0 ? candidate_mass[n]-(mass[n]+change) : 0;
+            const double reaction = pressure_boundary(n, var, faces, porous_tags) >= 0 ? (candidate_mass[n]-mass[n])-change : 0;
             boundary += reaction;
             double accepted_energy = candidate_energy[n];
             if (thermal) {
@@ -2018,24 +2073,10 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         *var.energy_balance = {change,supplied_heat,well_heat,carried_heat,thermal_reaction,error};
         if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(),var.pending_shear_heat->end(),0.0);
     }
-    commit_plastic_pore_content(var);
+    if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
 namespace {
-
-struct CompensatedSum {
-    double sum = 0, correction = 0;
-
-    void add(double value)
-    {
-        const double term = value - correction;
-        // Keep Kahan's rounding steps ordered with fast-math builds.
-        const volatile double next = sum + term;
-        const volatile double added = next - sum;
-        correction = added - term;
-        sum = next;
-    }
-};
 
 // Pressure storage and fixed-stress buffer coefficient of element e in the
 // remapped content. With mechanical feedback off, storage is the reduced flow

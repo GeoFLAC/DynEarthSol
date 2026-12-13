@@ -1546,7 +1546,7 @@ int main(int argc, const char* argv[])
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
 
         if (!finite_density)
-            update_porosity(var);
+            update_porosity(param,var);
 
         // The functions of a slow step are expensive and their inputs change
         // slowly, so they run every slow_updates_interval steps.
