@@ -2006,13 +2006,12 @@ struct CompensatedSum {
 // model's capacity. fluid is the part of storage that the empty pores lose
 // with MatProps::saturation_weighted_storage, else 0.
 struct RemapCoefficients {
-    double storage, lag, strain, volumetric_strain, porosity, fluid, thermal, matrix_capacity, matrix_content;
+    double storage, lag, strain, volumetric_strain, porosity, fluid, thermal;
 };
 
 RemapCoefficients remap_coefficients(const Param &param, const Variables &var, int e)
 {
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
-    const double capacity = var.matrix_pressure ? var.mat->matrix_capacity(e) : 0;
     const double volumetric_strain = feedback ? trace((*var.strain)[e]) : 0;
     double strain_content = feedback ? var.mat->alpha_biot(e)*volumetric_strain : 0;
     if (var.plastic_pore_content) strain_content += (*var.plastic_pore_content)[e];
@@ -2022,11 +2021,10 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
             volumetric_strain, var.mat->has_partial_saturation && hydraulic_element(*var.mat,e) ? var.mat->phi(e) : 0,
             var.mat->saturation_weighted_storage && hydraulic_element(*var.mat,e) ? hydraulic_fluid_storage(*var.mat,e) : 0,
             param.control.has_thermal_pressurization && hydraulic_element(*var.mat,e)
-                ? thermal_content_coefficient(*var.mat,e,!feedback) : 0,
-            capacity, var.matrix_pressure ? capacity*(*var.matrix_pressure)[e] : 0};
+                ? thermal_content_coefficient(*var.mat,e,!feedback) : 0};
 }
 
-// Mobile content, numerical fixed-stress buffer and matrix content; returns
+// Mobile content and numerical fixed-stress buffer; returns
 // the pressure part of the mobile content. Unsaturated content is measured
 // from full saturation, storage*p - phi*(1-S), less fluid*(1-S)*p when the
 // fluid storage is weighted by S, plus the dilatation weighted by Bishop's
@@ -2038,7 +2036,7 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
 // and Se are exactly 1 there. dilatation, if given, receives that term.
 // Thermal pressurization removes thermal*(T - T0) from the pressure part.
 double remap_content(const Param &param, const Variables &var, int e, int n, const RemapCoefficients &coef,
-                     bool feedback, double value[3], double *dilatation = nullptr)
+                     bool feedback, double value[2], double *dilatation = nullptr)
 {
     const double p = (*var.ppressure)[n];
     double pressure_content = coef.storage*p, se = 1;
@@ -2054,7 +2052,6 @@ double remap_content(const Param &param, const Variables &var, int e, int n, con
     if (feedback) value[0] += coef.strain*se;
     if (dilatation) *dilatation = coef.strain*se;
     value[1] = -coef.lag*(*var.dppressure)[n];
-    value[2] = coef.matrix_content;
     return pressure_content;
 }
 
@@ -2229,6 +2226,7 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
     }
     if (!fluid) return;
     old_content.resize(var.nelem);
+    if (var.matrix_pressure) old_matrix_content.resize(var.nelem);
     if (var.mat->has_nonporous_material) old_porous.resize(var.nelem);
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     if (feedback) old_volumetric_strain.resize(var.nelem);
@@ -2237,16 +2235,16 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
         if (!old_porous.empty()) old_porous[e] = hydraulic_element(*var.mat,e);
         if (feedback) old_volumetric_strain[e] = coef.volumetric_strain;
         const double volume = (*var.volume)[e];
+        if (!old_matrix_content.empty()) {
+            old_matrix_content[e] = var.mat->matrix_capacity(e)*(*var.matrix_pressure)[e];
+            matrix_total += volume*old_matrix_content[e];
+        }
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            double value[3];
+            double value[2];
             remap_content(param,var,e,(*var.connectivity)[e][j],coef,feedback,value);
             total += volume*value[0]/NODES_PER_ELEM;
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 2; ++k)
                 old_content[e][k*NODES_PER_ELEM+j] = value[k];
-            if (var.matrix_pressure) {
-                matrix_total += volume*value[2]/NODES_PER_ELEM;
-                matrix_magnitude += volume*std::fabs(value[2])/NODES_PER_ELEM;
-            }
         }
     }
 }
@@ -2257,6 +2255,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
 {
     const bool hydraulic = fluid || nonlinear;
     const bool transfer_heat = !heat_density.empty();
+    const bool transfer_matrix = !old_matrix_content.empty();
     const bool transfer_plastic = var.plastic_pore_content != nullptr;
     if (!hydraulic && !var.porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return;
     #pragma acc wait
@@ -2289,6 +2288,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         rebuilt_inventory_cell.assign(var.nelem,1);
     }
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
+    if (transfer_matrix) matrix_overlap.resize(var.nelem);
     if (hydraulic) outside.resize(var.nelem,0.0);
     if (fluid) budget.resize(var.nelem);
     // A receiving cell without storage delegates the content of each porous donor
@@ -2307,6 +2307,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
                                                     : "Overlapping donor cells in field remapping.");
         const double uncovered = std::max(volume - covered_volume, 0.0);
+        if (transfer_matrix) matrix_overlap[e].uncovered_volume = uncovered;
         if (transfer_cells) transfer_cells(e, overlaps, covered_volume, uncovered);
         if (transfer_porosity) {
             const double exterior = uncovered > 0 ? initial_porosity(param.ic, (*var.elemmarkers)[e]) : 0;
@@ -2361,6 +2362,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         }
         for (const auto &[old, overlap] : overlaps) {
             if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
+            if (transfer_matrix) matrix_overlap[e].retained += overlap.volume*old_matrix_content[old];
             if (transfer_plastic) {
                 plastic_content += overlap.volume * old_plastic[old];
                 pending_plastic_content += overlap.volume * old_pending_plastic[old];
@@ -2394,8 +2396,6 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                             target[k] += weight*value;
                             magnitude[k] += weight*std::fabs(value);
                         }
-                        if (var.matrix_pressure)
-                            matrix_mapped += weight*old_content[old][2*NODES_PER_ELEM+j];
                     }
                     if (nonlinear && rebuilt_inventory_cell[e])
                         for (int k = 0; k < 6; ++k)
@@ -2460,6 +2460,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     }
     for (const auto &cell : budget) mapped += cell.target[0];
     old_content.resize(0,false);
+    double_vec().swap(old_matrix_content);
 }
 
 void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change)
@@ -2502,8 +2503,6 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     }
 
     double imported = 0, frozen_dilatation = 0;
-    double matrix_current = 0, matrix_imported = 0, matrix_capacity = 0;
-    double matrix_scale = matrix_magnitude;
     uchar_vec participates(var.nelem, 0);
     for (int e = 0; e < var.nelem; ++e) {
         auto &cell = budget[e];
@@ -2511,20 +2510,14 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         const auto coef = remap_coefficients(param,var,e);
         const auto conn = (*var.connectivity)[e];
         double current[2] = {};
-        if (var.matrix_pressure) matrix_capacity += (*var.volume)[e]*coef.matrix_capacity;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            double value[3], dilatation;
+            double value[2], dilatation;
             const double pressure_content = remap_content(param,var,e,conn[j],coef,feedback,value,&dilatation);
             cell.dilatation += lump*dilatation;
             const double added = outside[e][j]*pressure_content;
             imported += added;
             cell.target[0] += added;
             cell.target[1] += outside[e][j]*value[1];
-            if (var.matrix_pressure) {
-                matrix_current += (*var.volume)[e]*value[2]/NODES_PER_ELEM;
-                matrix_scale += (*var.volume)[e]*std::fabs(value[2])/NODES_PER_ELEM;
-                matrix_imported += outside[e][j]*value[2];
-            }
             for (int k = 0; k < 2; ++k) {
                 current[k] += lump*value[k];
                 cell.magnitude[k] += lump*std::fabs(value[k]);
@@ -2621,7 +2614,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             if (partial) residual[0] -= cell.dilatation;
             for (int k = 0; k < 2; ++k) residual[k] += cell.target[k];
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                double value[3];
+                double value[2];
                 const double content = remap_content(param,var,e,(*var.connectivity)[e][j],coef,feedback,value);
                 residual[0] -= lump*(partial ? content : value[0]);
                 residual[1] -= lump*value[1];
@@ -2649,23 +2642,34 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
                 patches,NDIMS,max_residual[0],max_residual[1]);
     if (partial)
         std::printf("    Unsaturated remap frozen dilatation [m^%d] = %.17g\n",NDIMS,frozen_dilatation);
-    if (var.matrix_pressure) {
-        const double difference = matrix_mapped+matrix_imported-matrix_current;
-        const double tolerance = roundoff*std::max(matrix_scale,1e-30);
-        if (matrix_capacity > 0 && std::fabs(difference) > tolerance) {
-            const double correction = difference/matrix_capacity;
-            if (!std::isfinite(correction)) die(EXIT_RUNTIME_NAN,"Invalid matrix remap correction.");
-            double remaining = 0;
-            for (int e = 0; e < var.nelem; ++e) {
-                const double capacity = var.mat->matrix_capacity(e);
-                if (capacity > 0) (*var.matrix_pressure)[e] += correction;
-                remaining += (*var.volume)[e]*capacity*(*var.matrix_pressure)[e];
+    if (!matrix_overlap.empty()) {
+        double retained = 0, added = 0, unresolved = 0, max_unresolved = 0;
+        for (int e = 0; e < var.nelem; ++e) {
+            const auto &overlap = matrix_overlap[e];
+            double &p = (*var.matrix_pressure)[e];
+            const double capacity = var.mat->matrix_capacity(e);
+            const double inlet = overlap.uncovered_volume*capacity*p;
+            const double target = overlap.retained+inlet;
+            retained += overlap.retained;
+            added += inlet;
+            // The immobile reservoir is a cell average, with V*C*p in m^NDIMS.
+            // A cell without receiving storage leaves its inventory unresolved.
+            if (capacity == 0) {
+                unresolved += target;
+                max_unresolved = std::max(max_unresolved,std::fabs(target));
+                continue;
             }
-            if (std::fabs(remaining-matrix_mapped-matrix_imported) > 1e-10*std::max(matrix_scale,1e-30))
-                die(EXIT_INTERNAL_ASSERT,"Matrix remapping fails its inventory constraint.");
+            const double storage = (*var.volume)[e]*capacity;
+            const double current = storage*p;
+            const double tolerance = roundoff*(std::fabs(overlap.retained)+std::fabs(inlet)+std::fabs(current));
+            if (std::fabs(target-current) > tolerance) p = target/storage;
+            if (!std::isfinite(p)) die(EXIT_RUNTIME_NAN,"Invalid remapped matrix pressure.");
         }
         std::printf("    Matrix content remap: removed/added [m^%d] = %.17g %.17g\n",
-                    NDIMS,matrix_total-matrix_mapped,matrix_imported);
+                    NDIMS,matrix_total-retained,added);
+        if (max_unresolved > 0)
+            std::fprintf(stderr,"Matrix content remap: unresolved/max cell [m^%d] = %.17g %.17g\n",
+                         NDIMS,unresolved,max_unresolved);
     }
 }
 
