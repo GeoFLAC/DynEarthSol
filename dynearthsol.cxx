@@ -1343,6 +1343,10 @@ int main(int argc, const char* argv[])
     var.func_time.surface_time = 0;
     var.nsurface = 0;
 
+    // Before the first frame, so that its checkpoint, frame 0 included, holds the
+    // damping state; a restart keeps the values it read.
+    init_highpass_damping(param, var);
+
     // Before the frame: the frame holds the monitor point state.
     monitor_initialize(param, var, monitor_checkpoint_state);
     // A restart rewrites the frame it read.
@@ -1376,7 +1380,6 @@ int main(int argc, const char* argv[])
     ShearHeatReport heat_report;
     init_earthquake_state(param, earthquake);
 
-    init_highpass_damping(param, var);
     std::cout << "Starting simulation...\n";
     std::cout << "  Showing model progress every "
               << param.sim.info_display_step_interval
@@ -1439,7 +1442,6 @@ int main(int argc, const char* argv[])
 
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
             update_velocity(var, *var.vel);
-            update_highpass_mean(var);
             apply_platen_velocity(param, var, *var.vel);
             var.l2_residual = calculate_residual_force(var, *var.force_residual);
         }
@@ -1479,6 +1481,8 @@ int main(int argc, const char* argv[])
         const bool update_inertia = param.control.use_global_velocity_scaling ||
             (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+        // After the boundary conditions, so the mean relaxes toward the velocity the step keeps.
+        update_highpass_mean(var);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         bool surface_material_changed = false;
         if (param.control.has_moving_mesh)
