@@ -572,7 +572,7 @@ private:
     double interval = 0;
     elem_cache reference, transport, heat_transport;
     double_vec pressure, temperature, initial_mass, initial_split;
-    double_vec mass, target, lag, rate, row, outgoing, boundary_rate, source_rate;
+    double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
     double_vec candidate, candidate_mass;
     double_vec energy, initial_energy, energy_rate, heat_row, heat_source, source_heat, boundary_heat;
     double_vec candidate_temperature, candidate_energy, pending_energy;

@@ -1310,6 +1310,20 @@ void update_pore_pressure(const Param &param, const Variables &var,
 
 namespace {
 
+struct CompensatedSum {
+    double sum = 0, correction = 0;
+
+    void add(double value)
+    {
+        const double term = value - correction;
+        // Keep Kahan's rounding steps ordered with fast-math builds.
+        const volatile double next = sum + term;
+        const volatile double added = next - sum;
+        correction = added - term;
+        sum = next;
+    }
+};
+
 enum FluidReference { fluid_phi, fluid_pressure, fluid_temperature, fluid_volume,
                       fluid_log_volume, fluid_pore_strain, fluid_recovery, fluid_pore_motion };
 
@@ -1654,6 +1668,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                                                    std::fabs(r[fluid_pore_motion]))+r[fluid_recovery]);
     }
     mass = target = initial_mass;
+    target_roundoff.assign(var.nnode, 0.);
     energy = initial_energy;
     const bool thermal = has_temperature_transport(param);
     const double cf = var.mat->cp_fluid(0);
@@ -1868,7 +1883,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 const double well = density*(wells ? well_ratio*(*var.fluid_source)[n] : 0);
                 step->source_rate[n] += well;
                 step->source_heat[n] += cf*t*well;
-                const double next_target = step->target[n]+dt*(step->rate[n]+step->source_rate[n]+step->boundary_rate[n]);
+                const double change = dt*(step->rate[n]+step->source_rate[n]+step->boundary_rate[n]);
+                const double next_target = step->target[n]+(change-step->target_roundoff[n]);
                 const double predicted_energy = thermal
                     ? step->energy[n]+dt*(step->energy_rate[n]+step->source_heat[n]+step->boundary_heat[n]+step->heat_source[n])
                     : 0;
@@ -1905,10 +1921,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (!accepted) die(EXIT_RUNTIME_NAN,"Finite-density transport leaves its physical state; reduce loading or the physical timestep.");
         for (int n = 0; n < var.nnode; ++n) {
             const double change = dt*(rate[n]+source_rate[n]+boundary_rate[n]);
-            target[n] += change;
+            CompensatedSum inventory{target[n],target_roundoff[n]};
+            inventory.add(change);
+            target[n] = inventory.sum;
+            target_roundoff[n] = inventory.correction;
             boundary += dt*boundary_rate[n];
             extraction -= dt*source_rate[n];
-            const double reaction = pressure_boundary(n, var, faces, porous_tags) >= 0 ? candidate_mass[n]-(mass[n]+change) : 0;
+            const double reaction = pressure_boundary(n, var, faces, porous_tags) >= 0 ? (candidate_mass[n]-mass[n])-change : 0;
             boundary += reaction;
             double accepted_energy = candidate_energy[n];
             if (thermal) {
@@ -1986,20 +2005,6 @@ void HydraulicStep::advance(const Param &param, Variables &var)
 }
 
 namespace {
-
-struct CompensatedSum {
-    double sum = 0, correction = 0;
-
-    void add(double value)
-    {
-        const double term = value - correction;
-        // Keep Kahan's rounding steps ordered with fast-math builds.
-        const volatile double next = sum + term;
-        const volatile double added = next - sum;
-        correction = added - term;
-        sum = next;
-    }
-};
 
 // Pressure storage and fixed-stress buffer coefficient of element e in the
 // remapped content. With mechanical feedback off, storage is the reduced flow
