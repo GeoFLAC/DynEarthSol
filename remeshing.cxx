@@ -5059,7 +5059,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
             param.control.has_hydraulic_diffusion && param.control.gravity > 0 &&
             param.bc.hbc_type[iboundz0] == hbc_no_flow && var.mat->has_partial_saturation) {
-            rs.unsaturated_basal_donor.assign(var.nnode, 0);
+            using Donor = RemeshScratch::BasalDonor;
+            rs.basal_donor.assign(var.nnode, Donor::none);
             for (const auto &face : *var.bfacets[iboundz0]) {
                 const int e = face.first;
                 if (!hydraulic_element(*var.mat, e)) continue;
@@ -5067,8 +5068,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 const auto &markers = (*var.elemmarkers)[e];
                 for (int j = 0; j < NODES_PER_FACET; ++j) {
                     const int n = conn[NODE_OF_FACET[face.second][j]];
+                    auto &donor = rs.basal_donor[n];
                     if (element_effective_saturation(*var.mat, markers, (*var.ppressure)[n]) < 1)
-                        rs.unsaturated_basal_donor[n] = 1;
+                        donor = Donor::unsaturated;
+                    else if (donor == Donor::none)
+                        donor = Donor::saturated;
                 }
             }
         }
@@ -5280,6 +5284,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     update_surface_info(var, var.surfinfo);
 
+    fluid_remap.prepare_inlet(var, rs.inlet_pressure);
     {
         SurfaceTopo topo_new;
         topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
@@ -5382,11 +5387,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
-    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
+    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
-    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
+    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
 
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are

@@ -598,7 +598,8 @@ public:
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity, bool integrate_first_moments = false,
                   const CellTransfer &transfer_cells = {});
-    void restore(const Param &param, Variables &var, double_vec &pressure_change);
+    void prepare_inlet(Variables &var, double_vec &inlet_pressure) const;
+    void restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure);
 private:
     bool fluid, nonlinear;
     struct CellBudget {
@@ -619,7 +620,7 @@ private:
     double physical_total[6] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
-    void restore_inventory(const Param &param, Variables &var) const;
+    void restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const;
 };
 
 // Hydraulic state changes belong to initialization or accepted physical steps;

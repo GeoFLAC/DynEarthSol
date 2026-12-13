@@ -589,6 +589,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Restoring an impermeable bottom after remeshing preserves the partially
+  saturated state of new material at wet and dry contacts. Saturated basal
+  extensions retain the hydrostatic pressure increase.
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other

@@ -1327,9 +1327,10 @@ bool valid_fluid(const MatProps &mat, int e, const FluidState &state)
            std::isfinite(state.pressure_slope) && std::isfinite(state.temperature_slope);
 }
 
-FluidState remap_fluid_state(const Variables &var, int e, int n, double p, double t)
+FluidState remap_fluid_state(const Variables &var, int e, int n, double pressure, double p, double t)
 {
-    const auto state = nodal_fluid_state(var,e,n,p,t);
+    const auto state = fluid_state(*var.mat,e,pressure,(*var.temperature)[n],
+                                   var.fluid_reference_temperature,var.mat->phi(e),p,t,0,0,&(*var.elemmarkers)[e]);
     if (!valid_fluid(*var.mat,e,state)) die(EXIT_RUNTIME_NAN,"Invalid fluid remap state.");
     return state;
 }
@@ -2037,10 +2038,9 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
 // fixed strain. A node that is wet keeps the saturated content, because S
 // and Se are exactly 1 there. dilatation, if given, receives that term.
 // Thermal pressurization removes thermal*(T - T0) from the pressure part.
-double remap_content(const Param &param, const Variables &var, int e, int n, const RemapCoefficients &coef,
+double remap_content(const Param &param, const Variables &var, int e, int n, double p, const RemapCoefficients &coef,
                      bool feedback, double value[3], double *dilatation = nullptr)
 {
-    const double p = (*var.ppressure)[n];
     double pressure_content = coef.storage*p, se = 1;
     if (coef.porosity > 0) {
         double sat;
@@ -2213,7 +2213,7 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
             const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 const int n = (*var.connectivity)[e][j];
-                const auto state = remap_fluid_state(var,e,n,p,t);
+                const auto state = remap_fluid_state(var,e,n,(*var.ppressure)[n],p,t);
                 const double mass = ratio*state.density*state.water_fraction;
                 const double solid = (*var.solid_mass)[n]/volume[n], capacity = (*var.solid_capacity)[n]/volume[n];
                 const double values[6] = {mass,(*var.fluid_split)[n]/volume[n],solid,capacity,
@@ -2239,7 +2239,8 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
         const double volume = (*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             double value[3];
-            remap_content(param,var,e,(*var.connectivity)[e][j],coef,feedback,value);
+            const int n = (*var.connectivity)[e][j];
+            remap_content(param,var,e,n,(*var.ppressure)[n],coef,feedback,value);
             total += volume*value[0]/NODES_PER_ELEM;
             for (int k = 0; k < 3; ++k)
                 old_content[e][k*NODES_PER_ELEM+j] = value[k];
@@ -2420,7 +2421,28 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     old_content.resize(0,false);
 }
 
-void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change)
+// A common receiving pressure can extend a saturated donor's head where the
+// receiving pore laws are saturated at the donor pressure. Use this inlet state
+// for the recovered stress reference and for the uncovered-volume inventory.
+void ContentRemap::prepare_inlet(Variables &var, double_vec &inlet_pressure) const
+{
+    if (inlet_pressure.empty()) return;
+    auto &pressure = *var.ppressure;
+    for (int n = 0; n < var.nnode; ++n) {
+        const double donor = inlet_pressure[n];
+        if (!std::isfinite(donor)) continue;
+        const int *support = var.support.patch(n);
+        for (int k = 0; k < var.support.size(n) && pressure[n] > donor; ++k) {
+            const int e = support[k];
+            if (hydraulic_element(*var.mat, e) &&
+                element_effective_saturation(*var.mat, (*var.elemmarkers)[e], donor) < 1)
+                pressure[n] = donor;
+        }
+        inlet_pressure[n] = pressure[n];
+    }
+}
+
+void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure)
 {
     #pragma acc wait
     if (!heat_density.empty()) {
@@ -2429,8 +2451,8 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         for (double energy : mapped_heat) retained += energy;
         std::printf("    Pending heat remap: retained/removed [J] = %.17g %.17g\n",retained,heat_total-retained);
     }
-    if (nonlinear) { restore_inventory(param,var); return; }
-    if (!fluid) return;
+    if (!fluid && !nonlinear) return;
+    if (nonlinear) { restore_inventory(param,var,inlet_pressure); return; }
     clear_inactive_pressure_nodes(var);
     const bool lagged = !hydraulic_strain_form(param);
     const bool partial = var.mat->has_partial_saturation;
@@ -2472,9 +2494,16 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         if (var.matrix_pressure) matrix_capacity += (*var.volume)[e]*coef.matrix_capacity;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             double value[3], dilatation;
-            const double pressure_content = remap_content(param,var,e,conn[j],coef,feedback,value,&dilatation);
+            const int n = conn[j];
+            const double pressure_content = remap_content(param,var,e,n,pressure[n],coef,feedback,value,&dilatation);
             cell.dilatation += lump*dilatation;
-            const double added = outside[e][j]*pressure_content;
+            double inlet_content = pressure_content;
+            if (outside[e][j] != 0 && !inlet_pressure.empty() && std::isfinite(inlet_pressure[n]) &&
+                inlet_pressure[n] != pressure[n]) {
+                double inlet_value[3];
+                inlet_content = remap_content(param,var,e,n,inlet_pressure[n],coef,feedback,inlet_value);
+            }
+            const double added = outside[e][j]*inlet_content;
             imported += added;
             cell.target[0] += added;
             cell.target[1] += outside[e][j]*value[1];
@@ -2580,7 +2609,8 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
             for (int k = 0; k < 2; ++k) residual[k] += cell.target[k];
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 double value[3];
-                const double content = remap_content(param,var,e,(*var.connectivity)[e][j],coef,feedback,value);
+                const int n = (*var.connectivity)[e][j];
+                const double content = remap_content(param,var,e,n,pressure[n],coef,feedback,value);
                 residual[0] -= lump*(partial ? content : value[0]);
                 residual[1] -= lump*value[1];
             }
@@ -2627,7 +2657,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     }
 }
 
-void ContentRemap::restore_inventory(const Param &param, Variables &var) const
+void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
 {
     // Only the global free-boundary inventories are constraints. Enforcing a
     // locally mapped mass at every node can create large interpolation spikes.
@@ -2641,7 +2671,9 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = (*var.connectivity)[e][j];
-            const auto state = remap_fluid_state(var,e,n,p,t);
+            const double pressure = !inlet_pressure.empty() && std::isfinite(inlet_pressure[n])
+                                      ? inlet_pressure[n] : (*var.ppressure)[n];
+            const auto state = remap_fluid_state(var,e,n,pressure,p,t);
             const double fluid = ratio*state.density*state.water_fraction;
             const double solid = ratio*(1-state.porosity)*var.mat->rho(e);
             const double capacity = solid*var.mat->cp(e);

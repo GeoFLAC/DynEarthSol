@@ -582,6 +582,7 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
         print('PASS',kind,worst,exact,flush=True)
     if partly_saturated:
         reports.append(c.unsaturated_bottom_remap(exe, out/'unsaturated-bottom', int(model.ndims), finite_density=True))
+        reports.append(c.mixed_basal_remap(exe, out/'mixed-basal', int(model.ndims), finite_density=True))
         print('PASS sealed unsaturated bottom extension', flush=True)
     return write_summary(out,dict(passed=True,cases=reports))
 
