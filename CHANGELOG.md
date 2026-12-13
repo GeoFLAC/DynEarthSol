@@ -36,19 +36,29 @@ For a release, the full auto-generated list of merged pull requests is in its
   where of the codes only 3 does, so with `bottom_shear_zone_thickness > 0`
   `vbc_x0 = vf` differs from code 1. The integer codes still work, and the log
   lists each side's resulting conditions at startup ([#146]).
-- Experimental opt-in remeshing transfers under `[mesh]` use old and new cell
-  intersections. `conservative_plstrain_remap` and `conservative_radiogenic_remap`
-  preserve accumulated plastic strain and radiogenic power over the retained
-  volume. `conservative_temperature_remap` corrects sensible heat near each
-  changed cell and reports residuals left by local bounds.
-  Nodes supported entirely by unchanged cells keep their interpolated
-  temperature. Added volume starts with zero plastic strain and uses prescribed
-  or interpolated heating and temperature.
-- Set `mesh.remesh_bottom_temperature` and optionally
-  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the temperature
-  of added basal material and its adiabat. Fixed temperature faces can use
-  `bc.tbc_reference_depth_*` and `bc.tbc_adiabatic_gradient_*` to evaluate their
-  temperature at the current depth ([#188]).
+- Experimental `mesh.conservative_plstrain_remap` and
+  `mesh.conservative_radiogenic_remap` transfer accumulated plastic strain
+  and volumetric radiogenic power over old and new cell intersections.
+  Newly added volume starts with zero plastic strain and uses its prescribed
+  or interpolated heating.
+- Experimental `mesh.conservative_material_remap` keeps the solid volume of each
+  material and the pore volume through remeshing, and checkpoints save the
+  `material volume fractions`. Each cell that holds more than one material is
+  cut by planes into one region per material, with normals fitted to the
+  neighbor fractions (LVIRA), so that a contact stays about one cell wide
+  through repeated remeshing. `mesh.remesh_bottom_material` sets the material
+  added beneath a restored bottom. A phase change moves each converted marker's
+  share of its material's volume in its cell, and surface deposition adds
+  `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_temperature_remap` corrects sensible heat
+  near changed cells and reports residuals left by local bounds. Nodes
+  supported entirely by unchanged cells keep their interpolated temperature.
+  Set `mesh.remesh_bottom_temperature` and optionally
+  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. Fixed temperature faces can evaluate
+  their temperature at the current depth ([#188]).
+- Improve robustness of shared 2D overlap clipping near coincident edges.
+  This applies to every overlap-based remap, including hydraulic remapping.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

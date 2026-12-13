@@ -2537,10 +2537,12 @@ static void test_heat_remap() {
         ContentRemap::CellTransfer scalar_transfer;
         int visits = 0;
         if (mode == 1)
-            scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered) {
+            scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered,
+                                  const double_vec&) -> std::optional<double> {
                 ++visits;
                 check("pending heat shares covered volume with scalar remapping", covered, m->volume[e]);
                 check("retained target cell has no exterior contribution", uncovered, 0);
+                return std::nullopt;
             };
         remap.transfer(m->param, m->var, old_coordinate, old_connectivity, false, scalar_transfer);
         double_vec pressure_change;

@@ -416,10 +416,23 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath the old bottom by remeshing options 1 "
-         "and 13. Applies to the enabled conservative temperature and radiogenic remaps, using the "
-         "inlet temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
+         "and 13. Applies to the enabled conservative radiogenic, material and temperature remaps, using the "
+         "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
          "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
          "existing transfer and replenishment rules.\n")
+
+        ("mesh.conservative_material_remap", opt::value<bool>(&p.mesh.conservative_material_remap)->default_value(false),
+         "Experimental overlap transfer of cell material volume fractions for constitutive properties. "
+         "Each donor cell that holds more than one material is cut by planes into one region per "
+         "material (nested dissection, at most 9 materials per cell), with normals fitted to the "
+         "fractions of the cells that share a vertex (LVIRA), so that a contact stays about one cell "
+         "wide. Added volume uses the prescribed flat inlet material where available and the replenished "
+         "marker fractions elsewhere. Hydraulic runs transfer pore and solid material volumes together. "
+         "A phase change moves each converted marker's share of its material's volume in its cell; "
+         "volume of a material with no markers in a cell does not convert. Surface deposition adds "
+         "mat.mattype_sediment to the solid of the cell it enlarges, and erosion removes a cell's "
+         "volume at its composition. Under MPI with surface_process_option 1, root then processes "
+         "the surface at every step.\n")
 
         ("mesh.remesh_bottom_temperature", opt::value<double>(&p.mesh.remesh_bottom_temperature)->default_value(std::numeric_limits<double>::quiet_NaN()),
          "Temperature in K of material added beneath the old bottom. Requires remesh_bottom_material. "

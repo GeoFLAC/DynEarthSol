@@ -199,6 +199,7 @@ struct Mesh {
     int remeshing_option;
     bool conservative_plstrain_remap;
     bool conservative_radiogenic_remap;
+    bool conservative_material_remap;
     bool conservative_temperature_remap;
     int remesh_bottom_material;
     double remesh_bottom_temperature;
@@ -1214,6 +1215,7 @@ struct Variables {
     std::vector<MarkerSet*> markersets;
 
     int_vec2D *elemmarkers = nullptr; // for markersets[0] (mattype markers)
+    double_vec2D *material_fractions = nullptr; // conservative composition between remeshes
 
     bool initial_equilibrium_done = false;
     // Cached marker-cell index (when uses_serpentinization_grid(), see
