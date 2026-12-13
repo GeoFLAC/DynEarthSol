@@ -159,6 +159,17 @@ jobs:
         OMP_NUM_THREADS=1 python3 run_end_frames.py ../../dynearthsol2d 2d-ep-irregular.cfg
         "$RUNNER_TEMP/run-end-frames"
 
+    # Duvaut-Lions leaves the stress above the yield limits for a time tau, and shear heating
+    # counts that overstress work. A restart from every frame, frame 0 and the frames around
+    # each remesh included, must continue bit-exactly.
+    - name: test 2d restart from every frame with Duvaut-Lions and shear heating
+      run: >-
+        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
+        "$RUNNER_TEMP/restart-every-frame-duvaut-lions" --jobs 4 --restarts-only
+        --set control.has_duvaut_lions=yes --set 'mat.relaxation_time=[1e10]'
+        --set control.has_shear_heating=yes --set sim.has_output_during_remeshing=yes
+        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
+
     # High-pass damping keeps its mean velocity, rate and averaging time in each checkpoint and
     # interpolates the mean velocity
     # through remeshing. A restart from every frame, frame 0 and the frames around each remesh
