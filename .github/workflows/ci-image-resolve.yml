@@ -10,20 +10,23 @@ name: CI image resolve
 # that run in the image need `packages: read`: a fork's own run may push it
 # private.
 #
+# ci-image-build.yml calls this workflow for every image when a push to master
+# or a pull request changes their files; a caller of the same event and commit
+# waits for that run instead of building the image too.
+#
 # Only push, schedule, workflow_dispatch and same-repository pull_request runs
 # push the image. A fork's pull request whose tag is missing stops in resolve.
 
 permissions:
   contents: read
   packages: read
-  # resolve reads this workflow's own runs (a caller's job grants it too).
+  # resolve reads the runs of ci-image-build.yml (a caller's job grants it too).
   actions: read
 
 on:
   workflow_call:
     inputs:
-      # Each default is in `env` below, where this workflow's own events (which
-      # have no inputs) read it too.
+      # The default is in `env` below.
       name:
         description: The package name under ghcr.io/<owner>/dynearthsol/, one of IMAGES below. Default ci-env.
         type: string
@@ -31,20 +34,6 @@ on:
       image:
         description: The image reference, ghcr.io/<owner>/dynearthsol/<name>:<tag>
         value: ${{ jobs.resolve.outputs.image }}
-
-  push:
-    branches: [ "master" ]
-    paths:
-      - 'docker/Dockerfile.ci'
-      - '.github/workflows/ci-image-resolve.yml'
-
-  # Builds a pull request's own tag; the callers' runs of the same pull
-  # request start at the same time and build it too if it is still missing.
-  pull_request:
-    branches: [ "master" ]
-    paths:
-      - 'docker/Dockerfile.ci'
-      - '.github/workflows/ci-image-resolve.yml'
 
 env:
   NAME: ${{ inputs.name || 'ci-env' }}
@@ -80,8 +69,8 @@ jobs:
           # request runs with a read-only token; a manual run needs write access
           # to the repository.
           CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-          # github.workflow also names the caller in a called workflow.
-          CALLER: ${{ github.workflow != 'CI image resolve' }}
+          # github.workflow names the caller in a called workflow.
+          CALLER: ${{ github.workflow != 'CI image build' }}
           EVENT: ${{ github.event_name }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -114,13 +103,14 @@ jobs:
             echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer must push this branch to ${GITHUB_REPOSITORY}, whose run builds the image."
             exit 1
           fi
-          # A change of Dockerfile.ci starts this workflow's own run and its callers
-          # at once. If each built the missing tag, the tag would end as the last
-          # push and the jobs would pull different images under it; so a caller
-          # waits for the own run of the same event and commit. With none (a
-          # manual run, a push to another branch) or a tag deleted since, it builds.
-          if [[ "$exists" == false && "$CALLER" == true && "$NAME" == ci-env ]]; then
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-image-resolve.yml/runs?event=$EVENT&head_sha=$SHA" \
+          # A change of an image's files starts ci-image-build.yml and the
+          # callers at once. If each built the missing tag, the tag would end
+          # as the last push and the jobs would pull different images under it;
+          # so a caller waits for the ci-image-build.yml run of the same event
+          # and commit. With none (a manual run, a push to another branch) or a
+          # tag deleted since, it builds.
+          if [[ "$exists" == false && "$CALLER" == true ]]; then
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-image-build.yml/runs?event=$EVENT&head_sha=$SHA" \
                     --jq '.workflow_runs[0].id // empty')
             if [[ -n "$run" ]]; then
               url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
