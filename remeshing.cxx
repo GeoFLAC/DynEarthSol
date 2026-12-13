@@ -5057,8 +5057,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     {
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
         if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
-            param.control.has_hydraulic_diffusion && param.control.gravity > 0 &&
-            param.bc.hbc_type[iboundz0] == hbc_no_flow && var.mat->has_partial_saturation) {
+            param.control.has_hydraulic_diffusion && param.control.gravity > 0 && var.mat->has_partial_saturation) {
             using Donor = RemeshScratch::BasalDonor;
             rs.basal_donor.assign(var.nnode, Donor::none);
             for (const auto &face : *var.bfacets[iboundz0]) {

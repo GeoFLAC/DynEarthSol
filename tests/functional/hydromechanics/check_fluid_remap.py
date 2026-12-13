@@ -591,7 +591,7 @@ def hydrostatic_bottom_remap(exe, folder, dim, regular):
                 maximum_pressure_error_pa=pressure_error, added_content_error=added_error)
 
 
-def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_density=False):
+def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_density=False, hbc=0):
     cfg = boundary_remesh_configuration(dim, regular=False)
     law = SaturationLaw('gardner', 1e-3, sr=.1)
     advance, pressure, gravity, density = .125, -500., 10., 1000.
@@ -601,6 +601,7 @@ def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_densi
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(pressure))
     cfg['mat'].update(pore_saturation_options(law))
     cfg['mat'].update(fluid_rho0=f'[{density}]', pore_saturation_storage_option=str(storage_option))
+    cfg['bc'].update(hbc_z0=str(hbc), hbc_val_z0='0')
     if finite_density:
         cfg['control']['hydraulic_content_model'] = '1'
         cfg['mat']['porosity_model'] = '1'
@@ -630,12 +631,16 @@ def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_densi
     entries = re.findall(ledger + r' = (\S+) (\S+) (\S+);', log)
     removed, added, boundary = map(float, entries[0])
     expected = advance*contents[0]/volumes[0]
-    assert boundary == 0
+    if hbc == 1:
+        np.testing.assert_allclose(boundary,0.,rtol=0,atol=64*np.finfo(float).eps*abs(expected))
+    else:
+        assert boundary == 0
     np.testing.assert_allclose(added, expected, rtol=3e-11, atol=1e-13)
-    np.testing.assert_allclose(contents[1]-contents[0]+removed, added, rtol=3e-11, atol=1e-13)
+    np.testing.assert_allclose(contents[1]-contents[0]+removed-boundary, added, rtol=3e-11, atol=1e-13)
     exact = continuation(exe, folder, cfg, rows)
     assert exact > 0
-    return dict(case='unsaturated-bottom', dimension=dim, added=added, expected_added=expected,
+    return dict(case='unsaturated-bottom', dimension=dim, hbc=hbc, added=added, expected_added=expected,
+                boundary_exchange=boundary,
                 maximum_pressure_pa=float(p.max()), maximum_saturation=float(saturation.max()),
                 exact_restart_payloads=exact)
 
@@ -1100,9 +1105,11 @@ def main():
         records.append(local_pressure_remap(exe, output/'matrix-pressure-remap', dim, None, 0, matrix=True))
         print('PASS two local matrix pressure remaps', flush=True)
     else:
-        records.append(unsaturated_bottom_remap(exe, output/'unsaturated-bottom', dim, args.storage_option))
+        for hbc in (0, 1, 3):
+            records.append(unsaturated_bottom_remap(exe, output/f'unsaturated-bottom-{hbc}', dim,
+                                                    args.storage_option, hbc=hbc))
         records.append(mixed_basal_remap(exe, output/'mixed-basal', dim, args.storage_option))
-        print('PASS sealed unsaturated bottom extension', flush=True)
+        print('PASS unsaturated bottom extension with sealed, held or zero flux boundary', flush=True)
     if args.storage_option:
         write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
         return
