@@ -912,7 +912,7 @@ def damage_repair_neighborhood(x, cells, flags, center, threshold):
     raise AssertionError(f'could not create a local mesh repair near {center}')
 
 
-def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *, finite_density=False):
+def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *, finite_density=False, matrix=False):
     cfg = stationary_remesh_configuration(dim)
     cfg['sim'].update(max_steps='0')
     cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
@@ -934,6 +934,8 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='30000', temperature_option='4',
                          temperature_background='273', temperature_anomaly_amplitude='0')
         reset_boundaries(cfg['bc'], tbc='0')
+    if matrix:
+        cfg['mat'].update(matrix_storage='[1e-9]', matrix_exchange='[1e-12]')
     seed = run_model(exe, folder, cfg, 'seed')
     assert seed.ndims == dim
     x, cells, flags = (seed.read_field(0, name) for name in ('coordinate', 'connectivity', 'bcflag'))
@@ -958,6 +960,9 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
     updates = {'coordinate': x, 'coord0': x, 'volume_old': simplex_volumes(x, cells),
                'pore pressure': pressure, 'pending pore pressure increment': increment,
                'steps': 1, 'strain': 0., 'stress': normal}
+    if matrix:
+        centers = x[cells].mean(axis=1)
+        updates['matrix pressure'] = 4e4 + 8e3*np.sin(3*centers[:, 0])*np.cos(4*centers[:, -1])
     if thermal:
         cfg['mat']['therm_cond'] = '[0]'
         updates['temperature'] = cfg.getfloat('bc', 'surface_temperature') + \
@@ -1039,6 +1044,24 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
     target = side_content(x, cells, pressure, increment, flow.read_field(before, 'temperature') if thermal else None)
     actual = side_content(new_x, new_cells, p_new, dp_new, flow.read_field(after, 'temperature') if thermal else None)
     np.testing.assert_allclose(actual, target, rtol=1e-9, atol=1e-16)
+    if matrix:
+        old_matrix = flow.read_field(before, 'matrix pressure').ravel()
+        new_matrix = flow.read_field(after, 'matrix pressure').ravel()
+        np.testing.assert_array_equal(old_matrix, updates['matrix pressure'])
+        np.testing.assert_array_equal(new_matrix[kept], old_matrix[repeated[kept]])
+        assert kept.any() and (~kept).any()
+
+        def matrix_inventory(points, connectivity, p):
+            left = points[connectivity, 0].mean(axis=1) < 4
+            amounts = 1e-9 * simplex_volumes(points, connectivity) * p
+            return np.array([amounts[left].sum(), amounts[~left].sum()])
+
+        target = matrix_inventory(x, cells, old_matrix)
+        actual = matrix_inventory(new_x, new_cells, new_matrix)
+        np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
+        return dict(case='two-matrix-pressure-repairs', retained_cells=int(kept.sum()),
+                    untouched_mobile_nodes=int(untouched.sum()),
+                    matrix_relative_residuals=((actual-target)/target).tolist())
     case = 'two-thermal-pressure-repairs' if thermal else 'two-local-pressure-repairs'
     return dict(case=case, untouched_nodes=int(untouched.sum()),
                 nodes=len(new_x), mobile_residuals=(actual-target)[:, 0].tolist(),
@@ -1074,6 +1097,8 @@ def main():
     if saturation_law is None:
         records.append(local_pressure_remap(exe, output/'thermal-pressure-remap', dim, None, 0, thermal=True))
         print('PASS two local pressure remaps with thermal pressurization', flush=True)
+        records.append(local_pressure_remap(exe, output/'matrix-pressure-remap', dim, None, 0, matrix=True))
+        print('PASS two local matrix pressure remaps', flush=True)
     else:
         records.append(unsaturated_bottom_remap(exe, output/'unsaturated-bottom', dim, args.storage_option))
         records.append(mixed_basal_remap(exe, output/'mixed-basal', dim, args.storage_option))

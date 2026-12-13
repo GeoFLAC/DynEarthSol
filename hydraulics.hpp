@@ -614,7 +614,13 @@ private:
     std::vector<CellBudget> budget;
     double total = 0.0;
     double mapped = 0.0;
-    double matrix_total = 0, matrix_mapped = 0, matrix_magnitude = 0;
+    struct MatrixOverlap {
+        double retained = 0;
+        double uncovered_volume = 0;
+    };
+    double_vec old_matrix_content;
+    std::vector<MatrixOverlap> matrix_overlap;
+    double matrix_total = 0;
     Array2D<double,6*NODES_PER_ELEM> inventory;
     Array2D<double,6> projected;
     uchar_vec rebuilt_inventory_cell;
