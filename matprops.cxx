@@ -711,6 +711,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
         for (int m = 0; m < nmat; ++m)
             if (dilation_angle0[m] > dilation_angle1[m] && dilation_angle1[m] >= 0)
                 dilation_angle1[m] = dilation_angle0[m];
+    relaxation_time = p.mat.relaxation_time;
     cohesion_slope.assign(nmat, 0);
     friction_slope.assign(nmat, 0);
     dilation_slope.assign(nmat, 0);
@@ -2228,4 +2229,9 @@ double MatProps::c_v(int e) const
 double MatProps::d_c(int e) const
 {
     return arithmetic_property(characteristic_distance, e);
+}
+
+double MatProps::tau_dl(int e) const
+{
+    return arithmetic_mean(relaxation_time, elemmarkers[e]);
 }

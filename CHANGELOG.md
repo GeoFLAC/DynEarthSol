@@ -34,6 +34,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Prescribed-pressure faces can use `bc.hbc_reference_depth_*` to specify
   reservoir pressure at a reference depth in metres below `z=0`. The pressure
   at each boundary node follows its current depth ([#209]).
+- Experimental `control.has_duvaut_lions` with the per-material
+  `mat.relaxation_time` relaxes the elasto-plastic return over a time tau
+  (Duvaut-Lions viscoplasticity), so a softening shear band takes a width set
+  by tau instead of by the element size; `examples/core-complex-dl.cfg` shows
+  how to choose tau and the mesh. Default off; tau = 0 is unchanged.
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and

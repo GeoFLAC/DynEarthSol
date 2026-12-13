@@ -807,6 +807,16 @@ static void declare_parameters(opt::Registry &cfg,
          "Pending energy is deposited at the next "
          "physical thermal update, independently of changes in timestep; initial PT equilibration "
          "does not generate heat. Nonnegative dissipation is converted with unit heat fraction.")
+        ("control.has_duvaut_lions", opt::value<bool>(&p.control.has_duvaut_lions)->default_value(false),
+         "Duvaut-Lions viscoplastic regularization of the plastic return (elasto-plastic, and the "
+         "plastic candidate of elasto-visco-plastic). Each step the stress becomes "
+         "(1-w)*elastic trial + w*rate-independent return, and the plastic-strain increment is "
+         "scaled by w, with w = dt/(tau+dt) and tau = mat.relaxation_time. The overstress relaxes "
+         "over tau, which gives a shear band a width set by tau and the loading rate instead of by "
+         "the element size. tau = 0 is the rate-independent return, bit for bit. The initial "
+         "equilibrium solve keeps the rate-independent return. With control.has_shear_heating the "
+         "heat includes the work of the overstress. Not available with control.has_PT, the "
+         "rate-and-state rheologies, or in MPI and GPU builds.")
         ("control.has_darcy_heat_advection", opt::value<bool>(&p.control.has_darcy_heat_advection)->default_value(false),
          "Transport heat with Darcy flow. Requires saturated hydraulics. The low-order spatial scheme "
          "adds numerical diffusion which increases with the cell Peclet number.")
@@ -1625,6 +1635,24 @@ static void declare_parameters(opt::Registry &cfg,
          "Porosity at which shear dilation stops. Zero estimates it from the positive dilation "
          "angles and pls0, pls1. A measured value overrides that estimate per material. "
          "Requires plasticity with evolving porosity.")
+        ("mat.relaxation_time", opt::list()->default_value("[0]"),
+         "Duvaut-Lions relaxation time tau of the materials '[d0, d1, d2, ...]' (in seconds), used "
+         "with control.has_duvaut_lions. tau = eta/G relates it to a viscosity eta for shear modulus G.\n"
+         "tau sets a physical shear-band width W; the band stops depending on the mesh once about 5 "
+         "elements span it (below about 3 it follows the mesh). To choose tau and the mesh: "
+         "(1) pick a target width W and set tau ~ W*dc/(2.3*G*V), with dc the strength lost by softening "
+         "(cohesion0 - cohesion1), G the shear modulus and V the fault slip rate; the prefactor 2.3 "
+         "was measured on examples/core-complex-dl.cfg, where tau = 3.3e8 s and V ~ 2e-9 m/s give "
+         "W ~ 1.15 km, so treat the formula as a scaling; "
+         "(2) give elements of about W/5 to every place where a fault may start: a refined zone "
+         "(mesh.meshing_option 2) around the initial weak zone, so the band forms on fine elements "
+         "from t = 0, plus MMG plastic-strain refinement (mesh.mmg_metric_refine_coeff, e.g. 100) to "
+         "follow faults as they grow. The refinement acts only after plastic strain builds up, so it "
+         "does not replace the zone: on that example faults that start on the coarse elements "
+         "outside it do not form by 50 kyr; (3) stop the refinement at W/5: its floor is "
+         "sqrt(mesh.smallest_size) * mesh.mmg_remesh_defensive_tiny_ratio * mesh.resolution. A floor "
+         "of W/5 and one of W/7 give widths within 3 %; finer elements only shrink the time step. "
+         "A larger tau costs overstress (12-19 MPa on that example).")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
@@ -2385,6 +2413,7 @@ static void check_mpi_support(const Param& p)
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
     const Feature features[] = {
+        {"control.has_duvaut_lions", p.control.has_duvaut_lions},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"control.has_highpass_damping", p.control.has_highpass_damping},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
@@ -3508,6 +3537,21 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.friction_angle1", p.mat.friction_angle1, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dilation_angle0", p.mat.dilation_angle0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dilation_angle1", p.mat.dilation_angle1, p.mat.nmat, nmat_key, true);
+
+        get_numbers(vm, "mat.relaxation_time", p.mat.relaxation_time, p.mat.nmat, nmat_key, true);
+        for (double tau : p.mat.relaxation_time)
+            if (!(tau >= 0) || !std::isfinite(tau))
+                die(EXIT_CONFIG_VALUE, "mat.relaxation_time must be finite and >= 0.");
+        if (p.control.has_duvaut_lions) {
+            if (p.mat.rheol_type != MatProps::rh_ep && p.mat.rheol_type != MatProps::rh_evp)
+                die(EXIT_CONFIG_VALUE, "control.has_duvaut_lions needs rheology_type elasto-plastic "
+                    "or elasto-visco-plastic (the rate-and-state types are not supported).");
+            if (p.control.has_PT)
+                die(EXIT_CONFIG_VALUE, "control.has_duvaut_lions has not been checked with control.has_PT.");
+#ifdef ACC
+            die(EXIT_CONFIG_VALUE, "control.has_duvaut_lions has not been checked in GPU builds.");
+#endif
+        }
 
         // Hydraulic parameters
         const bool legacy_porosity = !vm.defaulted("mat.porosity");

@@ -339,6 +339,9 @@ public:
     double c_v(int e) const;
     #pragma acc routine seq
     double d_c(int e) const;
+    // Duvaut-Lions relaxation time (control.has_duvaut_lions), marker-weighted
+    #pragma acc routine seq
+    double tau_dl(int e) const;
 
     // The Mohr-Coulomb strength: amc = 2 c sqrt(N_phi), N_phi = (1+sin phi)/(1-sin phi), N_psi
     // likewise for the dilation angle, and the tension cutoff.
@@ -531,6 +534,7 @@ private:
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1, critical_porosity;
+    double_vec relaxation_time;
     // Change of cohesion and friction and dilation angles per unit plastic
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;

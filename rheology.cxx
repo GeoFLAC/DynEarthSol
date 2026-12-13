@@ -2389,6 +2389,53 @@ static void elasto_plastic2d(double bulkm, double shearm,
     rotate_stress2d(p, n1, n2, n3, cos2t, sin2t, s, syy);
 }
 
+// The plastic stress of rh_ep and rh_evp: the rate-independent return of
+// elasto_plastic{,2d}(), relaxed by Duvaut-Lions viscoplasticity when w < 1.
+//
+// Backward Euler on dsigma/dt = -(sigma - sigma_RI)/tau gives
+//   sigma = (1-w) sigma_trial + w sigma_RI,   w = dt/(tau+dt),
+// and the plastic-strain increment is scaled by the same w. The blend is linear, so the
+// irreversible strain that plastic_heat() recovers from the stress change is w times that
+// of the return, and its work includes the overstress. w = 1 (option off or tau = 0)
+// calls the return alone and is bit-identical to it.
+#pragma acc routine seq
+template <typename T>
+static void plastic_candidate(bool is_plane_strain, double w, double bulkm, double shearm,
+                              const double* de, double& depls, T s, double& syy,
+                              int& failure_mode, bool has_hydraulic_diffusion, double& dpp,
+                              const StrengthLaw& law)
+{
+    if (w >= 1) {
+        if (is_plane_strain)
+            elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
+                             has_hydraulic_diffusion, dpp, law);
+        else
+            elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
+                           has_hydraulic_diffusion, dpp, law);
+        return;
+    }
+
+    // The elastic trial, the stress elasto_plastic{,2d}() start their return from.
+    double st[NSTR];
+    for (int i=0; i<NSTR; ++i) st[i] = s[i];
+    double styy = syy;
+    if (has_hydraulic_diffusion)
+        elastic_effective(bulkm, shearm, de, st, dpp, styy);
+    else
+        elastic(bulkm, shearm, de, st, styy);
+
+    if (is_plane_strain)
+        elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
+                         has_hydraulic_diffusion, dpp, law);
+    else
+        elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
+                       has_hydraulic_diffusion, dpp, law);
+
+    for (int i=0; i<NSTR; ++i) s[i] = (1 - w) * st[i] + w * s[i];
+    if (is_plane_strain) syy = (1 - w) * styy + w * syy;
+    depls *= w;
+}
+
 // The strength law of element e at its plastic strain pls, shifted by the
 // Biot-weighted pore pressure q. The piece of the weakening law at pls gives
 // the strength here and is reused by the plastic returns: piece must outlive
@@ -2536,6 +2583,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     const double strain_dt = (param.control.use_global_velocity_scaling &&
                               !trial_reference_geometry && var.motion_dt > 0.0)
         ? var.motion_dt : var.dt;
+    // control.has_duvaut_lions: the plastic return of rh_ep / rh_evp relaxes over
+    // mat.relaxation_time, w = dt/(tau+dt) (plastic_candidate()). The initial equilibrium
+    // solve keeps the rate-independent return.
+    const bool duvaut_lions = param.control.has_duvaut_lions && !initial_equilibrium &&
+                              strain_dt > 0;
     // This step's share of the prescribed-slip eigenstrain; none while the initial
     // stress is equilibrated.
     const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
@@ -2553,7 +2605,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti) \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti, \
+                     duvaut_lions) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
@@ -2748,14 +2801,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                       pore_pressure_shift, start_angles,
                                                       piece);
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
+                                  failure_mode, coupled, dpp, law);
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
@@ -2783,14 +2831,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
+                                  failure_mode, coupled, dpp, law);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // Keep the candidate with the smaller second invariant, but the Maxwell stress only
