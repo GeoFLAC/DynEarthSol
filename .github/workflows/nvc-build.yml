@@ -5,6 +5,10 @@ permissions:
   pull-requests: read
   packages: read
 
+# The build jobs run in nvhpc-build-env:<tag>, where <tag> is a hash of the
+# files the image is built from (job ci-image). A pull request that changes them
+# builds and runs its own tag, and the tag of every other branch stays as it
+# was. Master needs no run: its tag is the merged pull request's.
 on:
   push:
     branches:
@@ -44,86 +48,38 @@ jobs:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            # Check if there is an open PR associated with the current branch
-            PR_COUNT=$(gh pr list --repo ${{ github.repository }} --head ${{ github.ref_name }} --state open --json number | jq length)
-            
+          # A push to a branch with an open PR: the PR's run covers it.
+          skip=false
+          if [[ "$EVENT" == "push" ]]; then
+            PR_COUNT=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number | jq length)
             if [[ "$PR_COUNT" -gt 0 ]]; then
               echo "Open PR found. Skipping this push CI."
-              echo "skip=true" >> $GITHUB_OUTPUT
-            else
-              echo "skip=false" >> $GITHUB_OUTPUT
+              skip=true
             fi
-          else
-            echo "skip=false" >> $GITHUB_OUTPUT
           fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
-  detect-changes:
+  # The image the build jobs run in; see ci-image.yml.
+  ci-image:
     needs: check-duplicate
-    # Only run if the interceptor did not flag to skip
     if: ${{ needs.check-duplicate.outputs.should_skip != 'true' }}
-    runs-on: ubuntu-latest
-    outputs:
-      docker_changed: ${{ steps.filter.outputs.docker_changed }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            docker_changed:
-              - 'docker/**'
-
-  build-and-push-image:
-    needs: detect-changes
-    if: ${{ needs.detect-changes.outputs.docker_changed == 'true' }}
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/ci-image.yml
+    with:
+      name: nvhpc-build-env
+      # The Dockerfile and the files of its COPY line, the build context.
+      files: docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
     permissions:
       contents: read
       packages: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Lowercase repository name
-        id: repo_name
-        run: |
-          echo "REPO_LC=${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./docker/Dockerfile.cuda
-          tags: ghcr.io/${{ env.REPO_LC }}/nvhpc-build-env:latest
-
-          # zstd layers decompress far faster than gzip, which is most of what
-          # "Starting job container" spends its time on. It needs OCI media
-          # types, and the provenance attestation is disabled so the pushed tag
-          # stays a plain image manifest for the runner to pull.
-          outputs: type=image,push=true,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
-          provenance: false
-
-          cache-from: type=registry,ref=ghcr.io/${{ env.REPO_LC }}/nvhpc-build-env:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ env.REPO_LC }}/nvhpc-build-env:buildcache,mode=max,compression=zstd
+      actions: read
 
   nvc-build:
-    needs: [check-duplicate, detect-changes, build-and-push-image]
-    # Skip if the interceptor flagged it (prevents downstream execution)
-    if: |
-      !failure() && !cancelled() &&
-      needs.check-duplicate.outputs.should_skip != 'true'
+    # A skipped ci-image (a push that an open PR covers) skips this job too.
+    needs: ci-image
     runs-on: ubuntu-latest
 
     strategy:
@@ -138,8 +94,7 @@ jobs:
     name: Build ${{ matrix.target_name }}
 
     container:
-      # need lowercase for ghcr.io
-      image: ghcr.io/geoflac/dynearthsol/nvhpc-build-env:latest
+      image: ${{ needs.ci-image.outputs.image }}
 
     steps:
     - uses: actions/checkout@v4
@@ -149,10 +104,15 @@ jobs:
     - name: Fix git safe directory
       run: git config --global --add safe.directory '*'
 
+    # With CXX = nvc++, the Makefile builds MMG with gcc: the action's default.
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
+
     - name: set path for nvc (${{ matrix.ndims }}D)
       # No HDF5_*_DIR: the Makefile finds the paths itself.
       run: |
-        echo "BASE_MAKE=make NVHPC_DIR=$NVHPC_DIR" >> $GITHUB_ENV
+        echo "BASE_MAKE=make NVHPC_DIR=$NVHPC_DIR" >> "$GITHUB_ENV"
 
     - name: make ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80
       run: make clean openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80 -j

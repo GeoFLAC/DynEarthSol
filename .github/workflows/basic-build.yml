@@ -2,6 +2,7 @@ name: Basic build
 
 permissions:
   contents: read
+  packages: read
 
 on:
   push:
@@ -24,19 +25,27 @@ on:
       - '*.py'
 
 jobs:
-  build:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
 
+  build:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
 
     steps:
     # No `submodules:` here: `make` fetches them, the path the README gives a new
     # user.
     - uses: actions/checkout@v4
-    - name: get hdf5
-      run: |
-        echo Install hdf5 ====================
-        sudo apt-get update
-        sudo apt-get install -y libhdf5-serial-dev make pkg-config
+    # In a container the workspace belongs to the runner's user, not root.
+    - name: Fix git safe directory
+      run: git config --global --add safe.directory '*'
     - name: make debug 2d
       run: make clean ndims=2; make ndims=2 opt=0 openmp=0
     - name: make debug 3d
