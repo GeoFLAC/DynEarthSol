@@ -589,6 +589,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Finite-density remeshing restores water mass and sensible heat on local
+  repair patches. Prescribed face pressure is reapplied at the remesh time,
+  and the resulting water and heat exchange is accounted for at the boundary.
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other

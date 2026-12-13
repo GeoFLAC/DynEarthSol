@@ -195,8 +195,9 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, fr
     return result
 
 
-def continuation(exe, folder, cfg, rows):
-    checkpoint = next(r['frame'] for r in rows if r['steps'] == 1)
+def continuation(exe, folder, cfg, rows, checkpoint=None):
+    if checkpoint is None:
+        checkpoint = next(r['frame'] for r in rows if r['steps'] == 1)
     cfg['sim'].update(modelname='continued', is_restarting='true',
         restarting_from_modelname=str(folder/'flow'), restarting_from_frame=str(checkpoint))
     run_des(exe, folder, 'restart', cfg)

@@ -525,13 +525,31 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
     out.mkdir(parents=True,exist_ok=False)
     c = remap_tests
     reports=[]
-    kinds = ('sealed',) if partly_saturated else ('sealed','drained','thermal','explicit','gvs','domain-add','domain-remove')
+    kinds = ('sealed',) if partly_saturated else (
+        'sealed', 'drained', 'thermal', 'explicit', 'gvs', 'domain-add', 'domain-remove',
+        'domain-prescribed', 'domain-prescribed-thermal')
     for kind in kinds:
-        folder=out/kind;folder.mkdir();cfg=c.configuration(kind)
+        prescribed = kind.startswith('domain-prescribed')
+        folder=out/kind;folder.mkdir();cfg=c.configuration('domain-add' if prescribed else kind)
         cfg['control'].update(hydraulic_content_model='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
         cfg['mat']['porosity_model']='1'
         reset_boundaries(cfg['bc'], tbc='0')
         if kind=='thermal':cfg['control'].update(has_thermal_diffusion='true',has_darcy_heat_advection='true')
+        boundary_pressures = {}
+        if prescribed:
+            cfg['sim']['max_steps'] = '2'
+            cfg['control']['gravity'] = '10'
+            cfg['bc'].update(hbc_z0='2', hbc_val_z0='100000')
+            boundary_pressures['z0'] = 100000.
+        if kind == 'domain-prescribed-thermal':
+            cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true',
+                                  has_darcy_heat_advection='true')
+            cfg['ic'].update(temperature_option='4', temperature_background='293', temperature_anomaly_amplitude='0')
+            jump = .00075/YEAR2SEC
+            cfg['bc'].update(hbc_z1='2', hbc_val_z1='80000', num_hbc_period_z0='3',
+                             hbc_period_z0_time_in_yr=json.dumps([0, jump, jump]),
+                             hbc_period_z0_ratio='[0.5, 0.5, 1]')
+            boundary_pressures['z1'] = 80000.
         if partly_saturated:
             cfg['control']['gravity'] = '0'
             cfg['ic'].update(pore_pressure_option='2',pore_pressure_value='-50000',has_body_force_adjustment='false')
@@ -555,6 +573,7 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
         buffers=re.findall(r'Numerical buffer remap: removed/added/reset \[kg\] = (\S+) (\S+) (\S+)',log)
         assert len(solids)==len(buffers)==len(masses)==len(heats)==len(pairs),(kind,len(masses),len(pairs))
         worst=0.;topologies=0
+        boundary_remaps = []
         def state(frame):
             mass=model.read_field(frame,'fluid mass');capacity=model.read_field(frame,'solid heat capacity');t=model.read_field(frame,'temperature')
             return dict(mass=float(mass.sum()),buffer=float(model.read_field(frame,'hydraulic split buffer').sum()),
@@ -562,6 +581,25 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
                 cells=model.read_field(frame,'connectivity'),nodes=model.read_field(frame,'coordinate'))
         for (before,after),mi,ei,si,bi in zip(pairs,masses,heats,solids,buffers):
             x,y=state(before['frame']),state(after['frame']);removed,added,boundary,reset=map(float,mi);eremoved,eadded,carried,reaction=map(float,ei)
+            if kind == 'sealed':
+                assert boundary == carried == 0
+            if prescribed:
+                assert (before['steps'], before['time']) == (after['steps'], after['time'])
+                assert before['time'] >= .001 and added > 0
+                for row in (before, after):
+                    flags = model.read_field(row['frame'], 'bcflag')
+                    pressure = model.read_field(row['frame'], 'pore pressure')
+                    for face, value in boundary_pressures.items():
+                        nodes = (flags & c.PRESSURE_FACES[face]) != 0
+                        assert nodes.any()
+                        np.testing.assert_array_equal(pressure[nodes], value)
+                # Same accepted step: reservoir exchange belongs to the remap ledger.
+                np.testing.assert_array_equal(model.read_field(before['frame'], 'fluid mass balance'),
+                                              model.read_field(after['frame'], 'fluid mass balance'))
+                boundary_remaps.append(dict(time=after['time'], removed=removed, added=added,
+                                            exchange=boundary, carried_heat=carried,
+                                            mass_residual=y['mass']-x['mass']+removed-added-boundary,
+                                            heat_residual=y['energy']-x['energy']+eremoved-eadded-carried-reaction))
             if partly_saturated:
                 for row in (before,after):
                     saturation = model.read_field(row['frame'],'pore saturation')
@@ -577,8 +615,18 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
             worst=max(worst,mass_error,heat_error)
             topologies+=not np.array_equal(x['cells'],y['cells']) or not np.array_equal(x['nodes'],y['nodes'])
         assert topologies
-        exact=0 if kind.startswith('domain') else c.continuation(exe,folder,cfg,rows)
-        reports.append(dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact))
+        if prescribed:
+            assert boundary_remaps[0]['exchange'] != 0
+            checkpoint = pairs[0][1]['frame']
+            exact = c.continuation(exe, folder, cfg, rows, checkpoint=checkpoint)
+            assert exact and any(row['steps'] > pairs[0][1]['steps']
+                                 for row in scan_frames(str(folder/'continued')))
+        else:
+            exact = 0 if kind.startswith('domain') else c.continuation(exe, folder, cfg, rows)
+        report = dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact)
+        if prescribed:
+            report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
+        reports.append(report)
         print('PASS',kind,worst,exact,flush=True)
     if not partly_saturated:
         reports.append(c.local_pressure_remap(exe, out/'two-repairs', int(model.ndims), None, 0,

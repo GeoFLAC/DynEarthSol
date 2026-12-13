@@ -2694,13 +2694,20 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             }
         }
     }
+    // Keep the interpolated pressure as the constitutive reference while
+    // reconstructing the inventory against the actual face pressure.
+    double_vec recovered_pressure(*var.ppressure);
     uint_vec free_p(var.nnode), free_t(var.nnode);
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
+    double boundary_value[nbdrytypes_hydro] = {};
+    if (faces.prescribed) hydraulic_boundary_values(param.bc, var, 0, 0, boundary_value);
     for (int n = 0; n < var.nnode; ++n) {
+        const int side = pressure_boundary(n, var, faces, porous_tags);
+        free_p[n] = side < 0;
+        prescribed_pressure(faces, side, boundary_value, recovered_pressure[n]);
         double fixed;
-        free_p[n] = pressure_boundary(n, var, faces, porous_tags) < 0;
         free_t[n] = thermal && !prescribed_temperature(param,var,n,fixed);
         if (!(target[n][0] >= 0 && target[n][2] > 0 && target[n][3] >= 0 &&
               target[n][4] > 0 && volume[n] > 0))
@@ -2726,7 +2733,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         if (active[n]) continue;
         double mp, mt;
         const double t = (*var.temperature)[n];
-        const double mass = current_fluid_content(param,var,n,(*var.ppressure)[n],t,mp,mt);
+        const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
         const double energy = (target[n][3]+cf*(free_p[n] ? mass : target[n][0]))*t;
         // Constitutive changes can alter the inventory of a coincident cell.
         const auto different = [roundoff](double a, double b) {
@@ -2737,7 +2744,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     }
 
     uchar_vec visited_cell(var.nelem,0);
-    double_vec pressure_shift(var.nnode,0), temperature_shift(var.nnode,0);
+    double_vec temperature_shift(var.nnode,0);
     double max_pressure_shift = 0, max_temperature_shift = 0;
     int patches = 0;
     int_vec patch;
@@ -2774,7 +2781,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             for (int i = 0; i < 2; ++i)
                 for (int j = 0; j < 2; ++j) jacobian[i][j] = 0;
             for (int n : patch) {
-                const double p = (*var.ppressure)[n]+free_p[n]*dp, t = (*var.temperature)[n]+free_t[n]*dt;
+                const double p = recovered_pressure[n]+free_p[n]*dp, t = (*var.temperature)[n]+free_t[n]*dt;
                 double mp, mt;
                 const double mass = current_fluid_content(param,var,n,p,t,mp,mt);
                 if (!(mass >= 0 && std::isfinite(mass) && t > 0 && std::isfinite(t))) return false;
@@ -2827,7 +2834,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         }
         if (!converged) die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
         for (int n : patch) {
-            if (free_p[n]) pressure_shift[n] = dp;
+            if (free_p[n] && dp != 0) recovered_pressure[n] += dp;
             if (free_t[n]) temperature_shift[n] = dt;
         }
         max_pressure_shift = std::max(max_pressure_shift,std::fabs(dp));
@@ -2838,7 +2845,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     for (int n = 0; n < var.nnode; ++n) {
         double mp, mt;
         const double t = (*var.temperature)[n]+temperature_shift[n];
-        const double mass = current_fluid_content(param,var,n,(*var.ppressure)[n]+pressure_shift[n],t,mp,mt);
+        const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
         const double water_reaction = free_p[n] ? 0 : mass-target[n][0];
         const double heat_reaction = cf*t*water_reaction;
         const double energy = (target[n][3]+cf*mass)*t;
@@ -2850,24 +2857,24 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     if (std::fabs(remaining_mass.sum-mass_scale-boundary.sum) > 2*mass_tolerance ||
         std::fabs(remaining_heat.sum-heat_scale-carried.sum-reaction.sum) > 2*heat_tolerance)
         die(EXIT_INTERNAL_ASSERT,"Fluid remap fails its physical inventory constraints.");
-    for (int n = 0; n < var.nnode; ++n) {
-        if (pressure_shift[n] != 0) {
-            (*var.ppressure)[n] += pressure_shift[n];
-            (*var.dppressure)[n] -= pressure_shift[n];
-        }
-        if (temperature_shift[n] != 0) (*var.temperature)[n] += temperature_shift[n];
-        (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][5]/volume[n];
-        (*var.fluid_split)[n] = free_p[n] ? target[n][1] : 0;
-    }
     for (int e = 0; e < var.nelem; ++e) {
         double pressure_change = 0, temperature_change = 0;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = (*var.connectivity)[e][j];
-            pressure_change += pressure_shift[n]/NODES_PER_ELEM;
+            pressure_change += (recovered_pressure[n]-(*var.ppressure)[n])/NODES_PER_ELEM;
             temperature_change += temperature_shift[n]/NODES_PER_ELEM;
         }
         (*var.pore_strain)[e] += var.mat->beta_mineral(e)*pressure_change-
                                    var.mat->alpha_solid(e)*temperature_change;
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        const double pressure_change = recovered_pressure[n]-(*var.ppressure)[n];
+        // Keep the pending fixed-stress reference p + dp.
+        if (pressure_change != 0) (*var.dppressure)[n] -= pressure_change;
+        (*var.ppressure)[n] = recovered_pressure[n];
+        if (temperature_shift[n] != 0) (*var.temperature)[n] += temperature_shift[n];
+        (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][5]/volume[n];
+        (*var.fluid_split)[n] = free_p[n] ? target[n][1] : 0;
     }
     CompensatedSum actual;
     for (int n = 0; n < var.nnode; ++n) actual.add(nodal_fluid_mass(param,var,n));
