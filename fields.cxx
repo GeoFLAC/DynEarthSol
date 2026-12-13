@@ -76,7 +76,7 @@ void allocate_variables(const Param &param, Variables& var)
     var.force = new array_t(n, 0);
     var.force_residual = new array_t(n, 0);
     if (param.control.has_PT) var.PT_force_residual_valid = false;
-    var.vel_mean = param.control.has_highpass_damping ? new array_t(n, 0) : nullptr;
+    if (param.control.has_highpass_damping) var.vel_mean = new array_t(n, 0);
 
     var.strain_rate = new tensor_t(e, 0);
 

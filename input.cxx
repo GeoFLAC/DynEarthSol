@@ -618,8 +618,8 @@ static void declare_parameters(opt::Registry &cfg,
          "with damping ratio alpha/(2*omega). It removes the strain-rate noise radiated by\n"
          "slipping faults, at no cost in dt. Acts on top of control.damping_option. It adds no\n"
          "length scale, so it does not make shear bands mesh-independent. Needs\n"
-         "control.is_quasi_static and not control.has_PT. vel_mean is interpolated\n"
-         "through remeshing like vel and is checkpointed.\n")
+         "control.is_quasi_static and not control.has_PT, and is not available in MPI or GPU\n"
+         "builds. vel_mean is interpolated through remeshing like vel and is checkpointed.\n")
         ("control.highpass_damping_alpha", opt::value<double>(&p.control.highpass_damping_alpha)->default_value(0),
          "alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
          "c = max boundary velocity (or control.characteristic_speed) * control.inertial_scaling\n"
@@ -2100,6 +2100,7 @@ static void check_mpi_support(const Param& p)
         {"heat point sources", p.heat_point_sources.enabled},
         {"fluid injected at a temperature", !p.fluid_point_sources.temperature.empty()},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
+        {"control.has_highpass_damping", p.control.has_highpass_damping},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
     for (const Feature& feature : features) {
