@@ -829,7 +829,31 @@ void prepare_pore_recovery(const Variables &var)
     if (invalid) die(EXIT_RUNTIME_NAN,"Invalid pore recovery temperature or rate.");
 }
 
-void update_porosity(const Variables &var)
+#pragma acc routine seq
+static double plastic_pore_strain_increment(double gap, double volume)
+{
+    if (volume == 0) return 0;
+    if (!(gap > 0 && volume < gap && std::isfinite(volume)))
+        return std::numeric_limits<double>::quiet_NaN();
+    return -std::log1p(-volume/gap);
+}
+
+static void commit_plastic_pore_content(const Variables &var)
+{
+    if (!var.pending_plastic_pore_content) return;
+    const int nelem = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
+    for (int e = 0; e < nelem; ++e) {
+        if (!hydraulic_element(*var.mat, e)) continue;
+        (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
+        (*var.pending_plastic_pore_content)[e] = 0;
+    }
+}
+
+void update_porosity(const Param &param, const Variables &var)
 {
     if (!var.pore_strain) return;
     int invalid = 0;
@@ -842,11 +866,15 @@ void update_porosity(const Variables &var)
         double dp = 0;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             dp -= (*var.dppressure)[conn[i]] / NODES_PER_ELEM;
-        const double eps = (*var.pore_strain)[e] + var.dt * trace((*var.strain_rate)[e])
-                         + var.mat->beta_mineral(e) * dp
-                         - var.mat->alpha_solid(e) * hydraulic_temperature_change(var, e)
-                         - (var.pore_recovery ? (*var.pore_recovery)[e] : 0);
-        const double phi = biot_porosity(var.mat->phi0(e), var.mat->alpha_biot(e), eps);
+        const double alpha = var.mat->alpha_biot(e), phi0 = var.mat->phi0(e);
+        double eps = (*var.pore_strain)[e] + var.dt * trace((*var.strain_rate)[e])
+                   + var.mat->beta_mineral(e) * dp
+                   - var.mat->alpha_solid(e) * hydraulic_temperature_change(var, e)
+                   - (var.pore_recovery ? (*var.pore_recovery)[e] : 0);
+        if (var.pending_plastic_pore_content && (*var.pending_plastic_pore_content)[e] != 0)
+            eps += plastic_pore_strain_increment((alpha-phi0)*std::exp(-eps),
+                                                (*var.pending_plastic_pore_content)[e]);
+        const double phi = biot_porosity(phi0, alpha, eps);
         (*var.etmp)[e] = eps;
         if (!biot_porosity_valid(*var.mat, e, phi) || !std::isfinite(eps))
             invalid = 1;
@@ -863,6 +891,7 @@ void update_porosity(const Variables &var)
         (*var.pore_strain)[e] = (*var.etmp)[e];
         if (var.pore_dilation) update_pore_dilation(var, e, (*var.pore_recovery)[e]);
     }
+    commit_plastic_pore_content(var);
 }
 
 void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& stress,
@@ -1230,21 +1259,6 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
     return nodal * ratio;
 }
 
-static void commit_plastic_pore_content(const Variables &var)
-{
-    if (!var.pending_plastic_pore_content) return;
-    const int nelem = mpi_element_end(var);
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(nelem)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(nelem)
-    for (int e = 0; e < nelem; ++e) {
-        if (!hydraulic_element(*var.mat, e)) continue;
-        (*var.plastic_pore_content)[e] += (*var.pending_plastic_pore_content)[e];
-        (*var.pending_plastic_pore_content)[e] = 0;
-    }
-}
-
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &p, double_vec &dp, double_vec &rate,
                          elem_cache &work, tensor_t &stress, double_vec &old_stress)
@@ -1304,7 +1318,7 @@ void update_pore_pressure(const Param &param, const Variables &var,
                       coefficients.get(), porous_tags, flux, law_table.get());
         start = stop;
     }
-    commit_plastic_pore_content(var);
+    if (!var.pore_strain || hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
 
@@ -1659,9 +1673,10 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 // as a strain so transport and the saved porosity use the same law.
                 const double gap = (var.mat->alpha_biot(e)-r[fluid_phi]) *
                                    std::exp(r[fluid_recovery]-r[fluid_log_volume]);
-                if (!(gap > 0 && plastic < gap && std::isfinite(plastic)))
+                const double increment = plastic_pore_strain_increment(gap,plastic);
+                if (!std::isfinite(increment))
                     die(EXIT_RUNTIME_NAN,"Plastic pore volume leaves the Biot porosity range.");
-                r[fluid_pore_motion] -= std::log1p(-plastic/gap);
+                r[fluid_pore_motion] += increment;
             }
         }
         deformation = std::max(deformation,std::max(std::fabs(r[fluid_log_volume]),
@@ -2022,7 +2037,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         *var.energy_balance = {change,supplied_heat,well_heat,carried_heat,thermal_reaction,error};
         if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(),var.pending_shear_heat->end(),0.0);
     }
-    commit_plastic_pore_content(var);
+    if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
 namespace {

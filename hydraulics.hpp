@@ -555,7 +555,7 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 // The pieces move with the mesh, so it changes only when they are placed.
 void assemble_well_source(const Param &param, const Variables &var);
 // Advance only accepted physical strain and pressure increments; etmp is scratch.
-void update_porosity(const Variables &var);
+void update_porosity(const Param &param, const Variables &var);
 void prepare_pore_recovery(const Variables &var);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
 void initialize_fluid_content(const Param &param, Variables &var);
