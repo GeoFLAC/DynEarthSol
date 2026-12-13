@@ -4000,7 +4000,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 #ifndef THREED
             prof.elem_reldepth.push_back(top_z - cz);
 #endif
-            const int mt = dominant_material((*var.elemmarkers)[e]);
+            const int mt = dominant_material(var, e);
             prof.elem_mattype.push_back(mt);
             prof.elem_radiogenic_source.push_back((*var.radiogenic_source)[e]);
             col.emplace_back(top_z - cz, mt);
@@ -4687,7 +4687,7 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
 }
 #endif  // !THREED
 
-constexpr double density_reference_temperature = 273.;  // K
+constexpr double sensible_heat_reference = 273.;  // K
 
 using SimplexValues = std::array<double, NODES_PER_ELEM>;
 
@@ -4761,13 +4761,29 @@ struct PrescribedInlet {
     double temperature = 0.;
     std::optional<double> density;
     std::optional<double> radiogenic_power;
+    std::optional<double> sensible_heat;
+    double temperature_reference_depth = 0.;
+    double adiabatic_gradient = 0.;
+    bool swept = false;
 };
+
+double inlet_temperature(const PrescribedInlet &inlet, double z)
+{
+    return adiabatic_temperature(inlet.temperature,inlet.temperature_reference_depth,inlet.adiabatic_gradient,z);
+}
+
+bool legacy_bottom_temperature(const Param &param)
+{
+    return (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+        (!param.mesh.conservative_temperature_remap || !std::isfinite(param.mesh.remesh_bottom_temperature)) &&
+        param.bc.tbc[iboundz0] == 0 && param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+}
 
 // Density of one material at a temperature, as MatProps::rho evaluates it:
 // mat.rho0 applies at 273 K and mat.alpha is the volumetric thermal expansivity.
 double material_density(const Param &param, int material, double temperature)
 {
-    return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - density_reference_temperature));
+    return param.mat.rho0[material] * (1. - param.mat.alpha[material] * (temperature - sensible_heat_reference));
 }
 
 // Convert specific heating to power per bulk volume in the heat equation.
@@ -4782,10 +4798,16 @@ double radiogenic_mass_density(const MatProps &mat, int e)
 PrescribedInlet prescribed_inlet(const Param &param, InletPlane plane, int material, double temperature,
                                  bool uniform_temperature, std::optional<double> specific_heating)
 {
-    PrescribedInlet inlet{plane, material, temperature, {}, {}};
+    PrescribedInlet inlet{plane, material, temperature, {}, {}, {}};
     // A uniform inlet temperature, or a material without thermal expansion, fixes the inflow density.
     if (uniform_temperature || param.mat.alpha[material] == 0.)
         inlet.density = material_density(param, material, temperature);
+    if (param.mesh.conservative_temperature_remap && uniform_temperature) {
+        const double capacity = *inlet.density * param.mat.heat_capacity[material];
+        inlet.sensible_heat = capacity * (temperature - sensible_heat_reference);
+        if (!(capacity > 0.) || !std::isfinite(*inlet.sensible_heat))
+            die(EXIT_RUNTIME_NAN, "Temperature inflow requires finite heat and positive heat capacity.");
+    }
     if (param.mesh.conservative_radiogenic_remap && specific_heating && inlet.density) {
         const double density = *inlet.density;
         inlet.radiogenic_power = *specific_heating * density;
@@ -4821,12 +4843,19 @@ PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
         plane = lower ? std::min(plane, old_coord[n][axis]) : std::max(plane, old_coord[n][axis]);
     if (std::abs(plane - inflow.pos_in[wall]) > 1e-10 * param.mesh.resolution)
         return {};
-    const double temperature = profile.node_temperature.front();
+    const int face = wall < 2 ? iboundx0 + wall : iboundy0 + wall - 2;
+    const bool prescribed = param.bc.tbc[face] == 1;
+    const double temperature = prescribed ? thermal_boundary_value(param, face) : profile.node_temperature.front();
     const double heating = profile.elem_radiogenic_source.front();
     const auto source = uniform_side_values(profile.elem_radiogenic_source, heating) ?
         std::optional<double>{heating} : std::nullopt;
-    return prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
-                            uniform_side_values(profile.node_temperature, temperature), source);
+    auto inlet = prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
+                                  prescribed || uniform_side_values(profile.node_temperature, temperature), source);
+    if (prescribed) {
+        inlet.temperature_reference_depth = param.bc.tbc_reference_depth[face];
+        inlet.adiabatic_gradient = param.bc.tbc_adiabatic_gradient[face];
+    }
+    return inlet;
 }
 
 PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var, const array_t &old_coord)
@@ -4841,11 +4870,65 @@ PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var
     for (std::size_t n = 0; n < old_coord.size(); ++n)
         plane = std::min(plane, old_coord[n][axis]);
     const double tolerance = 1e-10 * param.mesh.resolution;
-    if (plane <= -param.mesh.zlength ||
-        std::any_of(nodes.begin(), nodes.end(), [&](int n) { return old_coord[n][axis] - plane > tolerance; }))
-        return {};
-    return prescribed_inlet(param, {axis, plane, -1.}, material, var.bottom_temperature, true,
-                            param.mat.radiogenic_heat_prod[material]);
+    const bool flat = std::all_of(nodes.begin(), nodes.end(),
+                                   [&](int n) { return old_coord[n][axis] - plane <= tolerance; });
+    if (!param.mesh.conservative_temperature_remap) {
+        if (!flat || plane <= -param.mesh.zlength) return {};
+        return prescribed_inlet(param, {axis, plane, -1.}, material, var.bottom_temperature, true,
+                                param.mat.radiogenic_heat_prod[material]);
+    }
+    const bool specified = std::isfinite(param.mesh.remesh_bottom_temperature);
+    const bool fixed_face = param.bc.tbc[iboundz0] == 1;
+    const bool legacy = legacy_bottom_temperature(param);
+    if (flat ? plane <= -param.mesh.zlength : !specified) return {};
+    const double temperature = specified ? param.mesh.remesh_bottom_temperature :
+        legacy ? var.bottom_temperature : thermal_boundary_value(param, iboundz0);
+    auto inlet = prescribed_inlet(param, {axis, plane, -1.}, material, temperature, specified || fixed_face || legacy,
+                                  param.mat.radiogenic_heat_prod[material]);
+    inlet.swept = !flat;
+    if (std::isfinite(param.mesh.remesh_bottom_temperature_reference_depth)) {
+        inlet.temperature_reference_depth = param.mesh.remesh_bottom_temperature_reference_depth;
+        // d(log T)/d(depth) = alpha*g/Cp for a reversible adiabat at constant material properties.
+        inlet.adiabatic_gradient = param.mat.alpha[material] * param.control.gravity / param.mat.heat_capacity[material];
+    } else if (!specified && fixed_face) {
+        inlet.temperature_reference_depth = param.bc.tbc_reference_depth[iboundz0];
+        inlet.adiabatic_gradient = param.bc.tbc_adiabatic_gradient[iboundz0];
+    }
+    return inlet;
+}
+
+// Extrude the old floor downward. Each vertical prism is tiled by simplices
+// along the same vertex order at shared edges. Its overlap with the new mesh
+// is the added basal region, including where a tilted floor crosses the new one.
+std::pair<array_t,conn_t> basal_sweep(const Param &param, const Variables &var,
+                                     const array_t &coord, const conn_t &connectivity, double minimum_z)
+{
+    const auto &nodes = *var.bnodes[iboundz0];
+    const auto &facets = *var.bfacets[iboundz0];
+    const int count = nodes.size(), z = NDIMS-1;
+    const double lower = std::min(minimum_z,-param.mesh.zlength);
+    int_vec index(coord.size(),-1);
+    array_t points(2*count);
+    for (int n=0; n<count; ++n) {
+        index[nodes[n]] = n;
+        for (int d=0; d<NDIMS; ++d) points[n][d] = points[n+count][d] = coord[nodes[n]][d];
+        points[n+count][z] = lower;
+    }
+    conn_t cells(facets.size()*NODES_PER_FACET);
+    int ncell = 0;
+    for (const auto &[e,f] : facets) {
+        int face[NODES_PER_FACET];
+        for (int j=0; j<NODES_PER_FACET; ++j) face[j] = index[connectivity[e][NODE_OF_FACET[f][j]]];
+        std::sort(face,face+NODES_PER_FACET);
+        for (int split=0; split<NODES_PER_FACET; ++split) {
+            auto cell = cells[ncell];
+            for (int j=0; j<=split; ++j) cell[j] = face[j];
+            for (int j=split; j<NODES_PER_FACET; ++j) cell[j+1] = face[j]+count;
+            if (std::fabs(compute_volume(points.view_const(cell))) > 0.) ++ncell;
+        }
+    }
+    cells.resize(ncell);
+    return {std::move(points),std::move(cells)};
 }
 
 SimplexValues beyond_inlet_plane(const Variables &var, ConstConnAccessor conn, const InletPlane &plane)
@@ -4876,6 +4959,997 @@ std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccesso
         bottom_fraction = simplex_positive_fraction(beyond_inlet_plane(var, conn, *bottom), bottom_moments,
                                                     side ? &inside_side : nullptr);
     return {side_fraction, bottom_fraction};
+}
+
+double inlet_density_fraction(const Param &param, const Variables &var, ConstConnAccessor conn,
+                              const PrescribedInlet &inlet, const SimplexValues &moments, double fraction)
+{
+    if (inlet.adiabatic_gradient == 0.) return fraction;
+    double weighted = 0.;
+    for (int j=0; j<NODES_PER_ELEM; ++j) {
+        if (moments[j] == 0.) continue;
+        const double t = inlet_temperature(inlet,(*var.coord)[conn[j]][NDIMS-1]);
+        const double density = material_density(param,inlet.material,t);
+        if (!(t > 0. && density > 0.) || !std::isfinite(density))
+            die(EXIT_RUNTIME_NAN,"Adiabatic inflow requires finite positive temperature and density.");
+        weighted += moments[j]*density / *inlet.density;
+    }
+    return weighted;
+}
+
+double checked_heat_capacity(const MatProps &mat, int e)
+{
+    const double capacity = mat.vol_heat_capacity(e);
+    if (!(capacity > 0) || !std::isfinite(capacity))
+        die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite positive volumetric heat capacity.");
+    return capacity;
+}
+
+struct TemperatureCell {
+    long double retained_heat = 0;
+    double lower = std::numeric_limits<double>::infinity();
+    double upper = -std::numeric_limits<double>::infinity();
+    SimplexValues exterior{};
+    bool changed = false;
+};
+
+// Heat is in J in 3D, or J per metre out of plane in 2D.
+void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &overlaps,
+                         const array_t &old_coord, const conn_t &old_connectivity,
+                         ConstArrayIndirectAccessor coordinate, const double_vec &old_temperature,
+                         const double_vec &old_capacity, double volume)
+{
+    // A surviving simplex can still share a corrected node with a replaced one.
+    const int old = matching_cell_donor(overlaps,coordinate,old_coord,old_connectivity);
+    if (old >= 0) {
+        const auto conn = old_connectivity[old];
+        const auto vertices = old_coord.view_const(conn);
+        const long double weight = static_cast<long double>(old_capacity[old]) *
+                                   compute_volume(vertices) / NODES_PER_ELEM;
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            cell.retained_heat += weight * (old_temperature[conn[i]] - sensible_heat_reference);
+        return;
+    }
+
+    cell.changed = true;
+    cell.exterior.fill(volume / NODES_PER_ELEM);
+    for (const auto &[old, intersection] : overlaps) {
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            cell.exterior[j] -= intersection.target_moment[j];
+            const double t = old_temperature[old_connectivity[old][j]];
+            cell.retained_heat += static_cast<long double>(intersection.donor_moment[j]) *
+                                  old_capacity[old] * (t - sensible_heat_reference);
+            cell.lower = std::min(cell.lower, t);
+            cell.upper = std::max(cell.upper, t);
+        }
+    }
+    for (double &moment : cell.exterior) {
+        if (moment < -1e-9 * volume)
+            die(EXIT_MESH_QUALITY, "Excess donor shape weight in temperature remapping.");
+        if (moment < 1e-12 * volume) moment = 0;
+    }
+}
+
+long double temperature_cell_target(const Param &param, const Variables &var, int e, const TemperatureCell &cell,
+                                    const PrescribedInlet &side, const PrescribedInlet &bottom,
+                                    const SimplexValues *swept_bottom,
+                                    double_vec &lower_bound, double_vec &upper_bound)
+{
+    const auto conn = (*var.connectivity)[e];
+    const auto &temperature = *var.temperature;
+    const double volume = (*var.volume)[e];
+    long double target = cell.retained_heat;
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = conn[i];
+        lower_bound[n] = std::min(lower_bound[n], cell.lower);
+        upper_bound[n] = std::max(upper_bound[n], cell.upper);
+    }
+    if (std::none_of(cell.exterior.begin(), cell.exterior.end(), [](double moment) { return moment > 0.; }))
+        return target;
+
+    const auto *bottom_plane = bottom.sensible_heat && !swept_bottom ? &bottom.plane : nullptr;
+    // The side inlet owns the corner even when its heat uses the fallback.
+    const auto *side_plane = (side.sensible_heat || (bottom_plane && side.material >= 0)) ?
+        &side.plane : nullptr;
+    SimplexValues side_moments{}, bottom_moments{}, other_moments{};
+    if (side_plane || bottom_plane)
+        inlet_fractions(var, conn, side_plane, bottom_plane,
+                        side.sensible_heat ? &side_moments : nullptr, &bottom_moments);
+    if (swept_bottom && bottom.sensible_heat) bottom_moments = *swept_bottom;
+    double incoming_lower = std::numeric_limits<double>::infinity();
+    double incoming_upper = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = conn[i];
+        const double side_volume = volume * side_moments[i];
+        const double bottom_volume = volume * bottom_moments[i];
+        const auto add_inlet = [&](double supplied, const PrescribedInlet &inlet) {
+            if (supplied <= 0.) return;
+            double t = inlet.temperature, heat = *inlet.sensible_heat;
+            if (inlet.adiabatic_gradient != 0.) {
+                // Integrate the P1 representation of incoming energy over the clipped volume.
+                t = inlet_temperature(inlet, (*var.coord)[n][NDIMS-1]);
+                const int material = inlet.material;
+                double capacity = material_density(param, material, t) * param.mat.heat_capacity[material];
+                if (var.mat->use_saturated_heat_capacity) {
+                    const double phi = param.ic.porosity[material];
+                    capacity = (1. - phi) * capacity + phi * param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                }
+                heat = capacity * (t - sensible_heat_reference);
+                if (!(t > 0. && capacity > 0.) || !std::isfinite(heat))
+                    die(EXIT_RUNTIME_NAN, "Adiabatic inflow requires finite heat and positive temperature and capacity.");
+            }
+            target += static_cast<long double>(heat) * supplied;
+            lower_bound[n] = std::min(lower_bound[n], t);
+            upper_bound[n] = std::max(upper_bound[n], t);
+        };
+        add_inlet(side_volume, side);
+        add_inlet(bottom_volume, bottom);
+        // Any remaining exterior uses the P1 field restored at the boundary.
+        const double other = cell.exterior[i] - side_volume - bottom_volume;
+        if (other < -1e-9 * volume)
+            die(EXIT_MESH_QUALITY, "Inlet heat moments exceed the uncovered shape weights.");
+        if (other >= 1e-12 * volume) {
+            other_moments[i] = other;
+            incoming_lower = std::min(incoming_lower, temperature[n]);
+            incoming_upper = std::max(incoming_upper, temperature[n]);
+        }
+    }
+    if (incoming_lower <= incoming_upper) {
+        const double capacity = checked_heat_capacity(*var.mat, e);
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            if (other_moments[i] == 0.) continue;
+            const int n = conn[i];
+            target += static_cast<long double>(capacity) * other_moments[i] *
+                      (temperature[n] - sensible_heat_reference);
+            lower_bound[n] = std::min(lower_bound[n], incoming_lower);
+            upper_bound[n] = std::max(upper_bound[n], incoming_upper);
+        }
+    }
+    return target;
+}
+
+// Each element offers its heat defect to its own free nodes. Rejected heat
+// may use the free nodes in the same element's vertex neighborhood.
+// Limit the offers simultaneously so the result cannot follow a chain of cells
+// in element order. Including the full nodal capacity accounts for the heat
+// changed in every incident cell, including cells that survived the remesh.
+long double distribute_heat_defects(Variables &var, const int_vec &cells, const uchar_vec &fixed,
+                             const double_vec &lower, const double_vec &upper, const double_vec &capacity,
+                             std::vector<long double> &defect, bool neighbors)
+{
+    auto &temperature = *var.temperature;
+    std::array<double_vec,2> room, received, accepted;
+    for (int sign = 0; sign < 2; ++sign) {
+        room[sign].resize(var.nnode);
+        received[sign].resize(var.nnode,0.);
+        accepted[sign].resize(var.nnode,1.);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        if (fixed[n]) continue;
+        room[0][n] = capacity[n] * (temperature[n] - lower[n]);
+        room[1][n] = capacity[n] * (upper[n] - temperature[n]);
+    }
+
+    int_vec nodes, marked(var.nnode,-1);
+    const auto collect = [&](int e) {
+        nodes.clear();
+        const auto add_nodes = [&](int cell) {
+            const auto conn = (*var.connectivity)[cell];
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = conn[j];
+                if (!fixed[n] && marked[n] != e) {
+                    marked[n] = e;
+                    nodes.push_back(n);
+                }
+            }
+        };
+        add_nodes(e);
+        if (neighbors) {
+            const auto conn = (*var.connectivity)[e];
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = conn[j];
+                const int *support = var.support.patch(n);
+                for (int k = 0; k < var.support.size(n); ++k) add_nodes(support[k]);
+            }
+        }
+    };
+
+    double_vec offer_weight(var.nelem,0.);
+    const auto distribution_weight = [&](int n, int sign) {
+        // Inside the source element each P1 vertex has the same local mass.
+        return neighbors ? room[sign][n] : room[sign][n] / capacity[n];
+    };
+    for (int e : cells) {
+        if (defect[e] == 0.) continue;
+        collect(e);
+        const int sign = defect[e] > 0.;
+        double available = 0.;
+        for (int n : nodes) available += distribution_weight(n,sign);
+        if (available == 0.) continue;
+        const double offer = static_cast<double>(std::fabs(defect[e]));
+        offer_weight[e] = available;
+        for (int n : nodes) received[sign][n] += offer * (distribution_weight(n,sign) / available);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        const double net = received[1][n] - received[0][n];
+        const int sign = net > 0.;
+        if (std::fabs(net) > room[sign][n])
+            accepted[sign][n] = (room[sign][n] + received[1-sign][n]) / received[sign][n];
+    }
+
+    long double remaining = 0.;
+    std::fill(marked.begin(),marked.end(),-1);
+    for (int e : cells) {
+        if (offer_weight[e] != 0.) {
+            collect(e);
+            const int sign = defect[e] > 0.;
+            double placed = 0.;
+            for (int n : nodes) placed += accepted[sign][n] * distribution_weight(n,sign);
+            defect[e] *= 1. - std::min(placed / offer_weight[e],1.);
+        }
+        remaining += std::fabs(defect[e]);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        if (fixed[n]) continue;
+        const double heat = accepted[1][n]*received[1][n] - accepted[0][n]*received[0][n];
+        temperature[n] = std::clamp(temperature[n] + heat / capacity[n],lower[n],upper[n]);
+    }
+    return remaining;
+}
+
+void restore_sensible_heat(const Param &param, Variables &var, const std::vector<TemperatureCell> &cell_heat,
+                           const PrescribedInlet &side, const PrescribedInlet &bottom,
+                           const std::vector<SimplexValues> &swept_bottom)
+{
+    const bool restore_floor = legacy_bottom_temperature(param);
+    const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
+                                     [](double alpha) { return alpha != 0.; });
+    auto &temperature = *var.temperature;
+    uchar_vec fixed(var.nnode, 1);
+    double_vec lower(var.nnode, std::numeric_limits<double>::infinity());
+    double_vec upper(var.nnode, -std::numeric_limits<double>::infinity());
+    std::vector<long double> target(var.nelem);
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto conn = (*var.connectivity)[e];
+        if (!cell_heat[e].changed) {
+            target[e] = cell_heat[e].retained_heat;
+            continue;
+        }
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const int n = conn[j];
+            double value;
+            if (prescribed_temperature(param, var, n, value))
+                temperature[n] = value;
+            else if (!restore_floor || !((*var.bcflag)[n] & BOUNDZ0))
+                fixed[n] = 0;
+        }
+        target[e] = temperature_cell_target(param,var,e,cell_heat[e],side,bottom,
+            swept_bottom.empty() ? nullptr : &swept_bottom[e],lower,upper);
+    }
+
+    double_vec base = temperature;
+    for (int n = 0; n < var.nnode; ++n) {
+        if (!std::isfinite(temperature[n]))
+            die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite nodal temperature.");
+        if (fixed[n]) continue;
+        if (lower[n] > upper[n]) lower[n] = upper[n] = temperature[n];
+        base[n] = std::clamp(temperature[n],lower[n],upper[n]);
+    }
+
+    int_vec cells;
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto conn = (*var.connectivity)[e];
+        bool active = cell_heat[e].changed;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) active = active || !fixed[conn[j]];
+        if (active) cells.push_back(e);
+    }
+    if (cells.empty()) return;
+
+    double_vec capacity(var.nnode);
+    std::vector<long double> defect(var.nelem);
+    constexpr int max_passes = 50;
+    for (int pass = 0; pass < max_passes; ++pass) {
+        std::fill(capacity.begin(),capacity.end(),0.);
+        long double tolerance = 0.;
+        for (int e : cells) {
+            const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
+            const auto conn = (*var.connectivity)[e];
+            long double t = 0., scale = 0.;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = conn[j];
+                capacity[n] += lump;
+                t += base[n] - sensible_heat_reference;
+                scale += std::max(std::fabs(base[n]),sensible_heat_reference);
+            }
+            defect[e] = target[e] - t*lump;
+            const long double roundoff = 8*std::numeric_limits<double>::epsilon()*lump*scale;
+            tolerance += roundoff;
+            if (std::fabs(defect[e]) <= roundoff)
+                defect[e] = 0.;
+        }
+        const double_vec previous = expands ? temperature : double_vec{};
+        temperature = base;
+        long double remaining = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,false);
+        for (int i = 0; i < max_passes && remaining > tolerance; ++i) {
+            const long double next = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,true);
+            if (remaining - next <= tolerance) break;
+            remaining = next;
+        }
+        if (!expands || std::equal(temperature.begin(),temperature.end(),previous.begin(),
+            [](double a, double b) { return std::fabs(a-b) <= 4*std::numeric_limits<double>::epsilon()*std::fabs(a); }))
+            break;
+    }
+
+    long double residual = 0., unplaced = 0., scale = 0.;
+    int unclosed = 0;
+    for (int e : cells) {
+        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
+        const auto conn = (*var.connectivity)[e];
+        long double heat = 0., magnitude = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double t = temperature[conn[j]];
+            heat += t - sensible_heat_reference;
+            magnitude += std::max(std::fabs(t),sensible_heat_reference);
+        }
+        residual += target[e] - heat*lump;
+        scale += magnitude*lump;
+        if (std::fabs(defect[e]) > 8*std::numeric_limits<double>::epsilon()*lump*magnitude) {
+            unplaced += std::fabs(defect[e]);
+            ++unclosed;
+        }
+    }
+    if (unclosed || std::fabs(residual) > 8*std::numeric_limits<double>::epsilon()*scale)
+        std::fprintf(stderr,"Temperature remap: heat residual (target minus actual) %.17Lg %s; "
+                     "unplaced absolute defect %.17Lg across %d cells.\n",
+                     residual,NDIMS == 2 ? "J/m" : "J",unplaced,unclosed);
+}
+
+// Initialize the composition from the same marker weights used by legacy
+// material properties. Each row represents the element's full volume.
+void add_marker_fractions(const int_vec &counts, double volume, double_vec &fractions)
+{
+    const auto count = std::accumulate(counts.begin(), counts.end(), 0);
+    if (count <= 0)
+        die(EXIT_INTERNAL_ASSERT, "No markers to initialize material volume fractions.");
+    for (std::size_t m = 0; m < counts.size(); ++m)
+        fractions[m] += volume * counts[m] / count;
+}
+
+// Cells around each node and the cell centroids, for least-squares fraction gradients.
+struct FractionStencil {
+    int_vec start;   // per node and one past the last, into around
+    int_vec around;
+    array_t center;  // per cell
+};
+
+FractionStencil fraction_stencil(const array_t &coord, const conn_t &connectivity)
+{
+    const int nelem = connectivity.size();
+    const int nnode = coord.size();
+    int_vec start(nnode + 1, 0);
+    for (int e = 0; e < nelem; ++e)
+        for (int i = 0; i < NODES_PER_ELEM; ++i) ++start[connectivity[e][i] + 1];
+    std::partial_sum(start.begin(), start.end(), start.begin());
+    int_vec around(start[nnode]);
+    {
+        int_vec next(start.begin(), start.end() - 1);
+        for (int e = 0; e < nelem; ++e)
+            for (int i = 0; i < NODES_PER_ELEM; ++i) around[next[connectivity[e][i]]++] = e;
+    }
+    array_t center(nelem);
+    for (int e = 0; e < nelem; ++e)
+        for (int d = 0; d < NDIMS; ++d) {
+            center[e][d] = 0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) center[e][d] += coord[connectivity[e][i]][d] / NODES_PER_ELEM;
+        }
+    return {std::move(start), std::move(around), std::move(center)};
+}
+
+// Least-squares gradient of each material's fraction over the cells that share a vertex with
+// cell e, as gradient[d * nmat + m]; a cell that shares k vertices counts k times. Returns false
+// when those cells lie along a line or a plane, which leaves the gradient undetermined.
+bool fraction_gradient(const FractionStencil &stencil, const conn_t &connectivity,
+                       const double_vec2D &fractions, int e, double_vec &rhs, double_vec &gradient)
+{
+    const int nmat = fractions[e].size();
+    const auto conn = connectivity[e];
+    const auto &center = stencil.center;
+    // Normal equations.
+    double a[NDIMS][NDIMS] = {};
+    std::fill(rhs.begin(), rhs.end(), 0.);
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = conn[i];
+        for (int k = stencil.start[n]; k < stencil.start[n + 1]; ++k) {
+            const int c = stencil.around[k];
+            if (c == e) continue;
+            double dx[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) dx[d] = center[c][d] - center[e][d];
+            for (int d = 0; d < NDIMS; ++d) {
+                for (int s = 0; s < NDIMS; ++s) a[d][s] += dx[d] * dx[s];
+                for (int m = 0; m < nmat; ++m) rhs[d * nmat + m] += dx[d] * (fractions[c][m] - fractions[e][m]);
+            }
+        }
+    }
+    double inverse[NDIMS][NDIMS];
+#ifdef THREED
+    inverse[0][0] = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+    inverse[0][1] = a[0][2] * a[2][1] - a[0][1] * a[2][2];
+    inverse[0][2] = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+    inverse[1][0] = a[1][2] * a[2][0] - a[1][0] * a[2][2];
+    inverse[1][1] = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+    inverse[1][2] = a[0][2] * a[1][0] - a[0][0] * a[1][2];
+    inverse[2][0] = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    inverse[2][1] = a[0][1] * a[2][0] - a[0][0] * a[2][1];
+    inverse[2][2] = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    const double det = a[0][0] * inverse[0][0] + a[0][1] * inverse[1][0] + a[0][2] * inverse[2][0];
+    const double scale = a[0][0] + a[1][1] + a[2][2];
+#else
+    inverse[0][0] = a[1][1];
+    inverse[0][1] = -a[0][1];
+    inverse[1][0] = -a[1][0];
+    inverse[1][1] = a[0][0];
+    const double det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    const double scale = a[0][0] + a[1][1];
+#endif
+    if (!(det > 1e-12 * std::pow(scale / NDIMS, NDIMS))) return false;
+    for (int d = 0; d < NDIMS; ++d)
+        for (int m = 0; m < nmat; ++m) {
+            double g = 0;
+            for (int s = 0; s < NDIMS; ++s) g += inverse[d][s] * rhs[s * nmat + m];
+            gradient[d * nmat + m] = g / det;
+        }
+    return true;
+}
+
+// One material's region of a donor cell in a piecewise-linear interface reconstruction.
+struct InterfaceRegion {
+    int material;
+    HalfSpace plane;  // the material's side of its cut; unused in a cell's last region
+    double scale;     // the material's volume over the region's volume; unused in a cell's last region
+};
+
+// The regions of each donor cell in cutting order. A cell with fewer than two regions keeps
+// constant fractions.
+struct FractionInterfaces {
+    const array_t *coord = nullptr;
+    const conn_t *connectivity = nullptr;
+    int_vec first;  // per donor cell and one past the last, into region
+    std::vector<InterfaceRegion> region;
+};
+
+HalfSpace complement(const HalfSpace &half_space)
+{
+    HalfSpace other = half_space;
+    for (int d = 0; d < NDIMS; ++d) other.normal[d] = -half_space.normal[d];
+    other.offset = -half_space.offset;
+    return other;
+}
+
+// A material whose fraction in a cell does not exceed this is spread through the cell.
+constexpr double interface_fraction_floor = 1e-9;
+
+// A convex part of a cell as simplices with their volumes.
+struct CellPieces {
+    using Points = std::array<std::array<double, NDIMS>, NODES_PER_ELEM>;
+    std::vector<Points> simplex;
+    double_vec volume;
+
+    void add(const Points &x)
+    {
+        double a[NDIMS][NDIMS];
+        for (int i = 0; i < NDIMS; ++i)
+            for (int d = 0; d < NDIMS; ++d) a[i][d] = x[i + 1][d] - x[0][d];
+#ifdef THREED
+        const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                         + a[0][1] * (a[1][2] * a[2][0] - a[1][0] * a[2][2])
+                         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+        volume.push_back(std::abs(det) / 6);
+#else
+        volume.push_back(std::abs(a[0][0] * a[1][1] - a[0][1] * a[1][0]) / 2);
+#endif
+        simplex.push_back(x);
+    }
+    // Adds the part of x where the linear function with these vertex values is negative. Each
+    // split is at the zero on the edge between the extreme values, as in
+    // simplex_positive_fraction() and simplex_share().
+    void add_negative(Points x, SimplexValues values)
+    {
+        const auto [lower, upper] = std::minmax_element(values.begin(), values.end());
+        if (*lower >= 0.) return;
+        if (*upper <= 0.) {
+            add(x);
+            return;
+        }
+        const int p = upper - values.begin();
+        const int n = lower - values.begin();
+        const double t = values[p] / (values[p] - values[n]);
+        std::array<double, NDIMS> crossing;
+        for (int d = 0; d < NDIMS; ++d) crossing[d] = x[p][d] + t * (x[n][d] - x[p][d]);
+        const auto keep_p = x[p];
+        const double value_p = values[p];
+        x[p] = crossing;
+        values[p] = 0.;
+        add_negative(x, values);
+        x[p] = keep_p;
+        values[p] = value_p;
+        x[n] = crossing;
+        values[n] = 0.;
+        add_negative(x, values);
+    }
+};
+
+// Fraction of a simplex where the linear function with these vertex values is positive, as
+// simplex_positive_fraction() gives it, in closed form from the sorted values v: the share
+// below a level is piecewise polynomial in the level.
+double simplex_share(SimplexValues v)
+{
+    std::sort(v.begin(), v.end());
+    if (v[NDIMS] <= 0.) return 0.;
+    if (v[0] >= 0.) return 1.;
+#ifdef THREED
+    if (v[1] >= 0.) return 1. + v[0] * v[0] * v[0] / ((v[1] - v[0]) * (v[2] - v[0]) * (v[3] - v[0]));
+    if (v[2] <= 0.) return v[3] * v[3] * v[3] / ((v[3] - v[0]) * (v[3] - v[1]) * (v[3] - v[2]));
+    // The plane cuts a quadrilateral; w is the level of the zero above v[1].
+    const double a = v[1] - v[0], b = v[2] - v[0], c = v[3] - v[0], w = -v[1];
+    return 1. - (a * a + w * (3 * a + w * (3 + w * (a - b - c) / ((b - a) * (c - a))))) / (b * c);
+#else
+    if (v[1] >= 0.) return 1. - v[0] * v[0] / ((v[1] - v[0]) * (v[2] - v[0]));
+    return v[2] * v[2] / ((v[2] - v[0]) * (v[2] - v[1]));
+#endif
+}
+
+// The offset c at which the fraction of a simplex where c + height is positive equals share, the
+// inverse of simplex_share() from the sorted heights h. The share below the level
+// -c grows as a power of the level from h[0] and from h[NDIMS]; in 3D the cubic between h[1] and
+// h[2], where the plane cuts a quadrilateral, takes safeguarded Newton steps.
+double simplex_offset(SimplexValues h, double share)
+{
+    std::sort(h.begin(), h.end());
+    const double below = 1. - share;
+#ifdef THREED
+    const double a = h[1] - h[0], b = h[2] - h[0], c = h[3] - h[0];
+    const double below_1 = a > 0. ? a * a / (b * c) : 0.;
+    const double below_2 = h[3] > h[2] ? 1. - (c - b) * (c - b) / (c * (c - a)) : 1.;
+    if (below <= below_1) return -(h[0] + std::cbrt(below * a * b * c));
+    if (below >= below_2) return -(h[3] - std::cbrt(share * c * (c - a) * (c - b)));
+    const double cubic = (a - b - c) / ((b - a) * (c - a));
+    double lower = 0., upper = b - a;
+    double w = (below - below_1) / (below_2 - below_1) * upper;
+    for (int iteration = 0; iteration < 60; ++iteration) {
+        const double excess = (a * a + w * (3 * a + w * (3 + w * cubic))) / (b * c) - below;
+        if (std::abs(excess) <= 4 * std::numeric_limits<double>::epsilon()) break;
+        if (excess < 0) lower = w;
+        else upper = w;
+        const double slope = (3 * a + w * (6 + 3 * cubic * w)) / (b * c);
+        double next = slope > 0 ? w - excess / slope : .5 * (lower + upper);
+        if (!(next > lower && next < upper)) next = .5 * (lower + upper);
+        const bool settled = std::abs(next - w) <= 4 * std::numeric_limits<double>::epsilon() * (b - a);
+        w = next;
+        if (settled) break;
+    }
+    return -(h[1] + w);
+#else
+    const double below_1 = (h[1] - h[0]) / (h[2] - h[0]);
+    if (below <= below_1) return -(h[0] + std::sqrt(below * (h[1] - h[0]) * (h[2] - h[0])));
+    return -(h[2] - std::sqrt(share * (h[2] - h[0]) * (h[2] - h[1])));
+#endif
+}
+
+// Places the plane, whose origin and normal are set, so that its side of the pieces has the
+// target volume, with the volume on its side from the pieces' vertex heights. A single piece
+// takes the offset from simplex_offset(); several take Illinois regula falsi between the offsets
+// that leave none and all of them on its side. Returns that volume, or 0 when the pieces do not
+// exceed the target.
+double place_plane(const CellPieces &pieces, HalfSpace &plane, double target, double cell_volume,
+                   std::vector<SimplexValues> &heights)
+{
+    double lowest = std::numeric_limits<double>::infinity();
+    double highest = -lowest;
+    heights.resize(pieces.simplex.size());
+    for (std::size_t k = 0; k < pieces.simplex.size(); ++k)
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            double height = 0;
+            for (int d = 0; d < NDIMS; ++d) height += plane.normal[d] * (pieces.simplex[k][i][d] - plane.origin[d]);
+            heights[k][i] = height;
+            lowest = std::min(lowest, height);
+            highest = std::max(highest, height);
+        }
+    if (pieces.simplex.size() == 1) {
+        if (!(pieces.volume[0] > target && highest > lowest)) return 0;
+        plane.offset = simplex_offset(heights[0], target / pieces.volume[0]);
+        SimplexValues values;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) values[i] = plane.offset + heights[0][i];
+        return pieces.volume[0] * simplex_share(values);
+    }
+    const auto excess = [&](double offset) {
+        plane.offset = offset;
+        double volume = 0;
+        for (std::size_t k = 0; k < heights.size(); ++k) {
+            SimplexValues values;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) values[i] = offset + heights[k][i];
+            volume += pieces.volume[k] * simplex_share(values);
+        }
+        return volume - target;
+    };
+    double below = -highest, above = -lowest;
+    double below_excess = -target, above_excess = excess(above);
+    if (!(above_excess > 0)) return 0;
+    double offset = above;
+    int side = 0;
+    for (int iteration = 0; iteration < 100; ++iteration) {
+        offset = (below * above_excess - above * below_excess) / (above_excess - below_excess);
+        if (!(offset > below && offset < above)) offset = .5 * (below + above);
+        const double value = excess(offset);
+        if (std::abs(value) <= 1e-13 * cell_volume || above - below <= 1e-13 * (highest - lowest))
+            break;
+        if (value < 0) {
+            below = offset;
+            below_excess = value;
+            if (side < 0) above_excess *= .5;
+            side = -1;
+        } else {
+            above = offset;
+            above_excess = value;
+            if (side > 0) below_excess *= .5;
+            side = 1;
+        }
+    }
+    return excess(offset) + target;
+}
+
+// LVIRA (Puckett 1991): turns the plane normal to minimize the sum over the neighbor cells of
+// the squared difference between a neighbor's fraction of the material and its share on the
+// plane's side, with the plane placed in the pieces of the cell by place_plane(). Gauss-Newton
+// steps with Levenberg-Marquardt damping, in the plane tangent to the current normal, start from
+// the given normal and keep only steps that lower the sum. They stop when a step lowers the sum
+// by less than a millionth of it.
+void fit_interface_normal(const CellPieces &pieces, HalfSpace &plane, double target, double cell_volume,
+                          const array_t &coord, const conn_t &connectivity, const int_vec &neighbors,
+                          const double_vec2D &fractions, int material, std::vector<SimplexValues> &heights)
+{
+    constexpr int P = NDIMS - 1;
+    constexpr double step = 1e-6;  // finite-difference turn of the normal
+    const int rows = neighbors.size();
+    if (rows < NDIMS) return;
+    const auto residuals = [&](const double *normal, double *r) {
+        std::copy_n(normal, NDIMS, plane.normal);
+        if (!(place_plane(pieces, plane, target, cell_volume, heights) > 0)) return false;
+        for (int i = 0; i < rows; ++i) {
+            const auto conn = connectivity[neighbors[i]];
+            SimplexValues values;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                double value = plane.offset;
+                for (int d = 0; d < NDIMS; ++d) value += plane.normal[d] * (coord[conn[j]][d] - plane.origin[d]);
+                values[j] = value;
+            }
+            r[i] = simplex_share(values) - fractions[neighbors[i]][material];
+        }
+        return true;
+    };
+    const auto turned = [](const double *normal, const double (*tangent)[NDIMS], const double *angle,
+                           double *result) {
+        double norm2 = 0;
+        for (int d = 0; d < NDIMS; ++d) {
+            result[d] = normal[d];
+            for (int p = 0; p < P; ++p) result[d] += angle[p] * tangent[p][d];
+            norm2 += result[d] * result[d];
+        }
+        for (int d = 0; d < NDIMS; ++d) result[d] /= std::sqrt(norm2);
+    };
+    const auto sum_squares = [rows](const double_vec &r) {
+        double sum = 0;
+        for (int i = 0; i < rows; ++i) sum += r[i] * r[i];
+        return sum;
+    };
+
+    double normal[NDIMS];
+    std::copy_n(plane.normal, NDIMS, normal);
+    double_vec r(rows), trial(rows), jacobian(std::size_t(rows) * P);
+    if (!residuals(normal, r.data())) {
+        std::copy_n(normal, NDIMS, plane.normal);
+        return;
+    }
+    double error = sum_squares(r);
+    double damping = 1e-3;
+    for (int iteration = 0; iteration < 30 && error > 0; ++iteration) {
+        double tangent[P][NDIMS];
+#ifdef THREED
+        int axis = 0;
+        for (int d = 1; d < NDIMS; ++d)
+            if (std::abs(normal[d]) < std::abs(normal[axis])) axis = d;
+        double norm2 = 0;
+        for (int d = 0; d < NDIMS; ++d) {
+            // normal x unit vector of the axis
+            tangent[0][d] = (d == (axis + 1) % 3 ? normal[(axis + 2) % 3] :
+                             d == (axis + 2) % 3 ? -normal[(axis + 1) % 3] : 0.);
+            norm2 += tangent[0][d] * tangent[0][d];
+        }
+        for (int d = 0; d < NDIMS; ++d) tangent[0][d] /= std::sqrt(norm2);
+        for (int d = 0; d < NDIMS; ++d)
+            tangent[1][d] = normal[(d + 1) % 3] * tangent[0][(d + 2) % 3] - normal[(d + 2) % 3] * tangent[0][(d + 1) % 3];
+#else
+        tangent[0][0] = -normal[1];
+        tangent[0][1] = normal[0];
+#endif
+        bool differentiable = true;
+        for (int p = 0; p < P && differentiable; ++p) {
+            double angle[P] = {}, shifted[NDIMS];
+            angle[p] = step;
+            turned(normal, tangent, angle, shifted);
+            differentiable = residuals(shifted, trial.data());
+            for (int i = 0; i < rows; ++i) jacobian[std::size_t(i) * P + p] = (trial[i] - r[i]) / step;
+        }
+        if (!differentiable) break;
+        double a[P][P] = {}, g[P] = {};
+        for (int i = 0; i < rows; ++i)
+            for (int p = 0; p < P; ++p) {
+                g[p] += jacobian[std::size_t(i) * P + p] * r[i];
+                for (int q = 0; q < P; ++q) a[p][q] += jacobian[std::size_t(i) * P + p] * jacobian[std::size_t(i) * P + q];
+            }
+        bool sensitive = true;
+        for (int p = 0; p < P; ++p) sensitive = sensitive && a[p][p] > 0;
+        if (!sensitive) break;
+        bool improved = false;
+        const double previous = error;
+        double length = 0;
+        for (int attempt = 0; attempt < 10 && !improved; ++attempt) {
+            double b[P][P], angle[P], candidate[NDIMS];
+            for (int p = 0; p < P; ++p)
+                for (int q = 0; q < P; ++q) b[p][q] = a[p][q] + (p == q ? damping * a[p][p] : 0.);
+#ifdef THREED
+            const double det = b[0][0] * b[1][1] - b[0][1] * b[1][0];
+            angle[0] = -(b[1][1] * g[0] - b[0][1] * g[1]) / det;
+            angle[1] = -(b[0][0] * g[1] - b[1][0] * g[0]) / det;
+#else
+            angle[0] = -g[0] / b[0][0];
+#endif
+            length = 0;
+            for (int p = 0; p < P; ++p) length += angle[p] * angle[p];
+            length = std::sqrt(length);
+            turned(normal, tangent, angle, candidate);
+            if (residuals(candidate, trial.data())) {
+                const double candidate_error = sum_squares(trial);
+                if (candidate_error < error) {
+                    std::copy_n(candidate, NDIMS, normal);
+                    std::swap(r, trial);
+                    error = candidate_error;
+                    damping = std::max(damping / 4, 1e-12);
+                    improved = true;
+                    continue;
+                }
+            }
+            damping *= 4;
+        }
+        if (!improved || length < 1e-10 || previous - error <= 1e-6 * previous) break;
+    }
+    std::copy_n(normal, NDIMS, plane.normal);
+}
+
+// A donor repeated by the new mesh needs no material interface reconstruction.
+std::vector<char> repeated_cells(const array_t &old_coord, const conn_t &old_connectivity,
+                                 const array_t &new_coord, const conn_t &new_connectivity)
+{
+    const int nold = old_connectivity.size();
+    array_t centers(nold);
+    for (int e = 0; e < nold; ++e)
+        for (int d = 0; d < NDIMS; ++d) {
+            centers[e][d] = 0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) centers[e][d] += old_coord[old_connectivity[e][i]][d] / NODES_PER_ELEM;
+        }
+    PointCloud cloud(centers);
+    NANOKDTree tree(NDIMS, cloud);
+    std::vector<char> repeated(nold, 0);
+    for (std::size_t e = 0; e < new_connectivity.size(); ++e) {
+        const auto cell = new_coord.view_const(new_connectivity[e]);
+        double center[NDIMS] = {};
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            for (int d = 0; d < NDIMS; ++d) center[d] += cell[i][d] / NODES_PER_ELEM;
+        std::uint32_t nearest;
+        double center_distance2;
+        tree.knnSearch(center, 1, &nearest, &center_distance2);
+        const auto donor = old_coord.view_const(old_connectivity[nearest]);
+        if (match_simplex_vertices(donor,cell)) repeated[nearest] = 1;
+    }
+    return repeated;
+}
+
+// Piecewise-linear interface reconstruction (Youngs 1982) by nested dissection (Benson 2002):
+// one material after another takes the side of a plane, placed so that this side of what remains
+// of the cell has the material's volume, and the last material takes the rest. Each normal
+// starts from the least-squares gradient of the material's fraction and turns to fit the
+// neighbor fractions (LVIRA). Materials with stronger gradients are cut first. The
+// MAX_OVERLAP_HALF_SPACES + 1 largest fractions above interface_fraction_floor share the cell
+// in proportion to their fractions; any others are spread through the cell. A cell marked in
+// skip keeps constant fractions.
+FractionInterfaces fraction_interfaces(const array_t &coord, const conn_t &connectivity,
+                                       const double_vec2D &fractions, const std::vector<char> &skip)
+{
+    const int nelem = connectivity.size();
+    const int nmat = nelem > 0 ? fractions[0].size() : 0;
+    const FractionStencil stencil = fraction_stencil(coord, connectivity);
+    FractionInterfaces interfaces{&coord, &connectivity, int_vec(nelem + 1, 0), {}};
+    double_vec rhs(NDIMS * nmat), gradient(NDIMS * nmat), magnitude(nmat);
+    int_vec cut, neighbors;
+    CellPieces remaining, rest;
+    std::vector<SimplexValues> heights;
+    for (int e = 0; e < nelem; ++e) {
+        const std::size_t begin = interfaces.region.size();
+        const auto &f = fractions[e];
+        cut.clear();
+        for (int m = 0; m < nmat; ++m)
+            if (f[m] > interface_fraction_floor) cut.push_back(m);
+        if (cut.size() > 1 && !skip[e] && fraction_gradient(stencil, connectivity, fractions, e, rhs, gradient)) {
+            std::stable_sort(cut.begin(), cut.end(), [&](int a, int b) { return f[a] > f[b]; });
+            if (cut.size() > MAX_OVERLAP_HALF_SPACES + 1) cut.resize(MAX_OVERLAP_HALF_SPACES + 1);
+            double share = 0;
+            for (int m : cut) {
+                double norm2 = 0;
+                for (int d = 0; d < NDIMS; ++d) norm2 += gradient[d * nmat + m] * gradient[d * nmat + m];
+                magnitude[m] = std::sqrt(norm2);
+                share += f[m];
+            }
+            std::stable_sort(cut.begin(), cut.end(), [&](int a, int b) { return magnitude[a] > magnitude[b]; });
+            const auto cell = coord.view_const(connectivity[e]);
+            CellPieces::Points corners;
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                for (int d = 0; d < NDIMS; ++d) corners[i][d] = cell[i][d];
+            remaining = {};
+            remaining.add(corners);
+            const double cell_volume = remaining.volume[0];
+            const double length = std::pow(cell_volume, 1. / NDIMS);
+            neighbors.clear();
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                const int n = connectivity[e][i];
+                for (int j = stencil.start[n]; j < stencil.start[n + 1]; ++j)
+                    if (stencil.around[j] != e) neighbors.push_back(stencil.around[j]);
+            }
+            std::sort(neighbors.begin(), neighbors.end());
+            neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+            bool complete = true;
+            for (std::size_t k = 0; k + 1 < cut.size() && complete; ++k) {
+                const int m = cut[k];
+                // A fraction without a direction leaves the cell constant.
+                if (!(magnitude[m] * length > interface_fraction_floor)) {
+                    complete = false;
+                    break;
+                }
+                HalfSpace plane;
+                for (int d = 0; d < NDIMS; ++d) {
+                    plane.origin[d] = stencil.center[e][d];
+                    plane.normal[d] = gradient[d * nmat + m] / magnitude[m];
+                }
+                const double target = f[m] / share * cell_volume;
+                fit_interface_normal(remaining, plane, target, cell_volume, coord, connectivity,
+                                     neighbors, fractions, m, heights);
+                const double region_volume = place_plane(remaining, plane, target, cell_volume, heights);
+                if (!(region_volume > 0)) {
+                    complete = false;
+                    break;
+                }
+                interfaces.region.push_back({m, plane, f[m] * cell_volume / region_volume});
+                // The next material divides what this plane leaves.
+                rest = {};
+                for (std::size_t j = 0; j < remaining.simplex.size(); ++j) {
+                    SimplexValues values;
+                    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                        values[i] = plane.offset;
+                        for (int d = 0; d < NDIMS; ++d)
+                            values[i] += plane.normal[d] * (remaining.simplex[j][i][d] - plane.origin[d]);
+                    }
+                    rest.add_negative(remaining.simplex[j], values);
+                }
+                std::swap(remaining, rest);
+            }
+            if (complete)
+                interfaces.region.push_back({cut.back(), {}, 0.});
+            else
+                interfaces.region.resize(begin);
+        }
+        interfaces.first[e + 1] = interfaces.region.size();
+    }
+    return interfaces;
+}
+
+std::optional<double> transfer_material_fractions(
+    const Param &param, const Variables &var, int e, const double_vec2D &donors,
+    const FractionInterfaces &interfaces, const std::vector<CellOverlap> &overlaps,
+    const double_vec &old_porosity, double uncovered,
+    const PrescribedInlet &side, const PrescribedInlet &bottom, const SimplexValues *swept_bottom)
+{
+    auto &fractions = (*var.material_fractions)[e];
+    const int nmat = fractions.size();
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    // A cell that repeats an old cell takes that cell's fractions and porosity.
+    const auto target = var.coord->view_const((*var.connectivity)[e]);
+    const int whole = matching_cell_donor(overlaps,target,*interfaces.coord,*interfaces.connectivity);
+    if (whole >= 0) {
+        fractions = donors[whole];
+        if (!hydraulic) return std::nullopt;
+        return old_porosity.empty() ? param.ic.porosity.front() : old_porosity[whole];
+    }
+    double pore_volume = 0.;
+    HalfSpace half_spaces[MAX_OVERLAP_HALF_SPACES];
+    for (std::size_t o = 0; o < overlaps.size(); ++o) {
+        const auto &[old, intersection] = overlaps[o];
+        // The overlap pass omits the porosity buffer for a uniform seed.
+        const double phi = !hydraulic ? 0. : old_porosity.empty() ?
+            param.ic.porosity.front() : old_porosity[old];
+        const double volume = intersection.volume;
+        pore_volume += volume * phi;
+        for (int m = 0; m < nmat; ++m)
+            fractions[m] += volume * (1. - phi) * donors[old][m];
+        const int begin = interfaces.first[old];
+        const int end = interfaces.first[old + 1];
+        if (end - begin < 2) continue;
+        // Each region but the last gives its material in proportion to the region's part of the
+        // overlap, and the last material gives up what that adds to the constant transfer above.
+        const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
+        const int last = interfaces.region[end - 1].material;
+        double moved = 0;
+        for (int k = 0; k + 1 < end - begin; ++k) {
+            const auto &region = interfaces.region[begin + k];
+            half_spaces[k] = region.plane;
+            const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
+            const double donor_share = donors[old][region.material];
+            const double change = (1. - phi) * (region.scale * inside - volume * donor_share);
+            fractions[region.material] += change;
+            moved += change;
+            half_spaces[k] = complement(region.plane);
+        }
+        fractions[last] -= moved;
+    }
+    // The last region of a cell meets its overlap only to roundoff.
+    for (double &f : fractions) f = std::max(f, 0.);
+
+    const double volume = (*var.volume)[e];
+    const auto *side_plane = side.material >= 0 ? &side.plane : nullptr;
+    const auto *bottom_plane = bottom.material >= 0 && !swept_bottom ? &bottom.plane : nullptr;
+    if (side_plane || bottom.material >= 0) {
+        auto [side_fraction, bottom_fraction] =
+            inlet_fractions(var, (*var.connectivity)[e], side_plane, bottom_plane);
+        if (swept_bottom)
+            bottom_fraction = std::accumulate(swept_bottom->begin(),swept_bottom->end(),0.);
+        const auto add_inlet = [&](double fraction, int material) {
+            if (fraction <= 0.) return;
+            const double phi = hydraulic ? param.ic.porosity[material] : 0.;
+            pore_volume += volume * fraction * phi;
+            fractions[material] += volume * fraction * (1. - phi);
+        };
+        add_inlet(side_fraction, side.material);
+        add_inlet(bottom_fraction, bottom.material);
+        uncovered -= volume * (side_fraction + bottom_fraction);
+        if (uncovered < -1e-9 * volume)
+            die(EXIT_MESH_QUALITY, "Material inlets exceed the uncovered volume.");
+    }
+    const auto &markers = (*var.elemmarkers)[e];
+    if (uncovered >= 1e-12 * volume) {
+        const double phi = hydraulic ? initial_porosity(param.ic, markers) : 0.;
+        pore_volume += uncovered * phi;
+        add_marker_fractions(markers, uncovered * (1. - phi), fractions);
+    }
+
+    const double solid_volume = std::accumulate(fractions.begin(), fractions.end(), 0.);
+    const double total = solid_volume + pore_volume;
+    if (!(total > 0.) || !std::isfinite(total) || pore_volume < 0. || solid_volume < 0.)
+        die(EXIT_MESH_QUALITY, "Missing or invalid volume in material remapping.");
+    if (solid_volume > 0.) {
+        double &largest = *std::max_element(fractions.begin(),fractions.end());
+        // Apply the same resolution limit as interface reconstruction. Keep
+        // the total solid volume by returning unresolved shares to the largest region.
+        const double unresolved = interface_fraction_floor*solid_volume;
+        for (double &f : fractions)
+            if (&f != &largest && f <= unresolved) {
+                largest += f;
+                f = 0;
+            }
+        for (double &f : fractions) f /= solid_volume;
+    } else {
+        // A pore-only cell has no solid inventory. Keep its constitutive
+        // material label available from the replenished markers.
+        add_marker_fractions(markers, 1., fractions);
+    }
+    if (hydraulic) return pore_volume / total;
+    return std::nullopt;
 }
 
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
@@ -5047,7 +6121,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
 
     PrescribedInlet side_inlet, bottom_inlet;
+    const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
+    std::vector<SimplexValues> swept_bottom;
     double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
+    const bool remap_temperature = param.mesh.conservative_temperature_remap;
+    std::vector<TemperatureCell> cell_heat;
 
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
     // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
@@ -5055,6 +6133,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
     {
+        double_vec2D seed_fractions;
+        if (remap_material && !var.material_fractions) {
+            seed_fractions.assign(var.nelem, double_vec(param.mat.nmat, 0.));
+            for (int e = 0; e < var.nelem; ++e)
+                add_marker_fractions((*var.elemmarkers)[e], 1., seed_fractions[e]);
+        }
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
         if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
             param.control.has_hydraulic_diffusion && param.control.gravity > 0 && var.mat->has_partial_saturation) {
@@ -5064,11 +6148,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 const int e = face.first;
                 if (!hydraulic_element(*var.mat, e)) continue;
                 const auto conn = (*var.connectivity)[e];
-                const auto &markers = (*var.elemmarkers)[e];
                 for (int j = 0; j < NODES_PER_FACET; ++j) {
                     const int n = conn[NODE_OF_FACET[face.second][j]];
                     auto &donor = rs.basal_donor[n];
-                    if (element_effective_saturation(*var.mat, markers, (*var.ppressure)[n]) < 1)
+                    if (element_effective_saturation(*var.mat,e,(*var.ppressure)[n]) < 1)
                         donor = Donor::unsaturated;
                     else if (donor == Donor::none)
                         donor = Donor::saturated;
@@ -5081,10 +6164,21 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             for (int e = 0; e < var.nelem; ++e)
                 old_radiogenic_power[e] = radiogenic_mass_density(*var.mat, e) * (*var.radiogenic_source)[e];
         }
+        double_vec old_temperature, old_heat_capacity;
+        if (remap_temperature) {
+            old_temperature = *var.temperature;
+            if (!std::all_of(old_temperature.begin(), old_temperature.end(),
+                             [](double t) { return std::isfinite(t); }))
+                die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite donor temperature.");
+            old_heat_capacity.resize(var.nelem);
+            for (int e = 0; e < var.nelem; ++e)
+                old_heat_capacity[e] = checked_heat_capacity(*var.mat, e);
+        }
         delete var.mat;
         var.mat = nullptr;
 
         OldMesh old(var);
+        std::pair<array_t,conn_t> bottom_geometry;
 
         const int old_nnode = old.coord.size();
         const int old_nelem = old.connectivity.size();
@@ -5094,13 +6188,24 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        if (!old_radiogenic_power.empty()) {
+        if (remap_temperature || remap_material || !old_radiogenic_power.empty()) {
             side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
             bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
-            if (saturated_heat)
-                for (auto *inlet : {&side_inlet, &bottom_inlet})
-                    if (inlet->radiogenic_power)
-                        *inlet->radiogenic_power *= 1. - param.ic.porosity[inlet->material];
+            if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power))
+                bottom_geometry = basal_sweep(param,var,old.coord,old.connectivity,bottom_inlet.plane.position);
+            if (saturated_heat) {
+                for (auto *inlet : {&side_inlet, &bottom_inlet}) {
+                    if (inlet->material < 0) continue;
+                    const int material = inlet->material;
+                    const double pore = param.ic.porosity[material];
+                    if (inlet->radiogenic_power) *inlet->radiogenic_power *= 1. - pore;
+                    if (inlet->sensible_heat) {
+                        const double fluid = param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                        *inlet->sensible_heat = (1. - pore) * *inlet->sensible_heat +
+                            pore * fluid * (inlet->temperature - sensible_heat_reference);
+                    }
+                }
+            }
         }
 
 #ifdef THREED
@@ -5213,17 +6318,43 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
+        if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power)) {
+            swept_bottom.resize(var.nelem);
+            visit_cell_overlaps(bottom_geometry.first,bottom_geometry.second,*var.coord,*var.connectivity,false,true,
+                [&](int e, const std::vector<CellOverlap> &overlaps, double) {
+                    const double volume = (*var.volume)[e];
+                    for (const auto &overlap : overlaps)
+                        for (int j=0; j<NODES_PER_ELEM; ++j)
+                            swept_bottom[e][j] += overlap.intersection.target_moment[j]/volume;
+                });
+        }
         if (!old_radiogenic_power.empty()) {
             projected_radiogenic_power.resize(var.nelem);
             radiogenic_uncovered_fraction.resize(var.nelem);
         }
+        if (remap_temperature) cell_heat.resize(var.nelem);
+        std::unique_ptr<double_vec2D> old_fractions;
+        if (remap_material) {
+            old_fractions.reset(var.material_fractions);
+            var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
+        }
+        const auto &donors = old_fractions ? *old_fractions : seed_fractions;
+        const FractionInterfaces interfaces = remap_material ?
+            fraction_interfaces(old.coord, old.connectivity, donors,
+                                repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity)) :
+            FractionInterfaces{};
         ContentRemap::CellTransfer transfer_cells;
-        if (rs.old_plstrain || !old_radiogenic_power.empty()) {
-            const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
+        if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() || remap_temperature) {
+            const auto *bottom_plane = bottom_inlet.radiogenic_power && swept_bottom.empty() ? &bottom_inlet.plane : nullptr;
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
-                                 double covered, double uncovered) {
+                                 double covered, double uncovered, const double_vec &old_porosity) {
+                std::optional<double> porosity;
+                if (remap_material)
+                    porosity = transfer_material_fractions(
+                        param, var, e, donors, interfaces, overlaps, old_porosity,
+                        uncovered, side_inlet, bottom_inlet, swept_bottom.empty() ? nullptr : &swept_bottom[e]);
                 if (rs.old_plstrain)
                     (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
                 if (!old_radiogenic_power.empty()) {
@@ -5231,17 +6362,26 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                     projected_radiogenic_power[e] = project_cell_average(overlaps, old_radiogenic_power,
                                                                          covered, uncovered, 0);
                     double unassigned = uncovered;
-                    if ((uncovered > 0. && side_plane) || bottom_plane) {
+                    if ((uncovered > 0. && side_plane) || bottom_inlet.radiogenic_power) {
                         const auto conn = (*var.connectivity)[e];
-                        const auto [side, bottom] = inlet_fractions(var, conn, side_plane, bottom_plane);
+                        SimplexValues side_moments{}, bottom_moments{};
+                        auto [side, bottom] = inlet_fractions(var,conn,side_plane,bottom_plane,
+                            side_inlet.adiabatic_gradient != 0. ? &side_moments : nullptr,
+                            bottom_inlet.adiabatic_gradient != 0. ? &bottom_moments : nullptr);
+                        if (!swept_bottom.empty() && bottom_inlet.radiogenic_power) {
+                            bottom_moments = swept_bottom[e];
+                            bottom = std::accumulate(bottom_moments.begin(),bottom_moments.end(),0.);
+                        }
                         if (side > 0. && side_inlet.radiogenic_power) {
                             const double supplied = std::min(uncovered, volume * side);
-                            projected_radiogenic_power[e] += supplied / volume * *side_inlet.radiogenic_power;
+                            projected_radiogenic_power[e] += inlet_density_fraction(param,var,conn,side_inlet,
+                                side_moments,supplied/volume) * *side_inlet.radiogenic_power;
                             unassigned -= supplied;
                         }
                         if (bottom > 0.) {
                             const double supplied = (*var.volume)[e] * bottom;
-                            projected_radiogenic_power[e] += supplied / volume * *bottom_inlet.radiogenic_power;
+                            projected_radiogenic_power[e] += inlet_density_fraction(param,var,conn,bottom_inlet,
+                                bottom_moments,supplied/volume) * *bottom_inlet.radiogenic_power;
                             if (unassigned - supplied < -1e-9 * volume)
                                 die(EXIT_MESH_QUALITY, "Bottom inflow exceeds the uncovered volume.");
                             unassigned = std::max(0., unassigned - supplied);
@@ -5249,10 +6389,29 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                     }
                     radiogenic_uncovered_fraction[e] = unassigned / volume;
                 }
+                if (remap_temperature)
+                    temperature_overlap(cell_heat[e], overlaps, old.coord, old.connectivity,
+                                        var.coord->view_const((*var.connectivity)[e]), old_temperature,
+                                        old_heat_capacity, (*var.volume)[e]);
+                return porosity;
             };
         }
         fluid_remap.transfer(param, var, old.coord, old.connectivity,
-                             false, transfer_cells);
+                             remap_temperature, transfer_cells);
+        if (remap_material) {
+            double total = 0., different = 0.;
+            for (int e = 0; e < var.nelem; ++e) {
+                const auto &fractions = (*var.material_fractions)[e];
+                const auto &markers = (*var.elemmarkers)[e];
+                const auto fraction_material = std::max_element(fractions.begin(),fractions.end()) - fractions.begin();
+                const auto marker_material = std::max_element(markers.begin(),markers.end()) - markers.begin();
+                const double volume = (*var.volume)[e];
+                total += volume;
+                if (fraction_material != marker_material) different += volume;
+            }
+            std::cout << "    Material remap: marker and fraction dominant materials differ in "
+                      << 100.*different/total << "% of the domain volume\n";
+        }
         rs.old_plstrain.reset();
   
         // old is destroyed before exiting this block
@@ -5292,7 +6451,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (averages)
             restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
     }
-
 
     // Timescale reference for the next remesh's Deborah-number stress blend.
     var.last_remesh_time = var.time;
@@ -5339,13 +6497,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (param.mesh.remeshing_option==1 ||
             param.mesh.remeshing_option==13) {
             /* Reset coord0 of the bottom nodes */
-            const bool reset_bottom_temperature = param.bc.tbc[iboundz0] == 0 &&
-                param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+            const bool reset_bottom_temperature = legacy_bottom_temperature(param);
             int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
             #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_bottom_temperature)
             for (int i=0; i<nbot; ++i) {
                 int n = (*var.bnodes[iboundz0])[i];
                 (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
@@ -5383,9 +6540,13 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     #pragma acc wait
 
     validate_temperature_bcs(param, var, var.temperature);
+    if (remap_temperature) {
+        #pragma acc wait
+        restore_sensible_heat(param, var, cell_heat, side_inlet, bottom_inlet, swept_bottom);
+    }
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
-    // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
+    // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
     if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);

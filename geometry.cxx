@@ -1778,7 +1778,7 @@ double compute_dt(const Param& param, Variables& var)
                 // saturated undrained modulus bounds a partly saturated one, so
                 // this speed bounds that of every saturation.
                 const double sat = var.mat->has_partial_saturation
-                    ? element_residual_saturation(*var.mat, (*var.elemmarkers)[e]) : 1;
+                    ? element_residual_saturation(*var.mat, e) : 1;
                 const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e, sat));
                 dt_hydro_wave = std::min(dt_hydro_wave, minh / (5*speed));
             } else {
@@ -2283,8 +2283,8 @@ constexpr int N = NDIMS + 1;
 #ifdef THREED
 constexpr int MAX_VERTEX = 32;
 #endif
-// The target simplex's faces.
-constexpr int MAX_PLANE = N;
+// The new simplex's faces and the half-spaces of clipped_simplex_volume().
+constexpr int MAX_PLANE = N + MAX_OVERLAP_HALF_SPACES;
 using Point = std::array<Real, NDIMS>;
 using Simplex = std::array<Point, N>;
 // The affine function c[0] + c[1..NDIMS]·x, not negative on the kept side.
@@ -2385,6 +2385,18 @@ static Real evaluate(const Plane &plane, const Point &x)
 }
 
 // A half-space in the frame x' = (x - origin)/scale, with a unit normal.
+static Plane scaled_plane(const HalfSpace &half_space, ConstArrayIndirectAccessor origin, Real scale)
+{
+    Plane plane;
+    Real value = half_space.offset;
+    for (int d = 0; d < NDIMS; ++d) {
+        value += half_space.normal[d]*(Real(origin[0][d])-half_space.origin[d]);
+        plane[d+1] = half_space.normal[d];
+    }
+    plane[0] = value/scale;
+    return plane;
+}
+
 static Real volume(const Simplex &x)
 {
     Point a, b;
@@ -2557,9 +2569,11 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
 }
 #endif
 
-// The overlap in the frame of the source simplex.
+// The overlap of the source simplex with the target simplex and the half-spaces, in the
+// frame of the source simplex.
 static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayIndirectAccessor target,
                                 const Bounds &source_bounds, const Bounds &target_bounds,
+                                const HalfSpace *half_spaces, int half_space_count,
                                 bool integrate_shape_products, bool integrate_first_moments)
 {
     SimplexOverlap result;
@@ -2595,6 +2609,8 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     int plane_count = 0;
     for (int p = 0; p < N; ++p, ++plane_count)
         std::copy_n(current_shape.coefficient[p], N, planes[plane_count].begin());
+    for (int h = 0; h < half_space_count; ++h, ++plane_count)
+        planes[plane_count] = scaled_plane(half_spaces[h], source, scale);
     for (int p = 0; p < plane_count; ++p) {
         tolerance[p] = eps;
         for (int d = 0; d < NDIMS; ++d)
@@ -2603,28 +2619,49 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale,integrate_shape_products,
                 integrate_first_moments);
 #else
-    // Sutherland–Hodgman clipping retains the cyclic order of the polygon.
-    // A line can add at most one vertex to a convex polygon, so the buffers hold
-    // every exact result; a polygon that roundoff bends can add more.
-    Point vertices[2][N + MAX_PLANE];
+    // One pass retains k of n vertices and adds at most 2*min(k,n-k)
+    // crossings, even if roundoff splits the inside arc. Allow all LVIRA cuts.
+    constexpr int capacity = [] {
+        int bound = N;
+        for (int p = 0; p < N + MAX_OVERLAP_HALF_SPACES; ++p) bound += bound / 2;
+        return bound;
+    }();
+    Point vertices[2][capacity];
     std::copy(old.begin(), old.end(), vertices[0]);
     int count = N, active = 0;
-    for (int p = 0; p < N; ++p) {
-        Plane plane;
-        std::copy_n(current_shape.coefficient[p], N, plane.begin());
+    const Real dx = current[1][0]-current[0][0], dy = current[1][1]-current[0][1];
+    const Real sense = std::copysign(Real{1},dx*(current[2][1]-current[0][1]) - dy*(current[2][0]-current[0][0]));
+    const auto same_point = [](const Point &a, const Point &b) {
+        for (int d = 0; d < NDIMS; ++d)
+            if (std::fabs(a[d]-b[d]) > 4*std::numeric_limits<Real>::epsilon()*
+                std::max(std::fabs(a[d]),std::fabs(b[d]))) return false;
+        return true;
+    };
+    for (int p = 0; p < N + half_space_count; ++p) {
+        const Point &start = current[(p+1)%N], &end = current[(p+2)%N];
+        const Real ex = end[0]-start[0], ey = end[1]-start[1];
+        Plane plane{};
+        if (p >= N) plane = scaled_plane(half_spaces[p - N], source, scale);
+        const auto side = [&](const Point &q) {
+            if (p >= N) return evaluate(plane,q);
+            const Real lhs = ex*(q[1]-start[1]), rhs = ey*(q[0]-start[0]);
+            const Real det = lhs - rhs;
+            const Real roundoff = 4*std::numeric_limits<Real>::epsilon()*(std::fabs(lhs)+std::fabs(rhs));
+            return std::fabs(det) <= roundoff ? Real{0} : sense*det;
+        };
         const Point *in = vertices[active];
         Point *out = vertices[1 - active];
         int kept = 0;
-        auto keep = [&](const Point &q) {
-            if (kept == N + MAX_PLANE)
-                die(EXIT_INTERNAL_ASSERT, "Triangle clip exceeds its vertex bound.");
+        const auto keep = [&](const Point &q) {
+            if (kept && same_point(q,out[kept-1])) return;
+            if (kept == capacity) die(EXIT_INTERNAL_ASSERT, "Triangle clip exceeds its vertex bound.");
             out[kept++] = q;
         };
         Point a = in[count - 1];
-        Real av = evaluate(plane, a);
+        Real av = side(a);
         for (int k = 0; k < count; ++k) {
             const Point &b = in[k];
-            const Real bv = evaluate(plane, b);
+            const Real bv = side(b);
             if ((av < 0 && bv > 0) || (av > 0 && bv < 0)) {
                 const Real t = av / (av - bv);
                 keep({a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])});
@@ -2633,6 +2670,7 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
             a = b;
             av = bv;
         }
+        if (kept > 1 && same_point(out[0],out[kept-1])) --kept;
         if (kept < N) return result;
         count = kept;
         active = 1 - active;
@@ -2656,8 +2694,24 @@ SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
     const auto old_bounds = overlap::simplex_bounds(old_coordinate);
     const auto new_bounds = overlap::simplex_bounds(new_coordinate);
     if (overlap::disjoint(old_bounds, new_bounds)) return {};
-    return overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds,
+    return overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, nullptr, 0,
                               integrate_shape_products, integrate_first_moments);
+}
+
+double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
+                              ConstArrayIndirectAccessor new_coordinate,
+                              const HalfSpace *half_spaces, int count, double *donor_moment)
+{
+    if (count > MAX_OVERLAP_HALF_SPACES)
+        die(EXIT_INTERNAL_ASSERT, "Too many half-spaces for a simplex overlap.");
+    const auto old_bounds = overlap::simplex_bounds(old_coordinate);
+    const auto new_bounds = overlap::simplex_bounds(new_coordinate);
+    const SimplexOverlap result = overlap::disjoint(old_bounds, new_bounds) ? SimplexOverlap{} :
+        overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, half_spaces, count,
+                           false, donor_moment != nullptr);
+    if (donor_moment)
+        std::copy_n(result.donor_moment, NODES_PER_ELEM, donor_moment);
+    return result.volume;
 }
 
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
@@ -2742,7 +2796,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
         for (const auto &candidate : candidates) {
             const int old = candidate.first;
             const auto intersection = overlap::intersect(old_coordinate.view_const(old_connectivity[old]),
-                                                         coordinate, bounds[old], target_bounds,
+                                                         coordinate, bounds[old], target_bounds, nullptr, 0,
                                                          integrate_shape_products, integrate_first_moments);
             if (intersection.volume > 0) {
                 overlaps.push_back({old, intersection});
@@ -2781,9 +2835,29 @@ bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAc
     return true;
 }
 
+int matching_cell_donor(const std::vector<CellOverlap> &overlaps, ConstArrayIndirectAccessor cell,
+                        const array_t &old_coord, const conn_t &old_connectivity,
+                        int *current_to_old)
+{
+    const auto largest = std::max_element(overlaps.begin(),overlaps.end(),
+        [](const auto &a, const auto &b) { return a.intersection.volume < b.intersection.volume; });
+    if (largest == overlaps.end()) return -1;
+    const int old = largest->donor;
+    return match_simplex_vertices(old_coord.view_const(old_connectivity[old]),cell,current_to_old) ? old : -1;
+}
+
+int covering_donor(const std::vector<CellOverlap> &overlaps, double volume)
+{
+    for (const auto &[donor, intersection] : overlaps)
+        if (intersection.volume >= (1 - 1e-12) * volume) return donor;
+    return -1;
+}
+
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value)
 {
+    const int whole = covering_donor(overlaps, covered_volume + uncovered_volume);
+    if (whole >= 0) return donor_value[whole];
     double integral = 0;
     for (const auto &[donor, intersection] : overlaps)
         integral += intersection.volume * donor_value[donor];

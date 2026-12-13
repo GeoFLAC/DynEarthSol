@@ -199,7 +199,11 @@ struct Mesh {
     int remeshing_option;
     bool conservative_plstrain_remap;
     bool conservative_radiogenic_remap;
+    bool conservative_material_remap;
+    bool conservative_temperature_remap;
     int remesh_bottom_material;
+    double remesh_bottom_temperature;
+    double remesh_bottom_temperature_reference_depth;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
     double mmg_remesh_active_plstrain;
@@ -337,6 +341,8 @@ struct BC {
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    double tbc_reference_depth[nbdrytypes_hydro] = {};
+    double tbc_adiabatic_gradient[nbdrytypes_hydro] = {};
     bool has_nondefault_temperature_boundary = false;
 
 
@@ -1229,6 +1235,7 @@ struct Variables {
     std::vector<MarkerSet*> markersets;
 
     int_vec2D *elemmarkers = nullptr; // for markersets[0] (mattype markers)
+    double_vec2D *material_fractions = nullptr; // conservative composition between remeshes
 
     bool initial_equilibrium_done = false;
     // Cached marker-cell index (when uses_serpentinization_grid(), see
