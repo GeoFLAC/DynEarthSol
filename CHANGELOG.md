@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Prescribed-pressure faces can use `bc.hbc_reference_depth_*` to specify
+  reservoir pressure at a reference depth in metres below `z=0`. The pressure
+  at each boundary node follows its current depth ([#190]).
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -42,8 +45,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   Newly added volume starts with zero plastic strain and uses its prescribed
   or interpolated heating.
 - Pressure remapping corrects water content and the fixed-stress buffer on
-  separate patches of rebuilt cells and their affected neighbors. Prescribed
-  pressure stays fixed, and each patch reports any unresolved budget error.
+  separate patches in the legacy model. The finite-density model recovers water
+  mass and sensible heat at each node. Prescribed face values remain fixed,
+  with their exchange accounted for in the boundary budget ([#190]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -589,8 +593,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- Finite-density remeshing restores water mass and sensible heat on local
-  repair patches. Prescribed face pressure is reapplied at the remesh time,
+- Finite-density remeshing restores water mass and sensible heat at
+  receiving nodes. Prescribed face pressure is reapplied at the remesh time,
   and the resulting water and heat exchange is accounted for at the boundary.
 - Restoring an impermeable bottom after remeshing preserves the partially
   saturated state of new material at wet and dry contacts. Saturated basal
@@ -1224,3 +1228,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+
+[#190]: https://github.com/GeoFLAC/DynEarthSol/pull/190

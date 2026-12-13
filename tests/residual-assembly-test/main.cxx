@@ -2402,7 +2402,7 @@ static void test_darcy_gravity_limit() {
                 phi[e]+=h*(a+2*b+2*c+d)/6;
             }
         }
-        update_porosity(m->var);
+        update_porosity(m->param,m->var);
         for(int e=0;e<ne;++e) {
             const double actual=m->var.mat->phi(e);
             check("Biot porosity against integrated pore-volume law",actual,phi[e]);
