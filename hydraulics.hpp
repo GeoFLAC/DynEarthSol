@@ -575,7 +575,7 @@ private:
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
     double_vec candidate, candidate_mass;
     double_vec energy, initial_energy, energy_rate, heat_row, heat_source, source_heat, boundary_heat;
-    double_vec candidate_temperature, candidate_energy, pending_energy;
+    double_vec candidate_temperature, candidate_energy, internal_heat;
     array_t initial_velocity;
     double content(const Param &param, const Variables &var, int n, double p, double t,
                    double fraction, double &slope, double *thermal_slope = nullptr) const;
