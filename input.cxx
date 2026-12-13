@@ -450,6 +450,9 @@ static void declare_parameters(opt::Registry &cfg,
          "min_quality remesh trigger instead of triggering another remesh a few steps later. The "
          "trigger itself stays at min_quality. Must be finite and >= 1 (1: repair only below the trigger). "
          "Default 1.5, heuristic.")
+        ("mesh.mmg_remesh_pin_surface", opt::value<bool>(&p.mesh.mmg_remesh_pin_surface)->default_value(true),
+         "Allow MMG to redistribute pure top and bottom nodes when false. The default keeps "
+         "the existing boundary pinning and excludes top cells from size recovery.")
         ("mesh.mmg_remesh_size_recovery_ratio", opt::value<double>(&p.mesh.mmg_remesh_size_recovery_ratio)->default_value(1.4),
          "Size recovery in MMG remeshing. A quiet element (e.g. one that entered at ~resolution "
          "through a restored inflow wall and advected inland) is freed to coarsen when it is finer "

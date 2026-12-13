@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.mmg_remesh_pin_surface = false` lets conservative MMG redistribute
+  pure top and bottom nodes. The existing pinning remains the default.
+
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
