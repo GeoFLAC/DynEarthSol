@@ -56,6 +56,26 @@ def configuration():
     return cfg
 
 
+def long_substeps_check(exe, out, timeout=600):
+    """Retain weak mass increments over many accepted transport substeps."""
+    out.mkdir()
+    cfg = configuration()
+    cfg['sim'].update(max_steps='2', output_step_interval='1')
+    cfg['mesh'].update(xlength='.1', ylength='.1', resolution='.05', smallest_size='.05', largest_size='.05')
+    cfg['control']['fixed_dt'] = '.5'
+    reset_boundaries(cfg['bc'], hbc='0')
+    cfg['bc'].update(hbc_z0='2', hbc_z1='3', hbc_val_z1='-1e-6')
+    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_bulk_modulus='[2.17e9]',
+                      bulk_modulus='[1e10]', shear_modulus='[1e10]', biot_coeff='[1]')
+    cfg['mat'].pop('bulk_modulus_s')
+    model = run_model(exe, out, cfg, 'flow', timeout=timeout)
+    balances = np.array([model.read_field(frame, 'fluid mass balance') for frame in model.frames[1:]])
+    scale = float(model.read_field(model.frames[0], 'fluid mass').sum())
+    assert len(balances) == 2
+    np.testing.assert_allclose(balances[:, -1], 0, atol=512*np.finfo(float).eps*scale, rtol=0)
+    return dict(maximum_relative_mass_defect=float(np.max(np.abs(balances[:, -1]))/scale))
+
+
 def hydrostatic_checks(exe, out, timeout=600):
     out.mkdir()
     cfg = configuration()
@@ -624,13 +644,13 @@ def main():
     parser.add_argument('output',type=Path)
     names = ('mass','heat','remap','lag','shear','transport','hydrostatic',
              'unsaturated','unsaturated-flux','unsaturated-remap')
-    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap'),default=names)
+    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps'),default=names)
     parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
     args = parser.parse_args()
     if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
     output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
     checks = {'mass':mass_checks,'heat':heat_checks,'remap':remap_checks,
-              'large-remap':large_remap_check,'lag':lag_checks,'shear':shear_checks,
+              'large-remap':large_remap_check,'long-substeps':long_substeps_check,'lag':lag_checks,'shear':shear_checks,
             'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,
             'unsaturated-flux':unsaturated_flux_check,
             'unsaturated-remap':partial(remap_checks,partly_saturated=True)}
