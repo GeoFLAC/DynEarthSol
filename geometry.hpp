@@ -44,6 +44,9 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                          const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit);
 
 // Volume-weighted P0 projection with a prescribed value on uncovered volume.
+// Match the same simplex regardless of local vertex numbering.
+bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
+                            int *current_to_old = nullptr);
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value);
 
