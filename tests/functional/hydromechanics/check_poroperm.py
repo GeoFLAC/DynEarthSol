@@ -30,7 +30,7 @@ def main():
     exe, output = args.executable.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     summary = {}
-    for mode in ('fixed', 'remesh', 'thermal-matrix'):
+    for mode in ('fixed', 'remesh', 'thermal-matrix', 'thermal-only'):
         cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
         cfg['mat'].update(porosity_model='1', permeability_model=str(args.permeability_model))
         if args.permeability_model == 2:
@@ -42,6 +42,12 @@ def main():
             cfg['control']['has_thermal_pressurization'] = 'true'
             cfg['bc']['surface_temperature'] = '283'
             cfg['mat'].update(alpha='[3e-5]', matrix_storage='[1e-9]', matrix_exchange='[1e-12]')
+        if mode == 'thermal-only':
+            cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='false', fixed_dt='500')
+            cfg['ic'].update(temperature_option='4', temperature_background='303',
+                             temperature_anomaly_amplitude='0')
+            cfg['bc'].update(tbc_z0='1',tbc_z1='1')
+            cfg['mat']['alpha'] = '[3e-5]'
         case = output / mode
         restart_check(exe, cfg, case, 4, 1, require_remesh=mode == 'remesh')
         model = Dynearthsol(str(case / 'fresh'))
@@ -51,7 +57,9 @@ def main():
         cells = model.read_field(0, 'connectivity')
         strain0 = model.read_field(0, 'strain')[:, :model.ndims].sum(axis=1)
         pressure0 = model.read_field(0, 'pore pressure')[cells].mean(axis=1)
+        temperature0 = model.read_field(0, 'temperature')[cells].mean(axis=1)
         max_phi_error = 0.0
+        max_temperature_change = 0.0
         for frame in model.frames:
             phi = model.read_field(frame, 'porosity')
             perm = model.read_field(frame, 'permeability')
@@ -61,18 +69,25 @@ def main():
             else:
                 expected_k = k0 * (phi / phi0)**3 * ((1 - phi0) / (1 - phi))**2
             np.testing.assert_allclose(perm, expected_k, atol=0, rtol=2e-14)
-            if mode == 'fixed':
+            if mode in ('fixed', 'thermal-only'):
                 strain = model.read_field(frame, 'strain')[:, :model.ndims].sum(axis=1) - strain0
                 dp = model.read_field(frame, 'pore pressure')[cells].mean(axis=1) - pressure0
-                expected_phi = alpha - (alpha - phi0) * np.exp(-strain - dp / grain)
+                thermal_strain = 0.
+                if mode == 'thermal-only':
+                    dT = model.read_field(frame, 'temperature')[cells].mean(axis=1) - temperature0
+                    max_temperature_change = max(max_temperature_change, float(np.abs(dT).max()))
+                    thermal_strain = json.loads(cfg['mat']['alpha'])[0] * dT
+                expected_phi = alpha - (alpha - phi0) * np.exp(-strain - dp / grain + thermal_strain)
                 max_phi_error = max(max_phi_error, float(np.max(np.abs(phi - expected_phi))))
                 np.testing.assert_allclose(phi, expected_phi, atol=5e-13, rtol=0)
         if mode == 'thermal-matrix':
             assert np.isfinite(model.read_field(model.frames[-1], 'matrix pressure')).all()
+        if mode == 'thermal-only':
+            assert max_temperature_change > 1e-8
         assert np.max(np.abs(phi - phi0)) > 1e-8, 'Loaded porosity did not evolve'
         summary[mode] = dict(ndims=int(model.ndims), frames=len(model.frames),
                              phi_min=float(phi.min()), phi_max=float(phi.max()),
-                             max_phi_error=max_phi_error if mode == 'fixed' else None,
+                             max_phi_error=max_phi_error if mode in ('fixed', 'thermal-only') else None,
                              exact_restart=True, changed_mesh=mode == 'remesh')
     write_json(output / 'summary.json', summary)
     print('PASS: Biot porosity, permeability law', args.permeability_model,
