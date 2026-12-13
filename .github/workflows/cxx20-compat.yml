@@ -2,6 +2,7 @@ name: C++20 compatibility
 
 permissions:
   contents: read
+  packages: read
 
 # The code is C++17 but must also compile as C++20 (CONTRIBUTING.md). Each job
 # builds 2D and 3D with the Makefile's standard switched to C++20 and fails on
@@ -22,6 +23,9 @@ on:
       - '.github/workflows/cxx20-compat.yml'
       - '.github/workflows/scripts/cxx20-check.sh'
       - '.github/workflows/scripts/install-debian-deps.sh'
+      - '.github/workflows/ci-image.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -29,6 +33,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The image these jobs run in; see ci-image.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
   gcc:
     runs-on: ubuntu-latest
     # From ECR Public, as in omp-gcc-matrix.
@@ -52,16 +64,23 @@ jobs:
         run: bash .github/workflows/scripts/cxx20-check.sh opt=2 openmp=1
 
   clang:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: install clang, libomp and hdf5
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libomp-dev libhdf5-dev pkg-config
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+          compiler: clang
 
       - name: clang version
         run: clang++ --version
@@ -70,16 +89,28 @@ jobs:
         run: bash .github/workflows/scripts/cxx20-check.sh CXX=clang++ opt=2 openmp=1
 
   mpi:
+    needs: ci-image
     runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+      # Docker's 64 MB /dev/shm is too small for OpenMPI.
+      options: --shm-size=2g
+    env:
+      # A container job runs as root.
+      OMPI_ALLOW_RUN_AS_ROOT: 1
+      OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: 1
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: install MPI, METIS and HDF5
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y openmpi-bin libopenmpi-dev libmetis-dev libhdf5-serial-dev python3-numpy python3-h5py
+      # In a container the workspace belongs to the runner's user, not root.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
 
       - name: build MPI as C++17
         run: |
