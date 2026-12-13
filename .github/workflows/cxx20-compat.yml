@@ -8,8 +8,21 @@ permissions:
 # builds 2D and 3D with the Makefile's standard switched to C++20 and fails on
 # an error or on a C++20 deprecation warning in DES's own sources. g++ and
 # clang report different deprecations, so both run.
+#
+# On master it runs only when the MMG cache key of the clang job changes (the
+# image, the Makefile, the mmg submodule, mmg-cache): no other master run
+# saves that key, and a pull request restores only its own keys and master's.
 
 on:
+  push:
+    branches: [ "master" ]
+    paths:
+      - 'Makefile'
+      - 'mmg'
+      - '.github/workflows/cxx20-compat.yml'
+      - '.github/workflows/ci-image-resolve.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
   pull_request:
     branches: [ "master" ]
     paths:
@@ -19,6 +32,7 @@ on:
       - '**.c'
       - '**.h'
       - 'Makefile'
+      - 'mmg'
       - 'tests/functional/mpi/**'
       - '.github/workflows/cxx20-compat.yml'
       - '.github/workflows/scripts/cxx20-check.sh'
