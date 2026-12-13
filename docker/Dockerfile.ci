@@ -2,9 +2,9 @@
 # numpy/scipy/h5py, clang with libomp, OpenMPI with METIS, and the SEACAS
 # exodus library in /opt/seacas.
 #
-# .github/workflows/ci-image.yml tags the image with a hash of this file alone
-# and builds it from an empty context, so nothing may be COPY'd from the
-# repository. No secrets in ARG or ENV: the image history keeps them.
+# .github/workflows/ci-image-resolve.yml tags the image with a hash of this
+# file alone and builds it from an empty context, so nothing may be COPY'd from
+# the repository. No secrets in ARG or ENV: the image history keeps them.
 #
 #   docker build -t ci-env - < docker/Dockerfile.ci
 #

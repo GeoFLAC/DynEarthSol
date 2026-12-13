@@ -29,10 +29,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The image these jobs run in; see ci-image.yml. Its tag fixes every package version, so
+  # The image these jobs run in; see ci-image-resolve.yml. Its tag fixes every package version, so
   # the old merges' code keeps building on the same tools when the runner image moves on.
   ci-image:
-    uses: ./.github/workflows/ci-image.yml
+    uses: ./.github/workflows/ci-image-resolve.yml
     permissions:
       contents: read
       packages: write

@@ -1,4 +1,4 @@
-name: CI image
+name: CI image resolve
 
 # A CI image, ghcr.io/<owner>/dynearthsol/<name>:<tag>: by default ci-env, the
 # image of the Linux CI jobs, built from docker/Dockerfile.ci. <owner> is the
@@ -42,7 +42,7 @@ on:
     branches: [ "master" ]
     paths:
       - 'docker/Dockerfile.ci'
-      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/ci-image-resolve.yml'
 
   # Builds a pull request's own tag; the callers' runs of the same pull
   # request start at the same time and build it too if it is still missing.
@@ -50,7 +50,7 @@ on:
     branches: [ "master" ]
     paths:
       - 'docker/Dockerfile.ci'
-      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/ci-image-resolve.yml'
 
 env:
   NAME: ${{ inputs.name || 'ci-env' }}
@@ -81,7 +81,7 @@ jobs:
           # to the repository.
           CAN_PUSH: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
           # github.workflow also names the caller in a called workflow.
-          CALLER: ${{ github.workflow != 'CI image' }}
+          CALLER: ${{ github.workflow != 'CI image resolve' }}
           EVENT: ${{ github.event_name }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -115,7 +115,7 @@ jobs:
           # waits for the own run of the same event and commit. With none (a
           # manual run, a push to another branch) or a tag deleted since, it builds.
           if [[ "$exists" == false && "$CALLER" == true && "$NAME" == ci-env ]]; then
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-image.yml/runs?event=$EVENT&head_sha=$SHA" \
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-image-resolve.yml/runs?event=$EVENT&head_sha=$SHA" \
                     --jq '.workflow_runs[0].id // empty')
             if [[ -n "$run" ]]; then
               url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
