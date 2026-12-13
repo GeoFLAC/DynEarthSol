@@ -891,7 +891,9 @@ void update_porosity(const Param &param, const Variables &var)
         (*var.pore_strain)[e] = (*var.etmp)[e];
         if (var.pore_dilation) update_pore_dilation(var, e, (*var.pore_recovery)[e]);
     }
-    commit_plastic_pore_content(var);
+    // In explicit coupling the pressure solve precedes the mechanical step.
+    // Preserve this step's contribution until the next pressure solve consumes it.
+    if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
 void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& stress,

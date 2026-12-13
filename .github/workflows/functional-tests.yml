@@ -84,6 +84,14 @@ jobs:
         OMP_NUM_THREADS=1 python3 hydromechanics/check_fluid_remap.py
         ../../dynearthsol2d fluid-remap-2d
 
+    - name: test 2d finite-density water and evolving pore properties
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass heat long-substeps
+        python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
+        python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
+
     - name: test exact simplex overlap moments
       run: >-
         OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3
@@ -171,6 +179,14 @@ jobs:
       working-directory: .
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
+
+    - name: test 3d finite-density water and evolving pore properties
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass heat long-substeps
+        python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
+        python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
 
     # One run of 3d-evp-regular.cfg (remeshing temperature dome), restarted from each frame, also
     # those before and after a remesh. The marker-file, converter and reader parts run in 2D only:
