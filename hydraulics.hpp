@@ -609,6 +609,8 @@ private:
     Array2D<double,6*NODES_PER_ELEM> inventory;
     Array2D<double,6> projected;
     Array2D<double,4> retained_cell_inventory;
+    double_vec old_pore_fraction;
+    Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
     double physical_total[6] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;

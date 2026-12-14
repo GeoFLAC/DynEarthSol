@@ -2285,7 +2285,9 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
         const auto volume = lumped_volume(var);
         CompensatedSum inventory_total[6];
         inventory.resize(var.nelem);
+        old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
+            old_pore_fraction[e] = var.mat->phi(e);
             double p, t; fluid_means(var,e,p,t);
             const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -2361,6 +2363,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     if (nonlinear) {
         projected.resize(var.nnode,0.0);
         retained_cell_inventory.resize(var.nelem,0.0);
+        retained_pore_volume.resize(var.nelem,0.0);
     }
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
     visit_cell_overlaps(old_coordinate, old_connectivity, *var.coord, *var.connectivity,
@@ -2396,6 +2399,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         int match[NODES_PER_ELEM];
         const int repeated = nonlinear ? matching_cell_donor(overlaps,var.coord->view_const(nodes),
             old_coordinate,old_connectivity,match) : -1;
+        const bool rebuilt_inventory = nonlinear && repeated < 0;
+        if (rebuilt_inventory) retained_pore_volume[e][1] = covered_volume;
         if (repeated >= 0) {
             // Lumped nodal inventory is already on the same support.
             for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -2403,6 +2408,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                     projected[nodes[i]][k] += volume/NODES_PER_ELEM*inventory[repeated][k*NODES_PER_ELEM+match[i]];
         }
         for (const auto &[old, overlap] : overlaps) {
+            if (rebuilt_inventory) retained_pore_volume[e][0] += overlap.volume*old_pore_fraction[old];
             if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
             if (transfer_plastic) {
                 plastic_content += overlap.volume * old_plastic[old];
@@ -2417,7 +2423,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                     if (fluid)
                         for (int k = 0; k < 3; ++k)
                             mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
-                    if (nonlinear && repeated < 0) {
+                    if (rebuilt_inventory) {
                         const double weight = overlap.product[i][j];
                         for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k)
                             retained_cell_inventory[e][k] += weight*inventory[old][physical_inventory_channels[k]*NODES_PER_ELEM+j];
@@ -2595,6 +2601,32 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
 
 void ContentRemap::restore_inventory(const Param &param, Variables &var) const
 {
+    // Recover the pore fraction that anchors the fluid equation of state.
+    // Material properties are available here, after material fractions have been remapped.
+    CompensatedSum pore_volume_residual;
+    int limited_cells = 0;
+    for (int e = 0; e < var.nelem; ++e) {
+        const double covered = retained_pore_volume[e][1];
+        if (covered == 0.) continue;
+        const double exterior = var.mat->phi(e);
+        const double uncovered = std::max((*var.volume)[e]-covered,0.);
+        const double phi = (retained_pore_volume[e][0]+uncovered*exterior)/(covered+uncovered);
+        if (phi == exterior) continue;
+        const double phi0 = var.mat->phi0(e), alpha = var.mat->alpha_biot(e);
+        const double reference_gap = alpha-phi0, pore_gap = alpha-phi;
+        if (phi > 0. && pore_gap > 0. && reference_gap > 0.) {
+            const double change = (phi0-phi)/reference_gap;
+            (*var.pore_strain)[e] = change > -.5 ? -std::log1p(change) :
+                std::log(reference_gap/pore_gap);
+        } else {
+            // The receiving material cannot represent the projected porosity.
+            pore_volume_residual.add((covered+uncovered)*std::fabs(phi-exterior));
+            ++limited_cells;
+        }
+    }
+    if (limited_cells != 0)
+        std::printf("    Pore volume remap: %d cells outside the receiving Biot range; "
+                    "absolute residual [m^%d] = %.17g\n",limited_cells,NDIMS,pore_volume_residual.sum);
     Array2D<double,6> target(projected);
     const auto volume = lumped_volume(var);
     const double cf = var.mat->cp_fluid(0);

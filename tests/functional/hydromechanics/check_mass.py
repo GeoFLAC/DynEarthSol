@@ -6,7 +6,7 @@ the split closes M+R, while sensible heat is (Cs+cf*M)*T. References use a
 constant-compressibility EOS and Eulerian Biot porosity, with explicit
 reservoir mass/enthalpy reactions and geometric loss/import at remeshing.
 
-    check_mass.py EXECUTABLE OUTPUT [--cases mass heat remap lag shear transport hydrostatic
+    check_mass.py EXECUTABLE OUTPUT [--cases mass heat remap repeated-remap lag shear transport hydrostatic
                                       unsaturated unsaturated-flux unsaturated-remap]
 """
 import argparse
@@ -545,19 +545,23 @@ def heat_checks(exe, out, timeout=600):
     return write_summary(out,dict(passed=True,cases=reports))
 
 
-def remap_checks(exe, out, timeout=600, partly_saturated=False):
+def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
     out.mkdir(parents=True,exist_ok=False)
     c = remap_tests
     reports=[]
     kinds = ('sealed',) if partly_saturated else (
         'sealed', 'drained', 'thermal', 'explicit', 'gvs', 'domain-add', 'domain-remove',
         'domain-prescribed', 'domain-prescribed-thermal')
+    if repeated:
+        kinds = ('drained',)
     for kind in kinds:
         prescribed = kind.startswith('domain-prescribed')
         folder=out/kind;folder.mkdir();cfg=c.configuration('domain-add' if prescribed else kind)
         cfg['control'].update(fluid_mass_option='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
         cfg['control']['porosity_evolution_option']='1'
         reset_boundaries(cfg['bc'], tbc='0')
+        if repeated:
+            cfg['sim'].update(max_steps='40', max_time_in_yr='1', has_marker_output='false')
         if kind=='thermal':cfg['control'].update(has_thermal_diffusion='true',has_darcy_heat_advection='true')
         boundary_pressures = {}
         if prescribed:
@@ -591,19 +595,22 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
                 if before is not None:
                     pairs.append((by_frame[before],by_frame[last]));before=None
         assert pairs
+        if repeated:
+            assert len(pairs) == rows[-1]['steps'] == cfg['sim'].getint('max_steps'), len(pairs)
         masses=re.findall(r'Fluid mass remap: removed/added/boundary \[kg\] = (\S+) (\S+) (\S+); numerical reset \[kg\] = (\S+)',log)
         heats=re.findall(r'Sensible heat remap: removed/added/carried/reaction \[J\] = (\S+) (\S+) (\S+) (\S+);',log)
         solids=re.findall(r'Solid remap: removed/added mass \[kg\] = (\S+) (\S+); capacity \[J/K\] = (\S+) (\S+)',log)
         buffers=re.findall(r'Numerical buffer remap: removed/added/reset \[kg\] = (\S+) (\S+) (\S+)',log)
         assert len(solids)==len(buffers)==len(masses)==len(heats)==len(pairs),(kind,len(masses),len(pairs))
         max_pressure_shift = None
-        if kind == 'thermal':
+        if kind == 'thermal' or repeated:
             diagnostic = re.escape('maximum |dp| [Pa] / |dT| [K] = ')
             shifts = re.findall(diagnostic + r'(\S+) (\S+)', log)
             assert len(shifts) == len(pairs), (shifts, len(pairs))
             max_pressure_shift = max(float(pressure) for pressure, _ in shifts)
-            # Catch amplification over repeated remeshes in this loaded column.
-            assert max_pressure_shift < 5*abs(cfg['bc'].getfloat('stress_val_z1')), shifts
+            # In the isothermal column, the remap kick stays small beside the applied traction.
+            limit = .1 if repeated else 5
+            assert max_pressure_shift < limit*abs(cfg['bc'].getfloat('stress_val_z1')), shifts
         worst=0.;topologies=0
         boundary_remaps = []
         def state(frame):
@@ -654,7 +661,7 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
             assert exact and any(row['steps'] > pairs[0][1]['steps']
                                  for row in scan_frames(str(folder/'continued')))
         else:
-            exact = 0 if kind.startswith('domain') else c.continuation(exe, folder, cfg, rows)
+            exact = 0 if kind.startswith('domain') or repeated else c.continuation(exe, folder, cfg, rows)
         report = dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact)
         if max_pressure_shift is not None:
             report['max_remap_pressure_shift_pa'] = max_pressure_shift
@@ -662,7 +669,7 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
             report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
         reports.append(report)
         print('PASS',kind,worst,exact,flush=True)
-    if not partly_saturated:
+    if not partly_saturated and not repeated:
         reports.append(c.local_pressure_remap(exe, out/'two-repairs', int(model.ndims), None, 0,
                                               thermal=True, finite_density=True))
         print('PASS finite-density local water and heat recovery',flush=True)
@@ -710,12 +717,13 @@ def main():
     parser.add_argument('output',type=Path)
     names = ('mass','heat','remap','lag','shear','transport','hydrostatic',
              'unsaturated','unsaturated-flux','unsaturated-remap')
-    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps'),default=names)
+    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap'),default=names)
     parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
     args = parser.parse_args()
     if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
     output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
     checks = {'mass':mass_checks,'heat':heat_checks,'remap':remap_checks,
+              'repeated-remap':partial(remap_checks,repeated=True),
               'large-remap':large_remap_check,'long-substeps':long_substeps_check,'lag':lag_checks,'shear':shear_checks,
             'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,
             'unsaturated-flux':unsaturated_flux_check,
