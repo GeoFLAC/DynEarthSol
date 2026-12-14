@@ -203,7 +203,7 @@ struct Mesh {
     bool conservative_temperature_remap;
     int remesh_bottom_material;
     double remesh_bottom_temperature;
-    double remesh_bottom_temperature_reference_depth;
+    double remesh_bottom_reference_depth;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
     double mmg_remesh_active_plstrain;
@@ -342,7 +342,7 @@ struct BC {
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
     double tbc_reference_depth[nbdrytypes_hydro] = {};
-    double tbc_adiabatic_gradient[nbdrytypes_hydro] = {};
+    bool tbc_adiabatic[nbdrytypes_hydro] = {};
     bool has_nondefault_temperature_boundary = false;
 
 

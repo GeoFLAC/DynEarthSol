@@ -54,11 +54,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   near changed cells and reports residuals left by local bounds. Nodes
   supported entirely by unchanged cells keep their interpolated temperature.
   Set `mesh.remesh_bottom_temperature` and optionally
-  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
-  inlet temperature and its adiabat. Fixed temperature faces can evaluate
-  their temperature at the current depth ([#188]).
-- Improve robustness of shared 2D overlap clipping near coincident edges.
-  This applies to every overlap-based remap, including hydraulic remapping.
+  `mesh.remesh_bottom_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
+  temperature face uses the adjacent materials to evaluate its profile at the
+  current depth. Adiabatic faces meeting at a node share one facet-weighted
+  material gradient ([#188]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -311,6 +311,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- `ic.temperature_option = 3` now uses the thermal expansivity and specific
+  heat of `mat.mattype_asthenosphere` for the initial mantle adiabat. This
+  changes results with existing inputs, including the default
+  `benchmarks-cores/test-3d-equ-tiny.cfg` for `make cmp`. In that example
+  `alpha/c_p` changes from `4e-8` to `3e-8` and the initial mantle adiabat
+  at 125 km changes from about 1810 K to 1788 K ([#188]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
@@ -610,8 +616,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 ### Fixed
 
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
-  meet at a shared vertex.
-
+  meet at a shared vertex. The shared overlap clipping also applies to
+  hydraulic remapping ([#188]).
+- Material remapping folds fractions at or below `1e-9` of the solid volume
+  into the dominant material to preserve total solid volume ([#188]).
+- Restarting a checkpoint that stores material volume fractions warns when
+  conservative material remapping is disabled and properties use marker
+  weights ([#188]).
+- Conservative material remapping reports the percentage of domain volume
+  where markers and volume fractions identify different dominant materials
+  after each remesh ([#188]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other

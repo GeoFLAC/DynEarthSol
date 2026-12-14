@@ -77,16 +77,15 @@ inline double thermal_boundary_value(const Param &param, int side)
 }
 
 #pragma acc routine seq
-inline double adiabatic_temperature(double temperature, double reference_depth, double gradient, double z)
+inline double adiabatic_gradient(double alpha, double gravity, double cp)
 {
-    return gradient == 0. ? temperature : temperature * std::exp(-gradient*(z + reference_depth));
+    return alpha * gravity / cp;
 }
 
 #pragma acc routine seq
-inline double thermal_boundary_value(const Param &param, int side, double z)
+inline double adiabatic_temperature(double temperature, double reference_depth, double gradient, double z)
 {
-    return adiabatic_temperature(thermal_boundary_value(param,side),param.bc.tbc_reference_depth[side],
-                                 param.bc.tbc_adiabatic_gradient[side],z);
+    return gradient == 0. ? temperature : temperature * std::exp(-gradient*(z + reference_depth));
 }
 
 // Number of explicit substeps of at most limit that cover dt; dies with

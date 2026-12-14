@@ -412,7 +412,11 @@ static void declare_parameters(opt::Registry &cfg,
          "defect is offered to its free vertices and then to the free vertices of adjacent cells. "
          "The correction includes the heat of surviving cells that share these nodes. Added volume "
          "uses the prescribed inlet heat or the interpolated temperature after boundary restoration. "
-         "With mat.alpha, heat capacity uses the corrected cell temperature. The remap reports "
+         "The 273 K datum is the material density reference and gives zero sensible heat there. "
+         "For a small relative increase in heat capacity at fixed sensible heat, the temperature "
+         "anomaly (T - 273 K) decreases by about the same fraction. Enable "
+         "mesh.conservative_material_remap to reduce capacity changes caused by shifts in material "
+         "composition. With mat.alpha, heat capacity uses the corrected cell temperature. The remap reports "
          "heat residuals left by temperature bounds or fixed nodes.\n")
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
@@ -439,7 +443,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Temperature in K of material added beneath the old bottom. Requires remesh_bottom_material. "
          "When conservative_temperature_remap is enabled, this input replaces the bottom temperature reset "
          "and supplies the heat of the added material. Fixed temperature boundary conditions still apply.")
-        ("mesh.remesh_bottom_temperature_reference_depth", opt::value<double>(&p.mesh.remesh_bottom_temperature_reference_depth)->default_value(std::numeric_limits<double>::quiet_NaN()),
+        ("mesh.remesh_bottom_reference_depth", opt::value<double>(&p.mesh.remesh_bottom_reference_depth)->default_value(std::numeric_limits<double>::quiet_NaN()),
          "Reference depth in metres, positive downward from z=0, of remesh_bottom_temperature. "
          "When set, integrate the adiabat with the inlet material's alpha and heat capacity. "
          "Omit for a uniform inlet temperature.")
@@ -817,9 +821,11 @@ static void declare_parameters(opt::Registry &cfg,
              thermal_value_help)
             (("bc.tbc_reference_depth_" + side).c_str(), opt::value<double>(&p.bc.tbc_reference_depth[i])->default_value(0),
              "Reference depth in m below z=0 for a depth-dependent fixed temperature.")
-            (("bc.tbc_adiabatic_gradient_" + side).c_str(), opt::value<double>(&p.bc.tbc_adiabatic_gradient[i])->default_value(0),
-             "Optional logarithmic temperature gradient d(log T)/d(depth) in 1/m for tbc=1, e.g. alpha*g/Cp. "
-             "The boundary temperature is evaluated at each node's current depth.")
+            (("bc.tbc_adiabatic_" + side).c_str(), opt::value<bool>(&p.bc.tbc_adiabatic[i])->default_value(false),
+             "For tbc=1, evaluate the prescribed temperature at the node's current depth. The "
+             "logarithmic gradient alpha*g/Cp uses the adjacent materials weighted by facet measure. "
+             "A node shared by fixed adiabatic faces uses one gradient. The heat equation has no "
+             "adiabatic source, so rising material keeps its temperature in the absence of other heat terms.")
             ;
     }
     cfg.add_options()
@@ -1156,7 +1162,9 @@ static void declare_parameters(opt::Registry &cfg,
          "0: uniform half-space cooling.\n"
          "1: continental thermal gradient.\n"
          "2: equilibrium temperature for crustal radiogenic heating.\n"
-         "3: continental thermal gradient with adiabatic mantle.\n"
+         "3: continental thermal gradient with an adiabat from mat.mattype_asthenosphere; "
+         "uses the basal adiabatic boundary's reference temperature and depth when set, "
+         "otherwise bc.mantle_temperature at z=0.\n"
          "4: uniform ic.temperature_background plus a Gaussian anomaly.\n"
          "5: linear conduction from bc.surface_temperature at the top to bc.mantle_temperature\n"
          "   at the bottom (mesh.zlength), plus the same Gaussian anomaly.\n"
@@ -2284,15 +2292,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             const char *legacy_key = bottom ? "bc.mantle_temperature" : "bc.surface_temperature";
             const double legacy_value = bottom ? p.bc.mantle_temperature : p.bc.surface_temperature;
             const bool supplied = !vm.defaulted(value);
-            const bool profile = !vm.defaulted(std::string("bc.tbc_reference_depth_") + side_name[i]) ||
-                                 !vm.defaulted(std::string("bc.tbc_adiabatic_gradient_") + side_name[i]);
+            const bool profile = p.bc.tbc_adiabatic[i];
+            if (!profile && !vm.defaulted(std::string("bc.tbc_reference_depth_") + side_name[i]))
+                die(EXIT_CONFIG_VALUE, "A thermal reference depth requires tbc_adiabatic on its face.");
             if (p.bc.tbc[i] < 0 || p.bc.tbc[i] > 1 ||
                 (supplied && !std::isfinite(p.bc.tbc_value[i])))
                 die(EXIT_CONFIG_VALUE, "Thermal boundaries require tbc=0/1 and finite supplied temperatures.");
             if (profile && (p.bc.tbc[i] != 1 || !std::isfinite(p.bc.tbc_reference_depth[i]) ||
-                            !std::isfinite(p.bc.tbc_adiabatic_gradient[i]) ||
                             !((supplied ? p.bc.tbc_value[i] : legacy_value) > 0.)))
-                die(EXIT_CONFIG_VALUE, "A temperature profile requires tbc=1, positive temperature and finite depth and gradient.");
+                die(EXIT_CONFIG_VALUE, "A temperature profile requires tbc=1, positive temperature and finite reference depth.");
             const bool different_value = supplied && p.bc.tbc_value[i] != legacy_value;
             if ((bottom || top) && different_value && !vm.defaulted(legacy_key))
                 die_error(EXIT_CONFIG_VALUE, "Conflicting boundary temperatures in ", legacy_key, " and ", value, ".");
@@ -3184,17 +3192,25 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.visc_activation_volume", p.mat.visc_activation_volume, p.mat.nmat, nmat_key, true);
 
         get_numbers(vm, "mat.heat_capacity", p.mat.heat_capacity, p.mat.nmat, nmat_key, true);
+        const auto valid_adiabat = [&](int material) {
+            return p.mat.heat_capacity[material] > 0 && std::isfinite(p.mat.heat_capacity[material]) &&
+                   std::isfinite(p.mat.alpha[material]);
+        };
+        if (p.ic.temperature_option == 3 && !valid_adiabat(p.mat.mattype_asthenosphere))
+            die(EXIT_CONFIG_VALUE, "The initial mantle adiabat requires finite alpha and positive finite heat capacity.");
+        if (std::any_of(std::begin(p.bc.tbc_adiabatic), std::end(p.bc.tbc_adiabatic), [](bool active) { return active; }))
+            for (int material = 0; material < p.mat.nmat; ++material)
+                if (!valid_adiabat(material))
+                    die(EXIT_CONFIG_VALUE, "An adiabatic temperature boundary requires finite alpha and positive finite heat capacity.");
         const bool bottom_temperature = !vm.defaulted("mesh.remesh_bottom_temperature");
-        const bool bottom_reference = !vm.defaulted("mesh.remesh_bottom_temperature_reference_depth");
+        const bool bottom_reference = !vm.defaulted("mesh.remesh_bottom_reference_depth");
         if (bottom_temperature &&
             (!(p.mesh.remesh_bottom_temperature > 0 && std::isfinite(p.mesh.remesh_bottom_temperature)) ||
              p.mesh.remesh_bottom_material < 0 || (p.mesh.remeshing_option != 1 && p.mesh.remeshing_option != 13)))
             die(EXIT_CONFIG_VALUE, "An inlet temperature requires a positive value, a bottom material and remeshing option 1 or 13.");
         if (bottom_reference) {
             const int material = p.mesh.remesh_bottom_material;
-            if (!bottom_temperature || !std::isfinite(p.mesh.remesh_bottom_temperature_reference_depth) ||
-                !(p.mat.heat_capacity[material] > 0 && std::isfinite(p.mat.heat_capacity[material])) ||
-                !std::isfinite(p.mat.alpha[material]))
+            if (!bottom_temperature || !std::isfinite(p.mesh.remesh_bottom_reference_depth) || !valid_adiabat(material))
                 die(EXIT_CONFIG_VALUE, "An adiabatic bottom inlet requires a temperature, finite reference depth and valid thermal properties.");
         }
         get_numbers(vm, "mat.therm_cond", p.mat.therm_cond, p.mat.nmat, nmat_key, true);
