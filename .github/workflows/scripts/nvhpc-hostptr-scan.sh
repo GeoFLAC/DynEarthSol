@@ -67,17 +67,21 @@ if [ "$u" != 1 ]; then
     exit 1
 fi
 
-status=0
+status=0 found=0
 for b in "$@"; do
     out=$(scan "$b")
     read -r n u <<< "$(tail -1 <<< "$out")"
     echo "$b: $n data clauses, $u with no host address"
-    if [ "$u" != 0 ]; then
-        sed '$d' <<< "$out"
+    # A DES GPU binary has hundreds; none means the scan no longer sees them.
+    if [ "$n" = 0 ]; then
+        echo "$b: no data clauses found; is it a GPU build, and does nvc++ still call __pgi_uacc_dataonb?"
         status=1
+    elif [ "$u" != 0 ]; then
+        sed '$d' <<< "$out"
+        status=1 found=1
     fi
 done
-if [ $status != 0 ]; then
+if [ $found != 0 ]; then
     echo "A compute region calls an inlined acc routine that dereferences a pointer"
     echo "argument the call passes as a null constant. Pass a real pointer, or call the"
     echo "routine through a noinline wrapper, as pressure_step() in hydraulics.cxx does."
