@@ -8,15 +8,17 @@ https://geoflac.github.io/DynEarthSol/docs/tutorial/pt-maxwell
 Reference source: GeoFLAC/DynEarthSol
 Version for reproducing the figures: 707e481fea957971d5cb6ca67d8d24bd689a3467
 Reference figures: GCC 13.3, Linux, OpenMP with one thread, binary output.
+The inputs here run on DynEarthSol master 8349ddc (VTKHDF output); the
+analysis there gives normalized field errors below 3e-6 in all four cases.
 Both dimensions and both PT options were checked. Published figures use 2D.
 
-Create pt-tutorial/ inside a checkout of that revision and extract this
-bundle there. From the checkout root, build:
+Create pt-tutorial/ inside a DynEarthSol checkout and extract this bundle
+there. The build needs cmake (for the MMG submodule) and HDF5. From the checkout root, build:
 
-    make -j2 ndims=2 hdf5=0
+    make -j2 ndims=2
     python3 -m venv .venv
     source .venv/bin/activate
-    python -m pip install numpy matplotlib
+    python -m pip install numpy matplotlib h5py
     export OMP_NUM_THREADS=1
     export OMP_DYNAMIC=FALSE
     cd pt-tutorial
@@ -31,9 +33,7 @@ Run and analyze:
     python analyze_pt.py maxwell maxwell-0 maxwell-1 --source ..
 
 The same inputs work with a 3D build. Use a fresh output directory and
-dynearthsol3d. The analysis script detects the dimension. hdf5=1 output
-also needs h5py in the Python environment; this bundle was checked with
-hdf5=0 and needs no HDF5 installation.
+dynearthsol3d. The analysis script detects the dimension.
 
 Inputs derive from examples/pt-elastic-load.cfg in the checked revision.
 The elastic configs differ in modelname and PT_option only. Maxwell adds
