@@ -23,7 +23,7 @@ on:
       - 'Makefile'
       - 'tests/functional/mpi/**'
       - '.github/workflows/mpi-tests.yml'
-      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/ci-image-resolve.yml'
       - 'docker/Dockerfile.ci'
       - '.github/actions/**'
   workflow_dispatch:
@@ -33,9 +33,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The image these jobs run in; see ci-image.yml.
+  # The image these jobs run in; see ci-image-resolve.yml.
   ci-image:
-    uses: ./.github/workflows/ci-image.yml
+    uses: ./.github/workflows/ci-image-resolve.yml
     permissions:
       contents: read
       packages: write
