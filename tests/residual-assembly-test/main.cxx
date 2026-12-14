@@ -963,6 +963,8 @@ static void test_material_trials() {
             }
 
             if (model==MatProps::rh_elastic && alpha==0.6) {
+                const bool thermal_pressurization = m->param.control.has_thermal_pressurization;
+                m->param.control.has_thermal_pressurization = true;
                 p.alpha={3e-5};
                 f.set_material();
                 auto& old_temperature=m->old_temperature;
@@ -982,6 +984,7 @@ static void test_material_trials() {
                         if(NDIMS==2) check("thermal plane-strain out-of-plane stress",(*yy)[e],-3e5);
                     }
                 }
+                m->param.control.has_thermal_pressurization = thermal_pressurization;
                 m->var.old_temperature=nullptr; p.alpha={0};
                 f.set_material();
                 baseline->restore(m->var);
@@ -2205,6 +2208,8 @@ static void test_darcy_gravity_limit() {
         m->param.control.gravity=0;
     }
     {
+        const bool thermal_pressurization = m->param.control.has_thermal_pressurization;
+        m->param.control.has_thermal_pressurization = true;
         p.alpha={3e-5}; p.fluid_alpha={2e-4}; p.biot_coeff={0.6};
         reset_material(*m);
         auto& old_temperature=m->old_temperature;
@@ -2247,6 +2252,7 @@ static void test_darcy_gravity_limit() {
         check("drained thermal outflow",balance[3],-thermal*10*volume);
         m->var.fluid_balance=nullptr;
         std::fill(flags->begin(),flags->end(),0); m->param.bc.hbc_type[iboundz1]=hbc_no_flow;
+        m->param.control.has_thermal_pressurization = thermal_pressurization;
         m->var.old_temperature=nullptr;
         p.alpha={0}; p.fluid_alpha={0};
     }

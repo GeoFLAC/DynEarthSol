@@ -40,7 +40,7 @@ inline double element_effective_saturation(const MatProps &mat, int e, double p,
         const double w = mat.pore_weight(e,m);
         if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
-        double derivative;
+        double derivative = 0.;
         const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
         se += w * se_m;
         s += w * saturation_of_effective(r, se_m);
