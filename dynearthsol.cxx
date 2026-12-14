@@ -145,6 +145,7 @@ void init(const Param& param, Variables& var)
     create_new_mesh(param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
     // create_neighbor(var);
@@ -378,6 +379,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
     // create_neighbor(var);
