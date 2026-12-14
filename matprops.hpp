@@ -339,7 +339,7 @@ public:
     double c_v(int e) const;
     #pragma acc routine seq
     double d_c(int e) const;
-    // Duvaut-Lions relaxation time (control.has_duvaut_lions), marker-weighted
+    // Duvaut-Lions relaxation time (mat.duvaut_lions_time) of the material mixture
     #pragma acc routine seq
     double tau_dl(int e) const;
 
@@ -534,7 +534,7 @@ private:
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1, critical_porosity;
-    double_vec relaxation_time;
+    double_vec duvaut_lions_time;
     // Change of cohesion and friction and dilation angles per unit plastic
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;

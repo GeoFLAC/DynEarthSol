@@ -2583,11 +2583,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     const double strain_dt = (param.control.use_global_velocity_scaling &&
                               !trial_reference_geometry && var.motion_dt > 0.0)
         ? var.motion_dt : var.dt;
-    // control.has_duvaut_lions: the plastic return of rh_ep / rh_evp relaxes over
-    // mat.relaxation_time, w = dt/(tau+dt) (plastic_candidate()). The initial equilibrium
-    // solve keeps the rate-independent return.
-    const bool duvaut_lions = param.control.has_duvaut_lions && !initial_equilibrium &&
-                              strain_dt > 0;
+    // The *-duvautlions rheologies: the plastic return relaxes over mat.duvaut_lions_time,
+    // w = dt/(tau+dt) (plastic_candidate()). The initial equilibrium solve keeps the
+    // rate-independent return.
+    const bool duvaut_lions = param.mat.duvaut_lions && !initial_equilibrium && strain_dt > 0;
     // This step's share of the prescribed-slip eigenstrain; none while the initial
     // stress is equilibrated.
     const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
@@ -2880,14 +2879,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                        initial_equilibrium,
                                                        pore_pressure_shift, start_angles);
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
+                                  failure_mode, coupled, dpp, law);
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
@@ -2930,14 +2924,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
+                                  failure_mode, coupled, dpp, law);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // As in rh_evp: the Maxwell stress is kept only inside the yield surface.

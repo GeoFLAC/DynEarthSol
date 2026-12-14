@@ -17,6 +17,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Experimental Duvaut-Lions rheology types `elasto-duvautlions`,
+  `elasto-visco-duvautlions` and their `-rate-state-friction` variants relax
+  the plastic return over the per-material `mat.duvaut_lions_time` tau, a
+  numerical regularization that gives a softening shear band a width set by
+  tau and reduces its dependence on the element size; `examples/core-complex-dl.cfg`
+  shows how to choose tau and the mesh. tau = 0 reproduces the plastic types ([#196]).
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
@@ -34,11 +40,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Prescribed-pressure faces can use `bc.hbc_reference_depth_*` to specify
   reservoir pressure at a reference depth in metres below `z=0`. The pressure
   at each boundary node follows its current depth ([#209]).
-- Experimental `control.has_duvaut_lions` with the per-material
-  `mat.relaxation_time` relaxes the elasto-plastic return over a time tau
-  (Duvaut-Lions viscoplasticity), so a softening shear band takes a width set
-  by tau instead of by the element size; `examples/core-complex-dl.cfg` shows
-  how to choose tau and the mesh. Default off; tau = 0 is unchanged.
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -1414,6 +1415,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
+[#196]: https://github.com/GeoFLAC/DynEarthSol/pull/196
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

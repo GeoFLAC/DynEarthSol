@@ -857,6 +857,23 @@ def main():
                                            frames=frames, timing=timing))
             print(f"{label}: ranks={ranks}: bit-exact", flush=True)
 
+    # The Duvaut-Lions rheology relaxes each element's plastic return over its relaxation time;
+    # the update is per element, so the ranks must reproduce the serial run bit for bit,
+    # through the remeshes, in both dimensions.
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
+        cfg["mat"].update(rheology_type="elasto-duvautlions", duvaut_lions_time="[1e10]")
+        suffix = "" if ndims == 2 else "3d"
+        label = f"duvaut-lions-{ndims}d"
+        reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+        frames = sorted(int(p.name.split(".")[2]) for p in reference.glob("result.save.*.vtkhdf"))
+        for ranks in (r for r in args.ranks if r > 1):
+            current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+            exact = all([compare(reference, current, frame, env) for frame in frames])
+            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact,
+                                           frames=frames, timing=timing))
+            print(f"{label}: ranks={ranks}: bit-exact", flush=True)
+
     # A restart between mesh checks with averaging switched on opens its first averaging
     # window after the next mesh check, step 10, which so ends no full window. The short time
     # interval makes every allowed step due. With sim.is_waiting_for_full_window the frame due

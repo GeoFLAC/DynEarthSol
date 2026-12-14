@@ -283,7 +283,6 @@ struct Control {
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;
-    bool has_duvaut_lions = false;
 
     bool has_PT;
     bool PT_use_running_scale;
@@ -676,8 +675,10 @@ struct Mat {
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1;
     double_vec critical_porosity; // end of shear dilation, resolved per material
-    // Duvaut-Lions relaxation time (control.has_duvaut_lions), in seconds
-    double_vec relaxation_time;
+    // Duvaut-Lions regularization of the plastic return: set by the *-duvautlions
+    // rheology types, with the per-material relaxation time in seconds.
+    bool duvaut_lions = false;
+    double_vec duvaut_lions_time;
 
     // hydraulic parameters
     int permeability_evolution_option;

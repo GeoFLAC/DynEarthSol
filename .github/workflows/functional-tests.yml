@@ -166,7 +166,7 @@ jobs:
       run: >-
         OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
         "$RUNNER_TEMP/restart-every-frame-duvaut-lions" --jobs 4 --restarts-only
-        --set control.has_duvaut_lions=yes --set 'mat.relaxation_time=[1e10]'
+        --set mat.rheology_type=elasto-duvautlions --set 'mat.duvaut_lions_time=[1e10]'
         --set control.has_shear_heating=yes --set sim.has_output_during_remeshing=yes
         --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
 
