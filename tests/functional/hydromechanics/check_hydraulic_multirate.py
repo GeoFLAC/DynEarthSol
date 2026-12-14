@@ -25,7 +25,7 @@ def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1):
                       output_time_interval_in_yr='1')
     cfg['control']['fixed_dt'] = repr(dt)
     if ratio is not None:
-        cfg['control']['hydraulic_timestep_ratio'] = str(ratio)
+        cfg['control']['max_hydraulic_substeps'] = str(ratio)
     cfg['debug'] = {'dt': 'true'}
     model = run_model(exe, folder, cfg, 'case')
     rows = scan_frames(model.modelname)

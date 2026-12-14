@@ -1896,7 +1896,7 @@ double compute_dt(const Param& param, Variables& var)
     const double dt_hydro_diffusion = hydro_diffusivity > 0
         ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
     const double dt_hydro_global = hydro_diffusivity > 0
-        ? dt_hydro_diffusion * param.control.hydraulic_timestep_ratio : dt_hydro_diffusion;
+        ? dt_hydro_diffusion * param.control.max_hydraulic_substeps : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
                           dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
                 param.control.dt_fraction;

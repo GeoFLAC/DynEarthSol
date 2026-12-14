@@ -51,7 +51,7 @@ python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechan
 
 ### Separate mechanics and Darcy time steps
 
-`control.hydraulic_timestep_ratio` multiplies the diffusion bound on the
+`control.max_hydraulic_substeps` multiplies the diffusion bound on the
 automatic global step. The pressure solver still substeps using its lumped
 diffusion bound, and the elastic and undrained wave bounds still apply to
 mechanics. Start with a small ratio and refine it alongside the global step
