@@ -858,6 +858,25 @@ struct FluxFacet {
     double area;
 };
 
+// noinline for nvc++ 26.5: when a routine inlined into a compute region guards a
+// dereference of a pointer parameter with if (p) and the call passes a null
+// constant, as both callees do for an output nobody asked for, the region maps
+// it with an implicit copy at an undefined host address and the launch faults.
+// A definition without the inline keyword keeps the fault; noinline removes it.
+#pragma acc routine seq
+__attribute__((noinline)) static double node_relative_permeability(const SaturationLaw &r, double p, double *se)
+{
+    return relative_permeability(r, p, se);
+}
+
+#pragma acc routine seq
+__attribute__((noinline)) static double table_relative_permeability(const MatProps &mat, int e,
+                                                                   ConstConnAccessor conn, const TableLaws &laws,
+                                                                   double *se_mean)
+{
+    return element_mean_relative_permeability(mat, e, conn, laws, se_mean);
+}
+
 static void pressure_step(const Param &param, const Variables &var, double_vec &ppressure,
                           double_vec &dppressure, double_vec &tdot, elem_cache &tmp_result,
                           const tensor_t &stress, const double_vec &old_mean_stress,
@@ -890,7 +909,8 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
             for (int m = 0; m < nmat; ++m) {
                 const int i = n * nmat + m;
                 kr_table[i] = var.mat->porous_material(m)
-                    ? relative_permeability(var.mat->saturation_law(m), ppressure[n], se_table ? se_table + i : nullptr)
+                    ? node_relative_permeability(var.mat->saturation_law(m), ppressure[n],
+                                                 se_table ? se_table + i : nullptr)
                     : 1;
             }
         }
@@ -919,9 +939,9 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         double kv_pressure = coef.mobility_volume;
         if (has_partial_saturation) {
             double chi = 1;
-            const double kr = element_mean_relative_permeability(*var.mat, e, conn,
-                                                                 TableLaws{kr_table, se_table, nmat},
-                                                                 feedback ? &chi : nullptr);
+            const double kr = table_relative_permeability(*var.mat, e, conn,
+                                                          TableLaws{kr_table, se_table, nmat},
+                                                          feedback ? &chi : nullptr);
             const double volume = (*var.volume)[e];
             kv_pressure = hydraulic_mobility(*var.mat, e) * kr * volume;
             if (chi != 1) pe *= chi;

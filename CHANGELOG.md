@@ -54,6 +54,19 @@ For a release, the full auto-generated list of merged pull requests is in its
   added beneath a restored bottom. A phase change moves each converted marker's
   share of its material's volume in its cell, and surface deposition adds
   `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
+  correction starts from the overlap-weighted stress and uses the default
+  stress remap outside the old mesh. It matches the force target on free
+  velocity components after removing the force residual along allowed rigid
+  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
+  The correction starts on patches of rebuilt cells and adds up to three
+  layers of neighboring cells where needed. The log reports unresolved
+  force mismatch, the residual along allowed rigid motions and the platen
+  resultant. The Frobenius metric matches the yield projection and is
+  independent of the local constitutive stiffness.
+- `bc.consistent_pressure_load` integrates water, Winkler and side-support
+  pressure against nodal shape functions at every timestep, including across
+  remeshing. Water loads are clipped at the waterline.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -1003,6 +1016,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   startup with `0-th segment is not on any element`, exit 61 ([#181]).
 - `2vtk.py` writes the time of a `.vtu` in years of 365.2422 days, as DES
   does; it used 365.2425 days, which is 0.1 yr off at 126 kyr ([#181]).
+- A GPU build with nvc++ 26.5 no longer hangs at the first step of a run with
+  `control.has_hydraulic_diffusion` ([#200]).
 
 ### Removed
 
@@ -1214,3 +1229,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+[#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
