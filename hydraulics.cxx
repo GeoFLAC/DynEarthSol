@@ -1813,45 +1813,65 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             deposit_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,time,end,fluid_point_source,&source,nullptr,true);
         }
         double limit = deformation > .05 ? interval*.05/deformation : interval;
+        int invalid_coefficients = 0, invalid_capacity = 0;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param,var) \
+            firstprivate(step,fraction,thermal,cf,faces,porous_tags,wells,well_peak) \
+            reduction(min:limit) reduction(|:invalid_coefficients,invalid_capacity) if(var.nnode >= 256)
+#endif
+        #pragma acc parallel loop gang vector firstprivate(fraction,thermal,cf,faces,wells,well_peak) \
+            deviceptr(porous_tags) copyin(step[0:1]) reduction(min:limit) \
+            reduction(|:invalid_coefficients,invalid_capacity) if(des_acc_offload_enabled() && var.nnode >= 256)
         for (int n = 0; n < var.nnode; ++n) {
+            double &rate = step->rate[n], &row = step->row[n], &outgoing = step->outgoing[n];
+            double &energy_rate = step->energy_rate[n], &heat_row = step->heat_row[n];
+            const double mass = step->mass[n], lag = step->lag[n];
             double slope;
-            content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],fraction,slope);
-            rate[n] = row[n] = outgoing[n] = 0;
-            if (thermal) energy_rate[n] = heat_row[n] = 0;
+            step->content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],fraction,slope);
+            rate = row = outgoing = 0;
+            if (thermal) energy_rate = heat_row = 0;
             const int *patch = var.support.patch(n), *local = var.support.local(n);
             for (int k = 0; k < var.support.size(n); ++k) {
-                const auto work = transport[patch[k]];
-                rate[n] -= work[local[k]];
-                row[n] += work[NODES_PER_ELEM+local[k]];
-                outgoing[n] += work[2*NODES_PER_ELEM+local[k]];
+                const auto work = step->transport[patch[k]];
+                rate -= work[local[k]];
+                row += work[NODES_PER_ELEM+local[k]];
+                outgoing += work[2*NODES_PER_ELEM+local[k]];
                 if (thermal) {
-                    energy_rate[n] -= heat_transport[patch[k]][local[k]];
-                    heat_row[n] += heat_transport[patch[k]][NODES_PER_ELEM+local[k]];
+                    energy_rate -= step->heat_transport[patch[k]][local[k]];
+                    heat_row += step->heat_transport[patch[k]][NODES_PER_ELEM+local[k]];
                 }
             }
             const int e = patch[0];
             const double density = nodal_fluid_density(var,e,n);
-            const double source = density*(wells ? std::fabs((*var.fluid_source)[n])*well_peak : 0)+source_rate[n];
-            outgoing[n] += source;
-            row[n] += var.mat->beta_fluid(e)*source;
-            if (!(std::isfinite(rate[n]) && row[n] >= 0 && std::isfinite(row[n]) &&
-                  outgoing[n] >= 0 && std::isfinite(outgoing[n]) && slope >= 0 && std::isfinite(slope) &&
-                  (slope+lag[n] > 0 || mass[n] == 0)))
-                die(EXIT_RUNTIME_NAN,"Invalid finite-density transport coefficients.");
+            const double source = density*(wells ? std::fabs((*var.fluid_source)[n])*well_peak : 0)+step->source_rate[n];
+            outgoing += source;
+            row += var.mat->beta_fluid(e)*source;
+            if (!(std::isfinite(rate) && row >= 0 && std::isfinite(row) &&
+                  outgoing >= 0 && std::isfinite(outgoing) && slope >= 0 && std::isfinite(slope) &&
+                  (slope+lag > 0 || mass == 0))) {
+                invalid_coefficients = 1;
+                continue;
+            }
             // A zero-mass dry tail has no tangent timestep. The accepted mass
             // solve below controls its first wetting increment.
-            if (row[n] > 0 && slope+lag[n] > 0) limit = std::min(limit,.5*(slope+lag[n])/row[n]);
-            if (outgoing[n] > 0 && mass[n] > 0) limit = std::min(limit,.5*mass[n]/outgoing[n]);
+            if (row > 0 && slope+lag > 0) limit = std::min(limit,.5*(slope+lag)/row);
+            if (outgoing > 0 && mass > 0) limit = std::min(limit,.5*mass/outgoing);
             if (thermal) {
                 const double split = pressure_boundary(n,var,faces,porous_tags) < 0
-                    ? lag[n]*((*var.ppressure)[n]-pressure[n]) : 0.;
-                const double capacity = (*var.solid_capacity)[n]+cf*(mass[n]+split);
-                heat_row[n] += cf*source+std::fabs(var.mat->alpha_fluid(e))*source_heat[n];
-                if (!(capacity > 0 && std::isfinite(capacity)))
-                    die(EXIT_RUNTIME_NAN,"Finite-density sensible heat has nonpositive constrained capacity.");
-                if (heat_row[n] > 0) limit = std::min(limit,.5*capacity/heat_row[n]);
+                    ? lag*((*var.ppressure)[n]-step->pressure[n]) : 0.;
+                const double capacity = (*var.solid_capacity)[n]+cf*(mass+split);
+                heat_row += cf*source+std::fabs(var.mat->alpha_fluid(e))*step->source_heat[n];
+                if (!(capacity > 0 && std::isfinite(capacity))) {
+                    invalid_capacity = 1;
+                    continue;
+                }
+                if (heat_row > 0) limit = std::min(limit,.5*capacity/heat_row);
             }
         }
+        if (invalid_coefficients)
+            die(EXIT_RUNTIME_NAN,"Invalid finite-density transport coefficients.");
+        if (invalid_capacity)
+            die(EXIT_RUNTIME_NAN,"Finite-density sensible heat has nonpositive constrained capacity.");
         // Each natural face has its own peak over the remaining interval.
         double boundary_peak[nbdrytypes_hydro] = {};
         for (int side = 0; side < nbdrytypes_hydro; ++side) {
