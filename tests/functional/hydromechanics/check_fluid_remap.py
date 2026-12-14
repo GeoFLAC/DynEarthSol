@@ -1041,7 +1041,8 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
             mass = flow.read_field(frame, 'fluid mass')
             capacity = flow.read_field(frame, 'solid heat capacity')
             temperature = flow.read_field(frame, 'temperature')
-            energy = (capacity + 4180*mass)*temperature
+            buffer = flow.read_field(frame, 'hydraulic split buffer')
+            energy = (capacity + 4180*(mass+buffer))*temperature
             left = points[:, 0] < 4
             return np.array([[mass[region].sum(), energy[region].sum()] for region in (left, ~left)])
 

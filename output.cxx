@@ -814,8 +814,10 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     }
     if (param_.control.has_hydraulic_diffusion && var.fluid_balance)
         bin.write_aux_array(*var.fluid_balance, var.fluid_split ? "fluid mass balance" : "fluid balance");
-    if (var.energy_balance)
+    if (var.energy_balance) {
         bin.write_aux_array(*var.energy_balance,"sensible energy balance");
+        bin.write_aux_array(var.split_energy_balance,"fixed-stress energy balance");
+    }
     if (var.pore_strain)
         bin.write_cell_array(*var.pore_strain, "pore strain");
     if (param_.control.has_hydraulic_diffusion)
