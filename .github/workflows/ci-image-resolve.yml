@@ -124,12 +124,16 @@ jobs:
             if [[ -n "$run" ]]; then
               url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
               echo "Waiting for $url, which builds $image"
-              if ! timeout 30m gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status > /dev/null; then
+              ok=true
+              timeout 30m gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status > /dev/null || ok=false
+              inspect
+              echo "$image after that run: exists=$exists"
+              # The run builds every image, so a failed job of another image
+              # leaves this tag usable.
+              if [[ "$exists" == false && "$ok" == false ]]; then
                 echo "::error::The run that builds $image failed or did not end in 30 min: $url"
                 exit 1
               fi
-              inspect
-              echo "$image after that run: exists=$exists"
             fi
           fi
           {
