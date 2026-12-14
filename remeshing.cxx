@@ -5780,6 +5780,17 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
     return motions;
 }
 
+// Calls body(i) for each i in [0, n) on the OpenMP threads, for a loop inside a lambda. Compilers
+// mishandle a lambda's captured variables in the clauses of a default(none) loop: g++ 8.3 refuses
+// them, and nvc++ 25.7 can compile a nested lambda's loop into wrong code. A body writes only to
+// entries of its own i and to its own variables.
+template <class Body>
+void parallel_for(int n, const Body &body)
+{
+    #pragma omp parallel for default(none) shared(body) firstprivate(n)
+    for (int i = 0; i < n; ++i) body(i);
+}
+
 // Find the smallest change from the overlap-weighted stress sigma0 in the
 // volume-weighted Frobenius norm. Match the force target on free velocity
 // components after removing the residual along allowed rigid motions.
@@ -5898,8 +5909,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     auto gather = [&](int p, double_vec &out) {
         const int_vec &nodes = patches.nodes[p];
         const int nnodes = nodes.size();
-        #pragma omp parallel for default(none) shared(nodes, var, part, out) firstprivate(nnodes)
-        for (int j = 0; j < nnodes; ++j) {
+        parallel_for(nnodes, [&](int j) {
             const int n = nodes[j];
             const int npatch = var.support.size(n);
             const int *patch = var.support.patch(n);
@@ -5909,7 +5919,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                 for (int k = 0; k < npatch; ++k) sum += part[patch[k]][local[k]*NDIMS+a];
                 out[n*NDIMS+a] = sum;
             }
-        }
+        });
     };
     // Sets up the patches of the cells in correct; returns the force-target part along the
     // patches' rigid motions, squared.
@@ -6025,11 +6035,10 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         // Scale the rounding floor before cell loads cancel, as they can in equilibrium. The
         // floor counts every cell load on a patch node; the cells outside correct then carry no
         // part, since their stress stays fixed.
-        #pragma omp parallel for default(none) shared(var, load, mean, part)
-        for (int e = 0; e < var.nelem; ++e) {
+        parallel_for(var.nelem, [&](int e) {
             load(e, mean[e].data(), 1.);
             for (double &component : part[e]) component = std::abs(component);
-        }
+        });
         double_vec magnitude(size, 0.);
         loads.assign(npatches, 0.);
         for (int p = 0; p < npatches; ++p) {
@@ -6050,10 +6059,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     auto evaluate = [&](int p, const double_vec &lambda, double_vec &f, int &moved) {
         const int_vec &cells = patches.cells[p];
         const int ncells = cells.size();
-        #pragma omp parallel for default(none) \
-            shared(cells, lambda, strain, mean, strength, projection, sigma, cell_objective, var, frobenius, load) \
-            firstprivate(ncells, has_yield, plane_strain)
-        for (int c = 0; c < ncells; ++c) {
+        parallel_for(ncells, [&](int c) {
             const int e = cells[c];
             double w[width], v[width], z[width], change[width];
             strain(e, lambda, w);
@@ -6067,7 +6073,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
             cell_objective[e] = .5 * (*var.volume)[e] * (frobenius(change, change) - frobenius(w, w));
             for (int i = 0; i < width; ++i) change[i] = z[i] - mean[e][i];
             load(e, change, -1.);
-        }
+        });
         gather(p, f);
         for (int i : dofs[p]) f[i] += r0[i];
         project_free(p, f);
@@ -6095,9 +6101,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         // small patches and let larger patches use their own dimension.
         const std::size_t max_iterations = std::max<std::size_t>(2000,dofs[p].size());
         auto apply = [&](const double_vec &u, double_vec &out) {
-            #pragma omp parallel for default(none) shared(cells, u, strain, projection, regularize, load) \
-                firstprivate(ncells, has_yield, plane_strain)
-            for (int c = 0; c < ncells; ++c) {
+            parallel_for(ncells, [&](int c) {
                 const int e = cells[c];
                 double h[width];
                 strain(e, u, h);
@@ -6108,7 +6112,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                     for (int i = 0; i < NSTR; ++i) h[i] = (1 - regularize) * d[i] + regularize * h[i];
                 }
                 load(e, h, 1.);
-            }
+            });
             gather(p, out);
             project_free(p, out);
         };
