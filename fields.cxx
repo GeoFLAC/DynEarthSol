@@ -76,7 +76,7 @@ void allocate_variables(const Param &param, Variables& var)
     var.force = new array_t(n, 0);
     var.force_residual = new array_t(n, 0);
     if (param.control.has_PT) var.PT_force_residual_valid = false;
-    if (param.control.has_highpass_damping) var.vel_mean = new array_t(n, 0);
+    if (param.control.has_highpass_damping) var.vel_highpass_mean = new array_t(n, 0);
 
     var.strain_rate = new tensor_t(e, 0);
 
@@ -766,12 +766,12 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
 // evaluations (e.g. for output during remeshing) do not change the physics.
 static void apply_highpass_damping(const Variables& var, array_t& force)
 {
-    if (!var.vel_mean) return;
+    if (!var.vel_highpass_mean) return;
     const double dt = var.dt;
-    const double cf = -std::expm1(-var.highpass_alpha * dt) / dt;
-    const array_t& vm = *var.vel_mean;
+    const double cf = -std::expm1(-var.highpass_rate * dt) / dt;
+    const array_t& vm = *var.vel_highpass_mean;
     if ((int)vm.size() != var.nnode)
-        die(EXIT_INTERNAL_ASSERT, "vel_mean is not sized to the mesh; remeshing must interpolate it.");
+        die(EXIT_INTERNAL_ASSERT, "vel_highpass_mean is not sized to the mesh; remeshing must interpolate it.");
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, force, vm) firstprivate(cf)
 #endif
@@ -783,13 +783,13 @@ static void apply_highpass_damping(const Variables& var, array_t& force)
 }
 
 
-// Relax vbar toward v over control.highpass_damping_time. Called once per time step,
+// Relax vbar toward v over control.highpass_averaging_time. Called once per time step,
 // after update_velocity.
 void update_highpass_mean(Variables& var)
 {
-    if (!var.vel_mean) return;
-    const double w = -std::expm1(-var.dt / var.highpass_time);
-    array_t& vm = *var.vel_mean;
+    if (!var.vel_highpass_mean) return;
+    const double w = -std::expm1(-var.dt / var.highpass_averaging_time);
+    array_t& vm = *var.vel_highpass_mean;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vm) firstprivate(w)
 #endif
@@ -801,9 +801,9 @@ void update_highpass_mean(Variables& var)
 
 void init_highpass_damping(const Param& param, Variables& var)
 {
-    if (!var.vel_mean) return;
+    if (!var.vel_highpass_mean) return;
     double L = 0, c = 0;
-    if (!var.vel_mean_from_chkpt) {
+    if (!var.vel_highpass_mean_from_chkpt) {
         // derived values are fixed at the start of a run (a restart reads them back), so they
         // do not drift with the domain
         for (int d=0; d<NDIMS; d++) {
@@ -815,17 +815,17 @@ void init_highpass_damping(const Param& param, Variables& var)
             L = std::max(L, hi - lo);
         }
         c = var.max_vbc_val * param.control.inertial_scaling;  // find_max_vbc keeps it > 0
-        var.highpass_alpha = param.control.highpass_damping_alpha > 0 ? param.control.highpass_damping_alpha : 50 * c / L;
-        var.highpass_time = param.control.highpass_damping_time > 0 ? param.control.highpass_damping_time : 10 * L / c;
+        var.highpass_rate = param.control.highpass_damping_rate > 0 ? param.control.highpass_damping_rate : 50 * c / L;
+        var.highpass_averaging_time = param.control.highpass_averaging_time > 0 ? param.control.highpass_averaging_time : 10 * L / c;
         for (int i=0; i<var.nnode; ++i)
             for (int j=0; j<NDIMS; j++)
-                (*var.vel_mean)[i][j] = (*var.vel)[i][j];
+                (*var.vel_highpass_mean)[i][j] = (*var.vel)[i][j];
         std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (c = %.3g m/s, L = %.3g m)\n",
-                    var.highpass_alpha, var.highpass_time, c, L);
+                    var.highpass_rate, var.highpass_averaging_time, c, L);
     }
     else
         std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (from the checkpoint)\n",
-                    var.highpass_alpha, var.highpass_time);
+                    var.highpass_rate, var.highpass_averaging_time);
     std::fflush(stdout);
 }
 

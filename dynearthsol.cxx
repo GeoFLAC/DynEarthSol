@@ -630,11 +630,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
         // a checkpoint from a run without the damping has none: the mean then starts from vel
-        if (var.vel_mean && bin.has_array("vel_mean")) {
-            bin.read_array(*var.vel_mean, "vel_mean");
-            bin.read_scalar(var.highpass_alpha, "highpass_alpha");
-            bin.read_scalar(var.highpass_time, "highpass_time");
-            var.vel_mean_from_chkpt = true;
+        if (var.vel_highpass_mean && bin.has_array("high-pass mean velocity")) {
+            bin.read_array(*var.vel_highpass_mean, "high-pass mean velocity");
+            bin.read_scalar(var.highpass_rate, "high-pass damping rate");
+            bin.read_scalar(var.highpass_averaging_time, "high-pass averaging time");
+            var.vel_highpass_mean_from_chkpt = true;
         }
         read_prescribed_slip_checkpoint(param, var, bin);
         bin.read_array(*var.radiogenic_source, "radiogenic source");

@@ -142,7 +142,8 @@ jobs:
         OMP_NUM_THREADS=1 python3 run_end_frames.py ../../dynearthsol2d 2d-ep-irregular.cfg
         "$RUNNER_TEMP/run-end-frames"
 
-    # High-pass damping keeps vel_mean, alpha and T_f in each checkpoint and interpolates vel_mean
+    # High-pass damping keeps its mean velocity, rate and averaging time in each checkpoint and
+    # interpolates the mean velocity
     # through remeshing. A restart from every frame, frame 0 and the frames around each remesh
     # included, must continue bit-exactly.
     - name: test 2d restart from every frame with high-pass damping

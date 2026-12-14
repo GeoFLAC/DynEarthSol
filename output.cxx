@@ -812,10 +812,10 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 
     bin.write_cell_array(*var.volume_old, "volume_old");
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");
-    if (var.vel_mean) {
-        bin.write_point_array(*var.vel_mean, "vel_mean");
-        bin.write_scalar(var.highpass_alpha, "highpass_alpha");
-        bin.write_scalar(var.highpass_time, "highpass_time");
+    if (var.vel_highpass_mean) {
+        bin.write_point_array(*var.vel_highpass_mean, "high-pass mean velocity");
+        bin.write_scalar(var.highpass_rate, "high-pass damping rate");
+        bin.write_scalar(var.highpass_averaging_time, "high-pass averaging time");
     }
     bin.write_point_array(*var.init_elem_size_n, "init_elem_size_n");
     bin.write_point_array(*var.refined_elem_size_n, "refined_elem_size_n");

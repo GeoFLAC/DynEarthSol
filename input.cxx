@@ -638,16 +638,16 @@ static void declare_parameters(opt::Registry &cfg,
          "A factor for force damping (0-1)")
         ("control.has_highpass_damping", opt::value<bool>(&p.control.has_highpass_damping)->default_value(false),
          "Damp the fluctuating part of the velocity? Adds the nodal force\n"
-         "-alpha * mass * (vel - vel_mean), where vel_mean is a running mean of the velocity over\n"
-         "a time T_f. Motion steadier than T_f (creep, steady fault slip, rigid rotation) is not\n"
+         "-alpha * mass * (vel - vbar), where vbar is a running mean of the velocity over an\n"
+         "averaging time T_f. Motion steadier than T_f (creep, steady fault slip, rigid rotation) is not\n"
          "damped; faster fluctuations, the elastic P and S waves of the mass-scaled solver, are,\n"
          "with damping ratio alpha/(2*omega). It removes the strain-rate noise radiated by\n"
          "slipping faults, at no cost in dt. Acts on top of control.damping_option. It adds no\n"
          "length scale, so it does not make shear bands mesh-independent. Needs\n"
          "control.is_quasi_static and not control.has_PT, and is not available in MPI or GPU\n"
-         "builds. vel_mean is interpolated through remeshing like vel and is checkpointed.\n")
-        ("control.highpass_damping_alpha", opt::value<double>(&p.control.highpass_damping_alpha)->default_value(0),
-         "alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
+         "builds. The mean velocity is interpolated through remeshing like vel and is checkpointed.\n")
+        ("control.highpass_damping_rate", opt::value<double>(&p.control.highpass_damping_rate)->default_value(0),
+         "Damping rate alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
          "c = max boundary velocity (or control.characteristic_speed) * control.inertial_scaling\n"
          "is the pseudo wave speed and L the largest extent of the initial domain; this damps\n"
          "the domain-scale modes about 6.5 times critically. For motion slower than T_f the\n"
@@ -655,8 +655,9 @@ static void declare_parameters(opt::Registry &cfg,
          "toward equilibrium, not the pseudo waves) by sqrt(1 + alpha * T_f) (~22 with the\n"
          "defaults): keep sqrt(1 + alpha * T_f) much smaller than c / V (= control.inertial_scaling\n"
          "for V the max boundary velocity), so raising alpha or T_f has a cost.\n")
-        ("control.highpass_damping_time", opt::value<double>(&p.control.highpass_damping_time)->default_value(0),
-         "T_f of control.has_highpass_damping (in seconds). 0: 10 * L / c, ten wave crossings\n"
+        ("control.highpass_averaging_time", opt::value<double>(&p.control.highpass_averaging_time)->default_value(0),
+         "Averaging time T_f of the running mean of control.has_highpass_damping (in seconds); not\n"
+         "the time the damping takes to act, which is 1/alpha. 0: 10 * L / c, ten wave crossings\n"
          "of the domain, which is 1e-4 of the time L / V to deform it by order 100 % at the\n"
          "default control.inertial_scaling. Set it longer than the wave periods and shorter\n"
          "than the time over which the slip rates should change.\n")
@@ -2684,8 +2685,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }
-        if ( p.control.highpass_damping_alpha < 0 || p.control.highpass_damping_time < 0 ) {
-            die(EXIT_CONFIG_VALUE, "control.highpass_damping_alpha and control.highpass_damping_time must be >= 0.");
+        if ( p.control.highpass_damping_rate < 0 || p.control.highpass_averaging_time < 0 ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_damping_rate and control.highpass_averaging_time must be >= 0.");
         }
         if ( p.control.has_highpass_damping ) {
 #ifdef ACC
