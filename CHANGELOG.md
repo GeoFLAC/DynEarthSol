@@ -54,9 +54,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   near changed cells and reports residuals left by local bounds. Nodes
   supported entirely by unchanged cells keep their interpolated temperature.
   Set `mesh.remesh_bottom_temperature` and optionally
-  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
-  inlet temperature and its adiabat. Fixed temperature faces can evaluate
-  their temperature at the current depth ([#188]).
+  `mesh.remesh_bottom_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
+  temperature face uses the adjacent materials to evaluate its profile at the
+  current depth. `ic.temperature_option = 3` uses the asthenosphere material
+  to compute the initial mantle adiabat ([#188]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;

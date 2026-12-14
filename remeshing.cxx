@@ -4853,7 +4853,9 @@ PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
                                   prescribed || uniform_side_values(profile.node_temperature, temperature), source);
     if (prescribed) {
         inlet.temperature_reference_depth = param.bc.tbc_reference_depth[face];
-        inlet.adiabatic_gradient = param.bc.tbc_adiabatic_gradient[face];
+        if (param.bc.tbc_adiabatic[face])
+            inlet.adiabatic_gradient = adiabatic_gradient(param.mat.alpha[material], param.control.gravity,
+                                                          param.mat.heat_capacity[material]);
     }
     return inlet;
 }
@@ -4886,13 +4888,15 @@ PrescribedInlet prescribed_bottom_inlet(const Param &param, const Variables &var
     auto inlet = prescribed_inlet(param, {axis, plane, -1.}, material, temperature, specified || fixed_face || legacy,
                                   param.mat.radiogenic_heat_prod[material]);
     inlet.swept = !flat;
-    if (std::isfinite(param.mesh.remesh_bottom_temperature_reference_depth)) {
-        inlet.temperature_reference_depth = param.mesh.remesh_bottom_temperature_reference_depth;
+    if (std::isfinite(param.mesh.remesh_bottom_reference_depth)) {
+        inlet.temperature_reference_depth = param.mesh.remesh_bottom_reference_depth;
         // d(log T)/d(depth) = alpha*g/Cp for a reversible adiabat at constant material properties.
-        inlet.adiabatic_gradient = param.mat.alpha[material] * param.control.gravity / param.mat.heat_capacity[material];
-    } else if (!specified && fixed_face) {
+        inlet.adiabatic_gradient = adiabatic_gradient(param.mat.alpha[material], param.control.gravity,
+                                                      param.mat.heat_capacity[material]);
+    } else if (!specified && fixed_face && param.bc.tbc_adiabatic[iboundz0]) {
         inlet.temperature_reference_depth = param.bc.tbc_reference_depth[iboundz0];
-        inlet.adiabatic_gradient = param.bc.tbc_adiabatic_gradient[iboundz0];
+        inlet.adiabatic_gradient = adiabatic_gradient(param.mat.alpha[material], param.control.gravity,
+                                                      param.mat.heat_capacity[material]);
     }
     return inlet;
 }

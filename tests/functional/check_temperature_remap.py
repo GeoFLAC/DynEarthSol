@@ -238,7 +238,7 @@ def check_case(reference, candidate, folder, dim, case):
                 cfg['mesh'].update(remesh_bottom_material='0', remesh_bottom_temperature=repr(surface))
             if adiabatic:
                 cfg['mesh'].update(remesh_bottom_temperature=repr(basal_temperature),
-                                   remesh_bottom_temperature_reference_depth=repr(reference_depth))
+                                   remesh_bottom_reference_depth=repr(reference_depth))
         log = run_des(exe, folder, label, cfg).stdout
         assert log.count('New mesh (MMG):') == 1, log
         model = Dynearthsol(str(folder/label))
@@ -514,17 +514,19 @@ def check_fixed_temperature_profile(exe, folder, dim):
     cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
     cfg['mesh'].update(remeshing_option='1', zlength='1', resolution='1', smallest_size='.25', largest_size='1',
-                       min_quality='.01', max_boundary_distortion='1e-9')
-    cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
+                       min_quality='.01', max_boundary_distortion='1e-9', conservative_material_remap='true')
+    cfg['control'].update(gravity='10', fixed_dt='.001', has_PT='false',
                           has_hydraulic_diffusion='false', has_thermal_diffusion='true')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', temperature_option='4',
-                     temperature_background='300', temperature_anomaly_amplitude='0')
-    cfg['mat'].update(alpha='[0]', therm_cond='[0]')
+                     temperature_background='300', temperature_anomaly_amplitude='0',
+                     mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.5]')
+    cfg['mat'].update(num_materials='2', alpha='[0, 3e-4]', heat_capacity='[1500, 1000]',
+                      therm_cond='[0]', mattype_asthenosphere='1')
     for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
         cfg['bc'].update({f'vbc_{face}': '1', f'vbc_val_{face}': '0', f'tbc_{face}': '0',
                           f'hbc_{face}': '0', f'stress_bc_{face}': '0'})
     cfg['bc'].update(vbc_val_z0='.1', vbc_val_z1='.1', mantle_temperature='300', tbc_z0='1',
-                     tbc_val_z0='300', tbc_reference_depth_z0='.75', tbc_adiabatic_gradient_z0='.01')
+                     tbc_val_z0='300', tbc_reference_depth_z0='.75', tbc_adiabatic_z0='true')
     run_des(exe,folder,'seed',cfg)
     seed = Dynearthsol(str(folder/'seed'))
     velocity = np.zeros_like(seed.read_field(0,'coordinate'))
@@ -546,15 +548,55 @@ def check_fixed_temperature_profile(exe, folder, dim):
     last = scan_frames(stationary.modelname)[-1]
     assert last['steps'] == 2
     errors = []
+    mixed_floor_cells = 0
     for result, row in ((model,frames[0]), (model,after), (stationary,last)):
         n = row['frame']
         floor = (result.read_field(n,'bcflag').ravel() & 16) != 0
-        z = result.read_field(n,'coordinate')[floor,-1]
+        x = result.read_field(n,'coordinate')
+        cells = result.read_field(n,'connectivity')
+        try:
+            weights = result.read_field(n,'material volume fractions').reshape(-1, 2)
+        except KeyError:  # Before the first material remap the solver uses marker counts.
+            element = result.read_field(n,'markerset.elem').ravel()
+            material = result.read_field(n,'markerset.mattype').ravel()
+            weights = np.zeros((len(cells),2))
+            np.add.at(weights,(element,material),1.)
+            weights[~weights.any(axis=1),0] = 1.
+        # Count facets once to exclude interior faces. Integrate the cell
+        # gradients against the nodal shape functions on the outer floor.
+        local = np.asarray(list(combinations(range(dim + 1), dim)))
+        facets = cells[:,local].reshape(-1,dim)
+        _, ids, counts = np.unique(np.sort(facets,axis=1), axis=0, return_inverse=True, return_counts=True)
+        mask = (counts[ids] == 1) & floor[facets].all(axis=1)
+        owners = np.repeat(np.arange(len(cells)), dim + 1)[mask]
+        facets = facets[mask]
+        edges = x[facets[:,1:]] - x[facets[:,:1]]
+        measure = (np.linalg.norm(edges[:,0],axis=1) if dim == 2 else
+                   np.linalg.norm(np.cross(edges[:,0],edges[:,1]),axis=1)/2.)
+        mixed_floor_cells = max(mixed_floor_cells, int(np.count_nonzero((weights[owners] > 0.).all(axis=1))))
+        gradient = 10. * (weights[owners] @ [0.,3e-4]) / (weights[owners] @ [1500.,1000.])
+        numerator, denominator = np.zeros(len(x)), np.zeros(len(x))
+        for column in facets.T:
+            np.add.at(numerator, column, measure*gradient)
+            np.add.at(denominator, column, measure)
+        assert (denominator[floor] > 0.).all()
+        expected = 300.*np.exp(-(numerator[floor]/denominator[floor])*(x[floor,-1]+.75))
         t = result.read_field(n,'temperature').ravel()[floor]
-        expected = 300.*np.exp(-.01*(z+.75))
         np.testing.assert_allclose(t,expected,rtol=0,atol=1e-12)
         errors.append(float(np.max(np.abs(t-expected))))
-    return dict(max_temperature_error_k=max(errors))
+    cfg['sim'].update(modelname='initial-adiabat', max_steps='0', is_restarting='false')
+    cfg['mesh']['conservative_material_remap'] = 'false'
+    cfg['bc']['surface_temperature'] = '1000'
+    cfg['ic'].update(temperature_option='3', radiogenic_heat_dome_width='1')
+    cfg['mat']['therm_cond'] = '[3]'
+    run_des(exe,folder,'initial-adiabat',cfg)
+    initial = Dynearthsol(str(folder/'initial-adiabat'))
+    z = initial.read_field(0,'coordinate')[:,-1]
+    expected = 300.*np.exp(-(3e-4*10./1000.)*(z+.75))
+    initial_temperature = initial.read_field(0,'temperature').ravel()
+    np.testing.assert_allclose(initial_temperature,expected,rtol=0,atol=1e-12)
+    return dict(max_temperature_error_k=max(errors), mixed_floor_cells=mixed_floor_cells,
+                initial_adiabat_error_k=float(np.max(np.abs(initial_temperature-expected))))
 
 
 if __name__ == '__main__':
