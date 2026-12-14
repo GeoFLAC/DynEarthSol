@@ -196,7 +196,7 @@ jobs:
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
 
-    - name: test 3D yield and prescribed velocities through stress remapping
+    - name: test 3D yield, prescribed velocities, and hinge modes in stress remapping
       env:
         OMP_NUM_THREADS: 1
       run: |
@@ -204,6 +204,8 @@ jobs:
           python3 check_stress_remap.py ../../dynearthsol3d ../../dynearthsol3d \
             "$RUNNER_TEMP/stress-remap-3d-$case" --ndims 3 --case "$case"
         done
+        python3 check_stress_remap.py ../../dynearthsol3d ../../dynearthsol3d \
+          "$RUNNER_TEMP/stress-remap-3d-hinge" --ndims 3 --case all-free --resolution .26
 
     # Run the temperature dome from each frame, including both sides of a remesh.
     # The dimension-independent marker, converter and reader checks run in 2D.

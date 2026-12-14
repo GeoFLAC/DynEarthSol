@@ -5748,16 +5748,36 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
             for (int d = 0; d < NDIMS; ++d)
                 if (free[n*NDIMS+d]) layout.index.push_back(n*NDIMS+d);
         std::vector<double_vec> modes;
-        for (int k = 0; k < size && int(modes.size()) < size - int(constrained.size()); ++k) {
+        auto basis = std::move(constrained);
+        // The diagonal of the remaining coefficient-space projector gives
+        // the squared norm of each projected coordinate axis. Pivot on its
+        // largest entry so a nearly dependent axis cannot amplify roundoff
+        // and displace a true rigid mode after mapping to nodal values.
+        double_vec axis_norm2(size, 1.);
+        for (const double_vec &direction : basis)
+            for (int k = 0; k < size; ++k) axis_norm2[k] -= direction[k] * direction[k];
+        for (int k = 0; k < size && int(basis.size()) < size; ++k) {
+            const auto pivot = std::max_element(axis_norm2.begin(), axis_norm2.end());
+            if (*pivot <= rank_tolerance * rank_tolerance) break;
             double_vec coefficients(size, 0.);
-            coefficients[k] = 1.;
-            orthogonalize(coefficients, constrained);
+            coefficients[pivot - axis_norm2.begin()] = 1.;
+            *pivot = 0.;
+            orthogonalize(coefficients, basis);
+            orthogonalize(coefficients, basis);
+            const double coefficient_norm = std::sqrt(std::inner_product(
+                coefficients.begin(), coefficients.end(), coefficients.begin(), 0.));
+            if (coefficient_norm <= rank_tolerance) continue;
+            for (int i = 0; i < size; ++i) {
+                coefficients[i] /= coefficient_norm;
+                axis_norm2[i] -= coefficients[i] * coefficients[i];
+            }
             double_vec mode(layout.index.size());
             for (std::size_t i = 0; i < layout.index.size(); ++i) {
                 const int n = layout.index[i] / NDIMS, d = layout.index[i] % NDIMS;
                 const double_vec values = row(n, d, first_part(n));
                 mode[i] = std::inner_product(values.begin(), values.end(), coefficients.begin(), 0.);
             }
+            basis.push_back(std::move(coefficients));
             if (!platen.empty()) {
                 // The platen's shared vertical motion, the mean of its nodes' vertical components.
                 double mean = 0.;
