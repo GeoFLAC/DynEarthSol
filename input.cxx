@@ -1557,7 +1557,7 @@ static void declare_parameters(opt::Registry &cfg,
          "State variable evolution model for rate-and-state friction.\n"
          "0: steady-state friction (no state evolution),\n"
          "1: aging law,\n"
-         "2: slip law.")
+         "2: slip law (exact state update at the step's slip rate).")
         ;
     /*
     Example of bulk modulus of rock-forming minerals
