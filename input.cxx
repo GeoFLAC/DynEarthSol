@@ -745,9 +745,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Hydraulic substep allowance for the automatic mechanics timestep, at least 1. "
          "The allowance multiplies the global hydraulic diffusion bound. "
          "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
-         "The default 1 uses the standard automatic limit. Larger values let mechanics advance "
-         "over several hydraulic substeps, each bounded by the pressure solver's diffusion limit. "
-         "Reduce the allowance or timestep to check coupling accuracy during rapid transients.")
+         "The pressure solver may take more substeps than this value when its assembled diffusion limit is tighter. "
+         "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
+         "Check coupling accuracy during rapid transients by reducing the allowance or timestep.")
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
          "Does the model have Pseudo-transient (PT) loop?\n")

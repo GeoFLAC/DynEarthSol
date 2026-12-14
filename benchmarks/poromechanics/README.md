@@ -52,16 +52,17 @@ python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechan
 ### Separate mechanics and Darcy time steps
 
 `control.max_hydraulic_substeps` multiplies the diffusion bound on the
-automatic global step. The pressure solver still substeps using its lumped
-diffusion bound, and the elastic and undrained wave bounds still apply to
-mechanics. Start with a small ratio and refine it alongside the global step
-when deformation and pressure change on comparable time scales. In Terzaghi's
-instantaneous loading problem, resolve the load and initial transient with
-small common steps before increasing the mechanics step during consolidation.
+automatic global step. The pressure solver can use more substeps if its
+assembled diffusion bound is tighter. The explicit hydraulic wave limit
+applies to explicit mechanics. With pseudo-transient mechanics, check
+accuracy by reducing the allowance or timestep when deformation and pressure
+change on comparable time scales. In Terzaghi's instantaneous loading problem,
+resolve the load and initial transient with small common steps before
+increasing the allowance during consolidation.
 
 The regression compares a high-permeability Terzaghi column with a finer
 common step. A wave-limited case with physical inertia and zero damping
-compares three settings: omitting the ratio, setting it to 1, and setting it
+compares three settings: omitting the allowance, setting it to 1, and setting it
 above 1.
 
 ```sh
