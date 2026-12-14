@@ -46,6 +46,9 @@ static void check(const char* what, double got, double expected) {
     else { ++nfail; std::printf("FAIL %s: got %.17g expected %.17g\n", what, got, expected); }
 }
 
+// Allocate a fixture, and each array whose address goes into var, with new: a
+// kernel follows var's pointers, and the OpenACC build's managed memory covers
+// the heap but not the stack. An array passed by reference may stay on the stack.
 struct Fixture {
     Variables var;
     Param param{};
@@ -1142,7 +1145,7 @@ static void test_shear_heat_work() {
     {
         MaterialFixture f(MatProps::rh_maxwell, 0.6);
         Fixture& m = *f.m;
-        double_vec power(m.var.nelem, 0), pending(m.var.nelem, 0);
+        double_vec &power = *new double_vec(m.var.nelem, 0), &pending = *new double_vec(m.var.nelem, 0);
         m.var.shear_heating_rate = &power;
         m.var.pending_shear_heat = &pending;
         m.param.control.has_shear_heating = true;
@@ -1163,6 +1166,7 @@ static void test_shear_heat_work() {
             const double lost = (shear*shear - final*final)/(2*m.param.mat.shear_modulus[0]);
             check("Maxwell heat follows its GVS strain interval", pending[e]/m.volume[e], lost);
         }
+        delete &power; delete &pending;
     }
     {
         const double alpha = 0.6, old_p = 2e5, new_p = 4e5;
@@ -1174,7 +1178,7 @@ static void test_shear_heat_work() {
         m.param.control.has_shear_heating = true;
         m.param.mat.failure_pressure_coeff = {1};
         f.set_material();
-        double_vec power(m.var.nelem, 0), pending_content(m.var.nelem, 0);
+        double_vec &power = *new double_vec(m.var.nelem, 0), &pending_content = *new double_vec(m.var.nelem, 0);
         m.var.shear_heating_rate = &power;
         m.var.pending_plastic_pore_content = &pending_content;
         const double initial[3] = {-1.8e6, -0.4e6, -1e6};
@@ -1200,7 +1204,7 @@ static void test_shear_heat_work() {
             check("plastic pore content corrects the Biot volume increment",
                   pending_content[e], (1-alpha)*volume_strain);
         }
-        double_vec pending_heat(m.var.nelem, 1);
+        double_vec &pending_heat = *new double_vec(m.var.nelem, 1);
         m.var.pending_shear_heat = &pending_heat;
         power[0] = -1;
         ShearHeatReport report;
@@ -1208,6 +1212,7 @@ static void test_shear_heat_work() {
         check("negative plastic work deposits no heat", pending_heat[0], 1);
         check("accepted shear heating is nonnegative", power[0], 0);
         check("negative plastic work reports omitted heat", report.omitted_energy, m.var.dt*m.volume[0]);
+        delete &power; delete &pending_content; delete &pending_heat;
     }
 }
 
@@ -2078,7 +2083,7 @@ static void test_pt_norm() {
 #ifndef THREED
 static void test_mixed_stress_trace()
 {
-    Fixture m;
+    Fixture &m = *new Fixture();
     build_mesh(m);
     bind_fields(m, 273);
     m.param.control.has_hydraulic_diffusion = true;
@@ -2091,8 +2096,9 @@ static void test_mixed_stress_trace()
     m.markers = {{1, 0}, {0, 1}};
     reset_material(m);
 
-    double_vec trace_increment = {8, 12}, stressyy(2, 0), element_work(2);
-    double_vec volume_n(m.var.nnode, m.volume[0]), nodal_work(m.var.nnode);
+    double_vec &trace_increment = *new double_vec{8, 12}, &stressyy = *new double_vec(2, 0);
+    double_vec &volume_n = *new double_vec(m.var.nnode, m.volume[0]);
+    double_vec element_work(2), nodal_work(m.var.nnode);
     volume_n[0] += m.volume[1];
     m.var.dpressure = &trace_increment;
     m.var.volume_n = &volume_n;
@@ -2109,7 +2115,8 @@ static void test_mixed_stress_trace()
     check("out-of-plane stress in nonporous element", stressyy[0], 0);
     check("in-plane correction in porous element", m.stress[1][0], -1);
     check("out-of-plane correction in porous element", stressyy[1], -1);
-    delete m.var.mat;
+    delete &trace_increment; delete &stressyy; delete &volume_n;
+    delete m.var.mat; delete &m;
 }
 #endif
 
@@ -2333,7 +2340,7 @@ static void test_darcy_gravity_limit() {
         p.pore_saturation_n = {0};
         p.pore_saturation_residual = {.1};
         p.is_plane_strain = NDIMS == 2;
-        double_vec stressyy(ne,0.0);
+        double_vec &stressyy = *new double_vec(ne,0.0);
         m->var.stressyy = &stressyy;
         m->param.control.is_quasi_static = false;
         (*flags)[0] = BOUNDZ1;
@@ -2378,6 +2385,7 @@ static void test_darcy_gravity_limit() {
                 }
             }
         }
+        delete &stressyy;
     }
     delete m->var.mat; delete flags; delete old_mean; delete rate; delete mass; delete m;
 }
@@ -2412,7 +2420,7 @@ static void test_thermal_subcycling() {
     for (int n=0; n<nn; ++n)
         capacity[n] = m->volume[0] * (n == 0 ? 2 : 1) / NODES_PER_ELEM;
 
-    double_vec pending(m->volume);
+    double_vec &pending = *new double_vec(m->volume);
     m->param.control.has_thermal_diffusion = false;
     m->param.control.has_shear_heating = true;
     m->var.pending_shear_heat = &pending;
@@ -2433,6 +2441,7 @@ static void test_thermal_subcycling() {
     flags[0] = 0;
     source.assign(ne,0);
     m->var.pending_shear_heat = nullptr;
+    delete &pending;
     m->param.control.has_shear_heating = false;
     m->param.control.has_thermal_diffusion = true;
     m->param.control.has_thermal_pressurization = true;
@@ -2520,7 +2529,7 @@ static void test_heat_remap() {
         m->param.control.has_hydraulic_diffusion = false;
         const array_t old_coordinate(m->coord);
         const conn_t old_connectivity(m->connectivity);
-        double_vec energy(m->var.nelem,0);
+        double_vec &energy = *new double_vec(m->var.nelem,0);
         energy[0] = 2; energy[1] = 7;
         m->var.pending_shear_heat = &energy;
         ContentRemap remap(m->param,m->var);
@@ -2552,7 +2561,7 @@ static void test_heat_remap() {
         const double retained = mode == 0 ? 2 : (mode == 1 ? 2*std::pow(.5,NDIMS) : 0);
         check("removed material does not return its heat",energy[0],retained);
         m->var.pending_shear_heat = nullptr;
-        delete m;
+        delete &energy; delete m;
     }
 }
 
@@ -2839,7 +2848,7 @@ static void test_point_sources() {
 
 static void test_well_screens() {
     std::printf("[Material screen rate through repeated placement]\n");
-    Fixture m;
+    Fixture &m = *new Fixture();
     build_mesh(m);
     m.param.control.has_hydraulic_diffusion = true;
     m.param.mat.nmat = 1;
@@ -2853,7 +2862,7 @@ static void test_well_screens() {
     bc.well_z_bottom = {0};
     bc.well_z_top = {1};
     bc.well_rate = {1};
-    double_vec rate(m.var.nnode, 0);
+    double_vec &rate = *new double_vec(m.var.nnode, 0);
     m.var.fluid_source = &rate;
     const double first = .125, last = .5;
     const struct { double join_x, join_z; int segments; } cases[] = {
@@ -2912,7 +2921,7 @@ static void test_well_screens() {
         well_screen_positions(m.var, ends);
         place_well_screens(m.param, m.var, &ends);
     }
-    delete m.var.mat;
+    delete &rate; delete m.var.mat; delete &m;
 }
 
 // Stress rotation: under a rigid rotation v = Omega x, rotate_stress must give
@@ -2937,7 +2946,7 @@ static void set_rigid_rotation(Fixture& m, const double omega[NDIMS][NDIMS]) {
 }
 
 static void test_stress_rotation() {
-    Fixture m;
+    Fixture &m = *new Fixture();
     build_mesh(m);
     tensor_t strain(m.var.nelem);
     // Omega_ij = dv_i/dx_j, antisymmetric; a positive Omega[1][0] turns x toward the next axis.
@@ -2962,6 +2971,7 @@ static void test_stress_rotation() {
 
     const double dt = 1e-3;
     rotate_stress(m.var, m.stress, strain, dt);
+    #pragma acc wait
 
     double S[NDIMS][NDIMS], expected[NDIMS][NDIMS];
     tensor_of(s0, S);
@@ -2995,6 +3005,7 @@ static void test_stress_rotation() {
     const int nstep = 20000;
     const double step = (M_PI/4) / nstep;
     for (int n=0; n<nstep; ++n) rotate_stress(m.var, m.stress, strain, step);
+    #pragma acc wait
     double got[NDIMS][NDIMS];
     tensor_of(m.stress[0], got);
     if (std::fabs(got[0][NDIMS-1] - 0.5) < 1e-3 && std::fabs(got[0][0] - 0.5) < 1e-3) ++npass;
@@ -3003,6 +3014,7 @@ static void test_stress_rotation() {
         std::printf("FAIL 45-degree rotation: sigma_xx %.6f sigma_x,last %.6f, expected 0.5 and 0.5\n",
                     got[0][0], got[0][NDIMS-1]);
     }
+    delete &m;
 }
 
 // The activation volume raises the viscosity under compression: exp(P*V/(n*R*T)),
@@ -3046,8 +3058,10 @@ static void test_directional_transport()
     m.param.control.has_thermal_diffusion = true;
     f.set_material();
     m.param.control.gravity = 10;
-    double_vec mass(nn, 1), rate(nn, 0), old_mean(ne, 0), source(ne, 0);
-    uint_vec flags(nn, 0);
+    double_vec rate(nn, 0), old_mean(ne, 0);
+    auto& mass = m.hydraulic_mass; mass.assign(nn, 1);
+    auto& source = m.heat_source; source.assign(ne, 0);
+    auto& flags = m.boundary_flags; flags.assign(nn, 0);
     m.var.hmass = m.var.tmass = &mass;
     m.var.bcflag = &flags;
     m.var.radiogenic_source = &source;

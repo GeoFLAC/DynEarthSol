@@ -999,6 +999,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   startup with `0-th segment is not on any element`, exit 61 ([#181]).
 - `2vtk.py` writes the time of a `.vtu` in years of 365.2422 days, as DES
   does; it used 365.2425 days, which is 0.1 yr off at 126 kyr ([#181]).
+- A GPU build with nvc++ 26.5 no longer hangs at the first step of a run with
+  `control.has_hydraulic_diffusion` ([#200]).
 
 ### Removed
 
@@ -1210,3 +1212,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+[#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

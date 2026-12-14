@@ -43,7 +43,7 @@ shopt -s inherit_errexit
 
 ORG=GeoFLAC
 REPO=$ORG/DynEarthSol
-PACKAGES=(ci-env nvhpc-build-env)
+PACKAGES=(ci-env nvhpc-build-env nvhpc26-build-env)
 KEEP_DAYS=14
 
 mode=$1 dir=$2
