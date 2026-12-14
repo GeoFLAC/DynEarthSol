@@ -17,7 +17,8 @@ HDF5 virtual datasets of a column of coord0 or of a tensor, which hold no data o
 4. 2vtk.py writes them into a .vtu.
 In 2D the 3-component points and vectors are virtual datasets of the 2 columns at the root,
 as ParaView draws only a 3-component array as vectors: in DES's frames (1), after
-2vtk.py -u -o (3), and the element vectors s1, s3 and heat flux of the boxes (5).
+2vtk.py -u -o (3), the element vectors s1, s3 and heat flux of the boxes (5), and the
+vectors that 2vtk.py -u -p adds (2) or, with -o, writes over DES's (5).
 5. An array goes into PointData or CellData by what it is, not by its length. A 2 km x 1 km
    box at 0.5 km resolution has as many nodes as elements (8); at 1 km every node is on the
    boundary, so the boundary segments are as many as the nodes (6); at 0.4 km neither holds
@@ -44,8 +45,8 @@ TWO_VTK = ROOT / '2vtk.py'
 # mesh.resolution: nnode == nelem, nnode == nseg, and neither
 BOXES = {'tie': '0.5e3', 'boundary': '1e3', 'apart': '0.4e3'}
 # The 2D vectors of each group, by name: a 2D tensor also has 3 components.
-VECTORS = {'PointData': ('velocity', 'velocity averaged', 'displacement', 'force',
-                         'PT residual force'),
+VECTORS = {'PointData': ('velocity', 'velocity averaged', 'displacement', 'total displacement',
+                         'force', 'PT residual force'),
            'CellData': ('s1', 's3', 'heat flux')}
 
 
@@ -228,9 +229,10 @@ def main():
     # 2. 2vtk.py -u on a run without derived fields
     plain = run(executable, config, output, 'plain', args.timeout)
     check_same_fields(output, 'plain')
-    work, model = update(plain, output, 'plain-update', ['-u'])
+    work, model = update(plain, output, 'plain-update', ['-u', '-p'])
     for path in sorted(work.glob(model + '.save.*.vtkhdf')):
-        check_aliases(path, '2vtk.py -u')
+        check_aliases(path, '2vtk.py -u -p')
+        check_vectors(path, '2vtk.py -u -p', ('s1', 's3'))
 
     # 3. 2vtk.py -u -o keeps DES's virtual datasets and their sources
     work, model = update(derived, output, 'derived-update', ['-u', '-o'])
@@ -262,6 +264,9 @@ def main():
     if tn != te or bn != bs or an in (ae, as_):
         sys.exit(f'FAIL: the boxes have {sizes} nodes/elements/segments; the test needs '
                  'nnode == nelem, nnode == nseg and a mesh with neither')
+    work, model = update([output / 'apart.save.000000.vtkhdf'], output, 'apart-update',
+                         ['-u', '-o', '-p'])
+    check_vectors(work / 'apart.save.000000.vtkhdf', '2vtk.py -u -o -p', ('s1', 's3', 'heat flux'))
     apart = frames['apart'][1]
     for name, tie in ('nnode == nelem', frames['tie'][1]), ('nnode == nseg', frames['boundary'][1]):
         for group in ('PointData', 'CellData'):
@@ -270,7 +275,8 @@ def main():
                          f'{sorted(tie[group] - apart[group])}, missing {sorted(apart[group] - tie[group])}')
     print(f'PASS: the column fields are virtual datasets of their columns in {len(derived)} '
           'DES frames; 2vtk.py -u adds them so, -u -o keeps them, and the .vtu holds them; '
-          'in 2D the nodal and element vectors are virtual datasets of their 2 columns; '
+          'in 2D the nodal and element vectors are virtual datasets of their 2 columns, '
+          'also those 2vtk.py -u -p writes; '
           f'where nnode == nelem ({tn}) and where nnode == nseg ({bn}), the {len(apart["PointData"])} nodal and '
           f'{len(apart["CellData"])} element arrays are in the groups of a mesh with neither; '
           'the restart state is in /Checkpoint only, with its root names')
