@@ -1,0 +1,50 @@
+name: CI image build
+
+# Builds the CI images (ci-image-resolve.yml, one job per row of its IMAGES)
+# when a push to master or a pull request changes their files: one build per
+# image and commit, which the callers' runs of the same commit wait for. Each
+# job builds only a tag that is missing.
+on:
+  push:
+    branches: [ "master" ]
+    paths:
+      - 'docker/**'
+      - '.github/workflows/ci-image-resolve.yml'
+      - '.github/workflows/ci-image-build.yml'
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - 'docker/**'
+      - '.github/workflows/ci-image-resolve.yml'
+      - '.github/workflows/ci-image-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ci-env:
+    uses: ./.github/workflows/ci-image-resolve.yml
+    with:
+      name: ci-env
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
+  nvhpc-build-env:
+    uses: ./.github/workflows/ci-image-resolve.yml
+    with:
+      name: nvhpc-build-env
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
+  nvhpc26-build-env:
+    uses: ./.github/workflows/ci-image-resolve.yml
+    with:
+      name: nvhpc26-build-env
+    permissions:
+      contents: read
+      packages: write
+      actions: read

@@ -407,10 +407,36 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
          "Experimental material index for volume added beneath an old flat bottom by remeshing options 1 "
-         "and 13. Applies to the conservative radiogenic remap, using the "
+         "and 13. Applies to the enabled conservative radiogenic and material remaps, using the "
          "restored bottom temperature and mat.radiogenic_heat_prod. A prescribed side inlet takes precedence at "
          "its shared corner. -1 uses the receiving cell convention. Material markers follow their "
          "existing transfer and replenishment rules.\n")
+
+        ("mesh.conservative_material_remap", opt::value<bool>(&p.mesh.conservative_material_remap)->default_value(false),
+         "Experimental overlap transfer of cell material volume fractions for constitutive properties. "
+         "Each donor cell that holds more than one material is cut by planes into one region per "
+         "material (nested dissection, at most 9 materials per cell), with normals fitted to the "
+         "fractions of the cells that share a vertex (LVIRA), so that a contact stays about one cell "
+         "wide. Added volume uses the prescribed flat inlet material where available and the replenished "
+         "marker fractions elsewhere. Hydraulic runs transfer pore and solid material volumes together. "
+         "A phase change moves each converted marker's share of its material's volume in its cell; "
+         "volume of a material with no markers in a cell does not convert. Surface deposition adds "
+         "mat.mattype_sediment to the solid of the cell it enlarges, and erosion removes a cell's "
+         "volume at its composition. Under MPI with surface_process_option 1, root then processes "
+         "the surface at every step.\n")
+
+        ("mesh.force_balanced_stress_remap", opt::value<bool>(&p.mesh.force_balanced_stress_remap)->default_value(false),
+         "Experimental correction of the overlap-weighted stress in a dry explicit run. "
+         "The force target is the interpolated old nodal acceleration times the new nodal mass. "
+         "On free velocity components the solver removes the force residual along allowed rigid "
+         "motions. Newton minimizes the volume-weighted squared Frobenius norm of the stress "
+         "change, the same tensor norm used by the yield projection. This keeps the transfer "
+         "metric independent of the constitutive stiffness. The solve enforces the remaining "
+         "force target and, for plastic rheologies, the Mohr-Coulomb and tension yield limits. "
+         "Rate-and-state strength uses the transferred friction coefficient. Volume outside the "
+         "old mesh starts with the default stress remap. The correction starts on patches of "
+         "rebuilt cells. A patch that misses its force target can add up to three layers of cells "
+         "sharing patch nodes. The log reports any remaining mismatch and the rigid-mode residual.\n")
 
         ("mesh.mmg_remesh_active_plstrain", opt::value<double>(&p.mesh.mmg_remesh_active_plstrain)->default_value(0.01),
          "Conservative MMG remeshing (always on): a remesh keeps quiet elements as they are "
@@ -801,6 +827,11 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.has_water_loading", opt::value<bool>(&p.bc.has_water_loading)->default_value(true),
          "Applying water loading for top boundary that is below sea level? It carries a free z1 "
          "normal: an integer code becomes 0, and letters must give the normal as f.")
+
+        ("bc.consistent_pressure_load", opt::value<bool>(&p.bc.consistent_pressure_load)->default_value(false),
+         "Integrate water, Winkler and side-support pressure against the nodal shape functions "
+         "on each boundary facet, clipping water loads at sea level. Applies at every timestep "
+         "and when forming the force target across a remesh.")
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
@@ -3098,6 +3129,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
         if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
             die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
+
+        if (p.mesh.force_balanced_stress_remap && (p.control.has_PT || p.control.has_hydraulic_diffusion))
+            die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap requires a dry run without PT.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);

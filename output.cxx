@@ -376,9 +376,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
         for (int e = 0; e < var.nelem; ++e) {
             ConstConnAccessor conn = (*var.connectivity)[e];
-            const int_vec &markers = (*var.elemmarkers)[e];
             double se, s;
-            const double kr = element_mean_relative_permeability(*var.mat, markers, conn, PressureLaws{*var.ppressure}, &se, &s);
+            const double kr = element_mean_relative_permeability(*var.mat, e, conn, PressureLaws{*var.ppressure}, &se, &s);
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;
@@ -455,7 +454,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     #pragma omp parallel for default(none) shared(var, tmp)
     for (int e=0; e<var.nelem; ++e)
-        tmp[e] = dominant_material((*var.elemmarkers)[e]);
+        tmp[e] = dominant_material(var, e);
     bin.write_cell_array(tmp, "material");
     write_derived_fields(bin, param_, var, use_held ? held_.strain_rate : *var.strain_rate,
                          use_held ? held_.stress : *var.stress, use_held);
@@ -712,6 +711,15 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
                                      CheckpointStage stage) const
 {
     const HDF5Output::CheckpointScope checkpoint(bin);
+    if (var.material_fractions) {
+        const std::size_t nmat = param_.mat.nmat;
+        double_vec fractions(std::size_t(var.nelem) * nmat);
+        for (int e = 0; e < var.nelem; ++e)
+            std::copy((*var.material_fractions)[e].begin(), (*var.material_fractions)[e].end(),
+                      fractions.begin() + std::size_t(e) * nmat);
+        bin.write_aux_array(fractions, "material volume fractions");
+    }
+
     bin.write_scalar(var.info_display_next_step, "info_display_next_step");
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");

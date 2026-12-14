@@ -2,7 +2,7 @@
 //
 // The image build compiles and links this with the same nvc++ flags the CI jobs
 // use, so that a prune which removed something the real build needs fails while
-// the image is being built instead of after it has been pushed to :latest.
+// the image is being built instead of after it has been pushed under its tag.
 
 #include <cstdio>
 #include <vector>

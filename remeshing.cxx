@@ -32,6 +32,7 @@
 #include "remeshing.hpp"
 #include "remesh-scratch.hpp"
 #include "output.hpp"
+#include "rheology.hpp"
 
 #ifdef THREED
 #include "mmg/mmg3d/libmmg3d.h"
@@ -4000,7 +4001,7 @@ void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 #ifndef THREED
             prof.elem_reldepth.push_back(top_z - cz);
 #endif
-            const int mt = dominant_material((*var.elemmarkers)[e]);
+            const int mt = dominant_material(var, e);
             prof.elem_mattype.push_back(mt);
             prof.elem_radiogenic_source.push_back((*var.radiogenic_source)[e]);
             col.emplace_back(top_z - cz, mt);
@@ -4878,6 +4879,1456 @@ std::pair<double, double> inlet_fractions(const Variables &var, ConstConnAccesso
     return {side_fraction, bottom_fraction};
 }
 
+// Initialize the composition from the same marker weights used by legacy
+// material properties. Each row represents the element's full volume.
+void add_marker_fractions(const int_vec &counts, double volume, double_vec &fractions)
+{
+    const auto count = std::accumulate(counts.begin(), counts.end(), 0);
+    if (count <= 0)
+        die(EXIT_INTERNAL_ASSERT, "No markers to initialize material volume fractions.");
+    for (std::size_t m = 0; m < counts.size(); ++m)
+        fractions[m] += volume * counts[m] / count;
+}
+
+// Cells around each node and the cell centroids, for least-squares fraction gradients.
+struct FractionStencil {
+    int_vec start;   // per node and one past the last, into around
+    int_vec around;
+    array_t center;  // per cell
+};
+
+FractionStencil fraction_stencil(const array_t &coord, const conn_t &connectivity)
+{
+    const int nelem = connectivity.size();
+    const int nnode = coord.size();
+    int_vec start(nnode + 1, 0);
+    for (int e = 0; e < nelem; ++e)
+        for (int i = 0; i < NODES_PER_ELEM; ++i) ++start[connectivity[e][i] + 1];
+    std::partial_sum(start.begin(), start.end(), start.begin());
+    int_vec around(start[nnode]);
+    {
+        int_vec next(start.begin(), start.end() - 1);
+        for (int e = 0; e < nelem; ++e)
+            for (int i = 0; i < NODES_PER_ELEM; ++i) around[next[connectivity[e][i]]++] = e;
+    }
+    array_t center(nelem);
+    for (int e = 0; e < nelem; ++e)
+        for (int d = 0; d < NDIMS; ++d) {
+            center[e][d] = 0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) center[e][d] += coord[connectivity[e][i]][d] / NODES_PER_ELEM;
+        }
+    return {std::move(start), std::move(around), std::move(center)};
+}
+
+// Least-squares gradient of each material's fraction over the cells that share a vertex with
+// cell e, as gradient[d * nmat + m]; a cell that shares k vertices counts k times. Returns false
+// when those cells lie along a line or a plane, which leaves the gradient undetermined.
+bool fraction_gradient(const FractionStencil &stencil, const conn_t &connectivity,
+                       const double_vec2D &fractions, int e, double_vec &rhs, double_vec &gradient)
+{
+    const int nmat = fractions[e].size();
+    const auto conn = connectivity[e];
+    const auto &center = stencil.center;
+    // Normal equations.
+    double a[NDIMS][NDIMS] = {};
+    std::fill(rhs.begin(), rhs.end(), 0.);
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = conn[i];
+        for (int k = stencil.start[n]; k < stencil.start[n + 1]; ++k) {
+            const int c = stencil.around[k];
+            if (c == e) continue;
+            double dx[NDIMS];
+            for (int d = 0; d < NDIMS; ++d) dx[d] = center[c][d] - center[e][d];
+            for (int d = 0; d < NDIMS; ++d) {
+                for (int s = 0; s < NDIMS; ++s) a[d][s] += dx[d] * dx[s];
+                for (int m = 0; m < nmat; ++m) rhs[d * nmat + m] += dx[d] * (fractions[c][m] - fractions[e][m]);
+            }
+        }
+    }
+    double inverse[NDIMS][NDIMS];
+#ifdef THREED
+    inverse[0][0] = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+    inverse[0][1] = a[0][2] * a[2][1] - a[0][1] * a[2][2];
+    inverse[0][2] = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+    inverse[1][0] = a[1][2] * a[2][0] - a[1][0] * a[2][2];
+    inverse[1][1] = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+    inverse[1][2] = a[0][2] * a[1][0] - a[0][0] * a[1][2];
+    inverse[2][0] = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    inverse[2][1] = a[0][1] * a[2][0] - a[0][0] * a[2][1];
+    inverse[2][2] = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    const double det = a[0][0] * inverse[0][0] + a[0][1] * inverse[1][0] + a[0][2] * inverse[2][0];
+    const double scale = a[0][0] + a[1][1] + a[2][2];
+#else
+    inverse[0][0] = a[1][1];
+    inverse[0][1] = -a[0][1];
+    inverse[1][0] = -a[1][0];
+    inverse[1][1] = a[0][0];
+    const double det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    const double scale = a[0][0] + a[1][1];
+#endif
+    if (!(det > 1e-12 * std::pow(scale / NDIMS, NDIMS))) return false;
+    for (int d = 0; d < NDIMS; ++d)
+        for (int m = 0; m < nmat; ++m) {
+            double g = 0;
+            for (int s = 0; s < NDIMS; ++s) g += inverse[d][s] * rhs[s * nmat + m];
+            gradient[d * nmat + m] = g / det;
+        }
+    return true;
+}
+
+// One material's region of a donor cell in a piecewise-linear interface reconstruction.
+struct InterfaceRegion {
+    int material;
+    HalfSpace plane;  // the material's side of its cut; unused in a cell's last region
+    double scale;     // the material's volume over the region's volume; unused in a cell's last region
+};
+
+// The regions of each donor cell in cutting order. A cell with fewer than two regions keeps
+// constant fractions.
+struct FractionInterfaces {
+    const array_t *coord = nullptr;
+    const conn_t *connectivity = nullptr;
+    int_vec first;  // per donor cell and one past the last, into region
+    std::vector<InterfaceRegion> region;
+};
+
+HalfSpace complement(const HalfSpace &half_space)
+{
+    HalfSpace other = half_space;
+    for (int d = 0; d < NDIMS; ++d) other.normal[d] = -half_space.normal[d];
+    other.offset = -half_space.offset;
+    return other;
+}
+
+// A material whose fraction in a cell does not exceed this is spread through the cell.
+constexpr double interface_fraction_floor = 1e-9;
+
+// A convex part of a cell as simplices with their volumes.
+struct CellPieces {
+    using Points = std::array<std::array<double, NDIMS>, NODES_PER_ELEM>;
+    std::vector<Points> simplex;
+    double_vec volume;
+
+    void add(const Points &x)
+    {
+        double a[NDIMS][NDIMS];
+        for (int i = 0; i < NDIMS; ++i)
+            for (int d = 0; d < NDIMS; ++d) a[i][d] = x[i + 1][d] - x[0][d];
+#ifdef THREED
+        const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                         + a[0][1] * (a[1][2] * a[2][0] - a[1][0] * a[2][2])
+                         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+        volume.push_back(std::abs(det) / 6);
+#else
+        volume.push_back(std::abs(a[0][0] * a[1][1] - a[0][1] * a[1][0]) / 2);
+#endif
+        simplex.push_back(x);
+    }
+    // Adds the part of x where the linear function with these vertex values is negative. Each
+    // split is at the zero on the edge between the extreme values, as in
+    // simplex_positive_fraction() and simplex_share().
+    void add_negative(Points x, SimplexValues values)
+    {
+        const auto [lower, upper] = std::minmax_element(values.begin(), values.end());
+        if (*lower >= 0.) return;
+        if (*upper <= 0.) {
+            add(x);
+            return;
+        }
+        const int p = upper - values.begin();
+        const int n = lower - values.begin();
+        const double t = values[p] / (values[p] - values[n]);
+        std::array<double, NDIMS> crossing;
+        for (int d = 0; d < NDIMS; ++d) crossing[d] = x[p][d] + t * (x[n][d] - x[p][d]);
+        const auto keep_p = x[p];
+        const double value_p = values[p];
+        x[p] = crossing;
+        values[p] = 0.;
+        add_negative(x, values);
+        x[p] = keep_p;
+        values[p] = value_p;
+        x[n] = crossing;
+        values[n] = 0.;
+        add_negative(x, values);
+    }
+};
+
+// Fraction of a simplex where the linear function with these vertex values is positive, as
+// simplex_positive_fraction() gives it, in closed form from the sorted values v: the share
+// below a level is piecewise polynomial in the level.
+double simplex_share(SimplexValues v)
+{
+    std::sort(v.begin(), v.end());
+    if (v[NDIMS] <= 0.) return 0.;
+    if (v[0] >= 0.) return 1.;
+#ifdef THREED
+    if (v[1] >= 0.) return 1. + v[0] * v[0] * v[0] / ((v[1] - v[0]) * (v[2] - v[0]) * (v[3] - v[0]));
+    if (v[2] <= 0.) return v[3] * v[3] * v[3] / ((v[3] - v[0]) * (v[3] - v[1]) * (v[3] - v[2]));
+    // The plane cuts a quadrilateral; w is the level of the zero above v[1].
+    const double a = v[1] - v[0], b = v[2] - v[0], c = v[3] - v[0], w = -v[1];
+    return 1. - (a * a + w * (3 * a + w * (3 + w * (a - b - c) / ((b - a) * (c - a))))) / (b * c);
+#else
+    if (v[1] >= 0.) return 1. - v[0] * v[0] / ((v[1] - v[0]) * (v[2] - v[0]));
+    return v[2] * v[2] / ((v[2] - v[0]) * (v[2] - v[1]));
+#endif
+}
+
+// The offset c at which the fraction of a simplex where c + height is positive equals share, the
+// inverse of simplex_share() from the sorted heights h. The share below the level
+// -c grows as a power of the level from h[0] and from h[NDIMS]; in 3D the cubic between h[1] and
+// h[2], where the plane cuts a quadrilateral, takes safeguarded Newton steps.
+double simplex_offset(SimplexValues h, double share)
+{
+    std::sort(h.begin(), h.end());
+    const double below = 1. - share;
+#ifdef THREED
+    const double a = h[1] - h[0], b = h[2] - h[0], c = h[3] - h[0];
+    const double below_1 = a > 0. ? a * a / (b * c) : 0.;
+    const double below_2 = h[3] > h[2] ? 1. - (c - b) * (c - b) / (c * (c - a)) : 1.;
+    if (below <= below_1) return -(h[0] + std::cbrt(below * a * b * c));
+    if (below >= below_2) return -(h[3] - std::cbrt(share * c * (c - a) * (c - b)));
+    const double cubic = (a - b - c) / ((b - a) * (c - a));
+    double lower = 0., upper = b - a;
+    double w = (below - below_1) / (below_2 - below_1) * upper;
+    for (int iteration = 0; iteration < 60; ++iteration) {
+        const double excess = (a * a + w * (3 * a + w * (3 + w * cubic))) / (b * c) - below;
+        if (std::abs(excess) <= 4 * std::numeric_limits<double>::epsilon()) break;
+        if (excess < 0) lower = w;
+        else upper = w;
+        const double slope = (3 * a + w * (6 + 3 * cubic * w)) / (b * c);
+        double next = slope > 0 ? w - excess / slope : .5 * (lower + upper);
+        if (!(next > lower && next < upper)) next = .5 * (lower + upper);
+        const bool settled = std::abs(next - w) <= 4 * std::numeric_limits<double>::epsilon() * (b - a);
+        w = next;
+        if (settled) break;
+    }
+    return -(h[1] + w);
+#else
+    const double below_1 = (h[1] - h[0]) / (h[2] - h[0]);
+    if (below <= below_1) return -(h[0] + std::sqrt(below * (h[1] - h[0]) * (h[2] - h[0])));
+    return -(h[2] - std::sqrt(share * (h[2] - h[0]) * (h[2] - h[1])));
+#endif
+}
+
+// Places the plane, whose origin and normal are set, so that its side of the pieces has the
+// target volume, with the volume on its side from the pieces' vertex heights. A single piece
+// takes the offset from simplex_offset(); several take Illinois regula falsi between the offsets
+// that leave none and all of them on its side. Returns that volume, or 0 when the pieces do not
+// exceed the target.
+double place_plane(const CellPieces &pieces, HalfSpace &plane, double target, double cell_volume,
+                   std::vector<SimplexValues> &heights)
+{
+    double lowest = std::numeric_limits<double>::infinity();
+    double highest = -lowest;
+    heights.resize(pieces.simplex.size());
+    for (std::size_t k = 0; k < pieces.simplex.size(); ++k)
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            double height = 0;
+            for (int d = 0; d < NDIMS; ++d) height += plane.normal[d] * (pieces.simplex[k][i][d] - plane.origin[d]);
+            heights[k][i] = height;
+            lowest = std::min(lowest, height);
+            highest = std::max(highest, height);
+        }
+    if (pieces.simplex.size() == 1) {
+        if (!(pieces.volume[0] > target && highest > lowest)) return 0;
+        plane.offset = simplex_offset(heights[0], target / pieces.volume[0]);
+        SimplexValues values;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) values[i] = plane.offset + heights[0][i];
+        return pieces.volume[0] * simplex_share(values);
+    }
+    const auto excess = [&](double offset) {
+        plane.offset = offset;
+        double volume = 0;
+        for (std::size_t k = 0; k < heights.size(); ++k) {
+            SimplexValues values;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) values[i] = offset + heights[k][i];
+            volume += pieces.volume[k] * simplex_share(values);
+        }
+        return volume - target;
+    };
+    double below = -highest, above = -lowest;
+    double below_excess = -target, above_excess = excess(above);
+    if (!(above_excess > 0)) return 0;
+    double offset = above;
+    int side = 0;
+    for (int iteration = 0; iteration < 100; ++iteration) {
+        offset = (below * above_excess - above * below_excess) / (above_excess - below_excess);
+        if (!(offset > below && offset < above)) offset = .5 * (below + above);
+        const double value = excess(offset);
+        if (std::abs(value) <= 1e-13 * cell_volume || above - below <= 1e-13 * (highest - lowest))
+            break;
+        if (value < 0) {
+            below = offset;
+            below_excess = value;
+            if (side < 0) above_excess *= .5;
+            side = -1;
+        } else {
+            above = offset;
+            above_excess = value;
+            if (side > 0) below_excess *= .5;
+            side = 1;
+        }
+    }
+    return excess(offset) + target;
+}
+
+// LVIRA (Puckett 1991): turns the plane normal to minimize the sum over the neighbor cells of
+// the squared difference between a neighbor's fraction of the material and its share on the
+// plane's side, with the plane placed in the pieces of the cell by place_plane(). Gauss-Newton
+// steps with Levenberg-Marquardt damping, in the plane tangent to the current normal, start from
+// the given normal and keep only steps that lower the sum. They stop when a step lowers the sum
+// by less than a millionth of it.
+void fit_interface_normal(const CellPieces &pieces, HalfSpace &plane, double target, double cell_volume,
+                          const array_t &coord, const conn_t &connectivity, const int_vec &neighbors,
+                          const double_vec2D &fractions, int material, std::vector<SimplexValues> &heights)
+{
+    constexpr int P = NDIMS - 1;
+    constexpr double step = 1e-6;  // finite-difference turn of the normal
+    const int rows = neighbors.size();
+    if (rows < NDIMS) return;
+    const auto residuals = [&](const double *normal, double *r) {
+        std::copy_n(normal, NDIMS, plane.normal);
+        if (!(place_plane(pieces, plane, target, cell_volume, heights) > 0)) return false;
+        for (int i = 0; i < rows; ++i) {
+            const auto conn = connectivity[neighbors[i]];
+            SimplexValues values;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                double value = plane.offset;
+                for (int d = 0; d < NDIMS; ++d) value += plane.normal[d] * (coord[conn[j]][d] - plane.origin[d]);
+                values[j] = value;
+            }
+            r[i] = simplex_share(values) - fractions[neighbors[i]][material];
+        }
+        return true;
+    };
+    const auto turned = [](const double *normal, const double (*tangent)[NDIMS], const double *angle,
+                           double *result) {
+        double norm2 = 0;
+        for (int d = 0; d < NDIMS; ++d) {
+            result[d] = normal[d];
+            for (int p = 0; p < P; ++p) result[d] += angle[p] * tangent[p][d];
+            norm2 += result[d] * result[d];
+        }
+        for (int d = 0; d < NDIMS; ++d) result[d] /= std::sqrt(norm2);
+    };
+    const auto sum_squares = [rows](const double_vec &r) {
+        double sum = 0;
+        for (int i = 0; i < rows; ++i) sum += r[i] * r[i];
+        return sum;
+    };
+
+    double normal[NDIMS];
+    std::copy_n(plane.normal, NDIMS, normal);
+    double_vec r(rows), trial(rows), jacobian(std::size_t(rows) * P);
+    if (!residuals(normal, r.data())) {
+        std::copy_n(normal, NDIMS, plane.normal);
+        return;
+    }
+    double error = sum_squares(r);
+    double damping = 1e-3;
+    for (int iteration = 0; iteration < 30 && error > 0; ++iteration) {
+        double tangent[P][NDIMS];
+#ifdef THREED
+        int axis = 0;
+        for (int d = 1; d < NDIMS; ++d)
+            if (std::abs(normal[d]) < std::abs(normal[axis])) axis = d;
+        double norm2 = 0;
+        for (int d = 0; d < NDIMS; ++d) {
+            // normal x unit vector of the axis
+            tangent[0][d] = (d == (axis + 1) % 3 ? normal[(axis + 2) % 3] :
+                             d == (axis + 2) % 3 ? -normal[(axis + 1) % 3] : 0.);
+            norm2 += tangent[0][d] * tangent[0][d];
+        }
+        for (int d = 0; d < NDIMS; ++d) tangent[0][d] /= std::sqrt(norm2);
+        for (int d = 0; d < NDIMS; ++d)
+            tangent[1][d] = normal[(d + 1) % 3] * tangent[0][(d + 2) % 3] - normal[(d + 2) % 3] * tangent[0][(d + 1) % 3];
+#else
+        tangent[0][0] = -normal[1];
+        tangent[0][1] = normal[0];
+#endif
+        bool differentiable = true;
+        for (int p = 0; p < P && differentiable; ++p) {
+            double angle[P] = {}, shifted[NDIMS];
+            angle[p] = step;
+            turned(normal, tangent, angle, shifted);
+            differentiable = residuals(shifted, trial.data());
+            for (int i = 0; i < rows; ++i) jacobian[std::size_t(i) * P + p] = (trial[i] - r[i]) / step;
+        }
+        if (!differentiable) break;
+        double a[P][P] = {}, g[P] = {};
+        for (int i = 0; i < rows; ++i)
+            for (int p = 0; p < P; ++p) {
+                g[p] += jacobian[std::size_t(i) * P + p] * r[i];
+                for (int q = 0; q < P; ++q) a[p][q] += jacobian[std::size_t(i) * P + p] * jacobian[std::size_t(i) * P + q];
+            }
+        bool sensitive = true;
+        for (int p = 0; p < P; ++p) sensitive = sensitive && a[p][p] > 0;
+        if (!sensitive) break;
+        bool improved = false;
+        const double previous = error;
+        double length = 0;
+        for (int attempt = 0; attempt < 10 && !improved; ++attempt) {
+            double b[P][P], angle[P], candidate[NDIMS];
+            for (int p = 0; p < P; ++p)
+                for (int q = 0; q < P; ++q) b[p][q] = a[p][q] + (p == q ? damping * a[p][p] : 0.);
+#ifdef THREED
+            const double det = b[0][0] * b[1][1] - b[0][1] * b[1][0];
+            angle[0] = -(b[1][1] * g[0] - b[0][1] * g[1]) / det;
+            angle[1] = -(b[0][0] * g[1] - b[1][0] * g[0]) / det;
+#else
+            angle[0] = -g[0] / b[0][0];
+#endif
+            length = 0;
+            for (int p = 0; p < P; ++p) length += angle[p] * angle[p];
+            length = std::sqrt(length);
+            turned(normal, tangent, angle, candidate);
+            if (residuals(candidate, trial.data())) {
+                const double candidate_error = sum_squares(trial);
+                if (candidate_error < error) {
+                    std::copy_n(candidate, NDIMS, normal);
+                    std::swap(r, trial);
+                    error = candidate_error;
+                    damping = std::max(damping / 4, 1e-12);
+                    improved = true;
+                    continue;
+                }
+            }
+            damping *= 4;
+        }
+        if (!improved || length < 1e-10 || previous - error <= 1e-6 * previous) break;
+    }
+    std::copy_n(normal, NDIMS, plane.normal);
+}
+
+// Marks each donor cell that a new cell repeats, every vertex within 1e-9 of the donor's longest
+// edge of one of the new cell's vertices. Such a donor lies within that new cell except for slivers
+// of roundoff size, so a reconstruction would change its transfer only by roundoff.
+std::vector<char> repeated_cells(const array_t &old_coord, const conn_t &old_connectivity,
+                                 const array_t &new_coord, const conn_t &new_connectivity)
+{
+    const int nold = old_connectivity.size();
+    array_t centers(nold);
+    for (int e = 0; e < nold; ++e)
+        for (int d = 0; d < NDIMS; ++d) {
+            centers[e][d] = 0;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) centers[e][d] += old_coord[old_connectivity[e][i]][d] / NODES_PER_ELEM;
+        }
+    PointCloud cloud(centers);
+    NANOKDTree tree(NDIMS, cloud);
+    std::vector<char> repeated(nold, 0);
+    for (std::size_t e = 0; e < new_connectivity.size(); ++e) {
+        const auto cell = new_coord.view_const(new_connectivity[e]);
+        double center[NDIMS] = {};
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            for (int d = 0; d < NDIMS; ++d) center[d] += cell[i][d] / NODES_PER_ELEM;
+        std::uint32_t nearest;
+        double center_distance2;
+        tree.knnSearch(center, 1, &nearest, &center_distance2);
+        const auto donor = old_coord.view_const(old_connectivity[nearest]);
+        if (match_simplex_vertices(donor,cell)) repeated[nearest] = 1;
+    }
+    return repeated;
+}
+
+// Piecewise-linear interface reconstruction (Youngs 1982) by nested dissection (Benson 2002):
+// one material after another takes the side of a plane, placed so that this side of what remains
+// of the cell has the material's volume, and the last material takes the rest. Each normal
+// starts from the least-squares gradient of the material's fraction and turns to fit the
+// neighbor fractions (LVIRA). Materials with stronger gradients are cut first. The
+// MAX_OVERLAP_HALF_SPACES + 1 largest fractions above interface_fraction_floor share the cell
+// in proportion to their fractions; any others are spread through the cell. A cell marked in
+// skip keeps constant fractions.
+FractionInterfaces fraction_interfaces(const array_t &coord, const conn_t &connectivity,
+                                       const double_vec2D &fractions, const std::vector<char> &skip)
+{
+    const int nelem = connectivity.size();
+    const int nmat = nelem > 0 ? fractions[0].size() : 0;
+    const FractionStencil stencil = fraction_stencil(coord, connectivity);
+    FractionInterfaces interfaces{&coord, &connectivity, int_vec(nelem + 1, 0), {}};
+    double_vec rhs(NDIMS * nmat), gradient(NDIMS * nmat), magnitude(nmat);
+    int_vec cut, neighbors;
+    CellPieces remaining, rest;
+    std::vector<SimplexValues> heights;
+    for (int e = 0; e < nelem; ++e) {
+        const std::size_t begin = interfaces.region.size();
+        const auto &f = fractions[e];
+        cut.clear();
+        for (int m = 0; m < nmat; ++m)
+            if (f[m] > interface_fraction_floor) cut.push_back(m);
+        if (cut.size() > 1 && !skip[e] && fraction_gradient(stencil, connectivity, fractions, e, rhs, gradient)) {
+            std::stable_sort(cut.begin(), cut.end(), [&](int a, int b) { return f[a] > f[b]; });
+            if (cut.size() > MAX_OVERLAP_HALF_SPACES + 1) cut.resize(MAX_OVERLAP_HALF_SPACES + 1);
+            double share = 0;
+            for (int m : cut) {
+                double norm2 = 0;
+                for (int d = 0; d < NDIMS; ++d) norm2 += gradient[d * nmat + m] * gradient[d * nmat + m];
+                magnitude[m] = std::sqrt(norm2);
+                share += f[m];
+            }
+            std::stable_sort(cut.begin(), cut.end(), [&](int a, int b) { return magnitude[a] > magnitude[b]; });
+            const auto cell = coord.view_const(connectivity[e]);
+            CellPieces::Points corners;
+            for (int i = 0; i < NODES_PER_ELEM; ++i)
+                for (int d = 0; d < NDIMS; ++d) corners[i][d] = cell[i][d];
+            remaining = {};
+            remaining.add(corners);
+            const double cell_volume = remaining.volume[0];
+            const double length = std::pow(cell_volume, 1. / NDIMS);
+            neighbors.clear();
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                const int n = connectivity[e][i];
+                for (int j = stencil.start[n]; j < stencil.start[n + 1]; ++j)
+                    if (stencil.around[j] != e) neighbors.push_back(stencil.around[j]);
+            }
+            std::sort(neighbors.begin(), neighbors.end());
+            neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+            bool complete = true;
+            for (std::size_t k = 0; k + 1 < cut.size() && complete; ++k) {
+                const int m = cut[k];
+                // A fraction without a direction leaves the cell constant.
+                if (!(magnitude[m] * length > interface_fraction_floor)) {
+                    complete = false;
+                    break;
+                }
+                HalfSpace plane;
+                for (int d = 0; d < NDIMS; ++d) {
+                    plane.origin[d] = stencil.center[e][d];
+                    plane.normal[d] = gradient[d * nmat + m] / magnitude[m];
+                }
+                const double target = f[m] / share * cell_volume;
+                fit_interface_normal(remaining, plane, target, cell_volume, coord, connectivity,
+                                     neighbors, fractions, m, heights);
+                const double region_volume = place_plane(remaining, plane, target, cell_volume, heights);
+                if (!(region_volume > 0)) {
+                    complete = false;
+                    break;
+                }
+                interfaces.region.push_back({m, plane, f[m] * cell_volume / region_volume});
+                // The next material divides what this plane leaves.
+                rest = {};
+                for (std::size_t j = 0; j < remaining.simplex.size(); ++j) {
+                    SimplexValues values;
+                    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                        values[i] = plane.offset;
+                        for (int d = 0; d < NDIMS; ++d)
+                            values[i] += plane.normal[d] * (remaining.simplex[j][i][d] - plane.origin[d]);
+                    }
+                    rest.add_negative(remaining.simplex[j], values);
+                }
+                std::swap(remaining, rest);
+            }
+            if (complete)
+                interfaces.region.push_back({cut.back(), {}, 0.});
+            else
+                interfaces.region.resize(begin);
+        }
+        interfaces.first[e + 1] = interfaces.region.size();
+    }
+    return interfaces;
+}
+
+// A repeated cell has the same vertices as its largest overlap donor.
+int repeated_donor(const std::vector<CellOverlap> &overlaps, ConstArrayIndirectAccessor cell,
+                   const array_t &old_coord, const conn_t &old_connectivity)
+{
+    const auto largest = std::max_element(overlaps.begin(),overlaps.end(),
+        [](const auto &a, const auto &b) { return a.intersection.volume < b.intersection.volume; });
+    if (largest == overlaps.end()) return -1;
+    const int old = largest->donor;
+    return match_simplex_vertices(old_coord.view_const(old_connectivity[old]),cell) ? old : -1;
+}
+
+std::optional<double> transfer_material_fractions(
+    const Param &param, const Variables &var, int e, const double_vec2D &donors,
+    const FractionInterfaces &interfaces, const std::vector<CellOverlap> &overlaps,
+    const double_vec &old_porosity, double uncovered,
+    const PrescribedInlet &side, const PrescribedInlet &bottom)
+{
+    auto &fractions = (*var.material_fractions)[e];
+    const int nmat = fractions.size();
+    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    // A cell that repeats an old cell takes that cell's fractions and porosity.
+    const auto target = var.coord->view_const((*var.connectivity)[e]);
+    const int whole = repeated_donor(overlaps, target, *interfaces.coord, *interfaces.connectivity);
+    if (whole >= 0) {
+        fractions = donors[whole];
+        if (!hydraulic) return std::nullopt;
+        return old_porosity.empty() ? param.ic.porosity.front() : old_porosity[whole];
+    }
+    double pore_volume = 0.;
+    HalfSpace half_spaces[MAX_OVERLAP_HALF_SPACES];
+    for (std::size_t o = 0; o < overlaps.size(); ++o) {
+        const auto &[old, intersection] = overlaps[o];
+        // The overlap pass omits the porosity buffer for a uniform seed.
+        const double phi = !hydraulic ? 0. : old_porosity.empty() ?
+            param.ic.porosity.front() : old_porosity[old];
+        const double volume = intersection.volume;
+        pore_volume += volume * phi;
+        for (int m = 0; m < nmat; ++m)
+            fractions[m] += volume * (1. - phi) * donors[old][m];
+        const int begin = interfaces.first[old];
+        const int end = interfaces.first[old + 1];
+        if (end - begin < 2) continue;
+        // Each region but the last gives its material in proportion to the region's part of the
+        // overlap, and the last material gives up what that adds to the constant transfer above.
+        const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
+        const int last = interfaces.region[end - 1].material;
+        double moved = 0;
+        for (int k = 0; k + 1 < end - begin; ++k) {
+            const auto &region = interfaces.region[begin + k];
+            half_spaces[k] = region.plane;
+            const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
+            const double donor_share = donors[old][region.material];
+            const double change = (1. - phi) * (region.scale * inside - volume * donor_share);
+            fractions[region.material] += change;
+            moved += change;
+            half_spaces[k] = complement(region.plane);
+        }
+        fractions[last] -= moved;
+    }
+    // The last region of a cell meets its overlap only to roundoff.
+    for (double &f : fractions) f = std::max(f, 0.);
+
+    const double volume = (*var.volume)[e];
+    const auto *side_plane = side.material >= 0 ? &side.plane : nullptr;
+    const auto *bottom_plane = bottom.material >= 0 ? &bottom.plane : nullptr;
+    if (side_plane || bottom_plane) {
+        const auto [side_fraction, bottom_fraction] =
+            inlet_fractions(var, (*var.connectivity)[e], side_plane, bottom_plane);
+        const auto add_inlet = [&](double fraction, int material) {
+            if (fraction <= 0.) return;
+            const double phi = hydraulic ? param.ic.porosity[material] : 0.;
+            pore_volume += volume * fraction * phi;
+            fractions[material] += volume * fraction * (1. - phi);
+        };
+        add_inlet(side_fraction, side.material);
+        add_inlet(bottom_fraction, bottom.material);
+        uncovered -= volume * (side_fraction + bottom_fraction);
+        if (uncovered < -1e-9 * volume)
+            die(EXIT_MESH_QUALITY, "Material inlets exceed the uncovered volume.");
+    }
+    const auto &markers = (*var.elemmarkers)[e];
+    if (uncovered >= 1e-12 * volume) {
+        const double phi = hydraulic ? initial_porosity(param.ic, markers) : 0.;
+        pore_volume += uncovered * phi;
+        add_marker_fractions(markers, uncovered * (1. - phi), fractions);
+    }
+
+    const double solid_volume = std::accumulate(fractions.begin(), fractions.end(), 0.);
+    const double total = solid_volume + pore_volume;
+    if (!(total > 0.) || !std::isfinite(total) || pore_volume < 0. || solid_volume < 0.)
+        die(EXIT_MESH_QUALITY, "Missing or invalid volume in material remapping.");
+    if (solid_volume > 0.) {
+        double &largest = *std::max_element(fractions.begin(),fractions.end());
+        // Cancellation from reconstructed regions can seed fractions at roundoff.
+        // Keep the solid volume by returning their unresolved share to the largest region.
+        const double roundoff = 64*std::numeric_limits<double>::epsilon()*solid_volume;
+        for (double &f : fractions)
+            if (&f != &largest && f <= roundoff) {
+                largest += f;
+                f = 0;
+            }
+        for (double &f : fractions) f /= solid_volume;
+    } else {
+        // A pore-only cell has no solid inventory. Keep its constitutive
+        // material label available from the replenished markers.
+        add_marker_fractions(markers, 1., fractions);
+    }
+    if (hydraulic) return pore_volume / total;
+    return std::nullopt;
+}
+
+// 1 for each velocity component that the boundary conditions leave free, by node and direction.
+std::vector<char> free_velocity_components(const Param &param, const Variables &var)
+{
+    VelocityConstraints constraints(var.nnode);
+    build_velocity_constraints(param, var, constraints, true);
+    std::vector<char> free(std::size_t(var.nnode) * NDIMS);
+    for (int n = 0; n < var.nnode; ++n)
+        for (int d = 0; d < NDIMS; ++d)
+            free[std::size_t(n) * NDIMS + d] = constraints.projector[n][d*NDIMS+d] > .5;
+    return free;
+}
+
+std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var,
+                                                  double &platen_acceleration)
+{
+    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
+
+    if (param.bc.vbc_z1 == 8 && !var.bnodes[iboundz1]->empty()) {
+        const int n = var.bnodes[iboundz1]->front();
+        platen_acceleration = (*var.force)[n][NDIMS-1] / (*var.mass)[n];
+    }
+
+    auto acceleration = std::make_unique<array_t>(var.nnode, 0.);
+    const std::vector<char> free = free_velocity_components(param, var);
+    int_vec free_nodes, boundary_nodes;
+    for (int n = 0; n < var.nnode; ++n) {
+        bool all_free = true;
+        for (int d = 0; d < NDIMS; ++d) {
+            if (free[std::size_t(n) * NDIMS + d])
+                (*acceleration)[n][d] = (*var.force)[n][d] / (*var.mass)[n];
+            else
+                all_free = false;
+        }
+        (all_free ? free_nodes : boundary_nodes).push_back(n);
+    }
+    if (free_nodes.empty()) return acceleration;
+
+    // Reactions on prescribed components do not sample the bulk acceleration. Extend the
+    // nearest fully free node's value to each prescribed component so P1 transfer reproduces
+    // a constant acceleration on cells incident to the boundary.
+    array_t points(free_nodes.size());
+    for (std::size_t i = 0; i < free_nodes.size(); ++i)
+        for (int d = 0; d < NDIMS; ++d)
+            points[i][d] = (*var.coord)[free_nodes[i]][d];
+    PointCloud cloud(points);
+    NANOKDTree interior_tree(NDIMS, cloud);
+    for (int n : boundary_nodes) {
+        double position[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) position[d] = (*var.coord)[n][d];
+        std::uint32_t neighbor;
+        double distance2;
+        interior_tree.knnSearch(position, 1, &neighbor, &distance2);
+        for (int d = 0; d < NDIMS; ++d)
+            if (!free[std::size_t(n) * NDIMS + d])
+                (*acceleration)[n][d] = (*acceleration)[free_nodes[neighbor]][d];
+    }
+    return acceleration;
+}
+
+// Orthogonal projection onto the platen's shared vertical displacement.
+void project_platen_components(const int_vec &nodes, double_vec &v)
+{
+    double mean = 0.;
+    for (int n : nodes) mean += v[n*NDIMS + NDIMS - 1];
+    mean /= nodes.size();
+    for (int n : nodes) v[n*NDIMS + NDIMS - 1] = mean;
+}
+
+// Rebuilt cells that share a node form a patch; a patch's correction touches only its cells.
+// Patches share no node and no cell.
+struct StressPatches {
+    std::vector<int_vec> cells;     // per patch, ascending
+    std::vector<int_vec> nodes;     // per patch, ascending
+    std::vector<int_vec> platen;    // per patch, its platen nodes in the platen's order
+};
+
+// A nodal motion on one patch's free components: component index[i] moves by value[i].
+struct PatchMotion {
+    int_vec index;
+    double_vec value;
+};
+
+int find_root(int_vec &parent, int i)
+{
+    while (parent[i] != i) i = parent[i] = parent[parent[i]];
+    return i;
+}
+
+// Orthonormal nodal motions that leave every rebuilt cell rigid and meet the velocity
+// constraints, patch by patch. Rebuilt cells that share a facet move as one rigid part; parts
+// agree where they share a node, and the platen's nodes in a patch share one vertical motion.
+// These motions change no rebuilt cell's strain, so a patch's force mismatch along them is out
+// of reach of its stress.
+std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, const std::vector<char> &free,
+                                                          const std::vector<char> &rebuilt,
+                                                          const StressPatches &patches)
+{
+    constexpr int count = NDIMS * (NDIMS + 1) / 2;
+    const array_t &x = *var.coord;
+    int_vec part(var.nelem);
+    for (int e = 0; e < var.nelem; ++e) part[e] = e;
+    for (const int_vec &nodes : patches.nodes)
+        for (int n : nodes) {
+            const int *support = var.support.patch(n);
+            for (int i = 0; i < var.support.size(n); ++i) {
+                const int a = support[i];
+                if (!rebuilt[a]) continue;
+                const auto ca = (*var.connectivity)[a];
+                for (int j = i + 1; j < var.support.size(n); ++j) {
+                    const int b = support[j];
+                    if (!rebuilt[b]) continue;
+                    const auto cb = (*var.connectivity)[b];
+                    int shared = 0;
+                    for (int p = 0; p < NODES_PER_ELEM; ++p)
+                        for (int q = 0; q < NODES_PER_ELEM; ++q) shared += ca[p] == cb[q];
+                    if (shared == NDIMS) part[find_root(part, a)] = find_root(part, b);
+                }
+            }
+        }
+
+    const auto orthogonalize = [](auto &v, const auto &basis) {
+        for (const auto &u : basis) {
+            const double component = std::inner_product(v.begin(), v.end(), u.begin(), 0.);
+            for (std::size_t i = 0; i < v.size(); ++i) v[i] -= component * u[i];
+        }
+    };
+    constexpr double rank_tolerance = 1e-12;
+    std::vector<std::vector<PatchMotion>> motions(patches.nodes.size());
+    for (std::size_t p = 0; p < patches.nodes.size(); ++p) {
+        const int_vec &nodes = patches.nodes[p];
+        // The parts of each patch node, numbered within the patch in order of first appearance.
+        std::vector<int_vec> node_parts(nodes.size());
+        int_vec roots;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const int *support = var.support.patch(nodes[i]);
+            for (int k = 0; k < var.support.size(nodes[i]); ++k) {
+                if (!rebuilt[support[k]]) continue;
+                const int root = find_root(part, support[k]);
+                const auto at = std::find(roots.begin(), roots.end(), root);
+                const int slot = at - roots.begin();
+                if (at == roots.end()) roots.push_back(root);
+                if (std::find(node_parts[i].begin(), node_parts[i].end(), slot) == node_parts[i].end())
+                    node_parts[i].push_back(slot);
+            }
+            std::sort(node_parts[i].begin(), node_parts[i].end());
+        }
+        const int size = count * int(roots.size());
+        const auto origin = x[nodes.front()];
+        double length = 0.;
+        for (int n : nodes)
+            for (int d = 0; d < NDIMS; ++d)
+                length = std::max(length, std::fabs(x[n][d] - origin[d]));
+
+        // The rigid motion of part `slot` evaluated at node n, direction d.
+        const auto row = [&](int n, int d, int slot) {
+            double_vec values(size, 0.);
+            double *v = values.data() + count * slot;
+            v[d] = 1.;
+            int rotation = NDIMS;
+            for (int a = 0; a < NDIMS; ++a)
+                for (int b = a + 1; b < NDIMS; ++b, ++rotation) {
+                    if (d == a) v[rotation] = -(x[n][b] - origin[b]) / length;
+                    if (d == b) v[rotation] =  (x[n][a] - origin[a]) / length;
+                }
+            return values;
+        };
+        std::vector<double_vec> constrained;
+        const auto constrain = [&](double_vec v) {
+            orthogonalize(v, constrained);
+            orthogonalize(v, constrained);
+            const double norm = std::sqrt(std::inner_product(v.begin(), v.end(), v.begin(), 0.));
+            if (norm <= rank_tolerance) return;
+            for (double &value : v) value /= norm;
+            constrained.push_back(std::move(v));
+        };
+        const auto full = [&] { return int(constrained.size()) == size; };
+        for (std::size_t i = 0; i < nodes.size() && !full(); ++i)
+            for (int d = 0; d < NDIMS && !full(); ++d) {
+                const int n = nodes[i];
+                if (!free[n*NDIMS+d]) {
+                    for (int slot : node_parts[i]) constrain(row(n, d, slot));
+                    continue;
+                }
+                for (std::size_t j = 1; j < node_parts[i].size(); ++j) {
+                    double_vec v = row(n, d, node_parts[i][0]);
+                    const double_vec other = row(n, d, node_parts[i][j]);
+                    for (int k = 0; k < size; ++k) v[k] -= other[k];
+                    constrain(std::move(v));
+                }
+            }
+        const auto first_part = [&](int n) {
+            return node_parts[std::lower_bound(nodes.begin(), nodes.end(), n) - nodes.begin()][0];
+        };
+        const int_vec &platen = patches.platen[p];
+        if (!platen.empty() && !full()) {
+            const double_vec base = row(platen.front(), NDIMS - 1, first_part(platen.front()));
+            for (int n : platen) {
+                double_vec v = row(n, NDIMS - 1, first_part(n));
+                for (int k = 0; k < size; ++k) v[k] -= base[k];
+                constrain(std::move(v));
+                if (full()) break;
+            }
+        }
+        if (full()) continue;
+
+        PatchMotion layout;
+        for (int n : nodes)
+            for (int d = 0; d < NDIMS; ++d)
+                if (free[n*NDIMS+d]) layout.index.push_back(n*NDIMS+d);
+        std::vector<double_vec> modes;
+        auto basis = std::move(constrained);
+        // The diagonal of the remaining coefficient-space projector gives
+        // the squared norm of each projected coordinate axis. Pivot on its
+        // largest entry so a nearly dependent axis cannot amplify roundoff
+        // and displace a true rigid mode after mapping to nodal values.
+        double_vec axis_norm2(size, 1.);
+        for (const double_vec &direction : basis)
+            for (int k = 0; k < size; ++k) axis_norm2[k] -= direction[k] * direction[k];
+        for (int k = 0; k < size && int(basis.size()) < size; ++k) {
+            const auto pivot = std::max_element(axis_norm2.begin(), axis_norm2.end());
+            if (*pivot <= rank_tolerance * rank_tolerance) break;
+            double_vec coefficients(size, 0.);
+            coefficients[pivot - axis_norm2.begin()] = 1.;
+            *pivot = 0.;
+            orthogonalize(coefficients, basis);
+            orthogonalize(coefficients, basis);
+            const double coefficient_norm = std::sqrt(std::inner_product(
+                coefficients.begin(), coefficients.end(), coefficients.begin(), 0.));
+            if (coefficient_norm <= rank_tolerance) continue;
+            for (int i = 0; i < size; ++i) {
+                coefficients[i] /= coefficient_norm;
+                axis_norm2[i] -= coefficients[i] * coefficients[i];
+            }
+            double_vec mode(layout.index.size());
+            for (std::size_t i = 0; i < layout.index.size(); ++i) {
+                const int n = layout.index[i] / NDIMS, d = layout.index[i] % NDIMS;
+                const double_vec values = row(n, d, first_part(n));
+                mode[i] = std::inner_product(values.begin(), values.end(), coefficients.begin(), 0.);
+            }
+            basis.push_back(std::move(coefficients));
+            if (!platen.empty()) {
+                // The platen's shared vertical motion, the mean of its nodes' vertical components.
+                double mean = 0.;
+                for (int n : platen)
+                    mean += mode[std::lower_bound(layout.index.begin(), layout.index.end(), n*NDIMS + NDIMS - 1) - layout.index.begin()];
+                mean /= platen.size();
+                for (int n : platen)
+                    mode[std::lower_bound(layout.index.begin(), layout.index.end(), n*NDIMS + NDIMS - 1) - layout.index.begin()] = mean;
+            }
+            orthogonalize(mode, modes);
+            orthogonalize(mode, modes);
+            const double norm = std::sqrt(std::inner_product(mode.begin(), mode.end(), mode.begin(), 0.));
+            if (norm <= rank_tolerance * std::sqrt(double(nodes.size()))) continue;
+            for (double &value : mode) value /= norm;
+            modes.push_back(std::move(mode));
+        }
+        for (double_vec &mode : modes)
+            motions[p].push_back({layout.index, std::move(mode)});
+    }
+    return motions;
+}
+
+// Calls body(i) for each i in [0, n) on the OpenMP threads, for a loop inside a lambda. Compilers
+// mishandle a lambda's captured variables in the clauses of a default(none) loop: g++ 8.3 refuses
+// them, and nvc++ 25.7 can compile a nested lambda's loop into wrong code. A body writes only to
+// entries of its own i and to its own variables.
+template <class Body>
+void parallel_for(int n, const Body &body)
+{
+    #pragma omp parallel for default(none) shared(body) firstprivate(n)
+    for (int i = 0; i < n; ++i) body(i);
+}
+
+// The force solve works with the Frobenius projection onto the yield surface.
+// G is the symmetric gradient; the trial stress is P(sigma0 + G lambda).
+// The same tensor metric defines both the objective and the yield projection.
+struct StressRemapSolver {
+    // A patch can expand to three layers of adjacent cells when its nonlinear
+    // force target is unmet. The CG budget also grows with the patch dimension.
+    static constexpr int max_rings = 3;
+    static constexpr int max_newton_steps = 50;
+    static constexpr std::size_t min_cg_iterations = 2000;
+    // Relative force tolerance and floor for cancellation of large cell loads.
+    static constexpr double relative_tolerance = 1e-10;
+    static constexpr double roundoff_tolerance = 1e-14;
+    // Start with this share of the identity in the yield derivative.
+    static constexpr double initial_regularization = 1e-3;
+
+    enum class SolveResult { matched, unmet, cg_failed };
+    using Gradients = double[NDIMS][NODES_PER_ELEM];
+    static constexpr int width = NSTR + 1;
+    using Cell = std::array<double, width>;
+
+    Variables &var;
+    const array_t &acceleration;
+    const std::vector<char> &rebuilt;
+    const double platen_acceleration;
+    const bool has_platen, has_yield, plane_strain;
+    const int component_count;
+    const std::vector<char> velocity_free;
+    std::unique_ptr<Gradients[]> gradient;
+    std::vector<char> active_cells, free_components;
+    std::vector<Cell> overlap_stress, corrected_stress;
+    std::vector<MatProps::Strength> strength;
+    std::vector<YieldProjection> projection;
+    std::vector<std::array<double, NODES_PER_ELEM * NDIMS>> element_force;
+    double_vec cell_objective, inverse_diagonal, force_target, load_scale;
+    StressPatches patches;
+    std::vector<std::vector<PatchMotion>> modes;
+    std::vector<int_vec> dofs;
+    int free_nodes = 0;
+
+    double regularization = initial_regularization;
+    double_vec cg_residual, direction, applied;
+    double_vec multiplier, residual, trial, delta, trial_residual;
+    int cg_iterations = 0;
+
+    StressRemapSolver(const Param &param, Variables &var_, const array_t &acceleration_,
+                      const std::vector<char> &rebuilt_, double platen_acceleration_)
+        : var(var_), acceleration(acceleration_), rebuilt(rebuilt_), platen_acceleration(platen_acceleration_),
+          has_platen(param.bc.vbc_z1 == 8), has_yield((param.mat.rheol_type & MatProps::rh_plastic) != 0),
+          plane_strain(param.mat.is_plane_strain), component_count(var.nnode * NDIMS),
+          velocity_free(free_velocity_components(param, var)), gradient(std::make_unique<Gradients[]>(var.nelem)),
+          active_cells(rebuilt), overlap_stress(var.nelem), corrected_stress(var.nelem),
+          strength(has_yield ? var.nelem : 0), projection(has_yield ? var.nelem : 0),
+          element_force(var.nelem), cell_objective(var.nelem), cg_residual(component_count, 0.),
+          direction(component_count, 0.), applied(component_count, 0.), multiplier(component_count, 0.),
+          residual(component_count, 0.), trial(component_count, 0.), delta(component_count, 0.),
+          trial_residual(component_count, 0.)
+    {
+        for (int e = 0; e < var.nelem; ++e) get_shape_gradients(var, e, gradient[e]);
+        // A rate-and-state cell keeps its transferred friction coefficient, its strength at the
+        // last step.
+        const bool rate_state = (param.mat.rheol_type & MatProps::rh_rsf) != 0;
+        for (int e = 0; e < var.nelem; ++e) {
+            for (int i = 0; i < NSTR; ++i) overlap_stress[e][i] = (*var.stress)[e][i];
+            overlap_stress[e][NSTR] = plane_strain ? (*var.stressyy)[e] : 0.;
+            corrected_stress[e] = overlap_stress[e];
+            if (!has_yield) continue;
+            const double pls = (*var.plstrain)[e];
+            strength[e] = rate_state
+                ? var.mat->rsf_strength_piece(e, pls, 0., (*var.state_variable)[e], (*var.dyn_fric_coeff)[e],
+                                              param.mat.state_var_model, true).strength
+                : var.mat->strength_here(e, pls).strength;
+        }
+    }
+
+    // Count each shear component twice in the flattened tensor inner product.
+    static double frobenius(const double *a, const double *b)
+    {
+        double sum = 0.;
+        for (int i = 0; i < width; ++i) sum += (i >= NDIMS && i < NSTR ? 2. : 1.) * a[i] * b[i];
+        return sum;
+    }
+
+    // h = G u on cell e, including the out-of-plane slot.
+    void symmetric_gradient(int e, const double_vec &u, double *h) const
+    {
+        const auto conn = (*var.connectivity)[e];
+        const auto &g = gradient[e];
+        int shear = NDIMS;
+        for (int a = 0; a < NDIMS; ++a)
+            for (int b = a; b < NDIMS; ++b) {
+                double component = 0.;
+                for (int i = 0; i < NODES_PER_ELEM; ++i)
+                    component += u[conn[i]*NDIMS+a]*g[b][i] + u[conn[i]*NDIMS+b]*g[a][i];
+                h[a == b ? a : shear++] = .5 * component;
+            }
+        h[NSTR] = 0.;
+    }
+
+    // Compute the nodal forces of cell e and store them in element order.
+    void element_load(int e, const double *h, double scale)
+    {
+        const auto &g = gradient[e];
+        double t[NDIMS][NDIMS];
+        int shear = NDIMS;
+        for (int a = 0; a < NDIMS; ++a)
+            for (int b = a; b < NDIMS; ++b) t[a][b] = t[b][a] = h[a == b ? a : shear++];
+        const double factor = scale * (*var.volume)[e];
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            for (int a = 0; a < NDIMS; ++a) {
+                double component = 0.;
+                for (int b = 0; b < NDIMS; ++b) component += t[a][b] * g[b][i];
+                element_force[e][i*NDIMS+a] = factor * component;
+            }
+    }
+
+    double dot(int p, const double_vec &a, const double_vec &b) const
+    {
+        double sum = 0.;
+        for (int i : dofs[p]) sum += a[i] * b[i];
+        return sum;
+    }
+
+    double project_constraints(int p, double_vec &r) const
+    {
+        for (int i : dofs[p])
+            if (!free_components[i]) r[i] = 0.;
+        // Pair the sum of a patch's top vertical forces with one platen displacement.
+        if (!patches.platen[p].empty()) project_platen_components(patches.platen[p], r);
+        double removed2 = 0.;
+        for (const PatchMotion &mode : modes[p]) {
+            double component = 0.;
+            for (std::size_t k = 0; k < mode.index.size(); ++k) component += r[mode.index[k]] * mode.value[k];
+            for (std::size_t k = 0; k < mode.index.size(); ++k) r[mode.index[k]] -= component * mode.value[k];
+            removed2 += component * component;
+        }
+        return removed2;
+    }
+
+    // Sum the cell contributions in the same order at every thread count.
+    void gather_force(int p, double_vec &out) const
+    {
+        const int_vec &nodes = patches.nodes[p];
+        const int nnodes = nodes.size();
+        parallel_for(nnodes, [&](int j) {
+            const int n = nodes[j];
+            const int npatch = var.support.size(n);
+            const int *patch = var.support.patch(n);
+            const int *local = var.support.local(n);
+            for (int a = 0; a < NDIMS; ++a) {
+                double sum = 0.;
+                for (int k = 0; k < npatch; ++k) sum += element_force[patch[k]][local[k]*NDIMS+a];
+                out[n*NDIMS+a] = sum;
+            }
+        });
+    }
+
+    // Build the connected patches, set their force targets and return the
+    // squared component of the target along the patches' rigid modes.
+    double build_patches()
+    {
+        std::vector<char> patch_node(var.nnode, 0);
+        for (int e = 0; e < var.nelem; ++e)
+            if (active_cells[e])
+                for (int i = 0; i < NODES_PER_ELEM; ++i) patch_node[(*var.connectivity)[e][i]] = 1;
+        inverse_diagonal.assign(component_count, 0.);
+        force_target.assign(component_count, 0.);
+        for (int e = 0; e < var.nelem; ++e) {
+            if (!active_cells[e]) continue;
+            const auto conn = (*var.connectivity)[e];
+            const double volume = (*var.volume)[e];
+            const auto &g = gradient[e];
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                double norm2 = 0.;
+                for (int d = 0; d < NDIMS; ++d) norm2 += g[d][i] * g[d][i];
+                for (int d = 0; d < NDIMS; ++d)
+                    inverse_diagonal[conn[i]*NDIMS+d] += .5 * volume * (norm2 + g[d][i] * g[d][i]);
+            }
+        }
+        free_components = velocity_free;
+        for (int n = 0; n < var.nnode; ++n)
+            if (!patch_node[n])
+                for (int d = 0; d < NDIMS; ++d) free_components[n*NDIMS+d] = 0;
+        // Patches: the cells in active_cells joined through shared nodes.
+        patches = StressPatches();
+        int_vec parent(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) parent[e] = e;
+        for (int n = 0; n < var.nnode; ++n) {
+            if (!patch_node[n]) continue;
+            const int *support = var.support.patch(n);
+            int first = -1;
+            for (int k = 0; k < var.support.size(n); ++k) {
+                if (!active_cells[support[k]]) continue;
+                if (first < 0) first = support[k];
+                else parent[find_root(parent, support[k])] = find_root(parent, first);
+            }
+        }
+        // The platen has one vertical DOF shared by all its active cells.
+        // Join their solve supports without adding untouched cells.
+        if (has_platen) {
+            int plate_cell = -1;
+            for (int n : *var.bnodes[iboundz1]) {
+                const int *support = var.support.patch(n);
+                for (int k = 0; k < var.support.size(n); ++k) {
+                    const int e = support[k];
+                    if (!active_cells[e]) continue;
+                    if (plate_cell < 0) plate_cell = e;
+                    else parent[find_root(parent,e)] = find_root(parent,plate_cell);
+                }
+            }
+        }
+        int_vec patch_of_root(var.nelem, -1), node_patch(var.nnode, -1);
+        for (int n = 0; n < var.nnode; ++n) {
+            if (!patch_node[n]) continue;
+            const int *support = var.support.patch(n);
+            int root = -1;
+            for (int k = 0; k < var.support.size(n) && root < 0; ++k)
+                if (active_cells[support[k]]) root = find_root(parent, support[k]);
+            if (patch_of_root[root] < 0) {
+                patch_of_root[root] = patches.nodes.size();
+                patches.cells.emplace_back();
+                patches.nodes.emplace_back();
+                patches.platen.emplace_back();
+            }
+            node_patch[n] = patch_of_root[root];
+            patches.nodes[node_patch[n]].push_back(n);
+        }
+        for (int e = 0; e < var.nelem; ++e)
+            if (active_cells[e]) patches.cells[node_patch[(*var.connectivity)[e][0]]].push_back(e);
+        if (has_platen)
+            for (int n : *var.bnodes[iboundz1])
+                if (patch_node[n]) patches.platen[node_patch[n]].push_back(n);
+
+        free_nodes = 0;
+        for (int n = 0; n < var.nnode; ++n) {
+            free_nodes += std::any_of(free_components.begin() + std::size_t(n) * NDIMS,
+                                      free_components.begin() + std::size_t(n + 1) * NDIMS, [](char f) { return f != 0; });
+            for (int d = 0; d < NDIMS; ++d) {
+                const int i = n*NDIMS+d;
+                inverse_diagonal[i] = free_components[i] ? 1. / inverse_diagonal[i] : 0.;
+                if (free_components[i]) force_target[i] = (*var.force)[n][d] - (*var.mass)[n] * acceleration[n][d];
+            }
+        }
+        if (has_platen) {
+            double plate_residual = 0;
+            for (int n : *var.bnodes[iboundz1])
+                plate_residual += (*var.force)[n][NDIMS-1] - (*var.mass)[n]*platen_acceleration;
+            for (const int_vec &plate : patches.platen)
+                if (!plate.empty())
+                    for (int n : plate) force_target[n*NDIMS+NDIMS-1] = plate_residual/plate.size();
+        }
+        // Symmetric stress does no work on a rigid motion. Retain only the part
+        // of the transferred force target that stress can change.
+        // P D P is the diagonal preconditioner restricted to each patch's shared platen DOF.
+        for (const int_vec &platen : patches.platen)
+            if (!platen.empty()) project_platen_components(platen, inverse_diagonal);
+        modes = patch_rigid_motions(var, free_components, active_cells, patches);
+        // Each patch is a separate problem on its own nodal components, ascending.
+        const int npatches = patches.nodes.size();
+        dofs.assign(npatches, int_vec());
+        for (int p = 0; p < npatches; ++p)
+            for (int n : patches.nodes[p])
+                for (int d = 0; d < NDIMS; ++d) dofs[p].push_back(n*NDIMS+d);
+        double rigid_mismatch2 = 0.;
+        for (int p = 0; p < npatches; ++p) {
+            rigid_mismatch2 += project_constraints(p, force_target);
+            if (!std::isfinite(dot(p, force_target, force_target)) || !std::isfinite(rigid_mismatch2))
+                die(EXIT_RUNTIME_NAN, "Invalid force target in conservative stress remapping.");
+        }
+        // Scale the rounding floor before cell loads cancel, as they can in equilibrium. The
+        // floor counts every cell element_load on a patch node; the cells outside active_cells then carry no
+        // contribution, since their stress stays fixed.
+        parallel_for(var.nelem, [&](int e) {
+            element_load(e, overlap_stress[e].data(), 1.);
+            for (double &component : element_force[e]) component = std::abs(component);
+        });
+        double_vec magnitude(component_count, 0.);
+        load_scale.assign(npatches, 0.);
+        for (int p = 0; p < npatches; ++p) {
+            gather_force(p, magnitude);
+            for (int i : dofs[p])
+                if (!free_components[i]) magnitude[i] = 0.;
+            load_scale[p] = std::sqrt(dot(p, magnitude, magnitude));
+        }
+        for (int e = 0; e < var.nelem; ++e)
+            if (!active_cells[e]) element_force[e].fill(0.);
+        return rigid_mismatch2;
+    }
+
+    // Project the trial stress and assemble the dual value and residual.
+    double evaluate_dual(int p, const double_vec &multiplier, double_vec &patch_residual, int &moved)
+    {
+        const int_vec &cells = patches.cells[p];
+        const int ncells = cells.size();
+        parallel_for(ncells, [&](int c) {
+            const int e = cells[c];
+            double w[width], v[width], z[width], change[width];
+            symmetric_gradient(e, multiplier, w);
+            for (int i = 0; i < width; ++i) z[i] = v[i] = overlap_stress[e][i] + w[i];
+            if (has_yield)
+                project_to_yield(strength[e], z, plane_strain ? z + NSTR : nullptr, &projection[e]);
+            for (int i = 0; i < width; ++i) {
+                corrected_stress[e][i] = z[i];
+                change[i] = z[i] - v[i];
+            }
+            cell_objective[e] = .5 * (*var.volume)[e] * (frobenius(change, change) - frobenius(w, w));
+            for (int i = 0; i < width; ++i) change[i] = z[i] - overlap_stress[e][i];
+            element_load(e, change, -1.);
+        });
+        gather_force(p, patch_residual);
+        for (int i : dofs[p]) patch_residual[i] += force_target[i];
+        project_constraints(p, patch_residual);
+        moved = 0;
+        double objective = dot(p, multiplier, force_target);
+        for (int e : cells) {
+            if (has_yield) moved += projection[e].moved;
+            objective += cell_objective[e];
+        }
+        return objective;
+    }
+
+    // Apply G^T W P' G with a regularized yield derivative.
+    void apply_operator(int p, const double_vec &u, double_vec &out)
+    {
+        const int_vec &cells = patches.cells[p];
+        const int ncells = cells.size();
+        parallel_for(ncells, [&](int c) {
+            const int e = cells[c];
+            double h[width];
+            symmetric_gradient(e, u, h);
+            if (has_yield && projection[e].moved) {
+                double d[width];
+                std::copy(h, h + width, d);
+                apply_yield_derivative(projection[e], d, plane_strain ? d + NSTR : nullptr);
+                for (int i = 0; i < NSTR; ++i) h[i] = (1 - regularization) * d[i] + regularization * h[i];
+            }
+            element_load(e, h, 1.);
+        });
+        gather_force(p, out);
+        project_constraints(p, out);
+    }
+
+    // Jacobi-preconditioned conjugate gradients on the constrained patch.
+    bool solve_cg(int p, const double_vec &rhs, double_vec &x, double tolerance)
+    {
+        const std::size_t max_iterations = std::max(min_cg_iterations, dofs[p].size());
+        for (int i : dofs[p]) {
+            cg_residual[i] = rhs[i];
+            x[i] = 0.;
+            direction[i] = inverse_diagonal[i] * cg_residual[i];
+        }
+        double product = dot(p, cg_residual, direction), error = dot(p, cg_residual, cg_residual);
+        for (std::size_t iterations = 0; error > tolerance * tolerance; ++iterations) {
+            if (iterations == max_iterations) return false;
+            ++cg_iterations;
+            apply_operator(p, direction, applied);
+            const double curvature = dot(p, direction, applied);
+            if (!(curvature > 0.) || !std::isfinite(curvature)) return false;
+            const double step = product / curvature;
+            double next = 0.;
+            error = 0.;
+            for (int i : dofs[p]) {
+                if (inverse_diagonal[i] == 0.) continue;
+                x[i] += step * direction[i];
+                cg_residual[i] -= step * applied[i];
+                error += cg_residual[i] * cg_residual[i];
+                next += inverse_diagonal[i] * cg_residual[i] * cg_residual[i];
+            }
+            const double beta = next / product;
+            for (int i : dofs[p]) direction[i] = inverse_diagonal[i] * cg_residual[i] + beta * direction[i];
+            product = next;
+            if (!std::isfinite(error)) return false;
+        }
+        return std::isfinite(error);
+    }
+
+    SolveResult solve_newton(int p, double objective, double tolerance, int &moved, int &steps)
+    {
+        double norm = std::sqrt(dot(p, residual, residual));
+        const double first = norm;
+        for (int k = 0; norm > tolerance; ++k, ++steps) {
+            if (k == max_newton_steps) return SolveResult::unmet;
+            // Inexact Newton: a loose linear solve while the yield limits still change the step.
+            const double forcing = moved ? std::min(.1, std::sqrt(norm / first)) * norm : .5 * tolerance;
+            if (!solve_cg(p, residual, delta, std::max(forcing, .5 * tolerance))) return SolveResult::cg_failed;
+            const double slope = dot(p, residual, delta);
+            // A step counts when the dual objective rises enough or, where rounding hides that
+            // rise, when the force mismatch falls enough.
+            double t = 1.;
+            int trial_moved = 0;
+            bool accepted = false;
+            for (int halvings = 0; !accepted && halvings <= 30; ++halvings) {
+                if (halvings) t *= .5;
+                for (int i : dofs[p]) trial[i] = multiplier[i] + t * delta[i];
+                const double next = evaluate_dual(p, trial, trial_residual, trial_moved);
+                if (next >= objective + 1e-4 * t * slope ||
+                    std::sqrt(dot(p, trial_residual, trial_residual)) <= (1 - 1e-4 * t) * norm) {
+                    objective = next;
+                    accepted = true;
+                }
+            }
+            if (!accepted) return SolveResult::unmet;
+            regularization = t == 1. ? std::max(regularization / 10, 1e-6) : std::min(regularization * 10, 1.);
+            multiplier.swap(trial);
+            residual.swap(trial_residual);
+            moved = trial_moved;
+            norm = std::sqrt(dot(p, residual, residual));
+        }
+        return SolveResult::matched;
+    }
+
+    void run(const Param &param)
+    {
+        double rigid_mismatch2 = build_patches();
+        // Without a force constraint the plastic solve reduces to the initial
+        // cellwise yield projection.
+        if (free_nodes == 0 && !has_yield) return;
+        int rings = 0, steps_max = 0, moved_first = 0, moved_last = 0;
+        double start2 = 0., final2 = 0.;
+        int unresolved = 0, unresolved_cells = 0, cg_fallbacks = 0;
+        double unresolved2 = 0.;
+        std::vector<SolveResult> results;
+        for (;; ++rings) {
+            const int npatches = patches.nodes.size();
+            results.resize(npatches);
+            start2 = final2 = 0.;
+            steps_max = moved_first = moved_last = 0;
+            unresolved = unresolved_cells = cg_fallbacks = 0;
+            unresolved2 = 0.;
+            for (int p = 0; p < npatches; ++p) {
+                for (int i : dofs[p]) multiplier[i] = 0.;
+                regularization = initial_regularization;
+                int moved = 0, steps = 0;
+                const double objective = evaluate_dual(p, multiplier, residual, moved);
+                const double start = std::sqrt(dot(p, residual, residual));
+                const double tolerance = relative_tolerance * std::max(std::sqrt(dot(p, force_target, force_target)), start) + roundoff_tolerance * load_scale[p];
+                moved_first += moved;
+                results[p] = solve_newton(p, objective, tolerance, moved, steps);
+                double finish = std::sqrt(dot(p, residual, residual));
+                if (results[p] != SolveResult::matched) {
+                    // A rejected trial may have overwritten corrected_stress. Restore the last
+                    // accepted multiplier, or use the yield-limited overlap state
+                    // if it has a smaller mismatch or the linear solve failed.
+                    const bool cg_failed = results[p] == SolveResult::cg_failed;
+                    if (cg_failed || finish > start) {
+                        for (int i : dofs[p]) multiplier[i] = 0.;
+                        finish = start;
+                    }
+                    evaluate_dual(p, multiplier, residual, moved);
+                    cg_fallbacks += cg_failed;
+                    ++unresolved;
+                    unresolved_cells += patches.cells[p].size();
+                    unresolved2 += finish * finish;
+                }
+                start2 += start * start;
+                final2 += finish * finish;
+                steps_max = std::max(steps_max, steps);
+                moved_last += moved;
+            }
+            if (rings == max_rings) break;
+            bool grew = false;
+            // A failed linear solve says nothing about the feasibility of the
+            // force target. Do not change the patch support on that account.
+            for (int p = 0; p < npatches; ++p)
+                if (results[p] == SolveResult::unmet)
+                    for (int n : patches.nodes[p])
+                        for (int k = 0; k < var.support.size(n); ++k) {
+                            auto &cell = active_cells[var.support.patch(n)[k]];
+                            grew = grew || !cell;
+                            cell = 1;
+                        }
+            if (!grew) break;
+            for (int e = 0; e < var.nelem; ++e) corrected_stress[e] = overlap_stress[e];
+            rigid_mismatch2 = build_patches();
+        }
+
+        int rebuilt_cells = 0, ring_cells = 0;
+        for (const int_vec &cells : patches.cells)
+            for (int e : cells) {
+                (rebuilt[e] ? rebuilt_cells : ring_cells) += 1;
+                for (int i = 0; i < NSTR; ++i) (*var.stress)[e][i] = corrected_stress[e][i];
+                if (plane_strain) (*var.stressyy)[e] = corrected_stress[e][NSTR];
+            }
+        const double rms_nodes = std::max(free_nodes, 1);
+        std::cout << "      Stress remap (" << steps_max << " Newton steps, " << cg_iterations << " CG iterations): "
+                  << "initial force mismatch RMS " << std::sqrt(start2 / rms_nodes)
+                  << ", final RMS " << std::sqrt(final2 / rms_nodes)
+                  << ", removed rigid-mode RMS " << std::sqrt(rigid_mismatch2 / rms_nodes) << ", "
+                  << moved_first << " cells beyond the yield limits, " << moved_last << " cells held at them\n"
+                  << "      Stress remap cells: " << rebuilt_cells << " rebuilt";
+        if (rings) std::cout << " and " << ring_cells << " kept within " << rings << " rings of them";
+        std::cout << ", in " << patches.nodes.size() << " patches with " << free_nodes << " free nodes\n";
+        if (has_platen) {
+            update_force(param,var,*var.force,*var.force_residual,*var.tmp_result,nullptr,0.,false);
+            double plate_residual = 0;
+            for (int n : *var.bnodes[iboundz1])
+                plate_residual += (*var.force)[n][NDIMS-1] - (*var.mass)[n]*platen_acceleration;
+            std::cout << "      Stress remap platen resultant residual: " << plate_residual << "\n";
+        }
+        if (cg_fallbacks)
+            std::cout << "      Stress remap: CG did not solve " << cg_fallbacks
+                      << " patches. Retained the yield-limited overlap stress there.\n";
+        if (unresolved)
+            std::cout << "      Stress remap: " << unresolved << " patches (" << unresolved_cells
+                      << " cells) did not match their force target. Their mismatch RMS "
+                      << std::sqrt(unresolved2 / rms_nodes) << "\n";
+    }
+};
+
+void correct_remapped_stress(const Param &param, Variables &var, const array_t &acceleration,
+                             const std::vector<char> &rebuilt, double platen_acceleration)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    if (std::none_of(rebuilt.begin(), rebuilt.end(), [](char cell) { return cell != 0; })) return;
+    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
+    StressRemapSolver solver(param, var, acceleration, rebuilt, platen_acceleration);
+    solver.run(param);
+}
+
 // The mesh before a remesh, moved out of var: var's arrays are empty until the meshing fills them.
 struct OldMesh {
     array_t coord;
@@ -4896,6 +6347,18 @@ struct OldMesh {
 };
 
 } // anonymous namespace
+
+void validate_stress_remap_boundaries(const Param &param, const Variables &var)
+{
+    if (!param.mesh.force_balanced_stress_remap) return;
+    for (int face = iboundn0; face <= iboundn3; ++face) {
+        const auto &type = param.bc.side[face].type;
+        if (!var.bnodes[face]->empty() &&
+            !std::all_of(std::begin(type), std::end(type), [](char component) { return component == 'v'; }))
+            die(EXIT_CONFIG_VALUE, "Conservative stress remapping requires fully prescribed velocities on angled boundaries.");
+    }
+}
+
 
 
 // center_stress_to_ref for the averaged stress: the reference pressure it added to the stress.
@@ -5005,7 +6468,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     RemeshScratch rs;
     rs.conservative_plstrain_remap = param.mesh.conservative_plstrain_remap;
 
-    const bool spr_stress = (var.mat->rheol_type & MatProps::rh_viscous) != 0;
+    const bool remap_stress = param.mesh.force_balanced_stress_remap;
+    rs.force_balanced_stress_remap = remap_stress;
+    // 1 for each new cell that repeats no old cell (repeated_donor).
+    std::vector<char> stress_rebuilt;
+    if (remap_stress)
+        rs.stress_remap_acceleration = donor_stress_acceleration(param,var,rs.stress_remap_platen_acceleration);
+
+    const bool spr_stress = !remap_stress && (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
         rs.stress_n = std::make_unique<tensor_t>(var.nnode);
         if (param.mat.is_plane_strain)
@@ -5042,6 +6512,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
 
     PrescribedInlet side_inlet, bottom_inlet;
+    const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
     double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
 
     // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
@@ -5050,6 +6521,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // are all new; until then it is null, so a use fails at once instead of reading freed memory.
     #pragma acc wait   // the kernels above that read var.mat's device copies
     {
+        double_vec2D seed_fractions;
+        if (remap_material && !var.material_fractions) {
+            seed_fractions.assign(var.nelem, double_vec(param.mat.nmat, 0.));
+            for (int e = 0; e < var.nelem; ++e)
+                add_marker_fractions((*var.elemmarkers)[e], 1., seed_fractions[e]);
+        }
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
@@ -5070,7 +6547,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // filled by the meshing routine (detect_flatten_broken)
         rs.affected_old_node.assign(old_nnode, 0);
 
-        if (!old_radiogenic_power.empty()) {
+        if (remap_material || !old_radiogenic_power.empty()) {
             side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
             bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
             if (saturated_heat)
@@ -5193,13 +6670,50 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             projected_radiogenic_power.resize(var.nelem);
             radiogenic_uncovered_fraction.resize(var.nelem);
         }
+        std::unique_ptr<double_vec2D> old_fractions;
+        if (remap_material) {
+            old_fractions.reset(var.material_fractions);
+            var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
+        }
+        const auto &donors = old_fractions ? *old_fractions : seed_fractions;
+        const FractionInterfaces interfaces = remap_material ?
+            fraction_interfaces(old.coord, old.connectivity, donors,
+                                repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity)) :
+            FractionInterfaces{};
         ContentRemap::CellTransfer transfer_cells;
-        if (rs.old_plstrain || !old_radiogenic_power.empty()) {
+        if (remap_stress) stress_rebuilt.assign(var.nelem, 1);
+        if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() || remap_stress) {
             const auto *bottom_plane = bottom_inlet.radiogenic_power ? &bottom_inlet.plane : nullptr;
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
-                                 double covered, double uncovered) {
+                                 double covered, double uncovered, const double_vec &old_porosity) {
+                if (remap_stress) {
+                    stress_rebuilt[e] = repeated_donor(overlaps, var.coord->view_const((*var.connectivity)[e]),
+                                                        old.coord, old.connectivity) < 0;
+                }
+                if (remap_stress && stress_rebuilt[e]) {
+                    // The overlap mean of the old stress, with the injected stress on the part
+                    // of the cell that no old cell covers. A kept cell keeps the old cell's
+                    // stress from the nearest-neighbor pass.
+                    std::array<double, NSTR> integral{};
+                    for (const auto &row : overlaps) {
+                        const auto donor = (*rs.old_centered_stress)[row.donor];
+                        for (int d = 0; d < NSTR; ++d)
+                            integral[d] += row.intersection.volume * donor[d];
+                    }
+                    auto stress = (*var.stress)[e];
+                    for (int d = 0; d < NSTR; ++d)
+                        stress[d] = (integral[d] + uncovered * stress[d]) / (covered + uncovered);
+                    if (param.mat.is_plane_strain)
+                        (*var.stressyy)[e] = project_cell_average(overlaps, *rs.old_centered_stressyy, covered,
+                                                                  uncovered, (*var.stressyy)[e]);
+                }
+                std::optional<double> porosity;
+                if (remap_material)
+                    porosity = transfer_material_fractions(
+                        param, var, e, donors, interfaces, overlaps, old_porosity,
+                        uncovered, side_inlet, bottom_inlet);
                 if (rs.old_plstrain)
                     (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
                 if (!old_radiogenic_power.empty()) {
@@ -5225,11 +6739,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                     }
                     radiogenic_uncovered_fraction[e] = unassigned / volume;
                 }
+                return porosity;
             };
         }
         fluid_remap.transfer(param, var, old.coord, old.connectivity,
                              false, transfer_cells);
         rs.old_plstrain.reset();
+        rs.old_centered_stress.reset();
+        rs.old_centered_stressyy.reset();
   
         // old is destroyed before exiting this block
     }
@@ -5254,6 +6771,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     for (int i=0; i<nbdrytypes; ++i)
         var.bnodes[i]->clear();
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
 
     create_top_elems(var);
 
@@ -5359,12 +6877,18 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     validate_temperature_bcs(param, var, var.temperature);
 
+    if (remap_stress) apply_vbcs(param, var, *var.vel);
+
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag, and its thermal mass the temperature reset above.
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
     fluid_remap.restore(param, var, *var.ntmp);
+
+    if (remap_stress)
+        correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,
+                               rs.stress_remap_platen_acceleration);
 
     if (param.sim.has_output_during_remeshing) {
         // the following variables need to be re-computed only when we are
