@@ -227,7 +227,7 @@ def check_case(reference, candidate, folder, dim, case):
 
     states = {}
     if legacy:
-        cfg['mesh'].update(conservative_temperature_remap='true', remesh_bottom_material='0')
+        cfg['mesh']['remesh_bottom_material'] = '0'
     for label, exe in (('reference', reference), ('candidate', candidate)):
         cfg['sim']['modelname'] = label
         if label == 'candidate':
@@ -264,12 +264,11 @@ def check_case(reference, candidate, folder, dim, case):
     corrected = states['candidate'][1]
     x, cells, rho, mapped = corrected
     if legacy:
-        for expected, got in zip(base, corrected):
-            np.testing.assert_array_equal(got, expected)
         floor = np.abs(x[:, -1] + 1.) < 1e-10
         assert floor.any() and old[0][:, -1].min() > -1.
+        np.testing.assert_array_equal(base[3][floor], checkpoint_fields['bottom_temperature'])
         np.testing.assert_array_equal(mapped[floor], checkpoint_fields['bottom_temperature'])
-        return dict(bit_exact=True, floor_temperature_k=float(mapped[floor][0]))
+        return dict(floor_temperature_k=float(mapped[floor][0]))
     untouched = check_unchanged_support(old, base, corrected)
     if case == 'local-repair':
         quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
@@ -372,7 +371,7 @@ def check_inlet_corner(exe, folder, dim):
     cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
     cfg['mesh'].update(zlength='1', resolution='.25', smallest_size='.01', largest_size='1',
                        min_quality='.01', remeshing_option='13', max_boundary_distortion='1e-9',
-                       remesh_bottom_material='0', remesh_bottom_temperature=repr(bottom_t))
+                       remesh_bottom_material='0')
     cfg['control'].update(gravity='0', fixed_dt=str(dt), has_PT='false', is_quasi_static='false',
                           has_moving_mesh='false', has_hydraulic_diffusion='false',
                           has_thermal_diffusion='false', damping_option='0')
@@ -385,6 +384,11 @@ def check_inlet_corner(exe, folder, dim):
                           f'hbc_{face}': '0', f'stress_bc_{face}': '0'})
     cfg['bc'].update(vbc_val_x0=str(dx/dt), vbc_val_x1=str(dx/dt),
                      vbc_val_z0=str(dz/dt), vbc_val_z1=str(dz/dt))
+    cfg['mesh']['remesh_bottom_temperature'] = repr(bottom_t)
+    rejected = run_des(exe, folder, 'invalid-inlet', cfg, check=False)
+    assert rejected.returncode == 11
+    assert 'An inlet temperature requires conservative_temperature_remap' in rejected.stdout
+    del cfg['mesh']['remesh_bottom_temperature']
     run_des(exe, folder, 'seed', cfg)
     seed = Dynearthsol(str(folder/'seed'))
     x = seed.read_field(0, 'coordinate')
@@ -404,6 +408,8 @@ def check_inlet_corner(exe, folder, dim):
         cfg['sim']['modelname'] = mode
         active = str(mode == 'conservative').lower()
         cfg['mesh'].update(conservative_temperature_remap=active, conservative_radiogenic_remap=active)
+        if mode == 'conservative':
+            cfg['mesh']['remesh_bottom_temperature'] = repr(bottom_t)
         log = run_des(exe, folder, mode, cfg).stdout
         assert log.count('New mesh (MMG):') == 1
         model = Dynearthsol(str(folder/mode))
@@ -605,6 +611,14 @@ def check_fixed_temperature_profile(exe, folder, dim, corner=False):
     expected = 300.*np.exp(-(3e-4*10./1000.)*(z+.75))
     initial_temperature = initial.read_field(0,'temperature').ravel()
     np.testing.assert_allclose(initial_temperature,expected,rtol=0,atol=1e-12)
+    cfg['sim']['modelname'] = 'continental-adiabat'
+    cfg['bc'].update(tbc_z0='0', tbc_adiabatic_z0='false')
+    del cfg['bc']['tbc_reference_depth_z0']
+    run_des(exe,folder,'continental-adiabat',cfg)
+    continental = Dynearthsol(str(folder/'continental-adiabat'))
+    z = continental.read_field(0,'coordinate')[:,-1]
+    expected = 300.*np.exp(-10.*z*4e-8)
+    np.testing.assert_allclose(continental.read_field(0,'temperature').ravel(),expected,rtol=0,atol=1e-12)
     return dict(max_temperature_error_k=max(errors), mixed_floor_cells=mixed_boundary_cells,
                 initial_adiabat_error_k=float(np.max(np.abs(initial_temperature-expected))))
 

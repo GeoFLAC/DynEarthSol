@@ -58,7 +58,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
   temperature face uses the adjacent materials to evaluate its profile at the
   current depth. Adiabatic faces meeting at a node share one facet-weighted
-  material gradient ([#188]).
+  material gradient. For `ic.temperature_option = 3`, enabling
+  `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
+  properties to the initial mantle adiabat and can move the initial
+  asthenosphere material boundary ([#188]).
 - Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
@@ -305,12 +308,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
-- `ic.temperature_option = 3` now uses the thermal expansivity and specific
-  heat of `mat.mattype_asthenosphere` for the initial mantle adiabat. This
-  changes results with existing inputs, including the default
-  `benchmarks-cores/test-3d-equ-tiny.cfg` for `make cmp`. In that example
-  `alpha/c_p` changes from `4e-8` to `3e-8` and the initial mantle adiabat
-  at 125 km changes from about 1810 K to 1788 K ([#188]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
