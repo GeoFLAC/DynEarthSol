@@ -1225,6 +1225,23 @@ double SurfaceTopo::heff_at(ConstArrayAccessor p, double d) const
     return heff_at(c, d);
 }
 
+void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var, ref_pressure_e)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double zc = 0;
+        for (int k = 0; k < NODES_PER_ELEM; ++k)
+            zc += (*var.coord)[conn[k]][NDIMS-1];
+        zc /= NODES_PER_ELEM;
+        ref_pressure_e[e] = ref_pressure(param, zc);
+    }
+}
+
 void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);

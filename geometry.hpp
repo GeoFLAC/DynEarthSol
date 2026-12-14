@@ -136,6 +136,9 @@ struct SurfaceTopo {
 #endif
 };
 
+// ref_pressure() at each element centroid into ref_pressure_e.
+void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e);
+
 // The remesh stress remap, in call order. center_/restore_ are the reference
 // round trip and always run; the spr_* pair is the recovery and is skipped when
 // the rheology has no viscous component (then the remap is the NN interpolation

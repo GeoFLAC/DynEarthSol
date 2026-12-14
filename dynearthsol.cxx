@@ -177,6 +177,7 @@ void init(const Param& param, Variables& var)
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     validate_hydraulic_boundaries(param, var);
+    update_ref_pressure_e(param, var, *var.ref_pressure_e);
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     if (param.control.has_hydraulic_diffusion) {

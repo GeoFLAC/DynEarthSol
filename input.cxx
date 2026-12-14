@@ -140,7 +140,7 @@ static void declare_parameters(opt::Registry &cfg,
          "file of any other write; the marker properties may be edited before a restart.")
         ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
          "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
-         "2vtk.py -u can add them later.")
+         "2vtk.py -u can add them later, except heat-flux, darcy-flux and reference-pressure.")
         ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
          "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
          "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
@@ -154,6 +154,9 @@ static void declare_parameters(opt::Registry &cfg,
          "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element at the frame's state, "
          "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor, and rho_f of the "
          "temperature with control.has_darcy_thermal_buoyancy; needs control.has_hydraulic_diffusion.\n"
+         "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame: "
+         "the lithostat the initial stress starts from, at the frame's state. The overpressure is "
+         "-(stress I) minus it, as the stress is tension positive.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -2298,7 +2301,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {"tensor-components", derived_tensor_components},
             {"principal-stress", derived_principal_stress},
             {"heat-flux", derived_heat_flux},
-            {"darcy-flux", derived_darcy_flux}};
+            {"darcy-flux", derived_darcy_flux},
+            {"reference-pressure", derived_reference_pressure}};
         p.sim.derived_fields = 0;
         for (const std::string& name : vm.tokens("sim.derived_fields")) {
             unsigned bit = 0;

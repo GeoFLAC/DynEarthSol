@@ -147,7 +147,8 @@ enum DerivedField : unsigned {
     derived_tensor_components = 4,
     derived_principal_stress = 8,
     derived_heat_flux = 16,
-    derived_darcy_flux = 32
+    derived_darcy_flux = 32,
+    derived_reference_pressure = 64
 };
 
 struct Sim {
@@ -1176,6 +1177,9 @@ struct Variables {
     // init_elem_size_n must rescale it, as restore_side_fields does.
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
+    // Reference pressure at each element centroid (update_ref_pressure_e), set at init for
+    // initial_stress_state; nothing reads it after.
+    double_vec *ref_pressure_e = nullptr;
 
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element

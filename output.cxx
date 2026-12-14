@@ -294,6 +294,12 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
 
     if (selected & derived_heat_flux) write_heat_flux(bin, var);
     if (selected & derived_darcy_flux) write_darcy_flux(bin, param, var);
+    if (selected & derived_reference_pressure) {
+        // At the frame's own centroids.
+        double_vec ref(var.nelem);
+        update_ref_pressure_e(param, var, ref);
+        bin.write_cell_array(ref, "reference pressure");
+    }
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
