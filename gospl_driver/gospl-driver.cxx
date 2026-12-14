@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <limits>
 #include <sstream>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // Constructor
 GoSPLDriver::GoSPLDriver() : model_handle(-1), initialized(false), python_initialized(false),
@@ -18,7 +21,7 @@ GoSPLDriver::GoSPLDriver() : model_handle(-1), initialized(false), python_initia
                              coupling_by_time(false), coupling_frequency(1), coupling_interval_in_yr(0.0),
                              step_counter(0), accumulated_dt(0.0),
                              needs_elevation_reset(true), velocity_coupling(true),
-                             total_events(0) {
+                             total_events(0), gospl_thread_count(-1) {
     mesh_bounds[0] = mesh_bounds[1] = mesh_bounds[2] = mesh_bounds[3] = 0.0;
     reset_coupling_summary();
 }
@@ -158,7 +161,30 @@ int GoSPLDriver::set_surface_velocity(const double* coords,
 int GoSPLDriver::run_and_get_erosion(double dt, const double* coords, int num_points,
                                      double* erosion, int k, double power) {
     if (!initialized) return -1;
-    return ::run_and_get_erosion(model_handle, dt, coords, num_points, erosion, k, power);
+
+    // By default (gospl_thread_count == -1), PETSc/BLAS inside GoSPL's step just use
+    // whatever thread count DES itself is already running with; nothing below runs.
+    // Otherwise, override that thread count only for this call. This is unconditional,
+    // not a ceiling: it can set the count higher than DES's own, not just lower. DES's
+    // own thread count (whatever it currently is) is restored right after. A no-op in a
+    // non-OpenMP build (openmp=0): there is only one thread to override in that case.
+#ifdef _OPENMP
+    int des_thread_count = -1;
+    if (gospl_thread_count > 0) {
+        des_thread_count = omp_get_max_threads();
+        omp_set_num_threads(gospl_thread_count);
+    }
+#endif
+
+    int result = ::run_and_get_erosion(model_handle, dt, coords, num_points, erosion, k, power);
+
+#ifdef _OPENMP
+    if (des_thread_count > 0) {
+        omp_set_num_threads(des_thread_count);
+    }
+#endif
+
+    return result;
 }
 
 void GoSPLDriver::reset_coupling_summary() {

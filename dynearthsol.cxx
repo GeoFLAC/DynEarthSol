@@ -1321,6 +1321,11 @@ int main(int argc, const char* argv[])
             var.gospl_driver->coupling_frequency = param.control.gospl_coupling_frequency;
             var.gospl_driver->coupling_interval_in_yr  = param.control.gospl_coupling_interval_in_yr;
             var.gospl_driver->velocity_coupling  = param.control.gospl_velocity_coupling;
+            var.gospl_driver->gospl_thread_count = param.control.gospl_thread_count;
+            if (var.gospl_driver->gospl_thread_count > 0)
+                std::cout << "GoSPL thread count override: " << var.gospl_driver->gospl_thread_count
+                          << " thread(s) during GoSPL calls (DES's own thread count is restored in between)"
+                          << std::endl;
             if (var.gospl_driver->coupling_by_time)
                 std::cout << "GoSPL coupling mode: every " << var.gospl_driver->coupling_interval_in_yr << " yr"
                           << (var.gospl_driver->velocity_coupling ? " [velocity coupling enabled]" : "") << std::endl;

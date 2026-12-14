@@ -293,6 +293,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   temperature per node, a file has no nodes or elements, a node number is out
   of range, a node is in no element or an element has no area or volume, and
   with exit 20 when a file does not open ([#167]).
+- GoSPL's own PETSc/BLAS calls have always just used whatever OpenMP thread
+  count DES itself is running with. `control.gospl_thread_count` can now
+  give GoSPL a different, usually lower, thread count during each coupling
+  step, restoring DES's own count right after; `-1` (default) keeps the old
+  behavior, no change ([#199]).
 
 ### Changed
 
@@ -1229,5 +1234,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+[#199]: https://github.com/GeoFLAC/DynEarthSol/pull/199
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

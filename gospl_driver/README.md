@@ -252,6 +252,44 @@ scheme.
    DES then sets   z_surface ← z_surface + Δh
 ```
 
+### Performance Note: GoSPL's Step Cost Is Mostly Parallel
+
+GoSPL prints its own `--- step done in X s` line. That number comes from Python's `time.process_time()`, which adds up CPU time across every thread, not real wall-clock time. GoSPL runs in the same process as DES (through the `gospl_driver` C++ to Python bridge), so it inherits DES's `OMP_NUM_THREADS` setting. The numerical libraries it calls, PETSc's solves and numpy's BLAS/LAPACK backend, are themselves OpenMP-parallel, even though GoSPL's own Python code never spawns a thread itself.
+
+We checked this by timing the actual call directly: from DES's `vel DES->GoSPL...` print right before the call, to GoSPL's own `step done in...` print right after it returns, then comparing that against `/proc/<pid>/stat`'s `utime+stime`. At `OMP_NUM_THREADS=4`:
+
+| Wall-clock time | CPU time (all threads) | ratio |
+|---|---|---|
+| ~1.04 s | ~4.1–4.3 s | ~4.0 |
+
+So a step logged as "5 s" is really only about **1 second of real time**, with close to all available cores busy for that second. DES's own OpenMP work and GoSPL/PETSc/BLAS's OpenMP work never actually overlap in time. `use_gospl()` is one blocking call from DES's serial main loop, so the two sides take turns using the same cores instead of competing for them. If you want to estimate how long a run actually takes from the logged GoSPL step times, divide by the thread count (`OMP_NUM_THREADS`) instead of trusting the printed number as-is.
+
+**One caveat: a busy-core ratio isn't the same as a guaranteed speedup.** A CPU/wall ratio of about 4.0 tells us roughly 4 threads were busy almost the whole time, which is good evidence the work really is spread across threads and not stuck in one small serial chunk. But it doesn't prove that the same step on a single thread would take exactly 4 times as long. Some of that 1 second is genuinely parallel work in PETSc's solves and BLAS calls, which tends to scale well at this problem size. But anything inherently serial, like Python-level bookkeeping or moving data between DES and GoSPL, takes the same wall time no matter how many threads you give it. Because of that serial leftover, the true single-thread time is probably somewhat less than 4 times the current wall time (maybe 2 to 3 times), not a full 4 times. Nailing down the exact number would mean timing the same call directly at `OMP_NUM_THREADS=1` versus `=4` on their own, which we haven't done yet.
+
+**A known issue: for this example's problem size, GoSPL's step stops getting faster past about 4 OpenMP threads, no matter how many more you give it.** We ran this on a 64-core, 128-thread machine with plenty of room to spare, so `OMP_NUM_THREADS=16` is nowhere close to overloading it. Repeating the same timing test at `OMP_NUM_THREADS=16`, on the `gaussian-weakzone-3d-with-gospl.cfg` example (`gospl_mesh_resolution = 500`, which gives a GoSPL mesh of **9195 surface nodes**), gave:
+
+| Wall-clock time | CPU time (all threads) | ratio |
+|---|---|---|
+| ~1.035 s | ~17.0–17.4 s | ~16.7 |
+
+The wall-clock time barely moved from the 4-thread case (about 1.035 seconds either way). Going from 4 threads to 16 bought no real speedup at all, even with 16 real cores sitting there ready to use. The extra CPU-seconds burned (about 17 seconds instead of about 4) reflect genuine thread activity, not threads spinning idle. At this particular mesh size (9195 nodes), there just isn't enough independent work to keep more than about 4 threads usefully busy. We haven't pinned down the exact reason, whether it's the problem size itself, a thread cap built into PETSc or BLAS, or a memory bandwidth limit.
+
+**This 4-thread plateau is a fact about this one example, not a general rule for GoSPL.** A finer `gospl_mesh_resolution` (more GoSPL surface nodes) would hand PETSc's solves and the BLAS calls more independent work each step, and the point where adding threads stops helping would probably move higher too. We haven't measured that though, so don't assume "about 4 threads" is right for a different problem. Run the same wall-clock/CPU-time timing test (described above) on your own problem's mesh size before picking a `gospl_thread_count`.
+
+#### Giving GoSPL its own thread count, separate from DES's (`gospl_thread_count`)
+
+For this example's mesh size, GoSPL's step gets nothing out of more than about 4 threads (see above), so letting it use DES's full thread count just wastes cycles.
+
+By default, `gospl_thread_count` is `-1`, meaning GoSPL's PETSc/BLAS calls just use whatever OpenMP thread count DES itself is already running with, exactly as before this option existed. Nothing changes until you set it to something else. To give GoSPL its own, smaller thread count instead, set this in `[control]`:
+
+```
+gospl_thread_count = 4   # thread count during GoSPL calls only; -1 (default) keeps the old behavior above
+```
+
+`GoSPLDriver::run_and_get_erosion()` calls `omp_set_num_threads(gospl_thread_count)` right before calling into GoSPL, then puts DES's own thread count back (it captures that count with `omp_get_max_threads()` beforehand) as soon as the call returns. So this only touches the GoSPL part of each coupling cycle, not DES's own stepping.
+
+**This is a plain override, not a ceiling.** Setting `gospl_thread_count` higher than DES's own thread count gives GoSPL *more* threads than DES is using, not fewer. In practice you'll usually want it set *lower* than DES's own thread count, not higher. When DES is coupled to GoSPL, it's solving the full 3D volume mesh every mechanical step, which generally needs more threads to keep up than GoSPL's step does, since GoSPL only touches its own surface mesh, usually a much smaller one. So the usual setup is a higher `OMP_NUM_THREADS` for DES's own stepping and a lower `gospl_thread_count` for GoSPL's part of each coupling cycle, not the other way around.
+
 ### Known Limitations
 
 - **Coupling interval is a trigger, not a clamp.** In `gospl_coupling_mode = time`, `gospl_coupling_interval_in_yr` only gates *when* coupling fires (`accumulated_dt >= gospl_coupling_interval_in_yr`); the `dt` actually passed to GoSPL is `accumulated_dt` itself. If DES's adaptive `dt` exceeds the configured interval, coupling fires every DES step and GoSPL's Δt silently becomes DES's `dt` instead of the configured value — there is no sub-stepping or truncation back to the nominal interval.
